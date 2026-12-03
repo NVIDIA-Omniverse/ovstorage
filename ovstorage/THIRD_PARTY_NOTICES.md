@@ -463,7 +463,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `rustc-hash` | 2.1.3 | `Apache-2.0 OR MIT` | [https://github.com/rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) |
 | `rustc_version` | 0.4.1 | `MIT OR Apache-2.0` | [https://github.com/djc/rustc-version-rs](https://github.com/djc/rustc-version-rs) |
 | `rustix` | 1.1.4 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/rustix](https://github.com/bytecodealliance/rustix) |
-| `rustls` | 0.23.45 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
+| `rustls` | 0.23.46 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
 | `rustls-native-certs` | 0.8.4 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls-native-certs](https://github.com/rustls/rustls-native-certs) |
 | `rustls-pemfile` | 2.2.0 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/pemfile](https://github.com/rustls/pemfile) |
 | `rustls-pki-types` | 1.15.1 | `MIT OR Apache-2.0` | [https://github.com/rustls/pki-types](https://github.com/rustls/pki-types) |
