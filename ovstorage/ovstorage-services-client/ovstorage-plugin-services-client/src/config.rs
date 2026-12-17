@@ -18,6 +18,9 @@ pub const KIND: &str = "omniverse-storage-service";
 /// (`ovstorage-remote/ovstorage-plugin-broker/src/layer.rs`).
 pub const ADDRESS_KEY: &str = "address";
 
+/// Optional notification-consumer endpoint for a direct gRPC connection.
+pub const NOTIFICATION_ADDRESS_KEY: &str = "notification_address";
+
 /// The pre-0.2.1 spelling of [`ADDRESS_KEY`]. Not accepted — kept only so a config
 /// still carrying it is refused with a message naming the new key, instead of
 /// being ignored while the connection reports a missing required field.
@@ -37,11 +40,11 @@ pub fn config_schema() -> Vec<ConfigField> {
             default: None,
             help: Some(
                 "Where the Omniverse Storage Service is. Either a discovery URL \
-                 serving /api/v1/services and /api/v1/auth-config, or a storage \
+                 serving /api/v2/services (or /api/v1/services) and /api/v1/auth-config, or a storage \
                  gRPC endpoint dialed directly: grpcs://host:port for TLS, \
                  grpc://host:port for plaintext. A direct endpoint means there \
-                 is no discovery service, so there is no sign-in and no \
-                 directory watching — a bearer token can still be supplied \
+                 is no discovery service, so there is no sign-in and directory \
+                 watching needs notification_address — a bearer token can still be supplied \
                  through the credential surface and rotated on a live \
                  connection."
                     .into(),
@@ -95,6 +98,24 @@ pub fn config_schema() -> Vec<ConfigField> {
             ),
             example: Some("alice-work".into()),
             group: Some("auth".into()),
+            advanced: true,
+        },
+        ConfigField {
+            key: NOTIFICATION_ADDRESS_KEY.into(),
+            display_name: "Notification endpoint".into(),
+            kind: ConfigFieldKind::Url,
+            required: false,
+            default: None,
+            help: Some(
+                "Applies only to a grpc:// or grpcs:// address. Names the notification-consumer \
+                 gRPC endpoint a discovery service would otherwise publish and turns on \
+                 directory watching. Uses the same host-supplied bearer and the same TLS / \
+                 allow_plaintext_credentials rules as the storage endpoint. Refused on a \
+                 discovery URL."
+                    .into(),
+            ),
+            example: Some("grpcs://notifications.example.com:50052".into()),
+            group: Some("server".into()),
             advanced: true,
         },
     ]
@@ -175,7 +196,7 @@ pub fn credential_methods() -> Vec<CredentialMethod> {
 }
 
 /// Where a connection's Omniverse Storage Service lives, as resolved from the
-/// single [`ADDRESS_KEY`] config key.
+/// [`ADDRESS_KEY`] and optional [`NOTIFICATION_ADDRESS_KEY`] config keys.
 ///
 /// The two arms are told apart by the URL scheme, which is the same
 /// discrimination the broker client applies to its `address` key. `grpc://`
@@ -186,13 +207,16 @@ pub fn credential_methods() -> Vec<CredentialMethod> {
 /// `discovery::tests::services_discovery_refuses_a_grpc_scheme_root`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceLocation {
-    /// HTTP(S) root serving `/api/v1/services` and `/api/v1/auth-config`.
+    /// HTTP(S) root serving `/api/v2/services` (or `/api/v1/services`) and
+    /// `/api/v1/auth-config`.
     Discovery(String),
     /// A storage-kind gRPC endpoint dialed directly. There is no discovery
-    /// service, so no auth-config and no service kind other than `storage`.
+    /// service or auth-config; a notification-consumer endpoint is optional.
     DirectGrpc {
         /// The tonic-dialable form, `http://…` or `https://…`.
         dial_uri: String,
+        /// The optional notification-consumer endpoint in tonic-dialable form.
+        notification_dial_uri: Option<String>,
         /// The operator's `grpc://` / `grpcs://` spelling, canonicalized. This
         /// is the connection's durable identity, kept distinct from `dial_uri`
         /// so a direct endpoint can never derive the same key as a discovery
@@ -206,7 +230,8 @@ impl ServiceLocation {
     /// default display name, and its keyring key when it has one. For a
     /// discovery config it is the normalized address itself; for a direct
     /// endpoint it is the canonical `grpc://` / `grpcs://` spelling, which
-    /// cannot collide with a discovery URL naming the same authority.
+    /// cannot collide with a discovery URL naming the same authority. The
+    /// notification endpoint is deliberately excluded from this identity.
     pub fn locator(&self) -> &str {
         match self {
             Self::Discovery(url) => url,
@@ -215,8 +240,7 @@ impl ServiceLocation {
     }
 
     /// The HTTP discovery root, when there is one. `None` says the connection
-    /// has no auth-config to fetch and no service kind resolvable beyond the
-    /// configured `storage` endpoint — so it can run no OIDC grant of any kind.
+    /// has no auth-config to fetch and can run no OIDC grant of any kind.
     /// It may still carry a bearer the host supplies directly.
     pub fn discovery_url(&self) -> Option<&str> {
         match self {
@@ -225,12 +249,28 @@ impl ServiceLocation {
         }
     }
 
-    /// Whether this connection's channel is cleartext AND carries traffic off
+    /// The configured notification-consumer endpoint, in tonic-dialable form.
+    pub fn notification_dial_uri(&self) -> Option<&str> {
+        match self {
+            Self::DirectGrpc {
+                notification_dial_uri,
+                ..
+            } => notification_dial_uri.as_deref(),
+            Self::Discovery(_) => None,
+        }
+    }
+
+    /// Whether notifications use discovery or a configured direct endpoint.
+    pub fn has_notification_endpoint(&self) -> bool {
+        self.discovery_url().is_some() || self.notification_dial_uri().is_some()
+    }
+
+    /// Whether either direct endpoint is cleartext AND carries traffic off
     /// this machine — the condition under which a bearer token needs
     /// [`ALLOW_PLAINTEXT_CREDENTIALS_KEY`].
     ///
-    /// Derived from `dial_uri` rather than stored, so it cannot disagree with
-    /// the address it describes.
+    /// Derived from the storage and notification dial URIs rather than stored,
+    /// so it cannot disagree with the addresses it describes.
     ///
     /// **This is a much narrower question than `plaintext_is_safe`, and the
     /// two must not be conflated.** That one asks whether cleartext may be
@@ -240,34 +280,47 @@ impl ServiceLocation {
     /// known until its endpoints are fetched, and the credential path this gates
     /// is the direct one.
     pub fn is_plaintext_beyond_loopback(&self) -> bool {
-        let Self::DirectGrpc { dial_uri, .. } = self else {
-            return false;
-        };
-        if !dial_uri.starts_with("http://") {
-            return false;
+        match self {
+            Self::Discovery(_) => false,
+            Self::DirectGrpc {
+                dial_uri,
+                notification_dial_uri,
+                ..
+            } => {
+                dial_uri_is_plaintext_beyond_loopback(dial_uri)
+                    || notification_dial_uri
+                        .as_deref()
+                        .is_some_and(dial_uri_is_plaintext_beyond_loopback)
+            }
         }
-        // Taken from the PARSED host, never from the string. Every defect this
-        // file has carried on the plaintext path was a string-matching accident,
-        // and the string form of an IPv6 host is bracketed, so `[::1]` does not
-        // parse as an address at all. `url::Host` hands over the three cases
-        // already discriminated.
-        //
-        // A dial URI that will not parse has had its shape established by
-        // nothing, so it needs the opt-in.
-        let Ok(url) = url::Url::parse(dial_uri) else {
-            return true;
-        };
-        match url.host() {
-            Some(url::Host::Ipv4(v4)) => !v4.is_loopback(),
-            // An IPv4-mapped address IS that IPv4 address, the same reading
-            // `plaintext_is_safe` takes, so `[::ffff:127.0.0.1]` is loopback.
-            Some(url::Host::Ipv6(v6)) => !match v6.to_ipv4_mapped() {
-                Some(v4) => v4.is_loopback(),
-                None => v6.is_loopback(),
-            },
-            Some(url::Host::Domain(name)) => !name_is_loopback(name),
-            None => true,
-        }
+    }
+}
+
+fn dial_uri_is_plaintext_beyond_loopback(dial_uri: &str) -> bool {
+    if !dial_uri.starts_with("http://") {
+        return false;
+    }
+    // Taken from the PARSED host, never from the string. Every defect this
+    // file has carried on the plaintext path was a string-matching accident,
+    // and the string form of an IPv6 host is bracketed, so `[::1]` does not
+    // parse as an address at all. `url::Host` hands over the three cases
+    // already discriminated.
+    //
+    // A dial URI that will not parse has had its shape established by
+    // nothing, so it needs the opt-in.
+    let Ok(url) = url::Url::parse(dial_uri) else {
+        return true;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => !v4.is_loopback(),
+        // An IPv4-mapped address IS that IPv4 address, the same reading
+        // `plaintext_is_safe` takes, so `[::ffff:127.0.0.1]` is loopback.
+        Some(url::Host::Ipv6(v6)) => !match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback(),
+            None => v6.is_loopback(),
+        },
+        Some(url::Host::Domain(name)) => !name_is_loopback(name),
+        None => true,
     }
 }
 
@@ -327,7 +380,11 @@ fn split_direct_scheme(value: &str) -> Option<&'static str> {
 /// otherwise be persisted and printed, which is the exposure the userinfo
 /// refusal exists to prevent, one delimiter over. Refusing also stops two
 /// spellings of one endpoint deriving two different `BackendId`s.
-fn canonical_direct_endpoint(scheme: &'static str, typed: &str) -> Result<(String, String)> {
+fn canonical_direct_endpoint(
+    scheme: &'static str,
+    typed: &str,
+    label: &str,
+) -> Result<(String, String)> {
     let parsed = url::Url::parse(typed).map_err(|err| {
         // `url` rejects an empty host itself, before the check below can reach
         // it, and "empty host" does not tell an operator which of the two
@@ -336,28 +393,34 @@ fn canonical_direct_endpoint(scheme: &'static str, typed: &str) -> Result<(Strin
         if err == url::ParseError::EmptyHost {
             return Error::new(
                 ErrorCode::InvalidArgument,
-                "Service address names a direct gRPC endpoint but no host; expected \
-                 grpc://host:port or grpcs://host:port",
+                format!(
+                    "{label} names a direct gRPC endpoint but no host; expected \
+                     grpc://host:port or grpcs://host:port"
+                ),
             );
         }
         Error::new(
             ErrorCode::InvalidArgument,
-            format!("Service address is not a valid URL: {err}"),
+            format!("{label} is not a valid URL: {err}"),
         )
     })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            "Service address must not carry userinfo: the address is recorded durably and \
-             logged, and a credential belongs in the connection's credentials rather than in \
-             its address",
+            format!(
+                "{label} must not carry userinfo: the address is recorded durably and \
+                 logged, and a credential belongs in the connection's credentials rather than in \
+                 its address"
+            ),
         ));
     }
     let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
         Error::new(
             ErrorCode::InvalidArgument,
-            "Service address names a direct gRPC endpoint but no host; expected \
-             grpc://host:port or grpcs://host:port",
+            format!(
+                "{label} names a direct gRPC endpoint but no host; expected \
+                 grpc://host:port or grpcs://host:port"
+            ),
         )
     })?;
     // AFTER the host check: `grpc://?x` has neither, and "no host" is the
@@ -368,8 +431,10 @@ fn canonical_direct_endpoint(scheme: &'static str, typed: &str) -> Result<(Strin
     {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            "Service address names a direct gRPC endpoint, which must be an address and nothing \
-             else: remove the path, query or fragment",
+            format!(
+                "{label} names a direct gRPC endpoint, which must be an address and nothing \
+                 else: remove the path, query or fragment"
+            ),
         ));
     }
     // `url` treats a `grpc` host as OPAQUE: it neither lowercases nor decodes
@@ -388,10 +453,12 @@ fn canonical_direct_endpoint(scheme: &'static str, typed: &str) -> Result<(Strin
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             if typed.is_ascii() {
-                "Service address host must not be percent-encoded; write the host literally"
+                format!("{label} host must not be percent-encoded; write the host literally")
             } else {
-                "Service address host must be ASCII; supply an internationalized name in its \
-                 punycode form (xn--...)"
+                format!(
+                    "{label} host must be ASCII; supply an internationalized name in its \
+                     punycode form (xn--...)"
+                )
             },
         ));
     }
@@ -403,8 +470,10 @@ fn canonical_direct_endpoint(scheme: &'static str, typed: &str) -> Result<(Strin
     if host.split('.').all(|label| label.is_empty()) {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            "Service address names a direct gRPC endpoint but no host; expected \
-             grpc://host:port or grpcs://host:port",
+            format!(
+                "{label} names a direct gRPC endpoint but no host; expected \
+                 grpc://host:port or grpcs://host:port"
+            ),
         ));
     }
     // Hostnames are case-insensitive, so one endpoint has one canonical
@@ -421,7 +490,55 @@ fn canonical_direct_endpoint(scheme: &'static str, typed: &str) -> Result<(Strin
     Ok((canonical, host.trim_matches(['[', ']']).to_string()))
 }
 
-/// Resolve the [`ADDRESS_KEY`] config key into a [`ServiceLocation`].
+fn refuse_public_plaintext(label: &str, canonical: &str, host: &str) -> Result<()> {
+    if canonical.starts_with("grpc://") && !plaintext_is_safe(host) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{label} '{canonical}' asks for a plaintext gRPC connection to a host \
+                 that is not local. Use grpcs:// for TLS. Plaintext is accepted only for \
+                 localhost, .local / .internal / .svc names, single-label names, and \
+                 loopback, private, link-local, shared-address-space, unspecified \
+                 and broadcast addresses."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn notification_dial_uri(
+    config: &HashMap<String, ConfigValue>,
+    label: &str,
+) -> Result<Option<String>> {
+    let typed = match config.get(NOTIFICATION_ADDRESS_KEY) {
+        None => return Ok(None),
+        Some(ConfigValue::String(value)) => value.trim(),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("{label} must be text"),
+            ));
+        }
+    };
+    if typed.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("{label} cannot be empty"),
+        ));
+    }
+    let scheme = split_direct_scheme(typed).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("{label} must be a grpc:// or grpcs:// endpoint naming the notification-consumer service"),
+        )
+    })?;
+    let (canonical, host) = canonical_direct_endpoint(scheme, typed, label)?;
+    let dial_uri = crate::discovery::normalize_grpc_uri(&canonical);
+    refuse_public_plaintext(label, &canonical, &host)?;
+    Ok(Some(dial_uri))
+}
+
+/// Resolve the storage and optional notification addresses into a [`ServiceLocation`].
 pub fn service_location(config: &HashMap<String, ConfigValue>) -> Result<ServiceLocation> {
     reject_renamed_key(config)?;
     let typed = match config.get(ADDRESS_KEY) {
@@ -431,24 +548,15 @@ pub fn service_location(config: &HashMap<String, ConfigValue>) -> Result<Service
     if let Some(scheme) = split_direct_scheme(typed) {
         // Rebuilt from the validated parts, so nothing unvalidated reaches the
         // dial URI, the durable locator or the log.
-        let (canonical, host) = canonical_direct_endpoint(scheme, typed)?;
+        let (canonical, host) = canonical_direct_endpoint(scheme, typed, "Service address")?;
         // The SAME normalizer the discovery-published path uses, so one address
         // has one meaning however it arrives.
         let dial_uri = crate::discovery::normalize_grpc_uri(&canonical);
-        if dial_uri.starts_with("http://") && !plaintext_is_safe(&host) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "Service address '{canonical}' asks for a plaintext gRPC connection to a host \
-                     that is not local. Use grpcs:// for TLS. Plaintext is accepted only for \
-                     localhost, .local / .internal / .svc names, single-label names, and \
-                     loopback, private, link-local, shared-address-space, unspecified \
-                     and broadcast addresses."
-                ),
-            ));
-        }
+        refuse_public_plaintext("Service address", &canonical, &host)?;
+        let notification_dial_uri = notification_dial_uri(config, "Notification address")?;
         return Ok(ServiceLocation::DirectGrpc {
             dial_uri,
+            notification_dial_uri,
             locator: canonical,
         });
     }
@@ -473,6 +581,14 @@ pub fn service_location(config: &HashMap<String, ConfigValue>) -> Result<Service
                  discovery service.",
                 parsed.scheme()
             ),
+        ));
+    }
+    if config.contains_key(NOTIFICATION_ADDRESS_KEY) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "'notification_address' applies only to a direct grpc:// or grpcs:// address; \
+             a discovery URL names the event consumer endpoint through services discovery, \
+             so remove the key",
         ));
     }
     Ok(ServiceLocation::Discovery(raw))
@@ -771,6 +887,250 @@ mod tests {
         map
     }
 
+    fn cfg_with_notification(
+        address: &str,
+        value: Option<ConfigValue>,
+    ) -> HashMap<String, ConfigValue> {
+        let mut map = cfg(address);
+        if let Some(value) = value {
+            map.insert(NOTIFICATION_ADDRESS_KEY.into(), value);
+        }
+        map
+    }
+
+    #[test]
+    fn absent_notification_address_disables_notifications_for_direct_endpoints() {
+        for address in ["grpc://localhost:1", "grpcs://s.example.com:1"] {
+            let location = service_location(&cfg_with_notification(address, None)).unwrap();
+            assert_eq!(location.notification_dial_uri(), None, "{address}");
+            assert!(!location.has_notification_endpoint(), "{address}");
+        }
+    }
+
+    #[test]
+    fn absent_notification_address_keeps_notifications_available_through_discovery() {
+        for address in [
+            "https://storage.example.com",
+            "http://localhost:8080",
+            "storage.example.com",
+            "localhost:8080",
+            "grpc:8080",
+        ] {
+            let location = service_location(&cfg_with_notification(address, None)).unwrap();
+            assert_eq!(location.notification_dial_uri(), None, "{address}");
+            assert!(location.has_notification_endpoint(), "{address}");
+        }
+    }
+
+    #[test]
+    fn notification_endpoint_is_canonicalized_without_changing_the_locator() {
+        for (raw, expected) in [
+            ("grpcs://n:2", "https://n:2"),
+            (
+                "grpcs://notifications.example.com:50052",
+                "https://notifications.example.com:50052",
+            ),
+            ("grpc://localhost:50052", "http://localhost:50052"),
+            ("GRPCS://[::1]:1", "https://[::1]:1"),
+            (
+                "  GRPCS://NOTIFICATIONS.EXAMPLE.COM:50052/  ",
+                "https://notifications.example.com:50052",
+            ),
+            ("GRPC://LOCALHOST:2/", "http://localhost:2"),
+            ("grpc://[0:0:0:0:0:0:0:1]:2", "http://[::1]:2"),
+        ] {
+            let location = service_location(&cfg_with_notification(
+                "grpc://localhost:1",
+                Some(ConfigValue::String(raw.into())),
+            ))
+            .unwrap();
+            assert_eq!(
+                location,
+                ServiceLocation::DirectGrpc {
+                    dial_uri: "http://localhost:1".into(),
+                    notification_dial_uri: Some(expected.into()),
+                    locator: "grpc://localhost:1".into(),
+                }
+            );
+            assert_eq!(location.notification_dial_uri(), Some(expected));
+            assert!(location.has_notification_endpoint());
+            assert_eq!(location.locator(), "grpc://localhost:1");
+            assert_eq!(location.discovery_url(), None);
+        }
+    }
+
+    #[test]
+    fn discovery_refuses_any_notification_address_value() {
+        for address in [
+            "https://storage.example.com",
+            "storage.example.com",
+            "localhost:8080",
+            "grpc:8080",
+        ] {
+            for value in [
+                ConfigValue::String("grpcs://n:2".into()),
+                ConfigValue::String(String::new()),
+                ConfigValue::Bool(false),
+            ] {
+                let err =
+                    service_location(&cfg_with_notification(address, Some(value))).unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidArgument);
+                assert!(
+                    err.message()
+                        .contains("'notification_address' applies only")
+                );
+                assert!(
+                    err.message().contains("services discovery"),
+                    "{address}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notification_address_refuses_wrong_types_without_echoing_the_value() {
+        for (value, raw) in [
+            (ConfigValue::Bool(true), "true"),
+            (ConfigValue::Int(1), "1"),
+        ] {
+            let err = service_location(&cfg_with_notification("grpc://localhost:1", Some(value)))
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert!(err.message().contains("Notification address"));
+            assert!(!err.message().contains(raw), "{err}");
+        }
+    }
+
+    #[test]
+    fn notification_address_refuses_blank_text_without_echoing_the_value() {
+        for raw in ["   ", "  \t "] {
+            let err = service_location(&cfg_with_notification(
+                "grpc://localhost:1",
+                Some(ConfigValue::String(raw.into())),
+            ))
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert!(err.message().contains("Notification address"));
+            assert!(!err.message().contains(raw), "{err}");
+        }
+    }
+
+    #[test]
+    fn notification_address_refuses_unsupported_schemes() {
+        for raw in [
+            "https://n:1",
+            "http://n:1",
+            "n:1",
+            "grpc:2",
+            "grpc+tls://n:1",
+        ] {
+            let err = service_location(&cfg_with_notification(
+                "grpc://localhost:1",
+                Some(ConfigValue::String(raw.into())),
+            ))
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert_eq!(
+                err.message(),
+                "Notification address must be a grpc:// or grpcs:// endpoint naming the notification-consumer service"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_address_uses_shared_validation_and_safe_diagnostics() {
+        for (raw, expected) in [
+            ("grpc://", "no host"),
+            ("grpcs://", "no host"),
+            ("grpcs://:2", "no host"),
+            ("grpcs://.:2", "no host"),
+            ("grpcs://n:invalid", "not a valid URL"),
+            ("grpcs://user:SECRET@n:2", "userinfo"),
+            ("grpcs://u:p@n:1", "userinfo"),
+            ("grpcs://n:1/path", "path, query or fragment"),
+            ("grpcs://n:2/SECRET", "path, query or fragment"),
+            ("grpcs://n:2?token=SECRET", "path, query or fragment"),
+            ("grpcs://n:2#SECRET", "path, query or fragment"),
+            ("grpcs://evil%2ecom:1", "percent-encoded"),
+            ("grpcs://日本:1", "punycode"),
+            ("grpc://notifications.example.com:1", "Use grpcs://"),
+            ("grpc://8.8.8.8:2", "Use grpcs://"),
+            ("grpc://[::ffff:8.8.8.8]:2", "Use grpcs://"),
+            ("grpc://134744072:2", "Use grpcs://"),
+            ("grpc://evil.svc.example.com:2", "Use grpcs://"),
+        ] {
+            let mut config =
+                cfg_with_notification("grpc://localhost:1", Some(ConfigValue::String(raw.into())));
+            config.insert(
+                ALLOW_PLAINTEXT_CREDENTIALS_KEY.into(),
+                ConfigValue::Bool(true),
+            );
+            let err = service_location(&config).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{raw}");
+            assert!(err.message().starts_with("Notification address"), "{err}");
+            assert!(!err.message().contains("Service address"), "{err}");
+            assert!(err.message().contains(expected), "{raw}: {err}");
+            assert!(!err.message().contains("SECRET"), "{err}");
+        }
+    }
+
+    #[test]
+    fn notification_plaintext_off_loopback_needs_credential_permission() {
+        for (notification, needs_opt_in) in [
+            ("grpcs://notifications.example.com:2", false),
+            ("grpc://localhost:2", false),
+            ("grpc://localhost.:2", false),
+            ("grpc://127.0.0.1:2", false),
+            ("grpc://127.0.0.2:2", false),
+            ("grpc://[::1]:2", false),
+            ("grpc://[::ffff:127.0.0.1]:2", false),
+            ("grpc://notifications:2", true),
+            ("grpc://notifications.svc:2", true),
+            ("grpc://notifications.internal:2", true),
+            ("grpc://10.0.0.1:2", true),
+            ("grpc://10.0.0.5:2", true),
+            ("grpc://100.64.0.1:2", true),
+            ("grpc://[::ffff:10.0.0.1]:2", true),
+        ] {
+            for storage in ["grpc://localhost:1", "grpcs://s.example.com:1"] {
+                let location = service_location(&cfg_with_notification(
+                    storage,
+                    Some(ConfigValue::String(notification.into())),
+                ))
+                .unwrap();
+                assert_eq!(
+                    location.is_plaintext_beyond_loopback(),
+                    needs_opt_in,
+                    "{storage}, {notification}"
+                );
+            }
+        }
+        let location = service_location(&cfg_with_notification(
+            "grpc://storage:1",
+            Some(ConfigValue::String("grpcs://n:2".into())),
+        ))
+        .unwrap();
+        assert!(location.is_plaintext_beyond_loopback());
+    }
+
+    #[test]
+    fn notification_schema_is_optional_and_advanced() {
+        let field = config_schema()
+            .into_iter()
+            .find(|field| field.key == NOTIFICATION_ADDRESS_KEY)
+            .unwrap();
+        assert_eq!(field.display_name, "Notification endpoint");
+        assert_eq!(field.kind, ConfigFieldKind::Url);
+        assert!(!field.required);
+        assert_eq!(field.default, None);
+        assert_eq!(
+            field.example.as_deref(),
+            Some("grpcs://notifications.example.com:50052")
+        );
+        assert_eq!(field.group.as_deref(), Some("server"));
+        assert!(field.advanced);
+    }
+
     /// Interactive authentication must not ask for the secret it exists to obtain.
     ///
     /// An empty bundle moves the connection to `AwaitingAuth`, after which the host
@@ -984,6 +1344,7 @@ mod tests {
                 service_location(&cfg(raw)),
                 Ok(ServiceLocation::DirectGrpc {
                     dial_uri: dial.to_string(),
+                    notification_dial_uri: None,
                     locator: locator.to_string(),
                 }),
                 "{raw} must name a direct gRPC endpoint",
@@ -1021,14 +1382,16 @@ mod tests {
         // same function.
         for raw in ["grpc://localhost:1", "grpcs://host:1", "GRPC://127.0.0.1:1"] {
             let endpoints = vec![crate::discovery::ServiceEndpoint {
-                kind: "storage".into(),
                 name: "storage".into(),
-                id: "storage-01".into(),
-                grpc: Some(raw.to_string()),
-                rest: None,
+                grpc: raw.to_string(),
+                grpc_services: vec![crate::discovery::service_names::FILE_OBJECT.into()],
+                ..Default::default()
             }];
-            let (published, plaintext) =
-                crate::discovery::find_grpc_endpoint_for_kind(&endpoints, "storage").unwrap();
+            let (published, plaintext) = crate::discovery::find_grpc_endpoint_for_service(
+                &endpoints,
+                crate::discovery::service_names::FILE_OBJECT,
+            )
+            .unwrap();
             let ServiceLocation::DirectGrpc { dial_uri, .. } = service_location(&cfg(raw)).unwrap()
             else {
                 panic!("{raw} must parse as a direct endpoint");
@@ -1055,14 +1418,16 @@ mod tests {
             ),
         ] {
             let endpoints = vec![crate::discovery::ServiceEndpoint {
-                kind: "storage".into(),
                 name: "storage".into(),
-                id: "storage-01".into(),
-                grpc: Some(raw.to_string()),
-                rest: None,
+                grpc: raw.to_string(),
+                grpc_services: vec![crate::discovery::service_names::FILE_OBJECT.into()],
+                ..Default::default()
             }];
-            let (from_discovery, _) =
-                crate::discovery::find_grpc_endpoint_for_kind(&endpoints, "storage").unwrap();
+            let (from_discovery, _) = crate::discovery::find_grpc_endpoint_for_service(
+                &endpoints,
+                crate::discovery::service_names::FILE_OBJECT,
+            )
+            .unwrap();
             assert_eq!(from_discovery, published, "discovery passes {raw} through");
             let ServiceLocation::DirectGrpc { dial_uri, .. } = service_location(&cfg(raw)).unwrap()
             else {
@@ -1599,6 +1964,7 @@ mod tests {
                 "grpc://localhost:50051",
                 ServiceLocation::DirectGrpc {
                     dial_uri: "http://localhost:50051".into(),
+                    notification_dial_uri: None,
                     locator: "grpc://localhost:50051".into(),
                 },
             ),
@@ -1606,6 +1972,7 @@ mod tests {
                 "grpcs://storage.example.com:50051",
                 ServiceLocation::DirectGrpc {
                     dial_uri: "https://storage.example.com:50051".into(),
+                    notification_dial_uri: None,
                     locator: "grpcs://storage.example.com:50051".into(),
                 },
             ),

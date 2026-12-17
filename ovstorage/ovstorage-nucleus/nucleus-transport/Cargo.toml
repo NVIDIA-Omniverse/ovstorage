@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [dependencies]
 anyhow = { version = "1.0.102", features = ["backtrace"] }
 futures = "0.3.32"
+ovstorage-layer = { workspace = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 thiserror = "2.0.18"
@@ -24,12 +25,18 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
 ] }
-tokio-tungstenite = { version = "0.24.0", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.24.0", features = [
+    "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
+] }
 tokio-util = { version = "0.7.18", features = ["io", "rt"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3.23", features = ["fmt", "registry"] }
+ovstorage-plugin-test = { workspace = true }
+ovstorage-test-log = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tempfile = "3.27.0"
 
 [lib]
 path = "src/lib.rs"

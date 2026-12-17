@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Identity route for public USD content on NVIDIA's S3-backed HTTPS sample
-# origin. The C++ example is provider agnostic; replace this graph with another
-# HTTP origin, S3, Hugging Face, Azure, or any other ovstorage configuration
-# without changing the resolver integration code. See the compatibility matrix
-# for which provider configurations are release-qualified by the resolver.
+# origin. The C++ example selects the chained primary resolver. To serve
+# another provider's URLs, load its plugin and configure a matching route. See the
+# compatibility matrix for release-qualified provider configurations.
 [ovstorage]
 root = "http"
 

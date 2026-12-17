@@ -88,7 +88,6 @@ async fn broker_cache_hit_survives_broker_unavailability() {
         BrokerClientStackOptions {
             byte_cache: Some(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: client_cache_root.join("state"),
                     cache_root: client_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -148,7 +147,6 @@ async fn broker_grpc_plugin_read_redirect_populates_cache() {
         BrokerClientStackOptions {
             byte_cache: Some(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: client_cache_root.join("state"),
                     cache_root: client_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -215,7 +213,6 @@ async fn broker_cached_read_survives_expired_redirects() {
         BrokerClientStackOptions {
             byte_cache: Some(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: client_cache_root.join("state"),
                     cache_root: client_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -299,7 +296,6 @@ async fn broker_grpc_plugin_write_redirect_populates_cache() {
         BrokerClientStackOptions {
             byte_cache: Some(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: client_cache_root.join("state"),
                     cache_root: client_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -397,7 +393,6 @@ async fn broker_owned_cache_serves_strong_content_after_backing_loss() {
             .test_backend(test_cfg)
             .byte_cache(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: broker_cache_root.join("state"),
                     cache_root: broker_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -446,7 +441,6 @@ async fn broker_owned_cache_does_not_fallback_for_weak_file_validator() {
             .file(&root)
             .byte_cache(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: broker_cache_root.join("state"),
                     cache_root: broker_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -545,7 +539,6 @@ async fn broker_follows_backend_read_redirect_and_tees_into_byte_cache() {
             .test_backend(test_cfg)
             .byte_cache(Arc::new(
                 Cache::open(CacheConfig {
-                    state_root: broker_cache_root.join("state"),
                     cache_root: broker_cache_root.join("cache"),
                 })
                 .unwrap(),
@@ -595,55 +588,3 @@ async fn broker_follows_backend_read_redirect_and_tees_into_byte_cache() {
 // into the composed Stack's `alias` wrapper. `Hidden` roots remain in the
 // broker advertisement with their true marker, while `Suppressed` roots stay
 // absent and a sibling `Visible` root retains its marker.
-#[tokio::test(flavor = "multi_thread")]
-async fn broker_advertises_hidden_root_but_omits_suppressed_root() {
-    let visible_root = unique_temp_dir();
-    let hidden_root = unique_temp_dir();
-    let suppressed_root = unique_temp_dir();
-    std::fs::create_dir_all(&visible_root).unwrap();
-    std::fs::create_dir_all(&hidden_root).unwrap();
-    std::fs::create_dir_all(&suppressed_root).unwrap();
-    let visible_addr = address_for_path(&visible_root);
-    let hidden_addr = address_for_path(&hidden_root);
-    let suppressed_addr = address_for_path(&suppressed_root);
-    let broker = Broker::new(
-        BrokerStackFixture::new()
-            .file(&visible_root)
-            .file(&hidden_root)
-            .file(&suppressed_root)
-            .visibility(hidden_addr.clone(), ovstorage::AddressVisibility::Hidden)
-            .visibility(
-                suppressed_addr.clone(),
-                ovstorage::AddressVisibility::Suppressed,
-            )
-            .build_stack()
-            .await,
-    );
-
-    let roots = broker.list_address_roots(&default_context()).await.unwrap();
-    assert_eq!(
-        roots
-            .iter()
-            .find(|root| root.address == visible_addr)
-            .map(|root| root.visibility),
-        Some(ovstorage::AddressVisibility::Visible),
-        "the Visible root must advertise with its marker: {roots:?}"
-    );
-    assert_eq!(
-        roots
-            .iter()
-            .find(|root| root.address == hidden_addr)
-            .map(|root| root.visibility),
-        Some(ovstorage::AddressVisibility::Hidden),
-        "the Hidden root must advertise with its marker: {roots:?}"
-    );
-    assert!(
-        roots.iter().all(|root| root.address != suppressed_addr),
-        "the Suppressed root must be absent from list_address_roots: {roots:?}"
-    );
-
-    drop(broker);
-    remove_dir_all_retry(visible_root).unwrap();
-    remove_dir_all_retry(hidden_root).unwrap();
-    remove_dir_all_retry(suppressed_root).unwrap();
-}

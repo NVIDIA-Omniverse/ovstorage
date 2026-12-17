@@ -15,12 +15,12 @@
 //! - **Identity** (`name`, `descriptor`, `owned_targets`): synchronous,
 //!   infallible getters writing into an out-pointer. The `Layer` trait
 //!   methods are infallible, so these slots cannot fail.
-//! - **Structural introspection** (`list_kinds`): synchronous, fallible.
+//! - **Structural introspection** (`list_kinds`, `byte_cache_failure`): synchronous, fallible.
 //!   It returns `*mut Error` (NULL on success) and writes the result into
 //!   an out-pointer. `list_kinds` reports fixed manifest/graph metadata
 //!   under the trait's no-I/O contract, so it performs no I/O and needs no
-//!   cancellation — it is the sole introspection slot still on the
-//!   synchronous path.
+//!   cancellation. `byte_cache_failure` returns a retained construction
+//!   diagnostic under the same no-I/O contract.
 //! - **Runtime-state queries & object/connection operations**
 //!   (`root_info_for`, `list_address_roots`, `list_connections`, plus every
 //!   object/connection op): always-async. The three runtime-state queries
@@ -105,6 +105,17 @@ pub type LayerDescriptorFn =
 pub type LayerOwnedTargetsFn =
     unsafe extern "C" fn(state: *mut core::ffi::c_void, out: *mut List<Str>);
 
+/// Query the named byte cache's immutable build-time failure, without I/O.
+/// `target` is borrowed for the call. On success, writes an owned error into
+/// `out` for a pass-through cache, or NULL when no failure is reported. The
+/// return value is a separate owned transport error, NULL on success. The
+/// caller reclaims every non-NULL error with the ABI allocator.
+pub type LayerByteCacheFailureFn = unsafe extern "C" fn(
+    state: *mut core::ffi::c_void,
+    target: *const Str,
+    out: *mut *mut Error,
+) -> *mut Error;
+
 // ---------------------------------------------------------------------
 // Structural introspection slot signature (synchronous, fallible:
 // NULL == success)
@@ -122,15 +133,44 @@ pub type LayerListKindsFn = unsafe extern "C" fn(
     out: *mut List<LayerKindDescriptor>,
 ) -> *mut Error;
 
+/// `invalidate_cached_metadata_subtree`: synchronously clear every cached
+/// metadata entry at and below `prefix` — the same scope `ovstorage.h` and
+/// the Layer trait state, so the entry for the prefix's own node goes too.
+/// The Layer trait hook is infallible; the ABI return value reports
+/// malformed input or a producer-side failure for this vtable entry. Failures
+/// from lower layers reached through an infallible Rust wrapper are logged by
+/// that wrapper rather than propagated through the ABI return value.
+pub type LayerInvalidateCachedMetadataSubtreeFn =
+    unsafe extern "C" fn(state: *mut core::ffi::c_void, prefix: *const Str) -> *mut Error;
+
 // ---------------------------------------------------------------------
-// Runtime-state introspection slot signatures (always-async, cancellable)
+// Runtime-state introspection slot signatures
 //
 // `root_info_for` / `list_address_roots` / `list_connections` inspect live
-// backend state, so they are callback-shaped like the object ops: a
+// backend state, so their async slots are callback-shaped like the object ops: a
 // borrowed `*const Request`, a nullable `*const CancelTokenFFI`, an
 // [`OnComplete`], and `user_data`. The two `list_*` slots' success payload
 // pairs the snapshot with a nullable change-stream pointer.
 // ---------------------------------------------------------------------
+
+/// Optional cached equivalent of `LayerRootInfoForFn`: it answers from the
+/// state the layer has already published in memory, without waiting. The
+/// answer MAY NOT BE CURRENT; a caller that needs current information uses
+/// the async `root_info_for` slot, which waits for settled state. The caller
+/// retains the request and all its fields. `false` leaves both outputs untouched and
+/// asks the caller to use the async slot. `true` transfers one ABI-heap result
+/// or error to the caller through the corresponding output (both initially
+/// NULL). The slot must not perform network or backend I/O, enter an async
+/// runtime, wait on a lock, or spawn a task. Cache-only path resolution
+/// is allowed; decline if resolution could need filesystem I/O. The foreign
+/// ABI bridge may briefly lock its teardown counter on release; no producer
+/// code runs under that lock.
+pub type LayerRootInfoForCachedFn = unsafe extern "C" fn(
+    state: *mut core::ffi::c_void,
+    request: *const RootInfoForRequest,
+    out: *mut *mut RootInfo,
+    out_error: *mut *mut Error,
+) -> bool;
 
 /// `root_info_for` (`result`: [`RootInfo`]). Per-URL root introspection;
 /// the [`RootInfoForRequest`] carries the resolved URL and per-request
@@ -340,16 +380,10 @@ pub type LayerCheckAccessFn = unsafe extern "C" fn(
     user_data: *mut core::ffi::c_void,
 );
 
-/// `list` (`result`: [`ListPage`]).
-pub type LayerListFn = unsafe extern "C" fn(
-    state: *mut core::ffi::c_void,
-    request: *const ListRequest,
-    cancel: *const CancelTokenFFI,
-    on_complete: OnComplete,
-    user_data: *mut core::ffi::c_void,
-);
-
-/// `list_versions` (`result`: [`VersionPage`]).
+/// `list_versions` (`result`: [`ListEntryStream`]).
+///
+/// The `CancelTokenFFI` passed when opening the stream stays live for the
+/// stream's whole lifetime, as for `list_stream`.
 pub type LayerListVersionsFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
     request: *const ListVersionsRequest,
@@ -375,6 +409,16 @@ pub type LayerWatchDirectoryFn = unsafe extern "C" fn(
 pub type LayerListStreamFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
     request: *const ListRequest,
+    cancel: *const CancelTokenFFI,
+    on_complete: OnComplete,
+    user_data: *mut core::ffi::c_void,
+);
+
+/// `update_layer_config` (unit `result`: NULL on success). Older ABI-v2
+/// vtables leave this reserved slot NULL.
+pub type LayerUpdateConfigFn = unsafe extern "C" fn(
+    state: *mut core::ffi::c_void,
+    request: *const UpdateLayerConfigRequest,
     cancel: *const CancelTokenFFI,
     on_complete: OnComplete,
     user_data: *mut core::ffi::c_void,
@@ -434,6 +478,49 @@ pub type LayerUpdateAttributesFn = unsafe extern "C" fn(
     user_data: *mut core::ffi::c_void,
 );
 
+/// `replace_connection` (`result`: [`Connection`]).
+pub type LayerReplaceConnectionFn = unsafe extern "C" fn(
+    state: *mut core::ffi::c_void,
+    request: *const ReplaceConnectionRequest,
+    cancel: *const CancelTokenFFI,
+    on_complete: OnComplete,
+    user_data: *mut core::ffi::c_void,
+);
+
+/// `watch_directory_push` (unit `result`: NULL on success).
+///
+/// `owner` is a non-NULL borrowed handle identifying the invoked Layer, including
+/// its own vtable. The producer must not retain the handle pointer. This lets
+/// default slots bridge that same Layer's pull watch across independently linked
+/// images and host implementations. Forwarders pass the inner Layer's handle.
+///
+/// `sink` is non-NULL and borrowed for the synchronous prologue. The
+/// producer must copy `*sink` by value before `on_complete` returns;
+/// it must not retain the borrowed pointer. Delivery follows [`ChangeSink`]'s
+/// ownership, ordering, completion, and cancellation contract. The open-time
+/// cancellation token stays live for the subscription's lifetime.
+pub type LayerWatchDirectoryPushFn = unsafe extern "C" fn(
+    owner: *const LayerHandle,
+    request: *const WatchDirectoryRequest,
+    cancel: *const CancelTokenFFI,
+    sink: *const ChangeSink,
+    on_complete: OnComplete,
+    user_data: *mut core::ffi::c_void,
+);
+
+/// `current_access_token` (`result`: [`AccessToken`], released with
+/// `ovstorage_plugin_access_token_free`). Errors: `AuthRequired` (the
+/// connection is parked), `Unsupported` (its credential is not an access
+/// token), `NotFound` (unknown target or connection). Routed by
+/// `request.key.target`.
+pub type LayerCurrentAccessTokenFn = unsafe extern "C" fn(
+    state: *mut core::ffi::c_void,
+    request: *const CurrentAccessTokenRequest,
+    cancel: *const CancelTokenFFI,
+    on_complete: OnComplete,
+    user_data: *mut core::ffi::c_void,
+);
+
 /// `authenticate_connection` (`result`: [`AuthEventStream`]).
 pub type LayerAuthenticateFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
@@ -449,13 +536,19 @@ pub type LayerAuthenticateFn = unsafe extern "C" fn(
 
 /// The operational Layer vtable. **Slot order is the freeze**: it
 /// mirrors the original `ovstorage_layer::Layer` trait method order
-/// (`{drop}` is the only C-only lifecycle slot, ahead of the 32 trait
+/// (`{drop}` is the only C-only lifecycle slot, ahead of the 34 trait
 /// slots), enforced by the `slot_order` test. Existing slots retain their
-/// frozen order and additive methods are appended. Every slot is always
-/// populated — pure wrappers install `OVSTORAGE_PASSTHROUGH_VTABLE`
-/// thunks and backends install `OVSTORAGE_UNSUPPORTED_VTABLE` thunks
-/// rather than leaving NULLs (see `thunks_v2`). The trailing 15
-/// `_reserved` slots grow the ABI additively pre-2.0.
+/// frozen order and additive methods are appended. Current vtables populate
+/// every slot — pure wrappers install `OVSTORAGE_PASSTHROUGH_VTABLE` thunks
+/// and backends install `OVSTORAGE_UNSUPPORTED_VTABLE` thunks (see
+/// `thunks_v2`). The additive `update_layer_config` slot may be NULL in an
+/// older v19 vtable. The named `invalidate_cached_metadata_subtree` hook follows it,
+/// and v26 appends `replace_connection` after that terminal sync hook.
+/// v27 appends `watch_directory_push`, a required slot validated non-NULL
+/// at load. This vtable-only slot uses the Rust Layer's `watch_directory`
+/// method through the exporter. v28 appends `current_access_token`, a
+/// required slot validated non-NULL at load.
+/// The trailing 10 `_reserved` slots grow the ABI additively pre-2.0.
 #[repr(C)]
 pub struct LayerVTableV1 {
     pub struct_size: usize,
@@ -487,7 +580,7 @@ pub struct LayerVTableV1 {
     pub update_metadata: LayerUpdateMetadataFn,
     pub check_access: LayerCheckAccessFn,
     pub materialize: LayerReadFn,
-    pub list: LayerListFn,
+    pub list_stream: LayerListStreamFn,
     pub list_versions: LayerListVersionsFn,
     pub get_latest_version: LayerReadFn,
     pub watch_directory: LayerWatchDirectoryFn,
@@ -503,11 +596,72 @@ pub struct LayerVTableV1 {
     pub update_connection_attributes: LayerUpdateAttributesFn,
     pub authenticate_connection: LayerAuthenticateFn,
 
-    /// Additive operational slots retain append-only ABI order.
-    pub list_stream: LayerListStreamFn,
+    /// Nullable for v19 vtables produced before this slot was assigned.
+    pub update_layer_config: Option<
+        unsafe extern "C" fn(
+            state: *mut core::ffi::c_void,
+            request: *const UpdateLayerConfigRequest,
+            cancel: *const CancelTokenFFI,
+            on_complete: OnComplete,
+            user_data: *mut core::ffi::c_void,
+        ),
+    >,
+
+    /// Cache invalidation hook. This is a named terminal slot rather than a
+    /// normal operation because it is host-side cache maintenance.
+    pub invalidate_cached_metadata_subtree: LayerInvalidateCachedMetadataSubtreeFn,
+
+    pub replace_connection: LayerReplaceConnectionFn,
+
+    // Spell out LayerWatchDirectoryPushFn so cbindgen recognizes the nullable
+    // function pointer instead of emitting an opaque Option typedef.
+    pub watch_directory_push: Option<
+        unsafe extern "C" fn(
+            owner: *const LayerHandle,
+            request: *const WatchDirectoryRequest,
+            cancel: *const CancelTokenFFI,
+            sink: *const ChangeSink,
+            on_complete: OnComplete,
+            user_data: *mut core::ffi::c_void,
+        ),
+    >,
+
+    // Spell out LayerCurrentAccessTokenFn so cbindgen recognizes the
+    // nullable function pointer. Hosts refuse a vtable that leaves it NULL.
+    pub current_access_token: Option<
+        unsafe extern "C" fn(
+            state: *mut core::ffi::c_void,
+            request: *const CurrentAccessTokenRequest,
+            cancel: *const CancelTokenFFI,
+            on_complete: OnComplete,
+            user_data: *mut core::ffi::c_void,
+        ),
+    >,
+
+    /// Optional immutable build-time diagnostic. NULL reports no retained
+    /// failure. This consumes one reserved slot without changing the layout.
+    pub byte_cache_failure: Option<
+        unsafe extern "C" fn(
+            state: *mut core::ffi::c_void,
+            target: *const Str,
+            out: *mut *mut Error,
+        ) -> *mut Error,
+    >,
+
+    /// Optional cached routing query, answered from published in-memory state
+    /// without waiting; its answer MAY NOT BE CURRENT. NULL uses the async
+    /// slot.
+    pub root_info_for_cached: Option<
+        unsafe extern "C" fn(
+            state: *mut core::ffi::c_void,
+            request: *const RootInfoForRequest,
+            out: *mut *mut RootInfo,
+            out_error: *mut *mut Error,
+        ) -> bool,
+    >,
 
     /// Reserved padding for additive growth pre-2.0.
-    pub _reserved: [Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut Error>; 15],
+    pub _reserved: [Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut Error>; 10],
 }
 
 unsafe impl Sync for LayerVTableV1 {}
@@ -520,7 +674,7 @@ unsafe impl Sync for LayerVTableV1 {}
 
 #[cfg(test)]
 mod slot_order {
-    /// The 32 operational slots, in the exact order they must appear in
+    /// The 35 operational slots, in the exact order they must appear in
     /// `LayerVTableV1` after the C-only `drop` lifecycle slot. Kept as data
     /// so the test below can diff it against the live trait source while
     /// preserving the frozen order of older slots.
@@ -543,7 +697,7 @@ mod slot_order {
         "update_metadata",
         "check_access",
         "materialize",
-        "list",
+        "list_stream",
         "list_versions",
         "get_latest_version",
         "watch_directory",
@@ -556,7 +710,13 @@ mod slot_order {
         "update_connection_credentials",
         "update_connection_attributes",
         "authenticate_connection",
-        "list_stream",
+        "update_layer_config",
+        "invalidate_cached_metadata_subtree",
+        "replace_connection",
+        "watch_directory_push",
+        "current_access_token",
+        "byte_cache_failure",
+        "root_info_for_cached",
     ];
 
     /// Extract the method names of `pub trait Layer` from the
@@ -627,27 +787,21 @@ mod slot_order {
         methods
     }
 
-    /// `Layer` trait methods that are host-side composition machinery, not
-    /// operational slots: they have no `OvStorage_LayerVTable` entry and never
-    /// cross the plugin ABI. `inner_layer` is the wrapper default-delegation
-    /// hook — plugin layers are leaves on the host side, so it
-    /// stays at its `None` default there. `owning_target_for` resolves a
-    /// connection op's target-layer name from the values that DO cross the ABI
-    /// (`owned_targets` + `root_info_for`), so it needs no slot of its own.
-    /// `invalidate_cached_subtree` is the same kind of hook as `inner_layer`
-    /// and for the same reason: it walks the host-side wrapper chain to reach
-    /// caches BELOW the layer that owns a notification drain, and a plugin layer
-    /// is a leaf on that chain, so its default is a no-op there. Giving it a
-    /// slot would put a host composition detail into the frozen ABI and oblige
-    /// every plugin to answer a question it has no caches to answer.
-    ///
-    /// The cost is real and worth stating where the decision is: two cache
-    /// layers loaded from one cdylib are chained by the HOST, so from inside the
-    /// plugin the upper one's inner is a proxy, and a lifecycle sweep it starts
-    /// stops there. The cache documents that it degrades to the lower layer's
-    /// own expiry in that composition. A cache pair needing the sweep across the
-    /// boundary wants a private channel built when the wrappers are, not a slot
-    /// here.
+    /// `Layer` trait methods excluded from the `OPERATIONAL_SLOTS` order
+    /// check because they are host-side composition machinery, not
+    /// operational slots. Most have no `OvStorage_LayerVTable` entry at all:
+    /// `inner_layer` is the wrapper default-delegation hook — plugin layers
+    /// are leaves on the host side, so it stays at its `None` default there —
+    /// and `owning_target_for` resolves a connection op's target-layer name
+    /// from the values that DO cross the ABI (`owned_targets` +
+    /// `root_info_for`), so it needs no slot of its own.
+    /// `invalidate_cached_subtree` is the same kind of hook as `inner_layer`:
+    /// it walks the host-side wrapper chain to reach caches BELOW the layer
+    /// that owns a notification drain, and a plugin layer is a leaf on that
+    /// chain, so its default is a no-op there.
+    /// `invalidate_cached_metadata_subtree` is NOT here: it has a vtable slot
+    /// (a caller-visible verb that must reach a metadata cache loaded from a
+    /// cdylib), so the drift gate covers it like every other slot.
     const NON_SLOT_METHODS: &[&str] = &[
         "inner_layer",
         "invalidate_cached_subtree",
@@ -664,17 +818,108 @@ mod slot_order {
         // New ABI slots append rather than moving older slots to follow the
         // trait's semantic grouping. Keep this relocation explicit so a
         // future trait method cannot silently reorder the frozen vtable.
-        let list_stream = methods
+        for appended in [
+            "update_layer_config",
+            "invalidate_cached_metadata_subtree",
+            "replace_connection",
+        ] {
+            let slot = methods
+                .iter()
+                .position(|method| method == appended)
+                .map(|index| methods.remove(index))
+                .unwrap_or_else(|| panic!("`{appended}` not found in Layer trait"));
+            methods.push(slot);
+        }
+        // Vtable-only slot: the exporter drives Layer::watch_directory;
+        // there is no separate push method on the Rust trait.
+        methods.push("watch_directory_push".to_owned());
+        // The token query and build-time cache diagnostic follow the
+        // vtable-only push slot.
+        let token = methods
             .iter()
-            .position(|method| method == "list_stream")
+            .position(|method| method == "current_access_token")
             .map(|index| methods.remove(index))
-            .expect("`list_stream` not found in Layer trait");
-        methods.push(list_stream);
+            .expect("`current_access_token` not found in Layer trait");
+        methods.push(token);
+        let failure = methods
+            .iter()
+            .position(|method| method == "byte_cache_failure")
+            .map(|index| methods.remove(index))
+            .expect("`byte_cache_failure` not found in Layer trait");
+        methods.push(failure);
+        let cached_root = methods
+            .iter()
+            .position(|method| method == "root_info_for_cached")
+            .map(|index| methods.remove(index))
+            .expect("`root_info_for_cached` not found in Layer trait");
+        methods.push(cached_root);
         assert_eq!(
             methods, OPERATIONAL_SLOTS,
             "OvStorage_LayerVTable slot list drifted from the Rust `Layer` \
              trait. Update `LayerVTableV1`, `OPERATIONAL_SLOTS`, and the v2 \
              thunks in lockstep — this is the ABI freeze point."
         );
+    }
+
+    #[test]
+    fn push_watch_consumes_one_reserved_slot() {
+        use super::*;
+        use core::mem::{offset_of, size_of};
+
+        // The inline spelling for cbindgen must match the public Rust alias.
+        let _: fn(&LayerVTableV1) -> Option<LayerWatchDirectoryPushFn> =
+            |vtable| vtable.watch_directory_push;
+        assert_eq!(
+            offset_of!(LayerVTableV1, watch_directory_push),
+            offset_of!(LayerVTableV1, replace_connection) + size_of::<LayerReplaceConnectionFn>(),
+        );
+        assert_eq!(size_of::<LayerVTableV1>(), 51 * size_of::<usize>());
+    }
+
+    #[test]
+    fn current_access_token_consumes_one_reserved_slot() {
+        use super::*;
+        use core::mem::{offset_of, size_of};
+
+        let _: fn(&LayerVTableV1) -> Option<LayerCurrentAccessTokenFn> =
+            |vtable| vtable.current_access_token;
+        assert_eq!(OVSTORAGE_PLUGIN_ABI_V2_VERSION, 30);
+        assert_eq!(
+            offset_of!(LayerVTableV1, current_access_token),
+            offset_of!(LayerVTableV1, watch_directory_push)
+                + size_of::<Option<LayerWatchDirectoryPushFn>>(),
+        );
+        assert_eq!(
+            offset_of!(LayerVTableV1, byte_cache_failure),
+            offset_of!(LayerVTableV1, current_access_token)
+                + size_of::<Option<LayerCurrentAccessTokenFn>>(),
+        );
+        assert_eq!(size_of::<LayerVTableV1>(), 51 * size_of::<usize>());
+    }
+
+    #[test]
+    fn byte_cache_failure_consumes_one_reserved_slot() {
+        use super::*;
+        use core::mem::{offset_of, size_of};
+
+        let _: fn(&LayerVTableV1) -> Option<LayerByteCacheFailureFn> =
+            |vtable| vtable.byte_cache_failure;
+        assert_eq!(
+            offset_of!(LayerVTableV1, root_info_for_cached),
+            offset_of!(LayerVTableV1, byte_cache_failure)
+                + size_of::<Option<LayerByteCacheFailureFn>>(),
+        );
+        let _: fn(&LayerVTableV1) -> Option<LayerRootInfoForCachedFn> =
+            |vtable| vtable.root_info_for_cached;
+        assert_eq!(
+            offset_of!(LayerVTableV1, _reserved),
+            offset_of!(LayerVTableV1, root_info_for_cached)
+                + size_of::<Option<LayerRootInfoForCachedFn>>(),
+        );
+        assert_eq!(
+            size_of::<LayerVTableV1>() - offset_of!(LayerVTableV1, _reserved),
+            10 * size_of::<Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut Error>>(),
+        );
+        assert_eq!(size_of::<LayerVTableV1>(), 51 * size_of::<usize>());
     }
 }

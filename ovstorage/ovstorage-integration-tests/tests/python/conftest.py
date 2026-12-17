@@ -23,8 +23,8 @@ connection afterwards through ``Layer::add_connection``, precisely so a single
 bad cloud credential cannot fail the whole composition and take the
 credential-free ``file`` gate down with it.
 
-The Python surface has no runtime ``add_connection``: connections are declared
-compose-time via ``Stack.connection(target, request)`` and applied inside
+The Python harness declares connections in ``Stack.from_config(toml=...)``
+and applies them inside
 ``Stack.build()``, where ANY single failure propagates and kills the entire
 build. Getting the same isolation therefore requires the failure domain to be
 one connection wide, so this harness composes one Stack per connection —
@@ -44,17 +44,20 @@ fallback with no byte cache composed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import itertools
+import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 import pytest
@@ -63,8 +66,141 @@ import ovstorage
 
 # === vocabulary, kept identical to the Rust harness ===
 
-BACKENDS: tuple[str, ...] = ("file", "azure", "s3", "gcs", "huggingface")
+#: The label of the Hugging Face target that writes to a repository branch.
+HUGGINGFACE_WRITE = "huggingface-write"
+#: The label of the Hugging Face target that writes to a Storage Bucket.
+HUGGINGFACE_BUCKET = "huggingface-bucket"
+#: The label of the Hugging Face target that reads a public Storage Bucket
+#: anonymously. The name does not start with ``huggingface-bucket``, so a
+#: match on that prefix selects the tokened bucket target alone.
+HUGGINGFACE_PUBLIC_BUCKET = "huggingface-public-bucket"
+
+BACKENDS: tuple[str, ...] = (
+    "file",
+    "azure",
+    "s3",
+    "gcs",
+    "huggingface",
+    HUGGINGFACE_WRITE,
+    HUGGINGFACE_BUCKET,
+    HUGGINGFACE_PUBLIC_BUCKET,
+)
 ACCESSES: tuple[str, ...] = ("default", "versioned", "hns")
+
+_INTEGRATION_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _rust_const(path: pathlib.Path, name: str, type_pattern: str) -> str:
+    """The initializer of the one ``pub const <name>: <type> = <initializer>;``.
+
+    A test-harness bridge with the strictness of :func:`_rust_list`: the
+    declaration has to be found exactly once in the spelling asked for, so a
+    refactor of it fails here with the source location instead of deriving a
+    wrong value.
+    """
+    source = path.read_text(encoding="utf-8")
+    found = re.findall(
+        rf"^pub const {re.escape(name)}: {type_pattern} =\s*([^;]*);", source, flags=re.MULTILINE
+    )
+    if len(found) != 1:
+        raise RuntimeError(
+            f"{path}: expected exactly one `pub const {name}` declaration, found {len(found)}"
+        )
+    return found[0].strip()
+
+
+def _rust_str(path: pathlib.Path, name: str) -> str:
+    """Read one Rust ``pub const <name>: &str`` whose value is a plain literal."""
+    initializer = _rust_const(path, name, "&str")
+    match = re.fullmatch(r'"([^"\\]*)"', initializer)
+    if match is None:
+        raise RuntimeError(f"{path}: unsupported initializer {initializer!r} for {name}")
+    return match.group(1)
+
+
+def _rust_str_pairs(path: pathlib.Path, name: str) -> tuple[tuple[str, str], ...]:
+    """Read one Rust ``pub const <name>: [(&str, &str); N]`` of plain literals."""
+    initializer = _rust_const(path, name, r"\[\(&str, &str\); \d+\]")
+    pair = r'\(\s*"([^"\\]*)"\s*,\s*"([^"\\]*)"\s*,?\s*\)'
+    if re.fullmatch(rf"\[\s*(?:{pair}\s*,\s*)*(?:{pair}\s*,?\s*)\]", initializer) is None:
+        raise RuntimeError(f"{path}: unsupported initializer {initializer!r} for {name}")
+    return tuple(re.findall(pair, initializer))
+
+
+#: The prefix every branch the Hugging Face write target may commit to starts
+#: with, read from ``HUGGINGFACE_WRITE_BRANCH_PREFIX`` in ``src/lib.rs`` so the
+#: two harnesses cannot disagree about which branches are the suite's own.
+HUGGINGFACE_WRITE_BRANCH_PREFIX = _rust_str(
+    _INTEGRATION_ROOT / "src" / "lib.rs", "HUGGINGFACE_WRITE_BRANCH_PREFIX"
+)
+
+#: The key namespace every run prefix of the Hugging Face bucket target lives
+#: under, read from ``HUGGINGFACE_BUCKET_RUN_NAMESPACE`` in ``src/lib.rs``.
+HUGGINGFACE_BUCKET_RUN_NAMESPACE = _rust_str(
+    _INTEGRATION_ROOT / "src" / "lib.rs", "HUGGINGFACE_BUCKET_RUN_NAMESPACE"
+)
+
+
+def _rust_strs(path: pathlib.Path, name: str) -> tuple[str, ...]:
+    """Read one Rust ``pub const <name>: [&str; N]`` of plain literals."""
+    initializer = _rust_const(path, name, r"\[&str; \d+\]")
+    item = r'"([^"\\]*)"'
+    if re.fullmatch(rf"\[\s*(?:{item}\s*,\s*)*(?:{item}\s*,?\s*)\]", initializer) is None:
+        raise RuntimeError(f"{path}: unsupported initializer {initializer!r} for {name}")
+    return tuple(re.findall(item, initializer))
+
+
+def _rust_usize(path: pathlib.Path, name: str) -> int:
+    """Read one Rust ``pub const <name>: usize`` whose value is a plain literal."""
+    initializer = _rust_const(path, name, "usize")
+    if re.fullmatch(r"[0-9]+", initializer) is None:
+        raise RuntimeError(f"{path}: unsupported initializer {initializer!r} for {name}")
+    return int(initializer)
+
+
+#: The longest run name a run prefix of the Hugging Face bucket target may
+#: carry, read from ``HUGGINGFACE_BUCKET_RUN_NAME_MAX`` in ``src/lib.rs``.
+HUGGINGFACE_BUCKET_RUN_NAME_MAX = _rust_usize(
+    _INTEGRATION_ROOT / "src" / "lib.rs", "HUGGINGFACE_BUCKET_RUN_NAME_MAX"
+)
+
+#: Where the Hugging Face bucket target reads its token from, first match
+#: wins, read from ``HUGGINGFACE_BUCKET_TOKEN_VARS`` in ``src/lib.rs``.
+HUGGINGFACE_BUCKET_TOKEN_VARS = _rust_strs(
+    _INTEGRATION_ROOT / "src" / "lib.rs", "HUGGINGFACE_BUCKET_TOKEN_VARS"
+)
+
+#: Names the run prefix of the Hugging Face bucket target, with its trailing
+#: slash. The live entry points mint one; nothing else sets it.
+HUGGINGFACE_BUCKET_RUN_PREFIX = "OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX"
+
+#: Names the public Storage Bucket the Hugging Face public bucket target
+#: reads, as ``<namespace>/<name>``. It is the only variable that target reads.
+HUGGINGFACE_PUBLIC_BUCKET_FIXTURE = "OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET"
+
+
+def _backend_kinds() -> dict[str, str]:
+    aliased = dict(_rust_str_pairs(_INTEGRATION_ROOT / "src" / "lib.rs", "ALIASED_KINDS"))
+    unknown = sorted(set(aliased).difference(BACKENDS))
+    if unknown:
+        raise RuntimeError(
+            f"ALIASED_KINDS in src/lib.rs names label(s) {unknown!r} that BACKENDS in "
+            "tests/python/conftest.py does not: add the target to this leg"
+        )
+    return {label: aliased.get(label, label) for label in BACKENDS}
+
+
+#: The backend kind each label connects through. A label is its own kind
+#: unless ``ALIASED_KINDS`` in ``src/lib.rs`` says otherwise: a second target
+#: on one plugin has its own label, and the plugin, the Layer and the
+#: connection row are all named by the kind.
+BACKEND_KINDS: dict[str, str] = _backend_kinds()
+
+
+def kind_of(backend: str) -> str:
+    """The backend kind the target labelled ``backend`` connects through."""
+    return BACKEND_KINDS[backend]
+
 
 #: The built-in credential-free backend kind (``ovstorage::layers::FILE_BACKEND_KIND``).
 FILE_BACKEND_KIND = "file"
@@ -80,6 +216,15 @@ REQUIRE_HERMETIC_BACKENDS = "OVSTORAGE_REQUIRE_HERMETIC_BACKENDS"
 FORBID_LIVE_BACKENDS = "OVSTORAGE_FORBID_LIVE_BACKENDS"
 #: Main's house gate: ``=1`` means a staged plugin set is mandatory.
 REQUIRE_TEST_PLUGINS = "OVSTORAGE_REQUIRE_TEST_PLUGINS"
+#: Opts storage-origin reads into a usd-content-cache forward proxy.
+CONTENT_CACHE_URL = "OVSTORAGE_CONTENT_CACHE_URL"
+#: Controls certificate verification on an HTTPS content-cache proxy hop.
+CONTENT_CACHE_TLS_VERIFY = "OVSTORAGE_CONTENT_CACHE_TLS_VERIFY"
+#: The flat keys the redirect follower and every content-cache-aware backend
+#: read (``ovstorage::content_cache::{URL_KEY, TLS_VERIFY_KEY}`` on the Rust
+#: side). The binding exports no constant for them, so they are restated here.
+CONTENT_CACHE_URL_KEY = "content_cache_url"
+CONTENT_CACHE_TLS_VERIFY_KEY = "content_cache_tls_verify"
 
 #: Roots left behind by a run older than this are swept at startup.
 STALE_FILE_ROOT_AGE_SECONDS = 60 * 60
@@ -131,6 +276,41 @@ def unique_prefix(scenario: str) -> str:
     return f"ovstorage-it-py/{scenario}/{os.getpid()}-{time.time_ns()}-{next(_counter)}/"
 
 
+# Content-addressed storage keeps one copy of identical bytes for every writer
+# that holds them, and a writer that deletes the last object holding them can
+# withdraw content another writer is storing at that moment. So every body a
+# scenario writes carries bytes no other writer produces: a random salt per
+# process and a counter per body.
+_PROCESS_SALT = secrets.token_hex(8)
+_payload_counter = itertools.count()
+
+#: The length of what :func:`unique_payload` appends: ``" #"`` and the token.
+UNIQUE_PAYLOAD_SUFFIX_LEN = 34
+
+
+def unique_token() -> str:
+    """32 lowercase hex digits no other call, in this process or another, returns."""
+    return f"{_PROCESS_SALT}{next(_payload_counter):016x}"
+
+
+def unique_payload(literal: bytes) -> bytes:
+    """``literal`` followed by ``" #"`` and a fresh :func:`unique_token`.
+
+    The body of every small write. The caller keeps the returned bytes and
+    compares its reads against them.
+    """
+    return literal + f" #{unique_token()}".encode("ascii")
+
+
+def seeded_bytes(length: int) -> bytes:
+    """``length`` bytes derived from a fresh :func:`unique_token`.
+
+    The body of every large or streamed write: a different stream on each
+    call, so the body as a whole is one no other writer stores.
+    """
+    return hashlib.shake_256(unique_token().encode("ascii")).digest(length)
+
+
 def skip(backend: str, access: str, scenario: str, why: str) -> NoReturn:
     """Record a visible skip, in the Rust harness's exact line format.
 
@@ -140,14 +320,18 @@ def skip(backend: str, access: str, scenario: str, why: str) -> NoReturn:
     On a target under an enforced :data:`COVERAGE_BASELINE` row this FAILS
     instead of skipping. Every skip in this leg funnels through here —
     unconfigured targets, capability gates, the mid-scenario ``UnsupportedError``
-    handlers that stand in for capability flags Python does not publish — which
+    handlers that stand in for capability flags this leg does not read — which
     makes this the one place that can turn "a required backend quietly ran less"
     into a failure, whatever the reason. It fails the individual test rather
     than the session so the report names the scenario that vanished.
     """
     origin = _preferred_origin(backend, access)
     row = _baseline_for(backend, access, origin) if origin is not None else None
-    if row is not None and row.requires(scenario):
+    if (
+        row is not None
+        and row.requires(scenario)
+        and commit_history_exclusion(backend, scenario) is None
+    ):
         guard = REQUIRE_LIVE_BACKENDS if origin == "live" else REQUIRE_HERMETIC_BACKENDS
         pytest.fail(
             f"coverage baseline: [{backend}:{access}:{origin}] {scenario} is required to RUN "
@@ -286,8 +470,8 @@ def _gcs_request(access: str) -> tuple[dict[str, Any], dict[str, str]] | None:
 
 
 def _huggingface_request(access: str) -> tuple[dict[str, Any], dict[str, str]] | None:
-    # One target: the Hub is read-only here, and versions are commits of the
-    # same repo, not a second fixture.
+    # One target: the live fixture is pinned read-only below, and versions are
+    # commits of the same repo, not a second fixture.
     if access != "default":
         return None
     repo_id = _env("OVSTORAGE_HUGGINGFACE_REPO_ID")
@@ -298,10 +482,182 @@ def _huggingface_request(access: str) -> tuple[dict[str, Any], dict[str, str]] |
         config["repo_type"] = repo_type
     if revision := _env("OVSTORAGE_HUGGINGFACE_REVISION"):
         config["revision"] = revision
-    # Anonymous is the exercised path: the fixture variable, not a credential,
-    # is what makes this target live.
-    token = _env_any("OVSTORAGE_HUGGINGFACE_TOKEN", "HF_TOKEN")
-    return config, ({"token": token} if token else {})
+    # This target is a read fixture: its baseline row owns the read-only
+    # scenarios, which self-skip on a write-capable target, and a baselined
+    # skip fails the run. The pin is explicit (`_stack_config_toml` renders
+    # the bool as `read_only = true`), so the target stays read-only whatever
+    # credential a connection is given.
+    config["read_only"] = True
+    # The credentials are always empty and no token variable is read: this
+    # target covers anonymous reads of a public repository, and a token in
+    # the shell must not turn the run into an authenticated one. The
+    # connection is TOML-loaded, and the host does not fill an absent
+    # credential from the plugin's `${HF_TOKEN}` descriptor default, so an
+    # empty table is an anonymous connection. The fixture variable alone
+    # makes this target live.
+    return config, {}
+
+
+def _is_huggingface_write_branch(branch: str) -> bool:
+    """Whether ``branch`` is a name the Hugging Face write target may commit to."""
+    return (
+        branch.startswith(HUGGINGFACE_WRITE_BRANCH_PREFIX)
+        and len(branch) > len(HUGGINGFACE_WRITE_BRANCH_PREFIX)
+    )
+
+
+def _huggingface_write_request_from(
+    access: str,
+    repo_id: str | None,
+    repo_type: str | None,
+    branch: str | None,
+    token: str | None,
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """The Hugging Face write request from its already-resolved inputs.
+
+    The Python mirror of ``huggingface_write_request_from`` in ``src/lib.rs``.
+    ``None`` means the target is not configured: the access has no meaning
+    here, or the repository, the branch or the token is missing. A branch
+    outside :data:`HUGGINGFACE_WRITE_BRANCH_PREFIX` fails the run instead. The
+    plugin defaults an absent revision to ``main`` and cannot tell a tag from a
+    branch, so this is the last place that can keep the suite off a ref it does
+    not own, and a branch value that was silently ignored would hide a typo
+    behind a run that tested nothing.
+    """
+    if access == "hns":
+        return None
+    if not (repo_id and branch and token):
+        return None
+    if not _is_huggingface_write_branch(branch):
+        pytest.fail(
+            f"OVSTORAGE_HUGGINGFACE_WRITE_BRANCH={branch!r} is not a branch this suite may "
+            f"write to: the name must start with {HUGGINGFACE_WRITE_BRANCH_PREFIX!r} and "
+            "continue with a non-empty run name. No connection was attempted."
+        )
+    config: dict[str, Any] = {"repo_id": repo_id}
+    if repo_type:
+        config["repo_type"] = repo_type
+    # The branch is the connection's revision. No `read_only` key: this target
+    # exists to advertise and exercise writes.
+    config["revision"] = branch
+    # The token is always passed. The connection is TOML-loaded, where the
+    # plugin's `${HF_TOKEN}` credential default would otherwise decide who
+    # commits.
+    return config, {"token": token}
+
+
+def _huggingface_write_request(access: str) -> tuple[dict[str, Any], dict[str, str]] | None:
+    # The default and the versioned access resolve the same request: a
+    # repository's versions are the commits of the branch the suite writes to,
+    # not a second fixture, so the versioned access becomes an alias of the
+    # default connection.
+    return _huggingface_write_request_from(
+        access,
+        _env("OVSTORAGE_HUGGINGFACE_WRITE_REPO_ID"),
+        _env("OVSTORAGE_HUGGINGFACE_WRITE_REPO_TYPE"),
+        _env("OVSTORAGE_HUGGINGFACE_WRITE_BRANCH"),
+        # A token for this target alone wins; `HF_TOKEN` is the fallback a
+        # developer's own token arrives through.
+        _env_any("OVSTORAGE_HUGGINGFACE_WRITE_TOKEN", "HF_TOKEN"),
+    )
+
+
+_BUCKET_RUN_NAME = re.compile(rf"[a-z0-9.-]{{1,{HUGGINGFACE_BUCKET_RUN_NAME_MAX}}}")
+
+
+def _is_huggingface_bucket_run_prefix(prefix: str) -> bool:
+    """Whether ``prefix`` is one run directory inside
+    :data:`HUGGINGFACE_BUCKET_RUN_NAMESPACE`: the namespace, exactly one
+    segment, and a trailing slash."""
+    if not (prefix.startswith(HUGGINGFACE_BUCKET_RUN_NAMESPACE) and prefix.endswith("/")):
+        return False
+    run = prefix[len(HUGGINGFACE_BUCKET_RUN_NAMESPACE) : -1]
+    return _BUCKET_RUN_NAME.fullmatch(run) is not None and run not in (".", "..")
+
+
+def _huggingface_bucket_request_from(
+    access: str,
+    bucket: str | None,
+    run_prefix: str | None,
+    token: str | None,
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """The Hugging Face bucket request from its already-resolved inputs.
+
+    The Python mirror of ``huggingface_bucket_request_from`` in ``src/lib.rs``.
+    ``None`` means the target is not configured: the access has no meaning
+    here, or the bucket, the run prefix or the token is missing. A run prefix
+    that is not one run directory inside
+    :data:`HUGGINGFACE_BUCKET_RUN_NAMESPACE` fails the run instead. The run
+    prefix is what the cleanup deletes under, so a value such as the namespace
+    itself must never reach a connection, and a run prefix that was silently
+    ignored would hide a typo behind a run that tested nothing.
+    """
+    if access != "default":
+        return None
+    if not (bucket and run_prefix and token):
+        return None
+    if not _is_huggingface_bucket_run_prefix(run_prefix):
+        pytest.fail(
+            f"{HUGGINGFACE_BUCKET_RUN_PREFIX}={run_prefix!r} is not a run prefix this suite "
+            f"may write under: it must be {HUGGINGFACE_BUCKET_RUN_NAMESPACE!r}, one run name "
+            f"of 1 to {HUGGINGFACE_BUCKET_RUN_NAME_MAX} characters from a-z, 0-9, '.' and "
+            "'-', and a closing '/'. No "
+            "connection was attempted."
+        )
+    # No `revision`: a bucket has none. No `read_only` key: this target exists
+    # to advertise and exercise writes. The run prefix is not a config key
+    # either; it reaches the keys through `Target.key_prefix`.
+    config: dict[str, Any] = {"repo_id": bucket, "repo_type": "bucket"}
+    # The token is always passed. The connection is TOML-loaded, where the
+    # plugin's `${HF_TOKEN}` credential default would otherwise decide who
+    # writes.
+    return config, {"token": token}
+
+
+def _huggingface_bucket_request(access: str) -> tuple[dict[str, Any], dict[str, str]] | None:
+    return _huggingface_bucket_request_from(
+        access,
+        _env("OVSTORAGE_HUGGINGFACE_BUCKET"),
+        _env(HUGGINGFACE_BUCKET_RUN_PREFIX),
+        _env_any(*HUGGINGFACE_BUCKET_TOKEN_VARS),
+    )
+
+
+def _huggingface_public_bucket_request(
+    access: str,
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """The request of the Hugging Face public bucket target.
+
+    The Python mirror of ``huggingface_public_bucket_request`` in
+    ``src/lib.rs``. ``None`` means the target is not configured: the access
+    has no meaning here, or the fixture variable is unset.
+    """
+    # One target: a bucket keeps no history and has no namespace variant.
+    if access != "default":
+        return None
+    bucket = _env(HUGGINGFACE_PUBLIC_BUCKET_FIXTURE)
+    if not bucket:
+        return None
+    # No `revision`: a bucket has none, and the plugin refuses one. The
+    # `read_only` pin keeps the target a read fixture, as on the repository
+    # read target. The credentials are always empty and no token variable is
+    # read: the target covers anonymous reads of a public bucket, so the
+    # fixture variable alone makes it live.
+    return {"repo_id": bucket, "repo_type": "bucket", "read_only": True}, {}
+
+
+def _key_prefix_for(backend: str) -> str:
+    """The key prefix a target of ``backend`` puts its keys under: the run
+    prefix for the Hugging Face bucket target, nothing for every other
+    backend. The bucket target resolves only with a valid run prefix."""
+    if backend != HUGGINGFACE_BUCKET:
+        return ""
+    prefix = _env(HUGGINGFACE_BUCKET_RUN_PREFIX)
+    if prefix is None or not _is_huggingface_bucket_run_prefix(prefix):
+        raise RuntimeError(
+            f"a connected bucket target has no valid {HUGGINGFACE_BUCKET_RUN_PREFIX}"
+        )
+    return prefix
 
 
 def resolve_request(backend: str, access: str) -> tuple[dict[str, Any], dict[str, str]] | None:
@@ -318,18 +674,56 @@ def resolve_request(backend: str, access: str) -> tuple[dict[str, Any], dict[str
         return _gcs_request(access)
     if backend == "huggingface":
         return _huggingface_request(access)
+    if backend == HUGGINGFACE_WRITE:
+        return _huggingface_write_request(access)
+    if backend == HUGGINGFACE_BUCKET:
+        return _huggingface_bucket_request(access)
+    if backend == HUGGINGFACE_PUBLIC_BUCKET:
+        return _huggingface_public_bucket_request(access)
     return None
+
+
+def content_cache_config() -> dict[str, Any]:
+    """The content-cache config the environment selects, or ``{}`` when it selects none.
+
+    The Python mirror of ``content_cache_config_from`` in ``src/lib.rs``: the
+    URL alone opts the run in, the verify toggle is exactly ``true`` or
+    ``false`` (the spelling Rust's ``str::parse::<bool>`` accepts), and a
+    toggle without a URL is inert rather than an error. The returned map is
+    converted to an application's ``[ovstorage.content_cache]`` table; the
+    host owns propagation to layers and connections -- see :func:`_build_layer`.
+    """
+    url = _env(CONTENT_CACHE_URL)
+    if url is None:
+        return {}
+    raw_tls_verify = _env(CONTENT_CACHE_TLS_VERIFY)
+    if raw_tls_verify is None:
+        tls_verify = True
+    elif raw_tls_verify in ("true", "false"):
+        tls_verify = raw_tls_verify == "true"
+    else:
+        pytest.fail(
+            f"{CONTENT_CACHE_TLS_VERIFY} must be `true` or `false`, got {raw_tls_verify!r}"
+        )
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        pytest.fail(f"{CONTENT_CACHE_URL} must be an http(s) URL naming a host, got {url!r}")
+    return {CONTENT_CACHE_URL_KEY: url, CONTENT_CACHE_TLS_VERIFY_KEY: tls_verify}
 
 
 @dataclass(frozen=True)
 class ResolvedRequest:
-    """One network-free resolved request, including its traffic origin."""
+    """One network-free resolved request, including its traffic origin.
+
+    The credentials are left out of the repr: pytest prints the arguments of
+    a failing frame, and a request is such an argument.
+    """
 
     backend: str
     access: str
     origin: str
     config: dict[str, Any]
-    credentials: dict[str, str]
+    credentials: dict[str, str] = field(repr=False)
 
 
 def _loopback_endpoint(var: str, raw: str) -> str:
@@ -387,7 +781,15 @@ def _resolve_requests(file_root: pathlib.Path) -> list[ResolvedRequest]:
         ResolvedRequest("file", "default", "local", {"root": str(file_root)}, {})
     ]
     requests.extend(_emulator_requests())
-    for backend in ("azure", "s3", "gcs", "huggingface"):
+    for backend in (
+        "azure",
+        "s3",
+        "gcs",
+        "huggingface",
+        HUGGINGFACE_WRITE,
+        HUGGINGFACE_BUCKET,
+        HUGGINGFACE_PUBLIC_BUCKET,
+    ):
         for access in ACCESSES:
             resolved = resolve_request(backend, access)
             if resolved is not None:
@@ -398,23 +800,32 @@ def _resolve_requests(file_root: pathlib.Path) -> list[ResolvedRequest]:
 
 
 def _root_for(backend: str, config: dict[str, Any]) -> str:
-    """The advertised address root a resolved request will own."""
-    if backend == "file":
+    """The advertised address root a resolved request will own.
+
+    The root is a property of the backend kind, so two targets on one plugin
+    root the same way.
+    """
+    kind = kind_of(backend)
+    if kind == "file":
         return f"file://{str(config['root']).rstrip('/')}/"
-    if backend == "azure":
+    if kind == "azure":
         return f"azure://{config['account']}/{config['container']}/"
-    if backend == "s3":
+    if kind == "s3":
         return f"s3://{config['bucket']}/"
-    if backend == "huggingface":
-        # The same plural mapping the plugin builds its address root from. An
+    if kind == "huggingface":
+        # The same plural mapping the plugin builds its address root from (a
+        # Storage Bucket is flat and unversioned but roots the same way). An
         # unrecognized repo_type passes through verbatim: this value only has
         # to be total — the connection itself refuses the bad config, and that
         # refusal (one ✗ CONNECT-FAILED line) must not become a session-wide
         # error inside the dedupe sort.
         repo_type = str(config.get("repo_type", "model"))
-        plural = {"model": "models", "dataset": "datasets", "space": "spaces"}.get(
-            repo_type, repo_type
-        )
+        plural = {
+            "model": "models",
+            "dataset": "datasets",
+            "space": "spaces",
+            "bucket": "buckets",
+        }.get(repo_type, repo_type)
         return f"hf://{plural}/{config['repo_id']}/"
     return f"gs://{config['bucket']}/"
 
@@ -472,26 +883,43 @@ def _require_staged_plugins(directory: pathlib.Path | None, libraries: dict[str,
 # === composition ===
 
 
-def _config_value(value: Any) -> ovstorage.ConfigValue:
-    if isinstance(value, bool):
-        return ovstorage.ConfigValue.bool_(value)
-    return ovstorage.ConfigValue.string(str(value))
-
-
-def _connection_request(
+def _stack_config_toml(
     kind: str,
     display_name: str,
     config: dict[str, Any],
     credentials: dict[str, str],
-) -> ovstorage.ConnectionRequest:
-    request = ovstorage.ConnectionRequest(kind)
+    content_cache: dict[str, Any],
+) -> str:
+    """Build the same host configuration applications use, kept only in memory."""
+    text = f'''[ovstorage]
+root = "alias"
+[ovstorage.layers.alias]
+inner = "redirect_follower"
+[ovstorage.layers.redirect_follower]
+inner = "retry"
+[ovstorage.layers.retry]
+inner = "router"
+[ovstorage.layers.router]
+children = [{json.dumps(kind)}]
+[ovstorage.layers.{json.dumps(kind)}]
+kind = {json.dumps(kind)}
+'''
+    if content_cache:
+        text += "\n[ovstorage.content_cache]\n"
+        text += f"url = {json.dumps(content_cache[CONTENT_CACHE_URL_KEY])}\n"
+        text += f"tls_verify = {json.dumps(content_cache[CONTENT_CACHE_TLS_VERIFY_KEY])}\n"
+    text += f'''\n[[ovstorage.connections]]
+backend_kind = {json.dumps(kind)}
+target = {json.dumps(kind)}
+display_name = {json.dumps(display_name)}
+[ovstorage.connections.config]
+'''
     for key, value in config.items():
-        request.add_config(key, _config_value(value))
-    for key, secret in credentials.items():
-        request.add_credential(key, ovstorage.SecretValue.bytes(secret.encode()))
-    request.set_persist(False)
-    request.set_display_name(display_name)
-    return request
+        text += f"{json.dumps(key)} = {json.dumps(value)}\n"
+    text += "[ovstorage.connections.credentials]\n"
+    for key, value in credentials.items():
+        text += f"{json.dumps(key)} = {json.dumps(value)}\n"
+    return text
 
 
 async def _build_layer(
@@ -500,31 +928,15 @@ async def _build_layer(
     config: dict[str, Any],
     credentials: dict[str, str],
     registry: ovstorage.PluginRegistry | None,
+    content_cache: dict[str, Any],
 ) -> ovstorage.LayerBase:
-    """Compose ``alias -> redirect_follower -> retry -> router -> <kind>``.
-
-    Layer declarations are single-use (``build()`` claims them), so every build
-    constructs its own. The `PluginRegistry` is shared and caches by
-    canonicalized path, so the cdylibs are still dlopen'd exactly once.
-    """
-    composer = ovstorage.Stack(root="alias", allow_test_plugins=False)
+    """Build through the production host config and loaded plugin registry."""
+    composer = ovstorage.Stack.from_config(
+        toml=_stack_config_toml(kind, display_name, config, credentials, content_cache),
+        allow_test_plugins=False,
+    )
     if registry is not None:
         composer = composer.with_registry(registry)
-    composer = (
-        composer.wrapper(ovstorage.alias.Alias("alias", "redirect_follower"))
-        .wrapper(ovstorage.redirect_follower.RedirectFollower("redirect_follower", "retry"))
-        .wrapper(ovstorage.retry.Retry("retry", "router"))
-        .router(ovstorage.router.Router("router", [kind]))
-    )
-    backend_layer = (
-        ovstorage.file.FileBackend(kind)
-        if kind == FILE_BACKEND_KIND
-        else ovstorage.plugin.PluginBackend(kind, kind)
-    )
-    composer = composer.backend(backend_layer)
-    composer = composer.connection(
-        kind, _connection_request(kind, display_name, config, credentials)
-    )
     return await composer.build()
 
 
@@ -539,6 +951,7 @@ class Target:
         root: str,
         caps: ovstorage.Capabilities,
         layer: ovstorage.LayerBase,
+        key_prefix: str = "",
     ) -> None:
         self.backend = backend
         self.access = access
@@ -546,23 +959,52 @@ class Target:
         self.root = root
         self.caps = caps
         self.layer = layer
+        #: Where this run's keys live under :attr:`root`: empty, or a prefix
+        #: ending in ``/``. The root stays the connection's advertised root.
+        #: Only the Hugging Face bucket target sets it, to its run prefix.
+        self.key_prefix = key_prefix
 
     def alias(self, access: str) -> "Target":
-        return Target(self.backend, access, self.origin, self.root, self.caps, self.layer)
+        return Target(
+            self.backend,
+            access,
+            self.origin,
+            self.root,
+            self.caps,
+            self.layer,
+            self.key_prefix,
+        )
 
     def addr(self, key: str) -> str:
-        """Build a routed address from a key relative to :attr:`root`.
+        """Build a routed address from a key relative to :attr:`root`, under
+        :attr:`key_prefix`.
 
         Percent-encodes exactly what ``address::join_relative`` does on the Rust
         side, so the ``key_encoding`` scenario addresses the same object.
         """
-        return self.root + urllib.parse.quote(key, safe="/")
+        return self.root + urllib.parse.quote(self.key_prefix + key, safe="/")
 
     async def put(self, key: str, payload: bytes) -> ovstorage.Info:
         return await self.layer.write(self.addr(key), payload)
 
     async def get(self, key: str) -> bytes:
         data, _info = await self.layer.read_bytes(self.addr(key))
+        return data
+
+    async def get_pinned(self, key: str, etag: str) -> bytes:
+        """Buffered read of ``key`` pinned to ``etag`` (content only).
+
+        The read-your-writes form, the Python twin of the Rust harness's
+        ``Target::get_pinned``: a read right after a mutation carries the
+        validator it expects. Through a content cache an unpinned read is always
+        fresh, since the cache's default policy stores only a read carrying
+        ``If-Match``. A pinned one is cached under its validator where it travels
+        as ``If-Match`` (S3 and Azure), so a stored answer can only be the pinned
+        bytes; GCS redirects carry it as ``x-goog-if-generation-match``, signed
+        on the service-account path. These reads still take the cache route,
+        but the default policy does not store them because they omit ``If-Match``.
+        """
+        data, _info = await self.layer.read(self.addr(key), if_match=etag)
         return data
 
     async def stat(self, key: str) -> ovstorage.Info:
@@ -621,6 +1063,9 @@ def target_or_skip(app: App, backend: str, access: str, scenario: str) -> Target
     target = app.target(backend, access)
     if target is None:
         skip(backend, access, scenario, "target not configured")
+    unreadable = commit_history_exclusion(target.backend, scenario)
+    if unreadable is not None:
+        skip(target.backend, target.access, scenario, unreadable)
     row = _baseline_for(target.backend, target.access, target.origin)
     if row is not None and scenario in row.excluded_scenarios:
         skip(
@@ -788,7 +1233,10 @@ def _forbid_resolved(requests: list[ResolvedRequest]) -> None:
             f"{FORBID_LIVE_BACKENDS}: forbidden target(s) configured: "
             f"{', '.join(forbidden)}. This run was supposed to stay off the live "
             "services; the environment named a live fixture (and, where the "
-            "backend needs one, a credential) for them. No connection was attempted."
+            "backend needs one, a credential) for them. No connection was attempted.",
+            # The message is the whole report. A traceback would add the
+            # arguments of this frame, which are the resolved requests.
+            pytrace=False,
         )
 
 
@@ -841,8 +1289,6 @@ def _rust_list(path: pathlib.Path, marker: str, item_pattern: str) -> tuple[str,
     return tuple(items)
 
 
-_INTEGRATION_ROOT = pathlib.Path(__file__).resolve().parents[2]
-
 #: The scenario names in the ACTUAL ``tests/live.rs`` ``app_suite!``
 #: invocation. The Python leg runs one ``test_<name>`` per entry, so deriving
 #: this rather than copying it means deleting a Rust invocation is observable
@@ -862,6 +1308,60 @@ CORE_OBJECT_SCENARIOS = _rust_list(
     r'"([A-Za-z_][A-Za-z0-9_]*)"',
 )
 
+#: The variable that declares the commit history of the Hugging Face write
+#: target unreadable to this run's token, the one value it accepts, and the
+#: scenarios that then skip on that target. All three are read from
+#: ``src/lib.rs``, whose ``COMMIT_HISTORY_SCENARIOS`` says why the declaration
+#: exists.
+HUGGINGFACE_WRITE_COMMIT_HISTORY = _rust_str(
+    _INTEGRATION_ROOT / "src" / "lib.rs", "HUGGINGFACE_WRITE_COMMIT_HISTORY"
+)
+COMMIT_HISTORY_UNREADABLE = _rust_str(
+    _INTEGRATION_ROOT / "src" / "lib.rs", "COMMIT_HISTORY_UNREADABLE"
+)
+COMMIT_HISTORY_SCENARIOS = _rust_list(
+    _INTEGRATION_ROOT / "src" / "lib.rs",
+    "pub const COMMIT_HISTORY_SCENARIOS: [&str; 2] =",
+    r'"([A-Za-z_][A-Za-z0-9_]*)"',
+)
+
+
+def _commit_history_exclusion_from(
+    backend: str, scenario: str, declared: str | None
+) -> str | None:
+    """Why ``scenario`` does not run on ``backend``, from the declared value.
+
+    A value other than the one the variable accepts is an error: a misspelt
+    declaration must not read as "the history is readable" in a run whose
+    token cannot read it.
+    """
+    if declared is None:
+        return None
+    if declared != COMMIT_HISTORY_UNREADABLE:
+        raise RuntimeError(
+            f"{HUGGINGFACE_WRITE_COMMIT_HISTORY}={declared!r} is not a value this suite reads: "
+            f"leave it unset, or set it to {COMMIT_HISTORY_UNREADABLE!r} for a run whose token "
+            "may not list the commits of the write target."
+        )
+    if backend == HUGGINGFACE_WRITE and scenario in COMMIT_HISTORY_SCENARIOS:
+        return (
+            f"{HUGGINGFACE_WRITE_COMMIT_HISTORY}={COMMIT_HISTORY_UNREADABLE}: the token of this "
+            "run may not list the commits of the write target, and this scenario reads them"
+        )
+    return None
+
+
+def commit_history_exclusion(backend: str, scenario: str) -> str | None:
+    """Why ``scenario`` does not run on ``backend`` in this run, if the run
+    declared the write target's commit history unreadable.
+
+    :func:`target_or_skip` takes the skip from here and :func:`skip` takes the
+    permission for it from here, so the two cannot disagree.
+    """
+    return _commit_history_exclusion_from(
+        backend, scenario, _env(HUGGINGFACE_WRITE_COMMIT_HISTORY)
+    )
+
 
 @dataclass(frozen=True)
 class TargetBaseline:
@@ -876,8 +1376,8 @@ class TargetBaseline:
     most of the suite while the job stays green — exactly the regression the
     live suite exists to catch, made invisible by the mechanism that makes the
     suite portable. This leg is more exposed to it than the Rust one, not less:
-    Python's ``Capabilities`` publishes twelve booleans of the host's much
-    larger set, so several scenarios here gate on catching ``UnsupportedError``
+    it reads twelve booleans of the host's much larger set of capability
+    flags, so several scenarios here gate on catching ``UnsupportedError``
     from the backend itself, and a backend that answered ``Unsupported`` to
     everything would skip its way to a clean report.
 
@@ -891,9 +1391,9 @@ class TargetBaseline:
     governed by nothing but its own configuration.
 
     ``read_stream_and_materialize`` IS baselined even though this leg covers
-    only the materialize half plus a buffered ``max_bytes`` read (``LayerBase``
-    exposes no ``read_stream``): the scenario still executes, so a skip of it is
-    a real regression. A scenario the binding could not express AT ALL would be
+    only the materialize half plus a buffered ``max_bytes`` read: the scenario
+    still executes, so a skip of it is a real regression. A scenario the
+    binding could not express AT ALL would be
     left out of the row instead — the C++ leg draws the same line with
     ``⊘ ABI-LIMITED``, which states the binding's own limit rather than blaming
     a backend for a verb it does provide.
@@ -909,12 +1409,11 @@ class TargetBaseline:
     #: ``ovstorage.Capabilities``. Losing one is a failure even when no scenario
     #: has skipped yet.
     #:
-    #: Necessarily a SUBSET of the Rust row's list: those twelve are all the
-    #: binding publishes, so there is no ``supports_delete`` /
-    #: ``supports_write_stream`` / ``supports_create_directory`` /
-    #: ``supports_native_metadata_patch`` to name here. Those are covered by
-    #: the scenario half of the row instead — a backend that stopped supporting
-    #: deletes cannot run ``delete``.
+    #: A SUBSET of the Rust row's list on every row but the bucket's: the
+    #: others name none of ``supports_delete`` / ``supports_write_stream`` /
+    #: ``supports_create_directory`` / ``supports_native_metadata_patch``.
+    #: Those are covered by the scenario half of the row instead — a backend
+    #: that stopped supporting deletes cannot run ``delete``.
     capabilities: tuple[str, ...]
     #: Scenarios that MUST execute against this target — no skips.
     scenarios: tuple[str, ...]
@@ -1061,6 +1560,97 @@ COVERAGE_BASELINE: tuple[TargetBaseline, ...] = (
         write_family=False,
     ),
     TargetBaseline(
+        backend=HUGGINGFACE_WRITE,
+        access="default",
+        origin="live",
+        capabilities=(
+            "supports_write",
+            "supports_list",
+            "supports_recursive_list",
+            "has_real_directories",
+            # Not what decides cleanup here: every commit of the run branch is
+            # a version of every path, so the reclaim helpers in
+            # `test_cloud_app.py` leave this target to its branch instead of
+            # purging by version.
+            "supports_version_listing",
+            "supports_no_overwrite_write",
+            "supports_if_match_write",
+            "supports_copy",
+            "supports_rename",
+        ),
+        # `check_access` is absent because the plugin advertises
+        # supports_access_check=false; the directory scenarios because a
+        # repository has real directories and no directory verbs.
+        scenarios=("hf_commit_message_lands",),
+        write_family=True,
+        # A repository write that carries user metadata is refused
+        # ``UnsupportedError``, and the plugin has neither a native metadata
+        # patch nor a rewrite emulation. A message is the commit title here,
+        # which `hf_commit_message_lands` covers in place of
+        # `message_annotation`.
+        excluded_scenarios=("update_metadata", "attribution_round_trip", "message_annotation"),
+    ),
+    TargetBaseline(
+        backend=HUGGINGFACE_WRITE,
+        access="versioned",
+        origin="live",
+        capabilities=("supports_write", "supports_version_listing"),
+        scenarios=("list_versions", "get_latest_version"),
+        write_family=False,
+    ),
+    TargetBaseline(
+        backend=HUGGINGFACE_BUCKET,
+        access="default",
+        origin="live",
+        # The nine flags the Rust row pins.
+        capabilities=(
+            "supports_write",
+            "supports_write_stream",
+            "supports_delete",
+            "supports_list",
+            "supports_recursive_list",
+            "supports_copy",
+            "supports_server_side_copy",
+            "supports_rename",
+            # No scenario watches. The flag is pinned because a bucket
+            # advertises it only on a tokened connection.
+            "supports_watch_directory",
+        ),
+        # `check_access` is absent because the plugin advertises
+        # supports_access_check=false; the directory scenarios because a
+        # bucket has neither real directories nor directory verbs; the
+        # version scenarios because a bucket keeps no history.
+        scenarios=(),
+        write_family=True,
+        # A bucket write that carries user metadata is refused
+        # ``UnsupportedError``, a bucket batch has no slot for a message, and
+        # the plugin has neither a native metadata patch nor a rewrite
+        # emulation. The batch endpoint judges no precondition, so a
+        # conditional write is refused before any request.
+        excluded_scenarios=(
+            "update_metadata",
+            "attribution_round_trip",
+            "message_annotation",
+            "conditional_write",
+        ),
+    ),
+    TargetBaseline(
+        backend=HUGGINGFACE_PUBLIC_BUCKET,
+        access="default",
+        origin="live",
+        # What an anonymous bucket root advertises beyond reads.
+        capabilities=("supports_list", "supports_recursive_list"),
+        # A read-only row opts out of the write-family floor, so its whole
+        # floor is this list. `read_only_version_pinning` is absent because a
+        # bucket keeps no history.
+        scenarios=(
+            "error_path_not_found",
+            "read_only_list_stat_read",
+            "read_only_range_read",
+        ),
+        write_family=False,
+    ),
+    TargetBaseline(
         backend="azure",
         access="default",
         origin="emulator",
@@ -1136,6 +1726,7 @@ def _require_baseline_capabilities(app: App) -> None:
 
 async def _connect_all(
     requests: list[ResolvedRequest],
+    content_cache: dict[str, Any],
 ) -> tuple[list[Target], list[tuple[str, str, str, str]]]:
     """Connect each already-resolved, already-permitted request.
 
@@ -1143,6 +1734,8 @@ async def _connect_all(
     targets are already dropped, so their scenarios skip visibly) and
     :func:`_forbid_resolved` (a forbidden target has already failed the run), so
     every request reaching here is one we are willing to contact and to fail on.
+    ``content_cache`` is :func:`content_cache_config`'s answer, applied to every
+    Stack composed here.
     """
     plugin_dir = _plugin_dir()
 
@@ -1157,10 +1750,11 @@ async def _connect_all(
 
     staged: list[ResolvedRequest] = []
     for request in requests:
-        if request.backend != "file" and request.backend not in libraries:
+        kind = kind_of(request.backend)
+        if kind != FILE_BACKEND_KIND and kind not in libraries:
             _session_notes.append(
                 f"⊘ NO-PLUGIN [{request.backend}:{request.access}:{request.origin}]: no Layer "
-                f"factory for kind {request.backend!r} in "
+                f"factory for kind {kind!r} in "
                 f"{plugin_dir if plugin_dir is not None else '<no plugin dir>'}"
             )
             continue
@@ -1206,11 +1800,12 @@ async def _connect_all(
         display_name = f"{request.backend}:{request.access}:{request.origin}"
         try:
             layer = await _build_layer(
-                request.backend,
+                kind_of(request.backend),
                 display_name,
                 request.config,
                 request.credentials,
                 registry,
+                content_cache,
             )
             connections = await layer.list_connections()
         except ovstorage.Error as error:
@@ -1230,7 +1825,7 @@ async def _connect_all(
         # capabilities off an alias row would silently skip every capability-
         # gated scenario.
         connection = next(
-            (row for row in connections if row.backend_kind == request.backend), None
+            (row for row in connections if row.backend_kind == kind_of(request.backend)), None
         )
         if connection is None:
             connect_failures.append(
@@ -1255,6 +1850,7 @@ async def _connect_all(
                 addresses[0] if addresses else root,
                 connection.capabilities,
                 layer,
+                _key_prefix_for(request.backend),
             )
         )
     return targets, connect_failures
@@ -1274,7 +1870,13 @@ def app() -> Iterator[App]:
         # Before composition, and before any connection is constructed: a
         # forbidden backend rejected after connecting has already been talked to.
         _forbid_resolved(requests)
-        targets, connect_failures = asyncio.run(_connect_all(requests))
+        content_cache = content_cache_config()
+        if content_cache:
+            # The Rust leg prints the same line under --nocapture. A run whose
+            # read route changed has to say so somewhere unconditional, or a
+            # content-cache verdict and a direct one read identically.
+            note(f"◆ CONTENT-CACHE: {content_cache[CONTENT_CACHE_URL_KEY]}")
+        targets, connect_failures = asyncio.run(_connect_all(requests, content_cache))
         state = App(targets, connect_failures)
         # Checked once the connection table is known, rather than in an
         # end-of-suite test whose execution order is not guaranteed.

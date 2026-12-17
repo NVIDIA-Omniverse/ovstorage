@@ -20,23 +20,34 @@
 //   - `UsdStage::Export(url)` selects Replace for both missing and existing
 //     destinations, discarding old bytes completely.
 //   - a competing write between USDC materialization and Save fails closed.
-//   - Reopening either destination composes to a valid stage with the
-//     authored prims (proves USDA/USDC round-trip through the resolver's
+//   - direct `OpenAssetForWrite(Update)` on a missing destination closes with
+//     a create-only precondition and round-trips the authored prim.
+//   - `SdfLayer::CreateNew` to a missing target succeeds through Replace on
+//     routes that refuse or ignore `no_overwrite`, and a loaded USDC layer's
+//     `Save()` after the remote object was deleted recreates it create-only
+//     on a capable route but fails at open, with the diagnostic naming the
+//     route and capability, on routes without create-only.
+//   - Reopening the Save and Export destinations composes valid stages with
+//     the authored prims (proves USDA/USDC round-trip through the resolver's
 //     read+write paths).
 
 #include <pxr/pxr.h>
 #include <pxr/base/plug/registry.h>
+#include <pxr/base/tf/errorMark.h>
 #include <pxr/base/tf/token.h>
+#include <pxr/usd/ar/resolvedPath.h>
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/ar/resolverContextBinder.h>
+#include <pxr/usd/ar/writableAsset.h>
 #include <pxr/usd/sdf/layer.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/sdf/primSpec.h>
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/stage.h>
 
+#include "ovstorage_usd_resolver/configuration.hpp"
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/fake_storage_bridge.hpp"
 
 #include <algorithm>
@@ -45,6 +56,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -66,6 +78,210 @@ void require(bool condition, const std::string& message)
 using ovstorage::usd_resolver::test_support::bytes;
 using ovstorage::usd_resolver::test_support::FakeStorageBridge;
 using ovstorage::usd_resolver::test_support::ObjectMap;
+
+void checkFakeWriteAccess()
+{
+    using namespace ovstorage::usd_resolver;
+    const std::string root = defaultResolverOptions().remoteUriSchemes.front() +
+        "://example.com/";
+    const std::string parent = root + "scene/";
+    const std::string target = parent + "nested/new.usda";
+    auto objects = std::make_shared<ObjectMap>();
+    std::vector<ResolverTraceEvent> events;
+    auto captured = test_support::makeStorageCapturingBridge(objects, true,
+        [&events](const ResolverTraceEvent& event) { events.push_back(event); });
+    require(captured.ok(), "write-access fixture storage is created");
+    if (!captured.ok())
+    {
+        return;
+    }
+    auto& bridge = *captured.bridge;
+    require(bridge.checkWriteAccess(target).outcome == StorageWriteAccessOutcome::Unreported,
+        "missing objects default to unreported");
+    require(bridge.writeAccessChecks() == std::vector<std::string>{
+        target, parent + "nested/", parent, root },
+        "missing target records nearest-first parents through the authority root");
+    bridge.clearWriteAccessChecks();
+    require(bridge.writeAccessChecks().empty(), "recorded checks can be cleared");
+
+    bridge.denyWriteAccess(root, "root is read-only");
+    bridge.allowWriteAccess(parent);
+    require(bridge.checkWriteAccess(target).outcome == StorageWriteAccessOutcome::Allowed,
+        "nearest explicit parent answer wins over a root denial");
+    require(bridge.writeAccessChecks() == std::vector<std::string>{
+        target, parent + "nested/", parent }, "walk stops at the first explicit answer");
+    bridge.denyWriteAccess(parent, "parent is read-only");
+    const auto denied = captured.result.storage->checkWriteAccess(target);
+    require(denied.outcome == StorageWriteAccessOutcome::Denied &&
+        denied.address == parent && denied.reason == "parent is read-only",
+        "parent denial preserves address and reason, taking priority over allow");
+    require(events.size() == 2 && events.front().operation == "write_access.begin" &&
+        events.back().operation == "write_access.end",
+        "capturing storage forwards write-access trace events to the supplied sink");
+
+    (*objects)[target] = bytes("existing");
+    bridge.clearWriteAccessChecks();
+    require(bridge.checkWriteAccess(target).outcome == StorageWriteAccessOutcome::Unreported &&
+        bridge.writeAccessChecks() == std::vector<std::string>{ target },
+        "existing objects do not inherit parent answers");
+    bridge.allowWriteAccess(target);
+    require(bridge.checkWriteAccess(target).outcome == StorageWriteAccessOutcome::Allowed,
+        "exact allow applies to existing objects");
+    bridge.denyWriteAccess(target, "target is read-only");
+    require(bridge.checkWriteAccess(target).address == target,
+        "exact denial names the target");
+    bridge.setWriteAccessStatusOverride(StorageStatus::error(StorageErrorCode::Timeout, "retry"));
+    bridge.clearWriteAccessChecks();
+    const auto error = bridge.checkWriteAccess(target);
+    require(error.outcome == StorageWriteAccessOutcome::Error &&
+        error.status.code == StorageErrorCode::Timeout && error.status.message == "retry" &&
+        bridge.writeAccessChecks() == std::vector<std::string>{ target },
+        "transient override wins over exact answers and records only the target");
+    bridge.setWriteAccessStatusOverride(std::nullopt);
+    require(bridge.checkWriteAccess(target).outcome == StorageWriteAccessOutcome::Denied,
+        "clearing the override restores configured answers");
+
+    bridge.clearWriteAccessChecks();
+    require(bridge.checkWriteAccess(parent + "nested/").address == parent &&
+        bridge.writeAccessChecks() == std::vector<std::string>{ parent + "nested/", parent },
+        "trailing slash is removed before walking to the parent");
+    for (const auto* suffix : { "?redirect=https://elsewhere.example/path/",
+             "#fragment/path/", "?next=x/y#part/z/" })
+    {
+        const std::string decorated = target + suffix;
+        bridge.clearWriteAccessChecks();
+        require(bridge.checkWriteAccess(decorated).address == parent &&
+            bridge.writeAccessChecks() == std::vector<std::string>{
+                decorated, parent + "nested/", parent },
+            "parent prefixes exclude query and fragment slashes while the target stays exact");
+
+        const std::string pathless = root.substr(0, root.size() - 1) + suffix;
+        bridge.clearWriteAccessChecks();
+        require(bridge.checkWriteAccess(pathless).outcome == StorageWriteAccessOutcome::Unreported &&
+            bridge.writeAccessChecks() == std::vector<std::string>{ pathless },
+            "a slash in the query or fragment does not supply a URI path");
+    }
+
+    std::string deepest = root;
+    for (int i = 0; i < 7; ++i)
+    {
+        deepest += "missing/";
+    }
+    bridge.clearWriteAccessChecks();
+    const auto eighthParent = bridge.checkWriteAccess(deepest + "new.usda");
+    require(eighthParent.outcome == StorageWriteAccessOutcome::Denied &&
+        eighthParent.address == root && bridge.writeAccessChecks().size() == 9 &&
+        bridge.writeAccessChecks().front() == deepest + "new.usda" &&
+        bridge.writeAccessChecks().back() == root,
+        "the eighth parent probe reaches the authority root and preserves its denial");
+    bridge.clearWriteAccessChecks();
+    const auto ninthParent = bridge.checkWriteAccess(deepest + "missing/new.usda");
+    require(ninthParent.outcome == StorageWriteAccessOutcome::Unreported &&
+        bridge.writeAccessChecks().size() == 9 &&
+        bridge.writeAccessChecks().front() == deepest + "missing/new.usda" &&
+        bridge.writeAccessChecks().back() == root + "missing/",
+        "the ninth parent is outside the probe budget and cannot supply a root denial");
+    for (const auto& address : { root, root.substr(0, root.size() - 1), std::string() })
+    {
+        bridge.clearWriteAccessChecks();
+        bridge.checkWriteAccess(address);
+        require(bridge.writeAccessChecks() == std::vector<std::string>{ address },
+            "root and shorter identifiers never walk into the authority or scheme");
+    }
+    require(bridge.writeCallCount() == 0, "permission checks never write objects");
+}
+
+void checkResolverWriteAccess()
+{
+    using namespace ovstorage::usd_resolver;
+    const std::string scheme = defaultResolverOptions().remoteUriSchemes.front();
+    const std::string parent = scheme + "://example.com/permissions/";
+    const std::string target = parent + "new.usda";
+    auto objects = std::make_shared<ObjectMap>();
+    std::vector<ResolverTraceEvent> events;
+    auto captured = test_support::makeStorageCapturingBridge(objects, true,
+        [&events](const ResolverTraceEvent& event) { events.push_back(event); });
+    require(captured.ok(), "resolver write-access storage is created");
+    if (!captured.ok())
+    {
+        return;
+    }
+    ArResolverContextBinder binder(makeOpenUsdResolverContext(captured.result.storage));
+    auto& resolver = ArGetResolver();
+    auto& bridge = *captured.bridge;
+    std::string whyNot;
+    const auto probe = [&](const std::string& address) {
+        events.clear();
+        bridge.clearWriteAccessChecks();
+        whyNot = "stale diagnostic";
+        return resolver.CanWriteAssetToPath(ArResolvedPath(address), &whyNot);
+    };
+    const auto requireTrace = [&](StorageErrorCode code, const std::string& message) {
+        require(!events.empty() && events.back().operation == "can_write.end" &&
+            events.back().status.code == code && events.back().message == message,
+            "write-check completion reports the decision and actual status");
+    };
+
+    (*objects)[target] = bytes("existing");
+    require(probe(target) && whyNot.empty(), "unreported access permits writing with empty whyNot");
+    requireTrace(StorageErrorCode::Success, std::string(toString(StorageWriteAccessOutcome::Unreported)));
+    bridge.allowWriteAccess(target);
+    require(probe(target + ":SDF_FORMAT_ARGS:format=usda") && whyNot.empty(),
+        "allowed access permits writing with empty whyNot");
+    require(bridge.writeAccessChecks() == std::vector<std::string>{ target },
+        "write-access probe receives the normalized provider target");
+    requireTrace(StorageErrorCode::Success, std::string(toString(StorageWriteAccessOutcome::Allowed)));
+
+    bridge.denyWriteAccess(target, "object is read-only");
+    require(!probe(target) && whyNot == "write access denied at '" + target + "': object is read-only",
+        "changed permissions are probed again and name the denying object and reason");
+    requireTrace(StorageErrorCode::PermissionDenied, whyNot);
+    require(!resolver.CanWriteAssetToPath(ArResolvedPath(target), nullptr),
+        "denial also works without a whyNot output");
+
+    bridge.denyWriteAccess(parent, "");
+    require(!probe(parent + "missing.usda") &&
+        whyNot == "write access denied at '" + parent + "' by the storage backend",
+        "parent denial names the parent and supplies the empty-reason fallback");
+    require(bridge.writeAccessChecks() == std::vector<std::string>{ parent + "missing.usda", parent },
+        "missing target probes the nearest denying parent");
+
+    const std::string secretTarget = scheme +
+        "://user:address-secret@example.com/private.usda?token=query-secret";
+    bridge.denyWriteAccess(secretTarget,
+        "policy denies https://user:reason-secret@example.com/policy?token=policy-secret");
+    require(!probe(secretTarget) && whyNot.find("policy denies") != std::string::npos &&
+        whyNot.find("example.com/private.usda") != std::string::npos,
+        "denial retains useful address and backend reason");
+    for (const auto& secret : { "address-secret", "query-secret", "reason-secret", "policy-secret" })
+    {
+        require(whyNot.find(secret) == std::string::npos, "whyNot redacts credentials");
+        for (const auto& event : events)
+        {
+            require((event.identifier + event.message + event.status.message).find(secret) ==
+                std::string::npos, "write-check traces redact credentials");
+        }
+    }
+
+    for (const auto code : { StorageErrorCode::Timeout, StorageErrorCode::BackendError,
+             StorageErrorCode::PermissionDenied, StorageErrorCode::NotFound })
+    {
+        bridge.setWriteAccessStatusOverride(StorageStatus::error(code, "probe failed"));
+        require(probe(target) && whyNot.empty(),
+            "probe errors permit the attempt and clear whyNot, even with a prior denial");
+        requireTrace(code,
+            "write access check failed; permitting the attempt, Close() reports the outcome");
+        require(!events.empty() && events.back().status.message == "probe failed",
+            "permissive error trace retains the backend status message");
+    }
+
+    bridge.setCanWrite(false);
+    require(!probe(target) && whyNot ==
+        "configured ovstorage backend does not advertise write support for this route",
+        "route capability rejection preserves its diagnostic");
+    require(bridge.writeAccessChecks().empty(), "route capability gate precedes the access probe");
+    require(bridge.writeCallCount() == 0, "resolver permission checks never call write");
+}
 
 bool containsBytes(
     const std::vector<std::uint8_t>& haystack,
@@ -117,6 +333,7 @@ void requireSingleWrite(
 
 int main(int argc, char** argv)
 {
+    checkFakeWriteAccess();
     if (argc != 2)
     {
         std::cerr << "usage: " << argv[0] << " <plugin-resource-directory>\n";
@@ -127,25 +344,29 @@ int main(int argc, char** argv)
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
 
+    const std::string sceneBase =
+        ovstorage::usd_resolver::defaultResolverOptions().remoteUriSchemes.front() +
+        "://example.com/scene/";
     auto objects = std::make_shared<ObjectMap>();
-    auto runtimeWithBridge =
-        ovstorage::usd_resolver::test_support::makeRuntimeCapturingBridge(
+    auto storageWithBridge =
+        ovstorage::usd_resolver::test_support::makeStorageCapturingBridge(
         objects, /*writable=*/true);
-    require(runtimeWithBridge.ok(), "runtime creation succeeds");
-    if (!runtimeWithBridge.ok())
+    require(storageWithBridge.ok(), "storage creation succeeds");
+    if (!storageWithBridge.ok())
     {
         return EXIT_FAILURE;
     }
-    auto& runtime = runtimeWithBridge.result;
-    FakeStorageBridge* bridge = runtimeWithBridge.bridge;
+    auto& storage = storageWithBridge.result;
+    FakeStorageBridge* bridge = storageWithBridge.bridge;
 
     PlugRegistry::GetInstance().RegisterPlugins(argv[1]);
+    checkResolverWriteAccess();
     auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(
-        runtime.runtime, "openusd-write-sdflayer-smoke");
+        storage.storage, "openusd-write-sdflayer-smoke");
     ArResolverContextBinder binder(context);
 
-    const std::string sdfLayerUrl = "https://example.com/scene/sdflayer.usda";
-    const std::string stageExportUrl = "https://example.com/scene/exported.usda";
+    const std::string sdfLayerUrl = sceneBase + "sdflayer.usda";
+    const std::string stageExportUrl = sceneBase + "exported.usda";
 
     // Case 1: SdfLayer::CreateNew on a remote URL, add a prim, Save. Reopen
     // via SdfLayer::FindOrOpen to confirm the layer round-trips.
@@ -252,7 +473,7 @@ int main(int argc, char** argv)
     // genuinely go through the resolver's read path, not OpenUSD's
     // in-memory layer object. This is the assertion the binary-round-trip
     // case exists to make.
-    const std::string usdcLayerUrl = "https://example.com/scene/binary.usdc";
+    const std::string usdcLayerUrl = sceneBase + "binary.usdc";
     {
         bridge->clearWriteRequests();
         {
@@ -344,7 +565,7 @@ int main(int argc, char** argv)
     // Case 6: Export over an existing object remains Replace. Old bytes are
     // not seeded into the producer's output and therefore disappear entirely.
     const std::string existingExportUrl =
-        "https://example.com/scene/existing-export.usda";
+        sceneBase + "existing-export.usda";
     const auto replacedMarker = bytes("OVSTORAGE_RESOLVER_REPLACED_REGION_177");
     {
         (*objects)[existingExportUrl] = bytes(
@@ -388,7 +609,7 @@ int main(int argc, char** argv)
     // close. Save must carry the stale seed ETag, report failure, and leave the
     // competing object untouched.
     const std::string conflictUrl =
-        "https://example.com/scene/conflicting-save.usdc";
+        sceneBase + "conflicting-save.usdc";
     {
         (*objects)[conflictUrl] = objects->at(usdcLayerUrl);
         const auto competingBytes =
@@ -422,6 +643,155 @@ int main(int argc, char** argv)
             "conflicting USDC SdfLayer::Save");
         require(objects->at(conflictUrl) == competingBytes,
             "failed USDC Save leaves the competing object untouched");
+    }
+
+    // Case 8: direct Ar-level proof that Update on a missing destination
+    // closes create-only. CreateNew selects Replace (see Case 4); the one
+    // producer that emits Update for a missing object is a USDC Save after
+    // the remote object disappeared, because CrateFile::StartPacking opens
+    // Update whenever the crate was loaded from an asset (Cases 10 and 11).
+    {
+        const std::string url = sceneBase + "update-missing.usda";
+        objects->erase(url);
+        bridge->clearWriteRequests();
+
+        auto resolved = ArGetResolver().ResolveForNewAsset(url);
+        require(resolved.GetPathString() == url,
+            "missing Update destination resolves to the remote URL");
+        auto asset = ArGetResolver().OpenAssetForWrite(
+            resolved, ArResolver::WriteMode::Update);
+        require(static_cast<bool>(asset),
+            "direct Update on a missing destination opens a writable asset");
+        const std::string body = "#usda 1.0\ndef Xform \"UpdateCreated\" {}\n";
+        if (asset)
+        {
+            require(asset->Write(body.data(), body.size(), 0) == body.size(),
+                "direct Update writes the complete authored layer");
+            require(asset->Close(),
+                "direct Update on a missing destination closes successfully");
+        }
+
+        requireSingleWrite(
+            *bridge,
+            url,
+            ovstorage::usd_resolver::StorageWritePrecondition::Kind::Fail,
+            "direct Update on a missing destination");
+        const auto stored = objects->find(url);
+        require(stored != objects->end(),
+            "direct Update creates the object under the remote URL");
+        if (stored != objects->end())
+        {
+            require(stored->second == bytes(body),
+                "direct Update stores exactly the authored bytes");
+        }
+
+        auto fresh = UsdStage::Open(url);
+        require(static_cast<bool>(fresh),
+            "fresh stage open after direct Update creation succeeds");
+        if (fresh)
+        {
+            require(fresh->GetPrimAtPath(SdfPath("/UpdateCreated")).IsValid(),
+                "fresh stage contains the prim authored by direct Update");
+        }
+    }
+
+    // Cases 9 to 11 run on routes that refuse or silently ignore
+    // `no_overwrite`, and on one that enforces it, each through its own
+    // storage. The route capability decides only the missing-target Update;
+    // whole-object creation through Replace never needed it (D-0014).
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+        using Behavior = FakeStorageBridge::NoOverwriteBehavior;
+        const std::pair<Behavior, const char*> routes[] = {
+            { Behavior::Enforce, "supporting" },
+            { Behavior::Refuse, "refusing" },
+            { Behavior::Ignore, "ignoring" },
+        };
+        for (const auto& [behavior, name] : routes)
+        {
+            const std::string label = std::string(name) + " route";
+            const bool capable = behavior == Behavior::Enforce;
+            auto selected = ovsr::test_support::makeStorageCapturingBridge(objects, /*writable=*/true);
+            require(selected.ok(), label + ": storage is created");
+            if (!selected.ok()) continue;
+            selected.bridge->setRouteNoOverwriteBehavior(behavior);
+            auto selectedContext = ovsr::makeOpenUsdResolverContext(
+                selected.result.storage, "openusd-write-sdflayer-" + std::string(name));
+            ArResolverContextBinder selectedBinder(selectedContext);
+
+            // Case 9: SdfLayer::CreateNew to a missing target succeeds through
+            // Replace on every route, including those without create-only.
+            const std::string createUrl = sceneBase + name + "-create-new.usda";
+            objects->erase(createUrl);
+            selected.bridge->clearWriteRequests();
+            {
+                auto layer = SdfLayer::CreateNew(createUrl);
+                require(static_cast<bool>(layer), label + ": SdfLayer::CreateNew to a missing target succeeds");
+            }
+            requireSingleWrite(
+                *selected.bridge,
+                createUrl,
+                ovsr::StorageWritePrecondition::Kind::Overwrite,
+                label + ": SdfLayer::CreateNew to a missing target");
+            require(objects->count(createUrl) == 1, label + ": CreateNew stores the new object");
+
+            // Case 10/11: a loaded USDC layer saves through Update. Delete the
+            // remote object after the load; the next Save is an Update on a
+            // missing target.
+            const std::string usdcUrl = sceneBase + name + "-deleted-after-load.usdc";
+            objects->erase(usdcUrl);
+            {
+                auto layer = SdfLayer::CreateNew(usdcUrl);
+                require(static_cast<bool>(layer), label + ": USDC CreateNew succeeds");
+                if (!layer) continue;
+                auto first = SdfPrimSpec::New(layer, "Loaded", SdfSpecifier::SdfSpecifierDef, TfToken("Xform"));
+                require(static_cast<bool>(first) && layer->Save(), label + ": initial USDC Save succeeds");
+                require(objects->count(usdcUrl) == 1, label + ": USDC object exists after the initial Save");
+
+                objects->erase(usdcUrl);
+                selected.bridge->clearWriteRequests();
+                auto second = SdfPrimSpec::New(layer, "AfterDelete", SdfSpecifier::SdfSpecifierDef, TfToken("Xform"));
+                require(static_cast<bool>(second), label + ": USDC layer accepts an edit after the remote delete");
+
+                TfErrorMark mark;
+                const bool saved = layer->Save();
+                std::vector<std::string> errors;
+                for (auto it = mark.GetBegin(); it != mark.GetEnd(); ++it)
+                {
+                    errors.push_back(it->GetCommentary());
+                }
+                mark.Clear();
+
+                if (capable)
+                {
+                    // Case 10: the capable route recreates the object create-only.
+                    require(saved, label + ": USDC Save after the remote delete succeeds");
+                    requireSingleWrite(
+                        *selected.bridge,
+                        usdcUrl,
+                        ovsr::StorageWritePrecondition::Kind::Fail,
+                        label + ": USDC Save after the remote delete");
+                    require(objects->count(usdcUrl) == 1, label + ": USDC Save recreates the deleted object");
+                }
+                else
+                {
+                    // Case 11: routes without create-only fail at open with the
+                    // shared diagnostic; nothing is written and the object
+                    // stays absent.
+                    require(!saved, label + ": USDC Save after the remote delete fails");
+                    bool named = false;
+                    for (const auto& error : errors)
+                    {
+                        named = named ||
+                            (error.find("supports_no_overwrite_write") != std::string::npos &&
+                             error.find(usdcUrl) != std::string::npos);
+                    }
+                    require(named, label + ": failed Save posts the diagnostic naming the route and capability");
+                    require(selected.bridge->writeRequests().empty(), label + ": refused Save writes nothing");
+                    require(objects->count(usdcUrl) == 0, label + ": deleted object stays absent after the refused Save");
+                }
+            }
+        }
     }
 
     std::filesystem::remove_all(root);

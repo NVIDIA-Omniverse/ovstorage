@@ -1,8 +1,11 @@
 # Integrate ovstage
 
 Start with the generic OpenUSD integration contract in
-[`integrate-openusd.md`](integrate-openusd.md), then apply these host-specific
-requirements:
+[`integrate-openusd.md`](integrate-openusd.md). A host that makes the chained
+primary type OpenUSD's primary resolver also follows the
+[primary-resolver host guide](../docs/primary-resolver-host-guide.md): its
+startup order, its choice of downstream and the context it binds around
+`ovstage_create_instance`. Then apply these host-specific requirements:
 
 - register the resolver plugin before the first `ArGetResolver()` call;
 - choose any preferred primary resolver (`ArSetPreferredResolver`) before
@@ -11,18 +14,28 @@ requirements:
 - treat a failed dispatch check as fatal at startup: when the primary resolver
   can also open a scheme, a late registration loads remote scenes through it
   with no error;
-- construct the ovstorage-backed resolver runtime before creating the ovstage
-  instance. A host that owns the process's ovstorage stack hands it over with
-  `host.hpp` (`createRuntimeForStack`, `createRuntimeForSharedStack`) and uses
-  `openusd_host.hpp` for registration, the dispatch check and the context.
-  `host.hpp` is a C++17 header, but building its `ovstorage::usd_resolver_host`
-  library from source needs the concrete bridge's C++20 compiler floor (GCC
-  13+, Clang 17+ or MSVC 19.40+); a GCC 11 builder needs the bridge's C++17
-  port first;
+- construct the ovstorage-backed resolver storage before creating the ovstage
+  instance. A host that owns the process's ovstorage stack links
+  `ovstorage::usd_resolver_openusd`, exports the stack with
+  `ovstorage_export_handle` and passes the handle to
+  `createStorageForSharedStack` from `host.hpp`. Use `openusd_host.hpp` for
+  registration, the dispatch check and the context.
 - set `ResolverOptions::resolveVerifiesExistence` to `true` because this host
   treats a nonempty `Resolve()` result as an existence signal;
+- call `setDefaultSearchPath` from `openusd_context.hpp` with the host's ordered
+  search directories (local directories and remote search roots) before
+  `ovstage_create_instance`, and again whenever they change; with remote roots,
+  also call `refreshAddressRoots` after sign-in or reconnect. The context captured at create time needs no rebuild because
+  this search path is process-wide. Serialize changes against OpenUSD work;
+  already-composed bare-name layers keep their file until re-opened (see
+  [host-supplied search path](../docs/architecture.md#host-supplied-search-path));
 - carry the captured `ArResolverContext` onto worker threads and bind it around
-  OpenUSD work;
+  OpenUSD work, or, in a host with one storage, register it with
+  `setDefaultResolverStorage(storage)` so OVStage's own threads reach it for
+  reads and writes unbound (D-0018); the explicit-scope overload and
+  `DefaultStorageScope` are deprecated and ignored, warn once per process,
+  and are scheduled for removal in 2.0.0. A bound ovstorage context still wins;
+  bind the stage's context around saves that must use its storage;
 - expose resolver, ovstorage, and provider failures through application
   diagnostics; and
 - leave renderer-side MDL and texture IO with the host's separately configured

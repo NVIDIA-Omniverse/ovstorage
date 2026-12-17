@@ -28,7 +28,7 @@ dependency.
 - **Backend**: `src/backend.rs` is the per-connection SPI dispatcher.
   Owns the staged-blocks write state machine
   (`build_block_list_xml`, `WriteContinuation` JSON encoding, the
-  deterministic 24-char block-id derivation) and the flat / HNS
+  per-upload 24-character block IDs) and the flat / HNS
   branching across `stat` / `list` / `rename` / directory ops.
 - **Avro changefeed**: `src/avro_changefeed.rs` parses Azure's
   object-container Avro records (`null` and raw-`deflate` codecs,
@@ -57,7 +57,7 @@ dependency.
     `parse_dfs_path_list_handles_directories_and_files`,
     `parse_object_info_packs_etag_size_and_user_metadata`.
   - `backend.rs`: `stage_block_sequence_emits_redirects_then_done`,
-    `block_id_is_deterministic_and_uniform_length`,
+    `staged_block_id_isolates_uploads_with_uniform_width`,
     `write_redirect_below_threshold_keeps_single_putblob`,
     `block_list_xml_round_trips_in_order`,
     `write_continuation_round_trips_through_json`,

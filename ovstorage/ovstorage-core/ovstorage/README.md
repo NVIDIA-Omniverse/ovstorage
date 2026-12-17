@@ -80,7 +80,8 @@ Wrappers expose an inner Layer and inherit delegation defaults for slots they
 do not intercept.
 
 The opt-in [`ext::LayerExt`] trait provides convenient URL-plus-options calls
-such as `read_bytes`, `read_stream`, `list_page`, and ergonomic object verbs.
+such as `read_bytes`, `read_stream`, `list_stream`, `list_collect`, and
+ergonomic object verbs.
 It is kept in its own module because several helper names intentionally overlap
 typed Layer methods; mixed call sites can select the desired trait with UFCS.
 
@@ -95,6 +96,21 @@ The process-global auth substrate owns credential persistence and refresh
 serialization shared by loaded plugins. Initialize it once, optionally with a
 specific auth directory. Connection authentication is a Layer operation and
 returns an event stream for host-driven browser/device-code UI.
+
+For in-process co-tenants sharing this substrate and its keyring namespace, use
+`Stack::builder(root).persistence_id("<component-id>")` as the per-stack
+credential hygiene unit: it separates durable keys for declaring backend kinds,
+with explicit connection values taking precedence, including `""`, which blocks
+stack-level injection. An empty stack-level value means unset.
+Eligible host connection defaults also prevent stack-level injection; see
+the [Rust guide](../../docs/public/library-rust/README.md#compose-a-stack) for
+defaults eligibility and the error on conflicting per-connection settings.
+This key separation is not a security boundary. A real trust boundary requires
+process separation. The
+[ovstorage broker](../../docs/public/plugin-storage/plugin-broker.md) provides a
+process boundary but is **not recommended for new deployments**. There is no
+recommended broker-based path for new deployments. Existing deployments can
+use the [broker operator guide](../../docs/public/broker-operator/README.md).
 
 ## Observability and errors
 

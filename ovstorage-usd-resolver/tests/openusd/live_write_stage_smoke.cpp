@@ -30,7 +30,7 @@
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/host_stack_builder.hpp"
 #include "support/stage_acceptance.hpp"
 
@@ -126,9 +126,13 @@ int main(int argc, char** argv)
     if (profile.has_value()) { connection.credentialProfile = *profile; }
     connection.requesterPays = requesterPays;
 
-    ::ovstorage::Registry registry;
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> pinnedPlugins;
     std::string buildMessage;
+    auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(buildMessage);
+    if (!registry.valid())
+    {
+        std::cerr << buildMessage << '\n';
+        return EXIT_FAILURE;
+    }
     if (!ovstorage::usd_resolver::test_support::applyAwsTestCredentials(
             connection, buildMessage))
     {
@@ -136,8 +140,8 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
     auto handle = ovstorage::usd_resolver::test_support::buildHostS3Stack(
-        registry, argv[2], { connection }, pinnedPlugins, buildMessage);
-    if (handle.get() == nullptr)
+        registry, argv[2], { connection }, buildMessage);
+    if (!handle.valid())
     {
         std::cerr << "host s3 stack build failed: " << buildMessage << '\n';
         return EXIT_FAILURE;
@@ -150,15 +154,15 @@ int main(int argc, char** argv)
         ovstorage::usd_resolver::ovStorageBridgeFactory(std::move(bridgeOptions));
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
     resolverOptions.traceSink = trace.sink();
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        std::cerr << "failed to create resolver runtime: " << runtime.status.message << '\n';
+        std::cerr << "failed to create resolver storage: " << storage.status.message << '\n';
         return EXIT_FAILURE;
     }
 
     PlugRegistry::GetInstance().RegisterPlugins(argv[1]);
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "live-write-stage-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "live-write-stage-smoke");
     PXR_NS::ArResolverContextBinder binder(context);
 
     auto& resolver = PXR_NS::ArGetResolver();

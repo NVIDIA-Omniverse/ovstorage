@@ -3,6 +3,8 @@
 
 #![cfg(windows)]
 
+mod support;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -11,22 +13,6 @@ use std::thread;
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ovstorage"))
-}
-
-fn prepare_http_plugin_dir(dir: &Path) -> PathBuf {
-    let plugin_dir = dir.join("plugins");
-    std::fs::create_dir_all(&plugin_dir).unwrap();
-    let source = binary()
-        .parent()
-        .expect("ovstorage binary has a parent directory")
-        .join("ovstorage_plugin_http.dll");
-    assert!(
-        source.exists(),
-        "http plugin artifact does not exist at {}; build ovstorage-plugin-http before this test",
-        source.display()
-    );
-    std::fs::copy(source, plugin_dir.join("ovstorage_plugin_http.dll")).unwrap();
-    plugin_dir
 }
 
 fn spawn_http_fixture() -> String {
@@ -108,7 +94,7 @@ fn http_plugin_read_and_stat_child_processes_exit_zero_after_network_io() {
     let tmp = tempfile::tempdir().unwrap();
     let root_url = spawn_http_fixture();
     let config = write_http_config(tmp.path(), &root_url);
-    let plugin_dir = prepare_http_plugin_dir(tmp.path());
+    let plugin_dir = support::plugin_dir_for(&config);
     let address = format!("{root_url}object.txt");
 
     let read = run_cli(&config, &plugin_dir, &["read", &address]);

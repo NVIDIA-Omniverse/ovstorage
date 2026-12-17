@@ -62,10 +62,12 @@ async def _run(plugin_dir: str | None) -> None:
         _print_info("stat", stat)
         print()
 
-        page = await storage.list(root.as_uri() + "/", max_results=20)
+        listing = await storage.list(root.as_uri() + "/", max_results=20)
         print("list:")
-        for item in page.items:
+        for item in listing.items:
             print(f"  {item.kind:18} {item.size or '-':>8} {item.address}")
+        if listing.truncated:
+            print("  ... listing truncated")
         print()
 
         data, info = await storage.read_bytes(address, max_bytes=1024)

@@ -652,6 +652,34 @@ async fn authz_denial_returns_403_with_reason() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `/healthz` answers 200 without credentials on a gateway whose `/v1/`
+/// routes fail closed (bearer-JWT authn rejects a request with no token), so
+/// the probe bypasses gated auth, and it stays out of the `/v1/` OpenAPI
+/// contract.
+#[tokio::test]
+async fn healthz_answers_ok_without_auth() {
+    let (jwks_url, _shutdown) = crate::test_utils::spawn_test_jwks_server(JWT_KID, JWT_SECRET);
+    let app = router(jwt_gateway(jwks_url, None).await);
+
+    // Precondition: the same router gates the API on a bearer token.
+    assert_eq!(list_status(&app, None).await, StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(AxumBody::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+    assert!(!openapi_spec().paths.paths.contains_key("/healthz"));
+}
+
 #[tokio::test]
 async fn openapi_endpoint_renders_a_document_listing_object_paths() {
     let root = unique_temp_dir();
@@ -722,6 +750,10 @@ fn openapi_yaml_is_regenerated_and_fails_on_drift() {
 
 static TEMP_DIR_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn next_temp_dir_serial() -> u64 {
     TEMP_DIR_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
@@ -733,7 +765,7 @@ fn next_temp_dir_serial() -> u64 {
 /// not guard the serial.
 fn temp_dir_named(stamp: u128, serial: u64) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "ovstorage-rest-test-{}-{stamp}-{serial}",
+        "ovstorage-rest-test-{}-{stamp}-{serial}-",
         std::process::id()
     ))
 }
@@ -745,12 +777,44 @@ fn temp_dir_named(stamp: u128, serial: u64) -> PathBuf {
 /// collision silently merges two roots a test meant to keep apart. Same
 /// helper, same reasoning, as the broker's `unique_temp_dir`, which carries
 /// the note on why three copies exist.
+///
+/// `tempfile::Builder::tempdir()` also appends a random suffix and creates the
+/// directory with `O_EXCL`, so the returned path is unique on disk on its own.
+/// The same-tick and concurrency guards therefore exercise `temp_dir_named`
+/// directly: routed through this helper they would pass on `tempfile`'s
+/// randomness even with the serial removed.
 fn unique_temp_dir() -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    temp_dir_named(stamp, next_temp_dir_serial())
+    let name = temp_dir_named(stamp, next_temp_dir_serial());
+    let dir = tempfile::Builder::new()
+        .prefix(name.file_name().unwrap())
+        .tempdir()
+        .expect("create REST test directory");
+    let path = dir.path().to_path_buf();
+    TEST_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+    path
+}
+
+#[test]
+fn test_root_is_removed_after_unwind() {
+    // The broker helper's doc says the three copies are kept identical in
+    // mechanism and in coverage; this is the REST unit-test copy of that
+    // regression guard.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("expected-panic-temp-root-cleanup".into())
+        .spawn(move || {
+            let root = unique_temp_dir();
+            std::fs::write(root.join("payload"), b"test").unwrap();
+            sender.send(root).unwrap();
+            panic!("exercise test-thread cleanup");
+        })
+        .expect("spawn cleanup-exercise thread");
+    assert!(worker.join().is_err());
+    assert!(!receiver.recv().unwrap().exists());
 }
 
 #[test]
@@ -767,6 +831,13 @@ fn same_tick_temp_dirs_differ() {
 
 #[test]
 fn concurrent_temp_dirs_are_all_distinct() {
+    // Freeze the clock so the serial is the only thing that can keep these
+    // names apart: with a shared stamp a collision can only mean
+    // `next_temp_dir_serial()` handed the same value to two threads. Names are
+    // formatted directly rather than through `unique_temp_dir()`, whose
+    // `tempfile` suffix would make the paths distinct even with the serial
+    // removed -- and minting 1024 real directories just to compare strings.
+    const FROZEN_TICK: u128 = 1_700_000_000_000_000_000;
     const THREADS: usize = 16;
     const PER_THREAD: usize = 64;
 
@@ -777,7 +848,7 @@ fn concurrent_temp_dirs_are_all_distinct() {
         for _ in 0..THREADS {
             handles.push(scope.spawn(|| {
                 (0..PER_THREAD)
-                    .map(|_| unique_temp_dir())
+                    .map(|_| temp_dir_named(FROZEN_TICK, next_temp_dir_serial()))
                     .collect::<Vec<_>>()
             }));
         }
@@ -795,6 +866,76 @@ fn concurrent_temp_dirs_are_all_distinct() {
         THREADS * PER_THREAD - distinct.len(),
         THREADS * PER_THREAD
     );
+}
+
+/// The per-process auth root is removed when the test binary exits, even though
+/// the substrate's SQLite handles are still open in the never-dropped loader
+/// `static`. The REST unit-test copy of the broker's
+/// `auth_root_is_removed_after_process_exit`.
+///
+/// Re-executes this one test in a child process so the `#[ctor::dtor]` in
+/// `test_utils` runs for real at exit. The child opens the actual process-global
+/// substrate under its auth root, then returns; the parent checks the root is
+/// gone. Removing the dtor, or its `close_auth_substrate_handles_for_test` call,
+/// leaves the root behind and fails this test (the handle release is what makes
+/// removal succeed on Windows, where an open SQLite file blocks it).
+#[test]
+fn auth_root_is_removed_after_process_exit() {
+    const CHILD_ENV: &str = "OVSTORAGE_REST_AUTH_ROOT_EXIT_TEST_CHILD";
+    const MARKER: &str = "OVSTORAGE_AUTH_ROOT_EXIT_TEST_PATH=";
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("current REST test binary"))
+                .args([
+                    "tests::auth_root_is_removed_after_process_exit",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("run isolated auth-root exit test");
+        assert!(
+            output.status.success(),
+            "child auth-root exit test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // libtest prints the child's stdout inline after `test NAME ... `, so
+        // the marker is mid-line rather than at a line start; split on it and
+        // take the path up to the next newline.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let root = stdout
+            .split(MARKER)
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .map(str::trim)
+            .expect("child prints its auth root path");
+        assert!(
+            !Path::new(root).exists(),
+            "auth root {root} survived the child's process-exit cleanup"
+        );
+        return;
+    }
+
+    // Child: open the real process-global substrate under the per-process auth
+    // root, then return so the `#[ctor::dtor]` runs at process exit.
+    let auth_root = crate::test_utils::test_auth_root();
+    ovstorage::init_auth_substrate(Some(&auth_root))
+        .expect("init auth substrate under the test auth root");
+    ovstorage::marshal::host()
+        .expect("registered host")
+        .secret_put(
+            "test",
+            &ovstorage::ConnectionId("exit-cleanup".into()),
+            "token",
+            &ovstorage::SecretBytes(b"secret".to_vec()),
+        )
+        .expect("materialize auth.sqlite via secret_put");
+    assert!(
+        auth_root.join("auth.sqlite").exists(),
+        "storing a credential opens auth.sqlite under the auth root"
+    );
+    println!("{MARKER}{}", auth_root.display());
 }
 
 async fn build_test_gateway_with_file_root(root: &Path) -> GatewayStack {
@@ -1453,6 +1594,25 @@ async fn list_recursive_with_garbage_returns_400() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"]["code"], "InvalidArgument");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn full_metadata_query_requests_the_legacy_fields() {
+    use ovstorage::InfoFields;
+
+    let expected = InfoFields::SIZE
+        | InfoFields::MTIME
+        | InfoFields::ETAG
+        | InfoFields::PERMISSIONS
+        | InfoFields::MODIFIED_BY;
+    let params = HashMap::from([("full_metadata".into(), "true".into())]);
+    assert_eq!(requested_info_fields(&params).unwrap(), expected);
+    let params = HashMap::from([("full_metadata".into(), "false".into())]);
+    assert_eq!(requested_info_fields(&params).unwrap(), InfoFields::empty());
+    assert_eq!(
+        requested_info_fields(&HashMap::new()).unwrap(),
+        InfoFields::empty()
+    );
 }
 
 #[tokio::test]

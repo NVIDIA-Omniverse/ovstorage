@@ -13,23 +13,26 @@ is intentionally narrow:
 - omniclient is not a dependency, and provider-specific Nucleus behavior can
   enter only through an explicitly configured ovstorage provider.
 
-Status: preview release. Resolver 0.1 is consumed from source and publishes
-no wheels for this release. It requires ovstorage 0.3.x,
-and qualifies the NVIDIA Kit OpenUSD 25.11 monolithic ABI. The compatibility
-matrix pins one SDK package for reproducible evidence; other OpenUSD builds are
-not release-qualified by 0.1.
+Status: preview release. Resolver 0.2 ships with ovstorage 0.5 in the EA3
+bundle and is delivered to Kit as per-platform, per-configuration binary
+Packman packages built against Kit's exact stock OpenUSD SDK packages.
+The public source build retains the pinned NVIDIA Kit OpenUSD 25.11 nopy
+monolithic SDK used by 0.1; see the compatibility matrix for that SDK's
+reproducible evidence. Other OpenUSD builds are not automatically qualified.
 
 Implemented surface:
 
-- URI resolver plugin with build-advertised schemes (default
-  `s3;http;https;hf`) and context-local narrowing;
-- scheme-agnostic concrete ovstorage bridge using host-provided `LayerHandle`
+- one registered resolver type, `OvStorageUsdPrimaryResolver`, which hosts
+  select to serve remote identifiers through live ovstorage routes;
+- host-supplied, runtime-updatable local search paths for bare asset names via
+  `setDefaultSearchPath`, preserving `PXR_AR_DEFAULT_SEARCH_PATH`;
+- scheme-agnostic concrete ovstorage bridge using host-provided `ovstorage_cxx17::Stack`
   or StackConfig plus a caller-trusted provider directory;
 - bridge-owned materialization leases and whole-object writes to routes that
   advertise write support;
 - byte-preserving OpenUSD Update with coherent ETag matching, create-on-missing,
   normalized provider targets, and package-member write rejection;
-- opt-in bounded, runtime-owned Resolve-existence verification for
+- opt-in bounded, storage-owned Resolve-existence verification for
   legacy-replacement hosts; and
 - diagnostic CLI commands `doctor`, `resolve`, `materialize`, `trace`, `put`,
   and `benchmark`.
@@ -38,10 +41,10 @@ Local files work without ovstorage. Deterministic composition coverage includes
 cross-scheme remote USDZ dependencies. Version 0.1 qualifies native S3
 read/composition against AWS S3 and gates native `hf://` on its pinned live
 smoke. Other S3-compatible endpoint profiles are ovstorage capabilities, not
-resolver-qualified platforms. The default schemes are the 0.1 provider profile,
-not a resolver backend allowlist. A URI scheme must be advertised by the build,
-enabled in the runtime and routed by the configured ovstorage stack. Transport
-and write capabilities belong to the selected provider. See the
+resolver-qualified platforms. The fixed core schemes (`s3;http;https;hf`)
+are enabled by default and can be narrowed per storage. Other schemes can be
+served when the configured stack routes the identifier. Transport and write
+capabilities belong to the selected provider. See the
 [source build guide](docs/building.md) for current USD restrictions and
 [compatibility matrix](docs/compatibility-matrix.md) for platform coverage.
 
@@ -59,9 +62,11 @@ and write capabilities belong to the selected provider. See the
 | Use the CLI | [`.agents/use-cli.md`](.agents/use-cli.md) |
 | Embed the resolver in OpenUSD clients | [`.agents/integrate-openusd.md`](.agents/integrate-openusd.md) |
 | Integrate the resolver into ovstage | [`.agents/integrate-ovstage.md`](.agents/integrate-ovstage.md) |
+| Make the resolver OpenUSD's primary resolver in a host | [`docs/primary-resolver-host-guide.md`](docs/primary-resolver-host-guide.md) |
 | Install or consume the native SDK | [`docs/native-package.md`](docs/native-package.md) |
 | Build or validate the optional Python package | [`docs/python-wheels.md`](docs/python-wheels.md) |
 | Verify a source build or local install | [`.agents/release.md`](.agents/release.md) |
+| Qualify a change that needs unreleased ovstorage API | [`.agents/ovstorage-prerelease.md`](.agents/ovstorage-prerelease.md) |
 | Triage failures | [`.agents/triage.md`](.agents/triage.md) |
 | Review release-blocking decisions | [`docs/decisions/README.md`](docs/decisions/README.md) |
 
@@ -87,10 +92,12 @@ ctest --test-dir build --output-on-failure
 ```
 
 Optional real ovstorage bridge check (ovstorage SDK required, compiler
-floor GCC 13+ / Clang 17+ / MSVC 19.40+):
+floor GCC 11+ / Clang 17+ / MSVC 19.38+):
 
-Those are configure-time acceptance floors. Resolver 0.1 full-stack release
-evidence uses GCC 13 on Ubuntu 22.04 Linux x86_64.
+Every resolver translation unit uses C++17; the concrete bridge uses the
+header-only `ovstorage_cxx17.hpp` wrapper. Those are configure-time acceptance
+floors, with GCC 11.4 and GCC 13 exercised against the 0.4.0 development drop.
+Resolver 0.1 full-stack release evidence uses GCC 13 on Ubuntu 22.04 Linux x86_64.
 
 ```bash
 CXX=g++-13 CC=gcc-13 cmake -S . -B build-ovstorage \
@@ -102,7 +109,7 @@ ctest --test-dir build-ovstorage --output-on-failure
 
 This exercises the concrete ovstorage bridge and StackConfig path against the
 built-in `file` backend end-to-end. If the detected SDK layout also contains a
-provider-plugin directory and the build advertises `http`, it runs the HTTP CLI
+provider-plugin directory, it runs the HTTP CLI
 doctor routed/unrouted smoke.
 See
 [`docs/local-verification.md`](docs/local-verification.md) for the recognized
@@ -153,8 +160,8 @@ ovstorage-backed resolver.
   resolver.
 - Describe `s3;http;https;hf` as the default provider profile, not the complete
   set of backends the scheme-agnostic bridge can use.
-- Describe additional schemes through registration, runtime enablement and
-  ovstorage routing. Do not turn default provider choices into intrinsic
+- Describe additional schemes through primary selection and live ovstorage
+  routes. Do not turn default provider choices into intrinsic
   resolver transport limitations or claim untested integrations are qualified.
 - Treat OpenUSD flavor compatibility as a binary compatibility requirement,
   not a generic source-level assumption.

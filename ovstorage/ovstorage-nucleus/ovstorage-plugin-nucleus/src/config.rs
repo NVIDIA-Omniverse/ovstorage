@@ -3,16 +3,82 @@
 
 use std::collections::HashMap;
 
+use ovstorage_plugin::fallback::{SIGNED_IN_FALLBACK_KEY, is_signed_in_fallback_key};
 use ovstorage_plugin::{
     ConfigField, ConfigFieldKind, ConfigValue, ConnectionId, ConnectionRequest, CredentialField,
-    CredentialMethod, Error, ErrorCode, Result, Url, address,
+    CredentialMethod, Error, ErrorCode, LayerConfig, Result, Url, address,
 };
 
 use crate::address::{NUCLEUS_KIND, NUCLEUS_SCHEME, canonical_server_from_root};
 
+pub(crate) const FALLBACK_MAX_SESSIONS_KEY: &str = "signed_in_fallback_max_sessions";
+pub(crate) const FALLBACK_MINTS_PER_MINUTE_KEY: &str = "signed_in_fallback_mints_per_minute";
+pub(crate) const FALLBACK_TUNABLE_KEYS: [&str; 2] =
+    [FALLBACK_MAX_SESSIONS_KEY, FALLBACK_MINTS_PER_MINUTE_KEY];
+pub(crate) const DEFAULT_FALLBACK_MAX_SESSIONS: usize = 64;
+pub(crate) const DEFAULT_FALLBACK_MINTS_PER_MINUTE: u32 = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SignedInFallbackPolicy {
+    pub max_sessions: usize,
+    pub mints_per_minute: u32,
+}
+
+impl Default for SignedInFallbackPolicy {
+    fn default() -> Self {
+        Self {
+            max_sessions: DEFAULT_FALLBACK_MAX_SESSIONS,
+            mints_per_minute: DEFAULT_FALLBACK_MINTS_PER_MINUTE,
+        }
+    }
+}
+
+/// Read the session limits independently of the signed-in scheme grant.
+pub(crate) fn parse_signed_in_fallback_policy(
+    policy: &LayerConfig,
+    layer_name: &str,
+) -> Result<SignedInFallbackPolicy> {
+    if let Some(key) = policy.keys().find(|key| {
+        is_signed_in_fallback_key(key)
+            && key.as_str() != SIGNED_IN_FALLBACK_KEY
+            && !FALLBACK_TUNABLE_KEYS.contains(&key.as_str())
+    }) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "unknown fallback key `{key}` on layer `{layer_name}`; accepted keys are {SIGNED_IN_FALLBACK_KEY}, {}",
+                FALLBACK_TUNABLE_KEYS.join(", ")
+            ),
+        ));
+    }
+    let bounded = |key: &str, max: i64, default: i64| match policy.get(key) {
+        None => Ok(default),
+        Some(ConfigValue::Int(value)) if (1..=max).contains(value) => Ok(*value),
+        Some(_) => Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("`{key}` on layer `{layer_name}` must be an integer in 1..={max}"),
+        )),
+    };
+    let defaults = SignedInFallbackPolicy::default();
+    Ok(SignedInFallbackPolicy {
+        max_sessions: bounded(
+            FALLBACK_MAX_SESSIONS_KEY,
+            100_000,
+            defaults.max_sessions as i64,
+        )? as usize,
+        mints_per_minute: bounded(
+            FALLBACK_MINTS_PER_MINUTE_KEY,
+            1_000_000,
+            i64::from(defaults.mints_per_minute),
+        )? as u32,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NucleusConfig {
     pub server: String,
+    /// Set only when the layer mints a hidden session for an unconfigured host.
+    pub signed_in_fallback: bool,
     /// Optional SOWS discovery override.
     #[allow(dead_code)]
     pub endpoint: Option<String>,
@@ -23,6 +89,10 @@ pub(crate) struct NucleusConfig {
     pub stable_id: ConnectionId,
     /// When false, LFT redirects are disabled even if the server advertises an LFT endpoint.
     pub use_lft: bool,
+    /// Stack-wide product token (`name/version`) the host forwarded, or `None`
+    /// when no product identity was declared. Prepended to the plugin's own
+    /// library identity in [`NucleusConfig::client_identity`].
+    pub product_identity: Option<String>,
 }
 
 impl NucleusConfig {
@@ -42,7 +112,8 @@ impl NucleusConfig {
         // the prefix needs it: a `server` that is not addressable must fail
         // with the root's own diagnostic rather than as an unaddressable
         // `prefix`.
-        let root = address::parse(&format!("{NUCLEUS_SCHEME}://{server}/"))?;
+        let root =
+            address::ConfigAddress::scope(&format!("{NUCLEUS_SCHEME}://{server}/"))?.into_url();
         let prefix = optional_config_string(&request.config, "prefix")?
             .map(|value| normalize_prefix(&root, &value))
             .transpose()?
@@ -63,12 +134,27 @@ impl NucleusConfig {
         }
         Ok(Self {
             server: canonical_server_from_root(&root)?,
+            signed_in_fallback: false,
             endpoint,
             prefix,
             root,
             stable_id: ovstorage_plugin::connection::identity::conn_id_from_request(request),
             use_lft,
+            product_identity: ovstorage_plugin::product_identity::product_token(&request.config),
         })
+    }
+
+    /// The client-identification string Nucleus sees on `Credentials.auth` and
+    /// `Connection.authorize_token`: the stack-wide product token, when one was
+    /// declared, ahead of this plugin's own library identity. Server-side logs
+    /// and access policies key on this token, so a host that declares a product
+    /// identity is attributable to it rather than only to the plugin.
+    pub fn client_identity(&self) -> String {
+        let library = concat!("ovstorage-plugin-nucleus/", env!("CARGO_PKG_VERSION"));
+        match &self.product_identity {
+            Some(product) => format!("{product} {library}"),
+            None => library.to_string(),
+        }
     }
 }
 
@@ -163,6 +249,17 @@ pub(crate) fn nucleus_config_schema() -> Vec<ConfigField> {
 pub(crate) fn nucleus_credential_methods() -> Vec<CredentialMethod> {
     vec![
         CredentialMethod {
+            key: "access_token".into(),
+            display_name: "Nucleus access token".into(),
+            fields: vec!["access_token".into()],
+            help: Some(
+                "Already-issued Nucleus access token; passed directly to ConnLib authorization \
+                 without a SOWS credential exchange."
+                    .into(),
+            ),
+            advanced: false,
+        },
+        CredentialMethod {
             key: "sso".into(),
             display_name: "Single sign-on (browser)".into(),
             fields: Vec::new(),
@@ -192,6 +289,16 @@ pub(crate) fn nucleus_credential_methods() -> Vec<CredentialMethod> {
 
 pub(crate) fn nucleus_credential_schema() -> Vec<CredentialField> {
     vec![
+        CredentialField {
+            key: "access_token".into(),
+            display_name: "Nucleus access token".into(),
+            default: None,
+            help: Some(
+                "Already-issued Nucleus access token passed directly to ConnLib authorization."
+                    .into(),
+            ),
+            advanced: false,
+        },
         CredentialField {
             key: "username".into(),
             display_name: "Username".into(),
@@ -336,12 +443,14 @@ fn normalize_prefix(root: &Url, prefix: &str) -> Result<String> {
         "/{}",
         address::encode_canonical_path(root, normalized.trim_start_matches('/').as_bytes())
     ));
-    let spelled = address::parse(spelled.as_str()).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidArgument,
-            format!("prefix is not addressable: {}", error.message()),
-        )
-    })?;
+    let spelled = address::ConfigAddress::scope(spelled.as_str())
+        .map(address::ConfigAddress::into_url)
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!("prefix is not addressable: {}", error.message()),
+            )
+        })?;
     let resolved = format!("/{}", address::key_utf8(&spelled)?);
     if resolved != normalized {
         return Err(Error::new(
@@ -353,6 +462,74 @@ fn normalize_prefix(root: &Url, prefix: &str) -> Result<String> {
         ));
     }
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod fallback_policy_tests {
+    use super::*;
+
+    #[test]
+    fn empty_policy_uses_defaults() {
+        assert_eq!(
+            parse_signed_in_fallback_policy(&LayerConfig::new(), "nucleus").unwrap(),
+            SignedInFallbackPolicy {
+                max_sessions: 64,
+                mints_per_minute: 120,
+            }
+        );
+    }
+
+    #[test]
+    fn both_limits_accept_their_inclusive_bounds_alongside_the_grant() {
+        for (sessions, mints) in [(1, 1_000_000), (100_000, 1)] {
+            let policy = LayerConfig::from([
+                (FALLBACK_MAX_SESSIONS_KEY.into(), ConfigValue::Int(sessions)),
+                (
+                    FALLBACK_MINTS_PER_MINUTE_KEY.into(),
+                    ConfigValue::Int(mints),
+                ),
+                (
+                    SIGNED_IN_FALLBACK_KEY.into(),
+                    ConfigValue::Toml(r#"signed_in_fallback = ["omniverse"]"#.into()),
+                ),
+            ]);
+            let parsed = parse_signed_in_fallback_policy(&policy, "nucleus").unwrap();
+            assert_eq!(parsed.max_sessions, sessions as usize);
+            assert_eq!(parsed.mints_per_minute, mints as u32);
+        }
+    }
+
+    #[test]
+    fn invalid_limits_name_the_key_and_layer() {
+        for (key, max) in [
+            (FALLBACK_MAX_SESSIONS_KEY, 100_000),
+            (FALLBACK_MINTS_PER_MINUTE_KEY, 1_000_000),
+        ] {
+            for value in [
+                ConfigValue::Int(0),
+                ConfigValue::Int(max + 1),
+                ConfigValue::String("5".into()),
+            ] {
+                let policy = LayerConfig::from([(key.into(), value)]);
+                let err = parse_signed_in_fallback_policy(&policy, "test-layer").unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidArgument);
+                assert!(err.message().contains(key));
+                assert!(err.message().contains("test-layer"));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_fallback_key_names_the_accepted_keys() {
+        let typo = "signed_in_fallback_max_backends";
+        let policy = LayerConfig::from([(typo.into(), ConfigValue::Int(10))]);
+        let err = parse_signed_in_fallback_policy(&policy, "nucleus").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains(typo));
+        for key in FALLBACK_TUNABLE_KEYS {
+            assert!(err.message().contains(key));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +584,81 @@ mod prefix_tests {
         }
     }
 
+    #[test]
+    fn connection_ingress_validates_the_interpolated_root() {
+        let mut request = ConnectionRequest {
+            backend_kind: NUCLEUS_KIND.into(),
+            config: HashMap::new(),
+            credentials: Default::default(),
+            persist: false,
+            display_name: None,
+        };
+        for server in ["reader:secret@prod", "prod:\\team", "pro\td"] {
+            request
+                .config
+                .insert("server".into(), ConfigValue::String(server.into()));
+            let error = NucleusConfig::from_request(&request).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+            assert!(!error.message().contains("secret"));
+        }
+        request
+            .config
+            .insert("server".into(), ConfigValue::String("PROD:8443".into()));
+        request
+            .config
+            .insert("prefix".into(), ConfigValue::String("/docs?#".into()));
+        let config = NucleusConfig::from_request(&request).unwrap();
+        assert_eq!(config.root.as_str(), "omniverse://prod:8443/");
+        assert_eq!(config.prefix, "/docs?#");
+    }
+
+    /// The stack-wide product identity the host forwards under
+    /// `ovstorage_product_name` / `ovstorage_product_version` reaches the
+    /// client-identification string Nucleus sees: `client_id` on
+    /// `Credentials.auth` and `user_agent` on `Connection.authorize_token`
+    /// both pass `NucleusConfig::client_identity`, so what it renders is what
+    /// the server logs and access policies key on.
+    #[test]
+    fn forwarded_product_identity_leads_the_client_identity() {
+        let mut request = ConnectionRequest {
+            backend_kind: NUCLEUS_KIND.into(),
+            config: HashMap::new(),
+            credentials: Default::default(),
+            persist: false,
+            display_name: None,
+        };
+        request
+            .config
+            .insert("server".into(), ConfigValue::String("prod".into()));
+
+        // No product identity declared: the plugin's own library identity
+        // stands alone, exactly as before this option existed.
+        let bare = NucleusConfig::from_request(&request).unwrap();
+        assert_eq!(bare.product_identity, None);
+        assert_eq!(
+            bare.client_identity(),
+            concat!("ovstorage-plugin-nucleus/", env!("CARGO_PKG_VERSION"))
+        );
+
+        request.config.insert(
+            ovstorage_plugin::product_identity::PRODUCT_NAME_KEY.into(),
+            ConfigValue::String("AcmeApp".into()),
+        );
+        request.config.insert(
+            ovstorage_plugin::product_identity::PRODUCT_VERSION_KEY.into(),
+            ConfigValue::String("4.2".into()),
+        );
+        let identified = NucleusConfig::from_request(&request).unwrap();
+        assert_eq!(identified.product_identity.as_deref(), Some("AcmeApp/4.2"));
+        assert_eq!(
+            identified.client_identity(),
+            concat!(
+                "AcmeApp/4.2 ovstorage-plugin-nucleus/",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
     /// An accepted `prefix` ROUTES, which is the property the refusal exists to
     /// guarantee and is not the same as loading.
     ///
@@ -418,7 +670,7 @@ mod prefix_tests {
     /// answers `NoRoute` for its whole scope, which is what this pins shut.
     #[test]
     fn every_accepted_prefix_is_one_a_request_can_be_under() {
-        let root = address::parse("omniverse://srv/").unwrap();
+        let root = address::parse("omniverse://srv.invalid/").unwrap();
         for spelling in [
             "/Projects",
             "/Projects/",
@@ -431,7 +683,7 @@ mod prefix_tests {
             // A bare path is not a URL, so these are ordinary bytes in a folder
             // name rather than delimiters. `encode_canonical_path` escapes both,
             // so the folder stays configurable and the request that reaches it
-            // is `omniverse://srv/my%3Fdocs/f.usd`.
+            // is `omniverse://srv.invalid/my%3Fdocs/f.usd`.
             "/my?docs",
             "/my#docs",
             "/a-b_c.d",
@@ -471,7 +723,7 @@ mod prefix_tests {
     /// message names the scope it resolves to rather than the one written.
     #[test]
     fn a_prefix_the_pipeline_moves_is_refused_with_its_resolved_scope() {
-        let root = address::parse("omniverse://srv/").unwrap();
+        let root = address::parse("omniverse://srv.invalid/").unwrap();
         for (spelling, resolved) in [
             ("/team//docs", "/team/docs"),
             ("/team/../docs", "/docs"),

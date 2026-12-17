@@ -31,7 +31,7 @@ def _http_plugin() -> str:
     plugin_dir = conftest._PLUGIN_DIR
     if plugin_dir is None:
         pytest.skip("no staged plugin dir; run make build-test-plugins")
-    path = pathlib.Path(plugin_dir) / "libovstorage_plugin_http.so"
+    path = pathlib.Path(plugin_dir) / conftest.shared_library_name("ovstorage_plugin_http")
     if not path.is_file():
         pytest.skip(f"{path} not built; run make build-test-plugins")
     return str(path)

@@ -20,8 +20,9 @@ PyO3 + `pyo3-async-runtimes`: `Stack.build()` produces a `LayerBase`
 whose operational methods return coroutines. Cancellation
 flows through the asyncio `CancelledError` plumbing: cancelling the asyncio
 task propagates cancellation into the underlying tokio future.
-`watch_directory` returns an async change-event iterator; bounded
-`read_bytes` and `materialize` cover in-memory and local-path reads.
+`watch_directory` returns an async change-event iterator; `read_stream`
+returns `(AsyncReadStream, Info)` for chunked reads. Bounded `read_bytes` and
+`materialize` cover in-memory and local-path reads.
 
 Declaration-form Python `LayerBase` subclasses can also be embedded as nodes
 in a Rust-composed stack. See the
@@ -42,7 +43,11 @@ requires `maturin>=1.7`) and `license-files = ["LICENSE"]` so the
 wheel metadata and the wheel itself carry the project license. It also
 declares `readme = { file = "PYPI_README.md", content-type =
 "text/markdown" }` so PyPI renders a package-specific public overview
-instead of this internal crate README. The deprecated
+instead of this internal crate README. Its `description`, `keywords`,
+`classifiers` and `[project.urls]` are what PyPI search and the package page
+show, so they name the schemes and storage services the wheel's plugins serve;
+keep them, and the operating-system and Python-version classifiers, in step
+with what the release publishes. The deprecated
 `License :: OSI Approved :: Apache Software License` classifier is
 intentionally omitted — PEP 639 supersedes the classifier when an SPDX
 expression is declared. The repo-root `LICENSE` and
@@ -81,6 +86,27 @@ that channel without blocking the asyncio loop. The wrapper owns a
 `CancellationToken`; cancelling a pending pull abandons only that cancel-safe
 receive, while a later pull can consume the event. Calling `aclose()` or
 dropping the wrapper signals the producer and underlying layer stream to stop.
+
+`LayerBase.watch_connections()` and `LayerBase.watch_address_roots()` return
+coroutines resolving to `AsyncConnectionSnapshotStream` and
+`AsyncAddressRootSnapshotStream`, respectively. Their shared
+`spawn_snapshot_stream_producer` uses a tokio task to consume native async
+updates through a bounded channel. It publishes the initial snapshot first,
+then applies each native change and publishes a complete `list[Connection]`
+or `list[AddressRoot]`. Without a native update stream, iteration ends after
+the initial snapshot. Both classes share the `AsyncChangeEventStream`
+teardown contract: a per-pull token cancels only the pending receive, while
+idempotent `aclose()` or wrapper drop cancels the shared lifetime token,
+stops the producer, and releases the native subscription. The first stream
+error is terminal.
+
+Each watch makes one native list call, plus one per resync recovery. An empty
+`RootInfoChange::Updated` requests a fresh root snapshot. Connection upserts
+match `(owning_target, id)`; a bare `ConnectionChange::Removed { id }` requests
+recovery when several retained rows share that ID. Recovery calls the same
+native list method with the watch lifetime token, retains the old subscription
+until the replacement snapshot and subscription arrive, and publishes the
+replacement snapshot before consuming its updates.
 
 ### Auth substrate
 

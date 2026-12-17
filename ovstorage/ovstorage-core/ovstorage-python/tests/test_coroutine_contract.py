@@ -123,12 +123,15 @@ async def test_address_parse_errors_raise_at_call_time(
 _STACK_METHODS = (
     "stat",
     "read_bytes",
+    "read_stream",
     "write",
     "list",
     "list_connections",
     "list_address_roots",
     "materialize",
     "watch_directory",
+    "watch_address_roots",
+    "watch_connections",
 )
 
 
@@ -140,10 +143,13 @@ async def test_create_task_accepts_stack_methods(
     calls = {
         "stat": lambda: stack.stat(address),
         "read_bytes": lambda: stack.read_bytes(address),
+        "read_stream": lambda: stack.read_stream(address),
         "write": lambda: stack.write(address, _PAYLOAD),
         "list": lambda: stack.list(prefix),
         "list_connections": stack.list_connections,
         "list_address_roots": stack.list_address_roots,
+        "watch_address_roots": stack.watch_address_roots,
+        "watch_connections": stack.watch_connections,
         "materialize": lambda: stack.materialize(address),
         "watch_directory": lambda: stack.watch_directory(
             prefix, poll_interval_seconds=0.05
@@ -152,12 +158,14 @@ async def test_create_task_accepts_stack_methods(
 
     result = await _settle(calls[method](), f"running {method} as a task")
 
-    # Both handle-returning methods own a resource; release it deterministically
+    # Handle-returning methods own a resource; release it deterministically
     # so it cannot leak into a later test's quiescence assertion.
     if method == "materialize":
         result.close()  # synchronous by contract — see the close() test below
-    elif method == "watch_directory":
+    elif method in ("watch_directory", "watch_address_roots", "watch_connections"):
         await result.aclose()
+    elif method == "read_stream":
+        await result[0].aclose()
 
 
 async def test_create_task_accepts_stack_build(tmp_path: pathlib.Path) -> None:

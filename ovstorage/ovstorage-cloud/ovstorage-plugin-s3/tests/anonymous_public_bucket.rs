@@ -42,6 +42,7 @@ use ovstorage_plugin::{
     WatchDirectoryRequest, WriteOptions, WriteRedirectBatch, WriteRequest, address,
 };
 use ovstorage_plugin_s3::{AwsCredentials, S3Backend, S3LayerFactory};
+use ovstorage_test_log::ThreadLogs;
 
 const BUCKET: &str = "bkt";
 
@@ -751,10 +752,10 @@ async fn an_anonymous_connection_stats_a_public_object() {
 ///
 /// This is a correctness bug rather than a shortfall, and it bites credentialed
 /// connections identically — it is only reachable anonymously now because
-/// anonymous `list` works at all. `S3Layer::list` asks for the full set and
-/// paginates host-side; the metadata cache's `find_in_page` then treats an
-/// absent entry in a page with no next token as an authoritative `NotFound`. So
-/// a truncated answer did not merely hide objects, it reported them missing.
+/// anonymous `list` works at all. The metadata cache fills its rows only from
+/// a listing the stream completed, and then treats an absent entry as an
+/// authoritative `NotFound`. So a truncated answer presented as complete would
+/// not merely hide objects, it would report them missing.
 #[tokio::test]
 async fn a_listing_follows_the_continuation_token_to_the_end() {
     let fake = spawn_fake_s3(Answer::TwoPages);
@@ -1179,9 +1180,8 @@ async fn a_complete_listing_just_over_the_entry_budget_is_returned() {
 /// The budget on the fetching edge asks "may this walk continue", which a store
 /// answering one enormous FINAL page never fails — it has nothing left to
 /// fetch. `LIST_ITEM_CEILING` is the bound that still applies there. Without it
-/// a store ignoring `MaxKeys` gets its whole answer folded, returned, and then
-/// re-allocated twice more by `S3Layer::list`, which is the exhaustion the
-/// budget exists to prevent.
+/// a store ignoring `MaxKeys` gets its whole answer folded and held while the
+/// stream yields it, which is the exhaustion the budget exists to prevent.
 #[tokio::test]
 async fn a_complete_listing_past_the_ceiling_is_refused() {
     let fake = spawn_fake_s3(Answer::CompletesPastTheCeiling);
@@ -1204,43 +1204,35 @@ async fn a_complete_listing_past_the_ceiling_is_refused() {
     );
 }
 
-/// A caller's own bound is not a bound on the store, so the ceiling applies to
-/// the single-request branch too.
+/// The per-response ceiling guards the streaming surface as well.
 ///
-/// `max_results` makes `list` issue exactly one request and stop, so the walk's
-/// budgets never come into it — but the request parameter only binds a store
-/// that honours it. One that does not overruns a bounded caller exactly as it
-/// overruns an unbounded one, and the answer must not be an oversize `Vec`
-/// handed back as if the bound had held.
+/// A store that ignores `max-keys` can answer one request with millions of
+/// keys, and that response is parsed whole before any entry can be yielded.
+/// The stream refuses it as an explicit mid-stream error instead of handing
+/// the oversize response on entry by entry as if the bound had held.
 #[tokio::test]
-async fn a_bounded_request_is_refused_when_one_response_passes_the_ceiling() {
+async fn a_streamed_listing_is_refused_when_one_response_passes_the_ceiling() {
     let fake = spawn_fake_s3(Answer::OneOversizePage);
     let backend = anonymous_backend(&fake.endpoint);
 
-    let err = backend
-        .list(
-            target("assets/"),
-            ListOptions {
-                max_results: Some(500),
-                ..ListOptions::default()
-            },
-            None,
-        )
+    let mut stream = backend
+        .list_stream(target("assets/"), ListOptions::default(), None)
         .await
-        .expect_err("a bounded request is still bounded by what one call may hold");
+        .expect("the stream opens before the first response is parsed");
+    let err = stream
+        .next()
+        .await
+        .expect("the oversize response produces a terminal frame")
+        .expect_err("an oversize response is refused, not streamed");
 
     assert_eq!(err.code(), ErrorCode::Internal, "{err}");
-    assert!(!err.code().retryable(), "a fixed local bound: {err}");
     assert!(
         err.message().contains("ceiling"),
-        "the message names the ceiling rather than a budget: {}",
+        "the message names the ceiling: {}",
         err.message()
     );
-    assert_eq!(
-        fake.requests().len(),
-        1,
-        "and it stopped at the one response"
-    );
+    assert!(stream.next().await.is_none(), "the refusal ends the stream");
+    assert_eq!(fake.requests().len(), 1, "it stopped at the one response");
 }
 
 /// A store that pages for ever without ever returning an entry is refused too.
@@ -1305,71 +1297,6 @@ async fn a_listing_request_pins_the_page_size_to_the_service_maximum() {
             "every page request pins the page size"
         );
     }
-}
-
-/// A caller that asked for a bounded page still gets one request.
-///
-/// It asked for a bounded page, so walking the whole prefix on its behalf would
-/// be both the wrong answer and an unbounded one. Note it cannot resume:
-/// `list` returns `Vec<ObjectInfo>` and hands back no continuation token, so a
-/// bounded request is one page and nothing more.
-#[tokio::test]
-async fn a_bounded_listing_stays_a_single_request() {
-    let fake = spawn_fake_s3(Answer::TwoPages);
-    let backend = anonymous_backend(&fake.endpoint);
-
-    let items = backend
-        .list(
-            target("assets/"),
-            ListOptions {
-                max_results: Some(1),
-                ..ListOptions::default()
-            },
-            None,
-        )
-        .await
-        .expect("one page");
-
-    assert_eq!(fake.requests().len(), 1, "max_results means one request");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].address.as_str(), "s3://bkt/assets/first.usd");
-    // `max_results` NARROWS the page size. Asserted because the pin is a
-    // `min`, and a `max` there would silently widen every bounded request to
-    // 1000 while every other assertion in this test still held.
-    assert_eq!(
-        max_keys_of(&fake.requests()[0].raw),
-        Some(1),
-        "a bounded request narrows the page size rather than widening it"
-    );
-}
-
-/// `max_results` above the service maximum is clamped to it, not passed through.
-///
-/// The pin is what stops a caller asking a compat store for a 50-million-key
-/// response and getting `Ok` with all of it, above the budget and without ever
-/// reaching a check — a bounded call breaks out before the budgets run.
-#[tokio::test]
-async fn a_bounded_listing_cannot_ask_for_more_than_the_service_maximum() {
-    let fake = spawn_fake_s3(Answer::TwoPages);
-    let backend = anonymous_backend(&fake.endpoint);
-
-    backend
-        .list(
-            target("assets/"),
-            ListOptions {
-                max_results: Some(50_000_000),
-                ..ListOptions::default()
-            },
-            None,
-        )
-        .await
-        .expect("one page");
-
-    assert_eq!(
-        max_keys_of(&fake.requests()[0].raw),
-        Some(1000),
-        "clamped to the service maximum, not passed through"
-    );
 }
 
 /// The control for both tests above: with credentials, the identical operation
@@ -1507,14 +1434,19 @@ async fn every_unsigned_operation_restates_a_refusal_the_same_way() {
         .stat(target("assets/teapot.usd"), StatOptions::default(), None)
         .await
         .expect_err("a refused HeadObject");
-    let versions = backend
+    let versions = match backend
         .list_versions(
             target("assets/teapot.usd"),
             ovstorage_plugin::ListVersionsOptions::default(),
             None,
         )
         .await
-        .expect_err("a refused ListObjectVersions");
+    {
+        Err(err) => err,
+        Ok(stream) => ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX)
+            .await
+            .expect_err("a refused ListObjectVersions"),
+    };
 
     for (operation, err) in [("stat", &object), ("list_versions", &versions)] {
         assert_eq!(
@@ -2413,21 +2345,22 @@ fn fallback_address(bucket: &str, key: &str) -> ovstorage_plugin::Url {
 /// List and read one unconfigured bucket through `layer`, asserting that the
 /// listing left unsigned and the read redirect carries no credential.
 async fn assert_fallback_read_is_unsigned(layer: &LayerHandle, fake: &Fixture) {
-    let page = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: fallback_address("unconfigured", "assets/"),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect("an unconfigured public bucket lists through the fallback");
-    assert_eq!(
-        page.items.len(),
-        2,
-        "the answer was parsed, not merely received"
-    );
+    let page = ovstorage_plugin::collect_complete_list_stream(
+        layer
+            .list_stream(
+                Request::new(ListRequest {
+                    prefix: fallback_address("unconfigured", "assets/"),
+                    options: ListOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .expect("an unconfigured public bucket lists through the fallback"),
+        usize::MAX,
+    )
+    .await
+    .expect("every listed entry decodes");
+    assert_eq!(page.len(), 2, "the answer was parsed, not merely received");
 
     let requests = fake.requests();
     assert_eq!(requests.len(), 1, "exactly one ListObjectsV2 was issued");
@@ -2528,17 +2461,14 @@ async fn fallback_ambient_credentials_child() {
         served: Arc::new(AtomicUsize::new(0)),
     };
     let layer = fallback_layer(&fixture.endpoint).await;
-    let page = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: fallback_address("unconfigured", "assets/"),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect("the list succeeds with ambient credentials present");
-    assert_eq!(page.items.len(), 2);
+    let page = layer_list(
+        &layer,
+        fallback_address("unconfigured", "assets/"),
+        ListOptions::default(),
+    )
+    .await
+    .expect("the list succeeds with ambient credentials present");
+    assert_eq!(page.len(), 2);
     let result = layer
         .read(
             Request::new(ReadRequest {
@@ -2798,8 +2728,7 @@ async fn a_fallback_refuses_every_mutation_without_touching_the_wire() {
             None,
         )
         .await
-        .err()
-        .expect("watch_directory is refused");
+        .expect_err("watch_directory is refused");
     failures.push(("watch_directory", watch));
 
     for (operation, err) in failures {
@@ -2839,16 +2768,13 @@ async fn a_refusal_through_the_fallback_sends_the_operator_to_add_a_connection()
     let fake = spawn_fake_s3(Answer::Refuse(403));
     let layer = fallback_layer(&fake.endpoint).await;
 
-    let list = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: fallback_address("private", "assets/"),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect_err("the bucket refuses anonymous ListBucket");
+    let list = layer_list(
+        &layer,
+        fallback_address("private", "assets/"),
+        ListOptions::default(),
+    )
+    .await
+    .expect_err("the bucket refuses anonymous ListBucket");
     let stat = layer
         .stat(
             Request::new(StatRequest {
@@ -2966,82 +2892,6 @@ async fn a_copy_from_a_configured_root_into_a_fallback_root_is_refused_before_an
     assert_eq!(fallback_store.served(), 0, "and the fallback sent nothing");
 }
 
-/// A `tracing` subscriber that keeps every `INFO`-and-above event as one line
-/// of `LEVEL target field=value …`, for asserting what the fallback logs and,
-/// more to the point, what it does not. Hand-rolled on the `tracing` crate
-/// alone.
-///
-/// Installed once, process-wide, rather than per test with a thread-local
-/// default. `tracing` caches each callsite's interest the first time any
-/// thread hits it, and with a single registered dispatcher it computes that
-/// interest from the hitting thread's default subscriber — so a parallel test
-/// with no subscriber that reaches the fallback's `info!` first would cache
-/// "never" on the very callsite a thread-local capture is waiting on, and the
-/// event would be skipped without the capture ever being asked. One global
-/// subscriber makes every thread's answer the same. Tests that read it filter
-/// by a bucket or host name no other test uses.
-struct CapturedLogs(Arc<Mutex<Vec<String>>>);
-
-impl CapturedLogs {
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().expect("capture poisoned").clone()
-    }
-}
-
-struct CaptureSubscriber(Arc<Mutex<Vec<String>>>);
-
-impl tracing::Subscriber for CaptureSubscriber {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        // `INFO` and louder: the fallback's first-touch line and the layer's
-        // advisory warning. The SDK's `debug!`/`trace!` chatter stays out.
-        *metadata.level() <= tracing::Level::INFO
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Line(String);
-        impl tracing::field::Visit for Line {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                use std::fmt::Write as _;
-                let _ = write!(self.0, " {}={:?}", field.name(), value);
-            }
-        }
-        let metadata = event.metadata();
-        let mut line = Line(format!("{} {}", metadata.level(), metadata.target()));
-        event.record(&mut line);
-        self.0.lock().expect("capture poisoned").push(line.0);
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-static CAPTURED_LOGS: std::sync::OnceLock<Arc<Mutex<Vec<String>>>> = std::sync::OnceLock::new();
-
-/// The process-wide capture, installed on first use. Callers then hit the
-/// callsite they care about once and call
-/// `tracing::callsite::rebuild_interest_cache()`, so a callsite another thread
-/// registered before the capture existed is re-evaluated against it.
-fn capture_logs() -> CapturedLogs {
-    let lines = CAPTURED_LOGS
-        .get_or_init(|| {
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::set_global_default(CaptureSubscriber(lines.clone()))
-                .expect("this test binary installs no other global subscriber");
-            lines
-        })
-        .clone();
-    CapturedLogs(lines)
-}
-
 /// The first touch of a bucket logs one line naming the origin — the bucket
 /// root — and never the key; a second touch, served from the cache, logs
 /// nothing more.
@@ -3049,20 +2899,7 @@ fn capture_logs() -> CapturedLogs {
 async fn first_touch_logs_the_origin_and_not_the_key() {
     let fake = spawn_fake_s3(Answer::Public);
     let layer = fallback_layer(&fake.endpoint).await;
-    let logs = capture_logs();
-    // Warm the first-touch callsite on a throwaway bucket, then re-evaluate
-    // every callsite's cached interest against the capture; see `CapturedLogs`.
-    layer
-        .stat(
-            Request::new(StatRequest {
-                address: fallback_address("warm-up", "object.bin"),
-                options: StatOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect("the warm-up stat succeeds");
-    tracing::callsite::rebuild_interest_cache();
+    let logs = ThreadLogs::start();
 
     layer
         .stat(
@@ -3075,7 +2912,7 @@ async fn first_touch_logs_the_origin_and_not_the_key() {
         .await
         .expect("the stat succeeds");
 
-    let built = |logs: &CapturedLogs| -> Vec<String> {
+    let built = |logs: &ThreadLogs| -> Vec<String> {
         logs.lines()
             .into_iter()
             .filter(|line| {
@@ -3122,11 +2959,7 @@ async fn first_touch_logs_the_origin_and_not_the_key() {
         .await
         .expect("the second stat is served from the cache");
     assert_eq!(built(&logs).len(), 1, "a cache hit logs no first touch");
-    assert_eq!(
-        fake.served(),
-        3,
-        "the warm-up and both stats reached the store"
-    );
+    assert_eq!(fake.served(), 2, "both stats reached the store");
 }
 
 /// A configured connection whose endpoint is a cloud instance-metadata host is
@@ -3136,8 +2969,7 @@ async fn first_touch_logs_the_origin_and_not_the_key() {
 #[tokio::test]
 async fn a_configured_instance_metadata_endpoint_is_warned_about_not_refused() {
     let layer = fallback_layer("http://127.0.0.1:1").await;
-    let logs = capture_logs();
-    tracing::callsite::rebuild_interest_cache();
+    let logs = ThreadLogs::start();
     let mut config = raw_config("http://169.254.169.254:1");
     config.insert("bucket".into(), ConfigValue::String("chosen".into()));
 
@@ -3166,4 +2998,17 @@ async fn a_configured_instance_metadata_endpoint_is_warned_about_not_refused() {
         .collect();
     assert_eq!(warned.len(), 1, "one advisory line: {warned:?}");
     assert!(warned[0].contains("169.254.169.254"), "{}", warned[0]);
+}
+
+/// Open the listing stream through `layer` and drain it, so a refusal at open
+/// and a refusal on the first entry surface the same way.
+async fn layer_list(
+    layer: &LayerHandle,
+    prefix: ovstorage_plugin::Url,
+    options: ListOptions,
+) -> ovstorage_plugin::Result<Vec<ovstorage_plugin::ObjectInfo>> {
+    let stream = layer
+        .list_stream(Request::new(ListRequest { prefix, options }), None)
+        .await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
 }

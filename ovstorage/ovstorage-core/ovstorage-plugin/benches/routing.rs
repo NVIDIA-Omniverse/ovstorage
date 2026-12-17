@@ -36,11 +36,15 @@ fn tune(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTi
 /// canonicalization.
 fn route_root(root: &str) -> RootInfo {
     RootInfo {
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
         root: address::parse(root).expect("bench root parses"),
         display_name: None,
         layer_kind: "test".to_string(),
         connection_id: None,
         owning_target: None,
+        reads_in_place: false,
+        case_insensitive: false,
         capabilities: ovstorage_plugin::Capabilities::empty(),
         range_read_strategy: ovstorage_plugin::RangeReadStrategy::default(),
         source: ovstorage_plugin::RouteSource::Static {

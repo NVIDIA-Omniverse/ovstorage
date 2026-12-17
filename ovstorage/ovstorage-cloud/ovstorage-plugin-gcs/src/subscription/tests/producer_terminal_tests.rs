@@ -75,7 +75,6 @@ async fn producer_fatal_pull_routes_through_pump_with_saturated_event_channel() 
         opts: WatchDirectoryOptions {
             recursive: true,
             include_metadata_changes: true,
-            since: None,
             poll_interval: Duration::from_millis(50),
         },
         pull_max: 10,

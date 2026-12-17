@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The timeout-minutes of perf.yml's jobs, for the ci_budget tests.
+jobs:
+  micro:
+    timeout-minutes: 60
+  live:
+    timeout-minutes: 45

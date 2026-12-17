@@ -12,8 +12,8 @@
 //!   [`OAuthFlow::device`] and lands tokens via
 //!   [`OAuthCredentialProvider::accept_credential`].
 //!
-//! Cache key: `(BackendId, PrincipalView)`. This provider adds no retry
-//! loop of its own: a wire-level failure of the token endpoint surfaces
+//! Cache key: `(BackendId, PrincipalView)`. This provider does not retry
+//! token-endpoint requests: a wire-level failure surfaces
 //! as `CredentialError::Backend` carrying `ErrorCode::Transient` for the
 //! caller to deal with. Resolution through this provider is host-driven
 //! rather than dispatch-driven, so handling that error is the host's
@@ -24,11 +24,21 @@
 //! that recovery belongs to the connection owner,
 //! `ConnectionSet::recover` in `ovstorage-plugin`, per RFC-0066
 //! § "Data-path recovery for hosts without a UI".
+//!
+//! Refresh uses bounded auth-refresh lock attempts. If an attempt times out,
+//! it retains the credential captured before the attempt only while that
+//! credential remains valid, without a grant or persistence. An expired or
+//! missing access token requires another bounded attempt, within an overall
+//! budget of two acquisition windows (60 seconds by default). Exhausting that
+//! budget returns a retryable contention error. Explicit replacement and lease
+//! invalidation require the guard and return a transient error on timeout
+//! without changing credential state.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use ovstorage_plugin::marshal::REFRESH_LOCK_ATTEMPTS;
 use ovstorage_plugin::{
     BackendId, Error, ErrorCode, InteractiveAuthCapability, SecretBundle, SecretBytes, SecretValue,
 };
@@ -36,7 +46,7 @@ use serde::Deserialize;
 
 use super::flow::{OAuthEndpoints, OAuthFlow, read_oauth_response_body};
 use super::provider::{CredentialError, CredentialProvider, PrincipalView, ResolvedCredential};
-use super::{AuthRefreshLock, PersistedSecretToken, SecretStore};
+use super::{AuthRefreshGuard, AuthRefreshLock, PersistedSecretToken, SecretStore};
 
 /// Cold-start strategy when no persisted refresh token is usable.
 #[derive(Clone, Debug)]
@@ -59,13 +69,29 @@ pub struct OAuthCredentialProvider {
     interactive_disabled: bool,
     #[cfg(test)]
     persistence_order_hook: std::sync::Mutex<Option<std::sync::mpsc::Sender<PersistenceTestEvent>>>,
+    #[cfg(test)]
+    update_guard_timeout: std::sync::Mutex<Option<Duration>>,
+    #[cfg(test)]
+    refresh_lock_budget: std::sync::Mutex<Option<Duration>>,
+    #[cfg(test)]
+    test_clock: std::sync::Mutex<Option<SystemTime>>,
 }
+
+/// Access tokens that expire within this window are refreshed before use.
+const ACCESS_REFRESH_SKEW: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistenceTestEvent {
     UpdateLockAttempt,
+    RefreshLockAttempt,
     PersistLocked,
+}
+
+/// A retained result tells the caller to use its still-valid pre-attempt snapshot.
+enum WarmRefreshOutcome {
+    Retained,
+    Resolved(Option<(ResolvedCredential, String)>),
 }
 
 /// Opaque reference to one committed OAuth access-token generation.
@@ -131,7 +157,8 @@ impl OAuthCredentialProvider {
             // device codes, and refresh tokens. Never let an IdP redirect
             // those bodies to another origin or downgrade them to plaintext.
             http: Arc::new(
-                reqwest::Client::builder()
+                ovstorage_http::client_builder()
+                    .http1_only()
                     .redirect(reqwest::redirect::Policy::none())
                     .no_proxy()
                     .connect_timeout(Duration::from_secs(10))
@@ -146,7 +173,77 @@ impl OAuthCredentialProvider {
             interactive_disabled: false,
             #[cfg(test)]
             persistence_order_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            update_guard_timeout: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            refresh_lock_budget: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_clock: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Wall-clock time against which token expiry is judged. Every expiry
+    /// decision reads it here so tests can pin and advance it through
+    /// `test_clock` instead of racing real time.
+    fn now(&self) -> SystemTime {
+        #[cfg(test)]
+        if let Some(now) = *self.test_clock.lock().expect("test-clock lock") {
+            return now;
+        }
+        SystemTime::now()
+    }
+
+    fn update_guard_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = *self
+            .update_guard_timeout
+            .lock()
+            .expect("update-guard timeout test-hook lock")
+        {
+            return timeout;
+        }
+        super::DEFAULT_REFRESH_LOCK_TIMEOUT
+    }
+
+    /// How long one refresh-lock acquisition may spend over all its
+    /// attempts: `REFRESH_LOCK_ATTEMPTS` waits of `timeout`. A test can set
+    /// a longer budget so that a slow first attempt cannot use up the time
+    /// a retry needs (see `acquire_refresh_guard`).
+    fn refresh_lock_budget(&self, timeout: Duration) -> Duration {
+        #[cfg(test)]
+        if let Some(budget) = *self
+            .refresh_lock_budget
+            .lock()
+            .expect("refresh-lock budget test-hook lock")
+        {
+            return budget;
+        }
+        timeout.saturating_mul(REFRESH_LOCK_ATTEMPTS as u32)
+    }
+
+    async fn acquire_update_guard(
+        &self,
+        backend: &BackendId,
+        principal: &PrincipalView,
+    ) -> Result<AuthRefreshGuard, CredentialError> {
+        let timeout = self.update_guard_timeout();
+        let guard = self
+            .refresh_lock
+            .try_lock_for_async(&backend.0, &principal.id, timeout)
+            .await
+            .map_err(CredentialError::Backend)?;
+        guard.ok_or_else(|| {
+            tracing::warn!(
+                target: "ovstorage.auth",
+                backend_kind = %backend.0,
+                timeout_ms = timeout.as_millis() as u64,
+                "auth refresh lock acquisition timed out; credential update requires coordination"
+            );
+            CredentialError::Backend(Error::new(
+                ErrorCode::Transient,
+                "OAuth credential update lock acquisition timed out",
+            ))
+        })
     }
 
     /// Override the OAuth HTTP client. Callers are responsible for retaining a
@@ -230,12 +327,22 @@ impl OAuthCredentialProvider {
         if access.is_some() && self.persisted_access_is_usable(&persisted)? {
             return Ok(Self::lease_from_persisted(persisted));
         }
-        match self.refresh_warm_continuation(backend, principal).await {
-            Ok(Some(_)) => {
+        let expires_at = self.persisted_expires_at(&persisted)?;
+        match self
+            .refresh_warm_continuation(backend, principal, access.is_some(), expires_at)
+            .await
+        {
+            Ok(WarmRefreshOutcome::Retained)
+                if self.access_is_valid(access.is_some(), expires_at) =>
+            {
+                return Ok(Self::lease_from_persisted(persisted));
+            }
+            Ok(WarmRefreshOutcome::Retained) => return Err(Self::refresh_contention_error()),
+            Ok(WarmRefreshOutcome::Resolved(Some(_))) => {
                 let committed = self.load_persisted_token(backend, principal)?;
                 return Ok(Self::lease_from_persisted(committed));
             }
-            Ok(None) => {}
+            Ok(WarmRefreshOutcome::Resolved(None)) => {}
             Err(CredentialError::Backend(error))
                 if matches!(
                     error.code(),
@@ -256,9 +363,9 @@ impl OAuthCredentialProvider {
     /// token so the next [`Self::resolve`] can drive a refresh grant.
     ///
     /// The durable update and delete share the same cross-process
-    /// per-principal guard as credential persistence. An invalidation
-    /// therefore cannot delete access material committed concurrently by
-    /// registration or refresh.
+    /// per-principal guard as credential persistence. An invalidation cannot
+    /// delete access material committed concurrently by registration or refresh.
+    /// Acquisition timeout leaves the committed credential unchanged.
     ///
     /// # Errors
     ///
@@ -280,6 +387,9 @@ impl OAuthCredentialProvider {
     /// Invalidate a rejected access token only while `lease` still identifies
     /// the committed credential version.
     ///
+    /// Acquisition of the cross-process update guard is bounded. Contention
+    /// returns a transient error before reading or changing the credential.
+    ///
     /// Returns `Ok(false)` when the credential disappeared, belongs to another
     /// provider, or another registration or refresh has already committed a
     /// newer version. In those cases no keyring or durable state is changed.
@@ -288,7 +398,7 @@ impl OAuthCredentialProvider {
     ///
     /// Returns [`CredentialError::Unavailable`] when the backend does not
     /// match, or a backend error when durable state or the OS keyring cannot be
-    /// read, updated, or rolled back.
+    /// read, updated, or rolled back, or the update guard times out.
     pub async fn invalidate_access_token_if_lease(
         &self,
         backend: &BackendId,
@@ -303,11 +413,7 @@ impl OAuthCredentialProvider {
                 ),
             });
         }
-        let _update_guard = self
-            .refresh_lock
-            .lock_for_async(&backend.0, &principal.id)
-            .await
-            .map_err(CredentialError::Backend)?;
+        let _update_guard = self.acquire_update_guard(backend, principal).await?;
         let Some(persisted) = self
             .refresh_lock
             .load_secret_token(&backend.0, &principal.id)
@@ -365,6 +471,8 @@ impl OAuthCredentialProvider {
     /// - [`ErrorCode::Unsupported`] — a headless host requests a PKCE-only
     ///   provider. Its authorization endpoint is not a device endpoint; the
     ///   host must run PKCE elsewhere and register the resulting credential.
+    /// - [`ErrorCode::NotConfigured`] — the provider's endpoints lack the one
+    ///   the selected flow starts at (see [`OAuthFlow::validate`]).
     pub fn build_flow(
         &self,
         backend: BackendId,
@@ -382,10 +490,7 @@ impl OAuthCredentialProvider {
             InteractiveAuthCapability::Headless
                 if matches!(&self.strategy, OAuthStrategy::Device) =>
             {
-                let flow = OAuthFlow::device(backend);
-                Ok(flow
-                    .with_endpoints(self.endpoints.clone())
-                    .with_http_client((*self.http).clone()))
+                self.configure_flow(OAuthFlow::device(backend))
             }
             InteractiveAuthCapability::Headless => Err(Error::new(
                 ErrorCode::Unsupported,
@@ -402,11 +507,17 @@ impl OAuthCredentialProvider {
                     }
                     OAuthStrategy::Device => OAuthFlow::device(backend),
                 };
-                Ok(flow
-                    .with_endpoints(self.endpoints.clone())
-                    .with_http_client((*self.http).clone()))
+                self.configure_flow(flow)
             }
         }
+    }
+
+    fn configure_flow(&self, flow: OAuthFlow) -> Result<OAuthFlow, Error> {
+        let flow = flow
+            .with_endpoints(self.endpoints.clone())
+            .with_http_client((*self.http).clone());
+        flow.validate()?;
+        Ok(flow)
     }
 
     /// Persist a credential resolved out-of-band by the host SDK.
@@ -425,7 +536,8 @@ impl OAuthCredentialProvider {
     /// - [`ErrorCode::CredentialUnavailable`] — the secret store rejects
     ///   a token write.
     /// - [`ErrorCode::StateRootUnavailable`] / [`ErrorCode::Transient`]
-    ///   — the `secret_tokens` row commit in `auth.sqlite` fails.
+    ///   — the `secret_tokens` row commit in `auth.sqlite` fails, or the
+    ///   cross-process update guard times out before any credential writes.
     pub async fn accept_credential(
         &self,
         backend: &BackendId,
@@ -574,9 +686,69 @@ impl OAuthCredentialProvider {
         &self,
         persisted: &PersistedSecretToken,
     ) -> Result<bool, CredentialError> {
-        Ok(self
-            .persisted_expires_at(persisted)?
-            .is_none_or(|at| at > SystemTime::now() + Duration::from_secs(60)))
+        Ok(self.access_is_usable(self.persisted_expires_at(persisted)?))
+    }
+
+    /// Whether an access token with this expiry can be used without an early
+    /// refresh.
+    fn access_is_usable(&self, expires_at: Option<SystemTime>) -> bool {
+        expires_at.is_none_or(|at| at > self.now() + ACCESS_REFRESH_SKEW)
+    }
+
+    fn access_is_valid(&self, access_exists: bool, expires_at: Option<SystemTime>) -> bool {
+        access_exists && expires_at.is_none_or(|at| at > self.now())
+    }
+
+    fn refresh_contention_error() -> CredentialError {
+        CredentialError::Backend(Error::new(
+            ErrorCode::Transient,
+            "OAuth refresh-lock contention exhausted the acquisition budget; no valid access token is available; retry credential resolution",
+        ))
+    }
+
+    async fn acquire_refresh_guard(
+        &self,
+        backend: &BackendId,
+        principal: &PrincipalView,
+        access_exists: bool,
+        expires_at: Option<SystemTime>,
+    ) -> Result<Option<AuthRefreshGuard>, CredentialError> {
+        let timeout = self.update_guard_timeout();
+        let budget = self.refresh_lock_budget(timeout);
+        let started = Instant::now();
+        for attempt in 0..REFRESH_LOCK_ATTEMPTS {
+            let wait = timeout.min(budget.saturating_sub(started.elapsed()));
+            if attempt > 0 && wait.is_zero() {
+                break;
+            }
+            #[cfg(test)]
+            Self::signal_test_hook(
+                &self.persistence_order_hook,
+                PersistenceTestEvent::RefreshLockAttempt,
+            );
+            if let Some(guard) = self
+                .refresh_lock
+                .try_lock_for_async(&backend.0, &principal.id, wait)
+                .await
+                .map_err(CredentialError::Backend)?
+            {
+                return Ok(Some(guard));
+            }
+            tracing::warn!(
+                target: "ovstorage.auth",
+                backend_kind = %backend.0,
+                timeout_ms = wait.as_millis() as u64,
+                "auth refresh lock acquisition timed out; refresh requires coordination"
+            );
+            // Refresh skew prompts an early grant but does not make the
+            // pre-attempt access token invalid. Recheck actual expiry after
+            // waiting so an access token that expired during the wait is not
+            // returned to the caller.
+            if self.access_is_valid(access_exists, expires_at) {
+                return Ok(None);
+            }
+        }
+        Err(Self::refresh_contention_error())
     }
 
     async fn try_warm_continuation(
@@ -590,45 +762,63 @@ impl OAuthCredentialProvider {
             .get(&backend.0, &principal.id, &persisted.secret_handle)
             .map_err(CredentialError::Backend)?;
         let expires_at = self.persisted_expires_at(persisted)?;
-        let access_is_usable =
-            expires_at.is_none_or(|at| at > SystemTime::now() + Duration::from_secs(60));
-        if let Some(access) = &access_now
-            && access_is_usable
-        {
-            let refresh_now = self
-                .secret_store
-                .get(
-                    &backend.0,
-                    &principal.id,
-                    &format!("{}/refresh", persisted.secret_handle),
-                )
-                .map_err(CredentialError::Backend)?;
-            return Ok(Some((
+        let access_is_usable = self.access_is_usable(expires_at);
+        let refresh_now = self
+            .secret_store
+            .get(
+                &backend.0,
+                &principal.id,
+                &format!("{}/refresh", persisted.secret_handle),
+            )
+            .map_err(CredentialError::Backend)?;
+        let existing = access_now.map(|access| {
+            (
                 ResolvedCredential {
-                    bytes: bundle_with_access_refresh(access.clone(), refresh_now, expires_at),
+                    bytes: bundle_with_access_refresh(access, refresh_now, expires_at),
                     expires_at,
                     source_name: self.name.clone(),
                 },
                 persisted.secret_handle.clone(),
-            )));
+            )
+        });
+        if existing.is_some() && access_is_usable {
+            return Ok(existing);
         }
-        self.refresh_warm_continuation(backend, principal).await
+        match self
+            .refresh_warm_continuation(backend, principal, existing.is_some(), expires_at)
+            .await?
+        {
+            WarmRefreshOutcome::Retained
+                if self.access_is_valid(existing.is_some(), expires_at) =>
+            {
+                Ok(existing)
+            }
+            WarmRefreshOutcome::Retained => Err(Self::refresh_contention_error()),
+            WarmRefreshOutcome::Resolved(resolved) => Ok(resolved),
+        }
     }
 
-    /// Refresh a stale or incomplete credential while holding the same
-    /// cross-process slot guard used by registration. Waiters re-read the
-    /// committed row after acquiring the guard, so rotating refresh tokens
-    /// are redeemed only once and every waiter observes that result.
+    /// Refresh a stale or incomplete credential using a bounded acquisition
+    /// of the cross-process slot guard shared with registration. Waiters that
+    /// acquire the guard re-read the committed row and observe the serialized
+    /// refresh result. On contention, callers retain their pre-attempt
+    /// snapshot only while it remains valid. Expired or missing access tokens
+    /// require a second bounded acquisition within the overall budget; a
+    /// still-contended lock returns a retryable error without granting or
+    /// persisting.
     async fn refresh_warm_continuation(
         &self,
         backend: &BackendId,
         principal: &PrincipalView,
-    ) -> Result<Option<(ResolvedCredential, String)>, CredentialError> {
-        let _update_guard = self
-            .refresh_lock
-            .lock_for_async(&backend.0, &principal.id)
-            .await
-            .map_err(CredentialError::Backend)?;
+        access_exists: bool,
+        expires_at: Option<SystemTime>,
+    ) -> Result<WarmRefreshOutcome, CredentialError> {
+        let Some(_update_guard) = self
+            .acquire_refresh_guard(backend, principal, access_exists, expires_at)
+            .await?
+        else {
+            return Ok(WarmRefreshOutcome::Retained);
+        };
         let persisted = self.load_persisted_token(backend, principal)?;
         let access_now = self
             .secret_store
@@ -643,12 +833,11 @@ impl OAuthCredentialProvider {
             )
             .map_err(CredentialError::Backend)?;
         let expires_at = self.persisted_expires_at(&persisted)?;
-        let access_is_usable =
-            expires_at.is_none_or(|at| at > SystemTime::now() + Duration::from_secs(60));
+        let access_is_usable = self.access_is_usable(expires_at);
         if let Some(access) = &access_now
             && access_is_usable
         {
-            return Ok(Some((
+            return Ok(WarmRefreshOutcome::Resolved(Some((
                 ResolvedCredential {
                     bytes: bundle_with_access_refresh(
                         access.clone(),
@@ -659,10 +848,10 @@ impl OAuthCredentialProvider {
                     source_name: self.name.clone(),
                 },
                 persisted.secret_handle.clone(),
-            )));
+            ))));
         }
         let Some(refresh) = refresh_now else {
-            return Ok(None);
+            return Ok(WarmRefreshOutcome::Resolved(None));
         };
         let refresh_str = std::str::from_utf8(&refresh.0).map_err(|_| {
             CredentialError::Backend(Error::new(
@@ -697,25 +886,28 @@ impl OAuthCredentialProvider {
             resolved_refresh,
             token.expires_at,
         );
-        Ok(Some((
+        Ok(WarmRefreshOutcome::Resolved(Some((
             ResolvedCredential {
                 bytes: bundle,
                 expires_at: token.expires_at,
                 source_name: self.name.clone(),
             },
             self.access_keyring_handle(),
-        )))
+        ))))
     }
 
     async fn refresh_token_grant(
         &self,
         refresh_token: &str,
     ) -> Result<MintedToken, CredentialError> {
-        let form = [
+        let mut form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", self.endpoints.client_id.as_str()),
         ];
+        if let Some(scope) = self.endpoints.scope.as_deref() {
+            form.push(("scope", scope));
+        }
         let response = self
             .http
             .post(self.endpoints.token_endpoint.as_str())
@@ -767,7 +959,7 @@ impl OAuthCredentialProvider {
                 ),
             ))
         })?;
-        MintedToken::from_response(parsed)
+        MintedToken::from_response(parsed, self.now())
     }
 
     async fn persist_replacement_token(
@@ -785,6 +977,10 @@ impl OAuthCredentialProvider {
         .await
     }
 
+    /// Serialize the complete keyring/sqlite replacement, including snapshots
+    /// and rollback, with a bounded cross-process update guard acquisition.
+    /// Contention returns a transient error before reading or changing the
+    /// credential state.
     async fn persist_token(
         &self,
         token: &MintedToken,
@@ -792,20 +988,12 @@ impl OAuthCredentialProvider {
         principal: &PrincipalView,
         missing_refresh: MissingRefreshToken,
     ) -> Result<(), CredentialError> {
-        // Serialize the complete keyring/sqlite replacement, including its
-        // snapshots and rollback, across every process sharing this state
-        // root. Without this guard, a failed writer could restore a stale
-        // snapshot over a credential committed by a concurrent writer.
         #[cfg(test)]
         Self::signal_test_hook(
             &self.persistence_order_hook,
             PersistenceTestEvent::UpdateLockAttempt,
         );
-        let _update_guard = self
-            .refresh_lock
-            .lock_for_async(&backend.0, &principal.id)
-            .await
-            .map_err(CredentialError::Backend)?;
+        let _update_guard = self.acquire_update_guard(backend, principal).await?;
         self.persist_token_locked(token, backend, principal, missing_refresh)
     }
 
@@ -851,8 +1039,8 @@ impl OAuthCredentialProvider {
             .map_err(CredentialError::Backend)?;
         // A registration that replaces a credential without supplying a
         // refresh token must not leave the previous refresh token installed
-        // beside the new access token. Writers are serialized by the caller's
-        // update guard, so this cannot race a concurrent registration.
+        // beside the new access token. The caller's update guard serializes
+        // the complete keyring and durable row update.
         if refresh.is_none() && matches!(missing_refresh, MissingRefreshToken::DeleteExisting) {
             self.secret_store
                 .delete(&backend.0, &principal.id, &refresh_field)
@@ -863,7 +1051,8 @@ impl OAuthCredentialProvider {
             .max_secret_cred_epoch()
             .map_err(CredentialError::Backend)?
             .saturating_add(1);
-        let inserted_unix_ms = SystemTime::now()
+        let inserted_unix_ms = self
+            .now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
             .unwrap_or_default();
@@ -916,12 +1105,11 @@ struct MintedToken {
 }
 
 impl MintedToken {
-    fn from_response(resp: TokenResponse) -> Result<Self, CredentialError> {
+    fn from_response(resp: TokenResponse, now: SystemTime) -> Result<Self, CredentialError> {
         let expires_at = resp
             .expires_in
             .map(|seconds| {
-                SystemTime::now()
-                    .checked_add(Duration::from_secs(seconds))
+                now.checked_add(Duration::from_secs(seconds))
                     .ok_or_else(|| {
                         CredentialError::Backend(Error::new(
                             ErrorCode::CredentialUnavailable,
@@ -973,6 +1161,7 @@ fn bundle_with_access_refresh(
 mod tests {
     use super::*;
     use crate::auth::SqliteSecretStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -986,13 +1175,31 @@ mod tests {
         Arc::new(crate::auth::SqliteSecretStore::open(temp.path()).expect("open sqlite store"))
     }
 
+    /// Set the time `provider` judges token expiry against. Tests that
+    /// depend on whether a token is valid at a given step pin the clock, so
+    /// host load cannot move a token across its expiry between steps.
+    fn set_clock(provider: &OAuthCredentialProvider, now: SystemTime) {
+        *provider.test_clock.lock().expect("test-clock lock") = Some(now);
+    }
+
+    /// Pin `provider`'s expiry clock at the current wall-clock time and
+    /// return that instant.
+    fn pin_clock(provider: &OAuthCredentialProvider) -> SystemTime {
+        let now = SystemTime::now();
+        set_clock(provider, now);
+        now
+    }
+
     #[test]
     fn refresh_response_rejects_unrepresentable_expiry() {
-        let error = match MintedToken::from_response(TokenResponse {
-            access_token: "access".into(),
-            refresh_token: None,
-            expires_in: Some(u64::MAX),
-        }) {
+        let error = match MintedToken::from_response(
+            TokenResponse {
+                access_token: "access".into(),
+                refresh_token: None,
+                expires_in: Some(u64::MAX),
+            },
+            SystemTime::now(),
+        ) {
             Ok(_) => panic!("an unrepresentable expiry must be rejected"),
             Err(error) => error,
         };
@@ -1006,7 +1213,10 @@ mod tests {
 
     fn endpoints() -> OAuthEndpoints {
         OAuthEndpoints {
-            authorization_endpoint: url::Url::parse("https://idp.example/authorize").unwrap(),
+            authorization_endpoint: Some(url::Url::parse("https://idp.example/authorize").unwrap()),
+            device_authorization_endpoint: Some(
+                url::Url::parse("https://idp.example/device_authorization").unwrap(),
+            ),
             token_endpoint: url::Url::parse("https://idp.example/token").unwrap(),
             client_id: "test-client".into(),
             scope: Some("openid".into()),
@@ -1073,17 +1283,19 @@ mod tests {
         (endpoint, request_rx)
     }
 
-    async fn single_use_token_endpoint() -> (url::Url, oneshot::Receiver<usize>) {
+    /// Token endpoint that grants the first refresh and rejects every later
+    /// one as a reused single-use refresh token. It serves until the test's
+    /// runtime shuts down; the returned counter records each request before
+    /// it is answered, so it is complete once every caller has its response.
+    async fn single_use_token_endpoint() -> (url::Url, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint =
             url::Url::parse(&format!("http://{}/token", listener.local_addr().unwrap())).unwrap();
-        let (count_tx, count_rx) = oneshot::channel();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
         tokio::spawn(async move {
-            let mut count = 0;
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
-            {
-                count += 1;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut request = Vec::new();
                 loop {
                     let mut chunk = [0u8; 1024];
@@ -1132,9 +1344,8 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
             }
-            let _ = count_tx.send(count);
         });
-        (endpoint, count_rx)
+        (endpoint, requests)
     }
 
     #[tokio::test]
@@ -1257,6 +1468,59 @@ mod tests {
             )
             .expect("Browser capability must succeed");
         assert!(flow.is_pkce(), "Browser+PkceStrategy must use PKCE");
+    }
+
+    /// A provider builds a flow only when its endpoints include the one that
+    /// flow starts at, whichever capability selected the flow.
+    #[tokio::test]
+    async fn build_flow_requires_the_endpoint_the_flow_starts_at() {
+        let temp = temp_root();
+        let pkce = OAuthStrategy::Pkce {
+            redirect_base: url::Url::parse("http://127.0.0.1").unwrap(),
+        };
+        for (strategy, capability, field) in [
+            (
+                OAuthStrategy::Device,
+                InteractiveAuthCapability::Headless,
+                "device_authorization_endpoint",
+            ),
+            (
+                OAuthStrategy::Device,
+                InteractiveAuthCapability::Browser,
+                "device_authorization_endpoint",
+            ),
+            (
+                pkce,
+                InteractiveAuthCapability::Browser,
+                "authorization_endpoint",
+            ),
+        ] {
+            let mut endpoints = endpoints();
+            if field == "authorization_endpoint" {
+                endpoints.authorization_endpoint = None;
+            } else {
+                endpoints.device_authorization_endpoint = None;
+            }
+            let provider = OAuthCredentialProvider::new(
+                "oauth-test",
+                "nucleus",
+                endpoints,
+                sqlite_store(&temp),
+                Arc::new(AuthRefreshLock::open(temp.path()).unwrap()),
+                strategy,
+            );
+            let Err(error) = provider.build_flow(BackendId("nucleus".into()), capability) else {
+                panic!("a flow without its {field} must not be built");
+            };
+            assert_eq!(error.code(), ErrorCode::NotConfigured);
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("no {field} is configured")),
+                "{}",
+                error.message()
+            );
+        }
     }
 
     #[tokio::test]
@@ -1599,9 +1863,7 @@ mod tests {
         assert_eq!(first.unwrap(), provider.access_keyring_handle());
         assert_eq!(second.unwrap(), provider.access_keyring_handle());
         assert_eq!(
-            request_count
-                .await
-                .expect("token endpoint reports request count"),
+            request_count.load(Ordering::SeqCst),
             1,
             "concurrent stale resolutions must redeem a rotating refresh token once"
         );
@@ -1893,6 +2155,751 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_guard_timeout_preserves_existing_state() {
+        let temp = temp_root();
+        let secret_store = sqlite_store(&temp);
+        let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let backend = BackendId("nucleus".into());
+        let principal = PrincipalView::new("u-replacement-bounded");
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            endpoints(),
+            Arc::clone(&secret_store),
+            Arc::clone(&refresh_lock),
+            OAuthStrategy::Device,
+        );
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-a-access".to_vec(),
+                Some(b"account-a-refresh".to_vec()),
+                None,
+            )
+            .await
+            .unwrap();
+        let prior_row = refresh_lock
+            .load_secret_token(&backend.0, &principal.id)
+            .unwrap()
+            .expect("the initial credential has durable metadata");
+        let update_guard = refresh_lock
+            .lock_for(&backend.0, &principal.id)
+            .expect("test owns the credential update guard");
+        *provider
+            .update_guard_timeout
+            .lock()
+            .expect("update-guard timeout test-hook lock") = Some(Duration::from_millis(200));
+        let (order_tx, order_rx) = std::sync::mpsc::channel();
+        *provider
+            .persistence_order_hook
+            .lock()
+            .expect("persistence-order test-hook lock") = Some(order_tx);
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.accept_credential(
+                &backend,
+                &principal,
+                b"account-b-access".to_vec(),
+                Some(b"account-b-refresh".to_vec()),
+                None,
+            ),
+        )
+        .await
+        .expect("replacement returns while the update guard remains held")
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Transient);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::UpdateLockAttempt,
+        );
+        assert!(matches!(
+            order_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            secret_store
+                .get(&backend.0, &principal.id, "oauth/oauth-test")
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"account-a-access"
+        );
+        assert_eq!(
+            secret_store
+                .get(&backend.0, &principal.id, "oauth/oauth-test/refresh")
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"account-a-refresh"
+        );
+        assert_eq!(
+            refresh_lock
+                .load_secret_token(&backend.0, &principal.id)
+                .unwrap(),
+            Some(prior_row),
+        );
+        drop(update_guard);
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-b-access".to_vec(),
+                Some(b"account-b-refresh".to_vec()),
+                None,
+            )
+            .await
+            .expect("replacement succeeds once the update guard is released");
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::UpdateLockAttempt,
+        );
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::PersistLocked,
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_guard_timeout_retains_existing_credential_without_grant_or_persistence() {
+        let (token_endpoint, mut request) = one_shot_token_endpoint(
+            200,
+            Vec::new(),
+            serde_json::json!({
+                "access_token": "rotated-access",
+                "refresh_token": "rotated-refresh",
+                "expires_in": 3600
+            })
+            .to_string(),
+        )
+        .await;
+        let temp = temp_root();
+        let secret_store = sqlite_store(&temp);
+        let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let backend = BackendId("nucleus".into());
+        let principal = PrincipalView::new("u-update-bounded");
+        let mut refresh_endpoints = endpoints();
+        refresh_endpoints.token_endpoint = token_endpoint;
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            refresh_endpoints,
+            Arc::clone(&secret_store),
+            Arc::clone(&refresh_lock),
+            OAuthStrategy::Device,
+        );
+        let now = pin_clock(&provider);
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-a-access".to_vec(),
+                Some(b"account-a-refresh".to_vec()),
+                Some(now + Duration::from_secs(30)),
+            )
+            .await
+            .unwrap();
+        let prior_row = refresh_lock
+            .load_secret_token(&backend.0, &principal.id)
+            .unwrap()
+            .expect("the initial credential has durable metadata");
+        let lease = OAuthCredentialProvider::lease_from_persisted(prior_row.clone());
+        let update_guard = refresh_lock
+            .lock_for(&backend.0, &principal.id)
+            .expect("test owns the credential update guard");
+        *provider
+            .update_guard_timeout
+            .lock()
+            .expect("update-guard timeout test-hook lock") = Some(Duration::from_millis(200));
+        let (order_tx, order_rx) = std::sync::mpsc::channel();
+        *provider
+            .persistence_order_hook
+            .lock()
+            .expect("persistence-order test-hook lock") = Some(order_tx);
+
+        let invalidation_error = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.invalidate_access_token_if_lease(&backend, &principal, &lease),
+        )
+        .await
+        .expect("invalidation returns while the update guard remains held")
+        .unwrap_err();
+        assert!(matches!(
+            invalidation_error,
+            CredentialError::Backend(error) if error.code() == ErrorCode::Transient
+        ));
+
+        let started = std::time::Instant::now();
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.resolve(&backend, &principal),
+        )
+        .await
+        .expect("refresh returns while the update guard remains held")
+        .expect("refresh retains the existing credential after the bound expires");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        match resolved.bytes.fields.get("oauth") {
+            Some(SecretValue::OAuthToken {
+                token,
+                refresh,
+                expires_at,
+            }) => {
+                assert_eq!(token.as_bytes(), b"account-a-access");
+                assert_eq!(refresh.as_ref().unwrap().as_bytes(), b"account-a-refresh");
+                assert_eq!(
+                    *expires_at,
+                    provider.persisted_expires_at(&prior_row).unwrap()
+                );
+            }
+            other => panic!("expected the existing OAuth token, got {other:?}"),
+        }
+        assert_eq!(
+            resolved.expires_at,
+            provider.persisted_expires_at(&prior_row).unwrap()
+        );
+        assert!(resolved.expires_at.unwrap() > now);
+        assert_eq!(resolved.source_name, "oauth-test");
+        let retained_lease = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.resolve_access_keyring_handle_lease(&backend, &principal),
+        )
+        .await
+        .expect("lease resolution returns while the update guard remains held")
+        .expect("lease resolution retains the existing credential");
+        assert_eq!(retained_lease, lease);
+        assert!(matches!(
+            request.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::RefreshLockAttempt
+        );
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::RefreshLockAttempt
+        );
+        assert!(matches!(
+            order_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            secret_store
+                .get(&backend.0, &principal.id, "oauth/oauth-test")
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"account-a-access"
+        );
+        assert_eq!(
+            secret_store
+                .get(&backend.0, &principal.id, "oauth/oauth-test/refresh")
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"account-a-refresh"
+        );
+        assert_eq!(
+            refresh_lock
+                .load_secret_token(&backend.0, &principal.id)
+                .unwrap(),
+            Some(prior_row),
+            "contention must not change durable metadata"
+        );
+        drop(update_guard);
+        provider.resolve(&backend, &principal).await.unwrap();
+        assert!(
+            request
+                .await
+                .unwrap()
+                .contains("refresh_token=account-a-refresh")
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_guard_timeout_keeps_snapshot_when_peer_commits_during_wait() {
+        let (token_endpoint, mut request) =
+            one_shot_token_endpoint(200, Vec::new(), String::new()).await;
+        let temp = temp_root();
+        let secret_store = sqlite_store(&temp);
+        let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let backend = BackendId("nucleus".into());
+        let principal = PrincipalView::new("u-update-snapshot");
+        let mut refresh_endpoints = endpoints();
+        refresh_endpoints.token_endpoint = token_endpoint;
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            refresh_endpoints,
+            Arc::clone(&secret_store),
+            Arc::clone(&refresh_lock),
+            OAuthStrategy::Device,
+        );
+        let now = pin_clock(&provider);
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-a-access".to_vec(),
+                Some(b"account-a-refresh".to_vec()),
+                Some(now + Duration::from_secs(30)),
+            )
+            .await
+            .unwrap();
+        let prior_row = refresh_lock
+            .load_secret_token(&backend.0, &principal.id)
+            .unwrap()
+            .unwrap();
+        let update_guard = refresh_lock.lock_for(&backend.0, &principal.id).unwrap();
+        *provider.update_guard_timeout.lock().unwrap() = Some(Duration::from_millis(200));
+        let (order_tx, order_rx) = std::sync::mpsc::channel();
+        *provider.persistence_order_hook.lock().unwrap() = Some(order_tx);
+        let mut resolved = Box::pin(provider.resolve(&backend, &principal));
+        let mut leased =
+            Box::pin(provider.resolve_access_keyring_handle_lease(&backend, &principal));
+        assert!(futures::poll!(resolved.as_mut()).is_pending());
+        assert!(futures::poll!(leased.as_mut()).is_pending());
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::RefreshLockAttempt
+        );
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::RefreshLockAttempt
+        );
+        // The peer owns the guard and commits a successor while both readers wait.
+        let mut peer_row = prior_row.clone();
+        peer_row.cred_epoch += 1;
+        peer_row.expires_at_unix_ms = Some(i64::MAX);
+        secret_store
+            .put_many(
+                &backend.0,
+                &principal.id,
+                &[
+                    ("oauth/oauth-test", &SecretBytes(b"peer-access".to_vec())),
+                    (
+                        "oauth/oauth-test/refresh",
+                        &SecretBytes(b"peer-refresh".to_vec()),
+                    ),
+                ],
+            )
+            .unwrap();
+        refresh_lock
+            .store_secret_token(&backend.0, &principal.id, &peer_row)
+            .unwrap();
+        let resolved = tokio::time::timeout(Duration::from_secs(5), resolved)
+            .await
+            .unwrap()
+            .unwrap();
+        let leased = tokio::time::timeout(Duration::from_secs(5), leased)
+            .await
+            .unwrap()
+            .unwrap();
+        match resolved.bytes.fields.get("oauth") {
+            Some(SecretValue::OAuthToken { token, refresh, .. }) => {
+                assert_eq!(token.as_bytes(), b"account-a-access");
+                assert_eq!(refresh.as_ref().unwrap().as_bytes(), b"account-a-refresh");
+            }
+            other => panic!("expected the pre-attempt OAuth token, got {other:?}"),
+        }
+        assert_eq!(
+            resolved.expires_at,
+            provider.persisted_expires_at(&prior_row).unwrap()
+        );
+        assert_eq!(
+            leased,
+            OAuthCredentialProvider::lease_from_persisted(prior_row)
+        );
+        assert_eq!(
+            refresh_lock
+                .load_secret_token(&backend.0, &principal.id)
+                .unwrap(),
+            Some(peer_row)
+        );
+        assert_eq!(
+            secret_store
+                .get(&backend.0, &principal.id, "oauth/oauth-test")
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"peer-access"
+        );
+        assert_eq!(
+            secret_store
+                .get(&backend.0, &principal.id, "oauth/oauth-test/refresh")
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            b"peer-refresh"
+        );
+        assert!(matches!(
+            order_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            request.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        drop(update_guard);
+    }
+
+    /// Drain the refresh-lock attempts one acquisition recorded on `order_rx`
+    /// while a peer held the guard throughout, and check their number: at
+    /// least one, at most `REFRESH_LOCK_ATTEMPTS`. The loop in
+    /// `acquire_refresh_guard` re-arms only while its budget has time left,
+    /// so a first attempt that overruns the whole budget on a slow host (a
+    /// 100 ms attempt took 200 ms on a hosted macOS runner) ends the
+    /// acquisition after one attempt. The budget, which callers check on the
+    /// clock, and this bound are the contract; an exact count is not.
+    /// `already_seen` counts attempts the caller received from `order_rx`
+    /// before draining.
+    fn drain_bounded_lock_attempts(
+        order_rx: &std::sync::mpsc::Receiver<PersistenceTestEvent>,
+        already_seen: usize,
+    ) {
+        let mut attempts = already_seen;
+        while let Ok(event) = order_rx.try_recv() {
+            assert_eq!(event, PersistenceTestEvent::RefreshLockAttempt);
+            attempts += 1;
+        }
+        assert!(
+            (1..=REFRESH_LOCK_ATTEMPTS).contains(&attempts),
+            "a contended acquisition made {attempts} refresh-lock attempts; it must make at \
+             least one and at most {REFRESH_LOCK_ATTEMPTS}"
+        );
+    }
+
+    async fn assert_refresh_contention_without_usable_access(invalidated: bool) {
+        let (token_endpoint, mut request) = one_shot_token_endpoint(
+            200,
+            Vec::new(),
+            serde_json::json!({
+                "access_token": "rotated-access",
+                "refresh_token": "rotated-refresh",
+                "expires_in": 3600
+            })
+            .to_string(),
+        )
+        .await;
+        let temp = temp_root();
+        let secret_store = sqlite_store(&temp);
+        let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let backend = BackendId("nucleus".into());
+        let principal = PrincipalView::new("u-contended-without-access");
+        let mut refresh_endpoints = endpoints();
+        refresh_endpoints.token_endpoint = token_endpoint;
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            refresh_endpoints,
+            Arc::clone(&secret_store),
+            Arc::clone(&refresh_lock),
+            OAuthStrategy::Device,
+        );
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-a-access".to_vec(),
+                Some(b"account-a-refresh".to_vec()),
+                Some(if invalidated {
+                    SystemTime::now() + Duration::from_secs(3600)
+                } else {
+                    SystemTime::now() - Duration::from_secs(120)
+                }),
+            )
+            .await
+            .unwrap();
+        if invalidated {
+            let lease = provider
+                .resolve_access_keyring_handle_lease(&backend, &principal)
+                .await
+                .unwrap();
+            assert!(
+                provider
+                    .invalidate_access_token_if_lease(&backend, &principal, &lease)
+                    .await
+                    .unwrap()
+            );
+        }
+        let prior_row = refresh_lock
+            .load_secret_token(&backend.0, &principal.id)
+            .unwrap();
+        let prior_access = secret_store
+            .get(&backend.0, &principal.id, "oauth/oauth-test")
+            .unwrap();
+        assert_eq!(prior_access.is_none(), invalidated);
+        let update_guard = refresh_lock.lock_for(&backend.0, &principal.id).unwrap();
+        let timeout = Duration::from_millis(200);
+        *provider.update_guard_timeout.lock().unwrap() = Some(timeout);
+        let (order_tx, order_rx) = std::sync::mpsc::channel();
+        *provider.persistence_order_hook.lock().unwrap() = Some(order_tx);
+
+        for resolve_lease in [false, true] {
+            let started = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                if resolve_lease {
+                    provider
+                        .resolve_access_keyring_handle_lease(&backend, &principal)
+                        .await
+                        .map(|_| ())
+                } else {
+                    provider.resolve(&backend, &principal).await.map(|_| ())
+                }
+            })
+            .await
+            .expect("the overall acquisition budget ends while the peer retains the guard");
+            let CredentialError::Backend(error) = result.unwrap_err() else {
+                panic!("lock contention must not be reported as a missing warm credential");
+            };
+            assert_eq!(error.code(), ErrorCode::Transient);
+            assert!(error.message().contains("refresh-lock contention"));
+            assert!(error.message().contains("retry"));
+            assert!(started.elapsed() >= timeout.saturating_mul(REFRESH_LOCK_ATTEMPTS as u32));
+            drain_bounded_lock_attempts(&order_rx, 0);
+            assert!(matches!(
+                request.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                refresh_lock
+                    .load_secret_token(&backend.0, &principal.id)
+                    .unwrap(),
+                prior_row
+            );
+            assert_eq!(
+                secret_store
+                    .get(&backend.0, &principal.id, "oauth/oauth-test")
+                    .unwrap(),
+                prior_access
+            );
+            assert_eq!(
+                secret_store
+                    .get(&backend.0, &principal.id, "oauth/oauth-test/refresh")
+                    .unwrap()
+                    .unwrap()
+                    .as_bytes(),
+                b"account-a-refresh"
+            );
+        }
+
+        drop(update_guard);
+        provider.resolve(&backend, &principal).await.unwrap();
+        assert!(
+            request
+                .await
+                .unwrap()
+                .contains("refresh_token=account-a-refresh")
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_access_returns_contention_after_bounded_retries_without_a_grant() {
+        assert_refresh_contention_without_usable_access(false).await;
+    }
+
+    #[tokio::test]
+    async fn invalidated_access_returns_contention_for_resolve_and_lease_without_a_grant() {
+        assert_refresh_contention_without_usable_access(true).await;
+    }
+
+    #[tokio::test]
+    async fn access_expiring_during_lock_wait_is_not_retained() {
+        let (token_endpoint, mut request) =
+            one_shot_token_endpoint(200, Vec::new(), String::new()).await;
+        let temp = temp_root();
+        let secret_store = sqlite_store(&temp);
+        let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let backend = BackendId("nucleus".into());
+        let principal = PrincipalView::new("u-expiring-during-wait");
+        let mut refresh_endpoints = endpoints();
+        refresh_endpoints.token_endpoint = token_endpoint;
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            refresh_endpoints,
+            Arc::clone(&secret_store),
+            Arc::clone(&refresh_lock),
+            OAuthStrategy::Device,
+        );
+        let now = pin_clock(&provider);
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-a-access".to_vec(),
+                Some(b"account-a-refresh".to_vec()),
+                Some(now + Duration::from_secs(30)),
+            )
+            .await
+            .unwrap();
+        let update_guard = refresh_lock.lock_for(&backend.0, &principal.id).unwrap();
+        let timeout = Duration::from_millis(300);
+        *provider.update_guard_timeout.lock().unwrap() = Some(timeout);
+        let (order_tx, order_rx) = std::sync::mpsc::channel();
+        *provider.persistence_order_hook.lock().unwrap() = Some(order_tx);
+        let prior_row = provider.load_persisted_token(&backend, &principal).unwrap();
+        let prior_expires_at = provider.persisted_expires_at(&prior_row).unwrap();
+        assert!(
+            provider.access_is_valid(true, prior_expires_at),
+            "the pre-attempt access token is valid"
+        );
+        assert!(
+            !provider.access_is_usable(prior_expires_at),
+            "the pre-attempt access token is inside the refresh skew"
+        );
+        let started = Instant::now();
+        let mut resolving = Box::pin(provider.resolve(&backend, &principal));
+        assert!(futures::poll!(resolving.as_mut()).is_pending());
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::RefreshLockAttempt,
+            "resolution is waiting on its first refresh-lock attempt"
+        );
+        // The token expires while the first attempt waits on the peer's guard.
+        set_clock(&provider, now + Duration::from_secs(31));
+        assert!(!provider.access_is_valid(true, prior_expires_at));
+        let CredentialError::Backend(error) =
+            tokio::time::timeout(Duration::from_secs(5), resolving)
+                .await
+                .unwrap()
+                .unwrap_err()
+        else {
+            panic!("an expired retained token must produce a contention error");
+        };
+        assert_eq!(error.code(), ErrorCode::Transient);
+        assert!(error.message().contains("refresh-lock contention"));
+        assert!(
+            started.elapsed() >= timeout.saturating_mul(REFRESH_LOCK_ATTEMPTS as u32),
+            "the acquisition must spend its whole budget before reporting contention"
+        );
+        drain_bounded_lock_attempts(&order_rx, 1);
+        assert!(matches!(
+            request.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            refresh_lock
+                .load_secret_token(&backend.0, &principal.id)
+                .unwrap(),
+            Some(prior_row)
+        );
+        drop(update_guard);
+    }
+
+    #[tokio::test]
+    async fn expired_access_refreshes_when_peer_releases_during_the_bounded_retry() {
+        let (token_endpoint, mut request) = one_shot_token_endpoint(
+            200,
+            Vec::new(),
+            serde_json::json!({
+                "access_token": "rotated-access",
+                "refresh_token": "rotated-refresh",
+                "expires_in": 3600
+            })
+            .to_string(),
+        )
+        .await;
+        let temp = temp_root();
+        let secret_store = sqlite_store(&temp);
+        let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let backend = BackendId("nucleus".into());
+        let principal = PrincipalView::new("u-released-during-retry");
+        let mut refresh_endpoints = endpoints();
+        refresh_endpoints.token_endpoint = token_endpoint;
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            refresh_endpoints,
+            Arc::clone(&secret_store),
+            Arc::clone(&refresh_lock),
+            OAuthStrategy::Device,
+        );
+        provider
+            .accept_credential(
+                &backend,
+                &principal,
+                b"account-a-access".to_vec(),
+                Some(b"account-a-refresh".to_vec()),
+                Some(SystemTime::now() - Duration::from_secs(120)),
+            )
+            .await
+            .unwrap();
+        let update_guard = refresh_lock.lock_for(&backend.0, &principal.id).unwrap();
+        // This test needs the second attempt to happen, and the loop makes it
+        // only while the acquisition's budget has time left. Under the
+        // production budget (two attempts' worth) a first attempt that a
+        // loaded host stalls past its own length leaves none: a 1 s attempt
+        // has taken over 2 s on a Windows runner. So the acquisition gets a
+        // budget no first attempt uses up, and the second attempt still
+        // waits `timeout`, the window in which the peer releases below. The
+        // other contention tests keep the production budget and check that
+        // the loop gives up once it is spent. If the retry does not come,
+        // the panic below reports how long the acquisition took.
+        let timeout = Duration::from_secs(1);
+        let budget = Duration::from_secs(60);
+        *provider.update_guard_timeout.lock().unwrap() = Some(timeout);
+        *provider.refresh_lock_budget.lock().unwrap() = Some(budget);
+        let (order_tx, order_rx) = std::sync::mpsc::channel();
+        *provider.persistence_order_hook.lock().unwrap() = Some(order_tx);
+        let started = Instant::now();
+        let mut resolving = Box::pin(provider.resolve(&backend, &principal));
+        assert!(futures::poll!(resolving.as_mut()).is_pending());
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::RefreshLockAttempt
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut resolving => panic!(
+                        "resolve returned {result:?} after {:?}, before a second attempt \
+                         started, while the peer held the guard throughout; the loop re-arms \
+                         only while its {budget:?} budget has time left",
+                        started.elapsed()
+                    ),
+                    () = tokio::time::sleep(Duration::from_millis(1)) => {
+                        if let Ok(event) = order_rx.try_recv() {
+                            assert_eq!(event, PersistenceTestEvent::RefreshLockAttempt);
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("refresh starts a second bounded acquisition");
+        assert!(matches!(
+            request.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        drop(update_guard);
+        let resolved = tokio::time::timeout(Duration::from_secs(5), resolving)
+            .await
+            .unwrap()
+            .unwrap();
+        match resolved.bytes.fields.get("oauth") {
+            Some(SecretValue::OAuthToken { token, .. }) => {
+                assert_eq!(token.as_bytes(), b"rotated-access");
+            }
+            other => panic!("expected the refreshed OAuth token, got {other:?}"),
+        }
+        assert!(resolved.expires_at.unwrap() > SystemTime::now());
+        assert!(
+            request
+                .await
+                .unwrap()
+                .contains("refresh_token=account-a-refresh")
+        );
+        assert_eq!(
+            order_rx.try_recv().unwrap(),
+            PersistenceTestEvent::PersistLocked
+        );
+    }
+
+    #[tokio::test]
     async fn resolve_refresh_path_preserves_refresh_token_omitted_by_idp() {
         let (token_endpoint, request) = one_shot_token_endpoint(
             200,
@@ -2060,6 +3067,63 @@ mod tests {
                 .expect("refresh request should reach the IdP")
                 .contains("refresh_token=refresh-secret")
         );
+    }
+
+    /// Runs one successful refresh grant with the provider's scope set to
+    /// `scope` (`None` leaves it unconfigured) and returns the form fields
+    /// the token endpoint received.
+    async fn refresh_grant_form(scope: Option<&str>) -> Vec<(String, String)> {
+        let (token_endpoint, request) = one_shot_token_endpoint(
+            200,
+            Vec::new(),
+            serde_json::json!({"access_token": "refreshed-access", "expires_in": 3600}).to_string(),
+        )
+        .await;
+        let temp = temp_root();
+        let mut refresh_endpoints = endpoints();
+        refresh_endpoints.token_endpoint = token_endpoint;
+        refresh_endpoints.scope = scope.map(str::to_owned);
+        let provider = OAuthCredentialProvider::new(
+            "oauth-test",
+            "nucleus",
+            refresh_endpoints,
+            sqlite_store(&temp),
+            Arc::new(AuthRefreshLock::open(temp.path()).unwrap()),
+            OAuthStrategy::Device,
+        );
+
+        provider
+            .refresh_token_grant("refresh-secret")
+            .await
+            .expect("refresh grant should succeed");
+        let request = request.await.expect("refresh request should reach the IdP");
+        let (_, body) = request
+            .split_once("\r\n\r\n")
+            .expect("refresh request should carry a form body");
+        url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn refresh_grant_sends_the_configured_scope() {
+        let form = refresh_grant_form(Some("api://storage/.default offline_access")).await;
+
+        let scopes: Vec<&str> = form
+            .iter()
+            .filter(|(name, _)| name == "scope")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(scopes, ["api://storage/.default offline_access"]);
+        assert!(form.contains(&("grant_type".into(), "refresh_token".into())));
+    }
+
+    #[tokio::test]
+    async fn refresh_grant_omits_scope_when_none_is_configured() {
+        let form = refresh_grant_form(None).await;
+
+        assert!(form.iter().all(|(name, _)| name != "scope"));
+        assert!(form.contains(&("grant_type".into(), "refresh_token".into())));
     }
 
     #[tokio::test]

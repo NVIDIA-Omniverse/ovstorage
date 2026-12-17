@@ -1,0 +1,464 @@
+file grpc/health/v1/health.proto package grpc.health.v1 syntax proto3
+message .grpc.health.v1.HealthCheckRequest
+  field 1 service LABEL_OPTIONAL TYPE_STRING json=service
+message .grpc.health.v1.HealthCheckResponse
+  field 1 status LABEL_OPTIONAL TYPE_ENUM .grpc.health.v1.HealthCheckResponse.ServingStatus json=status
+  enum .grpc.health.v1.HealthCheckResponse.ServingStatus
+    value 0 UNKNOWN
+    value 1 SERVING
+    value 2 NOT_SERVING
+    value 3 SERVICE_UNKNOWN
+service .grpc.health.v1.Health
+  rpc Check (.grpc.health.v1.HealthCheckRequest) returns (.grpc.health.v1.HealthCheckResponse)
+
+file ovstorage/v2/broker.proto package ovstorage.v2 syntax proto3
+message .ovstorage.v2.ObjectInfo
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 kind LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.ObjectKind json=kind
+  field 3 etag LABEL_OPTIONAL TYPE_STRING proto3_optional json=etag
+  field 4 version LABEL_OPTIONAL TYPE_STRING proto3_optional json=version
+  field 5 size LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=size
+  field 6 mtime_unix_millis LABEL_OPTIONAL TYPE_INT64 proto3_optional json=mtimeUnixMillis
+  field 7 modified_by LABEL_OPTIONAL TYPE_STRING proto3_optional json=modifiedBy
+  field 8 checksums LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.Checksum json=checksums
+  field 9 effective_permissions LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AccessOps json=effectivePermissions
+  field 10 user_metadata LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.ObjectInfo.UserMetadataEntry json=userMetadata
+  field 11 system_metadata LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.ObjectInfo.SystemMetadataEntry json=systemMetadata
+  field 12 etag_strength LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.EtagStrength json=etagStrength
+  field 13 versioned_address LABEL_OPTIONAL TYPE_STRING proto3_optional json=versionedAddress
+  message .ovstorage.v2.ObjectInfo.UserMetadataEntry map_entry
+    field 1 key LABEL_OPTIONAL TYPE_STRING json=key
+    field 2 value LABEL_OPTIONAL TYPE_STRING json=value
+  message .ovstorage.v2.ObjectInfo.SystemMetadataEntry map_entry
+    field 1 key LABEL_OPTIONAL TYPE_STRING json=key
+    field 2 value LABEL_OPTIONAL TYPE_STRING json=value
+message .ovstorage.v2.IfDestExists
+  field 1 kind LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.IfDestExistsKind json=kind
+  field 2 match_etag LABEL_OPTIONAL TYPE_STRING proto3_optional json=matchEtag
+message .ovstorage.v2.Checksum
+  field 1 algorithm LABEL_OPTIONAL TYPE_STRING json=algorithm
+  field 2 value LABEL_OPTIONAL TYPE_BYTES json=value
+message .ovstorage.v2.AccessOps
+  field 1 read LABEL_OPTIONAL TYPE_BOOL json=read
+  field 2 write LABEL_OPTIONAL TYPE_BOOL json=write
+  field 3 delete LABEL_OPTIONAL TYPE_BOOL json=delete
+  field 4 update_metadata LABEL_OPTIONAL TYPE_BOOL json=updateMetadata
+message .ovstorage.v2.AccessDecision
+  field 1 allowed LABEL_OPTIONAL TYPE_BOOL json=allowed
+  field 2 denied_ops LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AccessOps json=deniedOps
+  field 3 reason LABEL_OPTIONAL TYPE_STRING json=reason
+message .ovstorage.v2.ByteRange
+  field 1 start LABEL_OPTIONAL TYPE_UINT64 json=start
+  field 2 end_inclusive LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=endInclusive
+message .ovstorage.v2.StatOptions
+  field 1 full_metadata LABEL_OPTIONAL TYPE_BOOL json=fullMetadata
+  field 2 versioned_address LABEL_OPTIONAL TYPE_BOOL json=versionedAddress
+  field 3 fields LABEL_OPTIONAL TYPE_UINT32 json=fields
+message .ovstorage.v2.ReadOptions
+  field 1 if_match LABEL_OPTIONAL TYPE_STRING proto3_optional json=ifMatch
+  field 2 range LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ByteRange json=range
+message .ovstorage.v2.WriteOptions
+  field 1 if_dest LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.IfDestExists json=ifDest
+  field 2 size_hint LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=sizeHint
+  field 3 message LABEL_OPTIONAL TYPE_STRING proto3_optional json=message
+  field 4 user_metadata LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.WriteOptions.UserMetadataEntry json=userMetadata
+  message .ovstorage.v2.WriteOptions.UserMetadataEntry map_entry
+    field 1 key LABEL_OPTIONAL TYPE_STRING json=key
+    field 2 value LABEL_OPTIONAL TYPE_STRING json=value
+message .ovstorage.v2.DeleteOptions
+  field 1 if_match LABEL_OPTIONAL TYPE_STRING proto3_optional json=ifMatch
+message .ovstorage.v2.ListOptions
+  field 1 recursive LABEL_OPTIONAL TYPE_BOOL json=recursive
+  field 4 full_metadata LABEL_OPTIONAL TYPE_BOOL json=fullMetadata
+  field 5 versioned_address LABEL_OPTIONAL TYPE_BOOL json=versionedAddress
+  field 6 fields LABEL_OPTIONAL TYPE_UINT32 json=fields
+  reserved 2
+  reserved 3
+message .ovstorage.v2.ListVersionsOptions
+  reserved 1
+  reserved 2
+message .ovstorage.v2.CreateDirectoryOptions
+message .ovstorage.v2.DeleteDirectoryOptions
+message .ovstorage.v2.CopyOptions
+  field 1 if_source LABEL_OPTIONAL TYPE_STRING proto3_optional json=ifSource
+  field 2 if_dest LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.IfDestExists json=ifDest
+  field 3 message LABEL_OPTIONAL TYPE_STRING proto3_optional json=message
+message .ovstorage.v2.RenameOptions
+  field 1 if_source LABEL_OPTIONAL TYPE_STRING proto3_optional json=ifSource
+  field 2 if_dest LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.IfDestExists json=ifDest
+  field 3 message LABEL_OPTIONAL TYPE_STRING proto3_optional json=message
+message .ovstorage.v2.AddressRoot
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 display_name LABEL_OPTIONAL TYPE_STRING json=displayName
+  field 3 backend_kind LABEL_OPTIONAL TYPE_STRING json=backendKind
+  field 4 connection_id LABEL_OPTIONAL TYPE_STRING json=connectionId
+  field 5 visibility LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.AddressVisibility json=visibility
+  field 6 user_metadata LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.AddressRoot.UserMetadataEntry json=userMetadata
+  field 7 capabilities LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.Capabilities json=capabilities
+  field 8 case_insensitive LABEL_OPTIONAL TYPE_BOOL json=caseInsensitive
+  reserved 9
+  reserved 10
+  reserved "services"
+  reserved "services_refreshed_at_unix_nanos"
+  message .ovstorage.v2.AddressRoot.UserMetadataEntry map_entry
+    field 1 key LABEL_OPTIONAL TYPE_STRING json=key
+    field 2 value LABEL_OPTIONAL TYPE_STRING json=value
+message .ovstorage.v2.Capabilities
+  field 1 supports_if_match_write LABEL_OPTIONAL TYPE_BOOL json=supportsIfMatchWrite
+  field 2 supports_no_overwrite_write LABEL_OPTIONAL TYPE_BOOL json=supportsNoOverwriteWrite
+  field 3 supports_native_metadata_patch LABEL_OPTIONAL TYPE_BOOL json=supportsNativeMetadataPatch
+  field 4 supports_metadata_rewrite_emulation LABEL_OPTIONAL TYPE_BOOL json=supportsMetadataRewriteEmulation
+  field 5 writes_are_atomic LABEL_OPTIONAL TYPE_BOOL json=writesAreAtomic
+  field 6 supports_server_side_copy LABEL_OPTIONAL TYPE_BOOL json=supportsServerSideCopy
+  field 7 supports_server_side_rename LABEL_OPTIONAL TYPE_BOOL json=supportsServerSideRename
+  field 8 supports_atomic_rename LABEL_OPTIONAL TYPE_BOOL json=supportsAtomicRename
+  field 9 has_real_directories LABEL_OPTIONAL TYPE_BOOL json=hasRealDirectories
+  field 10 supports_write LABEL_OPTIONAL TYPE_BOOL json=supportsWrite
+  field 11 supports_write_stream LABEL_OPTIONAL TYPE_BOOL json=supportsWriteStream
+  field 12 supports_write_redirect LABEL_OPTIONAL TYPE_BOOL json=supportsWriteRedirect
+  field 13 supports_delete LABEL_OPTIONAL TYPE_BOOL json=supportsDelete
+  field 14 supports_list LABEL_OPTIONAL TYPE_BOOL json=supportsList
+  field 15 wants_list_backed_stat LABEL_OPTIONAL TYPE_BOOL json=wantsListBackedStat
+  field 16 supports_recursive_list LABEL_OPTIONAL TYPE_BOOL json=supportsRecursiveList
+  field 17 populates_subdirectory_metadata LABEL_OPTIONAL TYPE_BOOL json=populatesSubdirectoryMetadata
+  field 18 supports_create_directory LABEL_OPTIONAL TYPE_BOOL json=supportsCreateDirectory
+  field 19 supports_delete_directory LABEL_OPTIONAL TYPE_BOOL json=supportsDeleteDirectory
+  field 20 supports_version_listing LABEL_OPTIONAL TYPE_BOOL json=supportsVersionListing
+  field 21 version_list_order LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.VersionListOrder proto3_optional json=versionListOrder
+  field 22 populates_effective_permissions_on_stat LABEL_OPTIONAL TYPE_BOOL json=populatesEffectivePermissionsOnStat
+  field 23 supports_access_check LABEL_OPTIONAL TYPE_BOOL json=supportsAccessCheck
+  field 24 supports_watch_directory LABEL_OPTIONAL TYPE_BOOL json=supportsWatchDirectory
+  field 25 watch_directory_kinds LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ChangeKindSet json=watchDirectoryKinds
+  field 27 watch_directory_max_lag_millis LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=watchDirectoryMaxLagMillis
+  field 28 redirect_size_threshold LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=redirectSizeThreshold
+  field 29 supports_copy LABEL_OPTIONAL TYPE_BOOL proto3_optional json=supportsCopy
+  field 30 supports_rename LABEL_OPTIONAL TYPE_BOOL proto3_optional json=supportsRename
+  field 31 supports_if_match_delete LABEL_OPTIONAL TYPE_BOOL proto3_optional json=supportsIfMatchDelete
+  field 32 list_entry_fields LABEL_OPTIONAL TYPE_UINT32 json=listEntryFields
+  field 33 stat_fields LABEL_OPTIONAL TYPE_UINT32 json=statFields
+  reserved 26
+message .ovstorage.v2.ChangeKindSet
+  field 1 created LABEL_OPTIONAL TYPE_BOOL json=created
+  field 2 modified LABEL_OPTIONAL TYPE_BOOL json=modified
+  field 3 deleted LABEL_OPTIONAL TYPE_BOOL json=deleted
+  field 4 metadata_changed LABEL_OPTIONAL TYPE_BOOL json=metadataChanged
+message .ovstorage.v2.HttpRequest
+  field 1 method LABEL_OPTIONAL TYPE_STRING json=method
+  field 2 url LABEL_OPTIONAL TYPE_STRING json=url
+  field 3 headers LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.Header json=headers
+message .ovstorage.v2.Header
+  field 1 name LABEL_OPTIONAL TYPE_STRING json=name
+  field 2 value LABEL_OPTIONAL TYPE_STRING json=value
+message .ovstorage.v2.RedirectScope
+  field 1 physical_url_prefix LABEL_OPTIONAL TYPE_STRING json=physicalUrlPrefix
+  field 2 operations LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AccessOps json=operations
+  field 3 expires_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=expiresAtUnixMillis
+  field 4 credential LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.RedirectCredential json=credential
+message .ovstorage.v2.ReadRedirect
+  field 1 request LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.HttpRequest json=request
+  field 2 expires_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=expiresAtUnixMillis
+  field 3 scope LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.RedirectScope json=scope
+  field 4 audit_id LABEL_OPTIONAL TYPE_STRING json=auditId
+  field 5 policy_epoch LABEL_OPTIONAL TYPE_UINT64 json=policyEpoch
+  field 6 response_parsing LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ResponseParsing json=responseParsing
+message .ovstorage.v2.WriteRedirect
+  field 1 request LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.HttpRequest json=request
+  field 2 body_source LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.RedirectBodySource json=bodySource
+  field 3 expires_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=expiresAtUnixMillis
+  field 4 scope LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.RedirectScope json=scope
+  field 5 audit_id LABEL_OPTIONAL TYPE_STRING json=auditId
+  field 6 policy_epoch LABEL_OPTIONAL TYPE_UINT64 json=policyEpoch
+  field 7 result_capture LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ResultCapture json=resultCapture
+message .ovstorage.v2.ResponseParsing
+  field 1 etag_header LABEL_OPTIONAL TYPE_STRING proto3_optional json=etagHeader
+  field 2 version_header LABEL_OPTIONAL TYPE_STRING proto3_optional json=versionHeader
+  field 3 size_header LABEL_OPTIONAL TYPE_STRING proto3_optional json=sizeHeader
+  field 4 mtime_header LABEL_OPTIONAL TYPE_STRING proto3_optional json=mtimeHeader
+  field 5 mtime_format LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.MtimeFormat json=mtimeFormat
+  field 6 system_metadata_headers LABEL_REPEATED TYPE_STRING json=systemMetadataHeaders
+  field 7 content_checksum_header LABEL_OPTIONAL TYPE_STRING proto3_optional json=contentChecksumHeader
+  field 8 content_checksum_algorithm LABEL_OPTIONAL TYPE_STRING proto3_optional json=contentChecksumAlgorithm
+  field 9 checksum_headers LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.ChecksumHeader json=checksumHeaders
+  field 10 etag_strength LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.EtagStrength json=etagStrength
+  field 11 user_metadata_header_prefixes LABEL_REPEATED TYPE_STRING json=userMetadataHeaderPrefixes
+  field 12 declared_etag LABEL_OPTIONAL TYPE_STRING proto3_optional json=declaredEtag
+message .ovstorage.v2.ChecksumHeader
+  field 1 algorithm LABEL_OPTIONAL TYPE_STRING json=algorithm
+  field 2 header LABEL_OPTIONAL TYPE_STRING json=header
+message .ovstorage.v2.ResultCapture
+  field 1 headers LABEL_REPEATED TYPE_STRING json=headers
+  field 2 body_max_bytes LABEL_OPTIONAL TYPE_UINT32 json=bodyMaxBytes
+message .ovstorage.v2.RedirectBodySource
+  field 1 empty LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.Empty oneof=source json=empty
+  field 2 user_bytes LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.UserBytes oneof=source json=userBytes
+  field 3 inline_bytes LABEL_OPTIONAL TYPE_BYTES oneof=source json=inlineBytes
+message .ovstorage.v2.Empty
+message .ovstorage.v2.UserBytes
+  field 1 offset LABEL_OPTIONAL TYPE_UINT64 json=offset
+  field 2 len LABEL_OPTIONAL TYPE_UINT64 json=len
+message .ovstorage.v2.WriteRedirectBatch
+  field 1 redirects LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.WriteRedirect json=redirects
+  field 2 continuation LABEL_OPTIONAL TYPE_BYTES json=continuation
+message .ovstorage.v2.RedirectResult
+  field 1 status_code LABEL_OPTIONAL TYPE_UINT32 json=statusCode
+  field 2 captured_headers LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.Header json=capturedHeaders
+  field 3 captured_body LABEL_OPTIONAL TYPE_BYTES json=capturedBody
+message .ovstorage.v2.RedirectResultBatch
+  field 1 results LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.RedirectResult json=results
+message .ovstorage.v2.WriteResult
+  field 1 info LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=info
+message .ovstorage.v2.ChangeEvent
+  field 1 object LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectChange oneof=event json=object
+  field 2 lapsed LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.LapsedChange oneof=event json=lapsed
+  field 3 opened LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.Empty oneof=event json=opened
+message .ovstorage.v2.ObjectChange
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 kind LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.ChangeKind json=kind
+  field 3 etag LABEL_OPTIONAL TYPE_STRING proto3_optional json=etag
+  field 4 version LABEL_OPTIONAL TYPE_STRING proto3_optional json=version
+  field 5 size LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=size
+  field 6 mtime_unix_millis LABEL_OPTIONAL TYPE_INT64 proto3_optional json=mtimeUnixMillis
+  field 7 at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=atUnixMillis
+  reserved 8
+message .ovstorage.v2.LapsedChange
+  field 1 since_unix_millis LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=sinceUnixMillis
+  reserved 2
+message .ovstorage.v2.ErrorDetail
+  field 1 code LABEL_OPTIONAL TYPE_STRING json=code
+  field 2 message LABEL_OPTIONAL TYPE_STRING json=message
+  field 3 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 4 audit_id LABEL_OPTIONAL TYPE_STRING json=auditId
+  field 5 policy_epoch LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=policyEpoch
+  field 6 identity LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ErrorIdentityContext oneof=context json=identity
+  field 7 auth LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ErrorAuthContext oneof=context json=auth
+  field 8 partial LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ErrorPartialContext oneof=context json=partial
+  field 9 next_action LABEL_OPTIONAL TYPE_STRING proto3_optional json=nextAction
+message .ovstorage.v2.ErrorIdentityContext
+  field 1 new_etag LABEL_OPTIONAL TYPE_STRING proto3_optional json=newEtag
+message .ovstorage.v2.ErrorAuthContext
+  field 1 connection_id LABEL_OPTIONAL TYPE_STRING json=connectionId
+  field 2 reason LABEL_OPTIONAL TYPE_STRING proto3_optional json=reason
+  field 3 expired_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 proto3_optional json=expiredAtUnixMillis
+message .ovstorage.v2.ErrorPartialContext
+  field 1 completed LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.PartialStage json=completed
+  field 2 failed LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.PartialStage json=failed
+  field 3 failed_outcome LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.StageOutcome json=failedOutcome
+  field 4 rollback LABEL_OPTIONAL TYPE_ENUM .ovstorage.v2.RollbackEffect json=rollback
+message .ovstorage.v2.ListAddressRootsRequest
+message .ovstorage.v2.ListAddressRootsResponse
+  field 1 roots LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.AddressRoot json=roots
+message .ovstorage.v2.WatchAddressRootsRequest
+message .ovstorage.v2.AddressRootsChange
+  field 1 snapshot LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AddressRootsSnapshot oneof=kind json=snapshot
+  field 2 added LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AddressRootsAdded oneof=kind json=added
+  field 3 removed LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AddressRootsRemoved oneof=kind json=removed
+message .ovstorage.v2.AddressRootsSnapshot
+  field 1 roots LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.AddressRoot json=roots
+message .ovstorage.v2.AddressRootsAdded
+  field 1 roots LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.AddressRoot json=roots
+message .ovstorage.v2.AddressRootsRemoved
+  field 1 roots LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.AddressRoot json=roots
+message .ovstorage.v2.StatRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.StatOptions json=options
+message .ovstorage.v2.StatResponse
+  field 1 info LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=info
+message .ovstorage.v2.ReadRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ReadOptions json=options
+message .ovstorage.v2.ReadResponse
+  field 1 info LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectInfo oneof=result json=info
+  field 2 body LABEL_OPTIONAL TYPE_BYTES oneof=result json=body
+  field 3 redirect LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ReadRedirect oneof=result json=redirect
+message .ovstorage.v2.WriteRequest
+  field 1 open LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteOpen oneof=step json=open
+  field 2 chunk LABEL_OPTIONAL TYPE_BYTES oneof=step json=chunk
+  field 3 redirect_results LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.RedirectResultBatch oneof=step json=redirectResults
+message .ovstorage.v2.WriteOpen
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteOptions json=options
+message .ovstorage.v2.WriteResponse
+  field 1 accept_upload LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.Empty oneof=step json=acceptUpload
+  field 2 redirects LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteRedirectBatch oneof=step json=redirects
+  field 3 done LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteResult oneof=step json=done
+message .ovstorage.v2.WriteRedirectRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteOptions json=options
+message .ovstorage.v2.WriteRedirectResponse
+  field 1 redirects LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteRedirectBatch json=redirects
+message .ovstorage.v2.ContinueWriteRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 redirects LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteRedirectBatch json=redirects
+  field 3 results LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.RedirectResultBatch json=results
+message .ovstorage.v2.ContinueWriteResponse
+  field 1 redirects LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteRedirectBatch oneof=step json=redirects
+  field 2 done LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteResult oneof=step json=done
+message .ovstorage.v2.DeleteRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.DeleteOptions json=options
+message .ovstorage.v2.DeleteResponse
+message .ovstorage.v2.ListRequest
+  field 1 prefix LABEL_OPTIONAL TYPE_STRING json=prefix
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ListOptions json=options
+message .ovstorage.v2.ListResponse
+  field 1 items LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=items
+message .ovstorage.v2.ListVersionsRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ListVersionsOptions json=options
+message .ovstorage.v2.ListVersionsResponse
+  field 1 items LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=items
+message .ovstorage.v2.GetLatestVersionRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+message .ovstorage.v2.GetLatestVersionResponse
+  field 1 version LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=version
+message .ovstorage.v2.WatchDirectoryRequest
+  field 1 prefix LABEL_OPTIONAL TYPE_STRING json=prefix
+  field 2 recursive LABEL_OPTIONAL TYPE_BOOL json=recursive
+  field 3 include_metadata_changes LABEL_OPTIONAL TYPE_BOOL json=includeMetadataChanges
+  field 5 poll_interval_millis LABEL_OPTIONAL TYPE_UINT64 json=pollIntervalMillis
+  reserved 4
+message .ovstorage.v2.WatchDirectoryResponse
+  field 1 event LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ChangeEvent json=event
+message .ovstorage.v2.CreateDirectoryRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.CreateDirectoryOptions json=options
+message .ovstorage.v2.CreateDirectoryResponse
+  field 1 info LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=info
+message .ovstorage.v2.DeleteDirectoryRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.DeleteDirectoryOptions json=options
+message .ovstorage.v2.DeleteDirectoryResponse
+message .ovstorage.v2.CopyRequest
+  field 1 source LABEL_OPTIONAL TYPE_STRING json=source
+  field 2 destination LABEL_OPTIONAL TYPE_STRING json=destination
+  field 3 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.CopyOptions json=options
+message .ovstorage.v2.CopyResponse
+  field 1 result LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.WriteResult json=result
+message .ovstorage.v2.RenameRequest
+  field 1 source LABEL_OPTIONAL TYPE_STRING json=source
+  field 2 destination LABEL_OPTIONAL TYPE_STRING json=destination
+  field 3 options LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.RenameOptions json=options
+message .ovstorage.v2.RenameResponse
+message .ovstorage.v2.UpdateMetadataRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 if_match LABEL_OPTIONAL TYPE_STRING proto3_optional json=ifMatch
+  field 3 allow_rewrite_emulation LABEL_OPTIONAL TYPE_BOOL json=allowRewriteEmulation
+  field 4 user_metadata_set LABEL_REPEATED TYPE_MESSAGE .ovstorage.v2.UpdateMetadataRequest.UserMetadataSetEntry json=userMetadataSet
+  field 5 user_metadata_remove LABEL_REPEATED TYPE_STRING json=userMetadataRemove
+  field 6 message LABEL_OPTIONAL TYPE_STRING proto3_optional json=message
+  message .ovstorage.v2.UpdateMetadataRequest.UserMetadataSetEntry map_entry
+    field 1 key LABEL_OPTIONAL TYPE_STRING json=key
+    field 2 value LABEL_OPTIONAL TYPE_STRING json=value
+message .ovstorage.v2.UpdateMetadataResponse
+  field 1 info LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ObjectInfo json=info
+message .ovstorage.v2.CheckAccessRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 operations LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AccessOps json=operations
+message .ovstorage.v2.CheckAccessResponse
+  field 1 decision LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AccessDecision json=decision
+message .ovstorage.v2.AuthRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+message .ovstorage.v2.AuthEventEnvelope
+  field 1 open_browser LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AuthOpenBrowser oneof=event json=openBrowser
+  field 2 device_code LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AuthDeviceCode oneof=event json=deviceCode
+  field 3 progress LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AuthProgress oneof=event json=progress
+  field 4 succeeded LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AuthSucceeded oneof=event json=succeeded
+  field 5 failed LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AuthFailed oneof=event json=failed
+  field 6 cancelled LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.AuthCancelled oneof=event json=cancelled
+message .ovstorage.v2.AuthOpenBrowser
+  field 1 url LABEL_OPTIONAL TYPE_STRING json=url
+  field 2 expires_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=expiresAtUnixMillis
+message .ovstorage.v2.AuthDeviceCode
+  field 1 user_code LABEL_OPTIONAL TYPE_STRING json=userCode
+  field 2 verification_url LABEL_OPTIONAL TYPE_STRING json=verificationUrl
+  field 3 expires_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=expiresAtUnixMillis
+  field 4 interval_millis LABEL_OPTIONAL TYPE_UINT64 json=intervalMillis
+message .ovstorage.v2.AuthProgress
+  field 1 message LABEL_OPTIONAL TYPE_STRING json=message
+message .ovstorage.v2.AuthSucceeded
+  field 1 connection_id LABEL_OPTIONAL TYPE_STRING json=connectionId
+message .ovstorage.v2.AuthFailed
+  field 1 error LABEL_OPTIONAL TYPE_MESSAGE .ovstorage.v2.ErrorDetail json=error
+message .ovstorage.v2.AuthCancelled
+message .ovstorage.v2.RegisterCredentialRequest
+  field 1 address LABEL_OPTIONAL TYPE_STRING json=address
+  field 2 access_token LABEL_OPTIONAL TYPE_BYTES json=accessToken
+  field 3 refresh_token LABEL_OPTIONAL TYPE_BYTES json=refreshToken
+  field 4 expires_at_unix_millis LABEL_OPTIONAL TYPE_UINT64 json=expiresAtUnixMillis
+message .ovstorage.v2.RegisterCredentialResponse
+enum .ovstorage.v2.EtagStrength
+  value 0 ETAG_STRENGTH_UNSPECIFIED
+  value 1 ETAG_STRENGTH_STRONG
+  value 2 ETAG_STRENGTH_WEAK
+enum .ovstorage.v2.ObjectKind
+  value 0 OBJECT_KIND_UNSPECIFIED
+  value 4 OBJECT_KIND_FILE
+  value 1 OBJECT_KIND_DIRECTORY
+  value 2 OBJECT_KIND_DIRECTORY_MARKER
+  value 3 OBJECT_KIND_DIRECTORY_INFERRED
+enum .ovstorage.v2.IfDestExistsKind
+  value 0 IF_DEST_EXISTS_KIND_UNSPECIFIED
+  value 3 IF_DEST_EXISTS_KIND_OVERWRITE
+  value 1 IF_DEST_EXISTS_KIND_FAIL
+  value 2 IF_DEST_EXISTS_KIND_MATCH_ETAG
+enum .ovstorage.v2.VersionListOrder
+  value 0 VERSION_LIST_ORDER_UNSPECIFIED
+  value 3 VERSION_LIST_ORDER_NEWEST
+  value 1 VERSION_LIST_ORDER_OLDEST
+  value 2 VERSION_LIST_ORDER_UNORDERED
+enum .ovstorage.v2.AddressVisibility
+  value 0 ADDRESS_VISIBILITY_UNSPECIFIED
+  value 3 ADDRESS_VISIBILITY_VISIBLE
+  value 1 ADDRESS_VISIBILITY_HIDDEN
+  value 2 ADDRESS_VISIBILITY_SUPPRESSED
+enum .ovstorage.v2.RedirectCredential
+  value 0 REDIRECT_CREDENTIAL_UNSPECIFIED
+  value 1 REDIRECT_CREDENTIAL_NONE
+  value 2 REDIRECT_CREDENTIAL_REQUEST
+  value 3 REDIRECT_CREDENTIAL_CONNECTION
+enum .ovstorage.v2.MtimeFormat
+  value 0 MTIME_FORMAT_UNSPECIFIED
+  value 3 MTIME_FORMAT_RFC1123
+  value 1 MTIME_FORMAT_ISO8601
+  value 2 MTIME_FORMAT_UNIX_SECONDS
+enum .ovstorage.v2.ChangeKind
+  value 0 CHANGE_KIND_UNSPECIFIED
+  value 4 CHANGE_KIND_CREATED
+  value 1 CHANGE_KIND_MODIFIED
+  value 2 CHANGE_KIND_DELETED
+  value 3 CHANGE_KIND_METADATA_CHANGED
+enum .ovstorage.v2.PartialStage
+  value 0 PARTIAL_STAGE_UNSPECIFIED
+  value 1 PARTIAL_STAGE_OBJECT_DATA
+  value 2 PARTIAL_STAGE_USER_METADATA
+  value 3 PARTIAL_STAGE_SOURCE_REMOVAL
+enum .ovstorage.v2.StageOutcome
+  value 0 STAGE_OUTCOME_UNSPECIFIED
+  value 1 STAGE_OUTCOME_NOT_APPLIED
+  value 2 STAGE_OUTCOME_UNKNOWN
+enum .ovstorage.v2.RollbackEffect
+  value 0 ROLLBACK_EFFECT_UNSPECIFIED
+  value 1 ROLLBACK_EFFECT_RESTORES_PRIOR_STATE
+  value 2 ROLLBACK_EFFECT_DESTROYS_REQUESTED_WORK
+service .ovstorage.v2.BrokerService
+  rpc ListAddressRoots (.ovstorage.v2.ListAddressRootsRequest) returns (.ovstorage.v2.ListAddressRootsResponse)
+  rpc WatchAddressRoots (.ovstorage.v2.WatchAddressRootsRequest) returns (stream .ovstorage.v2.AddressRootsChange)
+  rpc Stat (.ovstorage.v2.StatRequest) returns (.ovstorage.v2.StatResponse)
+  rpc Read (.ovstorage.v2.ReadRequest) returns (stream .ovstorage.v2.ReadResponse)
+  rpc Write (stream .ovstorage.v2.WriteRequest) returns (stream .ovstorage.v2.WriteResponse)
+  rpc WriteRedirect (.ovstorage.v2.WriteRedirectRequest) returns (.ovstorage.v2.WriteRedirectResponse)
+  rpc ContinueWrite (.ovstorage.v2.ContinueWriteRequest) returns (.ovstorage.v2.ContinueWriteResponse)
+  rpc Delete (.ovstorage.v2.DeleteRequest) returns (.ovstorage.v2.DeleteResponse)
+  rpc List (.ovstorage.v2.ListRequest) returns (stream .ovstorage.v2.ListResponse)
+  rpc ListVersions (.ovstorage.v2.ListVersionsRequest) returns (stream .ovstorage.v2.ListVersionsResponse)
+  rpc GetLatestVersion (.ovstorage.v2.GetLatestVersionRequest) returns (.ovstorage.v2.GetLatestVersionResponse)
+  rpc WatchDirectory (.ovstorage.v2.WatchDirectoryRequest) returns (stream .ovstorage.v2.WatchDirectoryResponse)
+  rpc CreateDirectory (.ovstorage.v2.CreateDirectoryRequest) returns (.ovstorage.v2.CreateDirectoryResponse)
+  rpc DeleteDirectory (.ovstorage.v2.DeleteDirectoryRequest) returns (.ovstorage.v2.DeleteDirectoryResponse)
+  rpc Copy (.ovstorage.v2.CopyRequest) returns (.ovstorage.v2.CopyResponse)
+  rpc Rename (.ovstorage.v2.RenameRequest) returns (.ovstorage.v2.RenameResponse)
+  rpc UpdateMetadata (.ovstorage.v2.UpdateMetadataRequest) returns (.ovstorage.v2.UpdateMetadataResponse)
+  rpc CheckAccess (.ovstorage.v2.CheckAccessRequest) returns (.ovstorage.v2.CheckAccessResponse)
+  rpc Auth (.ovstorage.v2.AuthRequest) returns (stream .ovstorage.v2.AuthEventEnvelope)
+  rpc RegisterCredential (.ovstorage.v2.RegisterCredentialRequest) returns (.ovstorage.v2.RegisterCredentialResponse)
+

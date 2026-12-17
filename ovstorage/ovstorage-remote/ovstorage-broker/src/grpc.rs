@@ -3,11 +3,14 @@
 
 use super::*;
 use crate::write_body::{
-    AccumulateWriteChunk, WRITE_BODY_BYTE_CAP, WRITE_STREAM_THRESHOLD, WriteBodyAccumulator,
+    AccumulateWriteChunk, WRITE_STREAM_THRESHOLD, WRITE_STREAM_WINDOW_BYTES, WriteBodyAccumulator,
+    compact_write_chunk,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
 mod auth;
+mod tcp;
 
 use auth::{GrpcAuthStream, bridge_auth_stream, register_credential_payload_from_proto};
 
@@ -25,9 +28,20 @@ const BROKER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Time the server waits for a PING ack before declaring a client dead.
 const BROKER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn blocking_recv_body_chunk(
-    rx: &async_channel::Receiver<ovstorage::Result<Vec<u8>>>,
-) -> Option<ovstorage::Result<Vec<u8>>> {
+/// Frames the streamed-write bridge may queue, in addition to the byte window.
+const WRITE_STREAM_QUEUE_FRAMES: usize = 16;
+
+/// Window permits per streamed chunk. A frame larger than the whole window
+/// takes the whole window, so it waits for every earlier chunk and still runs.
+fn write_window_permits(len: usize) -> u32 {
+    const _: () = assert!(WRITE_STREAM_WINDOW_BYTES <= u32::MAX as usize);
+    len.min(WRITE_STREAM_WINDOW_BYTES) as u32
+}
+
+/// One streamed-write chunk and the share of the byte window it occupies.
+type WindowedChunk = (ovstorage::Result<Vec<u8>>, Option<OwnedSemaphorePermit>);
+
+fn blocking_recv_body_chunk(rx: &async_channel::Receiver<WindowedChunk>) -> Option<WindowedChunk> {
     if let Ok(handle) = tokio::runtime::Handle::try_current()
         && matches!(
             handle.runtime_flavor(),
@@ -42,16 +56,17 @@ fn blocking_recv_body_chunk(
 /// Validated reader for the Chunk tail of one gRPC write request.
 ///
 /// Every listener-auth mode uses this reader, keeping protocol validation,
-/// cancellation mapping, empty-frame handling, and aggregate size accounting
-/// at one chokepoint. Small-vs-streaming selection happens once beneath auth.
+/// cancellation mapping, and empty-frame handling at one chokepoint.
+/// Small-vs-streaming selection happens once beneath auth. The reader puts no
+/// cap on the cumulative body length: tonic bounds each frame, and the
+/// streaming bridge bounds how many bytes are held at once.
 struct WriteFrameReader {
     stream: tonic::Streaming<pb::WriteRequest>,
-    total: usize,
 }
 
 impl WriteFrameReader {
     fn new(stream: tonic::Streaming<pb::WriteRequest>) -> Self {
-        Self { stream, total: 0 }
+        Self { stream }
     }
 
     async fn next_chunk(&mut self) -> ovstorage::Result<Option<Vec<u8>>> {
@@ -91,71 +106,167 @@ impl WriteFrameReader {
             if chunk.is_empty() {
                 continue;
             }
-            if self.total.saturating_add(chunk.len()) > WRITE_BODY_BYTE_CAP {
-                return Err(ovstorage::Error::new(
-                    ovstorage::ErrorCode::ResourceExhausted,
-                    format!(
-                        "write body exceeded broker buffer cap of {} bytes",
-                        WRITE_BODY_BYTE_CAP
-                    ),
-                ));
-            }
-            self.total += chunk.len();
             return Ok(Some(chunk));
         }
     }
 }
 
+/// Plugin side of the streamed-write bridge.
+///
+/// Each chunk keeps its window permits until the plugin pulls the next one, so
+/// the window covers the chunk the plugin is handling as well as the queue.
+/// Dropping the body closes the window, which stops a producer waiting for
+/// admission even while queued chunks still hold every permit, and drops the
+/// only receiver, which closes the channel and stops a producer waiting on the
+/// client for its next frame.
+struct WindowedBodyReceiver {
+    rx: async_channel::Receiver<WindowedChunk>,
+    window: Arc<Semaphore>,
+    start: Option<oneshot::Sender<()>>,
+    held: Option<OwnedSemaphorePermit>,
+}
+
+impl Iterator for WindowedBodyReceiver {
+    type Item = ovstorage::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(start) = self.start.take()
+            && start.send(()).is_err()
+        {
+            return None;
+        }
+        self.held = None;
+        let (chunk, permit) = blocking_recv_body_chunk(&self.rx)?;
+        self.held = permit;
+        Some(chunk)
+    }
+}
+
+impl Drop for WindowedBodyReceiver {
+    fn drop(&mut self) {
+        self.window.close();
+    }
+}
+
+/// Wait for a chunk's share of the window. `None` means the plugin dropped
+/// the body, so the producer stops reading the client's stream.
+async fn admit_to_window(window: &Arc<Semaphore>, chunk: Vec<u8>) -> Option<WindowedChunk> {
+    let chunk = compact_write_chunk(chunk);
+    let permit = window
+        .clone()
+        .acquire_many_owned(write_window_permits(chunk.len()))
+        .await
+        .ok()?;
+    Some((Ok(chunk), Some(permit)))
+}
+
+/// Present a validated frame reader as a chunk stream that ends after its
+/// first error.
+fn write_frame_chunks(
+    reader: WriteFrameReader,
+) -> impl futures::Stream<Item = ovstorage::Result<Vec<u8>>> + Send + 'static {
+    futures::stream::unfold(Some(reader), |reader| async move {
+        let mut reader = reader?;
+        match reader.next_chunk().await {
+            Ok(Some(chunk)) => Some((Ok(chunk), Some(reader))),
+            Ok(None) => None,
+            Err(error) => Some((Err(error), None)),
+        }
+    })
+}
+
 /// Run one validated frame reader behind the synchronous
 /// [`ovstorage_plugin::BodyStream`] seam.
 fn spawn_write_body_stream(
-    mut reader: WriteFrameReader,
+    reader: WriteFrameReader,
     initial_chunks: Vec<Vec<u8>>,
     wait_for_first_pull: bool,
 ) -> ovstorage_plugin::BodyStream {
-    let (tx, rx) = async_channel::bounded::<ovstorage::Result<Vec<u8>>>(16);
+    spawn_windowed_body_stream(
+        write_frame_chunks(reader),
+        initial_chunks,
+        wait_for_first_pull,
+    )
+}
+
+/// Bridge an async chunk source to the synchronous body a plugin pulls.
+///
+/// The body has no size cap. The producer admits each chunk against a window
+/// of [`WRITE_STREAM_WINDOW_BYTES`] and stops reading the gRPC stream while
+/// the window is full, so a plugin that reads slower than the client sends
+/// holds the client back through HTTP/2 flow control. The bridge holds at most the
+/// window plus one frame awaiting admission. On plugin-auth listeners, body
+/// selection can retain another `WRITE_STREAM_THRESHOLD` of prefix bytes.
+/// The body is read once: a failure after the plugin starts reading fails the
+/// write rather than replaying it.
+fn spawn_windowed_body_stream<S>(
+    source: S,
+    initial_chunks: Vec<Vec<u8>>,
+    wait_for_first_pull: bool,
+) -> ovstorage_plugin::BodyStream
+where
+    S: futures::Stream<Item = ovstorage::Result<Vec<u8>>> + Send + 'static,
+{
+    use futures::StreamExt as _;
+
+    let (tx, rx) = async_channel::bounded::<WindowedChunk>(WRITE_STREAM_QUEUE_FRAMES);
+    let window = Arc::new(Semaphore::new(WRITE_STREAM_WINDOW_BYTES));
     let (start, started) = if wait_for_first_pull {
         let (start, started) = oneshot::channel::<()>();
         (Some(start), Some(started))
     } else {
         (None, None)
     };
+    let producer_window = window.clone();
     tokio::spawn(async move {
         if let Some(started) = started
             && started.await.is_err()
         {
             return;
         }
+        let mut source = std::pin::pin!(source);
         for chunk in initial_chunks {
-            if tx.send(Ok(chunk)).await.is_err() {
+            let Some(item) = admit_to_window(&producer_window, chunk).await else {
+                return;
+            };
+            if tx.send(item).await.is_err() {
                 return;
             }
         }
         loop {
-            match reader.next_chunk().await {
-                Ok(Some(chunk)) => {
-                    if tx.send(Ok(chunk)).await.is_err() {
+            // A plugin that drops the body while the client is idle closes the
+            // channel; stop waiting on the client then rather than holding the
+            // request stream until its next frame.
+            let next = tokio::select! {
+                next = source.next() => next,
+                () = tx.closed() => return,
+            };
+            let Some(next) = next else {
+                return;
+            };
+            match next {
+                Ok(chunk) => {
+                    let Some(item) = admit_to_window(&producer_window, chunk).await else {
+                        return;
+                    };
+                    if tx.send(item).await.is_err() {
                         return;
                     }
                 }
-                Ok(None) => return,
                 Err(error) => {
-                    let _ = tx.send(Err(error)).await;
+                    let _ = tx.send((Err(error), None)).await;
                     return;
                 }
             }
         }
     });
 
-    let mut start = start;
-    ovstorage_plugin::BodyStream::from_iter(std::iter::from_fn(move || {
-        if let Some(start) = start.take()
-            && start.send(()).is_err()
-        {
-            return None;
-        }
-        blocking_recv_body_chunk(&rx)
-    }))
+    ovstorage_plugin::BodyStream::from_iter(WindowedBodyReceiver {
+        rx,
+        window,
+        start,
+        held: None,
+    })
 }
 
 /// Bridge an unread gRPC tail into a body that remains untouched until an
@@ -164,12 +275,12 @@ fn lazy_write_body(stream: tonic::Streaming<pb::WriteRequest>) -> ovstorage_plug
     spawn_write_body_stream(WriteFrameReader::new(stream), Vec::new(), true)
 }
 
-/// Select replayable bytes versus a bounded stream after host preflight.
+/// Select replayable bytes versus a windowed stream after host preflight.
 /// Threshold transitions and byte assembly live in [`WriteBodyAccumulator`],
 /// shared with the beneath-plugin-auth normalizer.
 async fn select_write_body(stream: tonic::Streaming<pb::WriteRequest>) -> ovstorage::Result<Body> {
     let mut reader = WriteFrameReader::new(stream);
-    let mut accumulator = WriteBodyAccumulator::new(WRITE_STREAM_THRESHOLD, WRITE_BODY_BYTE_CAP);
+    let mut accumulator = WriteBodyAccumulator::new(WRITE_STREAM_THRESHOLD);
     loop {
         let Some(chunk) = reader.next_chunk().await? else {
             return Ok(Body::Bytes(accumulator.finish()));
@@ -178,15 +289,6 @@ async fn select_write_body(stream: tonic::Streaming<pb::WriteRequest>) -> ovstor
             AccumulateWriteChunk::Continue => {}
             AccumulateWriteChunk::Stream(prefix) => {
                 return Ok(Body::Stream(spawn_write_body_stream(reader, prefix, false)));
-            }
-            AccumulateWriteChunk::CapExceeded => {
-                return Err(ovstorage::Error::new(
-                    ovstorage::ErrorCode::ResourceExhausted,
-                    format!(
-                        "write body exceeded broker buffer cap of {} bytes",
-                        WRITE_BODY_BYTE_CAP
-                    ),
-                ));
             }
         }
     }
@@ -256,7 +358,13 @@ pub fn spawn_broker_grpc_tcp_listener(
     broker: Arc<Broker>,
     listen: SocketAddr,
 ) -> ovstorage::Result<BrokerGrpcServer> {
-    spawn_broker_grpc_tcp_listener_inner(wrap_broker_in_handle(broker), listen, None, None)
+    spawn_broker_grpc_tcp_listener_inner(
+        wrap_broker_in_handle(broker),
+        listen,
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
 /// SIGHUP-aware variant: shared `BrokerHandle` lets the lifecycle
@@ -266,7 +374,7 @@ pub fn spawn_broker_grpc_tcp_listener_with_handle(
     broker_handle: BrokerHandle,
     listen: SocketAddr,
 ) -> ovstorage::Result<BrokerGrpcServer> {
-    spawn_broker_grpc_tcp_listener_inner(broker_handle, listen, None, None)
+    spawn_broker_grpc_tcp_listener_inner(broker_handle, listen, None, None, Vec::new())
 }
 
 pub fn spawn_broker_grpc_tcp_listener_with_tls(
@@ -274,7 +382,13 @@ pub fn spawn_broker_grpc_tcp_listener_with_tls(
     listen: SocketAddr,
     tls: Option<&BrokerListenerTlsConfig>,
 ) -> ovstorage::Result<BrokerGrpcServer> {
-    spawn_broker_grpc_tcp_listener_inner(wrap_broker_in_handle(broker), listen, tls, None)
+    spawn_broker_grpc_tcp_listener_inner(
+        wrap_broker_in_handle(broker),
+        listen,
+        tls,
+        None,
+        Vec::new(),
+    )
 }
 
 pub fn spawn_broker_grpc_tcp_listener_with_config(
@@ -282,12 +396,10 @@ pub fn spawn_broker_grpc_tcp_listener_with_config(
     listen: SocketAddr,
     listener_config: &BrokerListenerConfig,
 ) -> ovstorage::Result<BrokerGrpcServer> {
-    let forwarded = crate::broker_listener_forwarded_header_config(Some(listener_config))?;
-    spawn_broker_grpc_tcp_listener_inner(
+    spawn_broker_grpc_tcp_listener_with_handle_and_config(
         wrap_broker_in_handle(broker),
         listen,
-        listener_config.tls.as_ref(),
-        forwarded,
+        listener_config,
     )
 }
 
@@ -297,12 +409,37 @@ pub fn spawn_broker_grpc_tcp_listener_with_handle_and_config(
     listener_config: &BrokerListenerConfig,
 ) -> ovstorage::Result<BrokerGrpcServer> {
     let forwarded = crate::broker_listener_forwarded_header_config(Some(listener_config))?;
-    spawn_broker_grpc_tcp_listener_inner(
+    let server = spawn_broker_grpc_tcp_listener_inner(
         broker_handle,
         listen,
         listener_config.tls.as_ref(),
         forwarded,
-    )
+        listener_config.trusted_peers.clone(),
+    )?;
+    warn_if_plaintext_beyond_loopback(listen, listener_config);
+    Ok(server)
+}
+
+/// Say, once per bound listener, that it serves plaintext beyond loopback
+/// because the operator set `allow_plaintext`. The validator accepts the
+/// setting silently (it is a pure predicate that runs more than once per
+/// startup), so the operator-facing statement is made here, where the listener
+/// actually binds.
+fn warn_if_plaintext_beyond_loopback(listen: SocketAddr, listener_config: &BrokerListenerConfig) {
+    if listener_config.allow_plaintext
+        && listener_config.tls.is_none()
+        && !listen.ip().is_loopback()
+    {
+        tracing::warn!(
+            target: "ovstorage.broker.lifecycle",
+            event = "plaintext_listener",
+            bind = %listen,
+            trusted_peers = listener_config.trusted_peers.len(),
+            "listener serves plaintext TCP beyond loopback (allow_plaintext = true): there is \
+             no transport security, so credentials and data cross the network in clear; restrict \
+             who can reach it with network policy and trusted_peers"
+        );
+    }
 }
 
 fn wrap_broker_in_handle(broker: Arc<Broker>) -> BrokerHandle {
@@ -315,8 +452,13 @@ fn spawn_broker_grpc_tcp_listener_inner(
     listen: SocketAddr,
     tls: Option<&BrokerListenerTlsConfig>,
     forwarded: Option<BrokerForwardedHeaderConfig>,
+    trusted_peers: Vec<String>,
 ) -> ovstorage::Result<BrokerGrpcServer> {
     let listener = std::net::TcpListener::bind(listen).map_err(map_io)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+    )]
     listener.set_nonblocking(true).map_err(map_io)?;
     let local_addr = listener.local_addr().map_err(map_io)?;
     let tls_config = match tls {
@@ -350,15 +492,18 @@ fn spawn_broker_grpc_tcp_listener_inner(
                 let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
                     return;
                 };
-                let incoming = TcpListenerStream::new(listener);
+                let incoming = tcp::incoming(listener);
                 let health_handle = broker_handle.clone();
-                let service =
+                let service = crate::rpc_metrics::RpcMetrics::new(
                     pb::broker_service_server::BrokerServiceServer::new(GrpcBrokerService {
                         broker_handle,
                         transport: ListenerTransport::Tcp,
                         forwarded,
+                        trusted_peers,
                     })
-                    .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE);
+                    .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE),
+                    "tcp",
+                );
                 let health = health_pb::health_server::HealthServer::new(GrpcHealthService {
                     broker_handle: health_handle,
                 });
@@ -369,6 +514,8 @@ fn spawn_broker_grpc_tcp_listener_inner(
                 // broker and omnistorage-plugin keepalive policies and
                 // matches `provider_omnistorage/StorageProvider.cpp:1089-1091`.
                 let mut builder = tonic::transport::Server::builder()
+                    // Declarative only: tcp::incoming configures the accepted sockets.
+                    .tcp_nodelay(true)
                     .http2_keepalive_interval(Some(BROKER_KEEPALIVE_INTERVAL))
                     .http2_keepalive_timeout(Some(BROKER_KEEPALIVE_TIMEOUT));
                 if let Some(tls_config) = tls_config {
@@ -467,6 +614,10 @@ pub fn spawn_broker_grpc_unix_socket_listener_with_handle(
         }
     }
     let listener = std::os::unix::net::UnixListener::bind(&path).map_err(map_io)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+    )]
     listener.set_nonblocking(true).map_err(map_io)?;
     let endpoint_url = format!("unix://{}", path.display());
     let (shutdown, shutdown_rx) = oneshot::channel();
@@ -486,13 +637,16 @@ pub fn spawn_broker_grpc_unix_socket_listener_with_handle(
                 };
                 let incoming = UnixListenerStream::new(listener);
                 let health_handle = broker_handle.clone();
-                let service =
+                let service = crate::rpc_metrics::RpcMetrics::new(
                     pb::broker_service_server::BrokerServiceServer::new(GrpcBrokerService {
                         broker_handle,
                         transport: ListenerTransport::Uds,
                         forwarded: None,
+                        trusted_peers: Vec::new(),
                     })
-                    .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE);
+                    .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE),
+                    "uds",
+                );
                 let health = health_pb::health_server::HealthServer::new(GrpcHealthService {
                     broker_handle: health_handle,
                 });
@@ -708,13 +862,16 @@ pub fn spawn_broker_grpc_named_pipe_listener_with_handle(
                 });
                 let _ = ready_tx.send(Ok(()));
                 let health_handle = broker_handle.clone();
-                let service =
+                let service = crate::rpc_metrics::RpcMetrics::new(
                     pb::broker_service_server::BrokerServiceServer::new(GrpcBrokerService {
                         broker_handle,
                         transport: ListenerTransport::NamedPipe,
                         forwarded: None,
+                        trusted_peers: Vec::new(),
                     })
-                    .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE);
+                    .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE),
+                    "named_pipe",
+                );
                 let health = health_pb::health_server::HealthServer::new(GrpcHealthService {
                     broker_handle: health_handle,
                 });
@@ -880,9 +1037,15 @@ pub(crate) enum ListenerTransport {
 
 #[derive(Clone)]
 pub(crate) struct GrpcBrokerService {
-    broker_handle: BrokerHandle,
-    transport: ListenerTransport,
-    forwarded: Option<BrokerForwardedHeaderConfig>,
+    pub(crate) broker_handle: BrokerHandle,
+    pub(crate) transport: ListenerTransport,
+    pub(crate) forwarded: Option<BrokerForwardedHeaderConfig>,
+    /// The listener's `trusted_peers` access list. Empty means unrestricted;
+    /// non-empty admits only TCP peers inside one of the listed networks,
+    /// whichever auth the listener runs. Built-in auth re-checks the same list
+    /// inside its layer; plugin auth never sees it, so this gate is what makes
+    /// the setting an access list for every auth kind.
+    pub(crate) trusted_peers: Vec<String>,
 }
 
 impl GrpcBrokerService {
@@ -890,23 +1053,41 @@ impl GrpcBrokerService {
         self.broker_handle.load_full()
     }
 
+    /// Refuse a TCP caller outside the listener's `trusted_peers`.
+    ///
+    /// A non-empty list restricts every auth kind. A listener that captures
+    /// forwarded identity headers is always gated, so an empty list admits no
+    /// one there: honouring those headers for an unvetted peer would let a
+    /// direct client spoof an identity. Fails closed when the connection peer
+    /// was not captured.
+    fn enforce_trusted_peers<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if self.forwarded.is_none() && self.trusted_peers.is_empty() {
+            return Ok(());
+        }
+        let peer_addr = request.remote_addr().ok_or_else(|| {
+            Status::unauthenticated(
+                "listener restricts its TCP peers with trusted_peers and could not capture the \
+                 connection peer",
+            )
+        })?;
+        let trusted =
+            ovstorage_authz_layer::is_trusted_peer(&peer_addr.to_string(), &self.trusted_peers)
+                .unwrap_or(false);
+        if trusted {
+            Ok(())
+        } else {
+            Err(Status::unauthenticated(format!(
+                "connection peer {peer_addr} is not in this listener's trusted_peers allowlist"
+            )))
+        }
+    }
+
     /// Gather the caller's transport peer credentials + bearer token into a
     /// [`RequestContext`]. The broker performs **no** authentication here: it
     /// only collects the material (only the socket owner can) and stamps it
     /// UNDECODED for the per-listener auth layer.
     fn request_context<T>(&self, request: &Request<T>) -> Result<RequestContext, Status> {
-        if let Some(forwarded) = &self.forwarded {
-            let peer_addr = request.remote_addr().ok_or_else(|| {
-                Status::unauthenticated(
-                    "trusted-proxy listener could not capture the TCP connection peer",
-                )
-            })?;
-            if !forwarded.trusts_peer(&peer_addr.to_string()) {
-                return Err(Status::unauthenticated(format!(
-                    "connection peer {peer_addr} is not in the trusted proxy CIDR allowlist"
-                )));
-            }
-        }
+        self.enforce_trusted_peers(request)?;
         Ok(RequestContext {
             credential: Some(gather_credential(
                 self.transport,
@@ -1155,6 +1336,88 @@ impl Drop for CancelOnDropWatchDirectoryStream {
 
 type GrpcWatchDirectoryStream =
     Pin<Box<dyn Stream<Item = Result<pb::WatchDirectoryResponse, Status>> + Send + 'static>>;
+type GrpcListStream =
+    Pin<Box<dyn Stream<Item = Result<pb::ListResponse, Status>> + Send + 'static>>;
+type GrpcListVersionsStream =
+    Pin<Box<dyn Stream<Item = Result<pb::ListVersionsResponse, Status>> + Send + 'static>>;
+
+/// Forward a stack listing onto a gRPC server stream in bounded frames.
+///
+/// Entries are batched into frames of at most `LIST_FRAME_ENTRIES`; the next
+/// entry is pulled from the stack only after the previous frame was accepted
+/// by the channel, so a slow client holds the upstream listing at its current
+/// position instead of buffering the directory. A mid-stream error becomes
+/// the terminal gRPC status, and the client closing the RPC cancels the stack
+/// stream.
+fn forward_list_stream<F, R>(
+    mut stream: ovstorage::ListStream,
+    cancel: ovstorage::CancellationToken,
+    context: RequestContext,
+    frame: F,
+) -> tokio_stream::wrappers::ReceiverStream<Result<R, Status>>
+where
+    F: Fn(Vec<pb::ObjectInfo>) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    use futures::StreamExt as _;
+
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<R, Status>>(4);
+    let closed_sender = sender.clone();
+    let closed_cancel = cancel.clone();
+    let worker_done = cancel.clone();
+    drop(tokio::spawn(async move {
+        tokio::select! {
+            _ = closed_sender.closed() => closed_cancel.cancel(),
+            _ = worker_done.cancelled() => {}
+        }
+    }));
+    let worker_cancel = cancel.clone();
+    drop(tokio::spawn(async move {
+        let _cancel_guard = worker_cancel.drop_guard();
+        let mut batch = Vec::with_capacity(protocol::LIST_FRAME_ENTRIES);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                next = stream.next() => next,
+            };
+            match next {
+                Some(Ok(item)) => {
+                    batch.push(protocol::object_info_to_proto(&item));
+                    if batch.len() < protocol::LIST_FRAME_ENTRIES {
+                        continue;
+                    }
+                    if sender
+                        .send(Ok(frame(std::mem::take(&mut batch))))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(Err(error)) => {
+                    if !batch.is_empty()
+                        && sender
+                            .send(Ok(frame(std::mem::take(&mut batch))))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                    let _ = sender.send(Err(ctx_status(error, &context))).await;
+                    break;
+                }
+                None => {
+                    if !batch.is_empty() {
+                        let _ = sender.send(Ok(frame(batch))).await;
+                    }
+                    break;
+                }
+            }
+        }
+    }));
+    tokio_stream::wrappers::ReceiverStream::new(receiver)
+}
 type GrpcWatchAddressRootsStream =
     Pin<Box<dyn Stream<Item = Result<pb::AddressRootsChange, Status>> + Send + 'static>>;
 
@@ -1163,6 +1426,8 @@ impl pb::broker_service_server::BrokerService for GrpcBrokerService {
     type ReadStream = GrpcReadStream;
     type WriteStream = GrpcWriteStream;
     type WatchDirectoryStream = GrpcWatchDirectoryStream;
+    type ListStream = GrpcListStream;
+    type ListVersionsStream = GrpcListVersionsStream;
     type WatchAddressRootsStream = GrpcWatchAddressRootsStream;
     type AuthStream = GrpcAuthStream;
 
@@ -1383,10 +1648,11 @@ impl pb::broker_service_server::BrokerService for GrpcBrokerService {
         // body as its authoritative in-Stack request. Both routes feed the same
         // accumulator: here after built-in preflight, or beneath plugin auth
         // after delegation. It coalesces empty/small uploads to replayable Bytes
-        // and preserves over-threshold uploads as a bounded stream.
+        // and passes over-threshold uploads on as a windowed stream.
         let body = if broker.write_admission() == ListenerWriteAdmission::HostPreflight {
             broker
                 .authorize_write(&context, &address)
+                .await
                 .map_err(|e| ctx_status_addr(e, &context, &address))?;
             select_write_body(stream)
                 .await
@@ -1513,7 +1779,7 @@ impl pb::broker_service_server::BrokerService for GrpcBrokerService {
     async fn list(
         &self,
         request: Request<pb::ListRequest>,
-    ) -> Result<GrpcResponse<pb::ListResponse>, Status> {
+    ) -> Result<GrpcResponse<Self::ListStream>, Status> {
         let context = self.request_context(&request)?;
         let request = request.into_inner();
         let prefix = protocol::object_address_from_proto(request.prefix)
@@ -1525,18 +1791,20 @@ impl pb::broker_service_server::BrokerService for GrpcBrokerService {
             object.address = %crate::trace::RedactedUrl(&prefix),
         );
         async move {
-            let page = self
+            let cancel = ovstorage::CancellationToken::new();
+            let stream = self
                 .broker()
                 .list(
                     &context,
                     prefix,
                     protocol::list_options_from_proto(request.options),
+                    Some(cancel.clone()),
                 )
                 .await
                 .map_err(|e| ctx_status(e, &context))?;
-            Ok(GrpcResponse::new(pb::ListResponse {
-                page: Some(protocol::list_page_to_proto(&page)),
-            }))
+            let frames =
+                forward_list_stream(stream, cancel, context, |items| pb::ListResponse { items });
+            Ok(GrpcResponse::new(Box::pin(frames) as Self::ListStream))
         }
         .instrument(span)
         .await
@@ -1545,7 +1813,7 @@ impl pb::broker_service_server::BrokerService for GrpcBrokerService {
     async fn list_versions(
         &self,
         request: Request<pb::ListVersionsRequest>,
-    ) -> Result<GrpcResponse<pb::ListVersionsResponse>, Status> {
+    ) -> Result<GrpcResponse<Self::ListVersionsStream>, Status> {
         let context = self.request_context(&request)?;
         let request = request.into_inner();
         let address = protocol::object_address_from_proto(request.address)
@@ -1557,18 +1825,23 @@ impl pb::broker_service_server::BrokerService for GrpcBrokerService {
             object.address = %crate::trace::RedactedUrl(&address),
         );
         async move {
-            let items = self
+            let cancel = ovstorage::CancellationToken::new();
+            let stream = self
                 .broker()
                 .list_versions(
                     &context,
                     address,
                     protocol::list_versions_options_from_proto(request.options),
+                    Some(cancel.clone()),
                 )
                 .await
                 .map_err(|e| ctx_status(e, &context))?;
-            Ok(GrpcResponse::new(pb::ListVersionsResponse {
-                items: items.iter().map(protocol::object_info_to_proto).collect(),
-            }))
+            let frames = forward_list_stream(stream, cancel, context, |items| {
+                pb::ListVersionsResponse { items }
+            });
+            Ok(GrpcResponse::new(
+                Box::pin(frames) as Self::ListVersionsStream
+            ))
         }
         .instrument(span)
         .await
@@ -1983,11 +2256,81 @@ mod watch_stream_drop_tests {
 }
 
 #[cfg(test)]
+mod plaintext_listener_warn_tests {
+    use super::*;
+
+    fn listener(allow_plaintext: bool, tls: bool) -> BrokerListenerConfig {
+        BrokerListenerConfig {
+            bind: "0.0.0.0:8787".into(),
+            tls: tls.then(|| BrokerListenerTlsConfig {
+                cert_path: "server.crt".into(),
+                key_path: "server.key".into(),
+                client_ca_path: None,
+            }),
+            trusted_proxy: false,
+            allow_plaintext,
+            trusted_peers: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
+            auth: Some(toml::Value::String("anonymous".into())),
+        }
+    }
+
+    fn warns_for(
+        listen: &str,
+        config: &BrokerListenerConfig,
+    ) -> Vec<ovstorage_test_log::CapturedEvent> {
+        let ((), events) = ovstorage_test_log::capture(|| {
+            warn_if_plaintext_beyond_loopback(listen.parse().unwrap(), config);
+        });
+        events
+            .into_iter()
+            .filter(|event| {
+                event.target() == "ovstorage.broker.lifecycle"
+                    && event.level() == tracing::Level::WARN
+            })
+            .collect()
+    }
+
+    /// A plaintext listener that is reachable beyond loopback says so once, at
+    /// bind, naming the opt-in, the bind and the size of the access list. The
+    /// validator accepts the setting silently, so this is the operator's only
+    /// reminder that the listener carries no transport security.
+    #[test]
+    fn plaintext_beyond_loopback_warns_once_naming_the_risk() {
+        for listen in ["0.0.0.0:8787", "10.1.2.3:8787", "[::]:8787"] {
+            let warns = warns_for(listen, &listener(true, false));
+            assert_eq!(warns.len(), 1, "{listen}: {warns:?}");
+            let warn = &warns[0];
+            assert_eq!(warn.field_text("event"), Some("plaintext_listener"));
+            assert_eq!(warn.field_text("bind"), Some(listen));
+            assert_eq!(warn.field_text("trusted_peers"), Some("2"));
+            let message = warn.message().unwrap();
+            assert!(message.contains("allow_plaintext"), "{message}");
+            assert!(message.contains("no transport security"), "{message}");
+        }
+    }
+
+    /// Nothing to warn about: loopback needs no opt-in, TLS is transport
+    /// security, and a listener that did not opt in could not have been
+    /// validated onto a public bind in the first place.
+    #[test]
+    fn no_warning_where_the_listener_is_not_plaintext_beyond_loopback() {
+        for (listen, config) in [
+            ("127.0.0.1:8787", listener(true, false)),
+            ("[::1]:8787", listener(true, false)),
+            ("0.0.0.0:8787", listener(true, true)),
+            ("0.0.0.0:8787", listener(false, false)),
+        ] {
+            let warns = warns_for(listen, &config);
+            assert!(warns.is_empty(), "{listen}: {warns:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod write_chunk_classify_tests {
     use crate::write_body::{ChunkDisposition, classify_write_chunk};
 
     const THRESHOLD: usize = 1024;
-    const CAP: usize = 4096;
 
     /// OOM guard: an unbounded run of empty chunk frames is always discarded
     /// and never advances the buffered length, so `buffered`/`buffered_len` stay
@@ -2001,7 +2344,7 @@ mod write_chunk_classify_tests {
         let mut buffered_frames = 0usize;
         let mut buffered_len = 0usize;
         for _ in 0..1_000_000 {
-            match classify_write_chunk(0, buffered_len, THRESHOLD, CAP) {
+            match classify_write_chunk(0, buffered_len, THRESHOLD) {
                 ChunkDisposition::Discard => {}
                 ChunkDisposition::Buffer => {
                     buffered_frames += 1;
@@ -2021,24 +2364,284 @@ mod write_chunk_classify_tests {
     fn non_empty_chunk_dispositions() {
         // Under threshold → buffered.
         assert_eq!(
-            classify_write_chunk(512, 0, THRESHOLD, CAP),
+            classify_write_chunk(512, 0, THRESHOLD),
             ChunkDisposition::Buffer
         );
         // Crossing the threshold → overflow to the streaming path.
         assert_eq!(
-            classify_write_chunk(600, 512, THRESHOLD, CAP),
+            classify_write_chunk(600, 512, THRESHOLD),
             ChunkDisposition::Overflow
         );
-        // Crossing the absolute cap → reject.
+        // No cumulative cap: a body far past the threshold still streams.
         assert_eq!(
-            classify_write_chunk(1, CAP, THRESHOLD, CAP),
-            ChunkDisposition::CapExceeded
+            classify_write_chunk(1, usize::MAX, THRESHOLD),
+            ChunkDisposition::Overflow
         );
         // A zero-length frame is discarded even when buffered_len is already high.
         assert_eq!(
-            classify_write_chunk(0, CAP, THRESHOLD, CAP),
+            classify_write_chunk(0, usize::MAX, THRESHOLD),
             ChunkDisposition::Discard
         );
+    }
+}
+
+#[cfg(test)]
+mod windowed_body_stream_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    const FRAME: usize = 1024 * 1024;
+    const FRAMES: usize = 64;
+    const TOTAL: usize = FRAME * FRAMES;
+    /// The most a write may have read from its source and not yet handed past
+    /// the plugin: the window plus the one frame waiting to enter it.
+    const HELD_BOUND: usize = WRITE_STREAM_WINDOW_BYTES + FRAME;
+
+    #[tokio::test]
+    async fn admitted_allocation_matches_its_window_charge() {
+        let window = Arc::new(Semaphore::new(64));
+        let mut frame = Vec::with_capacity(4096);
+        frame.push(7);
+        let (chunk, _permit) = admit_to_window(&window, frame).await.unwrap();
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk, [7]);
+        assert_eq!(chunk.capacity(), 64 - window.available_permits());
+    }
+
+    /// A fast source of `FRAMES` patterned frames that counts what the bridge
+    /// has pulled from it, standing in for a client sending at full speed.
+    fn counting_source(
+        pulled: Arc<AtomicUsize>,
+    ) -> impl futures::Stream<Item = ovstorage::Result<Vec<u8>>> + Send + 'static {
+        futures::stream::iter((0..FRAMES).map(move |frame| {
+            pulled.fetch_add(FRAME, Ordering::SeqCst);
+            Ok(vec![frame as u8; FRAME])
+        }))
+    }
+
+    /// Sets its flag when dropped; a source carrying one reports when the
+    /// bridge has let go of it.
+    struct SetOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `source`, flagging `dropped` once the bridge drops it.
+    fn guarded<S>(
+        source: S,
+        dropped: Arc<AtomicBool>,
+    ) -> impl futures::Stream<Item = ovstorage::Result<Vec<u8>>> + Send + 'static
+    where
+        S: futures::Stream<Item = ovstorage::Result<Vec<u8>>> + Send + 'static,
+    {
+        use futures::StreamExt as _;
+        let guard = SetOnDrop(dropped);
+        source.map(move |item| {
+            let _ = &guard;
+            item
+        })
+    }
+
+    /// Wait for `flag` to be set, failing with `what` after a deadline.
+    async fn eventually(flag: &AtomicBool, what: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Wait until `counter` has moved and then stops moving, and return its
+    /// value. A counter still at zero has not started, so it never settles.
+    async fn settled(counter: &AtomicUsize) -> usize {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut last = counter.load(Ordering::SeqCst);
+        let mut stable_since = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = counter.load(Ordering::SeqCst);
+            if now != last {
+                last = now;
+                stable_since = tokio::time::Instant::now();
+            } else if now > 0 && stable_since.elapsed() >= Duration::from_millis(200) {
+                return now;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "source pull count never settled"
+            );
+        }
+    }
+
+    /// A plugin that has not started reading holds the source back once the
+    /// window is full: the bridge pulls a window's worth, not the object.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unread_body_holds_at_most_the_window() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let body = spawn_windowed_body_stream(counting_source(pulled.clone()), Vec::new(), false);
+
+        let held = settled(&pulled).await;
+        assert!(
+            held >= WRITE_STREAM_WINDOW_BYTES,
+            "the bridge should fill its window ahead of the plugin, pulled {held}"
+        );
+        assert!(
+            held <= HELD_BOUND,
+            "an unread body must hold at most {HELD_BOUND} bytes, pulled {held} of {TOTAL}"
+        );
+
+        let received = tokio::task::spawn_blocking(move || {
+            let mut received = 0usize;
+            for (frame, chunk) in body.enumerate() {
+                let chunk = chunk.unwrap();
+                assert!(chunk.iter().all(|byte| *byte == frame as u8));
+                received += chunk.len();
+            }
+            received
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, TOTAL, "the windowed body must carry every byte");
+    }
+
+    /// A plugin that reads slower than the source sends never lets the bridge
+    /// run further ahead than the window, at any point of the write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_plugin_keeps_the_body_within_the_window() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let body = spawn_windowed_body_stream(counting_source(pulled.clone()), Vec::new(), false);
+
+        let (max_ahead, received) = tokio::task::spawn_blocking(move || {
+            let mut released = 0usize;
+            let mut max_ahead = 0usize;
+            for chunk in body {
+                let chunk = chunk.unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+                max_ahead = max_ahead.max(pulled.load(Ordering::SeqCst) - released);
+                released += chunk.len();
+            }
+            (max_ahead, released)
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, TOTAL);
+        assert!(
+            max_ahead <= HELD_BOUND,
+            "the bridge ran {max_ahead} bytes ahead of the plugin; bound is {HELD_BOUND}"
+        );
+    }
+
+    /// A frame larger than the window takes the whole window instead of
+    /// waiting forever for permits that do not exist.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frame_larger_than_the_window_still_streams() {
+        let large = vec![7u8; WRITE_STREAM_WINDOW_BYTES * 2];
+        let source = futures::stream::iter(vec![Ok(vec![1u8; FRAME]), Ok(large.clone())]);
+        let body = spawn_windowed_body_stream(source, vec![vec![0u8; FRAME]], false);
+        let chunks = tokio::task::spawn_blocking(move || {
+            body.map(|chunk| chunk.unwrap().len()).collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        assert_eq!(chunks, vec![FRAME, FRAME, large.len()]);
+    }
+
+    /// A source failure reaches the plugin as the body's last item; a streamed
+    /// body is not replayable, so the write fails instead of retrying.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_failure_ends_the_body_with_its_error() {
+        let source = futures::stream::iter(vec![
+            Ok(vec![1u8; FRAME]),
+            Err(ovstorage::Error::new(
+                ovstorage::ErrorCode::Cancelled,
+                "client cancelled write",
+            )),
+            Ok(vec![2u8; FRAME]),
+        ]);
+        let body = spawn_windowed_body_stream(source, Vec::new(), false);
+        let items = tokio::task::spawn_blocking(move || {
+            body.map(|chunk| chunk.map(|chunk| chunk.len()).map_err(|e| e.code()))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        assert_eq!(items, vec![Ok(FRAME), Err(ovstorage::ErrorCode::Cancelled)]);
+    }
+
+    /// Dropping the body, as a plugin that fails mid-write does, closes the
+    /// window and stops the bridge reading the source.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_body_stops_reading_the_source() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let body = spawn_windowed_body_stream(counting_source(pulled.clone()), Vec::new(), false);
+        tokio::task::spawn_blocking(move || {
+            let mut body = body;
+            body.next_chunk().unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        let stopped = settled(&pulled).await;
+        assert!(
+            stopped <= HELD_BOUND + FRAME,
+            "a dropped body must stop the source, pulled {stopped} of {TOTAL}"
+        );
+    }
+
+    /// A body dropped unread while its queued chunks hold the whole window
+    /// still releases the source: closing the window wakes the producer that
+    /// waits for permits no queued chunk will give back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_body_with_a_full_window_releases_the_source() {
+        const LARGE: usize = WRITE_STREAM_WINDOW_BYTES / 2;
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let counted = pulled.clone();
+        let source = futures::stream::iter((0..FRAMES).map(move |_| {
+            counted.fetch_add(LARGE, Ordering::SeqCst);
+            Ok(vec![0u8; LARGE])
+        }));
+        let body = spawn_windowed_body_stream(guarded(source, dropped.clone()), Vec::new(), false);
+
+        let held = settled(&pulled).await;
+        assert_eq!(
+            held,
+            WRITE_STREAM_WINDOW_BYTES + LARGE,
+            "two queued frames fill the window and a third waits for it"
+        );
+        drop(body);
+        eventually(
+            &dropped,
+            "a body dropped with a full window must release the source",
+        )
+        .await;
+    }
+
+    /// A body dropped while the client sends nothing releases the source at
+    /// once instead of holding the request stream until the client's next
+    /// frame.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_body_releases_an_idle_source() {
+        use futures::StreamExt as _;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source =
+            futures::stream::once(async { Ok(vec![1u8; FRAME]) }).chain(futures::stream::pending());
+        let body = spawn_windowed_body_stream(guarded(source, dropped.clone()), Vec::new(), false);
+        tokio::task::spawn_blocking(move || {
+            let mut body = body;
+            assert_eq!(body.next_chunk().unwrap().unwrap().len(), FRAME);
+        })
+        .await
+        .unwrap();
+        eventually(
+            &dropped,
+            "a body dropped while the source is idle must release the source",
+        )
+        .await;
     }
 }
 

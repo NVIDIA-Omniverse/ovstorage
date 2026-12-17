@@ -9,7 +9,7 @@ use nucleus_client::types::{
     Copy2Response, CreateAssetResult, CreateDirectoryResult, Delete2Response,
     GetACLResolvedResponses, GetCheckpointsResponse, List2Response, MoveResponse, PathAtBranch,
     PathAtVersion, PathPermission, PathType, PathsToCopy, PathsToRename, ReadAssetVersionResult,
-    Stat2Result, StatusType, UpdateAssetResult,
+    Stat2Result, StatusType, SubscribeListResponse, UpdateAssetResult,
 };
 use nucleus_transport::{Subscription, Transport, TransportError};
 use ovstorage_plugin::{
@@ -25,11 +25,19 @@ use ovstorage_plugin::{
 pub(crate) trait NucleusOps: Send + Sync {
     async fn stat2(&self, path: PathAtVersion) -> Result<Stat2Result>;
 
-    async fn read_asset_version(
-        &self,
-        path: PathAtVersion,
-        etag: Option<String>,
-    ) -> Result<ReadAssetVersionResult>;
+    /// The content frame of the server's answer to `read_asset_version`.
+    ///
+    /// omni1's `etag` argument to this RPC is a history cursor, not a
+    /// precondition, so it is never sent: every answer starts at the asset's
+    /// last full update. A caller's read pin is checked against the etag of
+    /// the returned frame instead.
+    ///
+    /// Only the first frame is read, as the Client Library reads it: its
+    /// content is the asset's whole content, because the server's delta
+    /// updates are not written. A first frame that is not `OK` (an error
+    /// status, or a `Latest` with no content frame before it) is returned for
+    /// the caller to map.
+    async fn read_asset_version(&self, path: PathAtVersion) -> Result<ReadAssetVersionResult>;
 
     async fn create_asset(
         &self,
@@ -71,13 +79,15 @@ pub(crate) trait NucleusOps: Send + Sync {
 
     async fn get_acl_resolved(&self, paths: Vec<PathAtVersion>) -> Result<GetACLResolvedResponses>;
 
+    /// Consume the first frame and map its status before returning the established watch.
     async fn open_subscribe_list(&self, path: PathAtBranch) -> Result<WatchHandle>;
 }
 
-/// Live `subscribe_list` subscription drained on a dedicated OS thread so it
-/// can be polled from sync host code without re-entering tokio's runtime.
+/// Live `subscribe_list` subscription after the first frame's status has been
+/// mapped. If that frame carried an entry, the watch pump delivers it first.
 pub(crate) struct WatchHandle {
     pub subscription: Subscription,
+    pub first_event: Option<Vec<u8>>,
 }
 
 /// Production adapter that drives a real nucleus transport.
@@ -99,12 +109,11 @@ impl<T: Transport + 'static> NucleusOps for RuntimeOps<T> {
             .map_err(classify_transport_err)
     }
 
-    async fn read_asset_version(
-        &self,
-        path: PathAtVersion,
-        etag: Option<String>,
-    ) -> Result<ReadAssetVersionResult> {
-        let mut sub = <T as Omni1>::read_asset_version(&self.transport, path, etag)
+    async fn read_asset_version(&self, path: PathAtVersion) -> Result<ReadAssetVersionResult> {
+        // No cursor: a cursor skips history entries up to the one it names,
+        // so a cursor naming the newest entry leaves only the closing `Latest`
+        // frame, with no content.
+        let mut sub = <T as Omni1>::read_asset_version(&self.transport, path, None)
             .await
             .map_err(classify_transport_err)?;
         let (mut resp, blob): (ReadAssetVersionResult, _) =
@@ -241,10 +250,24 @@ impl<T: Transport + 'static> NucleusOps for RuntimeOps<T> {
     }
 
     async fn open_subscribe_list(&self, path: PathAtBranch) -> Result<WatchHandle> {
-        let subscription = <T as Omni1>::subscribe_list(&self.transport, path)
+        let mut subscription = <T as Omni1>::subscribe_list(&self.transport, path)
             .await
             .map_err(classify_transport_err)?;
-        Ok(WatchHandle { subscription })
+        let raw = subscription
+            .recv_raw()
+            .await
+            .map_err(classify_transport_err)?;
+        let resp: SubscribeListResponse = serde_json::from_slice(&raw.json).map_err(|err| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("invalid Nucleus subscribe_list frame: {err}"),
+            )
+        })?;
+        subscribe_list_status_to_result(resp.status)?;
+        Ok(WatchHandle {
+            subscription,
+            first_event: resp.entry.is_some().then_some(raw.json),
+        })
     }
 }
 
@@ -409,6 +432,24 @@ pub(crate) fn status_to_result(status: StatusType, op: &str) -> Result<()> {
     }
 }
 
+pub(crate) fn subscribe_list_status_to_result(status: StatusType) -> Result<()> {
+    match status {
+        StatusType::ResourceBusy | StatusType::QuotaReached => Err(Error::new(
+            ErrorCode::ResourceExhausted,
+            format!("nucleus subscribe_list: {status:?}"),
+        )),
+        StatusType::MountExistsUnderPath => Err(Error::new(
+            ErrorCode::Unsupported,
+            "nucleus subscribe_list: mount exists under the watched path",
+        )),
+        StatusType::AccessLost => Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "nucleus subscribe_list: read access to the watched folder was revoked",
+        )),
+        _ => status_to_result(status, "subscribe_list"),
+    }
+}
+
 /// Translate an omni1 ACL permission set into `EffectivePermissions`.
 /// Nucleus has no separate metadata permission, so metadata changes ride on the `write` bit.
 pub(crate) fn acl_to_effective_permissions(acl: &[PathPermission]) -> EffectivePermissions {
@@ -431,6 +472,83 @@ pub(crate) fn acl_to_effective_permissions(acl: &[PathPermission]) -> EffectiveP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{CannedResponse, MockTransport, RawFrame};
+    use futures::FutureExt;
+
+    #[test]
+    fn subscribe_list_maps_establishment_statuses() {
+        for status in [StatusType::Latest, StatusType::OK] {
+            subscribe_list_status_to_result(status).unwrap();
+        }
+        for (status, code) in [
+            (StatusType::Denied, ErrorCode::PermissionDenied),
+            (StatusType::ResourceBusy, ErrorCode::ResourceExhausted),
+            (StatusType::QuotaReached, ErrorCode::ResourceExhausted),
+            (StatusType::MountExistsUnderPath, ErrorCode::Unsupported),
+        ] {
+            assert_eq!(
+                subscribe_list_status_to_result(status).unwrap_err().code(),
+                code
+            );
+        }
+        let err = subscribe_list_status_to_result(StatusType::TokenExpired).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AuthExpired);
+        assert!(matches!(err.context(), Some(ErrorContext::Auth { .. })));
+    }
+
+    #[tokio::test]
+    async fn open_subscribe_list_waits_for_latest() {
+        let mock = MockTransport::new();
+        let answer = mock.enqueue_held("Connection", "subscribe_list");
+        let ops = RuntimeOps::new(mock);
+        let mut open = ops.open_subscribe_list(PathAtBranch {
+            path: "/".into(),
+            branch: None,
+        });
+        assert!(open.as_mut().now_or_never().is_none());
+        assert_ne!(answer.subscription_id(), 0);
+        answer.send(RawFrame::subscribe_latest()).await;
+        let handle = open
+            .now_or_never()
+            .expect("Latest establishes the watch")
+            .unwrap();
+        assert!(handle.first_event.is_none());
+    }
+
+    #[tokio::test]
+    async fn open_subscribe_list_reports_first_frame_errors() {
+        for (frames, code) in [
+            (
+                vec![RawFrame::from_json(
+                    &serde_json::json!({"status": StatusType::ResourceBusy}),
+                )],
+                ErrorCode::ResourceExhausted,
+            ),
+            (
+                vec![RawFrame::from_json(&serde_json::json!({}))],
+                ErrorCode::Internal,
+            ),
+            (vec![], ErrorCode::Transient),
+        ] {
+            let mock = MockTransport::new();
+            mock.enqueue(CannedResponse {
+                interface: "Connection".into(),
+                method: "subscribe_list".into(),
+                frames,
+            });
+            let ops = RuntimeOps::new(mock);
+            let result = ops
+                .open_subscribe_list(PathAtBranch {
+                    path: "/".into(),
+                    branch: None,
+                })
+                .await;
+            let Err(err) = result else {
+                panic!("expected open to fail with {code:?}")
+            };
+            assert_eq!(err.code(), code);
+        }
+    }
 
     #[test]
     fn timeout_transport_error_surfaces_retryable() {

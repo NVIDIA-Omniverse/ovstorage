@@ -28,8 +28,10 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
+import _release_container
 import _release_platforms
 import _version
 from _repo import (
@@ -42,7 +44,7 @@ from _repo import (
 )
 
 # Binary names shipped at the dist root.
-BINARIES = ("ovstorage", "ovstorage-broker", "ovstorage-rest")
+BINARIES = ("ovstorage", "ovstorage-broker", "ovstorage-mcp", "ovstorage-rest")
 
 # Default host config templates (RFC-0066). The hosts declare their Stack
 # as data and refuse to start (broker/REST) or start empty (CLI/MCP) with no
@@ -56,18 +58,19 @@ CONFIG_FILES = (
     "ovstorage-remote/ovstorage-rest/ovstorage-rest.toml",
 )
 
-# Public Layer cdylibs ship in `dist/plugins/`; hosts dlopen backend, wrapper,
-# and router factories from this directory. Authz is a private built-in Layer, not a
-# separate cdylib. `ovstorage-plugin-test-abi` (the conformance backend's cdylib
-# export) ships too (test_only) so consumers can opt in to the conformance
-# fixture. Values are cargo package names; the cdylib filename replaces '-'
-# with '_'.
+# `plugins/` holds the production Layer cdylibs that hosts sweep for backend,
+# wrapper, and router factories. Authz is a private built-in Layer, not a cdylib.
+# The conformance fixture is `test_only`: Rust/Python directory discovery skips
+# it, but the C API has only by-path `ovstorage_load_plugin`, which returns
+# PluginRejected when allow_test_plugins is false. A C/C++ host loading every
+# file in `plugins/` must never find the fixture there. It ships in the sibling
+# `test-plugins/` directory for callers that opt in. Values are cargo package
+# names; PLUGIN_ARTIFACT_STEMS overrides the default hyphen-to-underscore stem.
 PLUGINS = (
     "ovstorage-plugin-core-abi",
     "ovstorage-plugin-cache-abi",
     "ovstorage-plugin-hub-cache-abi",
     "ovstorage-plugin-http-abi",
-    "ovstorage-plugin-test-abi",
     "ovstorage-plugin-services-client",
     "ovstorage-plugin-s3",
     "ovstorage-plugin-gcs",
@@ -77,6 +80,7 @@ PLUGINS = (
     "ovstorage-plugin-nucleus",
     "ovstorage-plugin-broker",
 )
+TEST_PLUGINS = ("ovstorage-plugin-test-abi",)
 
 PLUGIN_ARTIFACT_STEMS = {
     "ovstorage-plugin-core-abi": "ovstorage_plugin_core",
@@ -85,24 +89,27 @@ PLUGIN_ARTIFACT_STEMS = {
     "ovstorage-plugin-http-abi": "ovstorage_plugin_http",
 }
 
-# The conformance fixture is `test_only`: hosts refuse it unless a caller opts
-# in, so it has no place in a public wheel. Everything else in `PLUGINS` is
-# bundled by default -- dropping a plugin out is a decision made here, not an
-# omission made by forgetting to add it.
-WHEEL_PLUGIN_EXCLUDES = ("ovstorage-plugin-test-abi",)
-WHEEL_PLUGINS = tuple(p for p in PLUGINS if p not in WHEEL_PLUGIN_EXCLUDES)
+# The wheel bundles exactly the production set held in `plugins/`.
+# _release_platforms.verify_wheel cross-checks every wheel plugin against
+# staging/plugins/<name>, so these lists must stay identical. TEST_PLUGINS is
+# kept out of both.
+WHEEL_PLUGINS = PLUGINS
 WHEEL_PLUGIN_INVENTORY = "inventory.json"
 
 ROOT_DIST_FILES = ("AGENTS.md", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
 ARCHIVE_MANIFEST_FILE = _release_platforms.MANIFEST_NAME
+PLUGINS_DIR = "plugins"
+TEST_PLUGINS_DIR = "test-plugins"
+TEST_VECTORS_DIR = "test-vectors"
 # `wheels` is deliberately absent: the wheel is built beside the staging tree
 # and published as its own release asset, not carried inside the archive.
 DIST_DIRECTORIES = (
-    "plugins",
+    PLUGINS_DIR,
+    TEST_PLUGINS_DIR,
+    TEST_VECTORS_DIR,
     "config",
     "docs",
     "skills",
-    "services",
     "c-source",
 )
 VERSION_FILE = "VERSION"
@@ -123,55 +130,10 @@ SHIPPED_SKILL_PREFIXES = ("ovstorage-user-", "ovstorage-operator-")
 # CC BY 4.0 requires the license text + grant accompany the material.
 SHIPPED_SKILL_ROOT_FILES = ("LICENSE.txt", "NOTICE.txt", "README.md")
 
-SERVICES_RELEASE_ROOT_FILES = ("README.md", "AGENTS.md")
-SERVICES_RELEASE_FILES = (
-    "apis/README.md",
-    "apis/storage-api/AGENTS.md",
-    "apis/storage-api/CHANGELOG.md",
-    "apis/storage-api/LICENSE.txt",
-    "apis/storage-api/LICENSE_HEADER.txt",
-    "apis/storage-api/PRODUCT_TERMS_OMNIVERSE.txt",
-    "apis/storage-api/PROMPTS.md",
-    "apis/storage-api/README.md",
-    "apis/storage-api/SECURITY.md",
-    "apis/storage-api/run_tests.sh",
-    "apis/permissions-api/LICENSE.txt",
-    "apis/permissions-api/LICENSE_HEADER.txt",
-    "apis/permissions-api/PRODUCT_TERMS_OMNIVERSE.txt",
-    "apis/permissions-api/README.md",
-    "apis/permissions-api/SECURITY.md",
-    "apis/notifications-api/README.md",
-    "apis/notifications-api/aggregation/CHANGELOG.md",
-    "apis/notifications-api/aggregation/LICENSE.txt",
-    "apis/notifications-api/aggregation/OSS_LICENSE.txt",
-    "apis/notifications-api/aggregation/PRODUCT_TERMS_OMNIVERSE.txt",
-    "apis/notifications-api/aggregation/SECURITY.md",
-    "apis/notifications-api/consumer/CHANGELOG.md",
-    "apis/notifications-api/consumer/LICENSE.txt",
-    "apis/notifications-api/consumer/OSS_LICENSE.txt",
-    "apis/notifications-api/consumer/PRODUCT_TERMS_OMNIVERSE.txt",
-    "apis/notifications-api/consumer/SECURITY.md",
-)
-SERVICES_RELEASE_DIRS = (
-    "docs",
-    "templates",
-    "skills",
-    "apis/storage-api/openapi",
-    "apis/storage-api/proto",
-    "apis/storage-api/docs",
-    "apis/storage-api/conformance_tests",
-    "apis/storage-api/filesystem_example",
-    "apis/storage-api/templates",
-    "apis/permissions-api/openapi",
-    "apis/permissions-api/protos",
-    "apis/permissions-api/docs",
-    "apis/notifications-api/aggregation/openapi",
-    "apis/notifications-api/aggregation/protos",
-    "apis/notifications-api/aggregation/docs",
-    "apis/notifications-api/consumer/openapi",
-    "apis/notifications-api/consumer/protos",
-    "apis/notifications-api/consumer/docs",
-)
+# A source map (`.js.map`, `.css.map`) is a build artifact of minified web
+# assets: it carries their unminified source, which no reader of the archive
+# needs. `verify_staged_layout` refuses any file whose name ends with it.
+SOURCE_MAP_SUFFIX = ".map"
 
 # Dev/build artifacts that must not ship in the release archive.
 EXCLUDE_DIRS = (
@@ -210,15 +172,15 @@ def release_archive(release: bool, platform: str) -> None:
             "release archive requires a clean tracked checkout; commit or stash "
             "the reported changes before packaging"
         )
-    _cargo_build(root, release)
+    _build_for_archive(root, release, platform_record)
     version = _version.read_pyproject_version(root)
     stem = f"ovstorage-v{version}-{platform}"
     dist = root / "dist"
     staging = dist / stem
     # The wheel is built into `dist/wheels/`, a sibling of the staging tree
     # rather than a child of it, so the archive does not carry it. The archive
-    # already ships every plugin under `plugins/`; a wheel that bundles the same
-    # cdylibs would ship all of them a second time, and a `.whl` is already
+    # already ships every production plugin under `plugins/`; a wheel bundling
+    # the same cdylibs would ship all of them a second time, and a `.whl` is already
     # deflated, so the archive would grow by the whole plugin payload. The wheel
     # is published as its own release asset instead.
     _assemble(root, staging, release, wheel=False)
@@ -240,6 +202,7 @@ def release_archive(release: bool, platform: str) -> None:
         source_dirty=source_dirty,
         root=root,
     )
+    verify_staged_layout(staging)
     _summarize(staging, True, wheels_dir=dist / "wheels")
     print(f"wheel: {wheel}")
 
@@ -265,6 +228,48 @@ def release_archive(release: bool, platform: str) -> None:
     print(f"archive: {archive}")
 
 
+def archive_entries(binary_name: Callable[[str], str] = lambda name: name) -> set[str]:
+    """The release archive's top-level entries: files by name, directories with a
+    trailing slash. `binary_name` spells the executables; `_release_layout`
+    checks RELEASE_LAYOUT.md against their platform-neutral names."""
+    entries = {binary_name(binary) for binary in BINARIES}
+    entries |= {f"{name}/" for name in DIST_DIRECTORIES}
+    entries |= {VERSION_FILE, ARCHIVE_MANIFEST_FILE, *ROOT_DIST_FILES}
+    if EXAMPLES:
+        entries.add("examples/")
+    return entries
+
+
+def verify_staged_layout(staging: Path) -> None:
+    """Refuse a staged archive unless its top level is exactly `archive_entries`
+    and no file in it is a source map.
+
+    Runs after the manifest is written, so the manifest is one of the entries;
+    `_release_platforms.verify_archive` then holds the archive to that manifest.
+    """
+    found = {
+        f"{entry.name}/" if entry.is_dir() else entry.name for entry in staging.iterdir()
+    }
+    expected = archive_entries(exe_filename)
+    problems = []
+    if missing := sorted(expected - found):
+        problems.append("missing " + ", ".join(missing))
+    if unexpected := sorted(found - expected):
+        problems.append("unexpected " + ", ".join(unexpected))
+    source_maps = sorted(
+        path.relative_to(staging).as_posix()
+        for path in staging.rglob("*")
+        if path.is_file() and path.name.lower().endswith(SOURCE_MAP_SUFFIX)
+    )
+    if source_maps:
+        problems.append("source maps " + ", ".join(source_maps))
+    if problems:
+        raise TaskError(
+            f"staged release archive {staging.name} does not match the declared "
+            "layout: " + "; ".join(problems)
+        )
+
+
 def _release_input_paths() -> tuple[str, ...]:
     example_paths = tuple(
         f"ovstorage-core/examples/{example}" for example in EXAMPLES
@@ -288,12 +293,22 @@ def wheel_only(release: bool) -> None:
 # --- assembly -----------------------------------------------------------------
 
 
-def _cargo_build(root: Path, release: bool) -> None:
+def _cargo_build_args(release: bool) -> list[str]:
     base = ["cargo", "build"]
     if release:
         base.append("--release")
+    return base + ["--workspace"]
 
-    run(base + ["--workspace"], cwd=root, label="cargo build --workspace")
+
+def _cargo_build(root: Path, release: bool) -> None:
+    run(_cargo_build_args(release), cwd=root, label="cargo build --workspace")
+
+
+def _build_for_archive(root: Path, release: bool, platform_record: dict[str, str]) -> None:
+    if platform_record["os"] == "Linux":
+        _release_container.cargo_build(root, _cargo_build_args(release))
+    else:
+        _cargo_build(root, release)
 
 
 def _assemble(root: Path, dist: Path, release: bool, wheel: bool) -> None:
@@ -310,16 +325,11 @@ def _assemble(root: Path, dist: Path, release: bool, wheel: bool) -> None:
         name = exe_filename(binary)
         _copy_artifact(target / name, dist / name)
 
-    plugins_dir = dist / "plugins"
-    plugins_dir.mkdir(parents=True, exist_ok=True)
-    for plugin in PLUGINS:
-        so = dll_filename(PLUGIN_ARTIFACT_STEMS.get(plugin, plugin.replace("-", "_")))
-        _copy_artifact(target / so, plugins_dir / so)
+    _copy_plugins(target, dist)
 
     _copy_config_templates(root, dist)
     _copy_public_docs(root, dist)
     _copy_shipped_skills(root, dist)
-    _copy_services_release_surface(root, dist)
 
     if EXAMPLES:
         examples_dir = dist / "examples"
@@ -328,6 +338,7 @@ def _assemble(root: Path, dist: Path, release: bool, wheel: bool) -> None:
             _copy_dir_recursive(root / "ovstorage-core/examples" / ex, examples_dir / ex)
 
     _copy_dir_recursive(root / C_SOURCE_DIR, dist / "c-source")
+    _copy_dir_recursive(root / TEST_VECTORS_DIR, dist / TEST_VECTORS_DIR)
 
     _copy_root_dist_files(root, dist)
 
@@ -341,10 +352,13 @@ def _assemble(root: Path, dist: Path, release: bool, wheel: bool) -> None:
 def _summarize(dist: Path, wheel: bool, wheels_dir: Path | None = None) -> None:
     print(f"dist/ assembled at {dist}")
     print(f"  binaries:  {len(BINARIES)} bin")
-    print(f"  plugins:   {len(PLUGINS)} cdylib in plugins/ ({len(WHEEL_PLUGINS)} in the wheel)")
+    print(
+        f"  plugins:   {len(PLUGINS)} production cdylib in {PLUGINS_DIR}/ "
+        f"({len(WHEEL_PLUGINS)} in the wheel)"
+    )
+    print(f"  test-plugins: {len(TEST_PLUGINS)} cdylib in {TEST_PLUGINS_DIR}/")
     print(f"  config:    {len(CONFIG_FILES)} template(s) in config/")
     print("  docs:      copied from docs/public/")
-    print("  services:  copied filtered ovstorage-services surface into services/")
     if EXAMPLES:
         print(f"  examples:  {len(EXAMPLES)} in examples/")
     print("  c-source:  copied wholesale into c-source/ (headers + sources)")
@@ -354,6 +368,22 @@ def _summarize(dist: Path, wheel: bool, wheels_dir: Path | None = None) -> None:
     if wheel:
         wheels = dist / "wheels" if wheels_dir is None else wheels_dir
         print(f"  wheels:    {_count_wheels(wheels)} whl at {wheels}")
+
+
+def plugin_filename(package: str) -> str:
+    return dll_filename(PLUGIN_ARTIFACT_STEMS.get(package, package.replace("-", "_")))
+
+
+def _copy_plugins(target: Path, dist: Path) -> None:
+    for directory, packages in (
+        (PLUGINS_DIR, PLUGINS),
+        (TEST_PLUGINS_DIR, TEST_PLUGINS),
+    ):
+        plugins_dir = dist / directory
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        for package in packages:
+            name = plugin_filename(package)
+            _copy_artifact(target / name, plugins_dir / name)
 
 
 def _copy_config_templates(root: Path, dist: Path) -> None:
@@ -400,34 +430,6 @@ def _copy_shipped_skills(root: Path, dist: Path) -> int:
                 )
             _copy_artifact(src, dist_skills / file)
     return count
-
-
-def _copy_services_release_surface(root: Path, dist: Path) -> None:
-    source_root = root / "ovstorage-services"
-    if not source_root.exists():
-        return
-    target_root = dist / "services"
-    target_root.mkdir(parents=True, exist_ok=True)
-    for file in (*SERVICES_RELEASE_ROOT_FILES, *SERVICES_RELEASE_FILES):
-        _copy_required_services_file(source_root, target_root, file)
-    for d in SERVICES_RELEASE_DIRS:
-        src = source_root / d
-        if not src.exists():
-            raise TaskError(
-                f"ovstorage-services release surface requires missing directory {src}"
-            )
-        _copy_dir_recursive(src, target_root / d)
-
-
-def _copy_required_services_file(source_root: Path, target_root: Path, file: str) -> None:
-    src = source_root / file
-    if not src.exists():
-        raise TaskError(
-            f"ovstorage-services release surface requires missing file {src}"
-        )
-    dst = target_root / file
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    _copy_artifact(src, dst)
 
 
 def _copy_root_dist_files(root: Path, dist: Path) -> None:
@@ -599,10 +601,7 @@ def wheel_plugin_filenames() -> tuple[str, ...]:
     bundled plugin's filename. Callers that re-derive names themselves get
     `libovstorage_plugin_core_abi.so`, which no build produces.
     """
-    return tuple(
-        dll_filename(PLUGIN_ARTIFACT_STEMS.get(plugin, plugin.replace("-", "_")))
-        for plugin in WHEEL_PLUGINS
-    )
+    return tuple(plugin_filename(plugin) for plugin in WHEEL_PLUGINS)
 
 
 def _stage_wheel_plugins(

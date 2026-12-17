@@ -1,7 +1,6 @@
 # Agent Consumer Reference
 
-This area documents the ovstorage MCP and v=0.1 result-envelope contract for
-agents and automation.
+This area documents how an AI agent or automation drives ovstorage: the `ovstorage-mcp` server, which reads, writes, lists and copies objects over MCP stdio, and the v=0.1 JSON result envelope its tools return.
 
 > **Three version spaces meet on these pages and none of them is the ovstorage
 > release.** `v=0.1` is the *envelope schema* version; `tools v0` in

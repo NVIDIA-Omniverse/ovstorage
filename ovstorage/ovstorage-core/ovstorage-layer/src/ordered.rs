@@ -570,6 +570,11 @@ impl<T, P, D> Sequenced<T, P, D> {
         self.inner.read()
     }
 
+    /// Read the guarded state without waiting for a writer.
+    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
+        self.inner.lock.try_read()
+    }
+
     /// A read-only handle carrying no sender, for closures that outlive this
     /// value.
     pub fn read_handle(&self) -> ReadHandle<T> {

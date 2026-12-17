@@ -24,7 +24,7 @@ build, ABI stability). This page is the storage-specific routing.
   the matching wrapper/router factory trait). The macro emits the two
   cdylib symbols (`ovstorage_plugin_manifest_v1` and
   `ovstorage_plugin_init_v1` — the symbol names are frozen; the manifest
-  they emit selects the current Layer ABI version, 19 in the source tree;
+  they emit selects the current Layer ABI version, 30 in the source tree;
   ovstorage 0.2.1 artifacts use ABI 15) and pulls `name` / `version` from
   `CARGO_PKG_*`. Use
   `ovstorage_layer_plugin!(((backend, BackendFactory::default), (wrapper,
@@ -42,8 +42,11 @@ build, ABI stability). This page is the storage-specific routing.
   (`add_connection`, `authenticate_connection`,
   `update_connection_credentials`, `list_connections`) and
   introspection (`root_info_for`, `list_address_roots`). Slots you
-  don't implement default to `Unsupported`. Behavioral source of
-  truth: [`CONFORMANCE.md`](CONFORMANCE.md).
+  don't implement keep each slot's own default: `Unsupported` for
+  most, but `invalidate_cached_metadata_subtree` defaults to a
+  successful forward to the layer below — an omitted slot there
+  succeeds. Behavioral source of truth:
+  [`CONFORMANCE.md`](CONFORMANCE.md).
 
 ## Layer ownership comes first
 
@@ -108,8 +111,9 @@ A plugin that can't stream returns `Unsupported` from
   `description`, `config_schema`, `credential_schema`,
   `credential_methods`, optional `icon`, `accepts_connections`, and
   `supports_user_metadata` (whether the kind accepts the host's
-  attribution stamp in a write's `user_metadata`; a host composes its
-  attribution layer only over a branch that declares `true`).
+  attribution stamp in a write's `user_metadata`; remote hosts compose
+  an attribution instance directly above every backend: stamp mode for
+  `true`, sanitize-only mode for `false` or unset).
   Capabilities are **not** on the descriptor; they are advertised per
   root through `RootInfo.capabilities` (see § Capability matrix above).
 - New required `ConfigField` without a default = breaking change =
@@ -148,9 +152,17 @@ valid branch of the contracts spelled out there.
    uploads.
 6. [plugin-azure](plugin-azure.md) — Azure Blob Storage and ADLS Gen2
    (HNS-aware). Shared-key/SAS/Entra OAuth2 auth paths.
-7. [plugin-huggingface](plugin-huggingface.md) — read-only Hugging Face
-   Hub repositories (models, datasets, spaces). Revision-pinned
-   addresses, LFS reads via signed CDN redirects.
+7. [plugin-huggingface](plugin-huggingface.md) — Hugging Face Hub
+   repositories (models, datasets, spaces) and Storage Buckets.
+   Revision-pinned repository addresses, LFS and bucket reads via signed
+   CDN redirects; writes (inline, Git LFS, or a streamed body through
+   the Xet content store) and deletes as Hub commits
+   on a tokened branch connection; bucket writes (streamed bodies
+   included) through the Hub's Xet content store (`hf-xet`), and
+   deletes, same-bucket copies and renames through its batch API on a
+   tokened bucket connection, without preconditions on the destination;
+   and change watching over the Hub's live-follow stream on a tokened
+   bucket connection.
 8. [plugin-opendal](plugin-opendal.md) — long-tail backends fronted by
    Apache OpenDAL (`fs`, `s3`, `webdav` services).
 9. [plugin-nucleus](plugin-nucleus.md) — NVIDIA Omniverse Nucleus

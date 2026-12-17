@@ -136,18 +136,18 @@ pub(crate) fn vetoes_promotion(status: u16) -> bool {
     status == 401
 }
 
-/// Whether the credential this request carried survived to the response that
-/// answered it.
+/// Record whether the request the redirect chain is about to send carries the
+/// credential (`RedirectChain::hop_is_credentialed`): it goes to the origin
+/// the chain started on and, if it still mutates, has been nowhere else.
 ///
 /// The question a redirect raises is not "did the URL change" but "was the
-/// `Authorization` header still attached when the answer was produced".
-/// reqwest strips it on a hop that changes host or port and never re-adds it
-/// — `reqwest::redirect::remove_sensitive_headers` — so a chain that leaves the
-/// origin and comes back delivers an answer to an UNSIGNED request while ending
-/// on the URL we signed. Comparing URLs cannot see that; comparing origins
-/// cannot either.
+/// `Authorization` header attached to the request the answer was produced
+/// for". The shared redirect rule (`ovstorage_plugin::redirect_chain`) sends
+/// the bearer only to the origin the request started on, so the last hop
+/// decides it: an answer from another origin was given to an unsigned
+/// request, and an answer from the first origin is the credential's own, even
+/// when the chain left that origin and came back.
 ///
-/// So the redirect policy records the hop instead, and this is where it lands.
 /// A same-origin redirect keeps the bearer, so its verdict is genuinely ours —
 /// including a `401`, which is the case a URL comparison discards and which is
 /// exactly the evidence a dying credential produces.
@@ -163,12 +163,12 @@ pub(crate) fn vetoes_promotion(status: u16) -> bool {
 /// azure sibling disqualifies ANY redirect, because two of its three credential
 /// shapes are bound to the URL being signed; and the s3 plugin needs no rule at
 /// all, because its transport does not follow redirects.
-pub(crate) fn note_bearer_stripped() {
-    let _ = BEARER_STRIPPED.try_with(|stripped| stripped.set(true));
+pub(crate) fn note_redirect_hop(credentialed: bool) {
+    let _ = BEARER_STRIPPED.try_with(|stripped| stripped.set(!credentialed));
 }
 
-/// Run `future` watching for a hop that strips the bearer; returns the outcome
-/// alongside whether the credential survived every hop.
+/// Run `future` watching its redirect hops; returns the outcome alongside
+/// whether the request that was answered carried the credential.
 pub(crate) async fn watching_redirects<T>(
     future: impl std::future::Future<Output = T>,
 ) -> (T, bool) {
@@ -183,8 +183,9 @@ pub(crate) async fn watching_redirects<T>(
 }
 
 tokio::task_local! {
-    /// Set by the redirect policy when a hop crossed host or port, which is
-    /// where reqwest drops the `Authorization` header.
+    /// Set by the redirect chain when the hop it is about to send goes to
+    /// another origin, where the `Authorization` header is not sent, and
+    /// cleared when a later hop returns.
     static BEARER_STRIPPED: std::cell::Cell<bool>;
 
     /// The evidence sink belonging to the operation running on this task.

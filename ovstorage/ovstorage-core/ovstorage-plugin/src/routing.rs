@@ -6,7 +6,7 @@
 //! among them.
 //!
 //! These live in `ovstorage-plugin` — not `ovstorage-layer` — because the
-//! longest-prefix lookup needs [`crate::address::relative_suffix`], which is
+//! longest-prefix lookup needs [`crate::address::root_relative_suffix`], which is
 //! defined here. `ovstorage-plugin` sits below both the host crate and every
 //! plugin cdylib and re-exports `ovstorage-layer`, so it is the lowest crate
 //! that can host them without inverting the dependency graph.
@@ -15,9 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::address;
-use crate::{
-    ChecksumSet, Error, ErrorCode, ListPage, ObjectInfo, ObjectKind, Result, RootInfo, Url,
-};
+use crate::{ChecksumSet, ObjectInfo, ObjectKind, RootInfo, Url};
 
 // Internal process-monotonic counter minting fresh route/connection ids; an
 // atomic counter, not a C ABI symbol.
@@ -42,17 +40,29 @@ static FRESH_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// exactly that, so an overlap there is decided by incumbency rather than by
 /// which child happens to come first in the graph.
 ///
+/// A root with `case_insensitive` matches with an ASCII fold of the canonical
+/// path. Only prefix comparison uses this bit: the scheme-fallback tier,
+/// `build`'s node deduplication/shadowing warning, and ranking retain exact
+/// node semantics. Two roots differing only in path case are two nodes to the
+/// table and cause no deduplication warning. They tie on `node_rank`, so the
+/// stable sort preserves input order and `lookup_prefix`'s `find` returns
+/// whichever came first among the roots that cover the request. A request
+/// only the folding root covers goes to it.
+///
+/// A consumer computing a suffix from a prefix hit must use
+/// [`address::root_relative_suffix`] so a folded hit yields the address's own
+/// suffix spelling. Neither the request nor the advertised root is rewritten.
+///
 /// # Two tiers
 ///
 /// [`RouteTable::lookup`] answers in two tiers. The first is the prefix scan
-/// above. The second runs only when the first misses, and only for an address
-/// whose query carries no credential
-/// ([`generated_rule_may_answer`](ovstorage_layer::generated_rule_may_answer)
-/// is the gate, for the same reason it gates a generated alias rule: an S3
-/// presigned or Azure SAS URL authenticates itself, and an anonymous attempt
-/// would discard the authority the caller presented): it returns the **scheme
-/// fallback root** registered for `url.scheme()`, if the table holds one. A
-/// scheme fallback root is a `RootInfo` that
+/// above. The second returns the **scheme fallback root** registered for
+/// `url.scheme()` when the prefix scan misses and the root's
+/// [query policy](ovstorage_layer::scheme_fallback_accepts_query) admits the address.
+/// Anonymous `http` and `https` roots accept any query. On `s3`, `gs`, and
+/// `azure`, only recognized version selectors are admitted in a query.
+///
+/// A scheme fallback root is a `RootInfo` that
 /// [`is_scheme_fallback_root`](ovstorage_layer::is_scheme_fallback_root)
 /// accepts — marked in `user_metadata` AND shaped as a bare scheme — and a
 /// backend layer publishes one only under an operator's grant. A hostless root
@@ -149,19 +159,16 @@ impl<T> RouteTable<T> {
     ///
     /// Two tiers, per the type's docs: the longest matching prefix, then the
     /// scheme fallback root for `url.scheme()` when no prefix matches and the
-    /// address carries no credential in its query. A second-tier hit is not a
+    /// root admits the query (any query for anonymous HTTP(S), only version
+    /// selectors for cloud schemes). A second-tier hit is not a
     /// prefix hit — `relative_suffix(url, &root.root)` is `None` for it — so a
     /// caller maps it to its target and derives nothing else from the root.
     pub fn lookup(&self, url: &Url) -> Option<&(RootInfo, T)> {
-        self.lookup_prefix(url).or_else(|| {
-            // A credential-bearing query never takes the fallback, exactly as
-            // it never takes a generated alias rule: the signature in the query
-            // is the authority the caller presented, and an anonymous attempt
-            // against the canonical address would silently discard it.
-            if !ovstorage_layer::generated_rule_may_answer(url) {
-                return None;
-            }
-            let index = *self.scheme_fallbacks.get(url.scheme())?;
+        let entry @ (root, _) = self.lookup_quiet(url)?;
+        // A marked root can also win the prefix scan for its own address.
+        if ovstorage_layer::is_scheme_fallback_root(root)
+            && address::root_relative_suffix(url, root).is_none()
+        {
             // The origin only: the path of an unrouted address is not this
             // table's to print, and the shared redaction pass recognises only
             // some of the secrets a path or query can carry.
@@ -170,8 +177,15 @@ impl<T> RouteTable<T> {
                 address = %ovstorage_layer::origin_only(url),
                 "no prefix matches; routing by scheme fallback"
             );
-            Some(&self.entries[index])
-        })
+        }
+        Some(entry)
+    }
+
+    /// Looks up both tiers without logging, for callers such as the synchronous
+    /// root-info slot that must not wait on a logging lock.
+    pub fn lookup_quiet(&self, url: &Url) -> Option<&(RootInfo, T)> {
+        self.lookup_prefix(url)
+            .or_else(|| self.lookup_scheme_fallback(url))
     }
 
     /// The first tier alone: the longest matching prefix for `url`, or `None`
@@ -186,7 +200,30 @@ impl<T> RouteTable<T> {
     pub fn lookup_prefix(&self, url: &Url) -> Option<&(RootInfo, T)> {
         self.entries
             .iter()
-            .find(|(root, _)| address::relative_suffix(url, &root.root).is_some())
+            .find(|(root, _)| address::root_relative_suffix(url, root).is_some())
+    }
+
+    /// The second tier alone: the entry registered as the scheme fallback root
+    /// for `scheme`, or `None` if the table holds none.
+    ///
+    /// For the caller asking "who ELSE could this address reach" rather than
+    /// "who answers this one address" — the host Router's cache-invalidation
+    /// sweep, which must reach every child dispatch could route an address
+    /// under its prefix to. [`RouteTable::lookup`] cannot answer that: it
+    /// applies the tier only when the first tier misses for that exact URL,
+    /// whereas a sweep's prefix may match a prefix root while its DESCENDANTS
+    /// still fall through to this entry.
+    ///
+    /// To select a recipient for an address, use [`Self::lookup_scheme_fallback`]
+    /// so that dispatch and invalidation apply the same query gate.
+    pub fn scheme_fallback(&self, scheme: &str) -> Option<&(RootInfo, T)> {
+        self.scheme_fallbacks.get(scheme).map(|i| &self.entries[*i])
+    }
+
+    /// The second-tier binding eligible to receive `url`, regardless of prefix matches.
+    pub fn lookup_scheme_fallback(&self, url: &Url) -> Option<&(RootInfo, T)> {
+        self.scheme_fallback(url.scheme())
+            .filter(|(root, _)| ovstorage_layer::scheme_fallback_accepts_query(root, url))
     }
 
     pub fn roots(&self) -> impl Iterator<Item = &RootInfo> {
@@ -205,51 +242,22 @@ impl<T> RouteTable<T> {
     }
 }
 
+/// Clones a root for a lookup reply, filling in the leaf target for a connection
+/// whose root does not already name its owner.
+pub fn attributed_root(root: &RootInfo, owned_targets: &[String], name: &str) -> RootInfo {
+    let mut root = root.clone();
+    if root.connection_id.is_some() && root.owning_target.is_none() {
+        root.owning_target = Some(ovstorage_layer::leaf_owning_target(owned_targets, name));
+    }
+    root
+}
+
 /// Process-unique identifier with a caller-chosen prefix that mints
 /// connection/alias ids that are stable within a run and never collide across
 /// concurrent backends.
 pub fn fresh_id(prefix: &str) -> String {
     let count = FRESH_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{}-{count}", std::process::id())
-}
-
-/// Page a fully-materialized listing using the opaque numeric-offset page token
-/// convention shared by every backend that lists eagerly. The token is the
-/// next start offset rendered as a decimal string.
-pub fn paginate_list_items(
-    items: Vec<ObjectInfo>,
-    max_results: Option<u32>,
-    page_token: Option<String>,
-) -> Result<ListPage> {
-    let start = match page_token {
-        Some(token) => token
-            .parse::<usize>()
-            .map_err(|_| Error::new(ErrorCode::InvalidArgument, "list page token is not valid"))?,
-        None => 0,
-    };
-    if start > items.len() {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "list page token is past the end of the listing",
-        ));
-    }
-    let page_len = match max_results {
-        Some(0) => {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "max_results must be greater than zero",
-            ));
-        }
-        Some(value) => value as usize,
-        None => items.len().saturating_sub(start),
-    };
-    let end = start.saturating_add(page_len).min(items.len());
-    let next_page_token = (end < items.len()).then(|| end.to_string());
-    let items = items.into_iter().skip(start).take(end - start).collect();
-    Ok(ListPage {
-        items,
-        next_page_token,
-    })
 }
 
 /// On flat backends, fold marker objects into matching inferred-directory
@@ -262,17 +270,16 @@ pub fn paginate_list_items(
 /// Recursive flat listings are also closed over inferred ancestor directories
 /// after caller-space projection.
 ///
-/// Shared by Stack hosts and ABI-v2 backend plugins whose `Layer::list`
-/// follows the host list flow (fold, then
-/// [`paginate_list_items`]).
+/// Shared by Stack hosts and ABI-v2 backend plugins whose `Layer::list_stream`
+/// follows the host list flow (collect the directory, then fold).
 ///
 /// `normalize_directory_addresses` runs FIRST, because every merge below
 /// compares serialized addresses and the compatibility case they exist for is
 /// a backend that reports one node two ways — a concrete marker at
 /// `s3://b/docs/` beside an inferred directory at `s3://b/docs`. Normalizing
-/// afterwards left neither merge able to see the peer, so the page carried two
-/// entries for one node with conflicting `kind`, both counted against
-/// `max_results`. It only ever adds a slash to a directory kind, so a `File`
+/// afterwards left neither merge able to see the peer, so the listing carried
+/// two entries for one node with conflicting `kind`. It only ever adds a slash
+/// to a directory kind, so a `File`
 /// keyed `docs` still cannot collide with the directory `docs/`, which on a
 /// flat store are two different objects.
 pub fn fold_markers_and_infer_subdir_kinds(
@@ -504,11 +511,15 @@ mod tests {
 
     fn route_root(root: &str) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
             root: address::parse(root).expect("test root parses"),
             display_name: None,
             layer_kind: "test".to_string(),
             connection_id: None,
             owning_target: None,
+            reads_in_place: false,
+            case_insensitive: false,
             capabilities: crate::Capabilities::empty(),
             range_read_strategy: crate::RangeReadStrategy::default(),
             source: crate::RouteSource::Static {
@@ -529,6 +540,13 @@ mod tests {
                 .map(|(root, target)| (route_root(root), (*target).to_string()))
                 .collect(),
         )
+    }
+
+    fn route_root_ci(root: &str) -> RootInfo {
+        RootInfo {
+            case_insensitive: true,
+            ..route_root(root)
+        }
     }
 
     fn route_for(table: &RouteTable<String>, address: &str) -> Option<String> {
@@ -584,83 +602,7 @@ mod tests {
         }
     }
 
-    /// Rendered `tracing` events emitted on the calling thread since
-    /// [`CapturedLogs::start`]. The shadowing warning and the tier-two line
-    /// are the whole of the operator-facing signal, so the tests that own
-    /// them assert on the line itself.
-    ///
-    /// The subscriber is process-wide and installed once, not scoped per
-    /// test: `tracing` caches each callsite's interest on its first hit, and
-    /// while a single scoped subscriber is the only one registered, that
-    /// interest is computed from the *hitting* thread's default. A sibling
-    /// test on another thread, with no subscriber of its own, can therefore
-    /// pin the callsite under test to `never` before this thread reaches it.
-    /// A global subscriber leaves no such window. Each thread records only
-    /// what it emits itself, which is exact here because the table builds
-    /// and lookups run synchronously on the test thread.
-    struct CapturedLogs;
-
-    thread_local! {
-        /// `Some` on threads that called [`CapturedLogs::start`]; every other
-        /// thread in the binary is passed over.
-        static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    impl CapturedLogs {
-        /// Start recording on this thread, discarding anything it logged earlier.
-        fn start() -> Self {
-            static INSTALL: std::sync::Once = std::sync::Once::new();
-            INSTALL.call_once(|| {
-                use tracing_subscriber::layer::SubscriberExt;
-                tracing::subscriber::set_global_default(
-                    tracing_subscriber::registry().with(CaptureLayer),
-                )
-                .expect("no other global subscriber in this test binary");
-            });
-            CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
-            Self
-        }
-
-        fn lines(&self) -> Vec<String> {
-            CAPTURED.with(|captured| captured.borrow().clone().unwrap_or_default())
-        }
-    }
-
-    struct CaptureLayer;
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            // `try_with`: a thread tearing down its locals may still log.
-            let _ = CAPTURED.try_with(|captured| {
-                if captured.borrow().is_none() {
-                    return;
-                }
-                // Render outside any borrow: a field's `Debug` may itself log.
-                let mut visitor = RenderVisitor(String::new());
-                event.record(&mut visitor);
-                if let Some(lines) = captured.borrow_mut().as_mut() {
-                    lines.push(visitor.0);
-                }
-            });
-        }
-    }
-
-    struct RenderVisitor(String);
-
-    impl tracing::field::Visit for RenderVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write as _;
-            if !self.0.is_empty() {
-                self.0.push(' ');
-            }
-            let _ = write!(self.0, "{}={value:?}", field.name());
-        }
-    }
+    use ovstorage_test_log::ThreadLogs;
 
     /// The shadowing warning names the node, never the credential.
     ///
@@ -670,7 +612,7 @@ mod tests {
     /// password into structured logs each time.
     #[test]
     fn a_shadowed_root_is_logged_without_its_credentials() {
-        let logs = CapturedLogs::start();
+        let logs = ThreadLogs::start();
         let shadowed = table(&[
             ("https://alice:hunter2@host.invalid/root/", "first"),
             ("https://bob:swordfish@host.invalid/root/", "second"),
@@ -862,6 +804,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_case_insensitive_root_routes_both_cases_and_preserves_suffix_spelling() {
+        let table = table_with(vec![(route_root_ci("file:///C:/data/"), "file")]);
+        for requested in ["file:///c:/data/file.usd", "file:///C:/data/file.usd"] {
+            let address = address::parse(requested).unwrap();
+            let (root, target) = table.lookup_prefix(&address).unwrap();
+            assert_eq!(target, "file");
+            assert_eq!(root.root.as_str(), "file:///C:/data/");
+            assert_eq!(
+                address::root_relative_suffix(&address, root),
+                Some("file.usd")
+            );
+            assert_eq!(address.as_str(), requested);
+        }
+        let address = address::parse("file:///c:/DATA/Mixed.USd").unwrap();
+        let (root, _) = table.lookup_prefix(&address).unwrap();
+        assert_eq!(
+            address::root_relative_suffix(&address, root),
+            Some("Mixed.USd")
+        );
+    }
+
+    #[test]
+    fn a_case_insensitive_root_keeps_neighbours_exact_and_excludes_textual_siblings() {
+        let table = table_with(vec![
+            (route_root_ci("file:///C:/data/"), "file"),
+            (route_root("s3://b/Data/"), "s3"),
+        ]);
+        assert_eq!(route_for(&table, "s3://b/Data/x").as_deref(), Some("s3"));
+        assert_eq!(route_for(&table, "s3://b/data/x"), None);
+        assert_eq!(route_for(&table, "file:///c:/datax"), None);
+        assert_eq!(route_for(&table, "file:///c:/datax/file.usd"), None);
+    }
+
+    #[test]
+    fn a_deeper_case_insensitive_root_outranks_a_shallower_exact_root() {
+        let table = table_with(vec![
+            (route_root("file:///c:/"), "shallow"),
+            (route_root_ci("file:///C:/data/"), "deep"),
+        ]);
+        assert_eq!(
+            route_for(&table, "file:///c:/data/file.usd").as_deref(),
+            Some("deep")
+        );
+        assert_eq!(
+            route_for(&table, "file:///c:/other/file.usd").as_deref(),
+            Some("shallow")
+        );
+    }
+
+    #[test]
+    fn a_case_insensitive_root_keeps_query_pins_exact() {
+        let table = table_with(vec![(
+            route_root_ci("file:///C:/data/?snapshot=AbC"),
+            "pinned",
+        )]);
+        assert_eq!(
+            route_for(&table, "file:///c:/DATA/?snapshot=AbC").as_deref(),
+            Some("pinned")
+        );
+        for requested in [
+            "file:///c:/data/?snapshot=abc",
+            "file:///c:/data/?Snapshot=AbC",
+            "file:///c:/data/?snapshot=AbC&extra=1",
+            "file:///c:/data/",
+        ] {
+            assert_eq!(route_for(&table, requested), None, "{requested}");
+        }
+    }
+
+    #[test]
+    fn case_variant_roots_keep_input_order_without_a_shadowing_warning() {
+        let logs = ThreadLogs::start();
+        for folding_first in [false, true] {
+            let mut roots = vec![
+                (route_root("file:///C:/data/"), "exact"),
+                (route_root_ci("file:///c:/data/"), "folding"),
+            ];
+            if folding_first {
+                roots.reverse();
+            }
+            let table = table_with(roots);
+            assert_eq!(table.entries().count(), 2);
+            assert_eq!(
+                route_for(&table, "file:///C:/data/x").as_deref(),
+                Some(if folding_first { "folding" } else { "exact" })
+            );
+            assert_eq!(
+                route_for(&table, "file:///c:/DATA/x").as_deref(),
+                Some("folding")
+            );
+        }
+        assert!(
+            logs.lines()
+                .iter()
+                .all(|line| !line.contains("overlapping address root shadowed")),
+            "captured lines: {:?}",
+            logs.lines()
+        );
+    }
+
     /// A pinned address is under the node its pin selects from.
     ///
     /// Comparing serialized strings made this depend on how the root was
@@ -1042,10 +1085,8 @@ mod tests {
         );
     }
 
-    /// A presigned or SAS address authenticates itself with its query; an
-    /// anonymous attempt would discard that authority, so it gets `None` — the
-    /// byte-identical `NoRoute` the address had before any grant. A carried
-    /// key (`versionId`) is a version selector, not a credential, and passes.
+    /// Cloud-scheme fallbacks reject signature queries and admit carried
+    /// version selectors such as `versionId`.
     #[test]
     fn a_credential_bearing_query_never_takes_the_fallback() {
         let table = table_with(vec![(fallback_root("s3"), "fallback")]);
@@ -1058,6 +1099,95 @@ mod tests {
             route_for(&table, "s3://b/k?versionId=1").as_deref(),
             Some("fallback"),
             "a carried version selector is not a credential"
+        );
+    }
+
+    #[test]
+    fn an_http_scheme_fallback_admits_any_query() {
+        let table = table_with(vec![(fallback_root("https"), "https-fallback")]);
+        for host_path_query in [
+            "bucket.s3.us-west-2.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef",
+            "account.blob.core.windows.net/container/k?sv=2023-11-03&sig=deadbeef",
+            "storage.googleapis.com/bucket/k?X-Goog-Signature=deadbeef",
+        ] {
+            let https = format!("https://{host_path_query}");
+            let http = format!("http://{host_path_query}");
+            assert_eq!(route_for(&table, &https).as_deref(), Some("https-fallback"));
+            assert_eq!(route_for(&table, &http), None);
+            assert_eq!(prefix_route_for(&table, &https), None);
+            assert_eq!(prefix_route_for(&table, &http), None);
+        }
+    }
+
+    #[test]
+    fn only_the_signed_in_nucleus_route_accepts_checkpoint_queries() {
+        use ovstorage_layer::{SCHEME_FALLBACK_ANONYMOUS, SCHEME_FALLBACK_METADATA_KEY};
+        let signed = ovstorage_layer::signed_in_scheme_fallback_root(
+            "omniverse",
+            "nucleus",
+            crate::Capabilities::empty(),
+            None,
+        )
+        .unwrap();
+        let mut anonymous = signed.clone();
+        anonymous.user_metadata.insert(
+            SCHEME_FALLBACK_METADATA_KEY.into(),
+            SCHEME_FALLBACK_ANONYMOUS.into(),
+        );
+        let signed = table_with(vec![(signed, "signed")]);
+        let anonymous = table_with(vec![(anonymous, "anonymous")]);
+        let s3 = table_with(vec![(fallback_root("s3"), "s3")]);
+        for query in ["&7", "checkpoint=0", "42", "main&18446744073709551615"] {
+            let url = format!("omniverse://host/asset?{query}");
+            assert_eq!(
+                route_for(&signed, &url).as_deref(),
+                Some("signed"),
+                "{query}"
+            );
+            assert_eq!(route_for(&anonymous, &url), None, "{query}");
+            assert_eq!(route_for(&s3, &format!("s3://bucket/asset?{query}")), None);
+        }
+        for query in [
+            "checkpoint=",
+            "checkpoint=-1",
+            "checkpoint=+1",
+            "checkpoint=18446744073709551616",
+            "main&7&8",
+            "sig=value&7",
+            "main&7&sig=value",
+        ] {
+            assert_eq!(
+                route_for(&signed, &format!("omniverse://host/asset?{query}")),
+                None,
+                "{query}"
+            );
+        }
+    }
+
+    /// The second tier is exposed on its own for the caller asking "who ELSE
+    /// could an address under here reach" — the Router's invalidation sweep. It
+    /// answers per scheme regardless of any prefix root, leaving the
+    /// credential gate to the caller (the Router applies it); an unmarked
+    /// hostless root is not an answer, exactly as it is not one for `lookup`.
+    #[test]
+    fn scheme_fallback_exposes_the_second_tier_alone() {
+        let table = table_with(vec![
+            (route_root("s3://bucket/"), "bucket"),
+            (fallback_root("s3"), "fallback"),
+        ]);
+        assert_eq!(
+            table.scheme_fallback("s3").map(|(_, t)| t.as_str()),
+            Some("fallback"),
+            "a prefix root for the same scheme does not hide the fallback"
+        );
+        assert_eq!(table.scheme_fallback("gs").map(|(_, t)| t.as_str()), None);
+
+        // An unmarked hostless root is an ordinary prefix root, so neither tier
+        // treats it as a catch-all.
+        let unmarked = table_with(vec![(route_root("mem:///"), "mem")]);
+        assert_eq!(
+            unmarked.scheme_fallback("mem").map(|(_, t)| t.as_str()),
+            None
         );
     }
 
@@ -1080,6 +1210,40 @@ mod tests {
             route_for(&table, "s3://other/x").as_deref(),
             Some("fallback")
         );
+    }
+
+    #[test]
+    fn lookup_quiet_agrees_with_lookup_on_both_tiers_and_a_miss() {
+        let table = table_with(vec![
+            (route_root("s3://bucket/"), "bucket"),
+            (fallback_root("s3"), "fallback"),
+        ]);
+        for (url, expected) in [
+            ("s3://bucket/x", Some("bucket")),
+            ("s3://other/x", Some("fallback")),
+            ("gs://other/x", None),
+        ] {
+            let url = address::parse(url).unwrap();
+            let entry = table.lookup_quiet(&url);
+            assert_eq!(entry.map(|(_, target)| target.as_str()), expected);
+            assert_eq!(entry, table.lookup(&url));
+        }
+    }
+
+    #[test]
+    fn attributed_root_fills_only_a_missing_connection_owner() {
+        let targets = ["bucket-owner".to_string()];
+        let mut connection = route_root("s3://bucket/");
+        connection.connection_id = Some(crate::ConnectionId("test-connection".into()));
+        let mut expected = connection.clone();
+        expected.owning_target = Some(targets[0].clone());
+        assert_eq!(attributed_root(&connection, &targets, "s3"), expected);
+
+        connection.owning_target = Some("existing-owner".into());
+        assert_eq!(attributed_root(&connection, &targets, "s3"), connection);
+
+        let fallback = fallback_root("s3");
+        assert_eq!(attributed_root(&fallback, &targets, "s3"), fallback);
     }
 
     /// The scheme root's own address, and every hostless address under it, is
@@ -1105,7 +1269,7 @@ mod tests {
     /// keeps the tier — no second warning, no second rule.
     #[test]
     fn two_marked_roots_for_one_scheme_warn_and_the_earliest_wins() {
-        let logs = CapturedLogs::start();
+        let logs = ThreadLogs::start();
         let table = table_with(vec![
             (fallback_root("s3"), "first"),
             (fallback_root("s3"), "second"),
@@ -1135,7 +1299,7 @@ mod tests {
     #[test]
     fn a_tier_two_hit_is_logged_with_the_origin_only() {
         let table = table_with(vec![(fallback_root("s3"), "fallback")]);
-        let logs = CapturedLogs::start();
+        let logs = ThreadLogs::start();
         assert_eq!(
             route_for(&table, "s3://bucket-name/secret/path.bin?versionId=7").as_deref(),
             Some("fallback")
@@ -1159,6 +1323,32 @@ mod tests {
                 !lines[0].contains(withheld),
                 "the line leaked `{withheld}`: {}",
                 lines[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_signed_https_fallback_hit_is_logged_with_the_origin_only() {
+        let table = table_with(vec![(fallback_root("https"), "https-fallback")]);
+        let logs = ThreadLogs::start();
+        let address = "https://bucket.example/private-object?X-Amz-Signature=deadbeef";
+        assert_eq!(
+            route_for(&table, address).as_deref(),
+            Some("https-fallback")
+        );
+
+        let lines: Vec<_> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("routing by scheme fallback"))
+            .collect();
+        assert_eq!(lines.len(), 1, "captured lines: {lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("https://bucket.example"), "{line}");
+        for withheld in ["private-object", "X-Amz-Signature", "deadbeef"] {
+            assert!(
+                !line.contains(withheld),
+                "the line leaked `{withheld}`: {line}"
             );
         }
     }
@@ -1205,6 +1395,7 @@ mod tests {
             ]),
             table(&[("file:///", "fs"), ("mem:///", "mem"), ("s3:///", "bare")]),
             table(&[("https://alice:hunter2@host.invalid/root/", "first")]),
+            table_with(vec![(route_root_ci("file:///C:/data/"), "folding")]),
         ];
         let addresses = [
             "s3://bucket/other.txt",
@@ -1217,6 +1408,9 @@ mod tests {
             "file:///data/root/deep/f.txt",
             "file:///data/root/other.txt",
             "file:///data/rootx",
+            "file:///c:/data/file.usd",
+            "file:///C:/DATA/Mixed.USd",
+            "file:///c:/datax",
             "file:///anything",
             "file://host/k",
             "mem:///k",

@@ -104,12 +104,14 @@ whether each precondition is honored; check
 
 ## Errors and etags
 
-- JSON envelope `{ ok: false, code: "...", message: "...", audit_id: "..." }`.
-- Match on `code` (stable `ErrorCode` taxonomy), not `message`.
+- JSON envelope `{ "error": { "code": "...", "message": "..." } }`, plus
+  optional `error.next_action` (recovery hint) and `error.partial` (only on
+  `PartialCompletion`); absent fields are omitted, not `null`.
+- Match on `error.code` (stable `ErrorCode` taxonomy), not `error.message`.
 - Retry on `Transient`, `BrokerUnavailable`, `ResourceExhausted`,
   `DeadlineExceeded`, `CacheLockContention`, and
-  `AuthorizationLeaseExpired` with exponential backoff; honor
-  `Retry-After`.
+  `AuthorizationLeaseExpired` with exponential backoff. The gateway
+  sends no `Retry-After` header.
 - Capture the response's `etag` and pass it back as
   `If-Match: "<etag>"` on the next read / delete / write (or
   `X-OV-If-Source-Match: "<etag>"` / `X-OV-If-Dest-Match: "<etag>"`

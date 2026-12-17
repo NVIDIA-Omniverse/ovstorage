@@ -42,7 +42,7 @@ If `parse_authority` rejects the input (empty host, host with `@`/`/`/control ch
 
 `meta["ssl"]` is interpreted as `"true"` → `wss://`, anything else (including missing, `"false"`, or arbitrary garbage like `"yes"`) → `ws://`. This matches the existing wire convention; the `ssl` field is treated as a literal `"true"` test rather than a generic boolean parser.
 
-Any validation failure causes `url_from_transport` to return `None` and emit a `warn`-level trace with the rejected payload, so operators can diagnose malformed discovery responses without crashing the caller.
+`url_from_transport` logs the transport name at `debug` level on success. Invalid parameters produce a warning with the transport name and return `None`. Both diagnostics omit the service URL and transport parameters, which can contain credentials.
 
 Note that the `meta["ssl"]` flag here is independent of the local-cleartext rule in `discovery_url`: the discovery URL uses the rule because the Nucleus discovery server itself doesn't expose its TLS choice on the wire, whereas a `TransportSettings` returned from discovery encodes the answer explicitly.
 

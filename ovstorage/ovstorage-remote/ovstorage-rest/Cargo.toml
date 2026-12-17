@@ -9,6 +9,9 @@ description = "Public REST/JSON gateway for ovstorage."
 license = "Apache-2.0"
 build = "build.rs"
 
+[features]
+test-fixtures = []
+
 [dependencies]
 async-channel = "2.5.0"
 ovstorage = { workspace = true }
@@ -41,22 +44,27 @@ utoipa = { version = "5.5.0", features = ["axum_extras"] }
 utoipa-axum = "0.2.0"
 
 [dev-dependencies]
+# Cargo enables fixture staging for unit, binary and integration test builds.
+ovstorage-rest = { version = "0.5.0", path = ".", features = ["test-fixtures"] }
+ctor = "0.4.3"
+# Opt into ovstorage's test-only `test-support` feature so the per-process
+# auth-root dtor can call `close_auth_substrate_handles_for_test` to release
+# the substrate's SQLite handles at exit. Production REST builds leave it off.
+ovstorage = { workspace = true, features = ["test-support"] }
+tempfile = "3.27.0"
 http-body-util = "0.1.3"
 tower = "0.5.3"
 base64 = "0.22.1"
 bytes = "1.11.1"
-jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 async-trait = "0.1.89"
 # Streaming-seam test reuses `RecordingStreamFactory` /
 # `assert_streaming_invariants` to verify the REST PUT body bridge
 # propagates `Body::Stream` chunk-by-chunk from axum into the backend.
 ovstorage-plugin-test = { workspace = true }
-reqwest = { version = "0.12.28", default-features = false, features = [
-    "rustls-tls",
-    "json",
-    "stream",
-    "blocking",
-] }
+ovstorage-plugin-http = { workspace = true }
+ovstorage-plugin-gcs = { workspace = true }
+reqwest = { workspace = true, features = ["http2", "json", "stream", "blocking"] }
 
 [lib]
 path = "src/lib.rs"

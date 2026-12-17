@@ -51,6 +51,7 @@ async fn broker_grpc_watch_delivers_brokered_events() {
     .unwrap();
 
     match stream.next().unwrap().unwrap() {
+        ovstorage::ChangeEvent::Opened => panic!("plugin-backed broker watch opened twice"),
         ovstorage::ChangeEvent::Object { kind, .. } => {
             assert_eq!(kind, ovstorage::ChangeKind::Created);
         }
@@ -150,12 +151,14 @@ async fn broker_grpc_fans_out_to_multiple_watchers() {
 
     // Both watchers see a Created event (the synthetic one).
     match first.next().unwrap().unwrap() {
+        ovstorage::ChangeEvent::Opened => panic!("plugin-backed first watcher opened twice"),
         ovstorage::ChangeEvent::Object { kind, .. } => {
             assert_eq!(kind, ovstorage::ChangeKind::Created);
         }
         ovstorage::ChangeEvent::Lapsed { .. } => panic!("first watcher unexpectedly lapsed"),
     }
     match second.next().unwrap().unwrap() {
+        ovstorage::ChangeEvent::Opened => panic!("plugin-backed second watcher opened twice"),
         ovstorage::ChangeEvent::Object { kind, .. } => {
             assert_eq!(kind, ovstorage::ChangeKind::Created);
         }
@@ -166,72 +169,6 @@ async fn broker_grpc_fans_out_to_multiple_watchers() {
     // tonic's graceful_shutdown waits on the open watch streams.
     drop(first);
     drop(second);
-    drop(client);
-    shutdown_test_server(server).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn broker_grpc_reconnect_passes_watch_cursor() {
-    // Test plugin advertises watch_directory_resumable = false; opening
-    // with `since: Some(cursor)` against a non-resumable backend should
-    // immediately yield `Lapsed`.
-    let prefix = Url::parse("test://demo/").unwrap();
-    let broker = Arc::new(Broker::new(
-        BrokerStackFixture::new()
-            .test_backend(watch_test_cfg(1))
-            .build_stack()
-            .await,
-    ));
-    let server =
-        spawn_broker_grpc_tcp_listener(broker.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
-    let discovery_url = server.endpoint_url();
-
-    let client = broker_client_stack(&discovery_url).await;
-
-    let watch_directory_options = ovstorage::WatchDirectoryOptions {
-        recursive: true,
-        poll_interval: std::time::Duration::from_millis(10),
-        ..ovstorage::WatchDirectoryOptions::default()
-    };
-    let mut stream = ovstorage::Layer::watch_directory(
-        &*client,
-        ovstorage::Request::new(ovstorage::WatchDirectoryRequest {
-            prefix: prefix.clone(),
-            options: watch_directory_options.clone(),
-        }),
-        None,
-    )
-    .await
-    .unwrap();
-    let cursor = match stream.next().unwrap().unwrap() {
-        ovstorage::ChangeEvent::Object { cursor, .. } => cursor,
-        ovstorage::ChangeEvent::Lapsed { .. } => panic!("fresh watch should not lapse"),
-    };
-    drop(stream);
-
-    let mut resumed = ovstorage::Layer::watch_directory(
-        &*client,
-        ovstorage::Request::new(ovstorage::WatchDirectoryRequest {
-            prefix,
-            options: ovstorage::WatchDirectoryOptions {
-                since: Some(cursor),
-                ..watch_directory_options
-            },
-        }),
-        None,
-    )
-    .await
-    .unwrap();
-    match resumed.next().unwrap().unwrap() {
-        ovstorage::ChangeEvent::Lapsed { .. } => {}
-        ovstorage::ChangeEvent::Object { .. } => {
-            panic!(
-                "non-resumable backend should surface a lapse when asked to resume from a cursor"
-            )
-        }
-    }
-
-    drop(resumed);
     drop(client);
     shutdown_test_server(server).await;
 }
@@ -291,6 +228,7 @@ async fn broker_grpc_watch_does_not_emit_lapsed_for_visible_events() {
     .unwrap();
 
     match stream.next().unwrap().unwrap() {
+        ovstorage::ChangeEvent::Opened => panic!("plugin-backed watch opened twice"),
         ovstorage::ChangeEvent::Object { address, kind, .. } => {
             assert!(
                 address.as_str().contains("watch-event-1"),

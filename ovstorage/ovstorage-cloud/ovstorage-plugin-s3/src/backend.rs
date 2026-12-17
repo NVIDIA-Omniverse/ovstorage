@@ -7,14 +7,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use aws_sdk_s3::operation::copy_object::builders::CopyObjectFluentBuilder;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+use aws_sdk_s3::operation::head_object::builders::HeadObjectFluentBuilder;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, MetadataDirective, RequestPayer};
+use aws_sdk_s3::types::{
+    ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, MetadataDirective,
+    RequestPayer,
+};
 use futures::{Stream, StreamExt as _};
 use tracing::{Instrument as _, debug, info, warn};
 
 use ovstorage_plugin::ReadRedirect;
+use ovstorage_plugin::content_cache::{self, ContentCache, PresignWindow, RequestClass, Route};
 use ovstorage_plugin::{
     AccessDecision, BackendItemInfo, CopyOptions, CreateDirectoryOptions, ReadOptions, ReadResult,
     RenameOptions, UpdateMetadataOptions,
@@ -22,12 +28,12 @@ use ovstorage_plugin::{
 use ovstorage_plugin::{
     AccessOps, CancellationToken, Capabilities, ChecksumAlgorithm, ChecksumSet,
     DeleteDirectoryOptions, DeleteOptions, Error, ErrorCode, ErrorContext, EtagStrength,
-    HttpRequest, IfDestExists, ListOptions, ListVersionsOptions, MESSAGE_METADATA_KEY, MtimeFormat,
-    ObjectInfo, ObjectKind, RedirectBodySource, RedirectCredential, RedirectResultBatch,
-    RedirectScope, ResolvedTarget, ResponseParsing, Result, ResultCapture, SecretBundle,
-    StatOptions, SystemMetadata, Url, UserMetadata, VersionListOrder, WriteOptions, WriteRedirect,
-    WriteRedirectBatch, WriteResult, address, normalize_optional_wire_etag, normalize_wire_etag,
-    race_cancel, reject_pinned_for_mutation,
+    HttpRequest, IfDestExists, InfoFields, ListOptions, ListVersionsOptions, MESSAGE_METADATA_KEY,
+    MtimeFormat, ObjectInfo, ObjectKind, RedactedUrl, RedirectBodySource, RedirectCredential,
+    RedirectResultBatch, RedirectScope, ResolvedTarget, ResponseParsing, Result, ResultCapture,
+    SecretBundle, StatOptions, SystemMetadata, Url, UserMetadata, VersionListOrder, WriteOptions,
+    WriteRedirect, WriteRedirectBatch, WriteResult, address, normalize_optional_wire_etag,
+    normalize_wire_etag, race_cancel, reject_pinned_for_mutation,
 };
 
 const PINNED_VERSION_KEYS: &[&str] = &["versionId"];
@@ -91,9 +97,9 @@ const LIST_PAGE_BUDGET: usize = 1_000;
 /// honours `MaxKeys`. One that ignores it can answer a single request with
 /// millions of keys, and that response is buffered, parsed and folded whole
 /// before anything is checked. This ceiling is where such a response is
-/// refused instead of handed to `S3Layer::list`, which folds and paginates it
-/// into two further allocations of the same set. A complete listing is no
-/// safer to forward than a truncated one when the size is the hazard.
+/// refused instead of handed to the stream's fold, which would hold the
+/// whole page while it yields. A complete listing is no safer to forward
+/// than a truncated one when the size is the hazard.
 ///
 /// Exactly one conforming page of overshoot, so it can never fire for a store
 /// that answers the page size it was asked for — counting, as S3 does, its
@@ -136,6 +142,7 @@ const VERSIONED_LIST_TOKEN_PREFIX: &str = "versions:";
 /// Built once by [`S3Backend::list_pages`] after the shared preamble so the
 /// two walks cannot drift on how they name the bucket root or read the prefix.
 struct ListWalk {
+    options: ListOptions,
     /// The prefix as sent to S3: the requested key as a directory key, empty
     /// for the bucket root.
     prefix_key: String,
@@ -163,7 +170,107 @@ macro_rules! apply_request_payer {
     };
 }
 
+// HeadObject and PutObject expose these same checksum fields on separate SDK types.
+macro_rules! checksums_from_output {
+    ($output:ident) => {
+        checksums_from_parts(
+            $output.checksum_type(),
+            [
+                ("sha256", $output.checksum_sha256()),
+                ("sha1", $output.checksum_sha1()),
+                ("crc32", $output.checksum_crc32()),
+                ("crc32c", $output.checksum_crc32_c()),
+                ("crc64nvme", $output.checksum_crc64_nvme()),
+                ("md5", $output.checksum_md5()),
+                ("sha512", $output.checksum_sha512()),
+                ("xxhash64", $output.checksum_xxhash64()),
+                ("xxhash3", $output.checksum_xxhash3()),
+                ("xxhash128", $output.checksum_xxhash128()),
+            ],
+        )
+    };
+}
+
+fn head_object_request(
+    client: &aws_sdk_s3::Client,
+    config: &S3Config,
+    key: &str,
+    version_id: Option<&str>,
+    fields: InfoFields,
+) -> HeadObjectFluentBuilder {
+    let mut request = client
+        .head_object()
+        .bucket(&config.bucket)
+        .key(key)
+        .set_version_id(version_id.map(str::to_owned));
+    if fields.contains(InfoFields::CHECKSUMS) {
+        request = request.checksum_mode(ChecksumMode::Enabled);
+    }
+    apply_request_payer!(request, config)
+}
+
+fn check_listed_file(pinned_version: Option<&str>, fetched: &ObjectInfo) -> Result<()> {
+    if !fetched.kind.is_file()
+        || (fetched.address.path().ends_with('/') && fetched.size.unwrap_or(0) == 0)
+        || pinned_version.is_some_and(|version| fetched.version.as_deref() != Some(version))
+    {
+        return Err(Error::new(
+            ErrorCode::ObjectModified,
+            "the supplemental stat did not return the listed file version",
+        ));
+    }
+    Ok(())
+}
+
 impl ListWalk {
+    async fn read_entry_fields(
+        &self,
+        item: ObjectInfo,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<ObjectInfo>> {
+        if item.kind != ObjectKind::File
+            || !self.options.fields.intersects(
+                InfoFields::USER_METADATA | InfoFields::SYSTEM_METADATA | InfoFields::CHECKSUMS,
+            )
+        {
+            return Ok(Some(item));
+        }
+        let pinned_version = item.versioned_address.as_ref().and(item.version.as_deref());
+        let request = head_object_request(
+            &self.client,
+            &self.config,
+            &address::key_utf8(&item.address)?,
+            item.version.as_deref(),
+            self.options.fields | s3_list_entry_fields(),
+        );
+        race_cancel(cancel, async {
+            match request.send().await {
+                Ok(output) => {
+                    let info = object_info_from_head_output(&item.address, &output)?;
+                    check_listed_file(pinned_version, &info)?;
+                    Ok(Some(info))
+                }
+                // An unversioned key can disappear between the list and HEAD.
+                Err(err)
+                    if !self.options.versioned_address
+                        && item.version.is_none()
+                        && err
+                            .raw_response()
+                            .is_some_and(|r| r.status().as_u16() == 404) =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(map_unsigned_store_error(
+                    "s3 list (object metadata)",
+                    err,
+                    self.anonymous.as_ref(),
+                    &self.region_mismatch,
+                )),
+            }
+        })
+        .await
+    }
+
     /// Whether a `CommonPrefixes` entry of a `ListObjectVersions` response
     /// names a subtree that `ListObjectsV2` would also report.
     ///
@@ -208,6 +315,56 @@ fn split_if_dest(if_dest: &IfDestExists) -> (Option<String>, bool) {
     }
 }
 
+/// One destination condition shared by the HEAD check and CopyObject headers.
+/// Construction normalizes the ETag token and keeps the wire conditions exclusive.
+struct CopyDestinationCondition {
+    if_match: Option<String>,
+    no_overwrite: bool,
+}
+
+impl CopyDestinationCondition {
+    fn new(if_dest: &IfDestExists) -> Self {
+        let (if_match, no_overwrite) = split_if_dest(if_dest);
+        Self {
+            if_match: if_match.map(|etag| normalize_wire_etag(&etag).0),
+            no_overwrite,
+        }
+    }
+
+    fn is_conditional(&self) -> bool {
+        self.no_overwrite || self.if_match.is_some()
+    }
+
+    fn apply_headers(&self, request: CopyObjectFluentBuilder) -> CopyObjectFluentBuilder {
+        request
+            .set_if_match(self.if_match.as_deref().map(quote_etag))
+            .set_if_none_match(self.no_overwrite.then(|| "*".to_string()))
+    }
+
+    fn check_head(&self, output: Option<HeadObjectOutput>) -> Result<()> {
+        if self.no_overwrite && output.is_some() {
+            return Err(S3Backend::already_exists_refusal("CopyObject"));
+        }
+        if let Some(expected) = self.if_match.as_deref() {
+            let output = output.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "S3 CopyObject refused: destination does not exist",
+                )
+            })?;
+            let observed = output.e_tag().map(|etag| normalize_wire_etag(etag).0);
+            if observed.as_deref() != Some(expected) {
+                return Err(Error::new(
+                    ErrorCode::PreconditionFailed,
+                    "S3 CopyObject destination precondition failed",
+                )
+                .with_context(ErrorContext::Identity { new_etag: observed }));
+            }
+        }
+        Ok(())
+    }
+}
+
 enum FlatDirectoryProbe {
     Missing,
     Marker(Box<ObjectInfo>),
@@ -215,8 +372,9 @@ enum FlatDirectoryProbe {
 }
 
 use crate::client::{
-    RefusalEpoch, SharedAwsCredentials, build_anonymous_s3_client, build_http_client,
-    build_s3_client, build_sqs_client,
+    RefusalEpoch, SharedAwsCredentials, build_anonymous_metadata_s3_client,
+    build_anonymous_s3_client, build_cache_http_client, build_http_client,
+    build_metadata_s3_client, build_s3_client, build_sqs_client,
 };
 use crate::config::{
     S3AddressParts, S3Config, canonical_path, canonicalize_query, resolve_endpoint,
@@ -229,40 +387,44 @@ use crate::errors::{
     region_mismatch_from_error,
 };
 
-/// Display wrapper that strips query params and fragment from a URL before logging.
-/// Signed URLs embed credentials in query strings; this prevents accidental leakage.
-struct RedactedUrl<'a>(&'a Url);
-
-impl std::fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let u = self.0;
-        write!(
-            f,
-            "{}://{}{}",
-            u.scheme(),
-            u.host_str().unwrap_or(""),
-            u.path()
-        )
-    }
-}
 use crate::multipart::{
     DEFAULT_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES, MULTIPART_REDIRECT_THRESHOLD_BYTES,
     MultipartContinuation, MultipartPart, compute_total_parts, ensure_streaming_part_limit,
     part_sizes,
 };
 
-/// Default presigned-URL TTL; short because the host follower consumes immediately.
+/// Default presigned-URL TTL; short because the host follower consumes
+/// immediately. With a content cache configured, read presigns are aligned to
+/// epochs of this length and stay valid for two of them (see
+/// [`content_cache::presign_window`]); write presigns keep this per-request
+/// lifetime.
 pub(crate) const DEFAULT_PRESIGN_TTL_SECS: u32 = 300;
 
-/// Presigning config for the standard redirect TTL.
-fn presign_config() -> Result<PresigningConfig> {
-    PresigningConfig::expires_in(Duration::from_secs(DEFAULT_PRESIGN_TTL_SECS as u64)).map_err(
-        |err| {
+/// Presigning config for a redirect's validity window.
+///
+/// `window.start` becomes `X-Amz-Date` and `window.expires_in` becomes
+/// `X-Amz-Expires`, so two presigns with the same window and inputs yield the
+/// same URL (see [`content_cache::presign_window`]).
+fn presign_config(window: PresignWindow) -> Result<PresigningConfig> {
+    PresigningConfig::builder()
+        .start_time(window.start)
+        .expires_in(window.expires_in)
+        .build()
+        .map_err(|err| {
             Error::new(
                 ErrorCode::Internal,
-                format!("s3: invalid presign TTL: {err}"),
+                format!("s3: invalid presign window: {err}"),
             )
-        },
+        })
+}
+
+/// The per-request validity window every write presign uses: a content cache
+/// never stores a PUT, so nothing is gained by aligning it.
+fn write_presign_window() -> PresignWindow {
+    content_cache::presign_window(
+        None,
+        SystemTime::now(),
+        Duration::from_secs(DEFAULT_PRESIGN_TTL_SECS as u64),
     )
 }
 
@@ -271,8 +433,25 @@ pub fn s3_capabilities() -> Capabilities {
     s3_capabilities_for_config(None)
 }
 
+fn s3_metadata_capabilities() -> Capabilities {
+    let list_entry_fields = s3_list_entry_fields();
+    Capabilities {
+        list_entry_fields,
+        // S3 returns stored checksums only when HeadObject requests checksum mode.
+        stat_fields: list_entry_fields
+            | InfoFields::VERSION
+            | InfoFields::USER_METADATA
+            | InfoFields::CONTENT_TYPE,
+        ..Capabilities::empty()
+    }
+}
+
+fn s3_list_entry_fields() -> InfoFields {
+    InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG
+}
+
 pub fn s3_capabilities_for_config(config: Option<&S3Config>) -> Capabilities {
-    let mut capabilities = Capabilities::empty();
+    let mut capabilities = s3_metadata_capabilities();
     capabilities.supports_no_overwrite_write = true;
     capabilities.supports_if_match_write = true;
     capabilities.supports_server_side_copy = true;
@@ -288,6 +467,7 @@ pub fn s3_capabilities_for_config(config: Option<&S3Config>) -> Capabilities {
     capabilities.supports_write_stream = true;
     capabilities.supports_write_redirect = true;
     capabilities.supports_delete = true;
+    capabilities.supports_if_match_delete = true;
     capabilities.supports_recursive_list = true;
     capabilities.supports_list = true;
     capabilities.wants_list_backed_stat = true;
@@ -305,7 +485,6 @@ pub fn s3_capabilities_for_config(config: Option<&S3Config>) -> Capabilities {
         .is_some()
     {
         capabilities.supports_watch_directory = true;
-        capabilities.watch_directory_resumable = false;
         capabilities.watch_directory_max_lag = Some(Duration::from_secs(60));
         capabilities.watch_directory_kinds = ovstorage_plugin::ChangeKindSet {
             created: true,
@@ -362,8 +541,8 @@ pub fn s3_capabilities_for_config(config: Option<&S3Config>) -> Capabilities {
 ///
 /// Withheld are the bits an anonymous connection cannot serve:
 ///
-/// - every mutation (`write*`, `delete`, `copy`, `rename`, directory create /
-///   delete, `update_metadata`) — refused by decision, see
+/// - every mutation (`write*`, `delete`, conditional delete, `copy`, `rename`,
+///   directory create / delete, `update_metadata`) — refused by decision, see
 ///   [`S3Backend::signed_client`];
 /// - `watch_directory`, which polls SQS: [`crate::subscription`] refuses it
 ///   for an anonymous connection, and the anonymous constructor builds no SQS
@@ -394,7 +573,7 @@ pub fn s3_capabilities_for_config(config: Option<&S3Config>) -> Capabilities {
 /// the bucket rather than of holding a credential, so matching the credentialed
 /// shape is the answer that needs no exception.
 pub(crate) fn anonymous_capabilities() -> Capabilities {
-    let mut capabilities = Capabilities::empty();
+    let mut capabilities = s3_metadata_capabilities();
     capabilities.supports_list = true;
     capabilities.supports_recursive_list = true;
     capabilities.supports_version_listing = true;
@@ -406,6 +585,65 @@ pub(crate) fn anonymous_capabilities() -> Capabilities {
     capabilities
 }
 
+/// The request classes this plugin issues through an SDK client — the only
+/// ones [`S3Clients`] can be asked for.
+///
+/// [`RequestClass::Data`] is deliberately unrepresentable. S3 object bodies
+/// never travel through an SDK client here: `read` mints a presigned redirect
+/// and the host's follower fetches the body, so the follower owns the data
+/// class — its cache route and its unset `Cache-Control`. The cache-routed
+/// client stamps `Cache-Control: no-cache, no-store` on everything it sends,
+/// which is [`RequestClass::Metadata`]'s policy and would defeat the cache for
+/// a body, so a data request must have no client to reach for rather than a
+/// wrong one. `ControlPlane` is absent for the plainer reason that this plugin
+/// has no control-plane traffic on its S3 clients; the SQS watch client is
+/// built and routed separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SdkRequestClass {
+    /// `HEAD`, `LIST` and the access probes: through the content cache when
+    /// one is configured, marked uncacheable.
+    Metadata,
+    /// Mutations: always direct to the origin.
+    Write,
+}
+
+impl SdkRequestClass {
+    /// The shared content-cache policy class this SDK class is an instance of.
+    const fn policy(self) -> RequestClass {
+        match self {
+            Self::Metadata => RequestClass::Metadata,
+            Self::Write => RequestClass::Write,
+        }
+    }
+}
+
+struct S3Clients {
+    direct: aws_sdk_s3::Client,
+    metadata: aws_sdk_s3::Client,
+}
+
+/// The content cache the metadata client is routed through: the configured
+/// one, unless the endpoint is not `https`. A cache cannot fetch a plain-`http`
+/// origin ([`RequestClass::route_to`]), so such an endpoint's metadata client
+/// is the direct one.
+fn metadata_cache(config: &S3Config) -> Option<&ContentCache> {
+    let cache = config.content_cache.as_ref()?;
+    let endpoint_is_https = config
+        .endpoint
+        .as_deref()
+        .is_none_or(|endpoint| Url::parse(endpoint).is_ok_and(|url| url.scheme() == "https"));
+    endpoint_is_https.then_some(cache)
+}
+
+impl S3Clients {
+    fn for_class(&self, class: SdkRequestClass) -> &aws_sdk_s3::Client {
+        match class.policy().route() {
+            Route::ContentCache => &self.metadata,
+            Route::Direct => &self.direct,
+        }
+    }
+}
+
 pub struct S3Backend {
     config: S3Config,
     credentials: Arc<Mutex<Option<AwsCredentials>>>,
@@ -415,11 +653,10 @@ pub struct S3Backend {
     /// [`crate::errors::map_anonymous_refusal`] to name the remedy an
     /// operator can follow.
     anonymous: Option<AnonymousShape>,
-    /// The connection's AWS SDK S3 client: signing when the connection is
-    /// credentialed, unsigned when it is anonymous. Reached through
-    /// [`S3Backend::unsigned_capable_client`] by operations a public bucket can serve, and
-    /// through [`S3Backend::signed_client`] by those it cannot.
-    s3_client: aws_sdk_s3::Client,
+    /// Direct and cache-routed SDK clients sharing the connection's live
+    /// credential source. Presigning and mutations always select `direct`;
+    /// metadata requests select `metadata`.
+    clients: S3Clients,
     /// AWS SDK SQS client for `watch_directory`; `Some` only when the
     /// connection configured `sqs_queue_url` (and the backend is credentialed).
     sqs_client: Option<aws_sdk_sqs::Client>,
@@ -443,6 +680,14 @@ pub struct S3Backend {
 }
 
 impl S3Backend {
+    /// Lead every redirect the host follows with the stack product token.
+    fn redirect_headers(&self, headers: Vec<(String, String)>) -> Vec<(String, String)> {
+        ovstorage_plugin::product_identity::redirect_headers(
+            self.config.product_token.as_deref(),
+            headers,
+        )
+    }
+
     pub fn with_credentials(config: S3Config, credentials: AwsCredentials) -> Result<Self> {
         Self::with_credentials_cell(config, Arc::new(Mutex::new(Some(credentials))))
     }
@@ -455,20 +700,36 @@ impl S3Backend {
         config: S3Config,
         credentials: Arc<Mutex<Option<AwsCredentials>>>,
     ) -> Result<Self> {
-        // One rustls+ring HTTP client shared by the S3 and SQS service clients.
-        let http = build_http_client();
+        // SQS shares only the direct connector. The metadata client gets a
+        // fixed content-cache connector when configured, with no origin
+        // fallback; without a cache it is a clone of the direct SDK client.
+        let direct_http = build_http_client();
         let provider = SharedAwsCredentials::new(credentials.clone());
         let refusals = RefusalEpoch::default();
-        let s3_client = build_s3_client(&config, provider.clone(), http.clone(), refusals.clone())?;
+        let direct = build_s3_client(
+            &config,
+            provider.clone(),
+            direct_http.clone(),
+            refusals.clone(),
+        )?;
+        let metadata = match metadata_cache(&config) {
+            Some(cache) => build_metadata_s3_client(
+                &config,
+                provider.clone(),
+                build_cache_http_client(cache)?,
+                refusals.clone(),
+            )?,
+            None => direct.clone(),
+        };
         let sqs_client = match config.sqs_queue_url.as_deref() {
-            Some(queue_url) => Some(build_sqs_client(&config, provider, http, queue_url)?),
+            Some(queue_url) => Some(build_sqs_client(&config, provider, direct_http, queue_url)?),
             None => None,
         };
         let watch_coalescer = ovstorage_plugin::subscription::WatchCoalescer::new();
         Ok(Self {
             credentials,
             anonymous: None,
-            s3_client,
+            clients: S3Clients { direct, metadata },
             sqs_client,
             watch_coalescer,
             refusals,
@@ -512,11 +773,17 @@ impl S3Backend {
 
     fn unsigned(config: S3Config, shape: AnonymousShape) -> Result<Self> {
         let watch_coalescer = ovstorage_plugin::subscription::WatchCoalescer::new();
-        let s3_client = build_anonymous_s3_client(&config, build_http_client())?;
+        let direct = build_anonymous_s3_client(&config, build_http_client())?;
+        let metadata = match metadata_cache(&config) {
+            Some(cache) => {
+                build_anonymous_metadata_s3_client(&config, build_cache_http_client(cache)?)?
+            }
+            None => direct.clone(),
+        };
         Ok(Self {
             credentials: Arc::new(Mutex::new(None)),
             anonymous: Some(shape),
-            s3_client,
+            clients: S3Clients { direct, metadata },
             sqs_client: None,
             watch_coalescer,
             // Never advanced: the anonymous client carries no
@@ -616,8 +883,8 @@ impl S3Backend {
     /// A refusal reaching a caller through this accessor comes from the store,
     /// not from here, and on an anonymous connection it is restated by
     /// [`crate::errors::map_anonymous_refusal`].
-    pub(crate) fn unsigned_capable_client(&self) -> &aws_sdk_s3::Client {
-        &self.s3_client
+    pub(crate) fn unsigned_capable_client(&self, class: SdkRequestClass) -> &aws_sdk_s3::Client {
+        self.clients.for_class(class)
     }
 
     /// The SDK client for operations this plugin will only issue SIGNED.
@@ -637,9 +904,17 @@ impl S3Backend {
     /// This accessor is not the whole enforcement — three slots call
     /// [`Self::reject_anonymous_mutation`] directly, for the reasons given
     /// there.
-    pub(crate) fn signed_client(&self) -> Result<&aws_sdk_s3::Client> {
+    pub(crate) fn signed_client(&self, class: SdkRequestClass) -> Result<&aws_sdk_s3::Client> {
         self.reject_anonymous_mutation()?;
-        Ok(&self.s3_client)
+        Ok(self.clients.for_class(class))
+    }
+
+    /// The direct signing client used to construct every presigned request.
+    /// Keeping this accessor separate makes reaching the cache interceptor from
+    /// a `.presigned(...)` call structurally impossible.
+    pub(crate) fn presign_client(&self) -> Result<&aws_sdk_s3::Client> {
+        self.reject_anonymous_mutation()?;
+        Ok(&self.clients.direct)
     }
 
     /// The anonymous-mutation policy itself, separate from fetching a client.
@@ -743,7 +1018,7 @@ impl S3Backend {
         Ok(HttpRequest {
             method: "GET".to_string(),
             url,
-            headers,
+            headers: self.redirect_headers(headers),
         })
     }
 }
@@ -784,7 +1059,7 @@ impl S3Backend {
     pub async fn stat(
         &self,
         target: ResolvedTarget,
-        _opts: StatOptions,
+        opts: StatOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         let span = tracing::debug_span!(
@@ -808,7 +1083,15 @@ impl S3Backend {
             // prefix-list probe must prove a descendant exists before
             // we surface `DirectoryInferred`.
             let trailing_slash = parts.key.ends_with('/');
-            let Some(output) = self.head_object(&parts.key, version_id.as_deref()).await? else {
+            let output = self
+                .head_object(
+                    &parts.key,
+                    version_id.as_deref(),
+                    opts.fields,
+                    SdkRequestClass::Metadata,
+                )
+                .await?;
+            let Some(output) = output else {
                 if trailing_slash && version_id.is_none() {
                     let probe = self
                         .flat_directory_probe(&parts.key, &target.resolved_address)
@@ -880,8 +1163,15 @@ impl S3Backend {
             // (plugin-dev contract), so emitting it here would send a duplicate
             // (and a signed duplicate breaks the SigV4 header set → `403`).
             read_range_header(&opts)?;
-            let now = SystemTime::now();
-            let expires_at = now + Duration::from_secs(DEFAULT_PRESIGN_TTL_SECS as u64);
+            // With a content cache the window is epoch-aligned so every read
+            // of one object within an epoch mints the identical URL and the
+            // shared cache can serve it; without one it is per request.
+            let window = content_cache::presign_window(
+                self.config.content_cache.as_ref(),
+                SystemTime::now(),
+                Duration::from_secs(DEFAULT_PRESIGN_TTL_SECS as u64),
+            );
+            let expires_at = window.expires_at();
 
             let request = if self.is_anonymous() {
                 // Anonymous (public-bucket) read: a plain, unsigned object URL.
@@ -894,7 +1184,7 @@ impl S3Backend {
                 // an unsigned `Range` on a presigned GET is honored by S3.
                 self.resolve_credentials(None)?; // AuthRequired early if creds missing
                 let mut get = self
-                    .signed_client()?
+                    .presign_client()?
                     .get_object()
                     .bucket(&self.config.bucket)
                     .key(&parts.key);
@@ -906,16 +1196,18 @@ impl S3Backend {
                 }
                 get = apply_request_payer!(get, self.config);
                 let presigned = get
-                    .presigned(presign_config()?)
+                    .presigned(presign_config(window)?)
                     .await
                     .map_err(|err| map_sdk_error("s3 read presign", err))?;
                 HttpRequest {
                     method: presigned.method().to_string(),
                     url: presigned.uri().to_string(),
-                    headers: presigned
-                        .headers()
-                        .map(|(name, value)| (name.to_string(), value.to_string()))
-                        .collect(),
+                    headers: self.redirect_headers(
+                        presigned
+                            .headers()
+                            .map(|(name, value)| (name.to_string(), value.to_string()))
+                            .collect(),
+                    ),
                 }
             };
 
@@ -973,7 +1265,12 @@ impl S3Backend {
                 let parts = self.parse_object_target(&target)?;
                 self.resolve_credentials(None)?;
                 let opts = with_message_stashed(opts);
-                let info = self.put_object_inline(&parts.key, &bytes, &opts).await?;
+                let mut info = self.put_object_inline(&parts.key, &bytes, &opts).await?;
+                info.versioned_address = written_version_pin(
+                    &target.resolved_address,
+                    &parts.key,
+                    info.version.as_deref(),
+                )?;
                 Ok(WriteResult { info })
             }
             .instrument(span),
@@ -1134,26 +1431,48 @@ impl S3Backend {
             }
             let result = &results.results[0];
             if !is_success(result.status_code) {
-                return Err(map_error_status(result.status_code, &result.captured_body));
+                let mapped = map_error_status(result.status_code, &result.captured_body);
+                return Err(Self::no_overwrite_refusal_to_already_exists(
+                    mapped,
+                    continuation.no_overwrite,
+                    "PutObject",
+                ));
             }
+            let size = match &redirects.redirects[0].body_source {
+                RedirectBodySource::UserBytes { len, .. } => *len,
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Internal,
+                        "S3 single-PutObject redirect did not contain a user-bytes body",
+                    ));
+                }
+            };
             let (etag, etag_strength) = normalize_optional_wire_etag(header_value(
                 &result.captured_headers,
                 "etag",
             ));
+            // The redirect captures `x-amz-version-id` (see
+            // `build_single_put_redirect`), which is where S3 names the
+            // version this PUT created. Like the etag beside it, it comes from
+            // the headers the caller captured and reaches only that caller.
+            let version = header_value(&result.captured_headers, "x-amz-version-id");
+            let versioned_address = written_version_pin(&target.resolved_address, &key, version)?;
             let info = ObjectInfo {
                 etag_strength,
                 address: target.resolved_address,
                 kind: ObjectKind::File,
                 etag,
-                version: None,
-                size: None,
+                version: version.map(str::to_string),
+                size: Some(size),
                 mtime: None,
                 checksums: ChecksumSet::default(),
                 effective_permissions: None,
                 system_metadata: None,
-                user_metadata: None,
+                user_metadata: continuation
+                    .user_metadata
+                    .map(|metadata| metadata.into_iter().collect()),
                 modified_by: None,
-                versioned_address: None,
+                versioned_address,
             };
             return Ok(ovstorage_plugin::WriteStep::Done(WriteResult { info }));
         }
@@ -1205,7 +1524,7 @@ impl S3Backend {
             ));
         }
         self.resolve_credentials(None)?;
-        let info = match self.complete_multipart_upload(&key, &continuation).await {
+        let mut info = match self.complete_multipart_upload(&key, &continuation).await {
             Ok(info) => info,
             Err(err) => {
                 self.abort_multipart_upload_best_effort(&key, &continuation.upload_id)
@@ -1213,6 +1532,8 @@ impl S3Backend {
                 return Err(err);
             }
         };
+        info.versioned_address =
+            written_version_pin(&target.resolved_address, &key, info.version.as_deref())?;
         Ok(ovstorage_plugin::WriteStep::Done(WriteResult { info }))
       }.instrument(span))
       .await
@@ -1283,7 +1604,7 @@ impl S3Backend {
                 let parts = self.parse_object_target(&target)?;
                 self.resolve_credentials(None)?;
                 let mut request = self
-                    .signed_client()?
+                    .signed_client(SdkRequestClass::Write)?
                     .delete_object()
                     .bucket(&self.config.bucket)
                     .key(&parts.key);
@@ -1312,14 +1633,11 @@ impl S3Backend {
 
     /// Build the shared lazy page walk over one prefix.
     ///
-    /// `ListOptions::versioned_address` selects the API: `ListObjectsV2` by
-    /// default, `ListObjectVersions` when set, because only the latter carries
-    /// the version id that pins each file. Both walks share one page
-    /// conversion, so their items differ only in `versioned_address`, and both
-    /// hand `list` and `list_stream` the same `S3ListPage` shape.
+    /// An explicit `VERSION` field or versioned address needs `ListObjectVersions`
+    /// to obtain each file's version ID.
+    /// Both walks share the same page conversion for `list` and `list_stream`.
     ///
-    /// Each poll past a yielded page issues at most one further request. Page
-    /// conversion preserves S3's response order: keys first, followed by
+    /// Page conversion preserves S3's response order: keys first, followed by
     /// `CommonPrefixes`. Marker/common-prefix dedup retains only the current
     /// and immediately previous page's marker addresses, which covers the only
     /// boundary on which adjacent S3 key ranges can split the pair while
@@ -1334,41 +1652,22 @@ impl S3Backend {
     /// heavily versioned prefix takes more responses to complete. Each common
     /// prefix a delimited page emits costs one further `ListObjectsV2` probe;
     /// `list_pages_versioned` says why. It also needs `s3:ListBucketVersions`,
-    /// a separate grant from the `s3:ListBucket` its probes use; a store that
-    /// refuses it fails the listing, because a `ListObjectsV2` fallback could
-    /// not answer what was asked.
+    /// a separate grant from the `s3:ListBucket` its probes use.
     async fn list_pages(
         &self,
         prefix: ResolvedTarget,
         opts: ListOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<S3ListPageStream> {
+    ) -> Result<(Arc<ListWalk>, S3ListPageStream)> {
         // Make a token cancelled before open observable before any request is
         // constructed. Per-request races below carry the same open-time token
         // through the lifetime of the returned stream.
         race_cancel(cancel.as_ref(), async { Ok(()) }).await?;
         let parts = self.parse_target(&prefix)?;
         self.resolve_credentials(None)?;
-        // A token names the walk that minted it, and neither walk can resume
-        // from the other's: a V2 continuation token is opaque to
-        // `ListObjectVersions`, and a key/version marker pair is not a
-        // continuation token.
-        if let Some(token) = opts.page_token.as_deref() {
-            let minted_versioned = token.starts_with(VERSIONED_LIST_TOKEN_PREFIX);
-            if minted_versioned != opts.versioned_address {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "S3 list page token was minted with versioned_address={minted_versioned} \
-                         and replayed with versioned_address={}; a listing continues under the \
-                         options it started with",
-                        opts.versioned_address
-                    ),
-                ));
-            }
-        }
 
-        let walk = ListWalk {
+        let walk = Arc::new(ListWalk {
+            options: opts,
             // `directory_key` rather than the key verbatim: `x` and `x/`
             // name one node, and a verbatim listing prefix matches every sibling
             // whose name merely starts with this one's.
@@ -1376,21 +1675,25 @@ impl S3Backend {
             bucket_root: address::parse(&format!("s3://{}/", self.config.bucket))?,
             requested_prefix: prefix.resolved_address,
             config: self.config.clone(),
-            client: self.unsigned_capable_client().clone(),
+            client: self
+                .unsigned_capable_client(SdkRequestClass::Metadata)
+                .clone(),
             anonymous: self.anonymous.clone(),
             region_mismatch: Arc::clone(&self.region_mismatch),
-        };
-        Ok(if opts.versioned_address {
-            Self::list_pages_versioned(walk, opts, cancel)
+        });
+        let pages = if walk.options.versioned_address
+            || walk.options.fields.contains(InfoFields::VERSION)
+        {
+            Self::list_pages_versioned(walk.clone(), cancel)
         } else {
-            Self::list_pages_current(walk, opts, cancel)
-        })
+            Self::list_pages_current(walk.clone(), cancel)
+        };
+        Ok((walk, pages))
     }
 
-    /// The `ListObjectsV2` walk: the default, and all an unpinned listing needs.
+    /// The `ListObjectsV2` walk, optionally extended with per-file HEAD fields.
     fn list_pages_current(
-        walk: ListWalk,
-        opts: ListOptions,
+        walk: Arc<ListWalk>,
         cancel: Option<CancellationToken>,
     ) -> S3ListPageStream {
         Box::pin(async_stream::try_stream! {
@@ -1402,28 +1705,26 @@ impl S3Backend {
                 client,
                 anonymous,
                 region_mismatch,
-            } = walk;
+                ..
+            } = walk.as_ref();
             let ctx = ListPageContext {
-                bucket_root: &bucket_root,
-                requested_prefix: &requested_prefix,
-                prefix_key: &prefix_key,
+                bucket_root,
+                requested_prefix,
+                prefix_key,
             };
-            let mut continuation = opts.page_token.clone();
+            let mut continuation: Option<String> = None;
             let mut previous_page_marker_addresses = HashSet::<String>::new();
             loop {
                 let mut request = client.list_objects_v2().bucket(&config.bucket);
                 if !prefix_key.is_empty() {
-                    request = request.prefix(&prefix_key);
+                    request = request.prefix(prefix_key);
                 }
-                if !opts.recursive {
+                if !walk.options.recursive {
                     request = request.delimiter("/");
                 }
-                // Asked for on every request; see `list`'s doc comment for the
-                // term it narrows and the one it cannot.
-                let page_size = opts
-                    .max_results
-                    .map_or(S3_MAX_KEYS_PER_PAGE, |n| n.min(S3_MAX_KEYS_PER_PAGE));
-                request = request.max_keys(page_size as i32);
+                // Asked for on every request so one response stays a bounded
+                // term in the memory the walk holds.
+                request = request.max_keys(S3_MAX_KEYS_PER_PAGE as i32);
                 if let Some(token) = continuation.as_ref() {
                     request = request.continuation_token(token);
                 }
@@ -1434,7 +1735,7 @@ impl S3Backend {
                             "s3 list",
                             err,
                             anonymous.as_ref(),
-                            &region_mismatch,
+                            region_mismatch,
                         )
                     })
                 }).await?;
@@ -1459,9 +1760,6 @@ impl S3Backend {
                     is_truncated,
                 };
 
-                if opts.max_results.is_some() {
-                    break;
-                }
                 match next_continuation_token {
                     Some(token) => continuation = Some(token),
                     None => break,
@@ -1470,7 +1768,7 @@ impl S3Backend {
         })
     }
 
-    /// The `ListObjectVersions` walk behind `ListOptions::versioned_address`.
+    /// The `ListObjectVersions` walk for listings that request version IDs or pins.
     ///
     /// Only the entry S3 marks `IsLatest` is what `ListObjectsV2` would have
     /// listed, so those are the only `Version` entries converted. A key whose
@@ -1491,13 +1789,12 @@ impl S3Backend {
     /// requests; a recursive walk has no common prefixes and pays nothing.
     /// They also need `s3:ListBucket` alongside `s3:ListBucketVersions`.
     ///
-    /// The page token is the response's `NextKeyMarker`/`NextVersionIdMarker`
-    /// pair under [`VERSIONED_LIST_TOKEN_PREFIX`], so the cycle guards in
-    /// `list` and `flatten_list_pages` see one string per page as they do for
-    /// V2.
+    /// The walk's private continuation is the response's
+    /// `NextKeyMarker`/`NextVersionIdMarker` pair under
+    /// [`VERSIONED_LIST_TOKEN_PREFIX`], so the cycle guards in `list` and
+    /// `flatten_list_pages` see one string per page as they do for V2.
     fn list_pages_versioned(
-        walk: ListWalk,
-        opts: ListOptions,
+        walk: Arc<ListWalk>,
         cancel: Option<CancellationToken>,
     ) -> S3ListPageStream {
         Box::pin(async_stream::try_stream! {
@@ -1506,23 +1803,20 @@ impl S3Backend {
                 requested_prefix: &walk.requested_prefix,
                 prefix_key: &walk.prefix_key,
             };
-            let mut continuation = opts.page_token.clone();
+            let mut continuation: Option<String> = None;
             let mut previous_page_marker_addresses = HashSet::<String>::new();
             loop {
                 let mut request = walk.client.list_object_versions().bucket(&walk.config.bucket);
                 if !walk.prefix_key.is_empty() {
                     request = request.prefix(&walk.prefix_key);
                 }
-                if !opts.recursive {
+                if !walk.options.recursive {
                     request = request.delimiter("/");
                 }
                 // The same page size the V2 walk asks for, but S3 counts every
                 // version and delete marker against it, so a page may carry
                 // far fewer current items than this.
-                let page_size = opts
-                    .max_results
-                    .map_or(S3_MAX_KEYS_PER_PAGE, |n| n.min(S3_MAX_KEYS_PER_PAGE));
-                request = request.max_keys(page_size as i32);
+                request = request.max_keys(S3_MAX_KEYS_PER_PAGE as i32);
                 if let Some(token) = continuation.as_deref() {
                     let (key_marker, version_id_marker) = decode_versions_token(token)?;
                     request = request.key_marker(key_marker);
@@ -1591,9 +1885,6 @@ impl S3Backend {
                     is_truncated,
                 };
 
-                if opts.max_results.is_some() {
-                    break;
-                }
                 match next_continuation_token {
                     Some(token) => continuation = Some(token),
                     None => break,
@@ -1604,20 +1895,18 @@ impl S3Backend {
 
     /// Materialize one prefix by draining the shared S3 page walk.
     ///
-    /// The buffered Layer contract treats a tokenless return as complete, so
-    /// this method walks to the end unless `max_results` deliberately requests
-    /// one native page. It retains the full continuation-token set and applies
-    /// the fixed cumulative item/page budgets. `list_stream` is the bounded-
-    /// residency surface for callers that do not need buffered pagination.
+    /// This is a backend-internal convenience over the same walk `list_stream`
+    /// exposes; it is not a Layer slot. A tokenless return is complete, so it
+    /// walks to the end, retains the full continuation-token set, and applies
+    /// the fixed cumulative item/page budgets rather than ever returning a
+    /// short listing. `list_stream` is the bounded-residency surface.
     ///
-    /// Under `versioned_address` the native page comes from
+    /// When `VERSION` or a pin is requested, the native page comes from
     /// `ListObjectVersions`, whose `MaxKeys` counts every version and delete
-    /// marker: `max_results` bounds the response, not the items returned, so
-    /// one page may carry fewer current items than requested, and the response
-    /// budget is reached with fewer items on a heavily versioned prefix. Each
-    /// inferred directory a delimited page emits also costs one `ListObjectsV2`
-    /// probe, so such a page takes 1 + N requests for N common prefixes; the
-    /// response budget counts pages, not probes.
+    /// marker, so the response budget is reached with fewer items on a heavily
+    /// versioned prefix. Each inferred directory a delimited page emits also
+    /// costs one `ListObjectsV2` probe, so such a page takes 1 + N requests
+    /// for N common prefixes; the response budget counts pages, not probes.
     pub async fn list(
         &self,
         prefix: ResolvedTarget,
@@ -1634,14 +1923,13 @@ impl S3Backend {
         race_cancel(
             cancel_for_race.as_ref(),
             async move {
-                let mut page_stream = self
-                    .list_pages(prefix.clone(), opts.clone(), cancel.clone())
+                let (walk, mut page_stream) = self
+                    .list_pages(prefix.clone(), opts, cancel.clone())
                     .await?;
                 let mut items = Vec::new();
-                // Every token this walk has followed, seeded with the caller's so
-                // a store that hands its own starting token straight back is caught
-                // on the first response rather than the second.
-                let mut seen_tokens: HashSet<String> = opts.page_token.iter().cloned().collect();
+                // Every token this walk has followed, so a store that hands a
+                // token straight back is caught on the next response.
+                let mut seen_tokens: HashSet<String> = HashSet::new();
                 // Buffered listing already has a fixed cumulative item budget,
                 // so retain every concrete marker address seen by the walk. The
                 // shared page generator intentionally keeps only a two-page
@@ -1659,10 +1947,14 @@ impl S3Backend {
                             .filter(|item| item.kind == ObjectKind::DirectoryMarker)
                             .map(|item| item.address.as_str().to_string()),
                     );
-                    items.extend(page.items.into_iter().filter(|item| {
+                    for item in page.items.into_iter().filter(|item| {
                         item.kind != ObjectKind::DirectoryInferred
                             || !marker_addresses.contains(item.address.as_str())
-                    }));
+                    }) {
+                        if let Some(item) = walk.read_entry_fields(item, cancel.as_ref()).await? {
+                            items.push(item);
+                        }
+                    }
 
                     // Checked on every path out of a folded page — before the
                     // bounded-request break as well, since a store that ignores
@@ -1679,12 +1971,6 @@ impl S3Backend {
                             ),
                         ));
                     }
-                    // A bounded request keeps its single-page meaning and stops
-                    // here, token or no token.
-                    if opts.max_results.is_some() {
-                        break;
-                    }
-
                     match page.next_continuation_token {
                         Some(token) => {
                             // The buffered path deliberately retains the full token
@@ -1759,66 +2045,110 @@ impl S3Backend {
         opts: ListOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<ovstorage_plugin::ListStream> {
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-        let requested_prefix = prefix.resolved_address.clone();
-        let stream_cancel = cancel.clone();
-        let pages = self.list_pages(prefix, opts, cancel).await?;
-        Ok(flatten_list_pages(pages, requested_prefix, stream_cancel))
+        self.open_list_stream(prefix, opts, cancel, false).await
     }
 
+    pub(crate) async fn open_list_stream(
+        &self,
+        prefix: ResolvedTarget,
+        opts: ListOptions,
+        cancel: Option<CancellationToken>,
+        fold_directories: bool,
+    ) -> Result<ovstorage_plugin::ListStream> {
+        let (walk, pages) = self.list_pages(prefix, opts, cancel.clone()).await?;
+        let mut entries = flatten_list_pages(pages, walk.requested_prefix.clone(), cancel.clone());
+        if fold_directories {
+            entries = Box::pin(ovstorage_plugin::IncrementalListFold::new(
+                entries,
+                &walk.requested_prefix,
+                false,
+                walk.options.recursive,
+            ));
+        }
+        // The fold reads one entry ahead. Resolve HEAD-only fields when its
+        // output is pulled so a bounded listing pays only through its probe.
+        let stream_cancel = cancel.clone();
+        let stream = async_stream::try_stream! {
+            while let Some(entry) = entries.next().await {
+                if let Some(info) = walk.read_entry_fields(entry?, stream_cancel.as_ref()).await? {
+                    yield info;
+                }
+            }
+        };
+        Ok(ovstorage_plugin::cancel_list_stream(
+            Box::pin(stream),
+            cancel,
+        ))
+    }
+
+    /// Stream the retained versions of one object, newest first.
+    ///
+    /// `ListObjectVersions` is keyed by prefix and pages on a key/version
+    /// marker pair. The walk follows `NextKeyMarker`/`NextVersionIdMarker`
+    /// privately while the response is truncated and the marker still names
+    /// this key, fetching the next response only when the consumer polls past
+    /// the current one. Entries for other keys sharing the prefix are skipped,
+    /// and the walk stops as soon as the marker moves past this key.
     pub async fn list_versions(
         &self,
         target: ResolvedTarget,
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<Vec<ObjectInfo>> {
-        let span = tracing::debug_span!(
-            "s3.list_versions",
-            op = "list",
-            plugin = "s3",
-            object.address = %RedactedUrl(&target.resolved_address),
-        );
-        race_cancel(
-            cancel.as_ref(),
-            async move {
-                let parts = self.parse_target(&target)?;
-                self.resolve_credentials(None)?;
-                let mut request = self
-                    .unsigned_capable_client()
-                    .list_object_versions()
-                    .bucket(&self.config.bucket);
-                if !parts.key.is_empty() {
-                    request = request.prefix(&parts.key);
+    ) -> Result<ovstorage_plugin::ListStream> {
+        let ListVersionsOptions {} = opts;
+        race_cancel(cancel.as_ref(), async { Ok(()) }).await?;
+        let parts = self.parse_target(&target)?;
+        self.resolve_credentials(None)?;
+        let client = self
+            .unsigned_capable_client(SdkRequestClass::Metadata)
+            .clone();
+        let config = self.config.clone();
+        let anonymous = self.anonymous.clone();
+        let region_mismatch = Arc::clone(&self.region_mismatch);
+        let key = parts.key;
+        let requested = target.resolved_address.clone();
+        let stream_cancel = cancel.clone();
+        let stream = async_stream::try_stream! {
+            let mut key_marker: Option<String> = None;
+            let mut version_id_marker: Option<String> = None;
+            let mut recent_markers = VecDeque::<String>::new();
+            loop {
+                let mut request = client.list_object_versions().bucket(&config.bucket);
+                if !key.is_empty() {
+                    request = request.prefix(&key);
                 }
-                if let Some(max_results) = opts.max_results {
-                    request = request.max_keys(i32::try_from(max_results).unwrap_or(i32::MAX));
+                request = request.max_keys(S3_MAX_KEYS_PER_PAGE as i32);
+                if let Some(marker) = key_marker.as_deref() {
+                    request = request.key_marker(marker);
                 }
-                if let Some(token) = opts.page_token.as_ref() {
-                    if let Some((key, version)) = token.split_once('|') {
-                        if !key.is_empty() {
-                            request = request.key_marker(key);
-                        }
-                        if !version.is_empty() {
-                            request = request.version_id_marker(version);
-                        }
-                    } else {
-                        request = request.key_marker(token);
-                    }
+                if let Some(marker) = version_id_marker.as_deref() {
+                    request = request.version_id_marker(marker);
                 }
-                request = apply_request_payer!(request, self.config);
-                let output = request
-                    .send()
-                    .await
-                    .map_err(|err| self.map_store_error("s3 list_versions", err))?;
-                let mut items = Vec::new();
+                request = apply_request_payer!(request, config);
+                let output = race_cancel(cancel.as_ref(), async {
+                    request.send().await.map_err(|err| {
+                        map_unsigned_store_error(
+                            "s3 list_versions",
+                            err,
+                            anonymous.as_ref(),
+                            &region_mismatch,
+                        )
+                    })
+                })
+                .await?;
+
+                let mut passed_key = false;
                 for version in output.versions() {
-                    if version.key() != Some(parts.key.as_str()) {
-                        continue;
+                    match version.key() {
+                        Some(listed) if listed == key.as_str() => {}
+                        // Versions are returned in key order, so the first
+                        // foreign key means every version of this one has
+                        // been seen.
+                        Some(listed) if listed.as_bytes() > key.as_bytes() => {
+                            passed_key = true;
+                            break;
+                        }
+                        _ => continue,
                     }
                     // S3 ListObjectVersions emits "null" for entries from a
                     // non-versioned bucket; an entry without an id can't be
@@ -1827,13 +2157,13 @@ impl S3Backend {
                         continue;
                     };
                     let mtime = version.last_modified().and_then(datetime_to_system_time);
-                    let address = s3_version_address(&target.resolved_address, version_id)?;
+                    let address = s3_version_address(&requested, version_id)?;
                     // The item's address already names this one version, unless
                     // the id is the mutable `null` version, which pins nothing.
                     let versioned_address =
                         s3_version_pin(Some(version_id)).map(|_| address.clone());
                     let (etag, etag_strength) = normalize_optional_wire_etag(version.e_tag());
-                    items.push(ObjectInfo {
+                    yield ObjectInfo {
                         etag_strength,
                         address,
                         kind: ObjectKind::File,
@@ -1847,13 +2177,49 @@ impl S3Backend {
                         user_metadata: None,
                         modified_by: None,
                         versioned_address,
-                    });
+                    };
                 }
-                Ok(items)
+
+                if passed_key || output.is_truncated() != Some(true) {
+                    break;
+                }
+                let Some(next_key) = output
+                    .next_key_marker()
+                    .filter(|marker| !marker.is_empty())
+                else {
+                    Err(refuse_partial_listing(
+                        ErrorCode::Transient,
+                        &requested,
+                        "the store reported the version listing as truncated but offered \
+                         no key marker to resume from",
+                    ))?;
+                    unreachable!()
+                };
+                if next_key.as_bytes() > key.as_bytes() {
+                    break;
+                }
+                let next_version = output.next_version_id_marker().map(str::to_string);
+                let marker = encode_versions_token(next_key, next_version.as_deref());
+                if recent_markers.iter().any(|seen| seen == &marker) {
+                    Err(refuse_partial_listing(
+                        ErrorCode::Transient,
+                        &requested,
+                        "the store reissued a version marker it had already handed back, \
+                         so the version listing cannot be advanced",
+                    ))?;
+                }
+                if recent_markers.len() == LIST_STREAM_TOKEN_WINDOW {
+                    recent_markers.pop_front();
+                }
+                recent_markers.push_back(marker);
+                key_marker = Some(next_key.to_string());
+                version_id_marker = next_version;
             }
-            .instrument(span),
-        )
-        .await
+        };
+        Ok(ovstorage_plugin::cancel_list_stream(
+            Box::pin(stream),
+            stream_cancel,
+        ))
     }
 
     pub async fn get_latest_version(
@@ -1873,7 +2239,15 @@ impl S3Backend {
                 let parts = self.parse_object_target(&target)?;
                 self.resolve_credentials(None)?;
                 let pinned = address_version_id(&target.resolved_address);
-                let Some(output) = self.head_object(&parts.key, pinned.as_deref()).await? else {
+                let Some(output) = self
+                    .head_object(
+                        &parts.key,
+                        pinned.as_deref(),
+                        InfoFields::empty(),
+                        SdkRequestClass::Metadata,
+                    )
+                    .await?
+                else {
                     return Err(Error::new(
                         ErrorCode::NotFound,
                         format!("S3 object '{}' not found", parts.key),
@@ -1921,7 +2295,7 @@ impl S3Backend {
             self.resolve_credentials(None)?;
             let key = directory_marker_key(&parts.key)?;
             let mut request = self
-                .signed_client()?
+                .signed_client(SdkRequestClass::Write)?
                 .put_object()
                 .bucket(&self.config.bucket)
                 .key(&key)
@@ -1956,7 +2330,7 @@ impl S3Backend {
             self.resolve_credentials(None)?;
             let key = directory_marker_key(&parts.key)?;
             let mut request = self
-                .signed_client()?
+                .signed_client(SdkRequestClass::Write)?
                 .delete_object()
                 .bucket(&self.config.bucket)
                 .key(&key);
@@ -1973,6 +2347,14 @@ impl S3Backend {
         .await
     }
 
+    /// Copy with destination conditionals trusted end-to-end on `aws`.
+    /// Other profiles check the destination before copying and retain the
+    /// conditional headers. Stores that drop those headers have a residual
+    /// race: the destination can change between HEAD and CopyObject.
+    ///
+    /// `s3_capabilities_for_config` keeps the conditional-write bits: clearing
+    /// them would disable native conditional PutObject, while the host's
+    /// copy/rename fallback emulates only an unavailable or `Unsupported` op.
     pub async fn copy(
         &self,
         src: ResolvedTarget,
@@ -1993,9 +2375,19 @@ impl S3Backend {
                 let src_parts = self.parse_object_target(&src)?;
                 let dest_parts = self.parse_object_target(&dest)?;
                 self.resolve_credentials(None)?;
+                let client = self.signed_client(SdkRequestClass::Write)?;
+                let condition = CopyDestinationCondition::new(&opts.if_dest);
+                if condition.is_conditional()
+                    && !self
+                        .config
+                        .compatibility
+                        .copy_honours_destination_conditionals()
+                {
+                    self.preflight_copy_destination(&dest_parts.key, &condition)
+                        .await?;
+                }
                 let src_version = address_version_id(&src.resolved_address);
-                let mut request = self
-                    .signed_client()?
+                let mut request = client
                     .copy_object()
                     .bucket(&self.config.bucket)
                     .key(&dest_parts.key)
@@ -2003,11 +2395,7 @@ impl S3Backend {
                 if let Some(if_source) = opts.if_source.as_deref() {
                     request = request.copy_source_if_match(quote_etag(if_source));
                 }
-                match &opts.if_dest {
-                    IfDestExists::Overwrite => {}
-                    IfDestExists::Fail => request = request.if_none_match("*"),
-                    IfDestExists::MatchEtag(etag) => request = request.if_match(quote_etag(etag)),
-                }
+                request = condition.apply_headers(request);
                 request = apply_request_payer!(request, self.config);
                 // S3 CopyObject can return HTTP 200 with an embedded <Error>
                 // body; the SDK models that as a typed error, so a success here
@@ -2017,7 +2405,7 @@ impl S3Backend {
                 let output = request.send().await.map_err(|err| {
                     Self::no_overwrite_refusal_to_already_exists(
                         map_sdk_error("s3 copy", err),
-                        matches!(opts.if_dest, IfDestExists::Fail) && opts.if_source.is_none(),
+                        condition.no_overwrite && opts.if_source.is_none(),
                         "CopyObject",
                     )
                 })?;
@@ -2072,7 +2460,11 @@ impl S3Backend {
                     system_metadata: (!system_metadata.is_empty()).then_some(system_metadata),
                     user_metadata: None,
                     modified_by: None,
-                    versioned_address: None,
+                    versioned_address: written_version_pin(
+                        &dest.resolved_address,
+                        &dest_parts.key,
+                        output.version_id(),
+                    )?,
                 };
                 Ok(ovstorage_plugin::WriteStep::Done(WriteResult { info }))
             }
@@ -2101,6 +2493,16 @@ impl S3Backend {
             object.address = %RedactedUrl(&dest.resolved_address),
         );
         async move {
+            // A successful self-copy followed by delete can remove the only copy.
+            if self.parse_object_target(&src)?.key == self.parse_object_target(&dest)?.key {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "s3 rename source and destination resolve to the same object",
+                )
+                .with_next_action(
+                    "Name a different destination. S3 rename is copy-then-delete, which cannot be performed in place.",
+                ));
+            }
             let copy_opts = CopyOptions {
                 if_source: opts.if_source.clone(),
                 if_dest: opts.if_dest.clone(),
@@ -2184,7 +2586,15 @@ impl S3Backend {
             // head's error. See `reject_anonymous_mutation`.
             self.reject_anonymous_mutation()?;
             let version_id = address_version_id(&target.resolved_address);
-            let Some(head) = self.head_object(&parts.key, version_id.as_deref()).await? else {
+            let Some(head) = self
+                .head_object(
+                    &parts.key,
+                    version_id.as_deref(),
+                    InfoFields::empty(),
+                    SdkRequestClass::Metadata,
+                )
+                .await?
+            else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     format!("S3 object '{}' not found", parts.key),
@@ -2203,7 +2613,7 @@ impl S3Backend {
                 metadata_map.insert(key.to_ascii_lowercase(), value.clone());
             }
             let mut request = self
-                .signed_client()?
+                .signed_client(SdkRequestClass::Write)?
                 .copy_object()
                 .bucket(&self.config.bucket)
                 .key(&parts.key)
@@ -2280,7 +2690,7 @@ impl S3Backend {
         race_cancel(cancel.as_ref(), async move {
             let parts = self.parse_target(&target)?;
             self.resolve_credentials(None)?;
-            let client = self.unsigned_capable_client();
+            let client = self.unsigned_capable_client(SdkRequestClass::Metadata);
             // Provoke the answer and classify by the status — see the doc
             // comment for why the bucket arm differs by connection shape.
             let probe_status: Option<u16> = if parts.key.is_empty() {
@@ -2454,7 +2864,7 @@ impl S3Backend {
     ) -> Result<Option<String>> {
         race_cancel(cancel, async {
             let request = self
-                .unsigned_capable_client()
+                .unsigned_capable_client(SdkRequestClass::Metadata)
                 .head_bucket()
                 .bucket(&self.config.bucket);
             match request.send().await {
@@ -2496,16 +2906,16 @@ impl S3Backend {
         &self,
         key: &str,
         version_id: Option<&str>,
+        fields: InfoFields,
+        class: SdkRequestClass,
     ) -> Result<Option<HeadObjectOutput>> {
-        let mut request = self
-            .unsigned_capable_client()
-            .head_object()
-            .bucket(&self.config.bucket)
-            .key(key);
-        if let Some(version) = version_id {
-            request = request.version_id(version);
-        }
-        request = apply_request_payer!(request, self.config);
+        let request = head_object_request(
+            self.unsigned_capable_client(class),
+            &self.config,
+            key,
+            version_id,
+            fields,
+        );
         match request.send().await {
             Ok(output) => Ok(Some(output)),
             Err(err) if err.raw_response().map(|resp| resp.status().as_u16()) == Some(404) => {
@@ -2515,13 +2925,28 @@ impl S3Backend {
         }
     }
 
+    /// Check a conditional copy's destination directly, after the signed-client
+    /// gate. `aws` is trusted end-to-end and skips this check. Other profiles
+    /// use check-then-copy, with a residual race if the store drops CopyObject's
+    /// conditional header and the destination changes after this HEAD.
+    async fn preflight_copy_destination(
+        &self,
+        dest_key: &str,
+        condition: &CopyDestinationCondition,
+    ) -> Result<()> {
+        let output = self
+            .head_object(dest_key, None, InfoFields::empty(), SdkRequestClass::Write)
+            .await?;
+        condition.check_head(output)
+    }
+
     async fn flat_directory_probe(
         &self,
         prefix_key: &str,
         address: &Url,
     ) -> Result<FlatDirectoryProbe> {
         let mut request = self
-            .unsigned_capable_client()
+            .unsigned_capable_client(SdkRequestClass::Metadata)
             .list_objects_v2()
             .bucket(&self.config.bucket)
             .delimiter("/")
@@ -2627,7 +3052,7 @@ impl S3Backend {
         opts: &WriteOptions,
     ) -> Result<ObjectInfo> {
         let mut request = self
-            .signed_client()?
+            .signed_client(SdkRequestClass::Write)?
             .put_object()
             .bucket(&self.config.bucket)
             .key(key)
@@ -2679,13 +3104,7 @@ impl S3Backend {
             size: Some(body.len() as u64),
             // S3 PutObject responses carry no Last-Modified header.
             mtime: None,
-            checksums: checksums_from_parts(
-                output.checksum_sha256(),
-                output.checksum_sha1(),
-                output.checksum_crc32(),
-                output.checksum_crc32_c(),
-                output.checksum_crc64_nvme(),
-            ),
+            checksums: checksums_from_output!(output),
             effective_permissions: None,
             system_metadata: None,
             user_metadata: opts.user_metadata.clone(),
@@ -2696,7 +3115,7 @@ impl S3Backend {
 
     async fn create_multipart_upload(&self, key: &str, opts: &WriteOptions) -> Result<String> {
         let mut request = self
-            .signed_client()?
+            .signed_client(SdkRequestClass::Write)?
             .create_multipart_upload()
             .bucket(&self.config.bucket)
             .key(key);
@@ -2733,7 +3152,7 @@ impl S3Backend {
         // the SDK; they are also echoed in `request.headers` so the follower
         // re-sends them (without them the signature would not match).
         let mut request = self
-            .signed_client()?
+            .presign_client()?
             .put_object()
             .bucket(&self.config.bucket)
             .key(key);
@@ -2748,9 +3167,10 @@ impl S3Backend {
             }
         }
         request = apply_request_payer!(request, self.config);
-        let expires_at = SystemTime::now() + Duration::from_secs(DEFAULT_PRESIGN_TTL_SECS as u64);
+        let window = write_presign_window();
+        let expires_at = window.expires_at();
         let presigned = request
-            .presigned(presign_config()?)
+            .presigned(presign_config(window)?)
             .await
             .map_err(|err| map_sdk_error("s3 write_redirect presign", err))?;
         let url = presigned.uri().to_string();
@@ -2772,7 +3192,7 @@ impl S3Backend {
             request: HttpRequest {
                 method: presigned.method().to_string(),
                 url,
-                headers,
+                headers: self.redirect_headers(headers),
             },
             body_source: RedirectBodySource::UserBytes { offset: 0, len },
             result_capture: ResultCapture {
@@ -2795,13 +3215,14 @@ impl S3Backend {
         // final part lines up exactly with `total_bytes` even when the
         // total is not a multiple of the part count.
         let sizes = part_sizes(total_bytes, continuation.total_parts);
-        let expires_at = SystemTime::now() + Duration::from_secs(DEFAULT_PRESIGN_TTL_SECS as u64);
+        let window = write_presign_window();
+        let expires_at = window.expires_at();
         let mut redirects = Vec::with_capacity(continuation.total_parts as usize);
         let mut offset: u64 = 0;
         for (part_index, &length) in sizes.iter().enumerate() {
             let part_number = (part_index as u32) + 1;
             let mut request = self
-                .signed_client()?
+                .presign_client()?
                 .upload_part()
                 .bucket(&self.config.bucket)
                 .key(&continuation.key)
@@ -2809,7 +3230,7 @@ impl S3Backend {
                 .part_number(part_number as i32);
             request = apply_request_payer!(request, self.config);
             let presigned = request
-                .presigned(presign_config()?)
+                .presigned(presign_config(window)?)
                 .await
                 .map_err(|err| map_sdk_error("s3 upload_part presign", err))?;
             let url = presigned.uri().to_string();
@@ -2832,7 +3253,7 @@ impl S3Backend {
                 request: HttpRequest {
                     method: presigned.method().to_string(),
                     url,
-                    headers,
+                    headers: self.redirect_headers(headers),
                 },
                 body_source: RedirectBodySource::UserBytes {
                     offset,
@@ -2897,7 +3318,7 @@ impl S3Backend {
             "s3 multipart upload completing"
         );
         let mut request = self
-            .signed_client()?
+            .signed_client(SdkRequestClass::Write)?
             .complete_multipart_upload()
             .bucket(&self.config.bucket)
             .key(key)
@@ -2984,12 +3405,16 @@ impl S3Backend {
         }
         // Whole stream fit the first buffer; degrade to PutObject.
         if first_part.len() < part_capacity {
-            let info = self
+            let mut info = self
                 .put_object_inline(&parts.key, &first_part, &opts)
                 .await?;
+            info.versioned_address = written_version_pin(
+                &target.resolved_address,
+                &parts.key,
+                info.version.as_deref(),
+            )?;
             return Ok(ovstorage_plugin::WriteStep::Done(WriteResult { info }));
         }
-        let _ = target;
         let upload_id = self.create_multipart_upload(&parts.key, &opts).await?;
         let (if_match_etag, no_overwrite) = split_if_dest(&opts.if_dest);
         let mut continuation = MultipartContinuation::new(
@@ -3061,7 +3486,7 @@ impl S3Backend {
             "S3 streaming write produced a non-final part below the 5 MiB minimum",
         );
         continuation.total_parts = continuation.parts.len() as u32;
-        let info = match self
+        let mut info = match self
             .complete_multipart_upload(&continuation.key, &continuation)
             .await
         {
@@ -3072,6 +3497,11 @@ impl S3Backend {
                 return Err(err);
             }
         };
+        info.versioned_address = written_version_pin(
+            &target.resolved_address,
+            &parts.key,
+            info.version.as_deref(),
+        )?;
         Ok(ovstorage_plugin::WriteStep::Done(WriteResult { info }))
     }
 
@@ -3138,7 +3568,7 @@ impl S3Backend {
         body: Vec<u8>,
     ) -> Result<String> {
         let mut request = self
-            .signed_client()?
+            .signed_client(SdkRequestClass::Write)?
             .upload_part()
             .bucket(&self.config.bucket)
             .key(&continuation.key)
@@ -3163,7 +3593,7 @@ impl S3Backend {
 
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<AbortOutcome> {
         let mut request = self
-            .signed_client()?
+            .signed_client(SdkRequestClass::Write)?
             .abort_multipart_upload()
             .bucket(&self.config.bucket)
             .key(key)
@@ -3429,15 +3859,28 @@ fn is_success(status: u16) -> bool {
 }
 
 fn read_response_parsing() -> ResponseParsing {
-    let mut checksum_headers = HashMap::new();
-    checksum_headers.insert(ChecksumAlgorithm::sha256(), "x-amz-checksum-sha256".into());
-    checksum_headers.insert(ChecksumAlgorithm::crc32c(), "x-amz-checksum-crc32c".into());
-    checksum_headers.insert(
-        ChecksumAlgorithm::new("crc64nvme").expect("crc64nvme is a valid token"),
-        "x-amz-checksum-crc64nvme".into(),
-    );
-    checksum_headers.insert(ChecksumAlgorithm::md5(), "x-amz-checksum-md5".into());
+    let checksum_headers = [
+        "sha256",
+        "sha1",
+        "crc32",
+        "crc32c",
+        "crc64nvme",
+        "md5",
+        "sha512",
+        "xxhash64",
+        "xxhash3",
+        "xxhash128",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            ChecksumAlgorithm::new(name).expect("valid S3 checksum algorithm"),
+            format!("x-amz-checksum-{name}"),
+        )
+    })
+    .collect();
     ResponseParsing {
+        declared_etag: None,
         etag_header: Some("etag".into()),
         etag_strength: EtagStrength::Unspecified,
         version_header: Some("x-amz-version-id".into()),
@@ -3447,6 +3890,7 @@ fn read_response_parsing() -> ResponseParsing {
         // Kept in lockstep with `system_metadata_from_head` (the HEAD/stat
         // path); both feed the same externally-visible `system_metadata` map.
         system_metadata_headers: vec![
+            "content-type".into(),
             "x-amz-storage-class".into(),
             "x-amz-server-side-encryption".into(),
             "x-amz-server-side-encryption-aws-kms-key-id".into(),
@@ -3463,6 +3907,7 @@ fn read_response_parsing() -> ResponseParsing {
             "x-amz-mp-parts-count".into(),
             "x-amz-missing-meta".into(),
         ],
+        user_metadata_header_prefixes: vec!["x-amz-meta-".into()],
         // S3 only emits `x-amz-checksum-sha256` when the object was PUT with `x-amz-checksum-algorithm: SHA256`; absent header → pass-through.
         content_checksum_header: Some("x-amz-checksum-sha256".into()),
         content_checksum_algorithm: Some(ChecksumAlgorithm::sha256()),
@@ -3482,50 +3927,29 @@ fn datetime_to_system_time(dt: &aws_sdk_s3::primitives::DateTime) -> Option<Syst
     SystemTime::try_from(*dt).ok()
 }
 
-/// Build a `ChecksumSet` from the typed `x-amz-checksum-*` fields S3 returns
-/// (only populated when the object was stored with a checksum algorithm).
-fn checksums_from_parts(
-    sha256: Option<&str>,
-    sha1: Option<&str>,
-    crc32: Option<&str>,
-    crc32c: Option<&str>,
-    crc64nvme: Option<&str>,
+fn checksums_from_parts<'a>(
+    checksum_type: Option<&ChecksumType>,
+    parts: impl IntoIterator<Item = (&'static str, Option<&'a str>)>,
 ) -> ChecksumSet {
-    let mut out = ChecksumSet::default();
-    if let Some(value) = sha256 {
-        out.insert(ChecksumAlgorithm::sha256(), value.as_bytes().to_vec());
+    use ovstorage_plugin::content_cache::parse_s3_checksum;
+    let mut checksums = ChecksumSet::new();
+    let checksum_type = checksum_type.map(ChecksumType::as_str);
+    for (name, value) in parts {
+        if let Some(bytes) = value.and_then(|raw| parse_s3_checksum(name, raw, checksum_type)) {
+            let algorithm = ChecksumAlgorithm::new(name).expect("valid S3 checksum algorithm");
+            checksums.insert(algorithm, bytes);
+        }
     }
-    if let Some(value) = sha1
-        && let Ok(algorithm) = ChecksumAlgorithm::new("sha1")
-    {
-        out.insert(algorithm, value.as_bytes().to_vec());
-    }
-    if let Some(value) = crc32
-        && let Ok(algorithm) = ChecksumAlgorithm::new("crc32")
-    {
-        out.insert(algorithm, value.as_bytes().to_vec());
-    }
-    if let Some(value) = crc32c {
-        out.insert(ChecksumAlgorithm::crc32c(), value.as_bytes().to_vec());
-    }
-    if let Some(value) = crc64nvme
-        && let Ok(algorithm) = ChecksumAlgorithm::new("crc64nvme")
-    {
-        out.insert(algorithm, value.as_bytes().to_vec());
-    }
-    out
+    checksums
 }
 
-/// System (`x-amz-*`) metadata projected from a typed `HeadObjectOutput`.
-///
-/// `main`'s header-based collector passed through every non-meta/non-checksum
-/// `x-amz-*` header; the typed SDK output exposes no raw header map, so the
-/// equivalent fields are read individually from its accessors. Keep this set in
-/// lockstep with `read_response_parsing`'s `system_metadata_headers` (the
-/// redirect-read path), since both feed the same externally-visible
-/// `system_metadata` map.
+/// Project the content type and S3 system headers from a typed HEAD response.
+/// Keep the keys in sync with `read_response_parsing` for redirect reads.
 fn system_metadata_from_head(out: &HeadObjectOutput) -> Option<SystemMetadata> {
     let mut metadata = SystemMetadata::new();
+    if let Some(content_type) = out.content_type() {
+        metadata.insert("content-type".into(), content_type.into());
+    }
     if let Some(storage_class) = out.storage_class() {
         metadata.insert("x-amz-storage-class".into(), storage_class.as_str().into());
     }
@@ -3617,13 +4041,7 @@ fn object_info_from_head_output(addr: &Url, out: &HeadObjectOutput) -> Result<Ob
         version: out.version_id().map(str::to_string),
         size: out.content_length().and_then(|n| u64::try_from(n).ok()),
         mtime: out.last_modified().and_then(datetime_to_system_time),
-        checksums: checksums_from_parts(
-            out.checksum_sha256(),
-            out.checksum_sha1(),
-            out.checksum_crc32(),
-            out.checksum_crc32_c(),
-            out.checksum_crc64_nvme(),
-        ),
+        checksums: checksums_from_output!(out),
         effective_permissions: None,
         system_metadata: system_metadata_from_head(out),
         user_metadata: user_metadata_from_map(out.metadata()),
@@ -3636,8 +4054,9 @@ fn object_info_from_head_output(addr: &Url, out: &HeadObjectOutput) -> Result<Ob
 ///
 /// Flatten converted S3 pages without reading ahead of the current page.
 ///
-/// Unlike buffered `list`, this walk has no item or page budget: the consumer
-/// controls progress and cancellation bounds an abandoned or runaway walk.
+/// Unlike the backend-internal buffered `list` helper, this walk has no item or
+/// page budget: the consumer controls progress and cancellation bounds an
+/// abandoned or runaway walk.
 /// The continuation guard is correspondingly fixed-size. It catches immediate
 /// no-progress and cycles within the recent window without growing with the
 /// number of pages consumed.
@@ -3768,6 +4187,25 @@ fn s3_version_address(addr: &Url, version_id: &str) -> Result<Url> {
 /// time, so it pins nothing and is not reported as a pin.
 fn s3_version_pin(version_id: Option<&str>) -> Option<&str> {
     version_id.filter(|version_id| *version_id != "null")
+}
+
+/// The pin a write or copy result carries: the version the response to that
+/// operation named, spelled exactly as `stat` spells it.
+///
+/// `target` is the address the operation wrote, the one `stat` builds its pin
+/// from, so both name one version with one address. `version_id` is the
+/// `x-amz-version-id` of the PutObject, CompleteMultipartUpload or CopyObject
+/// response and of nothing read afterwards, so the pin never names a later
+/// writer's version. No id, or the literal `null` ([`s3_version_pin`]), is no
+/// pin. A key ending in `/` is a directory marker, which `stat` reports as a
+/// directory kind without a pin.
+fn written_version_pin(target: &Url, key: &str, version_id: Option<&str>) -> Result<Option<Url>> {
+    if key.ends_with('/') {
+        return Ok(None);
+    }
+    s3_version_pin(version_id)
+        .map(|version_id| s3_version_address(target, version_id))
+        .transpose()
 }
 
 /// Mint the versioned walk's page token from a response's marker pair.
@@ -3993,9 +4431,10 @@ fn convert_list_page<'a>(
         });
     }
 
-    // The response-sized bound both walks share; the buffered `list` applies
-    // its cumulative ceiling separately. A conforming response cannot reach
-    // it because every request asks for at most 1000.
+    // The response-sized bound both walks share; the backend-internal
+    // buffered `list` helper applies its cumulative ceiling separately. A
+    // conforming response cannot reach it because every request asks for at
+    // most 1000.
     if page_items.len() > LIST_ITEM_CEILING {
         return Err(refuse_partial_listing(
             ErrorCode::Internal,
@@ -4229,6 +4668,7 @@ mod tests {
 
     fn list_test_backend(endpoint: &str) -> S3Backend {
         S3Backend::anonymous(S3Config {
+            product_token: None,
             bucket: "bucket".into(),
             region: "us-east-1".into(),
             endpoint: Some(endpoint.into()),
@@ -4240,9 +4680,54 @@ mod tests {
             sqs_max_messages: 10,
             sqs_wait_seconds: 20,
             sqs_visibility_timeout: 30,
+            content_cache: None,
             address_root: address::parse("s3://bucket/").expect("test root"),
         })
         .expect("anonymous test backend")
+    }
+
+    fn cache_test_config(endpoint: Option<&str>, cache: Option<&str>) -> S3Config {
+        S3Config {
+            product_token: None,
+            bucket: "bucket".into(),
+            region: "us-east-1".into(),
+            endpoint: endpoint.map(Into::into),
+            profile_name: None,
+            compatibility: crate::config::CompatibilityProfile::Custom,
+            force_path_style: true,
+            force_request_payer: false,
+            sqs_queue_url: None,
+            sqs_max_messages: 10,
+            sqs_wait_seconds: 20,
+            sqs_visibility_timeout: 30,
+            content_cache: cache
+                .map(|url| ContentCache::parse(url, true).expect("test cache URL parses")),
+            address_root: address::parse("s3://bucket/").expect("test root"),
+        }
+    }
+
+    /// No cache can fetch a plain-`http` origin, so an `http://` endpoint's
+    /// metadata client is the direct one even with a cache configured, while
+    /// an `https://` endpoint and the default AWS endpoint keep the cache.
+    #[test]
+    fn only_an_https_endpoint_routes_metadata_through_the_cache() {
+        let cache = Some("http://cache.example:8080/");
+        for endpoint in [None, Some("https://minio.example:9000")] {
+            assert!(
+                metadata_cache(&cache_test_config(endpoint, cache)).is_some(),
+                "{endpoint:?}"
+            );
+        }
+        for endpoint in [Some("http://minio.example:9000"), Some("not a url")] {
+            assert!(
+                metadata_cache(&cache_test_config(endpoint, cache)).is_none(),
+                "{endpoint:?}"
+            );
+        }
+        assert!(
+            metadata_cache(&cache_test_config(Some("https://minio.example:9000"), None)).is_none(),
+            "no cache configured, none to route through"
+        );
     }
 
     fn list_test_target() -> ResolvedTarget {
@@ -4332,7 +4817,14 @@ mod tests {
             items[1].address.as_str(),
             "s3://bucket/assets/unrelated.usd"
         );
-        assert_eq!(items[1].kind, ObjectKind::File);
+        let file = &items[1];
+        assert_eq!(file.kind, ObjectKind::File);
+        assert_eq!(file.size, Some(1));
+        assert!(file.mtime.is_some());
+        assert_eq!(file.etag.as_deref(), Some("etag"));
+        assert_eq!(file.etag_strength, EtagStrength::Strong);
+        assert!(file.user_metadata.is_none());
+        assert!(file.effective_permissions.is_none());
         assert_eq!(fixture.requests.load(Ordering::SeqCst), 3);
     }
 
@@ -4701,11 +5193,14 @@ mod tests {
         });
         let backend = list_test_backend(&fixture.endpoint);
         let walk = ListWalk {
+            options: ListOptions::default(),
             prefix_key: "assets/".into(),
             bucket_root: address::parse("s3://bucket/").expect("bucket root"),
             requested_prefix: address::parse("s3://bucket/assets/").expect("prefix"),
             config: backend.config.clone(),
-            client: backend.unsigned_capable_client().clone(),
+            client: backend
+                .unsigned_capable_client(SdkRequestClass::Metadata)
+                .clone(),
             anonymous: backend.anonymous.clone(),
             region_mismatch: Arc::clone(&backend.region_mismatch),
         };
@@ -4800,52 +5295,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_page_token_minted_under_the_other_flag_is_refused() {
-        let fixture = spawn_list_fixture(|_| list_body(&[], &[], None));
-        let backend = list_test_backend(&fixture.endpoint);
-
-        let replayed_as_current = backend
-            .list(
-                list_test_target(),
-                ListOptions {
-                    page_token: Some(encode_versions_token("assets/a.usd", Some("v2"))),
-                    versioned_address: false,
-                    ..ListOptions::default()
-                },
-                None,
-            )
-            .await
-            .expect_err("a versions token cannot continue a V2 walk");
-        assert_eq!(replayed_as_current.code(), ErrorCode::InvalidArgument);
-        let message = replayed_as_current.message();
-        assert!(message.contains("versioned_address=true"), "{message}");
-        assert!(message.contains("versioned_address=false"), "{message}");
-
-        let replayed_as_versioned = backend
-            .list(
-                list_test_target(),
-                ListOptions {
-                    page_token: Some("OPAQUE".into()),
-                    versioned_address: true,
-                    ..ListOptions::default()
-                },
-                None,
-            )
-            .await
-            .expect_err("a V2 token cannot continue a versions walk");
-        assert_eq!(replayed_as_versioned.code(), ErrorCode::InvalidArgument);
-        let message = replayed_as_versioned.message();
-        assert!(message.contains("versioned_address=false"), "{message}");
-        assert!(message.contains("versioned_address=true"), "{message}");
-
-        assert_eq!(
-            fixture.requests.load(Ordering::SeqCst),
-            0,
-            "the refusal happens before any request is sent"
-        );
-    }
-
-    #[tokio::test]
     async fn null_listed_version_id_is_not_a_pin() {
         let fixture = spawn_list_fixture(|_| {
             list_versions_body(&[("assets/a.usd", "null", true)], &[], &[], None)
@@ -4884,6 +5333,9 @@ mod tests {
             )
             .await
             .expect("list_versions");
+        let versions = ovstorage_plugin::collect_complete_list_stream(versions, usize::MAX)
+            .await
+            .expect("every version decodes");
         assert_eq!(versions.len(), 1);
         assert_eq!(
             versions[0].address.as_str(),
@@ -4893,6 +5345,347 @@ mod tests {
             versions[0].versioned_address, None,
             "the null version's address selects mutable content, so it is not a pin"
         );
+    }
+
+    #[tokio::test]
+    async fn list_requesting_version_reads_the_current_version_without_requesting_a_pin() {
+        let (fixture, seen) = recording_fixture(|_| {
+            list_versions_body(
+                &[("assets/a.usd", "v1", false), ("assets/a.usd", "v2", true)],
+                &[],
+                &[],
+                None,
+            )
+        });
+        let backend = list_test_backend(&fixture.endpoint);
+        let items = backend
+            .list(
+                list_test_target(),
+                ListOptions {
+                    fields: InfoFields::VERSION,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].version.as_deref(), Some("v2"));
+        let lines = request_lines(&seen);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("?versions"), "{}", lines[0]);
+    }
+
+    #[tokio::test]
+    async fn listed_files_read_requested_head_fields_at_the_listed_version_when_available() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let head_fields =
+            InfoFields::CONTENT_TYPE | InfoFields::USER_METADATA | InfoFields::CHECKSUMS;
+        for (listed_version, versioned_address, fields) in [
+            (None, false, head_fields),
+            (Some("null"), true, head_fields),
+            (Some("v2"), true, head_fields),
+            (Some("v2"), false, head_fields | InfoFields::VERSION),
+            (Some("v2"), false, InfoFields::all()),
+        ] {
+            let head_version = listed_version.unwrap_or("v2");
+            let listing = if let Some(version) = listed_version {
+                list_versions_body(&[("assets/f", version, true)], &[], &[], None)
+            } else {
+                list_body(&["assets/f", "assets/dir/"], &[], None)
+            };
+            let head = ScriptedResponse {
+                status: 200,
+                headers: vec![
+                    ("content-length".into(), "23".into()),
+                    ("etag".into(), "\"head-etag\"".into()),
+                    ("content-type".into(), "application/json".into()),
+                    ("x-amz-meta-owner".into(), "team".into()),
+                    ("x-amz-version-id".into(), head_version.into()),
+                    ("x-amz-checksum-crc32c".into(), "AAAAAA==".into()),
+                ],
+                body: Vec::new(),
+            };
+            let fixture = Responder::start(vec![
+                Route::new("GET", "/bucket", ScriptedResponse::ok(listing.as_bytes())),
+                Route::new("HEAD", "/bucket/assets/f", head)
+                    .requiring_header("x-amz-checksum-mode", "ENABLED"),
+            ])
+            .unwrap();
+            let items = list_test_backend(&fixture.base_url())
+                .list(
+                    list_test_target(),
+                    ListOptions {
+                        fields,
+                        versioned_address,
+                        ..ListOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let item = &items[0];
+            assert_eq!(item.size, Some(23));
+            assert_eq!(item.etag.as_deref(), Some("head-etag"));
+            assert_eq!(item.version.as_deref(), Some(head_version));
+            assert_eq!(
+                item.versioned_address.as_ref().map(Url::as_str),
+                (head_version != "null").then_some("s3://bucket/assets/f?versionId=v2")
+            );
+            assert_eq!(
+                item.system_metadata.as_ref().unwrap()["content-type"],
+                "application/json"
+            );
+            assert_eq!(item.user_metadata.as_ref().unwrap()["owner"], "team");
+            assert_eq!(
+                item.checksums.get(&ChecksumAlgorithm::crc32c()),
+                Some([0; 4].as_slice())
+            );
+            let captures = fixture.captures();
+            assert_eq!(captures.len(), 2);
+            assert_eq!(
+                captures[0].path.contains("?versions"),
+                listed_version.is_some()
+            );
+            if let Some(version) = listed_version {
+                assert!(captures[1].path.contains(&format!("versionId={version}")));
+            } else {
+                assert!(!captures[1].path.contains("versionId="));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_listing_fetches_head_fields_only_for_consumed_files() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let body = list_body(
+            &["assets/a", "assets/b-gone", "assets/c", "assets/z-gone"],
+            &[],
+            None,
+        );
+        let fixture = Responder::start(vec![
+            Route::new("GET", "/bucket", ScriptedResponse::ok(body.as_bytes())),
+            Route::new(
+                "HEAD",
+                "/bucket/assets/b-gone",
+                ScriptedResponse::not_found(),
+            ),
+            Route::new(
+                "HEAD",
+                "/bucket/assets/z-gone",
+                ScriptedResponse::not_found(),
+            ),
+            Route::new("HEAD", "/bucket/assets/", ScriptedResponse::ok(b"x")),
+        ])
+        .unwrap();
+        let backend = list_test_backend(&fixture.base_url());
+        let options = ListOptions {
+            fields: InfoFields::CONTENT_TYPE,
+            ..Default::default()
+        };
+        let stream = backend
+            .list_stream(list_test_target(), options.clone(), None)
+            .await
+            .unwrap();
+        let listing = ovstorage::collect_list_stream(stream, 1).await.unwrap();
+        assert!(listing.truncated);
+        assert_eq!(listing.items.len(), 1);
+        assert_eq!(listing.items[0].address.path(), "/assets/a");
+        assert_eq!(
+            listing.items[0].system_metadata.as_ref().unwrap()["content-type"],
+            "application/octet-stream"
+        );
+        // The truncation probe skips the deleted b and stops at the live c.
+        let captures = fixture.captures();
+        assert_eq!(captures.len(), 4);
+        assert_eq!(captures[0].method, "GET");
+        assert!(captures[1].path.starts_with("/bucket/assets/a"));
+        assert!(captures[2].path.starts_with("/bucket/assets/b-gone"));
+        assert!(captures[3].path.starts_with("/bucket/assets/c"));
+
+        let items = backend
+            .list(list_test_target(), options, None)
+            .await
+            .unwrap();
+        let paths: Vec<_> = items.iter().map(|item| item.address.path()).collect();
+        assert_eq!(paths, ["/assets/a", "/assets/c"]);
+    }
+
+    #[tokio::test]
+    async fn listing_rejects_a_file_replaced_by_a_directory_marker_before_head() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let listing = b"<ListBucketResult><IsTruncated>false</IsTruncated>\
+            <Contents><Key>assets/f/</Key><Size>1</Size></Contents></ListBucketResult>";
+        let fixture = Responder::start(vec![
+            Route::new("GET", "/bucket", ScriptedResponse::ok(listing)),
+            Route::new("HEAD", "/bucket/assets/f/", ScriptedResponse::ok(b"")),
+        ])
+        .unwrap();
+        let mut stream = list_test_backend(&fixture.base_url())
+            .list_stream(
+                list_test_target(),
+                ListOptions {
+                    recursive: true,
+                    fields: InfoFields::CONTENT_TYPE,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().code(),
+            ErrorCode::ObjectModified
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_listing_head_must_return_the_listed_version() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let body = list_versions_body(&[("assets/f", "v2", true)], &[], &[], None);
+        let fixture = Responder::start(vec![
+            Route::new("GET", "/bucket", ScriptedResponse::ok(body.as_bytes())),
+            Route::sequence(
+                "HEAD",
+                "/bucket/assets/f",
+                vec![
+                    ScriptedResponse::not_found(),
+                    ScriptedResponse::ok(b""),
+                    ScriptedResponse {
+                        headers: vec![("x-amz-version-id".into(), "another-version".into())],
+                        ..ScriptedResponse::ok(b"")
+                    },
+                ],
+            ),
+        ])
+        .unwrap();
+        let backend = list_test_backend(&fixture.base_url());
+        for expected in [
+            ErrorCode::NotFound,
+            ErrorCode::ObjectModified,
+            ErrorCode::ObjectModified,
+        ] {
+            let mut stream = backend
+                .list_stream(
+                    list_test_target(),
+                    ListOptions {
+                        fields: InfoFields::CHECKSUMS,
+                        versioned_address: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap_err().code(), expected);
+            assert!(stream.next().await.is_none());
+            assert!(
+                fixture
+                    .captures()
+                    .last()
+                    .unwrap()
+                    .path
+                    .contains("versionId=v2")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unpinned_legacy_full_metadata_costs_one_ordinary_listing() {
+        let fixture = spawn_status_fixture(|request| {
+            if request.starts_with("GET ") && request.contains("list-type=2") {
+                (200, list_body(&["assets/a", "assets/b"], &[], None))
+            } else {
+                (403, "<Error><Code>AccessDenied</Code></Error>".into())
+            }
+        });
+        let backend = list_test_backend(&fixture.endpoint);
+        let options = ListOptions {
+            fields: InfoFields::from_legacy_full_metadata(true),
+            ..Default::default()
+        };
+        let stream = backend
+            .list_stream(list_test_target(), options, None)
+            .await
+            .unwrap();
+        let listing = ovstorage::collect_list_stream(stream, 1).await.unwrap();
+        assert!(listing.truncated);
+        assert_eq!(listing.items[0].size, Some(1));
+        assert_eq!(listing.items[0].version, None);
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+
+        for options in [
+            ListOptions {
+                fields: InfoFields::VERSION,
+                ..Default::default()
+            },
+            ListOptions {
+                fields: InfoFields::all(),
+                ..Default::default()
+            },
+            ListOptions {
+                fields: InfoFields::all(),
+                versioned_address: true,
+                ..Default::default()
+            },
+        ] {
+            let err = backend
+                .list(list_test_target(), options, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::PermissionDenied);
+        }
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn pinned_legacy_full_metadata_uses_listed_versions_without_per_file_head() {
+        let fixture = spawn_status_fixture(|request| {
+            if request.starts_with("GET ") && request.contains("?versions") {
+                (
+                    200,
+                    list_versions_body(&[("assets/f", "v2", true)], &[], &[], None),
+                )
+            } else {
+                (403, "<Error><Code>AccessDenied</Code></Error>".into())
+            }
+        });
+        let backend = list_test_backend(&fixture.endpoint);
+        let legacy = ListOptions {
+            fields: InfoFields::from_legacy_full_metadata(true),
+            versioned_address: true,
+            ..Default::default()
+        };
+        let items = backend
+            .list(list_test_target(), legacy.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].version.as_deref(), Some("v2"));
+        assert_eq!(
+            items[0].versioned_address.as_ref().map(Url::as_str),
+            Some("s3://bucket/assets/f?versionId=v2")
+        );
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+
+        for fields in [InfoFields::USER_METADATA, InfoFields::all()] {
+            let explicit = ListOptions {
+                fields,
+                ..legacy.clone()
+            };
+            let err = backend
+                .list(list_test_target(), explicit, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::PermissionDenied);
+        }
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
@@ -4929,6 +5722,229 @@ mod tests {
         assert!(!lines[0].contains("versions"), "{}", lines[0]);
     }
 
+    mod copy_preflight {
+        use super::*;
+        use crate::config::CompatibilityProfile;
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+
+        const UNTRUSTED_PROFILES: [CompatibilityProfile; 4] = [
+            CompatibilityProfile::Minio,
+            CompatibilityProfile::R2,
+            CompatibilityProfile::B2,
+            CompatibilityProfile::Custom,
+        ];
+
+        fn backend(profile: CompatibilityProfile, endpoint: &str) -> S3Backend {
+            let mut config = cache_test_config(Some(endpoint), None);
+            config.compatibility = profile;
+            S3Backend::with_credentials(
+                config,
+                AwsCredentials {
+                    access_key_id: "AKIATESTFIXTURE".into(),
+                    secret_access_key: "synthetic-secret".into(),
+                    session_token: None,
+                },
+            )
+            .expect("credentialed backend")
+        }
+
+        fn target(key: &str) -> ResolvedTarget {
+            ResolvedTarget {
+                backend_id: ovstorage_plugin::BackendId("s3-test".into()),
+                resolved_address: address::parse(&format!("s3://bucket/{key}")).unwrap(),
+            }
+        }
+
+        fn copy_success() -> CannedHttpResponse {
+            CannedHttpResponse::xml(
+                "200 OK",
+                "<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <ETag>\"copied\"</ETag>\
+                 <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                 </CopyObjectResult>",
+            )
+        }
+
+        fn assert_only_destination_head(server: &ScriptedHttpServer) {
+            let requests = server.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "no CopyObject or DeleteObject: {requests:?}"
+            );
+            assert_eq!(
+                requests[0].lines().next(),
+                Some("HEAD /bucket/dest.txt HTTP/1.1")
+            );
+        }
+
+        #[tokio::test]
+        async fn copy_and_rename_preflight_destinations_on_untrusted_profiles() {
+            for profile in UNTRUSTED_PROFILES {
+                for rename in [false, true] {
+                    for (if_dest, head, expected) in [
+                        (
+                            IfDestExists::Fail,
+                            CannedHttpResponse::new("200 OK", ""),
+                            Some(ErrorCode::AlreadyExists),
+                        ),
+                        (
+                            IfDestExists::Fail,
+                            CannedHttpResponse::new("404 Not Found", ""),
+                            None,
+                        ),
+                        (
+                            IfDestExists::MatchEtag("current".into()),
+                            CannedHttpResponse::new("200 OK", "")
+                                .with_header("ETag", "\"current\""),
+                            None,
+                        ),
+                    ] {
+                        // The store accepts CopyObject regardless of its headers.
+                        let server = ScriptedHttpServer::spawn_sequence(vec![
+                            Some(head),
+                            Some(copy_success()),
+                            Some(CannedHttpResponse::new("204 No Content", "")),
+                        ]);
+                        let backend = backend(profile, server.endpoint());
+                        let result = if rename {
+                            backend
+                                .rename(
+                                    target("source.txt"),
+                                    target("dest.txt"),
+                                    RenameOptions {
+                                        if_source: Some("source-etag".into()),
+                                        if_dest,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                )
+                                .await
+                        } else {
+                            backend
+                                .copy(
+                                    target("source.txt"),
+                                    target("dest.txt"),
+                                    CopyOptions {
+                                        if_source: Some("source-etag".into()),
+                                        if_dest,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                )
+                                .await
+                                .map(|_| ())
+                        };
+                        if let Some(expected) = expected {
+                            let err = result.expect_err("existing destination must refuse");
+                            assert_eq!(err.code(), expected, "{profile:?}, rename={rename}");
+                            assert_only_destination_head(&server);
+                        } else {
+                            result.expect("satisfied destination condition permits native copy");
+                            let requests = server.requests();
+                            assert_eq!(requests.len(), if rename { 3 } else { 2 });
+                            assert_eq!(
+                                requests[0].lines().next(),
+                                Some("HEAD /bucket/dest.txt HTTP/1.1")
+                            );
+                            assert_eq!(
+                                requests[1].lines().next(),
+                                Some("PUT /bucket/dest.txt?x-id=CopyObject HTTP/1.1")
+                            );
+                            if rename {
+                                assert_eq!(
+                                    requests[2].lines().next(),
+                                    Some("DELETE /bucket/source.txt?x-id=DeleteObject HTTP/1.1")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn anonymous_copy_and_rename_refuse_without_rpc() {
+            let server = ScriptedHttpServer::spawn(copy_success());
+            for profile in [CompatibilityProfile::Aws]
+                .into_iter()
+                .chain(UNTRUSTED_PROFILES)
+            {
+                let mut config = cache_test_config(Some(server.endpoint()), None);
+                config.compatibility = profile;
+                let backend = S3Backend::anonymous(config).expect("anonymous backend");
+                for if_dest in [
+                    IfDestExists::Overwrite,
+                    IfDestExists::Fail,
+                    IfDestExists::MatchEtag("current".into()),
+                ] {
+                    let err = backend
+                        .copy(
+                            target("source.txt"),
+                            target("dest.txt"),
+                            CopyOptions {
+                                if_dest: if_dest.clone(),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .await
+                        .expect_err("anonymous copy");
+                    assert_eq!(err.code(), ErrorCode::Unsupported);
+                    let err = backend
+                        .rename(
+                            target("source.txt"),
+                            target("dest.txt"),
+                            RenameOptions {
+                                if_dest,
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .await
+                        .expect_err("anonymous rename");
+                    assert_eq!(err.code(), ErrorCode::Unsupported);
+                }
+            }
+            assert_eq!(
+                server.hits(),
+                0,
+                "anonymous mutation must not issue even a HEAD"
+            );
+        }
+
+        #[tokio::test]
+        async fn preflight_uses_direct_write_client() {
+            let direct = ScriptedHttpServer::spawn(CannedHttpResponse::new("200 OK", ""));
+            let metadata = ScriptedHttpServer::spawn(CannedHttpResponse::new("404 Not Found", ""));
+            let mut subject = backend(CompatibilityProfile::Custom, direct.endpoint());
+            // Distinct endpoints expose the request-class selection even though
+            // loopback HTTP origins do not use the content-cache connector.
+            subject.clients.metadata = backend(CompatibilityProfile::Custom, metadata.endpoint())
+                .clients
+                .direct;
+            let err = subject
+                .copy(
+                    target("source.txt"),
+                    target("dest.txt"),
+                    CopyOptions {
+                        if_dest: IfDestExists::Fail,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("direct HEAD sees the existing destination");
+            assert_eq!(err.code(), ErrorCode::AlreadyExists);
+            assert_only_destination_head(&direct);
+            assert_eq!(
+                metadata.hits(),
+                0,
+                "preflight must bypass the metadata client"
+            );
+        }
+    }
+
     /// The anonymous advertisement, both halves, enumerated against the
     /// credentialed set so a bit added there cannot silently appear or fail to
     /// appear here.
@@ -4959,6 +5975,7 @@ mod tests {
         expected.supports_write_stream = false;
         expected.supports_write_redirect = false;
         expected.supports_delete = false;
+        expected.supports_if_match_delete = false;
         expected.supports_create_directory = false;
         expected.supports_delete_directory = false;
         expected.supports_native_metadata_patch = false;
@@ -5034,6 +6051,197 @@ mod tests {
     fn quote_etag_only_wraps_unquoted_values() {
         assert_eq!(quote_etag("abc"), "\"abc\"");
         assert_eq!(quote_etag("\"already\""), "\"already\"");
+    }
+
+    #[tokio::test]
+    async fn head_requests_stored_checksums_only_for_a_checksum_stat() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let path = "/bucket/object";
+        let plain = ScriptedResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Vec::new(),
+        };
+        let mut with_checksum = plain.clone();
+        with_checksum
+            .headers
+            .push(("x-amz-checksum-crc32c".into(), "AAAAAA==".into()));
+        let fixture = Responder::start(vec![
+            Route::new("HEAD", path, with_checksum)
+                .requiring_header("x-amz-checksum-mode", "ENABLED"),
+            Route::new("HEAD", path, plain),
+        ])
+        .unwrap();
+        let backend = list_test_backend(&fixture.base_url());
+        let target = ResolvedTarget {
+            resolved_address: address::parse("s3://bucket/object").unwrap(),
+            ..list_test_target()
+        };
+
+        let plain = backend
+            .stat(target.clone(), StatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(plain.checksums.is_empty());
+        assert_eq!(
+            plain.system_metadata.unwrap()["content-type"],
+            "application/json"
+        );
+
+        let requested = backend
+            .stat(
+                target,
+                StatOptions {
+                    fields: InfoFields::CHECKSUMS,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requested.checksums.get(&ChecksumAlgorithm::crc32c()),
+            Some([0, 0, 0, 0].as_slice())
+        );
+        assert_eq!(fixture.captures().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn write_stat_and_redirect_read_agree_on_the_raw_checksum() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let path = "/bucket/object";
+        let payload = b"123456789";
+        let checksum = ("x-amz-checksum-crc32c".into(), "4waSgw==".into());
+        let ack = ScriptedResponse {
+            status: 200,
+            headers: vec![checksum.clone()],
+            body: Vec::new(),
+        };
+        let mut object = ScriptedResponse::ok(payload);
+        object.headers.push(checksum);
+        let fixture = Responder::start(vec![
+            Route::new("PUT", path, ack.clone()),
+            Route::new("HEAD", path, ack).requiring_header("x-amz-checksum-mode", "ENABLED"),
+            Route::new("GET", path, object),
+        ])
+        .unwrap();
+        let backend = S3Backend::with_credentials(
+            cache_test_config(Some(&fixture.base_url()), None),
+            AwsCredentials {
+                access_key_id: "AKIATESTFIXTURE".into(),
+                secret_access_key: "synthetic-secret".into(),
+                session_token: None,
+            },
+        )
+        .unwrap();
+        let target = ResolvedTarget {
+            resolved_address: address::parse("s3://bucket/object").unwrap(),
+            ..list_test_target()
+        };
+        let write = backend
+            .write(
+                target.clone(),
+                payload.to_vec(),
+                WriteOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let stat = backend
+            .stat(
+                target.clone(),
+                StatOptions {
+                    fields: InfoFields::all(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ReadResult::Redirect(redirect) = backend
+            .read(target.clone(), ReadOptions::default(), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected an S3 read redirect");
+        };
+        let mut read = ovstorage_plugin_http::follow_read_redirect_streaming(
+            target.resolved_address,
+            &redirect,
+            None,
+            None,
+            &Default::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = read.stream.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(bytes, payload);
+        assert_eq!(
+            stat.checksums.get(&ChecksumAlgorithm::crc32c()),
+            Some([0xe3, 0x06, 0x92, 0x83].as_slice())
+        );
+        assert_eq!(read.info.checksums, stat.checksums);
+        assert_eq!(write.info.checksums, stat.checksums);
+    }
+
+    #[tokio::test]
+    async fn denied_checksum_stats_return_the_error_for_all_fields_and_subsets() {
+        use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+        let path = "/bucket/object";
+        let denied = ScriptedResponse {
+            status: 403,
+            headers: vec![],
+            body: vec![],
+        };
+        let plain = ScriptedResponse {
+            status: 200,
+            headers: vec![
+                ("etag".into(), "\"available\"".into()),
+                ("x-amz-version-id".into(), "v1".into()),
+            ],
+            body: vec![],
+        };
+        let fixture = Responder::start(vec![
+            Route::new("HEAD", path, denied).requiring_header("x-amz-checksum-mode", "ENABLED"),
+            Route::new("HEAD", path, plain),
+        ])
+        .unwrap();
+        let backend = list_test_backend(&fixture.base_url());
+        for (address, versioned_address) in [
+            ("s3://bucket/object", false),
+            ("s3://bucket/object", true),
+            ("s3://bucket/object?versionId=v1", false),
+            ("s3://bucket/object?versionId=v1", true),
+        ] {
+            let target = ResolvedTarget {
+                resolved_address: address::parse(address).unwrap(),
+                ..list_test_target()
+            };
+            for fields in [InfoFields::CHECKSUMS, InfoFields::all()] {
+                let previous_calls = fixture.captures().len();
+                let options = StatOptions {
+                    fields,
+                    versioned_address,
+                };
+                let err = backend
+                    .stat(target.clone(), options, None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), ErrorCode::PermissionDenied);
+                let captures = fixture.captures();
+                assert_eq!(captures.len(), previous_calls + 1);
+                let call = &captures[previous_calls];
+                assert_eq!(call.header("x-amz-checksum-mode"), Some("ENABLED"));
+                assert_eq!(call.path.contains("versionId=v1"), address.contains('?'));
+            }
+        }
     }
 
     #[test]
@@ -5119,13 +6327,55 @@ mod tests {
 
     #[test]
     fn checksums_from_parts_maps_known_algorithms() {
-        let set = checksums_from_parts(Some("deadbeef"), Some("abc123"), None, Some("4242"), None);
-        let sha = set.get(&ChecksumAlgorithm::sha256()).unwrap();
-        assert_eq!(sha, b"deadbeef");
-        let sha1 = set.get(&ChecksumAlgorithm::new("sha1").unwrap()).unwrap();
-        assert_eq!(sha1, b"abc123");
-        let crc = set.get(&ChecksumAlgorithm::crc32c()).unwrap();
-        assert_eq!(crc, b"4242");
+        use aws_smithy_types::base64::encode;
+        let head = HeadObjectOutput::builder()
+            .checksum_type(ChecksumType::FullObject)
+            .checksum_sha256(encode([1; 32]))
+            .checksum_sha1(encode([2; 20]))
+            .checksum_crc32(encode([3; 4]))
+            .checksum_crc32_c(encode([4; 4]))
+            .checksum_crc64_nvme(encode([5; 8]))
+            .checksum_md5(encode([6; 16]))
+            .checksum_sha512(encode([7; 64]))
+            .checksum_xxhash64(encode([8; 8]))
+            .checksum_xxhash3(encode([9; 8]))
+            .checksum_xxhash128(encode([10; 16]))
+            .build();
+        let set = checksums_from_output!(head);
+        for (name, expected) in [
+            ("sha256", [1; 32].as_slice()),
+            ("sha1", &[2; 20]),
+            ("crc32", &[3; 4]),
+            ("crc32c", &[4; 4]),
+            ("crc64nvme", &[5; 8]),
+            ("md5", &[6; 16]),
+            ("sha512", &[7; 64]),
+            ("xxhash64", &[8; 8]),
+            ("xxhash3", &[9; 8]),
+            ("xxhash128", &[10; 16]),
+        ] {
+            assert_eq!(
+                set.get(&ChecksumAlgorithm::new(name).unwrap()),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn head_omits_composite_and_malformed_digests() {
+        let composite = HeadObjectOutput::builder()
+            .checksum_type(ChecksumType::Composite)
+            .checksum_crc32_c("AAAAAA==")
+            .build();
+        assert!(checksums_from_output!(composite).is_empty());
+
+        let invalid = HeadObjectOutput::builder()
+            .checksum_crc32_c("AAAAAA==-2")
+            .checksum_sha256("AAAAAA==")
+            .checksum_md5("invalid base64")
+            .build();
+        assert!(checksums_from_output!(invalid).is_empty());
     }
 
     #[test]
@@ -5153,6 +6403,7 @@ mod tests {
 
     fn anonymous_backend_in(region: &str, force_request_payer: bool) -> S3Backend {
         let config = S3Config {
+            product_token: None,
             bucket: "bucket".into(),
             region: region.into(),
             endpoint: None,
@@ -5164,9 +6415,80 @@ mod tests {
             sqs_max_messages: 10,
             sqs_wait_seconds: 20,
             sqs_visibility_timeout: 30,
+            content_cache: None,
             address_root: address::parse("s3://bucket/").expect("valid address root"),
         };
         S3Backend::anonymous(config).expect("anonymous backend")
+    }
+
+    /// Every presigned redirect the host follows leads its `User-Agent` with
+    /// the forwarded product token: the SigV4 read, the single PUT and each
+    /// multipart part. Presigning is local, so no store round trip is needed.
+    #[tokio::test]
+    async fn multipart_part_redirects_lead_with_the_product_token() {
+        let mut config = anonymous_backend(false).config().clone();
+        config.product_token = Some("Kit/107.1".into());
+        let backend = S3Backend::with_credentials(
+            config,
+            AwsCredentials {
+                access_key_id: "AKIATESTFIXTURE".into(),
+                secret_access_key: "synthetic-secret".into(),
+                session_token: None,
+            },
+        )
+        .expect("credentialed backend");
+        let leads_with_token = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.starts_with("Kit/107.1"))
+                .collect::<Vec<_>>()
+                == vec![true]
+        };
+
+        let continuation = MultipartContinuation::new(
+            "dir/big.bin".into(),
+            "upload-1".into(),
+            None,
+            None,
+            false,
+            3,
+        );
+        let parts = backend
+            .build_part_batch(&continuation, 3 * MIN_PART_SIZE_BYTES)
+            .await
+            .expect("part batch");
+        assert_eq!(parts.len(), 3);
+        for part in &parts {
+            assert!(
+                part.request.url.contains("partNumber="),
+                "{}",
+                part.request.url
+            );
+            assert!(
+                leads_with_token(&part.request.headers),
+                "{:?}",
+                part.request
+            );
+        }
+
+        let target = ResolvedTarget {
+            backend_id: ovstorage_plugin::BackendId("s3-test".into()),
+            resolved_address: address::parse("s3://bucket/dir/key.txt").expect("target"),
+        };
+        let ReadResult::Redirect(read) = backend
+            .read(target, ReadOptions::default(), None)
+            .await
+            .expect("presigned read")
+        else {
+            panic!("a credentialed read hands the host a presigned redirect");
+        };
+        assert!(read.request.url.contains("X-Amz-Signature="));
+        assert!(
+            leads_with_token(&read.request.headers),
+            "{:?}",
+            read.request
+        );
     }
 
     /// The host injects `Range:` on the redirect request before following

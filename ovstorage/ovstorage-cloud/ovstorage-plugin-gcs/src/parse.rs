@@ -31,6 +31,10 @@ pub struct GcsObject {
     pub md5_hash: Option<String>,
     #[serde(rename = "crc32c")]
     pub crc32c: Option<String>,
+    #[serde(rename = "customerEncryption")]
+    pub customer_encryption: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "kmsKeyName")]
+    pub kms_key_name: Option<serde::de::IgnoredAny>,
     #[serde(rename = "storageClass")]
     pub storage_class: Option<String>,
     #[serde(rename = "contentType")]
@@ -53,6 +57,38 @@ pub struct GcsObject {
     pub retention_expiration_time: Option<String>,
     #[serde(default)]
     pub metadata: HashMap<String, String>,
+}
+
+pub(crate) enum ChecksumAccess {
+    Available,
+    CustomerKeyRequired,
+    KmsMetadata,
+}
+
+impl ChecksumAccess {
+    pub(crate) fn ensure_access(&self) -> Result<()> {
+        match self {
+            Self::CustomerKeyRequired => Err(Error::new(
+                ErrorCode::Unsupported,
+                "GCS requires the object's customer-supplied encryption key to return checksums",
+            )),
+            Self::Available | Self::KmsMetadata => Ok(()),
+        }
+    }
+}
+
+impl GcsObject {
+    pub(crate) fn checksum_access(&self) -> ChecksumAccess {
+        if self.crc32c.is_some() || self.md5_hash.is_some() {
+            ChecksumAccess::Available
+        } else if self.customer_encryption.is_some() {
+            ChecksumAccess::CustomerKeyRequired
+        } else if self.kms_key_name.is_some() {
+            ChecksumAccess::KmsMetadata
+        } else {
+            ChecksumAccess::Available
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

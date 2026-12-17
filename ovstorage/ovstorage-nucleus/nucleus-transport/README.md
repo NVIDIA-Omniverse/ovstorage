@@ -8,7 +8,8 @@ The crate sits below all the other `nucleus-*` crates. Generated traits like `Co
 
 ## Public surface
 
-- `pub mod connlib`, `pub mod error`, `pub mod sows`, `pub mod transport` (top-level modules; everything users need is re-exported below).
+- `pub mod connlib`, `pub mod dial`, `pub mod error`, `pub mod redact`, `pub mod runtime`, `pub mod sows`, `pub mod transport`.
+- `dial::websocket(url) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tungstenite::Error>` is the only place the crate opens a WebSocket.
 - `pub use connlib::ConnLibTransport;`
 - `pub use error::TransportError;`
 - `pub use sows::SowsTransport;`
@@ -38,8 +39,10 @@ pub trait Transport: Send + Sync {
 - `recv_raw() -> Result<RawResponse>` — wait for one frame.
 - `recv::<T>() -> Result<(T, Option<Vec<u8>>)>` — wait for one frame and deserialize the JSON body into `T`. The optional binary tail (BS-marshalled blob) is returned as the second tuple element.
 - `recv_timeout::<T>(duration) -> Result<(T, Option<Vec<u8>>)>` — same, with a `tokio::time::timeout` wrapper that returns `TransportError::Timeout` on expiry.
-- `stop()` — sets the `finished` `AtomicBool`, closes the receiver, and sends a stop frame upstream. Idempotent — repeated calls are safe because `finished` short-circuits the upstream send.
-- `Drop` — if the `finished` bit is still false, the drop emits a stop frame on the upstream channel via `try_send`. The stop channel is sized at 1024 entries; a `try_send` failure is logged at `warn` so that a flood of in-flight cancellations larger than the buffer is observable rather than silent. The wire-level stop is still best-effort by design.
+- `stop()` — sends the subscription ID on the transport's unbounded control channel, then sets the `finished` `AtomicBool`, then closes the receiver. Idempotent — `finished` short-circuits repeated calls. The hand-off is cancel-safe because it has no await point.
+- `Drop` — if `finished` is false, sends the subscription ID on the same unbounded control channel. The send fails only when the transport's `stop_loop` has exited, which is logged at `debug`.
+
+Queued stop IDs consume memory proportional to the cancellation backlog, with no fixed bound; if a stalled WebSocket writer blocks `stop_loop` on the bounded send queue, that backlog grows as subscriptions are stopped or dropped.
 
 ### `RawResponse`
 
@@ -108,6 +111,12 @@ Failure propagation is symmetric. The `read_loop` calls a `notify_pending_error`
 
 Frame ordering per-id is preserved end-to-end because the demux task is the only writer into each per-id channel. Per-`Subscription` channel capacity is 16. The demux task uses `try_send` rather than awaiting the bounded channel: if a slow consumer keeps a subscription alive without polling and that channel fills, the demux removes the pending entry and delivers a terminal `ConnectionFailed("subscription overflow")` to the slow subscriber instead of stalling the entire multiplexed connection on its behalf.
 
+## Socket options
+
+ConnLib and SOWS both dial through `dial::websocket`, which sets `TCP_NODELAY` before the TLS handshake (for `wss://`) and the WebSocket handshake. With Nagle's algorithm enabled, a frame smaller than one TCP segment waits for an acknowledgement if earlier data is still unacknowledged. When a `stat` sends its file and folder probes back to back, the second probe can therefore leave one round trip late. A delayed acknowledgement from the server extends that wait.
+
+The workspace `clippy.toml` disallows tokio-tungstenite's `connect_async` family. Only `dial::websocket` carries the matching `#[expect(clippy::disallowed_methods)]`, so a direct dial elsewhere fails `make clippy`. The loopback tests in `src/dial.rs` and `tests/dial_tls_nodelay.rs` read back `TCP_NODELAY` from the client socket for `ws://` and `wss://`, respectively.
+
 ## What does NOT live here
 
 There is **no** crate-level retry, no connection pool, and no per-call timeout. The only timeout API is `Subscription::recv_timeout` on individual `recv` calls. `Transport` has no retry hook. Retry of transient storage errors belongs in a composed retry Layer, not at the transport layer. See [ovstorage](../../ovstorage-core/ovstorage/README.md) for Stack composition.
@@ -137,5 +146,4 @@ Redaction covers only the events these transports emit. The websocket library un
 
 - The SOWS `last` flag carried by `RESPONSE_SEND` is parsed-and-discarded. Termination is recognised only on `RESPONSE_DONE`. Whether the SOWS wire contract allows `last = 1` to terminate without a following `RESPONSE_DONE` is an open spec question; the in-tree handshake code consistently waits for additional frames after `last`-bearing payloads, which suggests the current behaviour matches reality.
 - The per-`Subscription` channel capacity is hard-coded at 16; backpressure tuning is not exposed. The demux sheds slow subscribers with a terminal overflow error rather than stalling the connection, so this is a tuning question rather than a correctness one.
-- Drop-triggered connection stop is best-effort under bursty load: the bounded stop channel logs when it cannot enqueue the stop request, but it can still lose that signal. A full fix would move the stop path to an unbounded or otherwise guaranteed channel shape across the generated clients.
 - No connection pool. Every plugin connection opens its own WebSocket. Nucleus deployments tolerate many concurrent connections per principal and the per-connection state is small.

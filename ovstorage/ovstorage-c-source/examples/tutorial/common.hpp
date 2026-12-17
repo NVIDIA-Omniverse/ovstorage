@@ -239,11 +239,11 @@ inline ovstorage::Result<ovstorage::LayerHandle> build_file(
     ovstorage::Stack stack;
     if (!add_file(stack, context, "files", directory)) {
         return ovstorage::Result<ovstorage::LayerHandle>::failure(
-            ovstorage::Error(OvStorage_Status_Internal, "file declaration failed"));
+            ovstorage::Error(OVSTORAGE_STATUS_INTERNAL, "file declaration failed"));
     }
     if (!ok("Stack::set_root", stack.set_root("files"))) {
         return ovstorage::Result<ovstorage::LayerHandle>::failure(
-            ovstorage::Error(OvStorage_Status_Internal, "root selection failed"));
+            ovstorage::Error(OVSTORAGE_STATUS_INTERNAL, "root selection failed"));
     }
     return ovstorage::sync_wait(stack.build());
 }

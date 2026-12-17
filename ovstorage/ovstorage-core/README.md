@@ -27,5 +27,5 @@ and dependency graph.
 
 ## Verification
 
-`make verify` from the repo root is the source of truth. Per-crate
+`make verify` from the component root is the source of truth. Per-crate
 `cargo doc -p <crate> --no-deps` is clean for every crate here.

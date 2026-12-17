@@ -15,7 +15,7 @@ use ovstorage_plugin::subscription::{
 };
 use ovstorage_plugin::{
     BackendChangeEvent, BackendChangeStream, CancellationToken, ChangeKind, Error, ErrorCode,
-    ResolvedTarget, Result, WatchDirectoryCursor, WatchDirectoryOptions, address, race_cancel,
+    ResolvedTarget, Result, WatchDirectoryOptions, address, race_cancel,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -1045,7 +1045,6 @@ fn object_event(
         // wire payload has no mtime to surface.
         mtime: None,
         at,
-        cursor: WatchDirectoryCursor::default(),
     }))
 }
 
@@ -1105,10 +1104,7 @@ fn decode_s3_key(value: &str) -> Result<String> {
 }
 
 fn lapsed_event() -> BackendChangeEvent {
-    BackendChangeEvent::Lapsed {
-        since: None,
-        cursor: WatchDirectoryCursor::default(),
-    }
+    BackendChangeEvent::Lapsed { since: None }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1886,8 +1882,8 @@ mod tests {
             receive_responses: Vec<(u16, String)>,
             delete_delay: Duration,
         ) -> Self {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
-            listener.set_nonblocking(true).expect("nonblocking");
+            let listener =
+                ovstorage_plugin_test::PollingListener::bind_loopback().expect("bind ephemeral");
             let addr = listener.local_addr().unwrap();
             let shared = Arc::new(MockSqsShared {
                 receive_responses: std::sync::Mutex::new(receive_responses.into()),
@@ -1942,21 +1938,16 @@ mod tests {
         }
     }
 
-    fn mock_sqs_accept_loop(listener: std::net::TcpListener, shared: Arc<MockSqsShared>) {
-        loop {
-            if shared.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let shared = shared.clone();
-                    std::thread::spawn(move || mock_sqs_handle_conn(stream, shared));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return,
-            }
+    fn mock_sqs_accept_loop(
+        listener: ovstorage_plugin_test::PollingListener,
+        shared: Arc<MockSqsShared>,
+    ) {
+        while let Some((stream, _)) = listener
+            .accept_while(|| !shared.shutdown.load(std::sync::atomic::Ordering::SeqCst))
+            .expect("SQS mock accept")
+        {
+            let shared = shared.clone();
+            std::thread::spawn(move || mock_sqs_handle_conn(stream, shared));
         }
     }
 
@@ -1989,15 +1980,53 @@ mod tests {
         mock_sqs_write_response(&mut stream, status, &body);
     }
 
+    /// How long one request may take to arrive, every read included, before
+    /// the client is treated as gone.
+    const MOCK_SQS_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// One read within the request's budget. A `WouldBlock`, `Interrupted` or
+    /// `TimedOut` is retried instead of being taken as end of input, and the
+    /// deadline, not the error kind, ends a stalled or trickling client: a
+    /// read asked for after the deadline is refused without touching the
+    /// socket, and each read is given the time left, with a floor of one
+    /// millisecond because the standard library refuses a zero timeout (Unix
+    /// reports an expired read timeout as `WouldBlock`, Windows as
+    /// `TimedOut`). A client that feeds a byte just before every timeout
+    /// therefore still ends with the request's budget. Any other error ends
+    /// the request.
+    fn mock_sqs_read_some(
+        stream: &mut std::net::TcpStream,
+        buf: &mut [u8],
+        deadline: Instant,
+    ) -> Option<usize> {
+        use std::io::Read as _;
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            stream
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .ok()?;
+            match stream.read(buf) {
+                Ok(n) => return Some(n),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Read one HTTP/1.1 request, returning its `X-Amz-Target` header value (the
     /// AWS JSON operation selector). The body is consumed per `Content-Length`.
     fn mock_sqs_read_request(stream: &mut std::net::TcpStream) -> Option<String> {
-        use std::io::Read as _;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let deadline = Instant::now() + MOCK_SQS_READ_TIMEOUT;
         let mut bytes = Vec::new();
         let mut buf = [0u8; 4096];
         let header_end = loop {
-            let n = stream.read(&mut buf).ok()?;
+            let n = mock_sqs_read_some(stream, &mut buf, deadline)?;
             if n == 0 {
                 return None;
             }
@@ -2026,7 +2055,7 @@ mod tests {
             .unwrap_or(0);
         let body_start = header_end + 4;
         while bytes.len() < body_start + content_length {
-            let n = stream.read(&mut buf).ok()?;
+            let n = mock_sqs_read_some(stream, &mut buf, deadline)?;
             if n == 0 {
                 return None;
             }
@@ -2067,7 +2096,6 @@ mod tests {
                 version,
                 size,
                 mtime,
-                cursor,
                 ..
             } => {
                 assert_eq!(
@@ -2080,7 +2108,6 @@ mod tests {
                 assert_eq!(*size, Some(12));
                 // S3 notifications do not carry a separate lastModified.
                 assert!(mtime.is_none());
-                assert!(cursor.0.is_empty());
             }
             other => panic!("unexpected event: {other:?}"),
         }

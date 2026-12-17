@@ -19,13 +19,13 @@
 //! over the broker wire: capability enforcement, type-mismatch
 //! classification, and data-preservation semantics live in the broker
 //! daemon / whichever upstream backend it dispatches to. What IS
-//! plugin-observable — and what the driven scenarios pin — is that each
+//! plugin-observable — and what the outcome map pins — is that each
 //! op is exactly one transport RPC, that options (`if_dest`,
 //! `recursive`, pagination) cross the plugin boundary intact, and that
-//! the daemon's typed error codes surface verbatim. Scenarios whose
-//! essence is a plugin-side self-gate the forwarder deliberately lacks
-//! (or an upstream-enforced invariant a scripted transport could only
-//! echo) skip visibly.
+//! the daemon's typed error codes and error contexts surface verbatim.
+//! Scenarios whose essence is a plugin-side self-gate the forwarder
+//! deliberately lacks (or an upstream-enforced invariant a scripted
+//! transport could only echo) skip visibly.
 //!
 //! Capability gating follows the plugin's real capability channel: the
 //! broker publishes a `Capabilities` profile on its address roots, the
@@ -34,24 +34,35 @@
 //! before a driver is considered (`has_real_directories` is not
 //! advertised, so the `DirectoriesReal` scenarios gate off).
 
+// Identity scenarios are the exception to the scripted forwarding fixtures:
+// support/identity.rs supplies a state-backed upstream and drives the real
+// broker Layer in inline, streamed, and HTTP-redirect delivery modes.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use ovstorage_broker_protocol::{BrokerClientTransport, BrokerClientWatchDirectoryStream};
+use ovstorage_broker_protocol::{
+    BrokerClientTransport, BrokerClientWatchDirectoryStream, error_to_status, status_to_error,
+};
 use ovstorage_plugin::{
     AccessDecision, AccessOps, AddressRoot, AddressVisibility, BackendId, Body, Capabilities,
     ChecksumSet, ConfigLayer, CopyOptions, CreateDirectoryOptions, DeleteDirectoryOptions,
-    DeleteOptions, Error, ErrorCode, IfDestExists, ListOptions, ListPage, ListVersionsOptions,
-    ObjectInfo, ObjectKind, ReadOptions, ReadResult, RedirectResultBatch, RenameOptions,
-    ResolvedTarget, Result, RouteSource, StatOptions, UpdateMetadataOptions, Url, UserMetadata,
-    WatchDirectoryOptions, WriteOptions, WriteRedirectBatch, WriteResult, WriteStep, address,
+    DeleteOptions, Error, ErrorCode, ErrorContext, IfDestExists, ListOptions, ListStream,
+    ListVersionsOptions, ObjectInfo, ObjectKind, ReadOptions, ReadResult, RedirectResultBatch,
+    RenameOptions, ResolvedTarget, Result, RouteSource, StatOptions, UpdateMetadataOptions, Url,
+    UserMetadata, WatchDirectoryOptions, WriteOptions, WriteRedirectBatch, WriteResult, WriteStep,
+    address,
 };
 use ovstorage_plugin_broker::{BrokerClientBackend, new_layer_for_tests};
 use ovstorage_plugin_test::{
-    ConformanceReport, Scenario, ScenarioRegistry, ScenarioReport, ScenarioRunner,
+    ConformanceReport, OutcomePin, Scenario, ScenarioOutcomeMap, ScenarioRegistry, ScenarioReport,
+    ScenarioRunner,
 };
+
+#[path = "support/identity.rs"]
+mod identity;
 
 // === Scripted in-process broker transport ===
 
@@ -68,8 +79,8 @@ fn broker_published_capabilities() -> Capabilities {
     caps.supports_write_stream = true;
     caps.supports_write_redirect = true;
     caps.supports_delete = true;
+    caps.supports_if_match_delete = true;
     caps.supports_list = true;
-    caps.supports_list_stream = true;
     caps.supports_recursive_list = true;
     caps.supports_create_directory = true;
     caps.supports_delete_directory = true;
@@ -110,27 +121,40 @@ fn canned_info(address: &Url, kind: ObjectKind, size: Option<u64>) -> ObjectInfo
 #[derive(Default)]
 struct ScriptedTransport {
     calls: Mutex<Vec<&'static str>>,
-    refusals: Mutex<HashMap<&'static str, ErrorCode>>,
+    refusals: Mutex<HashMap<&'static str, Error>>,
     write_options: Mutex<Option<WriteOptions>>,
     rename_options: Mutex<Option<RenameOptions>>,
+    delete_options: Mutex<Vec<DeleteOptions>>,
     list_options: Mutex<Vec<ListOptions>>,
-    list_next_page_token: Mutex<Option<String>>,
 }
 
 impl ScriptedTransport {
     /// Script `method` to refuse with `code` (after recording the call —
     /// the RPC did reach the wire).
     fn refuse(&self, method: &'static str, code: ErrorCode) {
-        self.refusals.lock().unwrap().insert(method, code);
+        self.refusals.lock().unwrap().insert(
+            method,
+            Error::new(code, format!("scripted broker refusal on {method}")),
+        );
     }
 
+    /// Script `method` to refuse with `code` carrying `context`, the shape
+    /// of a daemon refusal whose upstream backend attached one.
+    fn refuse_with_context(&self, method: &'static str, code: ErrorCode, context: ErrorContext) {
+        self.refusals.lock().unwrap().insert(
+            method,
+            Error::new(code, format!("scripted broker refusal on {method}")).with_context(context),
+        );
+    }
+
+    /// A scripted refusal crosses the status codec the two ends of the gRPC
+    /// transport apply (`error_to_status` in the daemon, `status_to_error`
+    /// in the client), so the backend receives what a daemon refusal
+    /// decodes to.
     fn record(&self, method: &'static str) -> Result<()> {
         self.calls.lock().unwrap().push(method);
-        if let Some(code) = self.refusals.lock().unwrap().get(method) {
-            return Err(Error::new(
-                *code,
-                format!("scripted broker refusal on {method}"),
-            ));
+        if let Some(refusal) = self.refusals.lock().unwrap().get(method) {
+            return Err(status_to_error(error_to_status(refusal.clone())));
         }
         Ok(())
     }
@@ -147,12 +171,12 @@ impl ScriptedTransport {
         self.rename_options.lock().unwrap().clone()
     }
 
-    fn observed_list_options(&self) -> Vec<ListOptions> {
-        self.list_options.lock().unwrap().clone()
+    fn observed_delete_options(&self) -> Vec<DeleteOptions> {
+        self.delete_options.lock().unwrap().clone()
     }
 
-    fn set_list_next_page_token(&self, token: Option<&str>) {
-        *self.list_next_page_token.lock().unwrap() = token.map(str::to_owned);
+    fn observed_list_options(&self) -> Vec<ListOptions> {
+        self.list_options.lock().unwrap().clone()
     }
 }
 
@@ -161,6 +185,9 @@ impl BrokerClientTransport for ScriptedTransport {
     async fn list_address_roots(&self) -> Result<Vec<AddressRoot>> {
         self.record("list_address_roots")?;
         Ok(vec![AddressRoot {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            case_insensitive: false,
             address: address::parse("broker://host/").expect("root parses"),
             display_name: None,
             backend_kind: "broker".into(),
@@ -225,15 +252,17 @@ impl BrokerClientTransport for ScriptedTransport {
         }))
     }
 
-    async fn delete(&self, _address: Url, _options: DeleteOptions) -> Result<()> {
+    async fn delete(&self, _address: Url, options: DeleteOptions) -> Result<()> {
+        // Same as `write`: capture before a scripted refusal.
+        self.delete_options.lock().unwrap().push(options);
         self.record("delete")?;
         Ok(())
     }
 
-    /// Server-shaped pages, exactly as the daemon would return them: the
-    /// flat page folds one marker + one file and carries a live
-    /// continuation token; the recursive page surfaces the nested file.
-    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListPage> {
+    /// Server-shaped streams, exactly as the daemon would return them: the
+    /// flat listing folds one marker + one file; the recursive listing
+    /// surfaces the nested file.
+    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListStream> {
         self.record("list")?;
         self.list_options.lock().unwrap().push(options.clone());
         let item = |suffix: &str, kind: ObjectKind| {
@@ -243,32 +272,27 @@ impl BrokerClientTransport for ScriptedTransport {
                 Some(0),
             )
         };
-        Ok(if options.recursive {
-            ListPage {
-                items: vec![
-                    item("a.txt", ObjectKind::File),
-                    item("team/file.txt", ObjectKind::File),
-                ],
-                next_page_token: None,
-            }
+        let items = if options.recursive {
+            vec![
+                item("a.txt", ObjectKind::File),
+                item("team/file.txt", ObjectKind::File),
+            ]
         } else {
-            ListPage {
-                items: vec![
-                    item("team/", ObjectKind::DirectoryMarker),
-                    item("a.txt", ObjectKind::File),
-                ],
-                next_page_token: self.list_next_page_token.lock().unwrap().clone(),
-            }
-        })
+            vec![
+                item("team/", ObjectKind::DirectoryMarker),
+                item("a.txt", ObjectKind::File),
+            ]
+        };
+        Ok(Box::pin(futures::stream::iter(items.into_iter().map(Ok))))
     }
 
     async fn list_versions(
         &self,
         _address: Url,
         _options: ListVersionsOptions,
-    ) -> Result<Vec<ObjectInfo>> {
+    ) -> Result<ListStream> {
         self.record("list_versions")?;
-        Ok(Vec::new())
+        Ok(Box::pin(futures::stream::empty()))
     }
 
     async fn get_latest_version(&self, address: Url) -> Result<ObjectInfo> {
@@ -346,7 +370,6 @@ impl BrokerClientTransport for ScriptedTransport {
 
 fn scripted_backend() -> (BrokerClientBackend, Arc<ScriptedTransport>) {
     let transport = Arc::new(ScriptedTransport::default());
-    transport.set_list_next_page_token(Some("cursor-2"));
     let backend = BrokerClientBackend::new_for_tests(
         "https://broker.example.com",
         transport.clone() as Arc<dyn BrokerClientTransport>,
@@ -376,13 +399,14 @@ fn capability_supported(caps: &Capabilities, name: &str) -> bool {
     match name {
         "supports_no_overwrite_write" => caps.supports_no_overwrite_write,
         "supports_if_match_write" => caps.supports_if_match_write,
+        "supports_copy" => caps.supports_copy,
+        "supports_rename" => caps.supports_rename,
         "supports_server_side_copy" => caps.supports_server_side_copy,
         "supports_server_side_rename" => caps.supports_server_side_rename,
         "supports_atomic_rename" => caps.supports_atomic_rename,
         "supports_write_redirect" => caps.supports_write_redirect,
         "supports_watch_directory" => caps.supports_watch_directory,
         "supports_list" => caps.supports_list,
-        "supports_list_stream" => caps.supports_list_stream,
         "has_real_directories" => caps.has_real_directories,
         _ => false,
     }
@@ -405,6 +429,32 @@ fn capability_gap(scenario: &Scenario, caps: &Capabilities) -> Option<String> {
             scenario.required_profile
         )
     })
+}
+
+#[test]
+fn copy_rename_gates_follow_availability_not_mechanism() {
+    let registry = ScenarioRegistry::with_defaults();
+    for available in [false, true] {
+        for server_side in [false, true] {
+            let mut caps = Capabilities::empty();
+            caps.supports_no_overwrite_write = true;
+            caps.supports_copy = available;
+            caps.supports_rename = available;
+            caps.supports_server_side_copy = server_side;
+            caps.supports_server_side_rename = server_side;
+            for name in [
+                "copy-to-self-preserves-content",
+                "rename-no-overwrite-existing",
+            ] {
+                let scenario = registry.get(name).unwrap();
+                assert_eq!(
+                    capability_gap(scenario, &caps).is_none(),
+                    available,
+                    "{name}: available={available}, server_side={server_side}",
+                );
+            }
+        }
+    }
 }
 
 // === Driven scenarios ===
@@ -643,6 +693,156 @@ async fn drive_write_no_overwrite_existing(scenario: &Scenario) -> ScenarioRepor
     }
 }
 
+/// A stale `IfDestExists::MatchEtag` rides the wire verbatim and the
+/// daemon's `PreconditionFailed` surfaces with the identity context it
+/// carries: the etag the target holds. The refused write is the last RPC,
+/// so the plugin neither retries without the guard nor sends any other
+/// mutation after the refusal. The stale verdict belongs to the upstream
+/// backend behind the daemon; the plugin's part is to deliver the guard and
+/// return the refusal whole.
+async fn drive_write_if_match_stale(scenario: &Scenario) -> ScenarioReport {
+    let (backend, transport) = scripted_backend();
+    let seeded = match backend
+        .write(
+            target("broker://host/guarded.txt"),
+            b"seed".to_vec(),
+            WriteOptions::default(),
+            None,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => return fail(scenario, format!("seed write failed: {err}")),
+    };
+    let Some(held) = seeded.info.etag else {
+        return fail(scenario, "the seed write must report an etag".into());
+    };
+    let stale = "stale-etag";
+    if held == stale {
+        return fail(
+            scenario,
+            format!("the guard must name an etag the target does not hold, both are {held:?}"),
+        );
+    }
+    transport.refuse_with_context(
+        "write",
+        ErrorCode::PreconditionFailed,
+        ErrorContext::Identity {
+            new_etag: Some(held.clone()),
+        },
+    );
+    let err = match backend
+        .write(
+            target("broker://host/guarded.txt"),
+            b"replacement".to_vec(),
+            WriteOptions {
+                if_dest: IfDestExists::MatchEtag(stale.into()),
+                ..WriteOptions::default()
+            },
+            None,
+        )
+        .await
+    {
+        Err(err) => err,
+        Ok(result) => {
+            return fail(
+                scenario,
+                format!("stale-etag write unexpectedly succeeded: {:?}", result.info),
+            );
+        }
+    };
+    if err.code() != ErrorCode::PreconditionFailed {
+        return fail(
+            scenario,
+            format!(
+                "expected PreconditionFailed on the stale-etag write, got {:?}: {err}",
+                err.code()
+            ),
+        );
+    }
+    let expected = ErrorContext::Identity {
+        new_etag: Some(held),
+    };
+    if err.context() != Some(&expected) {
+        return fail(
+            scenario,
+            format!(
+                "the refusal must carry the daemon's identity context {expected:?}, saw {:?}",
+                err.context()
+            ),
+        );
+    }
+    if transport.calls() != ["write", "write"] {
+        return fail(
+            scenario,
+            format!(
+                "the seed and the refused write must be the only RPCs (no retry, no other \
+                 mutation), saw {:?}",
+                transport.calls()
+            ),
+        );
+    }
+    let observed = transport.last_write_options();
+    if !matches!(
+        observed.as_ref().map(|opts| &opts.if_dest),
+        Some(IfDestExists::MatchEtag(etag)) if etag == stale
+    ) {
+        return fail(
+            scenario,
+            format!("IfDestExists::MatchEtag must cross the wire intact, saw {observed:?}"),
+        );
+    }
+    pass(scenario)
+}
+
+/// Deleting a target nothing wrote answers `Ok(())` on each leg from
+/// exactly one forwarded delete RPC with its options intact: no existence
+/// probe runs ahead of the delete, so absence never becomes a plugin-made
+/// `NotFound`. The guarded leg runs where the published root advertises
+/// `supports_if_match_delete`. Whether a missing target is a success is
+/// decided by the upstream backend behind the daemon; the plugin's part is
+/// to add nothing to that answer.
+async fn drive_delete_missing_is_ok(scenario: &Scenario, caps: &Capabilities) -> ScenarioReport {
+    let (backend, transport) = scripted_backend();
+    let mut legs = vec![DeleteOptions::default()];
+    if caps.supports_if_match_delete {
+        legs.push(DeleteOptions {
+            if_match: Some("etag-of-nothing".into()),
+        });
+    }
+    for leg in &legs {
+        if let Err(err) = backend
+            .delete(target("broker://host/never-written.txt"), leg.clone(), None)
+            .await
+        {
+            return fail(
+                scenario,
+                format!(
+                    "delete of a missing target with {leg:?} must answer Ok(()), got {:?}: {err}",
+                    err.code()
+                ),
+            );
+        }
+    }
+    if transport.calls() != vec!["delete"; legs.len()] {
+        return fail(
+            scenario,
+            format!(
+                "each leg must be exactly one delete RPC with no probe ahead of it, saw {:?}",
+                transport.calls()
+            ),
+        );
+    }
+    let observed = transport.observed_delete_options();
+    if observed != legs {
+        return fail(
+            scenario,
+            format!("DeleteOptions must cross the wire intact, sent {legs:?}, saw {observed:?}"),
+        );
+    }
+    pass(scenario)
+}
+
 /// `RenameOptions.if_dest = Fail` rides the single rename RPC verbatim;
 /// the daemon's `AlreadyExists` surfaces exactly and the plugin never
 /// decomposes the refused rename into client-side copy + delete.
@@ -698,50 +898,48 @@ async fn drive_rename_no_overwrite_existing(scenario: &Scenario) -> ScenarioRepo
     }
 }
 
+/// Drain one streamed listing from the backend for a scenario assertion.
+async fn backend_list(
+    backend: &BrokerClientBackend,
+    prefix: &str,
+    options: ListOptions,
+) -> Result<Vec<ObjectInfo>> {
+    let stream = backend.list_stream(target(prefix), options, None).await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
+}
+
 /// One-level vs recursive listing: the `recursive` flag crosses the
-/// wire verbatim on both calls, and the daemon's server-shaped pages —
-/// marker folding on the flat page, nested files on the recursive page,
-/// and the flat page's live continuation token — surface unmodified
-/// (the broker is the only server-paginating v2 backend; re-paginating
-/// locally would strand pages 2+).
+/// wire verbatim on both calls, and the daemon's server-shaped streams —
+/// marker folding on the flat listing, nested files on the recursive one —
+/// surface unmodified (the daemon follows any upstream continuation on its
+/// own stack, so the plugin never re-requests or re-paginates).
 async fn drive_list_one_level_vs_recursive(scenario: &Scenario) -> ScenarioReport {
     let (backend, transport) = scripted_backend();
-    let flat = match backend
-        .list(target("broker://host/dir/"), ListOptions::default(), None)
-        .await
-    {
-        Ok(page) => page,
+    let flat = match backend_list(&backend, "broker://host/dir/", ListOptions::default()).await {
+        Ok(items) => items,
         Err(err) => return fail(scenario, format!("flat list failed: {err}")),
     };
-    let kinds: Vec<ObjectKind> = flat.items.iter().map(|item| item.kind).collect();
+    let kinds: Vec<ObjectKind> = flat.iter().map(|item| item.kind).collect();
     if kinds != vec![ObjectKind::DirectoryMarker, ObjectKind::File] {
-        return fail(scenario, format!("unexpected flat page shape: {kinds:?}"));
-    }
-    if flat.next_page_token.as_deref() != Some("cursor-2") {
         return fail(
             scenario,
-            format!(
-                "the daemon's continuation token must pass through verbatim, got {:?}",
-                flat.next_page_token
-            ),
+            format!("unexpected flat listing shape: {kinds:?}"),
         );
     }
-    let recursive = match backend
-        .list(
-            target("broker://host/dir/"),
-            ListOptions {
-                recursive: true,
-                ..ListOptions::default()
-            },
-            None,
-        )
-        .await
+    let recursive = match backend_list(
+        &backend,
+        "broker://host/dir/",
+        ListOptions {
+            recursive: true,
+            ..ListOptions::default()
+        },
+    )
+    .await
     {
-        Ok(page) => page,
+        Ok(items) => items,
         Err(err) => return fail(scenario, format!("recursive list failed: {err}")),
     };
     if !recursive
-        .items
         .iter()
         .any(|item| item.address.as_str().ends_with("team/file.txt"))
     {
@@ -801,9 +999,8 @@ async fn conformance_scenarios_cover_the_registry() {
         .expect("the scripted broker publishes at least one root");
 
     let registry = ScenarioRegistry::with_defaults();
-    let runner = ScenarioRunner::new(&registry);
+    let runner = ScenarioRunner::for_roots(&registry, std::slice::from_ref(&caps));
     let mut report = ConformanceReport::new();
-    let mut driven: Vec<&'static str> = Vec::new();
 
     for scenario in registry.iter() {
         if let Some(gap) = capability_gap(scenario, &caps) {
@@ -811,42 +1008,21 @@ async fn conformance_scenarios_cover_the_registry() {
             continue;
         }
         let entry = match scenario.name {
-            "stat-basic-objectinfo" => {
-                driven.push(scenario.name);
-                drive_stat_basic_objectinfo(scenario).await
+            "pinned-read" | "byte-cache-outcome" | "strong-etag-content" => {
+                identity::drive(scenario).await
             }
-            "stat-not-found" => {
-                driven.push(scenario.name);
-                drive_stat_not_found(scenario).await
-            }
-            "read-streamed-empty" => {
-                driven.push(scenario.name);
-                drive_read_streamed_empty(scenario).await
-            }
-            "write-done-inline" => {
-                driven.push(scenario.name);
-                drive_write_done_inline(scenario).await
-            }
-            "delete-existing-object" => {
-                driven.push(scenario.name);
-                drive_delete_existing_object(scenario).await
-            }
-            "write-no-overwrite-existing" => {
-                driven.push(scenario.name);
-                drive_write_no_overwrite_existing(scenario).await
-            }
-            "rename-no-overwrite-existing" => {
-                driven.push(scenario.name);
-                drive_rename_no_overwrite_existing(scenario).await
-            }
-            "list-one-level-vs-recursive" => {
-                driven.push(scenario.name);
-                drive_list_one_level_vs_recursive(scenario).await
-            }
-            "list-stream-parity-and-cancel" => {
-                driven.push(scenario.name);
-                drive_list_stream_parity_and_cancel(scenario).await
-            }
+            "stat-basic-objectinfo" => drive_stat_basic_objectinfo(scenario).await,
+            "stat-not-found" => drive_stat_not_found(scenario).await,
+            "read-streamed-empty" => drive_read_streamed_empty(scenario).await,
+            "read-if-match-stale" => identity::drive(scenario).await,
+            "write-done-inline" => drive_write_done_inline(scenario).await,
+            "write-if-match-stale" => drive_write_if_match_stale(scenario).await,
+            "delete-existing-object" => drive_delete_existing_object(scenario).await,
+            "delete-missing-is-ok" => drive_delete_missing_is_ok(scenario, &caps).await,
+            "write-no-overwrite-existing" => drive_write_no_overwrite_existing(scenario).await,
+            "rename-no-overwrite-existing" => drive_rename_no_overwrite_existing(scenario).await,
+            "list-one-level-vs-recursive" => drive_list_one_level_vs_recursive(scenario).await,
+            "list-stream-parity-and-cancel" => drive_list_stream_parity_and_cancel(scenario).await,
             "copy-to-self-preserves-content" => runner.skip(
                 scenario.name,
                 "same-key copy data preservation is enforced by whichever upstream backend \
@@ -913,21 +1089,50 @@ async fn conformance_scenarios_cover_the_registry() {
     );
     assert_eq!(report.failed(), 0);
 
-    // Pin the driven set so silently-lost coverage fails loudly.
-    driven.sort_unstable();
-    assert_eq!(
-        driven,
-        vec![
-            "delete-existing-object",
-            "list-one-level-vs-recursive",
-            "list-stream-parity-and-cancel",
-            "read-streamed-empty",
-            "rename-no-overwrite-existing",
-            "stat-basic-objectinfo",
-            "stat-not-found",
-            "write-done-inline",
-            "write-no-overwrite-existing",
+    ScenarioOutcomeMap::from_report(&report).assert_pinned(
+        &registry,
+        &[
+            ("pinned-read", OutcomePin::Pass),
+            ("byte-cache-outcome", OutcomePin::Pass),
+            ("strong-etag-content", OutcomePin::Pass),
+            ("capability-gate-check-access-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-create-directory-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-delete-directory-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-delete-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-list-versions-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-update-metadata-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-watch-directory-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("capability-gate-write-redirect-unsupported", OutcomePin::Skip("the broker-client plugin has no capability self-gates by design: every op forwards to the broker daemon, which owns capability enforcement and returns the typed Unsupported the plugin surfaces verbatim; there is no plugin-side refusal to observe")),
+            ("compat-gates-v1-capability", OutcomePin::Skip("stable capability-gate scenario; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("copy-to-self-preserves-content", OutcomePin::Skip("same-key copy data preservation is enforced by whichever upstream backend the broker daemon dispatches to; the plugin forwards one copy RPC verbatim, and a scripted transport could only echo the test's own script, proving nothing about the provider")),
+            ("delete-directory-on-file-type-mismatch", OutcomePin::Skip("requires DirectoriesReal-profile capabilities [\"has_real_directories\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("delete-existing-object", OutcomePin::Pass),
+            ("delete-missing-is-ok", OutcomePin::Pass),
+            ("delete-on-directory-type-mismatch", OutcomePin::Skip("requires DirectoriesReal-profile capabilities [\"has_real_directories\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("list-entry-fields-match-listing", OutcomePin::Skip("requires Minimal-profile capabilities [\"wants_list_backed_stat\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("list-on-file-type-mismatch", OutcomePin::Skip("requires DirectoriesReal-profile capabilities [\"has_real_directories\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("list-one-level-vs-recursive", OutcomePin::Pass),
+            ("list-stream-parity-and-cancel", OutcomePin::Pass),
+            ("materialize-unsupported-without-cache", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("metadata-unsupported-not-called", OutcomePin::Skip("recorder-based negative assertion; expected_calls verification is test-backend-only")),
+            ("protocol-slots-pass-through", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("read-if-match-stale", OutcomePin::Pass),
+            ("read-on-directory-type-mismatch", OutcomePin::Skip("requires DirectoriesReal-profile capabilities [\"has_real_directories\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("read-streamed-empty", OutcomePin::Pass),
+            ("readonly-connection-rejects-mutations", OutcomePin::Skip("read-only is a broker-daemon policy advertised through published root capabilities; the plugin performs no local mutation refusal — the daemon's typed refusal forwards verbatim")),
+            ("rename-no-overwrite-existing", OutcomePin::Pass),
+            ("retry-never-replays-continue-write", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("stat-basic-objectinfo", OutcomePin::Pass),
+            ("stat-not-found", OutcomePin::Pass),
+            ("watch-concurrent-cross-prefix-no-split", OutcomePin::Skip("requires Minimal-profile capabilities [\"supports_watch_directory\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("watch-directory-option-superset", OutcomePin::Skip("requires Minimal-profile capabilities [\"supports_watch_directory\"] that the broker's published roots do not advertise (the broker-client forwards the upstream profile verbatim and adds none of its own)")),
+            ("write-creates-missing-ancestors", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("write-done-inline", OutcomePin::Pass),
+            ("write-if-match-stale", OutcomePin::Pass),
+            ("write-no-overwrite-existing", OutcomePin::Pass),
+            ("write-redirect-commits-on-done", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("write-redirect-nothing-observable-mid-flight", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+
         ],
-        "the driven scenario set changed; update the pin deliberately"
     );
 }

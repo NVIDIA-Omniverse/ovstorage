@@ -36,8 +36,11 @@ async def test_read_bytes_over_max_bytes_raises(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "big.bin"
     path.write_bytes(b"x" * 4096)
     stack = await _build_file_stack(tmp_path)
-    with pytest.raises(ovstorage.ResourceExhaustedError) as exc_info:
+    with pytest.raises(ovstorage.ReadCapExceededError) as exc_info:
         await stack.read_bytes(path.as_uri(), max_bytes=1024)
+    assert isinstance(exc_info.value, ovstorage.InvalidBucketError)
+    assert not isinstance(exc_info.value, ovstorage.ResourceExhaustedBucketError)
+    assert exc_info.value.code == "ReadCapExceeded"
     assert "max_bytes" in str(exc_info.value)
     assert exc_info.value.next_action is not None
 

@@ -13,6 +13,7 @@
 #include "../src/temp_dir.h"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+
+// The C source's Win32 removals: they outlive a scanner's brief hold on a file
+// this example just wrote, and report the errno the library would.
+#include "../src/win32_file_primitives.h"
 #else
 #include <unistd.h>
 #endif
@@ -94,16 +99,23 @@ std::wstring wide_path(const std::string& path)
     return wide;
 }
 
+// How long the example's cleanup waits for another process (a scanner that
+// did not share delete) to let go of a file before reporting the removal as
+// failed. The deadline is the caller's to choose; the primitives take it.
+constexpr std::uint64_t kHeldFileWaitNs = 5'000'000'000ULL;
+
 int remove_file(const std::string& path)
 {
     const std::wstring wide = wide_path(path);
     if (wide.empty()) {
         return -1;
     }
-    if (DeleteFileW(wide.c_str()) != 0) {
+    if (ovc_win32_delete_file(
+            wide.c_str(),
+            ovc_win32_transient_deadline_after(kHeldFileWaitNs))) {
         return 0;
     }
-    errno = GetLastError() == ERROR_FILE_NOT_FOUND ? ENOENT : EIO;
+    errno = ovc_win32_errno_for(GetLastError());
     return -1;
 }
 
@@ -113,10 +125,12 @@ int remove_directory(const std::string& path)
     if (wide.empty()) {
         return -1;
     }
-    if (RemoveDirectoryW(wide.c_str()) != 0) {
+    if (ovc_win32_remove_directory(
+            wide.c_str(),
+            ovc_win32_transient_deadline_after(kHeldFileWaitNs))) {
         return 0;
     }
-    errno = EIO;
+    errno = ovc_win32_errno_for(GetLastError());
     return -1;
 }
 
@@ -230,12 +244,16 @@ ovstorage::task<bool> round_trip(const ovstorage::LayerHandle& layer,
         co_return ovstorage::Result<bool>::success(false);
     }
 
-    auto listed = co_await layer.list(root_address, true);
-    if (!succeeded("LayerHandle::list", listed)) {
+    std::vector<std::string> listed_addresses;
+    ovstorage_list_options_t list_options{};
+    list_options.recursive = true;
+    auto listed = co_await layer.list_stream(
+        root_address, list_options, nullptr,
+        [&](const ovstorage::InfoView& info) { listed_addresses.push_back(info.address()); });
+    if (!succeeded("LayerHandle::list_stream", listed)) {
         co_return ovstorage::Result<bool>::success(false);
     }
-    if (listed.value().size() != 1 ||
-        listed.value().address(0) != object_address) {
+    if (listed_addresses.size() != 1 || listed_addresses[0] != object_address) {
         std::cerr << "list did not return the round-trip object\n";
         co_return ovstorage::Result<bool>::success(false);
     }

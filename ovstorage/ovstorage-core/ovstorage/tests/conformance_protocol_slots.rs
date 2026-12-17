@@ -19,9 +19,9 @@ use ovstorage::ext::LayerExt;
 use ovstorage::{
     BackendFactory as _, Body, CancellationToken, ConfigValue, ContinueWriteRequest, DeleteOptions,
     ErrorCode, Extensions, Layer, LayerConfig, LayerHandle, LayerKindDescriptor, ListOptions,
-    ListPage, ListRequest, ListStream, ReadOptions, ReadRequest, RedirectResult,
-    RedirectResultBatch, Request, Result, StatOptions, StatRequest, Url, WrapperFactory as _,
-    WriteOptions, WriteRedirectBatch, WriteRequest, WriteStep, address,
+    ListRequest, ListStream, ReadOptions, ReadRequest, RedirectResult, RedirectResultBatch,
+    Request, Result, StatOptions, StatRequest, Url, WrapperFactory as _, WriteOptions,
+    WriteRedirectBatch, WriteRequest, WriteStep, address,
 };
 use ovstorage_plugin_cache::{ByteCacheWrapperFactory, MetadataCacheWrapperFactory};
 use ovstorage_plugin_core::{CopyRenameFallbackWrapperFactory, RetryWrapperFactory};
@@ -339,15 +339,10 @@ async fn protocol_slots_pass_through_default_wrappers() {
     let mut report = ConformanceReport::new();
 
     let cache_dir = tempfile::tempdir().expect("cache tempdir");
-    let state_dir = tempfile::tempdir().expect("state tempdir");
     let mut byte_cache_config = LayerConfig::new();
     byte_cache_config.insert(
         "cache_root".into(),
         ConfigValue::String(cache_dir.path().to_string_lossy().into_owned()),
-    );
-    byte_cache_config.insert(
-        "state_root".into(),
-        ConfigValue::String(state_dir.path().to_string_lossy().into_owned()),
     );
 
     for (label, wrapper_config, factory) in [
@@ -403,7 +398,6 @@ async fn protocol_slots_pass_through_default_wrappers() {
 }
 
 struct NativeListProbe {
-    buffered_calls: AtomicUsize,
     stream_calls: AtomicUsize,
 }
 
@@ -417,18 +411,6 @@ impl Layer for NativeListProbe {
         TestLayerFactory::default().descriptor()
     }
 
-    async fn list(
-        &self,
-        _request: Request<ListRequest>,
-        _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        self.buffered_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ListPage {
-            items: Vec::new(),
-            next_page_token: None,
-        })
-    }
-
     async fn list_stream(
         &self,
         _request: Request<ListRequest>,
@@ -440,8 +422,8 @@ impl Layer for NativeListProbe {
 }
 
 /// Wrappers with no listing semantics must forward the native stream slot
-/// itself. Relying on `Layer`'s default would call buffered `list` and silently
-/// discard the inner layer's bounded streaming implementation.
+/// itself, so the inner layer's bounded streaming implementation is what a
+/// caller above the wrapper consumes.
 #[tokio::test]
 async fn transparent_wrappers_preserve_native_list_streams() {
     for (label, factory) in [
@@ -455,7 +437,6 @@ async fn transparent_wrappers_preserve_native_list_streams() {
         ),
     ] {
         let probe = Arc::new(NativeListProbe {
-            buffered_calls: AtomicUsize::new(0),
             stream_calls: AtomicUsize::new(0),
         });
         let inner: LayerHandle = probe.clone();
@@ -485,11 +466,6 @@ async fn transparent_wrappers_preserve_native_list_streams() {
             probe.stream_calls.load(Ordering::SeqCst),
             1,
             "{label} must delegate the native streaming slot"
-        );
-        assert_eq!(
-            probe.buffered_calls.load(Ordering::SeqCst),
-            0,
-            "{label} must not materialize the buffered listing"
         );
     }
 }
@@ -630,10 +606,11 @@ async fn type_mismatch_contracts_hold_through_layer_ext() {
     .expect("the mismatched file must survive the refused delete_directory");
 
     // list on a file (canonicalized to `plain.txt/`).
-    let err = LayerExt::list_page(
+    let err = LayerExt::list_collect(
         &*layer,
         address_of("plain.txt"),
         ListOptions::default(),
+        usize::MAX,
         None,
     )
     .await

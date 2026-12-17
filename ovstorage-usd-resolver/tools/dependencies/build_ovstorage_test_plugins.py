@@ -23,14 +23,14 @@ def main():
         ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=source, env=env))
     packages = {item["name"] for item in metadata["packages"]}
     command = ["cargo", "build", "--locked", "-j", "4"]
-    for provider in ("http", "core", "s3", "huggingface"):
+    for provider in ("http", "core", "s3", "huggingface", "cache"):
         base = f"ovstorage-plugin-{provider}"
         package = base + "-abi" if base + "-abi" in packages else base
         command.extend(["-p", package])
     subprocess.run(command, cwd=source, env=env, check=True)
     destination = source / "plugins"
     destination.mkdir(exist_ok=True)
-    for provider in ("http", "core", "s3", "huggingface"):
+    for provider in ("http", "core", "s3", "huggingface", "cache"):
         if sys.platform == "win32":
             name = f"ovstorage_plugin_{provider}.dll"
         elif sys.platform == "darwin":

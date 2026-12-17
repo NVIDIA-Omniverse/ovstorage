@@ -3,27 +3,7 @@
 
 // Host-owned stack API: registration diagnostics. One scenario per process,
 // because OpenUSD's resolver is a process-wide singleton.
-//
-// `diagnostics`:
-//   - Late registration: a host that touched ArGetResolver() before
-//     registering the resolver plugin gets `Unavailable` naming the schemes
-//     that will never be dispatched, instead of silent remote-open failures.
-//   - Duplicate ownership: another ArResolver claiming one of this plugin's
-//     schemes is reported as `Conflict`.
-//   - Plugin identity: a directory that does not hold the registered resolver
-//     plugin, including one holding a second copy OpenUSD ignores, or a path
-//     that is not valid UTF-8, is `InvalidArgument`, not success.
-// `competitor`: a resolver claiming one of our schemes, registered after
-//   registration and before the dispatch check, is a `Conflict` from
-//   `verifyResolverDispatch()`. OpenUSD would hand it the scheme while still
-//   listing the scheme as dispatched.
-// `unloadable`: a resolver plugin whose library does not load is
-//   `Unavailable` from `verifyResolverDispatch()`, not a failure on the first
-//   resolve.
-// `impostor`: a directory whose plugin carries the resolver's name but not its
-//   type is `InvalidArgument`, even though another plugin declares the type.
 
-#include "ovstorage_usd_resolver/build_config.hpp"
 #include "ovstorage_usd_resolver/openusd_host.hpp"
 
 #include "support/platform.hpp"
@@ -32,6 +12,7 @@
 #include <pxr/base/plug/registry.h>
 #include <pxr/usd/ar/resolver.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -84,28 +65,33 @@ void writePlugInfo(const std::filesystem::path& directory, const std::string& pl
               "}\n";
 }
 
-// A plugInfo.json declaring one ArResolver type.
-void writeResolverPlugInfo(const std::filesystem::path& directory, const std::string& pluginName,
-    const std::string& typeName, const std::string& scheme)
+void writePrimaryPlugInfo(const std::filesystem::path& directory, const std::string& pluginName)
 {
     writePlugInfo(directory, pluginName,
-        "{ \"" + typeName + "\": { \"bases\": [ \"ArResolver\" ], \"uriSchemes\": [ \"" + scheme + "\" ] } }");
+        "{ \"" + std::string(ovsr::kPrimaryResolverTypeName) + "\": { \"bases\": [ \"ArResolver\" ] } }");
 }
 
 void registrationDiagnostics(const std::string& resources, const std::filesystem::path& scratch)
 {
+    const auto unregistered = ovsr::verifyResolverDispatch();
+    require(unregistered.code == ovsr::StorageErrorCode::Unavailable
+            && contains(unregistered.message, "registerResolverPlugin"),
+        "an unregistered primary resolver prompts registration: " + unregistered.message);
+
     // A host that opened something through OpenUSD before wiring the resolver.
+    ArSetPreferredResolver("ArDefaultResolver");
     (void)ArGetResolver();
 
     const auto late = ovsr::registerResolverPlugin(resources, /*verifyDispatch=*/true);
     require(late.code == ovsr::StorageErrorCode::Unavailable,
         "registration after the first ArGetResolver() is reported as Unavailable");
-    const std::string firstScheme(ovsr::kBuildTimeRemoteUriSchemes.front());
-    require(contains(late.message, "late resolver registration") && contains(late.message, firstScheme),
-        "the late-registration diagnostic names the undispatched schemes: " + late.message);
+    require(contains(late.message, "ArDefaultResolver") && contains(late.message, ovsr::kPrimaryResolverTypeName)
+            && contains(late.message, "ArSetPreferredResolver") && contains(late.message, "before the first ArGetResolver()"),
+        "the diagnostic names both types and the startup ordering: " + late.message);
 
     const auto deferred = ovsr::registerResolverPlugin(resources, /*verifyDispatch=*/false);
     require(deferred.ok(), "registration itself succeeds when the dispatch check is deferred");
+    ArSetPreferredResolver(ovsr::kPrimaryResolverTypeName);
     const auto verified = ovsr::verifyResolverDispatch();
     require(verified.code == ovsr::StorageErrorCode::Unavailable,
         "verifyResolverDispatch reports the same late registration");
@@ -117,7 +103,7 @@ void registrationDiagnostics(const std::string& resources, const std::filesystem
         "a directory without the resolver plugin is InvalidArgument even though another directory registered it");
     require(contains(empty.message, "already registered"),
         "the diagnostic says where the registered plugin came from: " + empty.message);
-    writeResolverPlugInfo(scratch / "copy", ovsr::kResolverPluginName, ovsr::kResolverTypeName, firstScheme);
+    writePrimaryPlugInfo(scratch / "copy", ovsr::kResolverPluginName);
     const auto copy = ovsr::registerResolverPlugin(ovsr::test_support::pathToUtf8(scratch / "copy"), false);
     require(copy.code == ovsr::StorageErrorCode::InvalidArgument,
         "a second copy of the resolver plugin, which OpenUSD ignores, is InvalidArgument");
@@ -126,15 +112,6 @@ void registrationDiagnostics(const std::string& resources, const std::filesystem
         "a directory that is not valid UTF-8 is InvalidArgument, not an exception");
     require(ovsr::registerResolverPlugin(resources, false).ok(),
         "registering the plugin's own directory again still succeeds");
-
-    // Another resolver that also claims one of this build's schemes.
-    writeResolverPlugInfo(scratch / "conflict", "ovs test conflicting resolver", "OvsTestConflictingResolver", firstScheme);
-    PlugRegistry::GetInstance().RegisterPlugins(ovsr::test_support::pathToUtf8(scratch / "conflict"));
-    const auto conflict = ovsr::registerResolverPlugin(resources, /*verifyDispatch=*/false);
-    require(conflict.code == ovsr::StorageErrorCode::Conflict,
-        "a second resolver claiming one of our schemes is a Conflict");
-    require(contains(conflict.message, "'" + firstScheme + "'") && contains(conflict.message, "OvsTestConflictingResolver"),
-        "the conflict diagnostic names the scheme and the other resolver: " + conflict.message);
 }
 
 void competitorBeforeVerify(const std::string& resources, const std::filesystem::path& scratch)
@@ -142,47 +119,50 @@ void competitorBeforeVerify(const std::string& resources, const std::filesystem:
     require(ovsr::registerResolverPlugin(resources, /*verifyDispatch=*/false).ok(),
         "registration with the dispatch check deferred succeeds");
 
-    // Sorts before OvStorageUsdResolver, so OpenUSD would give it the scheme.
-    const std::string firstScheme(ovsr::kBuildTimeRemoteUriSchemes.front());
-    writeResolverPlugInfo(scratch / "competitor", "ovs test competing resolver", "AaaOvsTestCompetingResolver", firstScheme);
+    // The ovstorage plugin claims no URI schemes, so another resolver can claim s3.
+    writePlugInfo(scratch / "competitor", "ovs test competing resolver",
+        R"({ "OvsTestCompetingResolver": { "bases": [ "ArResolver" ], "uriSchemes": [ "s3" ] } })");
     PlugRegistry::GetInstance().RegisterPlugins(ovsr::test_support::pathToUtf8(scratch / "competitor"));
 
+    ArSetPreferredResolver(ovsr::kPrimaryResolverTypeName);
     const auto verified = ovsr::verifyResolverDispatch();
-    require(verified.code == ovsr::StorageErrorCode::Conflict,
-        "a resolver registered between registration and the dispatch check is a Conflict");
-    require(contains(verified.message, "'" + firstScheme + "'") && contains(verified.message, "AaaOvsTestCompetingResolver"),
-        "the diagnostic names the scheme and the competing resolver: " + verified.message);
+    require(verified.ok(), "dispatch to the selected primary verifies alongside a URI resolver: " + verified.message);
+    const auto& schemes = ArGetRegisteredURISchemes();
+    require(std::find(schemes.begin(), schemes.end(), "s3") != schemes.end(),
+        "OpenUSD registered the competing resolver's s3 scheme");
+    const auto repeated = ovsr::registerResolverPlugin(resources, /*verifyDispatch=*/true);
+    require(repeated.ok(), "registration still verifies after another plugin claims s3: " + repeated.message);
 }
 
 void unloadableLibrary(const std::filesystem::path& scratch)
 {
     // The resolver's own plugin name and type, with a library that is not there.
-    const std::string firstScheme(ovsr::kBuildTimeRemoteUriSchemes.front());
-    writeResolverPlugInfo(scratch / "unloadable", ovsr::kResolverPluginName, ovsr::kResolverTypeName, firstScheme);
+    writePrimaryPlugInfo(scratch / "unloadable", ovsr::kResolverPluginName);
     require(ovsr::registerResolverPlugin(ovsr::test_support::pathToUtf8(scratch / "unloadable"), false).ok(),
         "a plugInfo naming a missing library still registers");
 
     const auto verified = ovsr::verifyResolverDispatch();
     require(verified.code == ovsr::StorageErrorCode::Unavailable,
         "a resolver plugin whose library does not load is Unavailable at the dispatch check");
-    require(contains(verified.message, "does not load") && contains(verified.message, firstScheme),
-        "the diagnostic names the library failure and the schemes: " + verified.message);
+    require(contains(verified.message, "does not load") && contains(verified.message, "libovs_test_resolver_not_built.so"),
+        "the diagnostic names the unloadable library: " + verified.message);
 }
 
 void typeFromAnotherPlugin(const std::filesystem::path& scratch)
 {
     // Another plugin declares the resolver's type; the directory's plugin,
     // under the resolver's name, declares no types at all.
-    const std::string firstScheme(ovsr::kBuildTimeRemoteUriSchemes.front());
-    writeResolverPlugInfo(scratch / "impostor", "ovs test impostor", ovsr::kResolverTypeName, firstScheme);
+    writePrimaryPlugInfo(scratch / "impostor", "ovs test impostor");
     PlugRegistry::GetInstance().RegisterPlugins(ovsr::test_support::pathToUtf8(scratch / "impostor"));
     writePlugInfo(scratch / "named", ovsr::kResolverPluginName, "{}");
 
     const auto registered = ovsr::registerResolverPlugin(ovsr::test_support::pathToUtf8(scratch / "named"), false);
     require(registered.code == ovsr::StorageErrorCode::InvalidArgument,
         "a plugin that does not declare the resolver type is InvalidArgument even when another plugin does");
-    require(contains(registered.message, "ovs test impostor"),
-        "the diagnostic names the plugin that declares the type: " + registered.message);
+    require(contains(registered.message, "does not declare")
+            && contains(registered.message, ovsr::kPrimaryResolverTypeName)
+            && contains(registered.message, "ovs test impostor"),
+        "the diagnostic identifies the primary type and the plugin that declares it: " + registered.message);
 }
 
 } // namespace

@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+FROM docker.io/nginx:stable-alpine3.23-slim
+
+RUN apk add --no-cache openssl
+
+RUN mkdir -p /var/cache/nginx /var/log/nginx /var/run /var/lib/nginx \
+    && chown -R nginx:nginx /var/cache/nginx /var/log/nginx /var/run /var/lib/nginx /etc/nginx
+
+COPY --chown=nginx:nginx --chmod=0400 nginx.conf /etc/nginx/nginx.conf
+RUN rm -rf /etc/nginx/conf.d/*
+
+EXPOSE 8080/tcp
+EXPOSE 8443/tcp
+
+VOLUME /var/cache/nginx
+
+COPY --chown=nginx:nginx --chmod=0755 entrypoint.sh /entrypoint.sh
+
+# A TCP check against both IPv4 listeners. An HTTP request to the plain
+# listener would itself be forward-proxied (`GET /` reaches
+# `proxy_pass https://$http_host`, i.e. back to this listener, and answers
+# 502), and busybox wget resolves `localhost` to ::1, which nginx does not
+# listen on, so an HTTP check can never pass.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD nc -z 127.0.0.1 8080 && nc -z 127.0.0.1 8443 || exit 1
+
+USER nginx
+
+ENTRYPOINT ["/entrypoint.sh"]

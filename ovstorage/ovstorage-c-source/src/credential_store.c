@@ -14,8 +14,11 @@
 #if defined(OVC_CREDENTIAL_STORE_TEST_MAIN)
 #include "temp_dir.h"
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <wchar.h>
+#else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -298,12 +301,12 @@ char *ovc_cred_namespace_file_stem(const char *ns)
     size_t length;
 
     if (!ovc_cred_namespace_valid(ns)) {
-        errno = EINVAL;
+        ovc_errno_set(EINVAL);
         return NULL;
     }
     length = strlen(ns);
     if (length > (SIZE_MAX - 1) / 2) {
-        errno = ENOMEM;
+        ovc_errno_set(ENOMEM);
         return NULL;
     }
     stem = (char *)malloc(length * 2 + 1);
@@ -902,9 +905,11 @@ int ovc_cred_records_remove(ovc_cred_records *records,
 }
 
 /* The longest reason a path-carrying message keeps. Reasons in this file are
- * short literals or a strerror text; the cap only matters for the arithmetic
- * that reserves their room before the path is laid down. */
-#define OVC_CRED_REASON_MAX 120
+ * short literals or a strerror text, which on Windows can carry a Win32 file
+ * primitive's stage, code, fallback and deadline (ovc_win32_failure_format);
+ * the cap only matters for the arithmetic that reserves their room before
+ * the path is laid down. */
+#define OVC_CRED_REASON_MAX 200
 
 /* `<lead> <path><separator><reason>` into `err->message`.
  *
@@ -978,11 +983,30 @@ static int ovc_cred_store_error_errno(ovc_cred_error *err,
                                       int error_code)
 {
     if (err != NULL) {
-        char system_message[256];
+        char system_message[512];
+#if defined(_WIN32)
+        ovc_win32_failure failure;
+#endif
 
         ovc_cred_strerror(error_code,
                           system_message,
                           sizeof(system_message));
+#if defined(_WIN32)
+        /* A Win32 file primitive's failure names its stage and raw error
+         * (ovc_win32_errno_failure), as the file backend's errors do. */
+        if (ovc_win32_errno_failure(error_code, &failure)) {
+            size_t used;
+            char detail[256];
+
+            used = strlen(system_message);
+            (void)snprintf(system_message + used,
+                           sizeof(system_message) - used,
+                           " (%s)",
+                           ovc_win32_failure_format(&failure,
+                                                    detail,
+                                                    sizeof(detail)));
+        }
+#endif
         ovc_cred_error_path_message(err,
                                     OVC_CRED_UNAVAILABLE,
                                     step,
@@ -1028,7 +1052,7 @@ static char *ovc_cred_store_string_dup(const char *value)
 
     length = strlen(value);
     if (length == SIZE_MAX) {
-        errno = ENOMEM;
+        ovc_errno_set(ENOMEM);
         return NULL;
     }
     copy = (char *)malloc(length + 1);
@@ -1138,8 +1162,14 @@ static int ovc_cred_store_begin(ovc_cred_store *store,
     operation->lock.file = OVC_INVALID_FILE;
     file = OVC_INVALID_FILE;
 
+    /* Until the lock is held, the operation waits out holds on the
+     * directories and the lock file for as long as it would wait for the lock
+     * itself; ovc_lockfile_acquire bounds its own open by the same timeout.
+     * Nothing is queued on this process yet. */
+    ovc_transient_retry_begin(ovc_monotonic_ns() + OVC_CRED_LOCK_TIMEOUT_NS);
     if (ovc_private_dir_ensure(store->auth_dir) != 0) {
         error_code = errno;
+        ovc_transient_retry_end();
         return ovc_cred_store_error_errno(err,
                                           "prepare credential store directory",
                                           store->auth_dir,
@@ -1147,6 +1177,7 @@ static int ovc_cred_store_begin(ovc_cred_store *store,
     }
     if (ovc_private_dir_ensure(store->dir) != 0) {
         error_code = errno;
+        ovc_transient_retry_end();
         return ovc_cred_store_error_errno(err,
                                           "prepare credential store directory",
                                           store->dir,
@@ -1174,10 +1205,27 @@ static int ovc_cred_store_begin(ovc_cred_store *store,
                                    error_code);
         goto fail;
     }
-    /* One transient-retry budget for the whole operation, opened once the lock
-     * is held so the wait it bounds is the one other processes are queued on
-     * and cannot stack per primitive against their lock timeout. */
-    ovc_transient_retry_begin(OVC_CRED_TRANSIENT_RETRY_NS);
+    if (!operation->lock.per_open_file_description) {
+        if (err != NULL) {
+            ovc_cred_error_path_message(
+                err,
+                OVC_CRED_UNAVAILABLE,
+                "credential store lock",
+                store->lock_path,
+                ": ",
+                "open-file-description locks are unavailable; "
+                "process-scoped locks cannot exclude runtime copies");
+        }
+        goto fail;
+    }
+    /* One transient-hold deadline for the whole operation, set once the lock
+     * is held, because the wait it bounds is the one other processes are
+     * queued on. A process queued from this moment gives up after
+     * OVC_CRED_LOCK_TIMEOUT_NS; the operation waits out holds for at most
+     * half of that, so the rest of the operation still fits inside the
+     * queued process's wait and it gets its turn instead of timing out. */
+    ovc_transient_retry_begin(ovc_monotonic_ns() +
+                              OVC_CRED_LOCK_TIMEOUT_NS / 2u);
 
     file = ovc_private_file_open(store->record_path,
                                  OVC_PRIVATE_OPEN_EXISTING);
@@ -1910,7 +1958,8 @@ static int ovc_cred_test_path_exists(const char *path)
     wchar_t *wide;
     DWORD attributes;
 
-    wide = ovc_utf8_to_wide(path);
+    /* Probe credential-store fixtures even when their paths exceed MAX_PATH. */
+    wide = ovc_utf8_path_to_wide(path);
     assert(wide != NULL);
     attributes = GetFileAttributesW(wide);
     free(wide);
@@ -1929,19 +1978,128 @@ static void ovc_cred_test_remove_file(const char *path)
     }
 }
 
+/* ovc_dir_remove takes the extended-length path form on Windows, so this
+ * cleans up credential-store fixtures even when their paths exceed MAX_PATH. */
 static void ovc_cred_test_remove_dir(const char *path)
 {
-#if defined(_WIN32)
-    wchar_t *wide;
-
-    wide = ovc_utf8_to_wide(path);
-    assert(wide != NULL);
-    assert(RemoveDirectoryW(wide));
-    free(wide);
-#else
-    assert(rmdir(path) == 0);
-#endif
+    assert(ovc_dir_remove(path) == 0);
 }
+
+#if defined(_WIN32)
+static void ovc_cred_test_extended_length_paths(void)
+{
+    static const struct {
+        const char *input;
+        const wchar_t *expected;
+    } cases[] = {
+        {"relative\\dir", L"relative\\dir"},
+        {"C:/scratch/../auth", L"\\\\?\\C:\\auth"},
+        {"C:\\auth\\", L"\\\\?\\C:\\auth\\"},
+        {"\\\\server\\share\\auth", L"\\\\?\\UNC\\server\\share\\auth"},
+        {"\\\\?\\C:\\auth", L"\\\\?\\C:\\auth"}
+    };
+    static uint8_t backend[] = {'s', '3'};
+    static uint8_t connection[] = {'p', 'r', 'o', 'd'};
+    static uint8_t field[] = {'t', 'o', 'k', 'e', 'n'};
+    static uint8_t value[] = {0, 1, 2, 0xff};
+    char scratch[OVC_TEMP_DIR_PATH_MAX];
+    char component[51];
+    char child[OVC_CRED_NAMESPACE_MAX * 2 + sizeof(".creds.tmp")];
+    char *directories[5];
+    const char *long_auth_dir;
+    char *store_dir;
+    char *stem;
+    char *record_path;
+    char *temp_path;
+    char *lock_path;
+    ovc_cred_store *store;
+    ovc_cred_record record;
+    ovc_cred_error error;
+    uint8_t *copy;
+    size_t copy_len;
+    size_t index;
+    int found;
+
+    /* The plat suite runs only on POSIX; this suite exercises the Windows
+     * credential-store path that must work beyond MAX_PATH. */
+    for (index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        wchar_t *wide;
+
+        wide = ovc_utf8_path_to_wide(cases[index].input);
+        assert(wide != NULL);
+        assert(wcscmp(wide, cases[index].expected) == 0);
+        free(wide);
+    }
+
+    assert(ovc_temp_dir_create("ovstorage-credential-store-long",
+                               scratch,
+                               sizeof(scratch)) == 0);
+    memset(component, 'a', sizeof(component) - 1);
+    component[sizeof(component) - 1] = '\0';
+    long_auth_dir = scratch;
+    for (index = 0; index < sizeof(directories) / sizeof(directories[0]);
+         ++index) {
+        directories[index] = ovc_path_join(long_auth_dir, component);
+        assert(directories[index] != NULL);
+        long_auth_dir = directories[index];
+    }
+    assert(strlen(long_auth_dir) > 260);
+    store_dir = ovc_path_join(long_auth_dir, "c-credentials");
+    assert(store_dir != NULL);
+    stem = ovc_cred_namespace_file_stem("long-path");
+    assert(stem != NULL);
+    (void)snprintf(child, sizeof(child), "%s.creds", stem);
+    record_path = ovc_path_join(store_dir, child);
+    (void)snprintf(child, sizeof(child), "%s.creds.tmp", stem);
+    temp_path = ovc_path_join(store_dir, child);
+    (void)snprintf(child, sizeof(child), "%s.lock", stem);
+    lock_path = ovc_path_join(store_dir, child);
+    free(stem);
+    assert(record_path != NULL && temp_path != NULL && lock_path != NULL);
+
+    memset(&record, 0, sizeof(record));
+    record.backend_kind = backend;
+    record.backend_kind_len = sizeof(backend);
+    record.connection_id = connection;
+    record.connection_id_len = sizeof(connection);
+    record.field = field;
+    record.field_len = sizeof(field);
+    record.value = value;
+    record.value_len = sizeof(value);
+
+    assert(ovc_cred_store_open(long_auth_dir, "long-path", &store, &error));
+    assert(ovc_cred_store_put(store, &record, &error));
+    assert(error.status == OVC_CRED_OK);
+    copy = NULL;
+    copy_len = 0;
+    found = 0;
+    assert(ovc_cred_store_get(store, &record, &copy, &copy_len, &found, &error));
+    assert(found);
+    assert(copy_len == sizeof(value));
+    assert(memcmp(copy, value, copy_len) == 0);
+    ovc_secure_zero(copy, copy_len);
+    ovc_abi_free(copy);
+    ovc_cred_store_close(store);
+    assert(ovc_cred_test_path_exists(record_path));
+
+    ovc_cred_test_remove_file(record_path);
+    ovc_cred_test_remove_file(lock_path);
+    if (ovc_cred_test_path_exists(temp_path)) {
+        ovc_cred_test_remove_file(temp_path);
+    }
+    ovc_cred_test_remove_dir(store_dir);
+    free(record_path);
+    free(lock_path);
+    free(temp_path);
+    free(store_dir);
+    for (index = sizeof(directories) / sizeof(directories[0]); index > 0;
+         --index) {
+        ovc_cred_test_remove_dir(directories[index - 1]);
+        free(directories[index - 1]);
+    }
+    ovc_cred_test_remove_dir(scratch);
+}
+#endif
 
 static void ovc_cred_test_write_file(const char *path,
                                      const uint8_t *bytes,
@@ -1986,6 +2144,126 @@ static void ovc_cred_test_assert_file_equal(const char *path,
     assert(actual_len == 0 || memcmp(actual, expected, actual_len) == 0);
     ovc_cred_store_bytes_clear(&actual, actual_len);
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+void ovc_lockfile_test_set_ofd_einval(int force);
+void ovc_lockfile_test_get_ofd_fallback(size_t *rejections,
+                                       size_t *fallbacks,
+                                       ovc_file *last_file);
+
+static void ovc_cred_test_assert_ofd_rejection(const ovc_cred_error *error,
+                                              size_t expected_fallbacks)
+{
+    size_t rejections;
+    size_t fallbacks;
+    ovc_file last_file;
+
+    assert(error->status == OVC_CRED_UNAVAILABLE);
+    assert(strstr(error->message, "open-file-description") != NULL);
+    assert(strstr(error->message, "process-scoped") != NULL);
+    ovc_lockfile_test_get_ofd_fallback(&rejections, &fallbacks, &last_file);
+    assert(rejections == expected_fallbacks);
+    assert(fallbacks == expected_fallbacks);
+    assert(last_file != OVC_INVALID_FILE);
+    errno = 0;
+    assert(fcntl(last_file, F_GETFD) == -1);
+    assert(errno == EBADF);
+}
+
+static void ovc_cred_test_reject_process_scoped_locks(void)
+{
+    static uint8_t backend[] = {'s', '3'};
+    static uint8_t connection[] = {'p', 'r', 'o', 'd'};
+    static uint8_t field[] = {'t', 'o', 'k', 'e', 'n'};
+    static uint8_t first_value[] = {1, 2, 3};
+    static uint8_t second_value[] = {4, 5};
+    static uint8_t stale[] = {'s', 't', 'a', 'l', 'e'};
+    char scratch[OVC_TEMP_DIR_PATH_MAX];
+    char *auth_dir;
+    ovc_cred_store *store;
+    ovc_cred_record record;
+    ovc_cred_error error;
+    uint8_t *valid;
+    size_t valid_len;
+    uint8_t *copy;
+    size_t copy_len;
+    int found;
+
+    assert(ovc_temp_dir_create("ovstorage-credential-lock-fallback",
+                               scratch,
+                               sizeof(scratch)) == 0);
+    auth_dir = ovc_path_join(scratch, "auth");
+    assert(auth_dir != NULL);
+    assert(ovc_cred_store_open(auth_dir, "test-app", &store, &error));
+    memset(&record, 0, sizeof(record));
+    record.backend_kind = backend;
+    record.backend_kind_len = sizeof(backend);
+    record.connection_id = connection;
+    record.connection_id_len = sizeof(connection);
+    record.field = field;
+    record.field_len = sizeof(field);
+    record.value = first_value;
+    record.value_len = sizeof(first_value);
+
+    ovc_lockfile_test_set_ofd_einval(1);
+    assert(!ovc_cred_store_put(store, &record, &error));
+    ovc_cred_test_assert_ofd_rejection(&error, 1);
+    assert(!ovc_cred_test_path_exists(store->record_path));
+    assert(!ovc_cred_test_path_exists(store->temp_path));
+
+    ovc_lockfile_test_set_ofd_einval(0);
+    assert(ovc_cred_store_put(store, &record, &error));
+    valid = ovc_cred_test_read_file(store->record_path, &valid_len);
+    ovc_cred_test_write_file(store->temp_path, stale, sizeof(stale));
+    record.value = second_value;
+    record.value_len = sizeof(second_value);
+
+    ovc_lockfile_test_set_ofd_einval(1);
+    copy = (uint8_t *)(uintptr_t)1;
+    copy_len = 99;
+    found = 1;
+    assert(!ovc_cred_store_get(store, &record, &copy, &copy_len, &found,
+                               &error));
+    ovc_cred_test_assert_ofd_rejection(&error, 1);
+    assert(copy == NULL);
+    assert(copy_len == 0);
+    assert(found == 0);
+    ovc_cred_test_assert_file_equal(store->record_path, valid, valid_len);
+    ovc_cred_test_assert_file_equal(store->temp_path, stale, sizeof(stale));
+
+    assert(!ovc_cred_store_put(store, &record, &error));
+    ovc_cred_test_assert_ofd_rejection(&error, 2);
+    ovc_cred_test_assert_file_equal(store->record_path, valid, valid_len);
+    ovc_cred_test_assert_file_equal(store->temp_path, stale, sizeof(stale));
+
+    assert(!ovc_cred_store_delete(store, &record, &error));
+    ovc_cred_test_assert_ofd_rejection(&error, 3);
+    ovc_cred_test_assert_file_equal(store->record_path, valid, valid_len);
+    ovc_cred_test_assert_file_equal(store->temp_path, stale, sizeof(stale));
+
+    ovc_lockfile_test_set_ofd_einval(0);
+    assert(ovc_cred_store_put(store, &record, &error));
+    assert(!ovc_cred_test_path_exists(store->temp_path));
+    assert(ovc_cred_store_get(store, &record, &copy, &copy_len, &found,
+                              &error));
+    assert(found);
+    assert(copy_len == sizeof(second_value));
+    assert(memcmp(copy, second_value, copy_len) == 0);
+    ovc_secure_zero(copy, copy_len);
+    ovc_abi_free(copy);
+    assert(ovc_cred_store_delete(store, &record, &error));
+
+    ovc_cred_store_bytes_clear(&valid, valid_len);
+    ovc_cred_test_remove_file(store->record_path);
+    ovc_cred_test_remove_file(store->temp_path);
+    ovc_cred_test_remove_file(store->lock_path);
+    ovc_cred_test_remove_dir(store->dir);
+    ovc_cred_store_close(store);
+    ovc_cred_test_remove_dir(auth_dir);
+    ovc_cred_test_remove_dir(scratch);
+    free(auth_dir);
+}
+#endif
 
 static void ovc_cred_test_expect_store_rejection(
     ovc_cred_store *store,
@@ -2445,6 +2723,12 @@ int main(void)
     ovc_cred_test_encode_limits();
     ovc_cred_test_namespaces();
     ovc_cred_test_durable_store();
+#if defined(_WIN32)
+    ovc_cred_test_extended_length_paths();
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+    ovc_cred_test_reject_process_scoped_locks();
+#endif
     puts("credential store codec and durable-store tests passed");
     return 0;
 }

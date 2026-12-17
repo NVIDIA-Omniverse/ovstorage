@@ -8,21 +8,23 @@ can `use ovstorage_services_protos::nvidia::omniverse::storage::…`.
 
 ## Where the protos come from
 
-`build.rs` compiles from **two** in-repo canonical roots:
+`build.rs` compiles from **two** vendored roots under
+[`proto/`](proto/README.md), which names their upstream release and
+version:
 
-- `ovstorage-services/apis/storage-api/proto/` — v1alpha protos for
-  capabilities, fileobject, filefolder, metadata, versioning.
-- `ovstorage-services/apis/notifications-api/consumer/protos/` —
-  v1beta consumer proto (`event_consumer.proto`) for
-  `watch_directory`.
+- `proto/storage-api/` — v1alpha protos for capabilities, fileobject,
+  filefolder, metadata, versioning.
+- `proto/notifications-consumer/` — v1beta consumer proto
+  (`event_consumer.proto`) for `watch_directory`.
 
-The `ovstorage-services/` subtree is **vendored source of truth**.
-Do not edit in place; refreshes must come from the upstream service/API source
-of truth and should be reviewed as a separate vendor-sync change.
+The protos are vendored unmodified. Do not edit them in place; a contract
+change goes to the upstream API first and arrives here as a refresh. The full
+API contracts are documented in the
+[Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html).
 
-v1beta storage protos exist canonically alongside v1alpha but are not
-compiled today — the plugin targets v1alpha. Add the v1beta service
-entries to `build.rs` when the plugin gains v1beta support.
+Only the contracts `build.rs` compiles are vendored. The plugin targets the
+Storage API v1alpha services; adding v1beta support means vendoring those
+protos from the upstream release and adding their entries to `build.rs`.
 
 ## Why two `tonic::include_proto!` subtrees
 

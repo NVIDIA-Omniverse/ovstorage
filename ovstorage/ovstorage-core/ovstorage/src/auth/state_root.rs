@@ -11,7 +11,7 @@
 //!
 //! Resolution order:
 //!
-//! 1. `OVSTORAGE_AUTH_DIR`, which always wins.
+//! 1. `OVSTORAGE_AUTH_DIR`, which must be absolute and always wins.
 //! 2. The platform per-user data directory, plus `ovstorage/auth`.
 //! 3. A user-scoped directory under the process temporary directory, when the
 //!    environment names no home.
@@ -22,6 +22,8 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+use ovstorage_plugin::{Error, ErrorCode, Result};
 
 /// The environment [`resolve_state_root`] reads.
 ///
@@ -72,22 +74,44 @@ impl StateRootEnv for ProcessEnv {
 /// the directory and the database are created, so that the directory mode is
 /// set in the same place as the database mode.
 ///
-/// Infallible: every arm of the resolution ends at a path, and the last one
-/// is the process temporary directory. Returning a `Result` here would
-/// document an error that cannot occur and put a `?` on six call sites for
-/// nothing.
-pub fn default_state_root() -> PathBuf {
+/// # Errors
+///
+/// The only failure is [`ErrorCode::InvalidArgument`] for an empty or
+/// non-absolute `OVSTORAGE_AUTH_DIR`. On Windows, `C:dir` and `\dir` are
+/// relative paths too. These overrides are refused rather than resolved
+/// against the working directory so a C embedder and a Rust host agree.
+pub fn default_state_root() -> Result<PathBuf> {
     resolve_state_root(&ProcessEnv)
 }
 
 /// The auth state root for `env`, per the order documented on this module.
-pub fn resolve_state_root(env: &dyn StateRootEnv) -> PathBuf {
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] if `OVSTORAGE_AUTH_DIR` is empty
+/// or not an absolute path.
+pub fn resolve_state_root(env: &dyn StateRootEnv) -> Result<PathBuf> {
     if let Some(value) = env.var("OVSTORAGE_AUTH_DIR") {
-        return PathBuf::from(value);
+        let path = PathBuf::from(value);
+        if path.as_os_str().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "OVSTORAGE_AUTH_DIR must not be empty",
+            ));
+        }
+        if !path.is_absolute() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "OVSTORAGE_AUTH_DIR must be an absolute path, got {path:?}: a relative auth directory is resolved against the working directory, so it moves with wherever the process is started"
+                ),
+            ));
+        }
+        return Ok(path);
     }
     match platform_data_dir(env) {
-        Some(data) => data.join("ovstorage").join("auth"),
-        None => temp_fallback().join("auth"),
+        Some(data) => Ok(data.join("ovstorage").join("auth")),
+        None => Ok(temp_fallback().join("auth")),
     }
 }
 

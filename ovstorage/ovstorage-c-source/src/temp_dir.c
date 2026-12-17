@@ -284,7 +284,7 @@ int ovc_temp_dir_create(const char *prefix, char *out, size_t out_size)
                 errno = ENAMETOOLONG;
                 return -1;
             }
-            wide = ovc_utf8_to_wide(out);
+            wide = ovc_utf8_path_to_wide(out);
             if (wide == NULL) {
                 ovc_win32_owner_only_sd_free(descriptor,
                                              owner_acl,
@@ -292,7 +292,8 @@ int ovc_temp_dir_create(const char *prefix, char *out, size_t out_size)
                 free(root);
                 return -1;
             }
-            if (CreateDirectoryW(wide, &attributes) != 0) {
+            if (ovc_win32_create_directory(
+                    wide, &attributes, ovc_win32_transient_deadline())) {
                 ovc_win32_owner_only_sd_free(descriptor,
                                              owner_acl,
                                              owner_user);
@@ -380,7 +381,8 @@ static void ovc_temp_dir_test_remove(const char *path)
 
     wide = ovc_utf8_to_wide(path);
     assert(wide != NULL);
-    assert(RemoveDirectoryW(wide) != 0);
+    assert(ovc_win32_remove_directory(wide, ovc_win32_transient_deadline_after(
+            OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS)));
     free(wide);
 }
 
@@ -390,7 +392,8 @@ static void ovc_temp_dir_test_remove_file(const char *path)
 
     wide = ovc_utf8_to_wide(path);
     assert(wide != NULL);
-    assert(DeleteFileW(wide) != 0);
+    assert(ovc_win32_delete_file(wide, ovc_win32_transient_deadline_after(
+            OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS)));
     free(wide);
 }
 
@@ -501,7 +504,7 @@ static void ovc_temp_dir_test_names_are_exclusive(void)
         assert(written > 0 && (size_t)written < sizeof(occupied));
         wide = ovc_utf8_to_wide(occupied);
         assert(wide != NULL);
-        assert(CreateDirectoryW(wide, NULL) != 0);
+        assert(ovc_win32_create_directory(wide, NULL, ovc_win32_transient_deadline()));
         free(wide);
 
         assert(ovc_temp_dir_create("exclusive", second, sizeof(second)) == 0);
@@ -557,13 +560,13 @@ static void ovc_temp_dir_test_names_are_exclusive(void)
         assert(file_written > 0 && (size_t)file_written < sizeof(file_occupied));
         file_wide = ovc_utf8_to_wide(file_occupied);
         assert(file_wide != NULL);
-        occupier = CreateFileW(file_wide,
-                               GENERIC_WRITE,
-                               0,
-                               NULL,
-                               CREATE_NEW,
-                               FILE_ATTRIBUTE_NORMAL,
-                               NULL);
+        occupier = ovc_win32_create_file(file_wide,
+                                         GENERIC_WRITE,
+                                         0,
+                                         NULL,
+                                         CREATE_NEW,
+                                         FILE_ATTRIBUTE_NORMAL,
+                                         ovc_win32_transient_deadline());
         free(file_wide);
         assert(occupier != INVALID_HANDLE_VALUE);
         (void)CloseHandle(occupier);
@@ -866,7 +869,7 @@ static void ovc_temp_dir_test_private_directory_primitive(void)
     assert(wide != NULL);
     /* A NULL descriptor selects TokenOwner. The explicit Everyone DACL is
      * the permissive precondition the hardening call must replace. */
-    assert(CreateDirectoryW(wide, NULL) != 0);
+    assert(ovc_win32_create_directory(wide, NULL, ovc_win32_transient_deadline()));
     free(wide);
     ovc_temp_dir_test_make_permissive_acl(existing);
     assert(ovc_private_dir_ensure(existing) == 0);
@@ -899,13 +902,13 @@ static void ovc_temp_dir_test_private_directory_primitive(void)
     assert(file_path != NULL);
     wide = ovc_utf8_to_wide(file_path);
     assert(wide != NULL);
-    file = CreateFileW(wide,
-                       GENERIC_WRITE,
-                       0,
-                       NULL,
-                       CREATE_NEW,
-                       FILE_ATTRIBUTE_NORMAL,
-                       NULL);
+    file = ovc_win32_create_file(wide,
+                                 GENERIC_WRITE,
+                                 0,
+                                 NULL,
+                                 CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 ovc_win32_transient_deadline());
     free(wide);
     assert(file != INVALID_HANDLE_VALUE);
     assert(CloseHandle(file) != 0);
@@ -965,14 +968,14 @@ static void ovc_temp_dir_test_private_file_primitive(void)
     assert(default_owner_path != NULL);
     wide_default_owner_path = ovc_utf8_to_wide(default_owner_path);
     assert(wide_default_owner_path != NULL);
-    native_file = CreateFileW(wide_default_owner_path,
-                              GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                  FILE_SHARE_DELETE,
-                              NULL,
-                              CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL,
-                              NULL);
+    native_file = ovc_win32_create_file(wide_default_owner_path,
+                                        GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                            FILE_SHARE_DELETE,
+                                        NULL,
+                                        CREATE_NEW,
+                                        FILE_ATTRIBUTE_NORMAL,
+                                        ovc_win32_transient_deadline());
     free(wide_default_owner_path);
     assert(native_file != INVALID_HANDLE_VALUE);
     assert(CloseHandle(native_file) != 0);
@@ -1029,12 +1032,12 @@ static void ovc_temp_dir_test_release_after(void *argument)
     assert(CloseHandle(hold->handle) != 0);
 }
 
-/* A handle on the destination without FILE_SHARE_DELETE, which is what an
- * antivirus scanner or the indexer holds for a moment, makes MoveFileExW fail
- * with ERROR_ACCESS_DENIED and DeleteFileW with ERROR_SHARING_VIOLATION. The
- * replace and unlink primitives must outlive a short hold rather than report
- * it: a helper thread lets go after 300 ms and both calls must still succeed,
- * where a single attempt would have failed at once. */
+/* A handle on the destination without FILE_SHARE_DELETE refuses every open
+ * for DELETE access, so neither a POSIX-semantics rename onto it nor a delete
+ * of it can proceed while it is open. Inside an operation's scope the replace
+ * and unlink primitives must outlive a short hold rather than report it: a
+ * helper thread lets go after 300 ms and both calls must still succeed, where
+ * a single attempt would have failed at once. */
 static void ovc_temp_dir_test_replace_outlives_a_transient_hold(void)
 {
     static const unsigned char source_bytes[] = { 1, 2, 3, 4, 5 };
@@ -1078,7 +1081,8 @@ static void ovc_temp_dir_test_replace_outlives_a_transient_hold(void)
     hold.hold_ns = UINT64_C(300000000);
     assert(ovc_thread_create(&thread, ovc_temp_dir_test_release_after, &hold) ==
            0);
-    assert(ovc_file_rename_replace(source, target) == 0);
+    OVC_TEST_WAITING_OUT_HOLDS(
+        assert(ovc_file_rename_replace(source, target) == 0));
     assert(ovc_thread_join(&thread) == 0);
     assert(GetFileAttributesW(wide_source) == INVALID_FILE_ATTRIBUTES);
     file = ovc_private_file_open(target, OVC_PRIVATE_OPEN_EXISTING);
@@ -1097,7 +1101,7 @@ static void ovc_temp_dir_test_replace_outlives_a_transient_hold(void)
     assert(hold.handle != INVALID_HANDLE_VALUE);
     assert(ovc_thread_create(&thread, ovc_temp_dir_test_release_after, &hold) ==
            0);
-    assert(ovc_file_unlink(target) == 0);
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_file_unlink(target) == 0));
     assert(ovc_thread_join(&thread) == 0);
     assert(GetFileAttributesW(wide_target) == INVALID_FILE_ATTRIBUTES);
 
@@ -1109,13 +1113,12 @@ static void ovc_temp_dir_test_replace_outlives_a_transient_hold(void)
 
 /* The open of the record is on every store operation, `secret_get` included,
  * and asks for GENERIC_WRITE, so it needs FILE_SHARE_WRITE from any other
- * holder: a stricter ask than the delete sharing MoveFileExW needs, and one a
- * read-only scanner handle does not grant. Then the conditional case: a holder
- * that did grant delete sharing lets DeleteFileW succeed at once but leaves the
- * name delete-pending until it closes, and CREATE_NEW on that name reports
- * ERROR_ACCESS_DENIED. Both opens must outlive a 300 ms hold. (Where the
- * platform removes the name immediately, the second leg simply succeeds
- * without needing the retry, which the assertions accept.) */
+ * holder: a stricter ask than the delete sharing a rename needs, and one a
+ * read-only scanner handle does not grant. That open must outlive a 300 ms
+ * hold. Then a holder that did grant delete sharing, which is how a scanner
+ * holds a file: the POSIX-semantics unlink removes the name while the holder
+ * still has the file open, so CREATE_NEW on the same name succeeds at once,
+ * with the holder still open, rather than meeting a delete-pending name. */
 static void ovc_temp_dir_test_open_outlives_a_transient_hold(void)
 {
     static const unsigned char bytes[] = { 7, 7, 7 };
@@ -1147,7 +1150,8 @@ static void ovc_temp_dir_test_open_outlives_a_transient_hold(void)
     hold.hold_ns = UINT64_C(300000000);
     assert(ovc_thread_create(&thread, ovc_temp_dir_test_release_after, &hold) ==
            0);
-    file = ovc_private_file_open(path, OVC_PRIVATE_OPEN_EXISTING);
+    OVC_TEST_WAITING_OUT_HOLDS(
+        file = ovc_private_file_open(path, OVC_PRIVATE_OPEN_EXISTING));
     assert(file != OVC_INVALID_FILE);
     assert(ovc_thread_join(&thread) == 0);
     assert(ovc_file_size(file, &size) == 0);
@@ -1162,12 +1166,14 @@ static void ovc_temp_dir_test_open_outlives_a_transient_hold(void)
                               FILE_ATTRIBUTE_NORMAL,
                               NULL);
     assert(hold.handle != INVALID_HANDLE_VALUE);
-    assert(ovc_thread_create(&thread, ovc_temp_dir_test_release_after, &hold) ==
-           0);
     assert(ovc_file_unlink(path) == 0);
+    /* Gone, not delete-pending: a pending name answers ERROR_ACCESS_DENIED
+     * here, an absent one ERROR_FILE_NOT_FOUND. */
+    assert(GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES &&
+           GetLastError() == ERROR_FILE_NOT_FOUND);
     file = ovc_private_file_open(path, OVC_PRIVATE_OPEN_CREATE_NEW);
     assert(file != OVC_INVALID_FILE);
-    assert(ovc_thread_join(&thread) == 0);
+    assert(CloseHandle(hold.handle) != 0);
     assert(ovc_file_size(file, &size) == 0);
     assert(size == 0);
     assert(ovc_file_close(file) == 0);
@@ -1177,12 +1183,11 @@ static void ovc_temp_dir_test_open_outlives_a_transient_hold(void)
     free(path);
 }
 
-/* The retry budget is the operation's, not the primitive's. Inside a scope
- * every primitive answers to one deadline, so a hold that outlasts it costs
- * one budget in total: the first primitive retries until the scope's deadline
- * and the next reports at once, instead of each waiting its own two seconds
- * inside the lock other processes are queued on. Outside the scope the
- * primitives are whole again. */
+/* The deadline is the operation's, not the primitive's. Inside a scope every
+ * primitive answers to one deadline, so a hold that outlasts it costs the
+ * operation that deadline in total: the first primitive retries until it and
+ * the next reports at once, instead of each waiting again inside the lock
+ * other processes are queued on. */
 static void ovc_temp_dir_test_transient_budget_is_shared_by_an_operation(void)
 {
     static const unsigned char bytes[] = { 4, 2 };
@@ -1222,12 +1227,12 @@ static void ovc_temp_dir_test_transient_budget_is_shared_by_an_operation(void)
     assert(ovc_thread_create(&thread, ovc_temp_dir_test_release_after, &hold) ==
            0);
 
-    ovc_transient_retry_begin(UINT64_C(200000000));
+    ovc_transient_retry_begin(ovc_monotonic_ns() + UINT64_C(200000000));
     started = ovc_monotonic_ns();
     assert(ovc_file_rename_replace(source, target) != 0);
     assert(errno == EACCES);
     elapsed = ovc_monotonic_ns() - started;
-    /* It retried to the scope's deadline, and not to a fresh 2 s of its own. */
+    /* It retried to the scope's deadline and no further. */
     assert(elapsed >= UINT64_C(150000000));
     assert(elapsed < UINT64_C(1000000000));
     started = ovc_monotonic_ns();
@@ -1359,6 +1364,7 @@ static void ovc_temp_dir_test_relative_root_is_made_absolute(void)
     char created[OVC_TEMP_DIR_PATH_MAX];
     char relative[64];
     char *root;
+    char *working;
 
     /* Work inside the scratch root so the relative name resolves somewhere
      * writable and the suite leaves nothing behind. */
@@ -1366,13 +1372,18 @@ static void ovc_temp_dir_test_relative_root_is_made_absolute(void)
     assert(snprintf(relative, sizeof(relative), "relative-root") > 0);
     assert(mkdir(relative, 0700) == 0);
     ovc_temp_dir_test_set(relative);
+    /* The resolution starts from getcwd, which reports the scratch root with
+     * symlinks resolved (Darwin's /var is /private/var). */
+    working = getcwd(NULL, 0);
+    assert(working != NULL);
 
     root = ovc_temp_root_dup();
     assert(root != NULL);
     assert(ovc_path_is_absolute(root));
-    assert(strncmp(root, g_scratch, strlen(g_scratch)) == 0);
+    assert(strncmp(root, working, strlen(working)) == 0);
     assert(strstr(root, "relative-root") != NULL);
     free(root);
+    free(working);
 
     assert(ovc_temp_dir_create("relative", created, sizeof(created)) == 0);
     assert(ovc_path_is_absolute(created));

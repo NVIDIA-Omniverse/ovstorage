@@ -103,6 +103,16 @@ async def test_every_per_code_exception_is_parented_by_its_bucket() -> None:
         assert issubclass(base, ovstorage.Error)
 
 
+async def test_read_cap_exceeded_is_invalid_and_not_resource_exhausted() -> None:
+    assert issubclass(ovstorage.ReadCapExceededError, ovstorage.InvalidBucketError)
+    assert issubclass(ovstorage.ReadCapExceededError, ovstorage.Error)
+    assert not issubclass(
+        ovstorage.ReadCapExceededError, ovstorage.ResourceExhaustedBucketError
+    )
+    assert not issubclass(ovstorage.ReadCapExceededError, ovstorage.TransientBucketError)
+    assert dict(_native._error_bucket_pairs())["ReadCapExceeded"] == "invalid"
+
+
 async def test_raised_not_found_matches_bucket_base(tmp_path: pathlib.Path) -> None:
     stack = await _build_file_stack(tmp_path)
     # Backward compatibility: still an `ovstorage.Error`, still the per-code

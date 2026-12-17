@@ -493,8 +493,8 @@ impl fo::file_object_service_server::FileObjectService for SourceErrorService {
 /// The OmniverseStorageService also doesn't validate received bytes
 /// against `WriteParameters.data_object_size`, so a truncated upload
 /// can finalize server-side. Closing that gap requires server-side
-/// changes (see `ovstorage-services` filesystem_example/fileobject.py)
-/// and is out of scope for this client-side fix.
+/// changes (the Storage API reference service's `fileobject.py`) and is
+/// out of scope for this client-side fix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_stream_surfaces_source_error() {
     let chunks_received = Arc::new(AtomicUsize::new(0));

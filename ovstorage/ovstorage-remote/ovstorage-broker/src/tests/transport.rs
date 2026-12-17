@@ -6,11 +6,42 @@ use super::*;
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn broker_unix_socket_round_trips_with_peer_cred() {
+    // A short random name usually fits even under Darwin's per-user temp
+    // directory. Use /tmp only if the configured temp path exceeds sun_path.
+    let socket_dir = tempfile::Builder::new()
+        .prefix("ovs")
+        .tempdir()
+        .and_then(|dir| {
+            if std::os::unix::net::SocketAddr::from_pathname(dir.path().join("broker.sock")).is_ok()
+            {
+                Ok(dir)
+            } else {
+                tempfile::Builder::new().prefix("ovs").tempdir_in("/tmp")
+            }
+        });
+    let socket_dir = match socket_dir {
+        Ok(dir) => dir,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            eprintln!(
+                "skipping broker_unix_socket_round_trips_with_peer_cred: \
+                 cannot create the socket directory: {error}"
+            );
+            return;
+        }
+        Err(error) => panic!("create unix-socket directory: {error}"),
+    };
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
     let prefix = address_for_path(&root);
     let broker = Arc::new(Broker::new(file_broker_stack(&root).await));
-    let socket_path = root.join("broker.sock");
+    let socket_path = socket_dir.path().join("broker.sock");
     let mut listener = test_listener_config();
     listener.bind = socket_path.to_string_lossy().into_owned();
     // Some sandboxes deny bind(AF_UNIX); treat PermissionDenied as skip.

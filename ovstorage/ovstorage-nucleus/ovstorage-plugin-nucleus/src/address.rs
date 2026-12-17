@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use ovstorage_plugin::{Error, ErrorCode, Result, Url, address};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 pub(crate) const NUCLEUS_KIND: &str = "nucleus";
 pub(crate) const NUCLEUS_SCHEME: &str = "omniverse";
@@ -14,7 +15,7 @@ pub(crate) struct NucleusTarget {
     pub checkpoint: Option<u64>,
 }
 
-pub(crate) fn parse_nucleus_address(addr: &Url) -> Result<NucleusTarget> {
+pub(crate) fn server_from_authority(addr: &Url) -> Result<String> {
     if addr.scheme() != NUCLEUS_SCHEME {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
@@ -33,11 +34,14 @@ pub(crate) fn parse_nucleus_address(addr: &Url) -> Result<NucleusTarget> {
             "Nucleus address is missing a server",
         ));
     }
-    let server = match addr.port() {
+    Ok(match addr.port() {
         Some(port) => format!("{}:{}", host.to_ascii_lowercase(), port),
         None => host.to_ascii_lowercase(),
-    };
+    })
+}
 
+pub(crate) fn parse_nucleus_address(addr: &Url) -> Result<NucleusTarget> {
+    let server = server_from_authority(addr)?;
     // omni1 expects the literal (percent-decoded) path, with the leading '/'.
     let raw_path = addr.path();
     if raw_path.is_empty() {
@@ -65,6 +69,37 @@ pub(crate) fn parse_nucleus_address(addr: &Url) -> Result<NucleusTarget> {
     })
 }
 
+/// Percent-encode set for a branch emitted into a URL query component.
+///
+/// RFC 3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`) are left as-is;
+/// every other byte — including the separators `% & # + /` — is
+/// percent-encoded. UTF-8 is preserved byte-for-byte by
+/// [`utf8_percent_encode`].
+const BRANCH_ENCODE_SET: AsciiSet = NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Encode a branch selector as `branch&checkpoint` (default branch: `&checkpoint`),
+/// ready for [`Url::set_query`]. The branch text is percent-encoded exactly
+/// once; the checkpoint id is plain digits.
+pub(crate) fn checkpoint_selector(branch: Option<&str>, checkpoint: u64) -> String {
+    match branch {
+        Some(branch) => {
+            let encoded = utf8_percent_encode(branch, &BRANCH_ENCODE_SET).collect::<String>();
+            format!("{encoded}&{checkpoint}")
+        }
+        None => format!("&{checkpoint}"),
+    }
+}
+
+/// Parse a checkpoint selector's query into `(branch, checkpoint)`.
+///
+/// `branch` is percent-decoded exactly once (no form-decoding of literal `+`)
+/// and must be valid UTF-8 (`InvalidArgument` otherwise). The reserved spellings
+/// `?&N`, `?checkpoint=N` and `?N` carry no branch; `?branch&N` carries the
+/// (possibly empty) branch text.
 fn parse_checkpoint_selector(query: &str) -> Result<(Option<String>, Option<u64>)> {
     if query.is_empty() {
         return Ok((None, None));
@@ -92,14 +127,21 @@ fn parse_checkpoint_selector(query: &str) -> Result<(Option<String>, Option<u64>
             "Nucleus checkpoint selector has too many components",
         ));
     }
-    Ok((
-        if branch.is_empty() {
-            None
-        } else {
-            Some(branch.to_string())
-        },
-        Some(parse_checkpoint_id(checkpoint)?),
-    ))
+    let branch = if branch.is_empty() {
+        None
+    } else {
+        // Percent-decode the branch exactly once. `+` is literal, not a space
+        // (no form-decoding). Refuse bytes that are not valid UTF-8 after
+        // decoding so the semantic text is preserved on the wire.
+        let decoded = percent_decode_str(branch).decode_utf8().map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                "Nucleus branch is not valid UTF-8",
+            )
+        })?;
+        Some(decoded.to_string())
+    };
+    Ok((branch, Some(parse_checkpoint_id(checkpoint)?)))
 }
 
 fn parse_checkpoint_id(value: &str) -> Result<u64> {
@@ -178,5 +220,80 @@ mod tests {
             (named.branch, named.checkpoint),
             (Some("main".to_string()), Some(12))
         );
+    }
+
+    /// Round-trip every branch spelling through canonical `address::parse`
+    /// plus both selector functions (`checkpoint_selector` emission and
+    /// `parse_checkpoint_selector` parsing) without changing the branch text.
+    #[test]
+    fn branch_names_round_trip_through_selector_functions() {
+        for branch in [
+            "Alice",
+            "fix%41",
+            "100%",
+            "a&b",
+            "a+b",
+            "x/y",
+            "checkpoint=x",
+            "a'b@c",
+            "é",
+            "%41lice",
+        ] {
+            let encoded = checkpoint_selector(Some(branch), 7);
+            let target = parse_nucleus_address(
+                &address::parse(&format!("omniverse://server/p?{encoded}")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                (target.branch.as_deref(), target.checkpoint),
+                (Some(branch), Some(7)),
+                "branch {branch:?} did not round-trip from selector {encoded:?}",
+            );
+        }
+    }
+
+    /// `?%41lice&7` selects the literal branch `Alice` (percent-decoded once).
+    #[test]
+    fn percent_encoded_branch_decodes_once() {
+        let target =
+            parse_nucleus_address(&address::parse("omniverse://server/p?%41lice&7").unwrap())
+                .unwrap();
+        assert_eq!(
+            (target.branch.as_deref(), target.checkpoint),
+            (Some("Alice"), Some(7))
+        );
+    }
+
+    /// `%2541lice` is the literal branch `%41lice`, not `Alice` (single
+    /// decode only).
+    #[test]
+    fn double_percent_is_literal_percent() {
+        let target =
+            parse_nucleus_address(&address::parse("omniverse://server/p?%2541lice&7").unwrap())
+                .unwrap();
+        assert_eq!(
+            (target.branch.as_deref(), target.checkpoint),
+            (Some("%41lice"), Some(7))
+        );
+    }
+
+    /// `a+b` stays `a+b`: `+` is literal, never form-decoded to a space.
+    #[test]
+    fn plus_is_literal_not_a_space() {
+        let target =
+            parse_nucleus_address(&address::parse("omniverse://server/p?a%2Bb&7").unwrap())
+                .unwrap();
+        assert_eq!(
+            (target.branch.as_deref(), target.checkpoint),
+            (Some("a+b"), Some(7))
+        );
+    }
+
+    /// Non-UTF-8 percent bytes are refused.
+    #[test]
+    fn invalid_utf8_branch_is_rejected() {
+        let error = parse_nucleus_address(&address::parse("omniverse://server/p?%C3&7").unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), ovstorage_plugin::ErrorCode::InvalidArgument);
     }
 }

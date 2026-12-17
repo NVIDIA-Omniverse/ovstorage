@@ -1,0 +1,47 @@
+# ovstorage
+
+> ovstorage is one storage API for local files, HTTP, S3, Azure Blob Storage, Google Cloud Storage, Hugging Face Hub and Omniverse Nucleus. An application passes an object address such as `s3://bucket/key`, and the stack declared in its configuration routes the call to the matching backend plugin, so changing storage does not change application code. It can be used from Python (`pip install ovstorage`), Rust, C and C++, a CLI and an MCP server, and runs outside Omniverse Kit. The same repository contains the ovstorage USD resolver, an OpenUSD `ArResolver` plugin that opens and saves remote USD stages through ordinary OpenUSD calls while local paths keep using OpenUSD's default resolver.
+
+ovstorage is preview software: its public C++ headers may change before 1.0. The links below go to pages of the documentation site.
+
+## Install and quick start
+
+- [Getting started](getting-started.md): install the `ovstorage` Python package from PyPI and build the USD resolver from source.
+- [Python guide](../ovstorage/docs/public/library-python/README.md): install the wheel, compose a `Stack`, and read, write and list objects through one async API.
+- [Read remote objects](../ovstorage/docs/public/tasks/read-remote-objects.md): a runnable Python example that reads through one stack from more than one backend.
+- [Rust guide](../ovstorage/docs/public/library-rust/README.md): use the storage API from Rust.
+- [C++ guide](../ovstorage/docs/public/library-cpp/README.md): use the storage API from C++.
+- [Build ovstorage and the USD resolver](building.md): build the storage library, its plugins and the resolver together from source.
+
+## Storage schemes and plugins
+
+- [Configuration](../ovstorage/docs/public/configuration.md): declare the stack, its layers and its connections in `ovstorage.toml`.
+- [Storage plugin guide](../ovstorage/docs/public/plugin-storage/README.md): how backend plugins work, and the list of first-party backends.
+- [S3](../ovstorage/docs/public/plugin-storage/plugin-s3.md): `s3://` addresses on AWS S3 and S3-compatible object stores.
+- [Azure Blob Storage](../ovstorage/docs/public/plugin-storage/plugin-azure.md): `azure://` addresses, including Azure Data Lake Storage Gen2.
+- [Google Cloud Storage](../ovstorage/docs/public/plugin-storage/plugin-gcs.md): `gs://` addresses.
+- [Hugging Face Hub](../ovstorage/docs/public/plugin-storage/plugin-huggingface.md): `hf://` addresses on Hub repositories and Storage Buckets.
+- [HTTP](../ovstorage/docs/public/plugin-storage/plugin-http.md): read-only `http://` and `https://` URLs.
+- [Local files](../ovstorage/docs/public/plugin-storage/plugin-file.md): `file://` addresses through the built-in `file` backend.
+- [Omniverse Nucleus](../ovstorage/docs/public/plugin-storage/plugin-nucleus.md): `omniverse://` addresses.
+- [Plugin development](../ovstorage/docs/public/plugin-development/README.md): write a storage plugin against the C ABI.
+
+## USD resolver
+
+- [How USD content flows](usd-data-flow.md): a USD request from `UsdStage::Open` through the resolver and the ovstorage stack to storage, and how saves reach storage.
+- [Open a USD stage from remote storage](../ovstorage/docs/public/tasks/open-usd-stage-remote.md): open a stage on S3 or Hugging Face from Python.
+- [Resolver overview](../ovstorage-usd-resolver/docs/README.md): the resolver's guides and references.
+- [Build the resolver](../ovstorage-usd-resolver/docs/building.md): build the resolver for the OpenUSD SDK of your host.
+- [Resolver configuration](../ovstorage-usd-resolver/docs/configuration.md): how a host configures the resolver and its ovstorage stack.
+
+## MCP
+
+- [Run the MCP server](../ovstorage/docs/public/tasks/use-mcp-server.md): give an AI agent storage tools over MCP with `ovstorage-mcp`.
+- [MCP tools](../ovstorage/docs/public/agent/mcp-tools.md): every tool, with its parameters and results.
+- [Agent result envelope](../ovstorage/docs/public/agent/envelope.md): the JSON envelope every tool returns.
+
+## Optional
+
+- [Platform support](../ovstorage/docs/public/platform-support.md): supported platforms and release artifacts.
+- [Resolver compatibility matrix](../ovstorage-usd-resolver/docs/compatibility-matrix.md): the OpenUSD SDKs the resolver is qualified against.
+- [Glossary](../ovstorage/docs/public/GLOSSARY.md): ovstorage terms.

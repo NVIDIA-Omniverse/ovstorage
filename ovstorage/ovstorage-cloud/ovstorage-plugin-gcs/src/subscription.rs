@@ -8,14 +8,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
+use ovstorage_plugin::redirect_chain::{FollowOptions, send_following_redirects};
 use ovstorage_plugin::subscription::{
     AckHandle, AckingStream, Clock, CoalesceKey, DeliveryId, Pending, PendingDecrement,
     SystemClock, UpstreamFactory,
 };
 use ovstorage_plugin::{
     BackendChangeEvent, BackendChangeStream, CancellationToken, ChangeKind, Error, ErrorCode,
-    ErrorContext, ResolvedTarget, Result, Url, WatchDirectoryCursor, WatchDirectoryOptions,
-    address,
+    ErrorContext, ResolvedTarget, Result, Url, WatchDirectoryOptions, address,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -148,7 +148,6 @@ pub async fn watch_directory(
                 let root_opts = WatchDirectoryOptions {
                     recursive: true,
                     include_metadata_changes: true,
-                    since: None,
                     poll_interval: cadence,
                 };
                 let pending = Arc::new(PubsubPending::new());
@@ -371,10 +370,7 @@ async fn producer(ctx: ProducerContext) {
 }
 
 fn lapsed_event() -> BackendChangeEvent {
-    BackendChangeEvent::Lapsed {
-        since: None,
-        cursor: WatchDirectoryCursor::default(),
-    }
+    BackendChangeEvent::Lapsed { since: None }
 }
 
 fn is_retryable_pull_error(code: ErrorCode) -> bool {
@@ -1074,6 +1070,12 @@ fn invalid_argument_before_deadline(body: &str) -> Error {
     )
 }
 
+/// A Pub/Sub request's redirect chain shares the client's one timeout.
+const PUBSUB_FOLLOW: FollowOptions = FollowOptions {
+    client_timeout: Some(crate::HTTP_TIMEOUT),
+    body_stays_on_origin: false,
+};
+
 /// Deliberately records NO connection-promotion evidence, unlike the storage
 /// chokepoint `crate::send`, and for the same reasons its s3 counterpart skips
 /// the SQS client.
@@ -1097,17 +1099,19 @@ async fn send_with_cancel(
         Some(cancel) => {
             tokio::select! {
                 _ = cancel.cancelled() => Err(Error::new(ErrorCode::Cancelled, "cancelled by host")),
-                response = request.send() => response.map_err(|err| {
+                response = send_following_redirects(request, PUBSUB_FOLLOW, |_| ()) => response.map_err(|err| {
                     Error::new(ErrorCode::Transient, format!("Pub/Sub HTTP transport error: {err}"))
                 }),
             }
         }
-        None => request.send().await.map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("Pub/Sub HTTP transport error: {err}"),
-            )
-        }),
+        None => send_following_redirects(request, PUBSUB_FOLLOW, |_| ())
+            .await
+            .map_err(|err| {
+                Error::new(
+                    ErrorCode::Transient,
+                    format!("Pub/Sub HTTP transport error: {err}"),
+                )
+            }),
     }
 }
 
@@ -1186,7 +1190,7 @@ fn map_pubsub_status(status: StatusCode, body: &str) -> Error {
         408 | 504 => ErrorCode::DeadlineExceeded,
         429 | 503 => ErrorCode::ResourceExhausted,
         500..=599 => ErrorCode::Transient,
-        _ => ErrorCode::Transient,
+        status => ovstorage_plugin::http_status_error_code(status),
     };
     Error::new(code, format!("Pub/Sub returned HTTP {status}: {detail}"))
 }
@@ -1280,7 +1284,6 @@ fn classify_message(
         size: payload.size,
         mtime: payload.mtime,
         at: attrs.event_time,
-        cursor: WatchDirectoryCursor::default(),
     }])
 }
 
@@ -1820,6 +1823,18 @@ mod tests {
         let err = map_pubsub_status(StatusCode::FORBIDDEN, &body);
 
         assert_eq!(err.code(), ErrorCode::AuthRequired);
+    }
+
+    #[test]
+    fn pubsub_unknown_4xx_is_invalid_argument_and_unknown_non_4xx_is_transient() {
+        assert_eq!(
+            map_pubsub_status(StatusCode::IM_A_TEAPOT, "").code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            map_pubsub_status(StatusCode::FOUND, "").code(),
+            ErrorCode::Transient
+        );
     }
 
     #[test]
@@ -2573,8 +2588,8 @@ mod tests {
             ack_responses: Vec<(u16, &str)>,
             fallback: (u16, &str),
         ) -> Self {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
-            listener.set_nonblocking(true).expect("nonblocking");
+            let listener =
+                ovstorage_plugin_test::PollingListener::bind_loopback().expect("bind ephemeral");
             let addr = listener.local_addr().unwrap();
             let shared = Arc::new(MockShared {
                 pull_bodies: std::sync::Mutex::new(pull_bodies.into()),
@@ -2663,21 +2678,13 @@ mod tests {
         }
     }
 
-    fn mock_accept_loop(listener: std::net::TcpListener, shared: Arc<MockShared>) {
-        loop {
-            if shared.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let shared = shared.clone();
-                    std::thread::spawn(move || mock_handle_conn(stream, shared));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return,
-            }
+    fn mock_accept_loop(listener: ovstorage_plugin_test::PollingListener, shared: Arc<MockShared>) {
+        while let Some((stream, _)) = listener
+            .accept_while(|| !shared.shutdown.load(std::sync::atomic::Ordering::SeqCst))
+            .expect("Pub/Sub mock accept")
+        {
+            let shared = shared.clone();
+            std::thread::spawn(move || mock_handle_conn(stream, shared));
         }
     }
 
@@ -2732,16 +2739,10 @@ mod tests {
     /// whitespace-separated token of the request line) and its body. The body is
     /// consumed (per `Content-Length`) so the socket is left in a clean state.
     fn mock_read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
-        use std::io::Read as _;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
         let mut bytes = Vec::new();
-        let mut buf = [0u8; 4096];
         let header_end = loop {
-            let n = stream.read(&mut buf).ok()?;
-            if n == 0 {
-                return None;
-            }
-            bytes.extend_from_slice(&buf[..n]);
+            mock_read_more(stream, &mut bytes, deadline)?;
             if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
             }
@@ -2764,15 +2765,50 @@ mod tests {
             .unwrap_or(0);
         let body_start = header_end + 4;
         while bytes.len() < body_start + content_length {
-            let n = stream.read(&mut buf).ok()?;
-            if n == 0 {
-                return None;
-            }
-            bytes.extend_from_slice(&buf[..n]);
+            mock_read_more(stream, &mut bytes, deadline)?;
         }
         let body =
             String::from_utf8_lossy(&bytes[body_start..body_start + content_length]).to_string();
         Some((path, body))
+    }
+
+    /// Append one read's worth of bytes to `bytes`, or return `None` once the
+    /// peer has closed or `deadline` has passed. A `WouldBlock`, `Interrupted`
+    /// or `TimedOut` is retried rather than taken as the end of the request,
+    /// and the deadline, not the error kind, ends a stalled or trickling
+    /// client: a read asked for after the deadline is refused without
+    /// touching the socket, and each read is given the time left, with a
+    /// floor of one millisecond because the standard library refuses a zero
+    /// timeout (Unix reports an expired read timeout as `WouldBlock`, Windows
+    /// as `TimedOut`). A client that feeds a byte just before every timeout
+    /// therefore still ends with the request's budget. Any other error ends
+    /// the request.
+    fn mock_read_more(
+        stream: &mut std::net::TcpStream,
+        bytes: &mut Vec<u8>,
+        deadline: Instant,
+    ) -> Option<()> {
+        use std::io::{ErrorKind, Read as _};
+        let mut buf = [0u8; 4096];
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            stream
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .ok()?;
+            match stream.read(&mut buf) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    return Some(());
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     fn mock_write_response(stream: &mut std::net::TcpStream, status: u16, body: &str) {
@@ -3415,13 +3451,12 @@ mod tests {
             opts: WatchDirectoryOptions {
                 recursive: true,
                 include_metadata_changes: true,
-                since: None,
                 poll_interval: Duration::from_millis(50),
             },
             pull_max: 10,
             cadence: Duration::from_millis(50),
             watch_config: config,
-            pending,
+            pending: pending.clone(),
             clock,
         }));
 
@@ -3438,12 +3473,19 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
 
-            // With the pump's terminal send parked behind the full event
-            // channel, flood the ack channel FAR past capacity. Only a pump that
-            // drains `ack_rx` CONCURRENTLY with its parked terminal send keeps
-            // this writable; a non-draining terminal path deadlocks here.
-            let flood_id = pending_zero_flood_id();
-            for _ in 0..(ACK_CHANNEL_CAPACITY * 2) {
+            // Flood past capacity with registered deliveries: the provider
+            // response may still be in flight when the mock counts the request,
+            // so the pump can decrement these before entering terminal draining.
+            // Once the terminal send parks behind the full event channel, only
+            // concurrent ack draining keeps this writable.
+            for i in 0..(ACK_CHANNEL_CAPACITY * 2) {
+                let flood_id = pending.insert(
+                    PubsubHandle {
+                        ack_id: format!("ack-tail-{i}"),
+                    },
+                    1,
+                    Instant::now() + Duration::from_secs(30),
+                );
                 ack_tx
                     .send(PumpRequest::Ack(flood_id))
                     .await
@@ -3529,7 +3571,6 @@ mod tests {
             opts: WatchDirectoryOptions {
                 recursive: true,
                 include_metadata_changes: true,
-                since: None,
                 poll_interval: Duration::from_millis(50),
             },
             pull_max: 10,
@@ -3633,7 +3674,6 @@ mod tests {
             opts: WatchDirectoryOptions {
                 recursive: true,
                 include_metadata_changes: true,
-                since: None,
                 poll_interval: Duration::from_millis(50),
             },
             pull_max: 10,
@@ -3698,20 +3738,6 @@ mod tests {
         );
 
         cancel.cancel();
-    }
-
-    // A throwaway `DeliveryId` for saturating the ack channel: the pump's
-    // `publish_terminal_then_drain` discards ack requests WITHOUT decrementing,
-    // so this id needs no matching pending entry to consume.
-    fn pending_zero_flood_id() -> DeliveryId {
-        let pending: PubsubPending = Pending::new();
-        pending.insert(
-            PubsubHandle {
-                ack_id: "flood".into(),
-            },
-            1,
-            Instant::now(),
-        )
     }
 
     #[test]

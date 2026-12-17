@@ -66,17 +66,19 @@ async def _run(plugin_dir: str | None, preview_bytes: int) -> None:
         print(f"root: {root}")
         print()
 
-        page = await storage.list(prefix, max_results=100)
+        listing = await storage.list(prefix, max_results=100)
         print("list:")
-        for index, item in enumerate(page.items, start=1):
+        for index, item in enumerate(listing.items, start=1):
             address = getattr(item, "address")
             name = display_name(prefix, address)
             size = format_size(getattr(item, "size", None))
             print(f"  {index:2}. {getattr(item, 'kind'):18} {size:>10}  {name}")
+        if listing.truncated:
+            print("  ... listing truncated")
 
         print()
         print("preview:")
-        for item in page.items:
+        for item in listing.items:
             address = getattr(item, "address")
             data, info = await storage.read_bytes(address, max_bytes=preview_bytes)
             if not looks_text(address, data):

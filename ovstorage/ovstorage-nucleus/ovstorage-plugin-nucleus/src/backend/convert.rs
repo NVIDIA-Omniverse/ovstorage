@@ -13,11 +13,29 @@ use ovstorage_plugin::{
 use crate::address::NucleusTarget;
 use crate::ops::acl_to_effective_permissions;
 
-/// Contract: omni1 exposes etags as opaque precondition tokens but does not
-/// declare that equal tokens prove byte-identical content. Precondition support
-/// does not imply byte-identity strength, so trust-sensitive consumers take the
-/// fail-safe path.
-const OMNI1_ETAG_STRENGTH: EtagStrength = EtagStrength::Unspecified;
+/// Strength of a present omni1 etag: a strong validator.
+///
+/// The server mints every etag from one server-wide counter, kept in its
+/// metadata database, when an asset's content changes, so within one history
+/// of that database an etag is never issued again for other bytes. A copy or
+/// rename carries the etag along with the identical content. Equal etags at
+/// one address therefore name the same bytes. The guarantee ends where that
+/// history does: restoring the database from a snapshot, or reinstalling the
+/// server under the same address, restarts the counter, after which an etag
+/// can repeat one minted before for other bytes. Entries under a mount carry
+/// no etag at all.
+pub(super) const OMNI1_ETAG_STRENGTH: EtagStrength = EtagStrength::Strong;
+
+/// The etag an omni1 answer reports, with its strength.
+///
+/// A missing or empty etag is `None` with the default strength, so a blank
+/// value is never reported as a strong token.
+pub(super) fn omni1_etag(etag: Option<String>) -> (Option<String>, EtagStrength) {
+    match etag.filter(|value| !value.is_empty()) {
+        Some(etag) => (Some(etag), OMNI1_ETAG_STRENGTH),
+        None => (None, EtagStrength::default()),
+    }
+}
 
 pub(super) fn poisoned_state(_: std::sync::PoisonError<impl Sized>) -> Error {
     Error::new(
@@ -92,11 +110,12 @@ pub(super) fn stat2_to_object_info(
                 .unwrap_or_default();
         acl_to_effective_permissions(&perms)
     });
+    let (etag, etag_strength) = omni1_etag(result.etag);
     ObjectInfo {
-        etag_strength: OMNI1_ETAG_STRENGTH,
+        etag_strength,
         address,
         kind,
-        etag: result.etag,
+        etag,
         version: result.transaction_id,
         size: result.size,
         mtime: result
@@ -120,11 +139,12 @@ pub(super) fn read_result_to_object_info(
     result: &nucleus_client::types::ReadAssetVersionResult,
     bytes: &[u8],
 ) -> ObjectInfo {
+    let (etag, etag_strength) = omni1_etag(result.etag.clone());
     ObjectInfo {
-        etag_strength: OMNI1_ETAG_STRENGTH,
+        etag_strength,
         address,
         kind: ObjectKind::File,
-        etag: result.etag.clone(),
+        etag,
         version: result.transaction_id.map(|t| t.to_string()),
         size: result.size.or(Some(bytes.len() as u64)),
         mtime: None,
@@ -141,11 +161,12 @@ pub(super) fn create_asset_to_object_info(
     address: Url,
     result: nucleus_client::types::CreateAssetResult,
 ) -> ObjectInfo {
+    let (etag, etag_strength) = omni1_etag(result.etag);
     ObjectInfo {
-        etag_strength: OMNI1_ETAG_STRENGTH,
+        etag_strength,
         address,
         kind: ObjectKind::File,
-        etag: result.etag,
+        etag,
         version: result.transaction_id.map(|t| t.to_string()),
         size: None,
         mtime: None,
@@ -162,11 +183,12 @@ pub(super) fn update_asset_to_object_info(
     address: Url,
     result: nucleus_client::types::UpdateAssetResult,
 ) -> ObjectInfo {
+    let (etag, etag_strength) = omni1_etag(result.etag);
     ObjectInfo {
-        etag_strength: OMNI1_ETAG_STRENGTH,
+        etag_strength,
         address,
         kind: ObjectKind::File,
-        etag: result.etag,
+        etag,
         version: result.transaction_id.map(|t| t.to_string()),
         size: None,
         mtime: None,
@@ -221,8 +243,9 @@ pub(super) fn list_entry_to_item(
         .modified_by
         .clone()
         .or_else(|| entry.created_by.clone());
+    let (etag, etag_strength) = omni1_etag(entry.etag);
     let info = ObjectInfo {
-        etag_strength: OMNI1_ETAG_STRENGTH,
+        etag_strength,
         address: absolute_address,
         // Nucleus has native directory inodes — directory entries are
         // `ObjectKind::Directory`, which skips the host-side marker-fold pass.
@@ -231,7 +254,7 @@ pub(super) fn list_entry_to_item(
         } else {
             ObjectKind::File
         },
-        etag: entry.etag,
+        etag,
         version: entry.transaction_id.map(|t| t.to_string()),
         size: entry.size,
         mtime: entry
@@ -302,18 +325,92 @@ mod tests {
         assert_eq!(item.etag_strength, EtagStrength::Unspecified);
     }
 
-    #[test]
-    fn a_server_etag_remains_unspecified_without_a_byte_identity_contract() {
-        let prefix_address = address::parse("omniverse://server/root/").unwrap();
-        let entry = nucleus_client::types::List2ResponsePathEntry {
-            path: Some("/root/a.usd".into()),
-            etag: Some("omni-version-token".into()),
-            ..Default::default()
+    /// The stat2, list2, read, create and update converters, each over an
+    /// answer that carries `etag`.
+    fn converted_with_etag(etag: Option<&str>) -> Vec<ObjectInfo> {
+        use nucleus_client::types::{
+            CreateAssetResult, List2ResponsePathEntry, ReadAssetVersionResult, Stat2Result,
+            UpdateAssetResult,
         };
-        let item = list_entry_to_item(&prefix_address, "/root/", entry, false)
-            .unwrap()
-            .expect("the server entry must be listed");
-        assert_eq!(item.etag.as_deref(), Some("omni-version-token"));
-        assert_eq!(item.etag_strength, EtagStrength::Unspecified);
+        let etag = etag.map(str::to_owned);
+        let address = address::parse("omniverse://server/root/a.usd").unwrap();
+        let prefix_address = address::parse("omniverse://server/root/").unwrap();
+        let listed = list_entry_to_item(
+            &prefix_address,
+            "/root/",
+            List2ResponsePathEntry {
+                path: Some("/root/a.usd".into()),
+                etag: etag.clone(),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap()
+        .expect("the server entry must be listed");
+        vec![
+            stat2_to_object_info(
+                address.clone(),
+                Stat2Result {
+                    etag: etag.clone(),
+                    ..Default::default()
+                },
+            ),
+            listed,
+            read_result_to_object_info(
+                address.clone(),
+                &ReadAssetVersionResult {
+                    etag: etag.clone(),
+                    ..Default::default()
+                },
+                b"",
+            ),
+            create_asset_to_object_info(
+                address.clone(),
+                CreateAssetResult {
+                    etag: etag.clone(),
+                    ..Default::default()
+                },
+            ),
+            update_asset_to_object_info(
+                address,
+                UpdateAssetResult {
+                    etag,
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    /// A server etag is a strong validator on every answer that reports one.
+    /// The server mints it from one server-wide counter on each content
+    /// change, so within one history of the server's metadata, equal etags at
+    /// one address name the same bytes (see [`OMNI1_ETAG_STRENGTH`]).
+    #[test]
+    fn every_converter_reports_a_server_etag_as_strong() {
+        let converted = converted_with_etag(Some("42"));
+        assert_eq!(converted.len(), 5);
+        for info in converted {
+            assert_eq!(info.etag.as_deref(), Some("42"), "{info:?}");
+            assert_eq!(info.etag_strength, EtagStrength::Strong, "{info:?}");
+        }
+    }
+
+    /// An empty etag is no etag. It is reported as `None` with the strength an
+    /// absent etag has, the way an entry under a mount reports its missing
+    /// one, and never as a strong empty token.
+    #[test]
+    fn every_converter_reports_a_blank_etag_as_none() {
+        for etag in [Some(""), None] {
+            let converted = converted_with_etag(etag);
+            assert_eq!(converted.len(), 5);
+            for info in converted {
+                assert_eq!(info.etag, None, "{etag:?}: {info:?}");
+                assert_eq!(
+                    info.etag_strength,
+                    EtagStrength::default(),
+                    "{etag:?}: {info:?}"
+                );
+            }
+        }
     }
 }

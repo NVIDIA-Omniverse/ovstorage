@@ -106,11 +106,24 @@ async def test_list_ops_cancellation_after_dispatch_propagates(stack_factory) ->
 
 async def test_async_stream_classes_exposed() -> None:
     assert hasattr(ovstorage, "AsyncReadStream")
+    assert hasattr(ovstorage.AsyncReadStream, "__aiter__")
+    assert hasattr(ovstorage.AsyncReadStream, "__anext__")
+    assert hasattr(ovstorage.AsyncReadStream, "aclose")
+    assert hasattr(ovstorage.LayerBase, "read_stream")
     assert hasattr(ovstorage, "AsyncAuthEventStream")
     assert hasattr(ovstorage.AsyncAuthEventStream, "__aiter__")
     assert hasattr(ovstorage.AsyncAuthEventStream, "__anext__")
     assert hasattr(ovstorage.AsyncAuthEventStream, "aclose")
     assert hasattr(ovstorage.LayerBase, "authenticate_connection")
+    for stream_class in (
+        ovstorage.AsyncAddressRootSnapshotStream,
+        ovstorage.AsyncConnectionSnapshotStream,
+    ):
+        assert hasattr(stream_class, "__aiter__")
+        assert hasattr(stream_class, "__anext__")
+        assert hasattr(stream_class, "aclose")
+    assert hasattr(ovstorage.LayerBase, "watch_address_roots")
+    assert hasattr(ovstorage.LayerBase, "watch_connections")
 
 
 async def test_stack_invalid_auth_capability_uses_generic_error_contract() -> None:

@@ -65,7 +65,6 @@ pub fn backend_change_to_change(event: BackendChangeEvent) -> Result<ChangeEvent
             size,
             mtime,
             at,
-            cursor,
         } => Ok(ChangeEvent::Object {
             address,
             kind,
@@ -74,9 +73,8 @@ pub fn backend_change_to_change(event: BackendChangeEvent) -> Result<ChangeEvent
             size,
             mtime,
             at,
-            cursor,
         }),
-        BackendChangeEvent::Lapsed { since, cursor } => Ok(ChangeEvent::Lapsed { since, cursor }),
+        BackendChangeEvent::Lapsed { since } => Ok(ChangeEvent::Lapsed { since }),
     }
 }
 

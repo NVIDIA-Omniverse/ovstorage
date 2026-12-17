@@ -46,9 +46,8 @@
 //! driver, against the root's real advertised `RootInfo` capabilities read back
 //! over the bridge — the read-family cases gate there on `supports_list` /
 //! `supports_write` / `supports_version_listing` directly. The write-family
-//! arms still gate host-side through `HostCap` even though
-//! `OvStorage_Capabilities` carries those flags. TODO: fold the `HostCap`
-//! gates into the driver when the stale write-family arms are rebuilt.
+//! arms gate host-side through `HostCap` for shared scenario selection, while
+//! the driver checks the root's capabilities as well.
 //!
 //! `OVSTORAGE_REQUIRE_LIVE_BACKENDS` / `OVSTORAGE_FORBID_LIVE_BACKENDS` are
 //! enforced by `app()` at construction time, so this leg inherits them rather
@@ -68,7 +67,8 @@ use std::sync::{Arc, OnceLock};
 use ovstorage::ext::LayerExt as _;
 use ovstorage::{Capabilities, ListOptions, ObjectKind, Url, ffi};
 use ovstorage_integration_tests::{
-    Access, AppState, Backend, Target, app, block_on, reclaim_directory, reclaim_object, skip,
+    Access, AppState, Backend, Target, app, block_on, reclaim_directory,
+    reclaim_is_left_to_the_branch, reclaim_object, serial_guard, skip,
 };
 
 /// 0 pass, 77 a visible skip, anything else a failure. Mirrors the contract
@@ -97,7 +97,11 @@ type DriverRunFn = unsafe extern "C" fn(
     usize,
 ) -> c_int;
 
-/// A live `dlopen` of the C++ driver plus its entry point.
+/// `int ovsx_cloud_driver_self_check(char* err, size_t err_len)`: the driver's
+/// checks of its own picks over listings it makes itself, with no Stack.
+type DriverSelfCheckFn = unsafe extern "C" fn(*mut c_char, usize) -> c_int;
+
+/// A live `dlopen` of the C++ driver plus its entry points.
 ///
 /// The mapping is pinned for the process lifetime: the driver owns the pure-C
 /// implementation's detached, process-lifetime worker pool (`ovc_runtime_ensure`
@@ -107,6 +111,7 @@ struct Driver {
     #[allow(dead_code)]
     library: ManuallyDrop<libloading::Library>,
     run: DriverRunFn,
+    self_check: DriverSelfCheckFn,
 }
 
 /// Locate the driver staged by `_test_plugins.py` under `target/test-plugins/`
@@ -155,9 +160,16 @@ fn driver() -> Option<&'static Driver> {
                     .get::<DriverRunFn>(b"ovsx_cloud_driver_run\0")
                     .expect("resolve ovsx_cloud_driver_run")
             };
+            // SAFETY: as above, for the second exported symbol.
+            let self_check = *unsafe {
+                library
+                    .get::<DriverSelfCheckFn>(b"ovsx_cloud_driver_self_check\0")
+                    .expect("resolve ovsx_cloud_driver_self_check")
+            };
             Some(Driver {
                 library: ManuallyDrop::new(library),
                 run,
+                self_check,
             })
         })
         .as_ref()
@@ -170,6 +182,9 @@ fn driver() -> Option<&'static Driver> {
 enum Selector {
     /// `app.target(backend, access)`.
     Access(Access),
+    /// `app.target(backend, access)`, for a scenario that is about one
+    /// backend and skips on every other.
+    Only(Backend, Access, &'static str),
     /// A backend with real directory inodes (file = native, Azure = ADLS Gen2
     /// HNS).
     RealDirectories,
@@ -178,12 +193,13 @@ enum Selector {
 }
 
 /// A capability gate the write-family arms apply host-side.
-/// `OvStorage_Capabilities` carries these flags too; the read-family cases
-/// already gate on them inside the driver, and the module doc's TODO covers
-/// folding these host-side gates in with the write-family rebuild.
+/// `OvStorage_Capabilities` carries these flags too, and the driver re-checks
+/// them per scenario; the host-side gate keeps target selection identical to
+/// `src/scenarios.rs` so both legs choose the same targets.
 #[derive(Copy, Clone)]
 enum HostCap {
     Write,
+    WriteStream,
     Delete,
 }
 
@@ -191,6 +207,7 @@ impl HostCap {
     fn satisfied(self, caps: &Capabilities) -> bool {
         match self {
             HostCap::Write => caps.supports_write,
+            HostCap::WriteStream => caps.supports_write_stream,
             HostCap::Delete => caps.supports_delete,
         }
     }
@@ -198,6 +215,7 @@ impl HostCap {
     fn name(self) -> &'static str {
         match self {
             HostCap::Write => "supports_write",
+            HostCap::WriteStream => "supports_write_stream",
             HostCap::Delete => "supports_delete",
         }
     }
@@ -245,13 +263,16 @@ fn case_for(scenario: &str) -> Case {
     let (selector, host_caps, abi_limits): (Selector, &'static [HostCap], &'static [AbiLimit]) =
         match scenario {
             "write_stat_read" => (Selector::Access(Access::Default), &[HostCap::Write], &[]),
+            "write_creates_missing_ancestors" => {
+                (Selector::Access(Access::Default), &[HostCap::Write], &[])
+            }
             "delete" => (
                 Selector::Access(Access::Default),
                 &[HostCap::Write, HostCap::Delete],
                 &[],
             ),
             "list_prefix_delimiter" => (Selector::Access(Access::Default), &[HostCap::Write], &[]),
-            "list_recursive_and_pagination" => {
+            "list_recursive_and_streaming" => {
                 (Selector::Access(Access::Default), &[HostCap::Write], &[])
             }
             "copy" => (Selector::Access(Access::Default), &[HostCap::Write], &[]),
@@ -294,16 +315,18 @@ fn case_for(scenario: &str) -> Case {
             "message_annotation" => (
                 Selector::Access(Access::Default),
                 &[],
-                // The Rust scenario stashes a per-operation `message` through
-                // `WriteOptions` and `UpdateMetadataOptions`. Neither
-                // `OvStorage_WriteOptions` nor the opaque
+                // The Rust scenario writes a `message` beside caller user
+                // metadata, then annotates a copy and a patch.
+                // `OvStorage_WriteOptions` carries the message but no user
+                // metadata, and neither `OvStorage_CopyOptions` nor the opaque
                 // `OvStorage_UpdateMetadataOptions` (create/destroy/set/remove)
-                // carries one, so this leg has no way to ask a backend to
-                // record the annotation at all.
+                // carries a message.
                 &[AbiLimit {
-                    reason: "the C ABI carries no per-operation message: OvStorage_WriteOptions \
-                             has no message field and OvStorage_UpdateMetadataOptions has only \
-                             set/remove, so this leg cannot ask a backend to stash the annotation",
+                    reason: "the C ABI cannot express the scenario: OvStorage_WriteOptions \
+                             carries checkpoint_message but no user metadata, and \
+                             OvStorage_CopyOptions and OvStorage_UpdateMetadataOptions carry no \
+                             message, so this leg cannot stash the annotation beside caller \
+                             metadata or on a copy or patch",
                     applies: ALWAYS,
                 }],
             ),
@@ -312,34 +335,11 @@ fn case_for(scenario: &str) -> Case {
             "read_stream_and_materialize" => {
                 (Selector::Access(Access::Default), &[HostCap::Write], &[])
             }
-            "conditional_write" => (
-                Selector::Access(Access::Default),
-                &[HostCap::Write],
-                // The driver runs only the create-only half, so a backend
-                // offering ONLY if-match has nothing the current case can
-                // drive. TODO: rebuild the etag-CAS half against
-                // `WriteOptions::if_match_etag`.
-                &[AbiLimit {
-                    reason: "the C++ conditional_write case drives only the create-only half \
-                             (its etag-CAS half is not yet rebuilt against \
-                             WriteOptions::if_match_etag — issue #614), and this backend offers \
-                             no create-only write",
-                    applies: |caps| !caps.supports_no_overwrite_write,
-                }],
-            ),
+            "conditional_write" => (Selector::Access(Access::Default), &[HostCap::Write], &[]),
             "directory_ops" => (Selector::RealDirectories, &[], &[]),
             "directory_marker_ops" => (Selector::FlatDirectories, &[], &[]),
             "list_versions" => (Selector::Access(Access::Versioned), &[HostCap::Write], &[]),
-            "range_read" => (
-                Selector::Access(Access::Default),
-                &[],
-                &[AbiLimit {
-                    reason: "the C++ range_read case is not yet rebuilt against ovstorage.hpp's \
-                             ranged read_bytes(address, options) overload, which \
-                             read_only_range_read drives (issue #614)",
-                    applies: ALWAYS,
-                }],
-            ),
+            "range_read" => (Selector::Access(Access::Default), &[HostCap::Write], &[]),
             "key_encoding" => (
                 Selector::Access(Access::Default),
                 &[],
@@ -352,22 +352,18 @@ fn case_for(scenario: &str) -> Case {
             ),
             "write_stream" => (
                 Selector::Access(Access::Default),
+                &[HostCap::WriteStream],
                 &[],
-                &[AbiLimit {
-                    reason: "the C++ write_stream case is not yet rebuilt against \
-                             ovstorage.hpp's write_stream entry point (issue #614)",
-                    applies: ALWAYS,
-                }],
             ),
-            "get_latest_version" => (
-                Selector::Access(Access::Versioned),
+            "get_latest_version" => (Selector::Access(Access::Versioned), &[], &[]),
+            "hf_commit_message_lands" => (
+                Selector::Only(
+                    Backend::HuggingfaceWrite,
+                    Access::Default,
+                    "a commit message is a Hugging Face repository write",
+                ),
+                &[HostCap::Write],
                 &[],
-                &[AbiLimit {
-                    reason: "the C++ get_latest_version case is not yet rebuilt against \
-                             ovstorage.hpp's get_latest_version entry point, which \
-                             read_only_version_pinning drives (issue #614)",
-                    applies: ALWAYS,
-                }],
             ),
             // The read family gates entirely in the driver: supports_list,
             // !supports_write, and (for the version scenario)
@@ -396,6 +392,10 @@ fn resolve<'a>(
 ) -> Result<&'a Target, (Access, &'static str)> {
     match case.selector {
         Selector::Access(access) => app
+            .target(backend, access)
+            .ok_or((access, "target not configured")),
+        Selector::Only(only, access, why) if backend != only => Err((access, why)),
+        Selector::Only(_, access, _) => app
             .target(backend, access)
             .ok_or((access, "target not configured")),
         Selector::RealDirectories => app
@@ -429,8 +429,12 @@ struct TouchedAddresses {
 fn touched_addresses(scenario: &str, prefix: &Url) -> TouchedAddresses {
     let (objects, directories): (&[&str], &[&str]) = match scenario {
         "write_stat_read" => (&["obj.bin"], &[]),
+        "write_creates_missing_ancestors" => (
+            &["fresh/nested/leaf.bin", "fresh/nested/sibling.bin"],
+            &["fresh/nested", "fresh"],
+        ),
         "delete" => (&["gone.bin"], &[]),
-        "list_prefix_delimiter" | "list_recursive_and_pagination" => {
+        "list_prefix_delimiter" | "list_recursive_and_streaming" => {
             (&["a.txt", "b.txt", "sub/c.txt"], &[])
         }
         "copy" => (&["src.bin", "dst.bin"], &[]),
@@ -439,18 +443,21 @@ fn touched_addresses(scenario: &str, prefix: &Url) -> TouchedAddresses {
         "attribution_round_trip" => (&["attributed.bin"], &[]),
         "read_stream_and_materialize" => (&["stream-read.bin"], &[]),
         "conditional_write" => (&["cas.bin"], &[]),
+        "range_read" => (&["ranged.bin"], &[]),
+        "write_stream" => (&["stream.bin"], &[]),
+        "get_latest_version" => (&["latest.bin"], &[]),
         "directory_ops" | "directory_marker_ops" => (&[], &["adir"]),
         "list_versions" => (&["versioned.bin"], &[]),
         // These cases are read-only or are rejected as ABI-limited before the
         // driver is invoked. Naming every contract entry here makes that
         // absence deliberate and keeps additions from inheriting no cleanup.
+        // The commit-message case writes one object and leaves it to the run
+        // branch, which is deleted as a whole.
         "check_access"
         | "error_path_not_found"
-        | "range_read"
+        | "hf_commit_message_lands"
         | "key_encoding"
         | "message_annotation"
-        | "write_stream"
-        | "get_latest_version"
         | "read_only_list_stat_read"
         | "read_only_range_read"
         | "read_only_version_pinning" => (&[], &[]),
@@ -488,6 +495,9 @@ fn run_case(backend: Backend, scenario: &str) {
         return;
     };
 
+    // Held until the case has returned, which is after the driver call and
+    // after the reclaim and the sweep that follow it.
+    let _serial = serial_guard(backend);
     block_on(async move {
         let app = app().await;
         let case = case_for(scenario);
@@ -519,8 +529,8 @@ fn run_case(backend: Backend, scenario: &str) {
                     target.access,
                     scenario,
                     &format!(
-                        "missing capability {} (gated host-side until the write-family \
-                         arms are rebuilt against the current C ABI — issue #614)",
+                        "missing capability {} (gated host-side to match shared scenario \
+                         selection)",
                         cap.name()
                     ),
                 );
@@ -616,17 +626,24 @@ async fn invoke(
 ///
 /// Objects the driver deleted itself are reclaimed from the explicit ledger
 /// before this backstop runs. They cannot be rediscovered here: unpinned
-/// deletes retain history on a version-enabled root, while `list_page` returns
+/// deletes retain history on a version-enabled root, while the listing returns
 /// only live objects and `list_versions` is per-object.
+///
+/// A target whose reclaim is left to its run branch is not listed at all:
+/// nothing found there would be deleted.
 async fn sweep(target: &Target, prefix: &Url) {
+    if reclaim_is_left_to_the_branch(target) {
+        return;
+    }
     let Ok(page) = target
         .stack()
-        .list_page(
+        .list_collect(
             prefix.clone(),
             ListOptions {
                 recursive: true,
                 ..Default::default()
             },
+            usize::MAX,
             None,
         )
         .await
@@ -648,6 +665,29 @@ async fn sweep(target: &Target, prefix: &Url) {
     for entry in dirs {
         reclaim_directory(target, entry.address).await;
     }
+}
+
+/// The driver's non-ASCII pick is built differently from the Rust and Python
+/// ones, and no fixture lists the name it needs after the pick's bound. The
+/// driver checks that pick over listings it makes itself; this runs those
+/// checks, on every run of the leg, with no target.
+#[test]
+fn driver_picks_pass_their_self_check() {
+    let Some(driver) = driver() else {
+        eprintln!(
+            "\u{2298} SKIPPED driver_picks_pass_their_self_check: C++ cloud driver not staged. \
+             Run `make build-test-plugins` (needs cmake \u{2265}3.16 and a C++20 toolchain)."
+        );
+        return;
+    };
+    let mut err = vec![0u8; ERR_LEN];
+    // SAFETY: `err` is writable for `ERR_LEN` bytes and outlives the call,
+    // which takes nothing else.
+    let code = unsafe { (driver.self_check)(err.as_mut_ptr().cast::<c_char>(), err.len()) };
+    let message = CStr::from_bytes_until_nul(&err)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert_eq!(code, 0, "the C++ driver's self check failed: {message}");
 }
 
 #[cfg(test)]
@@ -672,6 +712,41 @@ mod cleanup_tests {
         assert_eq!(
             deleted.objects,
             [Url::parse("test://fixture/run/gone.bin").unwrap()]
+        );
+
+        for (scenario, object) in [
+            ("range_read", "ranged.bin"),
+            ("write_stream", "stream.bin"),
+            ("get_latest_version", "latest.bin"),
+        ] {
+            let touched = touched_addresses(scenario, &prefix);
+            assert_eq!(
+                touched.objects,
+                [Url::parse(&format!("test://fixture/run/{object}")).unwrap()]
+            );
+            assert!(touched.directories.is_empty());
+        }
+    }
+
+    #[test]
+    fn touched_ledger_tracks_nested_write_objects() {
+        let prefix = Url::parse("test://fixture/run/").unwrap();
+
+        let touched = touched_addresses("write_creates_missing_ancestors", &prefix);
+
+        assert_eq!(
+            touched.objects,
+            [
+                Url::parse("test://fixture/run/fresh/nested/leaf.bin").unwrap(),
+                Url::parse("test://fixture/run/fresh/nested/sibling.bin").unwrap(),
+            ]
+        );
+        assert_eq!(
+            touched.directories,
+            [
+                Url::parse("test://fixture/run/fresh/nested").unwrap(),
+                Url::parse("test://fixture/run/fresh").unwrap(),
+            ]
         );
     }
 
@@ -722,12 +797,13 @@ macro_rules! cpp_suite {
 }
 
 cpp_suite! {
-    backends: [File, Azure, S3, Gcs, Huggingface],
+    backends: [File, Azure, S3, Gcs, Huggingface, HuggingfaceWrite, HuggingfaceBucket, HuggingfacePublicBucket],
     scenarios: [
         write_stat_read,
+        write_creates_missing_ancestors,
         delete,
         list_prefix_delimiter,
-        list_recursive_and_pagination,
+        list_recursive_and_streaming,
         copy,
         rename,
         update_metadata,
@@ -744,6 +820,7 @@ cpp_suite! {
         directory_marker_ops,
         list_versions,
         get_latest_version,
+        hf_commit_message_lands,
         read_only_list_stat_read,
         read_only_range_read,
         read_only_version_pinning,

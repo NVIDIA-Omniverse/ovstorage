@@ -3,10 +3,13 @@
 
 [package]
 name = "ovstorage-services-protos"
-description = "Tonic-generated bindings for the Omniverse Storage Service contracts in ovstorage-services/."
+description = "Tonic-generated bindings for the vendored Omniverse Storage Service contracts."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# The crate's own sources are Apache-2.0; the vendored contracts under proto/
+# are NVIDIA proprietary (see proto/README.md).
+license = "Apache-2.0 AND LicenseRef-NvidiaProprietary"
+publish = false
 
 [lib]
 doctest = false

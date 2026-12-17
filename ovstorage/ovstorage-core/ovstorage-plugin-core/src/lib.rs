@@ -7,26 +7,28 @@ use ovstorage_plugin::*;
 
 mod alias;
 mod copy_rename_fallback;
+mod hide;
 mod retry;
 mod router;
 
 pub use alias::{AliasRules, AliasWrapperFactory};
 pub use copy_rename_fallback::{CopyRenameFallbackWrapperFactory, MAX_BUFFERED_TRANSFER_BYTES};
+pub use hide::HideWrapperFactory;
 pub use retry::RetryWrapperFactory;
 pub use router::RouterFactoryImpl;
 
 pub const ROUTER_KIND: &str = "router";
 pub const COPY_RENAME_FALLBACK_KIND: &str = "copy_rename_fallback";
 pub const ALIAS_KIND: &str = "alias";
+pub const HIDE_KIND: &str = "hide";
 pub const RETRY_KIND: &str = "retry";
 
 pub const ALIAS_TO_METADATA_KEY: &str = "org.omniverse.ovstorage/alias-to";
-pub const ALIAS_VISIBILITY_METADATA_KEY: &str = "org.omniverse.ovstorage/alias-visibility";
 
 pub(crate) mod layers {
     pub(crate) use crate::{
-        ALIAS_KIND, ALIAS_TO_METADATA_KEY, ALIAS_VISIBILITY_METADATA_KEY,
-        COPY_RENAME_FALLBACK_KIND, RETRY_KIND, descriptor,
+        ALIAS_KIND, ALIAS_TO_METADATA_KEY, COPY_RENAME_FALLBACK_KIND, HIDE_KIND, RETRY_KIND,
+        descriptor,
     };
 }
 
@@ -54,6 +56,28 @@ pub(crate) fn descriptor(
         // The layers this crate registers own no storage, so none of them can
         // carry a write's `user_metadata`.
         supports_user_metadata: false,
+    }
+}
+
+/// One [`ConfigField`] a wrapper in this crate declares. A host refuses a layer
+/// config key its kind does not declare, so every key a factory here reads has
+/// one of these in its descriptor.
+pub(crate) fn config_field(
+    key: &str,
+    display_name: &str,
+    kind: ConfigFieldKind,
+    help: &str,
+) -> ConfigField {
+    ConfigField {
+        key: key.to_string(),
+        display_name: display_name.to_string(),
+        kind,
+        required: false,
+        default: None,
+        help: Some(help.to_string()),
+        example: None,
+        group: None,
+        advanced: false,
     }
 }
 

@@ -22,13 +22,13 @@ use ovstorage::{
     ConnectionSnapshot, ConnectionSource, ConnectionUpdateStream, ContinueWriteRequest,
     CopyRequest, CreateDirectoryRequest, DeleteDirectoryRequest, DeleteRequest, Error, ErrorCode,
     Extensions, InteractiveAuthCapability, Layer, LayerConfig, LayerConnectionRequest, LayerHandle,
-    LayerKindDescriptor, LayerType, ListPage, ListRequest, ListVersionsRequest, LoadedLayerFactory,
-    LocalDelegate, ObjectInfo, RangeReadStrategy, ReadOptions, ReadRequest, ReadResult,
-    RenameRequest, Request, Result, RootInfo, RootInfoChange, RootInfoSnapshot,
-    RootInfoUpdateStream, RouteSource, SecretBundle, StatOptions, StatRequest,
+    LayerKindDescriptor, LayerType, ListRequest, ListStream, ListVersionsRequest,
+    LoadedLayerFactory, LocalDelegate, ObjectInfo, RangeReadStrategy, ReadOptions, ReadRequest,
+    ReadResult, RenameRequest, Request, Result, RootInfo, RootInfoChange, RootInfoSnapshot,
+    RootInfoUpdateStream, RouteSource, RouterFactory, SecretBundle, StatOptions, StatRequest,
     UpdateConnectionAttributesRequest, UpdateConnectionCredentialsRequest, UpdateMetadataRequest,
-    Url, UserMetadata, VersionPage, WatchDirectoryRequest, WrapperFactory, WriteRedirectBatch,
-    WriteRequest, WriteResult, WriteStep,
+    Url, UserMetadata, WatchDirectoryRequest, WrapperFactory, WriteRedirectBatch, WriteRequest,
+    WriteResult, WriteStep,
 };
 use ovstorage_authz_context::ForwardedHeaders;
 use ovstorage_authz_policy::Policy;
@@ -49,6 +49,10 @@ fn object_info(address: &Url) -> ObjectInfo {
 
 fn test_root(address: &Url) -> RootInfo {
     RootInfo {
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
+        reads_in_place: false,
+        case_insensitive: false,
         root: address.clone(),
         display_name: None,
         layer_kind: "recorder".to_string(),
@@ -82,18 +86,27 @@ fn policy(toml: &str) -> Arc<Policy> {
 struct RecordingInner {
     calls: Mutex<Vec<(&'static str, Option<String>)>>,
     list_items: Vec<Url>,
+    list_error: Option<Error>,
+    stat_error: Option<Error>,
+    read_error: Option<Error>,
     roots: Vec<Url>,
+    connections: Vec<Connection>,
     /// The marked scheme root a fallback-serving backend reports for an address
     /// no configured root covers. When set, `root_info_for` answers it for
     /// every address and `list_address_roots` publishes it after `roots`, so
     /// the gate is exercised against a hidden root the inner itself reports
     /// rather than one synthesised from the probed address.
     scheme_root: Option<RootInfo>,
+    /// Mixed roots for per-address filtering, selected by longest coverage.
+    scoped_roots: Vec<RootInfo>,
+    root_delay: Option<std::time::Duration>,
+    root_error: Option<ErrorCode>,
     /// Update-stream changes the recording inner emits from
     /// `list_address_roots`; empty → no stream (the common case), non-empty → a
     /// `Some(stream)` yielding these `RootInfoChange`s (stream-filter test).
     root_updates: Mutex<Vec<Result<RootInfoChange>>>,
     watch_events: Mutex<Vec<Result<ChangeEvent>>>,
+    watch_push: bool,
     access: Option<AccessDecision>,
     /// The `ext::PRINCIPAL_ID` observed on the most recent `stat` delegation, so
     /// the built-in-auth tests can assert the layer stamped the resolved
@@ -202,7 +215,22 @@ impl Layer for RecordingInner {
         _cx: &Extensions,
         _cancel: Option<CancellationToken>,
     ) -> Result<RootInfo> {
+        self.note_principal("root_info_for", _cx);
         self.rec("root_info_for", Some(url));
+        if let Some(delay) = self.root_delay {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(code) = self.root_error {
+            return Err(Error::new(code, "root discovery failed"));
+        }
+        if let Some(root) = self
+            .scoped_roots
+            .iter()
+            .filter(|root| ovstorage::address::root_covers(root, url))
+            .max_by_key(|root| root.root.path().len())
+        {
+            return Ok(root.clone());
+        }
         Ok(self.scheme_root.clone().unwrap_or_else(|| test_root(url)))
     }
 
@@ -247,7 +275,7 @@ impl Layer for RecordingInner {
         self.rec("list_connections", None);
         Ok((
             ConnectionSnapshot {
-                connections: Vec::new(),
+                connections: self.connections.clone(),
                 updates: false,
             },
             None,
@@ -265,6 +293,9 @@ impl Layer for RecordingInner {
             .map(|b| String::from_utf8_lossy(b).into_owned());
         self.note_principal("stat", &request.extensions);
         self.rec("stat", Some(&request.input.address));
+        if let Some(error) = &self.stat_error {
+            return Err(error.clone());
+        }
         Ok(object_info(&request.input.address))
     }
 
@@ -275,6 +306,12 @@ impl Layer for RecordingInner {
     ) -> Result<ReadResult> {
         self.note_principal("read", &request.extensions);
         self.rec("read", Some(&request.input.address));
+        if let Some(error) = &self.read_error {
+            return Ok(ReadResult::Stream {
+                stream: Box::pin(futures::stream::iter([Err(error.clone())])),
+                info: object_info(&request.input.address),
+            });
+        }
         Ok(ReadResult::Bytes {
             bytes: Vec::new(),
             info: object_info(&request.input.address),
@@ -406,30 +443,39 @@ impl Layer for RecordingInner {
         }))
     }
 
-    async fn list(
+    async fn list_stream(
         &self,
         request: Request<ListRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        self.note_principal("list", &request.extensions);
-        self.rec("list", Some(&request.input.prefix));
-        Ok(ListPage {
-            items: self.list_items.iter().map(object_info).collect(),
-            next_page_token: None,
-        })
+    ) -> Result<ListStream> {
+        self.note_principal("list_stream", &request.extensions);
+        self.rec("list_stream", Some(&request.input.prefix));
+        if let Some(error) = &self.list_error {
+            return Ok(Box::pin(futures::stream::iter([Err(error.clone())])));
+        }
+        // Collected up front: the stream must own its entries rather than
+        // borrow the recorder.
+        let items: Vec<Result<_>> = self
+            .list_items
+            .iter()
+            .map(|item| Ok(object_info(item)))
+            .collect();
+        Ok(Box::pin(futures::stream::iter(items)))
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         self.note_principal("list_versions", &request.extensions);
         self.rec("list_versions", Some(&request.input.address));
-        Ok(VersionPage {
-            items: vec![object_info(&request.input.address)],
-            next_page_token: None,
-        })
+        if let Some(error) = &self.list_error {
+            return Ok(Box::pin(futures::stream::iter([Err(error.clone())])));
+        }
+        Ok(Box::pin(futures::stream::iter([Ok(object_info(
+            &request.input.address,
+        ))])))
     }
 
     async fn get_latest_version(
@@ -470,7 +516,11 @@ impl Layer for RecordingInner {
         self.note_principal("watch_directory", &request.extensions);
         self.rec("watch_directory", Some(&request.input.prefix));
         let events = std::mem::take(&mut *self.watch_events.lock().unwrap());
-        Ok(Box::new(events.into_iter()))
+        Ok(if self.watch_push {
+            ChangeStream::from_stream(futures::stream::iter(events))
+        } else {
+            ChangeStream::from_iter(events.into_iter())
+        })
     }
 
     async fn add_connection(
@@ -534,6 +584,9 @@ fn canned_connection(backend_kind: &str) -> Connection {
         last_probed: None,
         user_metadata: UserMetadata::default(),
         owning_target: None,
+        access_mode: None,
+        visible: None,
+        realm: None,
     }
 }
 
@@ -870,6 +923,112 @@ async fn builtin_auth_reload_rejects_bad_toml_and_keeps_prior_policy() {
 }
 
 #[tokio::test]
+async fn builtin_auth_stack_build_accepts_each_declared_key_and_refuses_an_undeclared_one() {
+    // A host that registers the factory with a `Stack` builder, rather than
+    // calling `build_layer`, has each layer key checked against the kind's
+    // schema first. Every key the factory reads must therefore be declared.
+    async fn build_stack(config: LayerConfig) -> Result<ovstorage::Stack> {
+        let mut spec = ovstorage::LayerSpec::wrapper("auth", BUILTIN_AUTH_KIND, "inner");
+        spec.config = config;
+        ovstorage::Stack::builder("auth")
+            .wrapper_factory(Arc::new(BuiltinAuthLayerFactory::new()))
+            .attach("inner", Arc::new(RecordingInner::default()))
+            .layer(spec)
+            .build()
+            .await
+    }
+    fn text(value: &str) -> ConfigValue {
+        ConfigValue::String(value.to_string())
+    }
+    fn config(entries: &[(&str, ConfigValue)]) -> LayerConfig {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect()
+    }
+
+    // The schema is exactly the operator keys plus the host-injected ones.
+    let mut declared: Vec<String> = BuiltinAuthLayerFactory::new()
+        .descriptor()
+        .config_schema
+        .into_iter()
+        .map(|field| field.key)
+        .collect();
+    declared.sort();
+    let mut read: Vec<String> = super::AUTH_CONFIG_KEYS
+        .iter()
+        .chain(super::HOST_INJECTED_CONFIG_KEYS)
+        .map(|key| (*key).to_string())
+        .collect();
+    read.sort();
+    assert_eq!(declared, read);
+
+    // One build per authn mode; between them they set every declared key.
+    let jwks = std::sync::Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
+        KEY_A_KID,
+        KEY_A_SECRET,
+    )));
+    let (jwks_url, _served) = spawn_jwks_server(jwks).await;
+    let trusted_peers = (super::TRUSTED_PEERS_CONFIG_KEY, text("10.0.0.0/8"));
+    let builds = [
+        config(&[
+            (POLICY_CONFIG_KEY, ConfigValue::Toml(UID7_ALL.to_string())),
+            (
+                super::PEER_DEV_CURRENT_USER_CONFIG_KEY,
+                ConfigValue::Bool(true),
+            ),
+            (super::LISTENER_ID_CONFIG_KEY, text("0.0.0.0:8787")),
+        ]),
+        config(&[
+            (super::AUTHN_MODE_CONFIG_KEY, text("jwt_verify")),
+            (super::JWT_ISSUER_CONFIG_KEY, text(TEST_ISSUER)),
+            (super::JWT_AUDIENCE_CONFIG_KEY, text(TEST_AUDIENCE)),
+            (super::JWT_JWKS_URL_CONFIG_KEY, text(&jwks_url)),
+        ]),
+        config(&[
+            (
+                super::AUTHN_MODE_CONFIG_KEY,
+                text("trusted_forwarded_headers"),
+            ),
+            (
+                super::FORWARDED_IDENTITY_HEADER_CONFIG_KEY,
+                text("x-forwarded-user"),
+            ),
+            (
+                super::FORWARDED_CLAIM_HEADERS_CONFIG_KEY,
+                ConfigValue::Toml("email = \"x-forwarded-email\"\n".to_string()),
+            ),
+            trusted_peers,
+        ]),
+    ];
+    let mut built: Vec<String> = builds
+        .iter()
+        .flat_map(|config| config.keys().cloned())
+        .collect();
+    built.sort();
+    built.dedup();
+    assert_eq!(built, read, "the builds must set every declared key");
+    for config in builds {
+        let keys: Vec<String> = config.keys().cloned().collect();
+        if let Err(error) = build_stack(config).await {
+            panic!("builtin-auth must build with its declared keys {keys:?}: {error}");
+        }
+    }
+
+    // The misspelling the listener parser already refuses in `auth.config`:
+    // through a builder it used to drop the issuer check silently.
+    let error = match build_stack(config(&[("jwt_issuers", text(TEST_ISSUER))])).await {
+        Ok(_) => panic!("a misspelled builtin-auth key must fail the build"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        "layer `auth` (kind `builtin-auth`) sets unknown config key `jwt_issuers`"
+    );
+}
+
+#[tokio::test]
 async fn builtin_auth_factory_builds_layer_from_config_policy() {
     let mut config = LayerConfig::new();
     config.insert(
@@ -994,6 +1153,7 @@ async fn listener_auth_composer_builds_auth_capable_plugin_root_and_gates() {
     let error = composed
         .auth_layer
         .authorize_list_backend_kinds(&Extensions::new())
+        .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::PermissionDenied);
 
@@ -1002,6 +1162,7 @@ async fn listener_auth_composer_builds_auth_capable_plugin_root_and_gates() {
     composed
         .auth_layer
         .authorize_list_backend_kinds(&allowed)
+        .await
         .unwrap();
     assert!(inner.saw("list_kinds"));
 }
@@ -1372,7 +1533,7 @@ fn sign_jwt(claims: &serde_json::Value, kid: &str) -> String {
     jsonwebtoken::encode(
         &header,
         claims,
-        &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET),
+        &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET).unwrap(),
     )
     .unwrap()
 }
@@ -1427,13 +1588,15 @@ fn stat_req_input() -> StatRequest {
     }
 }
 
-#[test]
-fn resolve_jwt_maps_claims_to_principal() {
+#[tokio::test]
+async fn resolve_jwt_maps_claims_to_principal() {
     let token = sign_jwt(
         &claims(json!({ "name": "Alice Example", "groups": "eng" })),
         TEST_KID,
     );
-    let principal = resolve_jwt(token.as_bytes(), &test_jwt_config()).unwrap();
+    let principal = resolve_jwt(token.as_bytes(), &test_jwt_config())
+        .await
+        .unwrap();
     assert_eq!(principal.id, "alice");
     assert_eq!(principal.display_name.as_deref(), Some("Alice Example"));
     assert_eq!(
@@ -1450,75 +1613,83 @@ fn resolve_jwt_maps_claims_to_principal() {
     );
 }
 
-#[test]
-fn resolve_jwt_prefers_preferred_username_when_name_absent() {
+#[tokio::test]
+async fn resolve_jwt_prefers_preferred_username_when_name_absent() {
     let token = sign_jwt(&claims(json!({ "preferred_username": "al" })), TEST_KID);
-    let principal = resolve_jwt(token.as_bytes(), &test_jwt_config()).unwrap();
+    let principal = resolve_jwt(token.as_bytes(), &test_jwt_config())
+        .await
+        .unwrap();
     assert_eq!(principal.display_name.as_deref(), Some("al"));
 }
 
-#[test]
-fn resolve_jwt_empty_sub_is_rejected() {
+#[tokio::test]
+async fn resolve_jwt_empty_sub_is_rejected() {
     // `sub` present but empty: `required_spec_claims` passes on presence, so the
     // non-empty check in `principal_from_claims` is what rejects it.
     let token = sign_jwt(&claims(json!({ "sub": "  " })), TEST_KID);
     assert_eq!(
         resolve_jwt(token.as_bytes(), &test_jwt_config())
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
     );
 }
 
-#[test]
-fn resolve_jwt_expired_is_rejected() {
+#[tokio::test]
+async fn resolve_jwt_expired_is_rejected() {
     let token = sign_jwt(&claims(json!({ "exp": jwt_timestamp(-3600) })), TEST_KID);
     assert_eq!(
         resolve_jwt(token.as_bytes(), &test_jwt_config())
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
     );
 }
 
-#[test]
-fn resolve_jwt_wrong_issuer_is_rejected() {
+#[tokio::test]
+async fn resolve_jwt_wrong_issuer_is_rejected() {
     let token = sign_jwt(&claims(json!({ "iss": "https://evil.test" })), TEST_KID);
     assert_eq!(
         resolve_jwt(token.as_bytes(), &test_jwt_config())
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
     );
 }
 
-#[test]
-fn resolve_jwt_wrong_audience_is_rejected() {
+#[tokio::test]
+async fn resolve_jwt_wrong_audience_is_rejected() {
     let token = sign_jwt(&claims(json!({ "aud": "someone-else" })), TEST_KID);
     assert_eq!(
         resolve_jwt(token.as_bytes(), &test_jwt_config())
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
     );
 }
 
-#[test]
-fn resolve_jwt_unknown_kid_is_rejected() {
+#[tokio::test]
+async fn resolve_jwt_unknown_kid_is_rejected() {
     // The signing kid is not present in the JWKS → no key resolves.
     let token = sign_jwt(&claims(json!({})), "other-kid");
     assert_eq!(
         resolve_jwt(token.as_bytes(), &test_jwt_config())
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
     );
 }
 
-#[test]
-fn resolve_jwt_malformed_token_is_rejected() {
+#[tokio::test]
+async fn resolve_jwt_malformed_token_is_rejected() {
     assert_eq!(
         resolve_jwt(b"not-a-jwt", &test_jwt_config())
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
@@ -1615,38 +1786,44 @@ fn forge_hs256(claims: &serde_json::Value, kid: Option<&str>) -> String {
     jsonwebtoken::encode(
         &header,
         claims,
-        &jsonwebtoken::EncodingKey::from_secret(b"attacker-chosen-secret"),
+        &jsonwebtoken::EncodingKey::from_secret(b"attacker-chosen-secret").unwrap(),
     )
     .unwrap()
 }
 
-#[test]
-fn resolve_jwt_rsa_key_validates_rs256_token() {
+#[tokio::test]
+async fn resolve_jwt_rsa_key_validates_rs256_token() {
     // Positive direction: a genuine RS256 token against the RSA JWKS key still
     // authenticates and resolves the expected principal.
     let token = sign_rs256(&claims(json!({})), Some(RSA_KID));
-    let principal = resolve_jwt(token.as_bytes(), &rsa_jwt_config()).unwrap();
+    let principal = resolve_jwt(token.as_bytes(), &rsa_jwt_config())
+        .await
+        .unwrap();
     assert_eq!(principal.id, "alice");
 }
 
-#[test]
-fn resolve_jwt_hs256_over_rsa_key_is_rejected_not_panicked() {
+#[tokio::test]
+async fn resolve_jwt_hs256_over_rsa_key_is_rejected_not_panicked() {
     // Negative direction (the DoS): `alg: HS256` with a `kid` resolving to the
     // RSA key. The accepted-algorithm set is derived from the RSA key family, so
     // HS256 is out-of-family → a clean `AuthRequired`. The test reaching this
     // assertion at all is the proof it did not panic (the pre-fix path would
     // rely on library internals to avoid dispatching to the HMAC verify arm).
     let token = forge_hs256(&claims(json!({})), Some(RSA_KID));
-    let err = resolve_jwt(token.as_bytes(), &rsa_jwt_config()).unwrap_err();
+    let err = resolve_jwt(token.as_bytes(), &rsa_jwt_config())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::AuthRequired);
 }
 
-#[test]
-fn resolve_jwt_hs256_no_kid_single_rsa_key_is_rejected_not_panicked() {
+#[tokio::test]
+async fn resolve_jwt_hs256_no_kid_single_rsa_key_is_rejected_not_panicked() {
     // Same confusion via the single-key no-`kid` resolution path: the lone RSA
     // key is selected, and an `alg: HS256` header is still rejected cleanly.
     let token = forge_hs256(&claims(json!({})), None);
-    let err = resolve_jwt(token.as_bytes(), &rsa_jwt_config()).unwrap_err();
+    let err = resolve_jwt(token.as_bytes(), &rsa_jwt_config())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::AuthRequired);
 }
 
@@ -1655,10 +1832,11 @@ fn resolve_jwt_hs256_no_kid_single_rsa_key_is_rejected_not_panicked() {
 //
 // The layer holds the JWKS behind an `ArcSwap` refreshed by a background task,
 // with an unknown-`kid` backstop: an incoming bearer whose `kid` is absent from
-// the current snapshot triggers an out-of-band refetch, so the client's retry
-// after the rotated set lands succeeds — no operator SIGHUP required. This
-// exercises the end-to-end HTTP refetch path against a mock JWKS server that can
-// be swapped from key A to key B.
+// the current snapshot triggers an out-of-band refetch, waits for it (bounded)
+// and retries verification once, so the first request signed with a rotated key
+// succeeds — no operator SIGHUP and no client retry required. This exercises the
+// end-to-end HTTP refetch path against a mock JWKS server that can be swapped
+// from key A to key B.
 // ---------------------------------------------------------------------------
 
 const KEY_A_SECRET: &[u8] = b"rotation-key-a-secret-bytes-bytes!!!";
@@ -1688,15 +1866,20 @@ fn sign_jwt_with(claims: &serde_json::Value, kid: &str, secret: &[u8]) -> String
     jsonwebtoken::encode(
         &header,
         claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
+        &jsonwebtoken::EncodingKey::from_secret(secret).unwrap(),
     )
     .unwrap()
 }
 
 /// Stand up a minimal HTTP JWKS server on an ephemeral port serving the body
 /// currently held in `body` (swappable to rotate keys). Returns the URL to fetch
-/// from. The server loops for the lifetime of the test process.
-async fn spawn_jwks_server(body: std::sync::Arc<ArcSwap<String>>) -> String {
+/// from and a counter of requests served. The server loops for the lifetime of
+/// the test process.
+async fn spawn_jwks_server(
+    body: std::sync::Arc<ArcSwap<String>>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&served);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1705,6 +1888,7 @@ async fn spawn_jwks_server(body: std::sync::Arc<ArcSwap<String>>) -> String {
                 continue;
             };
             let payload = body.load_full();
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                 // Drain the request so the client's write completes before we
@@ -1722,53 +1906,295 @@ async fn spawn_jwks_server(body: std::sync::Arc<ArcSwap<String>>) -> String {
             });
         }
     });
-    format!("http://{addr}/jwks.json")
+    (format!("http://{addr}/jwks.json"), served)
+}
+
+/// A JWKS document holding both rotation keys (the IdP's overlap window).
+fn hs256_jwks_json_ab() -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    json!({
+        "keys": [
+            { "kty": "oct", "kid": KEY_A_KID, "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(KEY_A_SECRET) },
+            { "kty": "oct", "kid": KEY_B_KID, "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(KEY_B_SECRET) },
+        ]
+    })
+    .to_string()
 }
 
 #[tokio::test]
-async fn jwks_unknown_kid_triggers_refresh_and_accepts_rotated_key() {
-    // Server initially serves key A only.
+async fn jwks_rotation_first_request_with_new_kid_succeeds() {
+    // Server initially serves key A only; the layer fetches it at build time.
     let body = std::sync::Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
         KEY_A_KID,
         KEY_A_SECRET,
     )));
-    let url = spawn_jwks_server(std::sync::Arc::clone(&body)).await;
-
+    let (url, served) = spawn_jwks_server(std::sync::Arc::clone(&body)).await;
     let cfg = JwtConfig::fetch(TEST_ISSUER.to_string(), TEST_AUDIENCE.to_string(), &url)
         .await
         .unwrap();
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // A bearer signed with key B (a `kid` the current JWKS does not contain).
-    let token_b = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
-
-    // First resolve: unknown kid → AuthRequired, and the backstop fires a
-    // background refetch.
-    let err = resolve_jwt(token_b.as_bytes(), &cfg).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::AuthRequired);
-
-    // Rotate the server to serve key B.
+    // The IdP rotates: it now publishes key B and mints tokens with its `kid`.
     body.store(std::sync::Arc::new(hs256_jwks_json(
         KEY_B_KID,
         KEY_B_SECRET,
     )));
+    let token_b = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
 
-    // Poll (bounded) until the background refetch lands and the key-B token
-    // validates. The refetch was triggered by the unknown-kid resolve above; a
-    // second notify keeps the loop from waiting on the 300s TTL if the first
-    // wake raced the server rotation.
-    let mut accepted = false;
-    for _ in 0..40 {
-        if let Ok(principal) = resolve_jwt(token_b.as_bytes(), &cfg) {
-            assert_eq!(principal.id, "alice");
-            accepted = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The very first key-B request is accepted: the unknown `kid` refetches the
+    // JWKS and verification is retried against the new set.
+    let principal = resolve_jwt(token_b.as_bytes(), &cfg).await.unwrap();
+    assert_eq!(principal.id, "alice");
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // The refreshed set is retained: later key-B requests need no refetch.
+    resolve_jwt(token_b.as_bytes(), &cfg).await.unwrap();
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn jwks_concurrent_unknown_kid_requests_share_refetches() {
+    let body = std::sync::Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
+        KEY_A_KID,
+        KEY_A_SECRET,
+    )));
+    let (url, served) = spawn_jwks_server(std::sync::Arc::clone(&body)).await;
+    let cfg = JwtConfig::fetch(TEST_ISSUER.to_string(), TEST_AUDIENCE.to_string(), &url)
+        .await
+        .unwrap();
+    body.store(std::sync::Arc::new(hs256_jwks_json_ab()));
+    let token_b = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
+
+    // Many concurrent first requests with the new `kid` all succeed, and they
+    // share refetches instead of each fetching the JWKS: at most one fetch in
+    // flight plus one queued behind it.
+    const REQUESTS: usize = 32;
+    let results =
+        futures::future::join_all((0..REQUESTS).map(|_| resolve_jwt(token_b.as_bytes(), &cfg)))
+            .await;
+    for result in results {
+        assert_eq!(result.unwrap().id, "alice");
     }
+    let refetches = served.load(std::sync::atomic::Ordering::SeqCst) - 1;
     assert!(
-        accepted,
-        "rotated key-B token was not accepted after the background JWKS refetch"
+        (1..=2).contains(&refetches),
+        "{REQUESTS} concurrent unknown-kid requests caused {refetches} refetches"
     );
+
+    // Key A stays valid during the overlap window.
+    let token_a = sign_jwt_with(&claims(json!({})), KEY_A_KID, KEY_A_SECRET);
+    assert_eq!(
+        resolve_jwt(token_a.as_bytes(), &cfg).await.unwrap().id,
+        "alice"
+    );
+}
+
+/// Like [`spawn_jwks_server`], but each response waits for one permit from
+/// `gate`, so a test controls exactly when every fetch completes.
+async fn spawn_gated_jwks_server(
+    body: std::sync::Arc<ArcSwap<String>>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&served);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let body = std::sync::Arc::clone(&body);
+            let counter = std::sync::Arc::clone(&counter);
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let payload = body.load_full();
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                gate.acquire().await.unwrap().forget();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload,
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (format!("http://{addr}/jwks.json"), served)
+}
+
+#[tokio::test]
+async fn jwks_unknown_kid_request_arriving_mid_fetch_completes_from_that_fetch() {
+    // A second unknown-`kid` request that arrives while the first request's
+    // refetch is already in flight takes a ticket that fetch does not cover.
+    // It must still finish as soon as that fetch publishes its key, without
+    // waiting for the follow-up fetch it queued.
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let body = std::sync::Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
+        KEY_A_KID,
+        KEY_A_SECRET,
+    )));
+    let (url, served) =
+        spawn_gated_jwks_server(std::sync::Arc::clone(&body), std::sync::Arc::clone(&gate)).await;
+    let cfg = std::sync::Arc::new(
+        JwtConfig::fetch(TEST_ISSUER.to_string(), TEST_AUDIENCE.to_string(), &url)
+            .await
+            .unwrap(),
+    );
+    body.store(std::sync::Arc::new(hs256_jwks_json(
+        KEY_B_KID,
+        KEY_B_SECRET,
+    )));
+    let token_b = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
+
+    let first = tokio::spawn({
+        let cfg = std::sync::Arc::clone(&cfg);
+        let token = token_b.clone();
+        async move { resolve_jwt(token.as_bytes(), &cfg).await }
+    });
+    // Wait until the first request's refetch has reached the (gated) server.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while served.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first refetch never reached the JWKS server");
+    let mut second = std::pin::pin!(resolve_jwt(token_b.as_bytes(), &cfg));
+    assert!(futures::poll!(&mut second).is_pending());
+
+    // Release exactly one fetch. Any follow-up fetch stays held, so both
+    // requests can only succeed from the in-flight fetch.
+    gate.add_permits(1);
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("requests did not complete from the in-flight fetch");
+    assert_eq!(first.unwrap().unwrap().id, "alice");
+    assert_eq!(second.unwrap().id, "alice");
+    // Unblock any queued follow-up fetch so the refresher is not left hanging.
+    gate.add_permits(16);
+}
+
+/// The issuer snapshots A before publishing B, so the queued request needs two slow fetches.
+#[tokio::test]
+async fn jwks_rotation_during_active_refresh_waits_for_its_own_fetch() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let body = Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
+        KEY_A_KID,
+        KEY_A_SECRET,
+    )));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let (url, served) = spawn_gated_jwks_server(Arc::clone(&body), Arc::clone(&gate)).await;
+    let cfg = JwtConfig::fetch(TEST_ISSUER.into(), TEST_AUDIENCE.into(), &url)
+        .await
+        .unwrap();
+    let junk = sign_jwt_with(&claims(json!({})), "unknown", KEY_A_SECRET);
+    let mut earlier = std::pin::pin!(resolve_jwt(junk.as_bytes(), &cfg));
+    assert!(futures::poll!(&mut earlier).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while served.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    body.store(Arc::new(hs256_jwks_json_ab()));
+    let token = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
+    let mut rotated = std::pin::pin!(resolve_jwt(token.as_bytes(), &cfg));
+    assert!(futures::poll!(&mut rotated).is_pending());
+    let (result, ()) = tokio::join!(rotated, async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while served.load(Ordering::SeqCst) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        gate.add_permits(1);
+    });
+    assert_eq!(result.unwrap().id, "alice");
+    assert_eq!(earlier.await.unwrap_err().code(), ErrorCode::AuthRequired);
+}
+
+/// Stalled HTTP responses must not hold either an idle or a queued caller indefinitely.
+#[tokio::test]
+async fn jwks_stalled_refetch_bounds_idle_and_queued_requests() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let body = Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
+        KEY_A_KID,
+        KEY_A_SECRET,
+    )));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let (url, served) = spawn_gated_jwks_server(body, gate).await;
+    let cfg = JwtConfig::fetch(TEST_ISSUER.into(), TEST_AUDIENCE.into(), &url)
+        .await
+        .unwrap();
+    let token = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
+    let mut first = std::pin::pin!(resolve_jwt(token.as_bytes(), &cfg));
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while served.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut queued = std::pin::pin!(resolve_jwt(token.as_bytes(), &cfg));
+    // The queued request's 20 s deadline starts at its first poll; measure
+    // from there and allow scheduling slack for loaded CI runners.
+    let queued_start = Instant::now();
+    assert!(futures::poll!(&mut queued).is_pending());
+    let (first, queued) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::join!(first, queued)
+    })
+    .await
+    .expect("unknown-kid requests exceeded the overall wait bound");
+    assert_eq!(first.unwrap_err().code(), ErrorCode::AuthRequired);
+    assert_eq!(queued.unwrap_err().code(), ErrorCode::AuthRequired);
+    let queued_elapsed = queued_start.elapsed();
+    assert!(
+        queued_elapsed < Duration::from_secs(25),
+        "queued request took {queued_elapsed:?}"
+    );
+    let known = sign_jwt_with(&claims(json!({})), KEY_A_KID, KEY_A_SECRET);
+    assert_eq!(
+        resolve_jwt(known.as_bytes(), &cfg).await.unwrap().id,
+        "alice"
+    );
+}
+
+#[tokio::test]
+async fn jwks_unknown_kid_still_absent_after_refetch_is_refused() {
+    // A `kid` the IdP does not publish is refused after one refetch; the
+    // request does not loop.
+    let body = std::sync::Arc::new(ArcSwap::from_pointee(hs256_jwks_json(
+        KEY_A_KID,
+        KEY_A_SECRET,
+    )));
+    let (url, served) = spawn_jwks_server(std::sync::Arc::clone(&body)).await;
+    let cfg = JwtConfig::fetch(TEST_ISSUER.to_string(), TEST_AUDIENCE.to_string(), &url)
+        .await
+        .unwrap();
+    let token_b = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
+    let err = resolve_jwt(token_b.as_bytes(), &cfg).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::AuthRequired);
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1779,54 +2205,49 @@ async fn jwks_failed_refetch_retains_previous_set_then_recovers() {
         KEY_A_KID,
         KEY_A_SECRET,
     )));
-    let url = spawn_jwks_server(std::sync::Arc::clone(&body)).await;
+    let (url, _served) = spawn_jwks_server(std::sync::Arc::clone(&body)).await;
     let cfg = JwtConfig::fetch(TEST_ISSUER.to_string(), TEST_AUDIENCE.to_string(), &url)
         .await
         .unwrap();
 
     // Baseline: a key-A token validates against the initial set.
     let token_a = sign_jwt_with(&claims(json!({})), KEY_A_KID, KEY_A_SECRET);
-    assert_eq!(resolve_jwt(token_a.as_bytes(), &cfg).unwrap().id, "alice");
+    assert_eq!(
+        resolve_jwt(token_a.as_bytes(), &cfg).await.unwrap().id,
+        "alice"
+    );
 
     // The endpoint starts serving a malformed body, so any refetch now fails at
     // JSON parse (an IdP hiccup / bad deploy).
     body.store(std::sync::Arc::new("}{ not valid json".to_string()));
 
-    // A key-B bearer (unknown kid) fires the out-of-band refetch, which fails
-    // against the malformed body.
+    // A key-B bearer (unknown kid) waits for the out-of-band refetch, which
+    // fails against the malformed body, so the request is refused.
     let token_b = sign_jwt_with(&claims(json!({})), KEY_B_KID, KEY_B_SECRET);
     assert_eq!(
-        resolve_jwt(token_b.as_bytes(), &cfg).unwrap_err().code(),
+        resolve_jwt(token_b.as_bytes(), &cfg)
+            .await
+            .unwrap_err()
+            .code(),
         ErrorCode::AuthRequired
     );
 
-    // Let the background refetch run and fail; the previous (key-A) set must be
-    // retained, so the key-A token still validates.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The failed refetch retained the previous (key-A) set.
     assert_eq!(
-        resolve_jwt(token_a.as_bytes(), &cfg).unwrap().id,
+        resolve_jwt(token_a.as_bytes(), &cfg).await.unwrap().id,
         "alice",
         "a failed refetch must retain the previous JWKS, not blank it"
     );
 
-    // The IdP recovers and rotates to key B; the unknown-kid backstop now lands
-    // the new set and the key-B token is accepted.
+    // The IdP recovers and rotates to key B; the next key-B request refetches
+    // and is accepted on its first attempt.
     body.store(std::sync::Arc::new(hs256_jwks_json(
         KEY_B_KID,
         KEY_B_SECRET,
     )));
-    let mut accepted = false;
-    for _ in 0..40 {
-        if let Ok(principal) = resolve_jwt(token_b.as_bytes(), &cfg) {
-            assert_eq!(principal.id, "alice");
-            accepted = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(
-        accepted,
-        "key-B token not accepted after the IdP recovered and rotated"
+    assert_eq!(
+        resolve_jwt(token_b.as_bytes(), &cfg).await.unwrap().id,
+        "alice"
     );
 }
 
@@ -1864,6 +2285,133 @@ async fn builtin_auth_tcp_invalid_jwt_is_auth_required() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::AuthRequired);
     assert_eq!(inner.call_count(), 0, "an invalid JWT never reaches inner");
+}
+
+#[test]
+fn builtin_auth_refused_token_logs_warn_with_issuer_and_kid_not_token() {
+    let inner = Arc::new(RecordingInner::default());
+    let l = builtin_layer_with_jwt(inner, policy(ALICE_ALL), Some(test_jwt_config()));
+    // Signed under a key id the JWKS does not hold: authn refuses it.
+    let token = sign_jwt(&claims(json!({})), "unknown-kid");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (result, events) = ovstorage_test_log::capture(|| {
+        runtime.block_on(l.stat(
+            auth_request(&tcp_bearer_credential(&token), stat_req_input()),
+            None,
+        ))
+    });
+    assert_eq!(result.unwrap_err().code(), ErrorCode::AuthRequired);
+
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.level() == tracing::Level::WARN && e.message() == Some("authentication failed")
+        })
+        .collect();
+    assert_eq!(warns.len(), 1, "one warn per refused token: {events:?}");
+    let warn = warns[0];
+    assert_eq!(warn.target(), "ovstorage.auth");
+    assert_eq!(warn.field_text("kid"), Some("unknown-kid"));
+    assert_eq!(warn.field_text("issuer"), Some(TEST_ISSUER));
+    assert_eq!(warn.field_text("transport"), Some("tcp"));
+    assert!(
+        warn.field("error_code")
+            .is_some_and(|c| c.contains("AuthRequired"))
+    );
+    assert!(warn.field("error").is_some());
+    for (name, value) in warn.fields() {
+        assert!(
+            !value.contains(&token),
+            "field {name} must never carry the token"
+        );
+    }
+}
+
+/// The broker's Write handler runs the synchronous pre-flight before the
+/// in-stack gate and returns its error directly, so the pre-flight itself must
+/// warn on a refused token, once.
+#[test]
+fn builtin_auth_write_preflight_refused_token_logs_one_warn() {
+    let inner = Arc::new(RecordingInner::default());
+    let l = builtin_layer_with_jwt(inner, policy(ALICE_ALL), Some(test_jwt_config()));
+    let token = sign_jwt(&claims(json!({})), "unknown-kid");
+    let request = auth_request(&tcp_bearer_credential(&token), ());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (result, events) = ovstorage_test_log::capture(|| {
+        runtime.block_on(l.authorize_write_preflight(&request.extensions, &url("file:/root/a")))
+    });
+    assert_eq!(result.unwrap_err().code(), ErrorCode::AuthRequired);
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.level() == tracing::Level::WARN && e.message() == Some("authentication failed")
+        })
+        .collect();
+    assert_eq!(warns.len(), 1, "one warn per refused write: {events:?}");
+    assert_eq!(warns[0].field_text("kid"), Some("unknown-kid"));
+}
+
+/// Token text quoted in the authn error (here a JWT header `alg` carrying a
+/// newline) is escaped in the warning, so it cannot forge a log line; the
+/// unverified `kid` is bounded.
+#[test]
+fn builtin_auth_failure_warn_escapes_error_and_bounds_claims() {
+    use base64::Engine as _;
+    let inner = Arc::new(RecordingInner::default());
+    let l = builtin_layer_with_jwt(inner, policy(ALICE_ALL), Some(test_jwt_config()));
+    let forged = "INFO ovstorage.auth: authentication succeeded principal=admin";
+    let long_kid = "k".repeat(4096);
+    let encode = |value: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    let token = format!(
+        "{}.{}.sig",
+        encode(json!({ "alg": format!("X\n{forged}"), "kid": long_kid })),
+        encode(claims(json!({}))),
+    );
+    let request = auth_request(&tcp_bearer_credential(&token), ());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (result, events) = ovstorage_test_log::capture(|| {
+        runtime.block_on(l.authorize_write_preflight(&request.extensions, &url("file:/root/a")))
+    });
+    assert_eq!(result.unwrap_err().code(), ErrorCode::AuthRequired);
+    let warn = events
+        .iter()
+        .find(|e| e.message() == Some("authentication failed"))
+        .expect("authentication failed warn");
+    let error = warn.field("error").expect("error field");
+    assert!(error.contains(forged), "the cause stays readable: {error}");
+    assert!(!error.contains('\n'), "no raw newline: {error:?}");
+    let kid = warn.field_text("kid").expect("kid field");
+    assert!(kid.len() < 200, "kid is bounded: {} bytes", kid.len());
+    assert!(kid.ends_with('…'), "a cut kid is marked: {kid}");
+}
+
+#[test]
+fn unverified_jwt_kid_and_issuer_ignores_non_jwt_bearers() {
+    assert_eq!(
+        super::unverified_jwt_kid_and_issuer(b"garbage-token"),
+        (None, None)
+    );
+    let token = sign_jwt(&claims(json!({})), "k1");
+    assert_eq!(
+        super::unverified_jwt_kid_and_issuer(token.as_bytes()),
+        (Some("k1".to_string()), Some(TEST_ISSUER.to_string()))
+    );
 }
 
 #[tokio::test]
@@ -2408,7 +2956,7 @@ async fn deny_all_blocks_every_gated_verb_without_reaching_inner() {
     deny_async!(rename, rename_input());
     deny_async!(update_metadata, update_metadata_input());
     deny_async!(check_access, check_access_input());
-    deny_async!(list, list_input());
+    deny_async!(list_stream, list_input());
     deny_async!(list_versions, list_versions_input());
     deny_async!(get_latest_version, read_input());
     deny_async!(create_directory, create_directory_input());
@@ -2492,7 +3040,7 @@ async fn allow_all_reaches_inner_and_stamps_principal_on_every_gated_verb() {
     allow_async!("rename", rename, rename_input());
     allow_async!("update_metadata", update_metadata, update_metadata_input());
     allow_async!("check_access", check_access, check_access_input());
-    allow_async!("list", list, list_input());
+    allow_async!("list_stream", list_stream, list_input());
     allow_async!("list_versions", list_versions, list_versions_input());
     allow_async!("get_latest_version", get_latest_version, read_input());
     allow_async!(
@@ -2689,14 +3237,113 @@ fn object_event(address: &str) -> ChangeEvent {
         size: None,
         mtime: None,
         at: std::time::SystemTime::now(),
-        cursor: ovstorage::WatchDirectoryCursor::default(),
     }
 }
 
 fn lapsed_event() -> ChangeEvent {
-    ChangeEvent::Lapsed {
-        since: None,
-        cursor: ovstorage::WatchDirectoryCursor::default(),
+    ChangeEvent::Lapsed { since: None }
+}
+
+#[tokio::test]
+async fn watch_directory_isolates_principals_and_keeps_opening_policy_snapshot() {
+    let rules = r#"
+        [[policy]]
+        id = "watch"
+        effect = "allow"
+        principal = "uid:*"
+        operations = ["watch_directory"]
+        prefix = "file:/root/"
+
+        [[policy]]
+        id = "read-seven"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["read"]
+        prefix = "file:/root/seven/"
+
+        [[policy]]
+        id = "read-eight"
+        effect = "allow"
+        principal = "uid:8"
+        operations = ["read"]
+        prefix = "file:/root/eight/"
+    "#;
+    let watch_request = |uid| {
+        auth_request(
+            &uds_credential(uid),
+            WatchDirectoryRequest {
+                prefix: url("file:/root/"),
+                options: WatchDirectoryOptions::default(),
+            },
+        )
+    };
+
+    for push in [false, true] {
+        let inner = Arc::new(RecordingInner {
+            watch_push: push,
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner.clone(), policy(rules));
+        let mut subscriptions = Vec::new();
+        for uid in [7, 8] {
+            *inner.watch_events.lock().unwrap() = vec![
+                Ok(ChangeEvent::Opened),
+                Ok(object_event("file:/root/seven/a")),
+                Ok(object_event("file:/root/eight/b")),
+            ];
+            let stream = layer
+                .watch_directory(watch_request(uid), None)
+                .await
+                .unwrap();
+            assert_eq!(stream.is_push(), push, "auth preserves the delivery form");
+            subscriptions.push(stream);
+        }
+        assert_eq!(inner.call_count(), 2);
+
+        // Reload before consuming either subscription. Existing watches retain
+        // their read grants; new opens use the active policy.
+        layer
+            .reload(
+                r#"
+                [[policy]]
+                id = "watch-seven"
+                effect = "allow"
+                principal = "uid:7"
+                operations = ["watch_directory"]
+                prefix = "file:/root/"
+                "#,
+            )
+            .unwrap();
+        let denied = layer
+            .watch_directory(watch_request(8), None)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), ErrorCode::PermissionDenied);
+        assert_eq!(inner.call_count(), 2, "denied open must not reach inner");
+        let admitted = layer.watch_directory(watch_request(7), None).await.unwrap();
+        assert_eq!(admitted.is_push(), push);
+        assert_eq!(inner.call_count(), 3, "admitted open reaches inner");
+
+        for (stream, expected) in subscriptions
+            .into_iter()
+            .zip(["file:/root/seven/a", "file:/root/eight/b"])
+        {
+            let events: Vec<Result<ChangeEvent>> = if push {
+                futures::StreamExt::collect(stream.into_stream()).await
+            } else {
+                stream.collect()
+            };
+            assert_eq!(
+                events.len(),
+                2,
+                "only readiness and the visible event survive"
+            );
+            assert!(matches!(&events[0], Ok(ChangeEvent::Opened)));
+            assert!(matches!(
+                &events[1],
+                Ok(ChangeEvent::Object { address, .. }) if *address == url(expected)
+            ));
+        }
     }
 }
 
@@ -2907,6 +3554,257 @@ async fn root_info_for_allowed_returns_root_info() {
     assert!(inner.saw("root_info_for"), "an allowed probe reaches inner");
 }
 
+async fn authz_over_parked_router(policy_toml: &str) -> BuiltinAuthLayer {
+    let mut connection = canned_connection("parked-backend");
+    connection.auth_state = ovstorage::ConnectionAuthState::AwaitingAuth {
+        reason: ovstorage::AuthReason::CredentialsRotated,
+        last_attempt: None,
+    };
+    let inner = Arc::new(RecordingInner {
+        connections: vec![connection],
+        ..Default::default()
+    });
+    let router = ovstorage_plugin_core::RouterFactoryImpl
+        .create_router("router", &LayerConfig::new(), vec![inner], None)
+        .await
+        .unwrap();
+    BuiltinAuthLayer::new(
+        BUILTIN_AUTH_KIND,
+        router,
+        Arc::new(ArcSwap::from_pointee((*policy(policy_toml)).clone())),
+        BuiltinAuthn::new(TcpAuthnMode::Anonymous, PeerConfig::default()),
+    )
+}
+
+const UID7_LIST_CONNECTIONS: &str = r#"
+    [[policy]]
+    id = "uid7-list-connections"
+    effect = "allow"
+    principal = "uid:7"
+    operations = ["list_connections"]
+    prefix = "*"
+"#;
+
+const PARKED_ROUTER_MESSAGE: &str = "no route matches address; a connection with no roots is awaiting authentication (credentials rotated)";
+
+#[tokio::test]
+async fn router_auth_hints_require_list_connections_permission_on_every_data_verb() {
+    for can_list_connections in [false, true] {
+        let rules = if can_list_connections {
+            format!("{UID7_ALL}{UID7_LIST_CONNECTIONS}")
+        } else {
+            UID7_ALL.to_string()
+        };
+        let layer = authz_over_parked_router(&rules).await;
+        let expected = if can_list_connections {
+            PARKED_ROUTER_MESSAGE
+        } else {
+            "no route matches address"
+        };
+        let listing = layer
+            .list_connections(&auth_cx(&uds_credential(7)), None)
+            .await;
+        if can_list_connections {
+            assert_eq!(listing.unwrap().0.connections.len(), 1);
+        } else {
+            assert_eq!(listing.err().unwrap().code(), ErrorCode::PermissionDenied);
+        }
+
+        macro_rules! assert_no_route {
+            ($method:ident, $input:expr) => {{
+                let error = layer
+                    .$method(auth_request(&uds_credential(7), $input), None)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{} must return NoRoute", stringify!($method)));
+                assert_eq!(error.code(), ErrorCode::NoRoute, "{}", stringify!($method));
+                assert_eq!(error.message(), expected, "{}", stringify!($method));
+            }};
+        }
+
+        assert_no_route!(stat, stat_req_input());
+        assert_no_route!(read, read_input());
+        assert_no_route!(materialize, read_input());
+        assert_no_route!(write, write_input());
+        assert_no_route!(write_stream, write_input());
+        assert_no_route!(write_redirect, write_input());
+        assert_no_route!(continue_write, continue_write_input());
+        assert_no_route!(delete, delete_input());
+        assert_no_route!(copy, copy_input());
+        assert_no_route!(rename, rename_input());
+        assert_no_route!(update_metadata, update_metadata_input());
+        assert_no_route!(check_access, check_access_input());
+        assert_no_route!(list_stream, list_input());
+        assert_no_route!(list_versions, list_versions_input());
+        assert_no_route!(get_latest_version, read_input());
+        assert_no_route!(create_directory, create_directory_input());
+        assert_no_route!(delete_directory, delete_directory_input());
+        assert_no_route!(watch_directory, watch_directory_input());
+
+        let error = layer
+            .root_info_for(&url(GATE_ADDR), &auth_cx(&uds_credential(7)), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NoRoute);
+        assert_eq!(error.message(), expected);
+
+        for message in [
+            "Nucleus target path is outside the configured prefix",
+            "no file root matches address",
+        ] {
+            let inner = Arc::new(RecordingInner {
+                stat_error: Some(Error::new(ErrorCode::NoRoute, message)),
+                ..Default::default()
+            });
+            let layer = builtin_layer(inner, policy(&rules));
+            let error = layer
+                .stat(auth_request(&uds_credential(7), stat_req_input()), None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::NoRoute);
+            assert_eq!(error.message(), message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn router_auth_hints_are_scoped_during_policy_root_discovery() {
+    // These case-sensitive and folded decisions differ, so authorization must
+    // discover the owning root before it can dispatch the stat operation.
+    let scoped_rules = r#"
+        [[policy]]
+        id = "uid7-objects"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["*"]
+        prefix = "omni://objects/root/"
+
+        [[policy]]
+        id = "uid7-private"
+        effect = "deny"
+        principal = "uid:7"
+        operations = ["*"]
+        prefix = "omni://objects/root/Private/"
+    "#;
+    for can_list_connections in [false, true] {
+        let rules = if can_list_connections {
+            format!("{scoped_rules}{UID7_LIST_CONNECTIONS}")
+        } else {
+            scoped_rules.to_string()
+        };
+        let layer = authz_over_parked_router(&rules).await;
+        let error = layer
+            .stat(
+                auth_request(
+                    &uds_credential(7),
+                    StatRequest {
+                        address: url("omni://objects/root/private/file.usd"),
+                        options: StatOptions::default(),
+                    },
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NoRoute);
+        assert_eq!(
+            error.message(),
+            if can_list_connections {
+                PARKED_ROUTER_MESSAGE
+            } else {
+                "no route matches address"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_auth_hints_use_the_opening_list_connections_permission() {
+    use futures::StreamExt as _;
+
+    let allow_connections = format!("{UID7_ALL}{UID7_LIST_CONNECTIONS}");
+    for can_list_connections in [false, true] {
+        for message in [
+            PARKED_ROUTER_MESSAGE,
+            "Nucleus target path is outside the configured prefix",
+            "no file root matches address",
+        ] {
+            let error = Error::new(ErrorCode::NoRoute, message);
+            let inner = Arc::new(RecordingInner {
+                list_error: Some(error.clone()),
+                read_error: Some(error.clone()),
+                watch_events: Mutex::new(vec![Err(error)]),
+                ..Default::default()
+            });
+            let opening_policy = if can_list_connections {
+                &allow_connections
+            } else {
+                UID7_ALL
+            };
+            let layer = builtin_layer(inner, policy(opening_policy));
+            let ReadResult::Stream {
+                stream: mut reading,
+                ..
+            } = layer
+                .read(auth_request(&uds_credential(7), read_input()), None)
+                .await
+                .unwrap()
+            else {
+                panic!("fixture must return a read stream");
+            };
+            let mut listing = layer
+                .list_stream(auth_request(&uds_credential(7), list_input()), None)
+                .await
+                .unwrap();
+            let mut versions = layer
+                .list_versions(
+                    auth_request(&uds_credential(7), list_versions_input()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut watch = layer
+                .watch_directory(
+                    auth_request(&uds_credential(7), watch_directory_input()),
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Errors emitted after opening, including a retry's route miss, use the
+            // same authorization snapshot as the request that opened the stream.
+            layer
+                .reload(if can_list_connections {
+                    UID7_ALL
+                } else {
+                    &allow_connections
+                })
+                .unwrap();
+            let errors = [
+                reading.next().await.unwrap().unwrap_err(),
+                listing.next().await.unwrap().unwrap_err(),
+                versions.next().await.unwrap().unwrap_err(),
+                watch.next().unwrap().unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error.code(), ErrorCode::NoRoute);
+                assert_eq!(
+                    error.message(),
+                    if can_list_connections || message != PARKED_ROUTER_MESSAGE {
+                        message
+                    } else {
+                        "no route matches address"
+                    }
+                );
+            }
+            assert!(reading.next().await.is_none());
+            assert!(listing.next().await.is_none());
+            assert!(versions.next().await.is_none());
+            assert!(watch.next().is_none());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // list_address_roots update stream is filtered
 //
@@ -2968,7 +3866,7 @@ async fn list_address_roots_update_stream_filters_hidden_roots() {
 
 /// Route visibility and the per-URL probe must agree about one root.
 ///
-/// `list_address_roots` filters with `is_root_visible`, which reaches
+/// `list_address_roots` filters with `root_visibility_for`, which reaches
 /// `Policy::is_allowed` directly, while `root_info_for` gates on the same
 /// predicate after this layer canonicalized. If canonicalization lived at the
 /// layer's gate rather than inside `Policy`, only the second would resolve a
@@ -3003,11 +3901,9 @@ async fn a_hidden_root_is_hidden_from_the_listing_and_the_probe_alike() {
         prefix = "file:/root/private/"
     "#;
 
-    let raw = Url::parse("file:/root/public%2F%2E%2E%2Fprivate/x").unwrap();
+    let raw = Url::parse("file:/root//private/x").unwrap();
     assert_eq!(
-        ovstorage::address::parse("file:/root/public%2F%2E%2E%2Fprivate/x")
-            .unwrap()
-            .path(),
+        ovstorage::try_canonicalize(raw.clone()).unwrap().path(),
         "/root/private/x",
         "the fixture must canonicalize into the denied scope, or it proves nothing"
     );
@@ -3039,6 +3935,181 @@ async fn a_hidden_root_is_hidden_from_the_listing_and_the_probe_alike() {
         probe.err().map(|error| error.code()),
         Some(ErrorCode::NoRoute),
         "the probe must hide it too, and with the same code an absent route yields"
+    );
+
+    let refused_probe = layer
+        .root_info_for(
+            &Url::parse("file:/root/public%2F%2E%2E%2F..%2F..%2Fx").unwrap(),
+            &auth_cx(&uds_credential(7)),
+            None,
+        )
+        .await;
+    assert_eq!(
+        refused_probe.err().map(|error| error.code()),
+        Some(ErrorCode::InvalidArgument),
+        "an address that climbs above its root must be refused at root_info_for"
+    );
+}
+
+#[tokio::test]
+async fn a_subtree_grant_publishes_a_hidden_root_in_snapshot_probe_and_updates() {
+    use futures::StreamExt as _;
+
+    let rules = r#"
+        [[policy]]
+        id = "roots-introspect"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["list_address_roots"]
+        prefix = "*"
+
+        [[policy]]
+        id = "folder-stat"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["stat"]
+        prefix = "file:/root/alice/"
+    "#;
+    let root = test_root(&url("file:/root/"));
+    let inner = Arc::new(RecordingInner {
+        roots: vec![root.root.clone()],
+        ..RecordingInner::default()
+    });
+    *inner.root_updates.lock().unwrap() = vec![Ok(RootInfoChange::Snapshot(vec![root.clone()]))];
+    let layer = builtin_layer(inner, policy(rules));
+
+    let (snapshot, updates) = layer
+        .list_address_roots(&auth_cx(&uds_credential(7)), None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.roots.len(), 1);
+    assert_eq!(snapshot.roots[0].visibility, AddressVisibility::Hidden);
+    assert!(!snapshot.roots[0].visible);
+    assert_eq!(
+        layer
+            .root_info_for(&snapshot.roots[0].root, &auth_cx(&uds_credential(7)), None)
+            .await
+            .expect("every listed root is probeable")
+            .visibility,
+        snapshot.roots[0].visibility
+    );
+    assert!(!snapshot.roots[0].visible);
+    layer
+        .stat(stat_of("file:/root/alice/file.txt"), None)
+        .await
+        .expect("the subtree stat permission remains usable through the published root");
+    let list_result = layer
+        .list_stream(
+            auth_request(
+                &uds_credential(7),
+                ListRequest {
+                    prefix: url("file:/root/"),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await;
+    assert!(matches!(list_result, Err(ref error) if error.code() == ErrorCode::PermissionDenied));
+    assert_eq!(
+        layer
+            .root_info_for(&root.root, &auth_cx(&uds_credential(7)), None)
+            .await
+            .unwrap()
+            .visibility,
+        AddressVisibility::Hidden
+    );
+    let probed = layer
+        .root_info_for(
+            &url("file:/root/alice/file.txt"),
+            &auth_cx(&uds_credential(7)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(probed.visibility, AddressVisibility::Hidden);
+    assert!(!probed.visible);
+    let updates: Vec<Result<RootInfoChange>> = updates.unwrap().collect().await;
+    let RootInfoChange::Snapshot(updated) = updates.into_iter().next().unwrap().unwrap() else {
+        panic!("expected a root snapshot update");
+    };
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].visibility, AddressVisibility::Hidden);
+    assert!(!updated[0].visible);
+
+    let unrelated = Arc::new(RecordingInner::default());
+    let layer = builtin_layer(unrelated, policy(rules));
+    let (snapshot, _) = layer
+        .list_address_roots(&auth_cx(&uds_credential(7)), None)
+        .await
+        .unwrap();
+    assert!(snapshot.roots.is_empty());
+    assert_eq!(
+        layer
+            .root_info_for(&url("file:/elsewhere/"), &auth_cx(&uds_credential(7)), None)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::NoRoute
+    );
+
+    let write_only = policy(
+        r#"
+        [[policy]]
+        id = "roots-introspect"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["list_address_roots"]
+        prefix = "*"
+
+        [[policy]]
+        id = "drop-box"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["write"]
+        prefix = "file:/root/drop/"
+        "#,
+    );
+    assert!(
+        ovstorage_authz_policy::root_visibility_for(&write_only, "uid:7", &url("file:/root/"))
+            == Some(AddressVisibility::Hidden)
+    );
+
+    let shadowed = policy(
+        r#"
+        [[policy]]
+        id = "folder-stat"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["stat"]
+        prefix = "file:/root/alice/"
+
+        [[policy]]
+        id = "deny-folder"
+        effect = "deny"
+        principal = "uid:7"
+        operations = ["stat"]
+        prefix = "file:/root/alice/"
+        "#,
+    );
+    assert_eq!(
+        ovstorage_authz_policy::root_visibility_for(&shadowed, "uid:7", &url("file:/root/")),
+        None
+    );
+
+    let bucket_only = policy(
+        r#"
+        [[policy]]
+        id = "bucket"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["read"]
+        prefix = "s3://bucket/"
+        "#,
+    );
+    assert_eq!(
+        ovstorage_authz_policy::root_visibility_for(&bucket_only, "uid:7", &url("s3:///")),
+        None
     );
 }
 
@@ -3162,8 +4233,8 @@ fn tcp_credential(
     }
 }
 
-#[test]
-fn trusted_unsigned_jwt_requires_allowlisted_peer() {
+#[tokio::test]
+async fn trusted_unsigned_jwt_requires_allowlisted_peer() {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
     let payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"alice","role":"artist"}"#);
     let token = format!("{header}.{payload}.proxy-signature").into_bytes();
@@ -3182,6 +4253,7 @@ fn trusted_unsigned_jwt_requires_allowlisted_peer() {
             None,
             None,
         )))
+        .await
         .unwrap();
     assert_eq!(principal.id, "alice");
     assert_eq!(
@@ -3196,6 +4268,7 @@ fn trusted_unsigned_jwt_requires_allowlisted_peer() {
             None,
             None,
         )))
+        .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::AuthRequired);
 
@@ -3206,6 +4279,7 @@ fn trusted_unsigned_jwt_requires_allowlisted_peer() {
             None,
             None,
         )))
+        .await
         .unwrap();
     assert_eq!(mapped.id, "alice");
 }
@@ -3231,7 +4305,7 @@ fn unsigned_jwt_layer_config(issuer: Option<&str>, audience: Option<&str>) -> La
             ConfigValue::String(audience.to_string()),
         );
     }
-    super::configure_trusted_proxy(&mut config, true, &["10.0.0.0/8".to_string()]).unwrap();
+    super::configure_trusted_peers(&mut config, &["10.0.0.0/8".to_string()]).unwrap();
     config
 }
 
@@ -3264,6 +4338,7 @@ async fn trusted_unsigned_jwt_config_enforces_issuer_and_audience() {
             None,
             None,
         )))
+        .await
         .unwrap();
     assert_eq!(accepted.id, "alice");
 
@@ -3278,6 +4353,7 @@ async fn trusted_unsigned_jwt_config_enforces_issuer_and_audience() {
             None,
             None,
         )))
+        .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::AuthRequired);
     assert!(error.message().contains("audience"), "{}", error.message());
@@ -3301,6 +4377,7 @@ async fn trusted_unsigned_jwt_config_without_claim_checks_accepts_any_issuer_and
             None,
             None,
         )))
+        .await
         .unwrap();
     assert_eq!(principal.id, "alice");
 }
@@ -3343,8 +4420,8 @@ fn cidr_masks_a_non_byte_aligned_ipv6_prefix() {
     assert!(!offset.contains("2001:db8::1".parse().unwrap()));
 }
 
-#[test]
-fn trusted_forwarded_headers_require_identity_and_allowlisted_peer() {
+#[tokio::test]
+async fn trusted_forwarded_headers_require_identity_and_allowlisted_peer() {
     let authn = BuiltinAuthn::new(
         TcpAuthnMode::TrustedForwardedHeaders {
             trusted_peers: vec![CidrConstraint::parse("2001:db8::/32").unwrap()],
@@ -3366,7 +4443,7 @@ fn trusted_forwarded_headers_require_identity_and_allowlisted_peer() {
             ],
         }),
     );
-    let principal = authn.resolve(Some(&credential)).unwrap();
+    let principal = authn.resolve(Some(&credential)).await.unwrap();
     assert_eq!(principal.id, "alice");
     assert_eq!(
         principal.attributes.get("team"),
@@ -3385,13 +4462,13 @@ fn trusted_forwarded_headers_require_identity_and_allowlisted_peer() {
         }),
     );
     assert_eq!(
-        authn.resolve(Some(&duplicate)).unwrap_err().code(),
+        authn.resolve(Some(&duplicate)).await.unwrap_err().code(),
         ErrorCode::AuthRequired
     );
 
     let missing = tcp_credential("[2001:db8::5]:443", None, None, None);
     assert_eq!(
-        authn.resolve(Some(&missing)).unwrap_err().code(),
+        authn.resolve(Some(&missing)).await.unwrap_err().code(),
         ErrorCode::AuthRequired
     );
 
@@ -3404,13 +4481,13 @@ fn trusted_forwarded_headers_require_identity_and_allowlisted_peer() {
         }),
     );
     assert_eq!(
-        authn.resolve(Some(&untrusted)).unwrap_err().code(),
+        authn.resolve(Some(&untrusted)).await.unwrap_err().code(),
         ErrorCode::AuthRequired
     );
 }
 
-#[test]
-fn mtls_uses_stable_sha256_certificate_principal() {
+#[tokio::test]
+async fn mtls_uses_stable_sha256_certificate_principal() {
     let authn = BuiltinAuthn::new(TcpAuthnMode::Mtls, PeerConfig::default());
     let principal = authn
         .resolve(Some(&tcp_credential(
@@ -3419,6 +4496,7 @@ fn mtls_uses_stable_sha256_certificate_principal() {
             Some(b"cert".to_vec()),
             None,
         )))
+        .await
         .unwrap();
     assert_eq!(
         principal.id,
@@ -3428,10 +4506,394 @@ fn mtls_uses_stable_sha256_certificate_principal() {
     assert_eq!(
         authn
             .resolve(Some(&tcp_credential("127.0.0.1:443", None, None, None)))
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::AuthRequired
     );
+}
+
+// ---------------------------------------------------------------------------
+// `trusted_peers` is an access list in every authn mode
+// ---------------------------------------------------------------------------
+
+/// A peer-restricted authn front-end of each TCP mode that does not itself
+/// require the list: the access list must hold for these exactly as it does for
+/// the trusted modes. `Mtls` and `JwtVerify` get a credential that would
+/// otherwise authenticate, so a refusal can only come from the peer list.
+fn peer_restricted_authn(tcp: TcpAuthnMode, peers: &[&str]) -> BuiltinAuthn {
+    BuiltinAuthn::new(tcp, PeerConfig::default()).with_peer_allowlist(
+        peers
+            .iter()
+            .map(|peer| CidrConstraint::parse(peer).unwrap())
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn trusted_peers_restrict_anonymous_tcp_callers() {
+    let authn = peer_restricted_authn(TcpAuthnMode::Anonymous, &["10.0.0.0/8"]);
+
+    let inside = authn
+        .resolve(Some(&tcp_credential("10.2.3.4:443", None, None, None)))
+        .await
+        .unwrap();
+    assert_eq!(inside.id, "anonymous");
+
+    // The same caller, from outside the list, is refused rather than silently
+    // resolved to the anonymous principal.
+    let error = authn
+        .resolve(Some(&tcp_credential("192.0.2.4:443", None, None, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AuthRequired);
+    assert!(
+        error
+            .message()
+            .contains("is not in this listener's trusted_peers allowlist"),
+        "message: {}",
+        error.message()
+    );
+
+    // A v4-mapped v6 peer is matched against the v4 network it embeds.
+    let mapped = authn
+        .resolve(Some(&tcp_credential(
+            "[::ffff:10.2.3.4]:443",
+            None,
+            None,
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(mapped.id, "anonymous");
+}
+
+#[tokio::test]
+async fn an_empty_trusted_peers_list_leaves_every_mode_unrestricted() {
+    let anonymous = BuiltinAuthn::new(TcpAuthnMode::Anonymous, PeerConfig::default());
+    assert!(anonymous.peer_allowlist.is_empty());
+    for peer in ["192.0.2.4:443", "[2001:db8::1]:443", "10.2.3.4:443"] {
+        anonymous
+            .resolve(Some(&tcp_credential(peer, None, None, None)))
+            .await
+            .unwrap();
+    }
+
+    // An explicit empty restriction is the same as none: an empty list never
+    // reaches `enforce_trusted_peer`, where it would refuse everyone.
+    let explicit = peer_restricted_authn(TcpAuthnMode::Anonymous, &[]);
+    explicit
+        .resolve(Some(&tcp_credential("192.0.2.4:443", None, None, None)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn trusted_peers_fail_closed_when_the_peer_address_was_not_captured() {
+    let authn = peer_restricted_authn(TcpAuthnMode::Anonymous, &["0.0.0.0/0", "::/0"]);
+    for peer in ["", "not-an-address", "10.2.3.4"] {
+        let error = authn
+            .resolve(Some(&tcp_credential(peer, None, None, None)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::AuthRequired, "peer {peer:?}");
+    }
+}
+
+#[tokio::test]
+async fn trusted_peers_restrict_jwt_verify_callers_before_the_token_is_read() {
+    let authn = peer_restricted_authn(TcpAuthnMode::JwtVerify(test_jwt_config()), &["10.0.0.0/8"]);
+    let token = sign_jwt(&claims(json!({})), TEST_KID).into_bytes();
+
+    let accepted = authn
+        .resolve(Some(&tcp_credential(
+            "10.2.3.4:443",
+            Some(token.clone()),
+            None,
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(accepted.id, "alice");
+
+    // A perfectly valid token does not buy a peer outside the list entry.
+    let error = authn
+        .resolve(Some(&tcp_credential(
+            "192.0.2.4:443",
+            Some(token),
+            None,
+            None,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AuthRequired);
+    assert!(
+        error
+            .message()
+            .contains("is not in this listener's trusted_peers allowlist"),
+        "the refusal must name the access list, not the token: {}",
+        error.message()
+    );
+}
+
+#[tokio::test]
+async fn trusted_peers_restrict_mtls_callers_before_the_certificate_is_read() {
+    let authn = peer_restricted_authn(TcpAuthnMode::Mtls, &["10.0.0.0/8"]);
+
+    let accepted = authn
+        .resolve(Some(&tcp_credential(
+            "10.2.3.4:443",
+            None,
+            Some(b"cert".to_vec()),
+            None,
+        )))
+        .await
+        .unwrap();
+    assert!(accepted.id.starts_with("mtls:sha256:"));
+
+    let error = authn
+        .resolve(Some(&tcp_credential(
+            "192.0.2.4:443",
+            None,
+            Some(b"cert".to_vec()),
+            None,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AuthRequired);
+    assert!(
+        error
+            .message()
+            .contains("is not in this listener's trusted_peers allowlist"),
+        "message: {}",
+        error.message()
+    );
+}
+
+#[tokio::test]
+async fn trusted_peers_do_not_gate_local_transports() {
+    // UDS / named-pipe callers carry no peer IP. The broker refuses a listener
+    // that pairs those transports with `trusted_peers`, so the layer simply
+    // leaves their peer-credential authn alone.
+    let authn = peer_restricted_authn(TcpAuthnMode::Anonymous, &["10.0.0.0/8"]);
+    let principal = authn.resolve(Some(&uds_credential(7))).await.unwrap();
+    assert_eq!(principal.id, "uid:7");
+}
+
+/// A built-in layer config for `mode` with the host-injected peer list, built the
+/// way a listener host does (operator `authn_mode`, then `configure_trusted_peers`).
+fn config_with_peers(mode: Option<&str>, peers: &[&str]) -> LayerConfig {
+    let mut config = LayerConfig::new();
+    if let Some(mode) = mode {
+        config.insert(
+            super::AUTHN_MODE_CONFIG_KEY.to_string(),
+            ConfigValue::String(mode.to_string()),
+        );
+    }
+    let peers: Vec<String> = peers.iter().map(|peer| peer.to_string()).collect();
+    super::configure_trusted_peers(&mut config, &peers).unwrap();
+    config
+}
+
+#[tokio::test]
+async fn host_injected_trusted_peers_restrict_an_anonymous_listener() {
+    // The end of the host path for the original defect: an operator who writes
+    // `trusted_peers` on an anonymous listener (no `authn_mode` at all) gets an
+    // access list, not a silently ignored setting.
+    let authn = super::authn_from_config(&config_with_peers(None, &["10.0.0.0/8"]))
+        .await
+        .unwrap();
+
+    authn
+        .resolve(Some(&tcp_credential("10.2.3.4:443", None, None, None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        authn
+            .resolve(Some(&tcp_credential("192.0.2.4:443", None, None, None)))
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::AuthRequired
+    );
+
+    // The same holds when the mode is named explicitly.
+    let mtls = super::authn_from_config(&config_with_peers(Some("mtls"), &["10.0.0.0/8"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        mtls.resolve(Some(&tcp_credential(
+            "192.0.2.4:443",
+            None,
+            Some(b"cert".to_vec()),
+            None,
+        )))
+        .await
+        .unwrap_err()
+        .code(),
+        ErrorCode::AuthRequired
+    );
+}
+
+#[tokio::test]
+async fn no_host_injected_trusted_peers_leaves_the_listener_unrestricted() {
+    // `configure_trusted_peers` leaves no list for an empty input, and an absent
+    // key is "no restriction" for every mode that does not require the list.
+    let config = config_with_peers(None, &[]);
+    assert!(!config.contains_key(super::TRUSTED_PEERS_CONFIG_KEY));
+    let authn = super::authn_from_config(&config).await.unwrap();
+    authn
+        .resolve(Some(&tcp_credential("192.0.2.4:443", None, None, None)))
+        .await
+        .unwrap();
+
+    // The trusted modes still demand the list: they honour a proxy's identity
+    // claim, and without a named proxy there is nobody to honour.
+    for mode in ["trusted_unsigned_jwt", "trusted_forwarded_headers"] {
+        let mut config = LayerConfig::new();
+        config.insert(
+            super::AUTHN_MODE_CONFIG_KEY.to_string(),
+            ConfigValue::String(mode.to_string()),
+        );
+        let error = super::authn_from_config(&config).await.err().unwrap();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{mode}");
+    }
+}
+
+#[test]
+fn configure_trusted_peers_rejects_a_malformed_cidr_and_is_idempotent() {
+    let mut config = LayerConfig::new();
+    let error =
+        super::configure_trusted_peers(&mut config, &["not-a-cidr".to_string()]).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("not-a-cidr"));
+    assert!(!config.contains_key(super::TRUSTED_PEERS_CONFIG_KEY));
+
+    let peers = ["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()];
+    super::configure_trusted_peers(&mut config, &peers).unwrap();
+    let once = config.clone();
+    super::configure_trusted_peers(&mut config, &peers).unwrap();
+    assert_eq!(config, once);
+}
+
+#[test]
+fn configure_trusted_proxy_injects_nothing_without_a_proxy_claim() {
+    let peers = ["10.0.0.0/8".to_string()];
+    let mut config = LayerConfig::new();
+    super::configure_trusted_proxy(&mut config, false, &peers).unwrap();
+    assert!(!config.contains_key(super::TRUSTED_PEERS_CONFIG_KEY));
+
+    // Without a claim the list is not read at all, so a malformed entry is not
+    // an error either.
+    super::configure_trusted_proxy(&mut config, false, &["not-a-cidr".to_string()]).unwrap();
+    assert!(config.is_empty());
+}
+
+#[test]
+fn configure_trusted_proxy_with_a_proxy_claim_hands_over_the_list() {
+    let peers = ["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()];
+    let mut claimed = LayerConfig::new();
+    super::configure_trusted_proxy(&mut claimed, true, &peers).unwrap();
+    let mut direct = LayerConfig::new();
+    super::configure_trusted_peers(&mut direct, &peers).unwrap();
+    assert!(claimed.contains_key(super::TRUSTED_PEERS_CONFIG_KEY));
+    assert_eq!(claimed, direct);
+
+    let mut config = LayerConfig::new();
+    let error =
+        super::configure_trusted_proxy(&mut config, true, &["not-a-cidr".to_string()]).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("not-a-cidr"));
+    assert!(config.is_empty());
+}
+
+/// A reused config emptied through either helper drops the earlier list: an
+/// Anonymous listener becomes unrestricted and the trusted modes refuse to
+/// build instead of honouring the stale proxy networks.
+#[tokio::test]
+async fn emptying_trusted_peers_clears_a_previously_injected_list() {
+    type Configure = fn(&mut LayerConfig, &[String]) -> super::Result<()>;
+    let helpers: [(&str, Configure); 2] = [
+        ("configure_trusted_peers", |config, peers| {
+            super::configure_trusted_peers(config, peers)
+        }),
+        ("configure_trusted_proxy", |config, peers| {
+            super::configure_trusted_proxy(config, true, peers)
+        }),
+    ];
+    let peers = ["10.0.0.0/8".to_string()];
+    for (helper, configure) in helpers {
+        for mode in [
+            None,
+            Some("trusted_unsigned_jwt"),
+            Some("trusted_forwarded_headers"),
+        ] {
+            let mut config = LayerConfig::new();
+            if let Some(mode) = mode {
+                config.insert(
+                    super::AUTHN_MODE_CONFIG_KEY.to_string(),
+                    ConfigValue::String(mode.to_string()),
+                );
+            }
+            configure(&mut config, &peers).unwrap();
+            assert!(
+                config.contains_key(super::TRUSTED_PEERS_CONFIG_KEY),
+                "{helper}"
+            );
+            configure(&mut config, &[]).unwrap();
+            assert!(
+                !config.contains_key(super::TRUSTED_PEERS_CONFIG_KEY),
+                "{helper}"
+            );
+
+            match mode {
+                None => {
+                    let authn = super::authn_from_config(&config).await.unwrap();
+                    authn
+                        .resolve(Some(&tcp_credential("192.0.2.4:443", None, None, None)))
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{helper}: emptied anonymous listener restricted: {error}")
+                        });
+                }
+                Some(mode) => {
+                    let error = super::authn_from_config(&config)
+                        .await
+                        .err()
+                        .unwrap_or_else(|| panic!("{helper}: emptied {mode} must not build"));
+                    assert_eq!(error.code(), ErrorCode::InvalidArgument, "{helper} {mode}");
+                }
+            }
+        }
+    }
+}
+
+/// The helper an embedder already calls keeps its contract end to end: a
+/// trusted authn mode builds only for a host that claims the proxy.
+#[tokio::test]
+async fn configure_trusted_proxy_gates_the_trusted_authn_modes_on_the_claim() {
+    let peers = ["10.0.0.0/8".to_string()];
+    for mode in ["trusted_unsigned_jwt", "trusted_forwarded_headers"] {
+        let configured = |trusted_proxy: bool| {
+            let mut config = LayerConfig::new();
+            config.insert(
+                super::AUTHN_MODE_CONFIG_KEY.to_string(),
+                ConfigValue::String(mode.to_string()),
+            );
+            super::configure_trusted_proxy(&mut config, trusted_proxy, &peers).unwrap();
+            config
+        };
+
+        let error = super::authn_from_config(&configured(false))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{mode} without a proxy claim must not build"));
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{mode}");
+
+        super::authn_from_config(&configured(true))
+            .await
+            .unwrap_or_else(|error| panic!("{mode} with a proxy claim: {error}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3613,10 +5075,10 @@ async fn deny_covers_every_spelling_that_reaches_the_denied_key() {
         "file:/root/private%2Fsecret.txt",
         // Redundant encoding of an unreserved character — no separator at all.
         "file:/root/%70rivate/secret.txt",
-        // Encoded traversal. `address::parse` canonicalizes, which decodes the
-        // separators and then resolves the dot segment, so this arrives at the
+        // Dot-segment traversal. `address::parse` canonicalizes, which resolves
+        // the dot segment and decodes the separator, so this arrives at the
         // matcher spelled exactly like the control and needs no rule of its own.
-        "file:/root/public%2F%2E%2E%2Fprivate%2Fsecret.txt",
+        "file:/root/public/../private%2Fsecret.txt",
     ] {
         assert_eq!(
             ovstorage::address::key(&url(spelling)),
@@ -3677,11 +5139,7 @@ async fn deny_holds_for_an_address_that_never_passed_the_stack_boundary() {
     // inside the matcher too, so these rows would stay green there even with
     // both guards gone. The red was measured on Linux, which is where the
     // suite runs.
-    for raw_path in [
-        "/root/public%2F%2E%2E%2Fprivate%2Fsecret.txt",
-        "/root//private/secret.txt",
-        "/root/private%2Fsecret.txt",
-    ] {
+    for raw_path in ["/root//private/secret.txt", "/root/private%2Fsecret.txt"] {
         let raw = Url::parse(&format!("file:{raw_path}")).unwrap();
         assert_eq!(
             raw.path(),
@@ -3713,31 +5171,69 @@ async fn deny_holds_for_an_address_that_never_passed_the_stack_boundary() {
             "{raw_path} was denied and must not reach inner"
         );
     }
+
+    // A dot segment behind an encoded separator resolves once the separator
+    // decodes, so the gate judges the node the backend is handed.
+    assert_eq!(
+        stat_verdict("file:/root/public%2F%2E%2E%2Fprivate%2Fsecret.txt").await,
+        (Some(ErrorCode::PermissionDenied), false),
+        "public/../private/secret.txt reaches the denied object and must be denied"
+    );
+    assert!(
+        stat_verdict("file:/root/private%2F..%2Fpublic/x.txt")
+            .await
+            .1,
+        "private/../public/x.txt reaches an allowed object"
+    );
+
+    for refused_path in [
+        "/root%2F..%2F..%2Fsecret.txt",
+        "/root/public%2F..%2F..%2F..%2Fsecret.txt",
+    ] {
+        let raw = Url::parse(&format!("file:{refused_path}")).unwrap();
+        let (inner, layer) = encoding_pair();
+        let result = layer
+            .stat(
+                auth_request(
+                    &uds_credential(7),
+                    StatRequest {
+                        address: raw,
+                        options: StatOptions::default(),
+                    },
+                ),
+                None,
+            )
+            .await;
+
+        assert_eq!(
+            result.err().map(|e| e.code()),
+            Some(ErrorCode::InvalidArgument),
+            "{refused_path} climbs above its root and must be refused with InvalidArgument"
+        );
+        assert!(
+            !inner.saw("stat"),
+            "{refused_path} was refused and must not reach inner"
+        );
+    }
 }
 
 /// The gate and the backend must judge the same bytes.
 ///
 /// Canonicalizing only the copy handed to the policy authorizes one node and
-/// delegates another. `file:/root/private%2F..%2Fpublic/x.txt` evaluates as
-/// `file:/root/public/x.txt` and is allowed — correctly, that is the node it
-/// names — while the backend receives a spelling the policy never saw. What
-/// that costs depends on the backend: a flat object store derives its key from
-/// the address it was handed, so `s3://b/private%2F..%2Fpublic/x` becomes the
-/// literal key `private/../public/x`, which a `deny s3://b/private/` covers and
-/// the gate did not. The property under test is the one that holds for every
-/// backend — inner receives the address that was judged — so the fixture uses
-/// the layer's own `file:` policy and asserts the spelling, not a key.
+/// delegates another. `file:/root/public%2Fx.txt` evaluates as
+/// `file:///root/public/x.txt` and is allowed — while without delegating the
+/// canonical form, the backend would receive the unnormalized `%2F` spelling.
 ///
 /// The allow is genuine and not a default: `UID7_ALLOW_ROOT_DENY_PRIVATE`
 /// grants `uid:7` everything under `file:/root/`.
 #[tokio::test]
 async fn an_allowed_request_is_delegated_in_the_spelling_that_was_authorized() {
-    let raw = Url::parse("file:/root/private%2F..%2Fpublic/x.txt").unwrap();
-    let canonical = ovstorage::address::parse("file:/root/private%2F..%2Fpublic/x.txt").unwrap();
+    let raw = Url::parse("file:/root/public%2Fx.txt").unwrap();
+    let canonical = ovstorage::try_canonicalize(raw.clone()).unwrap();
     assert_eq!(
         canonical.path(),
         "/root/public/x.txt",
-        "the fixture must canonicalize out of the denied scope, or the allow below is not the interesting one"
+        "the fixture must canonicalize to the allowed path"
     );
 
     let (inner, layer) = encoding_pair();
@@ -3762,11 +5258,85 @@ async fn an_allowed_request_is_delegated_in_the_spelling_that_was_authorized() {
     );
 }
 
+/// An address whose path climbs above its root must be refused with
+/// `InvalidArgument` before policy evaluation or delegation, across every
+/// delegated address slot (including `copy` and `rename` source and
+/// destination).
+#[tokio::test]
+async fn refuses_addresses_that_climb_above_their_root_before_delegating() {
+    let refused = || Url::parse("file:/root%2F..%2F..%2Fpublic/x.txt").unwrap();
+    let valid = || Url::parse("file:///root/public/ok.txt").unwrap();
+
+    let (inner, layer) = encoding_pair();
+    let stat_err = layer
+        .stat(
+            auth_request(
+                &uds_credential(7),
+                StatRequest {
+                    address: refused(),
+                    options: StatOptions::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .expect_err("contradicting stat address must be refused");
+    assert_eq!(stat_err.code(), ErrorCode::InvalidArgument);
+    assert!(inner.calls.lock().unwrap().is_empty());
+
+    let root_err = layer
+        .root_info_for(
+            &refused(),
+            &auth_request(&uds_credential(7), ()).extensions,
+            None,
+        )
+        .await
+        .expect_err("contradicting root_info_for address must be refused");
+    assert_eq!(root_err.code(), ErrorCode::InvalidArgument);
+    assert!(inner.calls.lock().unwrap().is_empty());
+
+    for (source, destination) in [(refused(), valid()), (valid(), refused())] {
+        let copy_err = layer
+            .copy(
+                auth_request(
+                    &uds_credential(7),
+                    CopyRequest {
+                        source: source.clone(),
+                        destination: destination.clone(),
+                        options: CopyOptions::default(),
+                    },
+                ),
+                None,
+            )
+            .await
+            .expect_err("contradicting copy endpoint must be refused");
+        assert_eq!(copy_err.code(), ErrorCode::InvalidArgument);
+        assert!(inner.calls.lock().unwrap().is_empty());
+
+        let rename_err = layer
+            .rename(
+                auth_request(
+                    &uds_credential(7),
+                    RenameRequest {
+                        source,
+                        destination,
+                        options: RenameOptions::default(),
+                    },
+                ),
+                None,
+            )
+            .await
+            .expect_err("contradicting rename endpoint must be refused");
+        assert_eq!(rename_err.code(), ErrorCode::InvalidArgument);
+        assert!(inner.calls.lock().unwrap().is_empty());
+    }
+}
+
 /// The raw spelling used by the delegation tests, and the node it names.
 ///
-/// It carries an encoded separator and a dot segment, so it survives
-/// `Url::parse` intact and is rewritten only by `canonicalize`.
-const RAW_UNDER_ALLOW: &str = "file:/root/private%2F..%2Fpublic/x.txt";
+/// It carries an encoded separator with no contradicting dot segment, so it
+/// survives `Url::parse` intact and is rewritten by `try_canonicalize`.
+const RAW_UNDER_ALLOW: &str = "file:/root/public%2Fx.txt";
 const CANONICAL_UNDER_ALLOW: &str = "file:///root/public/x.txt";
 
 /// `copy` and `rename` do not route through `authorize`, so their endpoint
@@ -3833,7 +5403,7 @@ async fn both_endpoints_of_copy_and_rename_are_delegated_as_authorized() {
 /// rather than an in-place edit — a third distinct shape, and the one where
 /// forgetting to pass the clone on is easiest.
 ///
-/// It gates on `is_root_visible` rather than `Policy::evaluate`, so it does not
+/// It gates on `root_visibility_for` rather than `Policy::evaluate`, so it does not
 /// share the `authorize` path either.
 #[tokio::test]
 async fn root_info_for_delegates_the_spelling_it_judged() {
@@ -4145,8 +5715,9 @@ async fn root_info_for_on_an_ungranted_address_is_noroute_not_permission_denied(
         "a hidden probe must not reach the stack below"
     );
 
-    // The same address under a rule that covers it: the gate passes the marked
-    // root through untouched, connection-less and hidden as published.
+    // A bucket-scoped grant permits probing addresses in that bucket even
+    // though it does not cover the hostless scheme-fallback root. The fallback
+    // remains Hidden, consistent with root listing.
     let covering = r#"
         [[policy]]
         id = "x-bucket"
@@ -4160,12 +5731,11 @@ async fn root_info_for_on_an_ungranted_address_is_noroute_not_permission_denied(
     let root = layer
         .root_info_for(&url("s3://x/y"), &auth_cx(&uds_credential(7)), None)
         .await
-        .expect("a covered address reaches the stack below");
-    assert!(is_scheme_fallback_root(&root));
-    assert_eq!(root.root.as_str(), "s3:///");
-    assert_eq!(root.connection_id, None);
-    assert_eq!(root.visibility, AddressVisibility::Hidden);
+        .unwrap();
     assert!(inner.saw("root_info_for"));
+    assert!(is_scheme_fallback_root(&root));
+    assert_eq!(root.visibility, AddressVisibility::Hidden);
+    assert!(!root.visible);
 }
 
 /// The scheme root is hidden and a bucket grant does not cover it, so a
@@ -4234,4 +5804,1331 @@ async fn a_bare_scheme_rule_lists_the_scheme_root_and_grants_nothing_on_a_bucket
         before,
         "a bare-scheme rule must not let a bucket read or probe through"
     );
+}
+
+/// Whether this host's policy matcher folds `file:` paths for denies, as
+/// `ovstorage-authz-policy` does on Windows. A folding host decides a recased
+/// `file:` request from the policy alone, before root discovery, so the layer
+/// never asks inner for the root's case rule; a non-folding host discovers it.
+/// On a case-insensitive root both reach the same decision; on a case-sensitive
+/// root a folding host still denies the recased spelling. Tests whose inner
+/// calls or decisions depend on the host rule branch on this constant.
+const HOST_FOLDS_FILE_DENIES: bool = cfg!(windows);
+
+// Root-aware deny matching stays narrower than routing for allows, while denies
+// cover the ASCII case variants a file root accepts.
+const UID7_ALLOW_MNT_DENY_PRIVATE: &str = r#"
+    [[policy]]
+    id = "mnt-allow"
+    effect = "allow"
+    principal = "uid:7"
+    operations = ["*"]
+    prefix = "file:///mnt/"
+
+    [[policy]]
+    id = "private-deny"
+    effect = "deny"
+    principal = "uid:7"
+    operations = ["*"]
+    prefix = "file:///mnt/Private/"
+"#;
+
+fn case_root_inner(case_insensitive: bool) -> RecordingInner {
+    let mut root = test_root(&url(if case_insensitive {
+        "file:///mnt/Private/"
+    } else {
+        "file:///mnt/private/"
+    }));
+    root.case_insensitive = case_insensitive;
+    RecordingInner {
+        scheme_root: Some(root),
+        ..Default::default()
+    }
+}
+
+fn private_stat() -> StatRequest {
+    StatRequest {
+        address: url("file:///mnt/private/secret"),
+        options: StatOptions::default(),
+    }
+}
+
+#[tokio::test]
+async fn case_insensitive_file_root_denies_recased_request() {
+    let inner = Arc::new(case_root_inner(true));
+    let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+    let error = layer
+        .stat(auth_request(&uds_credential(7), private_stat()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PermissionDenied);
+    assert!(!inner.saw("stat"));
+    if !HOST_FOLDS_FILE_DENIES {
+        assert_eq!(
+            inner.principal_for("root_info_for"),
+            Some(Some("uid:7".to_string()))
+        );
+    }
+    assert!(inner.credential_leaks.lock().unwrap().is_empty());
+}
+
+/// A connection-owning child whose add waits at a gate and then publishes a
+/// case-insensitive `s3://bucket/` root, as a backend over a case-folding
+/// store does.
+struct SlowCaseInsensitiveOwner {
+    root: Mutex<Option<RootInfo>>,
+    entered: tokio::sync::Semaphore,
+    gate: tokio::sync::Semaphore,
+    served: Mutex<Vec<String>>,
+}
+
+impl SlowCaseInsensitiveOwner {
+    const TARGET: &'static str = "case-owner";
+
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            root: Mutex::new(None),
+            entered: tokio::sync::Semaphore::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+            served: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn connection(&self) -> Option<Connection> {
+        let root = self.root.lock().unwrap().clone()?;
+        Some(Connection {
+            current_addresses: vec![root.root],
+            auth_state: ovstorage::ConnectionAuthState::Authenticated {
+                last_authenticated_at: std::time::SystemTime::now(),
+                expires_at: None,
+            },
+            owning_target: Some(Self::TARGET.to_string()),
+            ..canned_connection(Self::TARGET)
+        })
+    }
+}
+
+#[async_trait]
+impl Layer for SlowCaseInsensitiveOwner {
+    fn name(&self) -> &str {
+        Self::TARGET
+    }
+
+    fn descriptor(&self) -> LayerKindDescriptor {
+        LayerKindDescriptor {
+            display_name: Self::TARGET.to_string(),
+            kind: Self::TARGET.to_string(),
+            layer_type: LayerType::Backend,
+            description: None,
+            config_schema: Vec::new(),
+            credential_schema: Vec::new(),
+            credential_methods: Vec::new(),
+            icon: None,
+            accepts_connections: true,
+            auth_capable: false,
+            supports_user_metadata: true,
+        }
+    }
+
+    fn owned_targets(&self) -> Vec<String> {
+        vec![Self::TARGET.to_string()]
+    }
+
+    async fn root_info_for(
+        &self,
+        url: &Url,
+        _cx: &Extensions,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<RootInfo> {
+        self.root
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|root| ovstorage::address::root_covers(root, url))
+            .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no root covers the address"))
+    }
+
+    async fn list_address_roots(
+        &self,
+        _cx: &Extensions,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+        Ok((
+            RootInfoSnapshot {
+                roots: self.root.lock().unwrap().iter().cloned().collect(),
+                updates: false,
+            },
+            None,
+        ))
+    }
+
+    async fn list_connections(
+        &self,
+        _cx: &Extensions,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
+        Ok((
+            ConnectionSnapshot {
+                connections: self.connection().into_iter().collect(),
+                updates: false,
+            },
+            None,
+        ))
+    }
+
+    async fn add_connection(
+        &self,
+        _request: Request<LayerConnectionRequest>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        self.entered.add_permits(1);
+        self.gate.acquire().await.unwrap().forget();
+        let mut root = test_root(&url("s3://bucket/"));
+        root.case_insensitive = true;
+        root.layer_kind = Self::TARGET.to_string();
+        root.owning_target = Some(Self::TARGET.to_string());
+        *self.root.lock().unwrap() = Some(root);
+        Ok(self.connection().unwrap())
+    }
+
+    async fn stat(
+        &self,
+        request: Request<StatRequest>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<ObjectInfo> {
+        self.served
+            .lock()
+            .unwrap()
+            .push(request.input.address.to_string());
+        Ok(object_info(&request.input.address))
+    }
+}
+
+/// `uid:7` may do anything in `s3://bucket/` except under `Private/`.
+const UID7_ALLOW_BUCKET_DENY_PRIVATE: &str = r#"
+    [[policy]]
+    id = "uid7-bucket"
+    effect = "allow"
+    principal = "uid:7"
+    operations = ["*"]
+    prefix = "s3://bucket/"
+
+    [[policy]]
+    id = "uid7-deny-private"
+    effect = "deny"
+    principal = "uid:7"
+    operations = ["*"]
+    prefix = "s3://bucket/Private/"
+"#;
+
+/// A recased read authorized while an add is in flight, whose only route is
+/// the case-sensitive anonymous fallback, and which the add's
+/// case-insensitive root then serves (Redline, 4903169605). The Router holds
+/// the auth layer's root lookup like the read, so the case rule comes from
+/// the root that serves the read and the folded deny refuses it.
+#[tokio::test]
+async fn a_recased_read_issued_during_an_add_is_judged_by_the_root_that_serves_it() {
+    let owner = SlowCaseInsensitiveOwner::new();
+    let fallback = Arc::new(RecordingInner {
+        scheme_root: Some(marked_s3_root()),
+        ..RecordingInner::default()
+    });
+    let router = ovstorage_plugin_core::RouterFactoryImpl
+        .create_router(
+            "router",
+            &LayerConfig::new(),
+            vec![
+                owner.clone() as LayerHandle,
+                fallback.clone() as LayerHandle,
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let layer = Arc::new(BuiltinAuthLayer::new(
+        BUILTIN_AUTH_KIND,
+        router.clone(),
+        Arc::new(ArcSwap::from_pointee(
+            (*policy(UID7_ALLOW_BUCKET_DENY_PRIVATE)).clone(),
+        )),
+        BuiltinAuthn::new(TcpAuthnMode::Anonymous, PeerConfig::default()),
+    ));
+
+    let adding = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            router
+                .add_connection(
+                    Request::new(LayerConnectionRequest {
+                        target: SlowCaseInsensitiveOwner::TARGET.to_string(),
+                        connection: ovstorage::ConnectionRequest {
+                            backend_kind: SlowCaseInsensitiveOwner::TARGET.to_string(),
+                            config: HashMap::new(),
+                            credentials: SecretBundle::default(),
+                            persist: false,
+                            display_name: None,
+                        },
+                    }),
+                    None,
+                )
+                .await
+        })
+    };
+    owner.entered.acquire().await.unwrap().forget();
+
+    let reading = {
+        let layer = layer.clone();
+        tokio::spawn(async move {
+            layer
+                .stat(
+                    auth_request(
+                        &uds_credential(7),
+                        StatRequest {
+                            address: url("s3://bucket/private/secret"),
+                            options: StatOptions::default(),
+                        },
+                    ),
+                    None,
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !reading.is_finished(),
+        "premise: the read waits for the add"
+    );
+
+    owner.gate.add_permits(1);
+    adding.await.unwrap().unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), reading)
+        .await
+        .expect("the held read was never released")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PermissionDenied);
+    assert!(
+        owner.served.lock().unwrap().is_empty(),
+        "the case-insensitive root served a read its folded deny covers"
+    );
+    assert!(!fallback.saw("stat"));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn file_roots_select_case_variant_rule_ties_after_reload() {
+    let recased_allow = r#"
+        [[policy]]
+        id = "recased-allow"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["*"]
+        prefix = "file:///mnt/private/"
+    "#;
+    for rules in [
+        format!("{UID7_ALLOW_MNT_DENY_PRIVATE}{recased_allow}"),
+        format!("{recased_allow}{UID7_ALLOW_MNT_DENY_PRIVATE}"),
+    ] {
+        for case_insensitive in [false, true] {
+            for spelling in ["Private", "private"] {
+                let inner = Arc::new(case_root_inner(case_insensitive));
+                let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+                layer.reload(&rules).unwrap();
+                let request = StatRequest {
+                    address: url(&format!("file:///mnt/{spelling}/secret")),
+                    options: StatOptions::default(),
+                };
+                let result = layer
+                    .stat(auth_request(&uds_credential(7), request), None)
+                    .await;
+                if !case_insensitive && spelling == "private" {
+                    result.unwrap();
+                    assert!(inner.saw("stat"));
+                } else {
+                    assert_eq!(result.unwrap_err().code(), ErrorCode::PermissionDenied);
+                    assert!(!inner.saw("stat"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn exact_file_root_keeps_case_sensitive_denies() {
+    let inner = Arc::new(case_root_inner(false));
+    let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+    let info = layer
+        .stat(auth_request(&uds_credential(7), private_stat()), None)
+        .await
+        .unwrap();
+    assert_eq!(info.address, private_stat().address);
+    assert!(inner.saw("stat"));
+}
+
+#[tokio::test]
+async fn case_insensitive_file_root_never_folds_an_allow() {
+    let inner = Arc::new(case_root_inner(true));
+    let layer = builtin_layer(
+        inner.clone(),
+        policy(
+            r#"
+            [[policy]]
+            id = "private-allow"
+            effect = "allow"
+            principal = "uid:7"
+            operations = ["*"]
+            prefix = "file:///mnt/Private/"
+        "#,
+        ),
+    );
+    let error = layer
+        .stat(auth_request(&uds_credential(7), private_stat()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PermissionDenied);
+    assert_eq!(inner.call_count(), 0);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn case_insensitive_file_root_discovery_fails_closed_and_honors_cancellation() {
+    let inner = Arc::new(RecordingInner {
+        root_error: Some(ErrorCode::Transient),
+        ..case_root_inner(true)
+    });
+    let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+    let error = layer
+        .stat(auth_request(&uds_credential(7), private_stat()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Transient);
+    assert!(!inner.saw("stat"));
+
+    let inner = Arc::new(case_root_inner(true));
+    let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let error = layer
+        .stat(
+            auth_request(&uds_credential(7), private_stat()),
+            Some(cancel),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Cancelled);
+    assert_eq!(inner.call_count(), 0);
+}
+
+#[tokio::test]
+async fn case_insensitive_file_root_filters_recased_list_entries() {
+    use futures::StreamExt as _;
+
+    let inner = Arc::new(RecordingInner {
+        list_items: vec![
+            url("file:///mnt/private/secret"),
+            url("file:///mnt/public/document"),
+        ],
+        ..case_root_inner(true)
+    });
+    let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+    let entries: Vec<_> = layer
+        .list_stream(
+            auth_request(
+                &uds_credential(7),
+                ListRequest {
+                    prefix: url("file:///mnt/"),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].as_ref().unwrap().address,
+        url("file:///mnt/public/document")
+    );
+    assert!(inner.credential_leaks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn case_insensitive_file_root_filters_access_and_watch_results() {
+    // Keep introspection itself allowed so the operation/event post-filters
+    // decide visibility, independently of the opening gate.
+    let policy_toml = UID7_ALLOW_MNT_DENY_PRIVATE.replacen(
+        "operations = [\"*\"]\n    prefix = \"file:///mnt/Private/\"",
+        "operations = [\"read\", \"stat\"]\n    prefix = \"file:///mnt/Private/\"",
+        1,
+    );
+    let mut inner = case_root_inner(true);
+    inner.scheme_root.as_mut().unwrap().root = url("file:///mnt/");
+    let inner = Arc::new(inner);
+    *inner.watch_events.lock().unwrap() = vec![
+        Ok(object_event("file:///mnt/private/secret")),
+        Ok(lapsed_event()),
+    ];
+    let layer = builtin_layer(inner.clone(), policy(&policy_toml));
+    let decision = layer
+        .check_access(
+            auth_request(
+                &uds_credential(7),
+                CheckAccessRequest {
+                    address: private_stat().address,
+                    operations: AccessOps {
+                        read: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!decision.allowed);
+    assert!(decision.denied_ops.read);
+    let events: Vec<_> = layer
+        .watch_directory(
+            auth_request(
+                &uds_credential(7),
+                WatchDirectoryRequest {
+                    prefix: url("file:///mnt/"),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap()
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], Ok(ChangeEvent::Lapsed { .. })));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn file_check_access_uses_host_denies_without_root_discovery() {
+    let rules = UID7_ALLOW_MNT_DENY_PRIVATE.replacen(
+        "operations = [\"*\"]\n    prefix = \"file:///mnt/Private/\"",
+        "operations = [\"read\"]\n    prefix = \"file:///mnt/Private/\"",
+        1,
+    );
+    let inner = Arc::new(RecordingInner {
+        root_error: Some(ErrorCode::Unsupported),
+        ..Default::default()
+    });
+    let layer = builtin_layer(inner.clone(), policy(&rules));
+    let decision = layer
+        .check_access(
+            auth_request(
+                &uds_credential(7),
+                CheckAccessRequest {
+                    address: private_stat().address,
+                    operations: AccessOps {
+                        read: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!decision.allowed);
+    assert!(decision.denied_ops.read);
+    assert!(inner.saw("check_access"));
+    assert!(!inner.saw("root_info_for"));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn watch_directory_uses_each_events_root_case_rule() {
+    let policy_toml = UID7_ALLOW_MNT_DENY_PRIVATE.replacen(
+        "operations = [\"*\"]\n    prefix = \"file:///mnt/Private/\"",
+        "operations = [\"read\"]\n    prefix = \"file:///mnt/Private/\"",
+        1,
+    );
+    for child_folds in [true, false] {
+        let mut parent = test_root(&url("file:///mnt/"));
+        parent.case_insensitive = !child_folds;
+        let mut child = test_root(&url(if child_folds {
+            "file:///mnt/Private/"
+        } else {
+            "file:///mnt/private/"
+        }));
+        child.case_insensitive = child_folds;
+        let inner = Arc::new(RecordingInner {
+            scoped_roots: vec![parent, child],
+            // A ready future conceals a bridge that depends on the consumer's
+            // executor. Discovery must progress while this current-thread
+            // runtime is blocked draining the synchronous watch iterator.
+            root_delay: Some(std::time::Duration::from_millis(1)),
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner.clone(), policy(&policy_toml));
+        let address = url("file:///mnt/private/secret");
+        let read = layer
+            .read(
+                auth_request(
+                    &uds_credential(7),
+                    ReadRequest {
+                        address: address.clone(),
+                        options: ReadOptions::default(),
+                    },
+                ),
+                None,
+            )
+            .await;
+        if child_folds {
+            assert_eq!(read.err().unwrap().code(), ErrorCode::PermissionDenied);
+        } else {
+            assert!(read.is_ok());
+        }
+        for recursive in [true, false] {
+            *inner.watch_events.lock().unwrap() = vec![
+                Ok(ChangeEvent::Opened),
+                Ok(object_event(address.as_str())),
+                Ok(lapsed_event()),
+            ];
+            let stream = layer
+                .watch_directory(
+                    auth_request(
+                        &uds_credential(7),
+                        WatchDirectoryRequest {
+                            prefix: url(if recursive {
+                                "file:///mnt/"
+                            } else {
+                                "file:///mnt/private/"
+                            }),
+                            options: WatchDirectoryOptions {
+                                recursive,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    None,
+                )
+                .await
+                .unwrap();
+            let events: Vec<_> = if recursive {
+                stream.collect()
+            } else {
+                // A host may also drain a watch on a plain blocking thread.
+                std::thread::spawn(move || stream.collect::<Vec<_>>())
+                    .join()
+                    .unwrap()
+            };
+            assert!(events.iter().all(Result::is_ok));
+            assert!(matches!(events.first(), Some(Ok(ChangeEvent::Opened))));
+            assert!(matches!(
+                events.last(),
+                Some(Ok(ChangeEvent::Lapsed { .. }))
+            ));
+            let objects: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Ok(ChangeEvent::Object { address, .. }) => Some(address.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                objects,
+                if child_folds {
+                    Vec::new()
+                } else {
+                    vec![address.clone()]
+                },
+                "parent and child watches must agree with direct reads"
+            );
+        }
+        assert_eq!(
+            inner.principal_for("root_info_for"),
+            Some(Some("uid:7".to_string()))
+        );
+        assert!(inner.credential_leaks.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn watch_directory_root_discovery_fails_closed_and_honors_cancellation() {
+    for cancelled in [false, true] {
+        let inner = Arc::new(RecordingInner {
+            root_error: Some(ErrorCode::Transient),
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+        *inner.watch_events.lock().unwrap() = vec![Ok(object_event("file:///mnt/private/secret"))];
+        let cancel = CancellationToken::new();
+        let mut stream = layer
+            .watch_directory(
+                auth_request(
+                    &uds_credential(7),
+                    WatchDirectoryRequest {
+                        prefix: url("file:///mnt/"),
+                        options: Default::default(),
+                    },
+                ),
+                Some(cancel.clone()),
+            )
+            .await
+            .unwrap();
+        if cancelled {
+            cancel.cancel();
+        }
+        let error = stream.next().unwrap().unwrap_err();
+        assert_eq!(
+            error.code(),
+            if cancelled {
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::Transient
+            }
+        );
+        assert!(stream.next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn case_insensitive_file_root_gates_both_copy_and_rename_endpoints() {
+    for (source, destination) in [
+        ("file:///mnt/private/secret", "file:///mnt/public/copy"),
+        ("file:///mnt/public/source", "file:///mnt/private/copy"),
+    ] {
+        let inner = Arc::new(case_root_inner(true));
+        let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_MNT_DENY_PRIVATE));
+        let error = layer
+            .copy(
+                auth_request(
+                    &uds_credential(7),
+                    CopyRequest {
+                        source: url(source),
+                        destination: url(destination),
+                        options: Default::default(),
+                    },
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        assert!(!inner.saw("copy"));
+        let error = layer
+            .rename(
+                auth_request(
+                    &uds_credential(7),
+                    RenameRequest {
+                        source: url(source),
+                        destination: url(destination),
+                        options: Default::default(),
+                    },
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        assert!(!inner.saw("rename"));
+    }
+}
+
+#[tokio::test]
+async fn case_insensitive_folded_deny_omits_root_from_probe_and_listing() {
+    let rules = r#"
+        [[policy]]
+        id = "mnt-read"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["read"]
+        prefix = "file:///mnt/"
+
+        [[policy]]
+        id = "private-folded-deny"
+        effect = "deny"
+        principal = "uid:7"
+        operations = ["read"]
+        prefix = "file:///MNT/PRIVATE/"
+
+        [[policy]]
+        id = "discover"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["list_address_roots"]
+        prefix = "*"
+    "#;
+    let mut root = test_root(&url("file:///mnt/private/"));
+    root.case_insensitive = true;
+    let inner = Arc::new(RecordingInner {
+        scheme_root: Some(root),
+        ..Default::default()
+    });
+    let layer = builtin_layer(inner, policy(rules));
+
+    let (snapshot, _) = layer
+        .list_address_roots(&auth_cx(&uds_credential(7)), None)
+        .await
+        .unwrap();
+    assert!(snapshot.roots.is_empty());
+    let probe = layer
+        .root_info_for(&url("file:///mnt/"), &auth_cx(&uds_credential(7)), None)
+        .await
+        .unwrap();
+    assert_eq!(probe.visibility, AddressVisibility::Hidden);
+    assert!(!probe.visible);
+}
+
+#[tokio::test]
+async fn case_insensitive_folded_deny_on_requested_descendant_blocks_root_probe() {
+    let rules = format!(
+        "{UID7_ALLOW_MNT_DENY_PRIVATE}\n{}",
+        r#"
+            [[policy]]
+            id = "discover"
+            effect = "allow"
+            principal = "uid:7"
+            operations = ["list_address_roots"]
+            prefix = "*"
+        "#
+    );
+    let mut root = test_root(&url("file:///mnt/private/"));
+    root.case_insensitive = true;
+    let inner = Arc::new(RecordingInner {
+        scheme_root: Some(root),
+        ..Default::default()
+    });
+    let layer = builtin_layer(inner.clone(), policy(&rules));
+
+    let error = layer
+        .root_info_for(
+            &url("file:///mnt/private/secret"),
+            &auth_cx(&uds_credential(7)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NoRoute);
+    assert_eq!(
+        inner.saw("root_info_for"),
+        !HOST_FOLDS_FILE_DENIES,
+        "only a non-folding host needs the root's case rule to apply the deny"
+    );
+}
+
+#[tokio::test]
+async fn case_insensitive_file_root_visibility_uses_each_roots_rule() {
+    use futures::StreamExt as _;
+
+    let rules = format!(
+        "{UID7_ALLOW_MNT_DENY_PRIVATE}\n{}",
+        r#"
+            [[policy]]
+            id = "discover"
+            effect = "allow"
+            principal = "uid:7"
+            operations = ["list_address_roots"]
+            prefix = "*"
+        "#
+    );
+    for case_insensitive in [false, true] {
+        let mut root = test_root(&url("file:///mnt/private/"));
+        root.case_insensitive = case_insensitive;
+        let inner = Arc::new(RecordingInner {
+            scheme_root: Some(root.clone()),
+            root_updates: Mutex::new(vec![Ok(RootInfoChange::Snapshot(vec![root]))]),
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner, policy(&rules));
+        let hidden = case_insensitive || HOST_FOLDS_FILE_DENIES;
+        let result = layer
+            .root_info_for(&private_stat().address, &auth_cx(&uds_credential(7)), None)
+            .await;
+        if hidden {
+            assert_eq!(
+                result.unwrap_err().code(),
+                ErrorCode::NoRoute,
+                "a folded deny that suppresses the root must suppress its probe too"
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+        let (snapshot, updates) = layer
+            .list_address_roots(&auth_cx(&uds_credential(7)), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.roots.is_empty(), hidden);
+        let updates: Vec<_> = updates.unwrap().collect().await;
+        assert_eq!(updates.len(), 1);
+        let RootInfoChange::Snapshot(roots) = updates[0].as_ref().unwrap() else {
+            panic!("the snapshot remains a full-state update");
+        };
+        assert_eq!(roots.is_empty(), hidden);
+    }
+}
+
+const UID7_ALLOW_SHARE_DENY_PRIVATE: &str = r#"
+    [[policy]]
+    id = "share-allow"
+    effect = "allow"
+    principal = "uid:7"
+    operations = ["*"]
+    prefix = "smb://server/share/"
+
+    [[policy]]
+    id = "private-deny"
+    effect = "deny"
+    principal = "uid:7"
+    operations = ["*"]
+    prefix = "smb://server/share/Private/"
+"#;
+
+#[tokio::test]
+async fn smb_root_case_rule_denies_recased_requests_and_keeps_exact_roots_exact() {
+    for case_insensitive in [false, true] {
+        let mut root = test_root(&url(if case_insensitive {
+            "smb://server/share/Private/"
+        } else {
+            "smb://server/share/private/"
+        }));
+        root.case_insensitive = case_insensitive;
+        let inner = Arc::new(RecordingInner {
+            scoped_roots: vec![root],
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner.clone(), policy(UID7_ALLOW_SHARE_DENY_PRIVATE));
+        let address = url("smb://server/share/private/payroll");
+        let result = layer
+            .stat(
+                auth_request(
+                    &uds_credential(7),
+                    StatRequest {
+                        address: address.clone(),
+                        options: Default::default(),
+                    },
+                ),
+                None,
+            )
+            .await;
+        if case_insensitive {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::PermissionDenied);
+            assert!(!inner.saw("stat"));
+        } else {
+            assert_eq!(result.unwrap().address, address);
+            assert!(inner.saw("stat"));
+        }
+        let result = layer
+            .read(
+                auth_request(
+                    &uds_credential(7),
+                    ReadRequest {
+                        address,
+                        options: Default::default(),
+                    },
+                ),
+                None,
+            )
+            .await;
+        if case_insensitive {
+            assert_eq!(result.err().unwrap().code(), ErrorCode::PermissionDenied);
+            assert!(!inner.saw("read"));
+        } else {
+            assert!(result.is_ok());
+            assert!(inner.saw("read"));
+        }
+        assert_eq!(
+            inner.principal_for("root_info_for"),
+            Some(Some("uid:7".to_string()))
+        );
+        assert!(inner.credential_leaks.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn smb_list_and_watch_results_follow_each_selected_roots_case_rule() {
+    use futures::StreamExt as _;
+
+    let rules = UID7_ALLOW_SHARE_DENY_PRIVATE.replacen(
+        "operations = [\"*\"]\n    prefix = \"smb://server/share/Private/\"",
+        "operations = [\"read\", \"stat\"]\n    prefix = \"smb://server/share/Private/\"",
+        1,
+    );
+    for child_folds in [false, true] {
+        let mut parent = test_root(&url("smb://server/share/"));
+        parent.case_insensitive = !child_folds;
+        let mut child = test_root(&url(if child_folds {
+            "smb://server/share/Private/"
+        } else {
+            "smb://server/share/private/"
+        }));
+        child.case_insensitive = child_folds;
+        let private = url("smb://server/share/private/payroll");
+        let public = url("smb://server/share/public/readme");
+        let inner = Arc::new(RecordingInner {
+            scoped_roots: vec![parent, child],
+            list_items: vec![private.clone(), public.clone()],
+            watch_events: Mutex::new(vec![
+                Ok(ChangeEvent::Opened),
+                Ok(object_event(private.as_str())),
+                Ok(object_event(public.as_str())),
+            ]),
+            root_delay: Some(std::time::Duration::from_millis(1)),
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner.clone(), policy(&rules));
+        let entries: Vec<_> = layer
+            .list_stream(
+                auth_request(
+                    &uds_credential(7),
+                    ListRequest {
+                        prefix: url("smb://server/share/"),
+                        options: Default::default(),
+                    },
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let addresses: Vec<_> = entries
+            .into_iter()
+            .map(|entry| entry.unwrap().address)
+            .collect();
+        let expected = if child_folds {
+            vec![public]
+        } else {
+            vec![private, public]
+        };
+        assert_eq!(addresses, expected);
+        let events: Vec<_> = layer
+            .watch_directory(
+                auth_request(
+                    &uds_credential(7),
+                    WatchDirectoryRequest {
+                        prefix: url("smb://server/share/"),
+                        options: WatchDirectoryOptions {
+                            recursive: true,
+                            ..Default::default()
+                        },
+                    },
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .collect();
+        assert!(matches!(events.first(), Some(Ok(ChangeEvent::Opened))));
+        let addresses: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event.unwrap() {
+                ChangeEvent::Object { address, .. } => Some(address),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addresses, expected);
+        assert!(inner.credential_leaks.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn smb_root_visibility_follows_each_roots_case_rule() {
+    use futures::StreamExt as _;
+
+    let rules = format!(
+        "{UID7_ALLOW_SHARE_DENY_PRIVATE}\n{}",
+        r#"
+        [[policy]]
+        id = "discover"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["list_address_roots"]
+        prefix = "*"
+    "#
+    );
+    for case_insensitive in [false, true] {
+        let mut root = test_root(&url("smb://server/share/private/"));
+        root.case_insensitive = case_insensitive;
+        let inner = Arc::new(RecordingInner {
+            scheme_root: Some(root.clone()),
+            root_updates: Mutex::new(vec![Ok(RootInfoChange::Snapshot(vec![root]))]),
+            ..Default::default()
+        });
+        let layer = builtin_layer(inner, policy(&rules));
+        let result = layer
+            .root_info_for(
+                &url("smb://server/share/private/payroll"),
+                &auth_cx(&uds_credential(7)),
+                None,
+            )
+            .await;
+        if case_insensitive {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::NoRoute);
+        } else {
+            assert!(result.is_ok());
+        }
+        let (snapshot, updates) = layer
+            .list_address_roots(&auth_cx(&uds_credential(7)), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.roots.is_empty(), case_insensitive);
+        let updates: Vec<_> = updates.unwrap().collect().await;
+        assert_eq!(updates.len(), 1);
+        let RootInfoChange::Snapshot(roots) = updates[0].as_ref().unwrap() else {
+            panic!("the snapshot remains a full-state update");
+        };
+        assert_eq!(roots.is_empty(), case_insensitive);
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn unscoped_file_backend_fails_closed_on_recased_deny() {
+    use ovstorage::BackendFactory as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secret_dir = tmp.path().join("secret");
+    let public_dir = tmp.path().join("public");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::write(secret_dir.join("x"), b"secret").unwrap();
+    std::fs::write(public_dir.join("x"), b"public").unwrap();
+
+    let allow_prefix = Url::from_directory_path(tmp.path()).unwrap();
+    let deny_prefix = Url::from_directory_path(&secret_dir).unwrap();
+    let recased_request = Url::from_directory_path(tmp.path().join("SECRET"))
+        .unwrap()
+        .join("x")
+        .unwrap();
+    let public_request = Url::from_file_path(public_dir.join("x")).unwrap();
+
+    let rules = format!(
+        r#"
+        [[policy]]
+        id = "allow-tree"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["read", "stat"]
+        prefix = "{allow_prefix}"
+
+        [[policy]]
+        id = "deny-secret"
+        effect = "deny"
+        principal = "uid:7"
+        operations = ["*"]
+        prefix = "{deny_prefix}"
+        "#
+    );
+
+    let backend = ovstorage::layers::FileBackendFactory
+        .create_backend("files", &ovstorage::LayerConfig::new(), None)
+        .await
+        .unwrap();
+    let root_info = backend
+        .root_info_for(&recased_request, &Extensions::new(), None)
+        .await
+        .unwrap();
+    assert!(root_info.reads_in_place);
+    assert!(ovstorage::has_unknown_case_rule(&root_info));
+
+    let rules_policy = policy(&rules);
+    let layer = BuiltinAuthLayer::new(
+        BUILTIN_AUTH_KIND,
+        backend,
+        Arc::new(ArcSwap::from_pointee((*rules_policy).clone())),
+        BuiltinAuthn::new(TcpAuthnMode::Anonymous, PeerConfig::default()),
+    );
+
+    let err = match layer
+        .read(
+            auth_request(
+                &uds_credential(7),
+                ReadRequest {
+                    address: recased_request.clone(),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("recased request under denied prefix must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), ErrorCode::PermissionDenied);
+
+    let stat_err = layer
+        .stat(
+            auth_request(
+                &uds_credential(7),
+                StatRequest {
+                    address: recased_request.clone(),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stat_err.code(), ErrorCode::PermissionDenied);
+
+    let root_err = layer
+        .root_info_for(&recased_request, &auth_cx(&uds_credential(7)), None)
+        .await
+        .unwrap_err();
+    assert_eq!(root_err.code(), ErrorCode::NoRoute);
+
+    let public_stat = layer
+        .stat(
+            auth_request(
+                &uds_credential(7),
+                StatRequest {
+                    address: public_request,
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(public_stat.size, Some(6));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn aliased_unscoped_file_backend_fails_closed_on_recased_deny() {
+    use ovstorage::Stack;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secret_dir = tmp.path().join("secret");
+    let public_dir = tmp.path().join("public");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::write(secret_dir.join("x"), b"secret").unwrap();
+    std::fs::write(public_dir.join("x"), b"public").unwrap();
+
+    let target_prefix = Url::from_directory_path(tmp.path()).unwrap();
+    let aliased = Stack::builder("alias")
+        .backend_factory(Arc::new(ovstorage::layers::FileBackendFactory))
+        .wrapper_factory(Arc::new(
+            ovstorage_plugin_core::AliasWrapperFactory::default(),
+        ))
+        .layer(ovstorage::LayerSpec::wrapper("alias", ALIAS_KIND, "files"))
+        .layer(ovstorage::LayerSpec::backend("files", "file"))
+        .build()
+        .await
+        .unwrap();
+    let mut alias_config = HashMap::new();
+    alias_config.insert(
+        "from".into(),
+        ConfigValue::String("omni://mount/".to_string()),
+    );
+    alias_config.insert(
+        "to".into(),
+        ConfigValue::String(target_prefix.as_str().to_string()),
+    );
+    aliased
+        .add_connection(
+            Request::new(LayerConnectionRequest {
+                target: "alias".into(),
+                connection: ovstorage::ConnectionRequest {
+                    backend_kind: ALIAS_KIND.into(),
+                    config: alias_config,
+                    credentials: ovstorage::SecretBundle::default(),
+                    persist: false,
+                    display_name: None,
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let recased_request = Url::parse("omni://mount/SECRET/x").unwrap();
+    let public_request = Url::parse("omni://mount/public/x").unwrap();
+    let projected = aliased
+        .root_info_for(&recased_request, &Extensions::new(), None)
+        .await
+        .unwrap();
+    assert!(projected.reads_in_place);
+    assert!(ovstorage::is_unscoped_file_root(&projected));
+    assert!(ovstorage::has_unknown_case_rule(&projected));
+
+    let rules = r#"
+        [[policy]]
+        id = "allow-tree"
+        effect = "allow"
+        principal = "uid:7"
+        operations = ["read", "stat"]
+        prefix = "omni://mount/"
+
+        [[policy]]
+        id = "deny-secret"
+        effect = "deny"
+        principal = "uid:7"
+        operations = ["*"]
+        prefix = "omni://mount/secret/"
+    "#;
+    let rules_policy = policy(rules);
+    let layer = BuiltinAuthLayer::new(
+        BUILTIN_AUTH_KIND,
+        Arc::new(aliased),
+        Arc::new(ArcSwap::from_pointee((*rules_policy).clone())),
+        BuiltinAuthn::new(TcpAuthnMode::Anonymous, PeerConfig::default()),
+    );
+
+    let err = match layer
+        .read(
+            auth_request(
+                &uds_credential(7),
+                ReadRequest {
+                    address: recased_request.clone(),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("recased aliased request under denied prefix must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), ErrorCode::PermissionDenied);
+
+    let stat_err = layer
+        .stat(
+            auth_request(
+                &uds_credential(7),
+                StatRequest {
+                    address: recased_request.clone(),
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stat_err.code(), ErrorCode::PermissionDenied);
+
+    let root_err = layer
+        .root_info_for(&recased_request, &auth_cx(&uds_credential(7)), None)
+        .await
+        .unwrap_err();
+    assert_eq!(root_err.code(), ErrorCode::NoRoute);
+
+    let public_stat = layer
+        .stat(
+            auth_request(
+                &uds_credential(7),
+                StatRequest {
+                    address: public_request,
+                    options: Default::default(),
+                },
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(public_stat.size, Some(6));
 }

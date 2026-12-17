@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::InfoFields;
 
 /// Every `ErrorCode` round-trips Rust → ffi → Rust losslessly. This
 /// is the contract the host's vtable thunks rely on, so an
@@ -180,7 +181,7 @@ fn error_round_trip_with_misaligned_context_does_not_deref_garbage() {
     std::mem::forget(message);
     let bogus_context = 0x25usize as *mut ffi::ErrorContextV1;
     let synth = ffi::Error {
-        code: ffi::ErrorCode::Transient,
+        code: ffi::ErrorCode::Transient.to_raw(),
         message_ptr,
         message_len,
         context: bogus_context,
@@ -771,10 +772,9 @@ fn unset_result_string_payloads_decode_as_absent() {
         size: None,
         mtime: None,
         at: primitive::system_time_from_unix_ms(1_700_000_000_000),
-        cursor: WatchDirectoryCursor(vec![1, 2, 3]),
     };
     let mut change = change::backend_change_event_to_ffi(event.clone());
-    assert!(matches!(change.tag, ffi::BackendChangeEventTag::Object));
+    assert!(change.tag == ffi::BackendChangeEventTag::Object.to_raw());
     // SAFETY: the tag was just asserted, so the object payload is initialized.
     unsafe {
         let object = &mut *change.object.as_mut_ptr();
@@ -822,10 +822,15 @@ fn deliberately_empty_result_strings_survive_the_round_trip() {
 
 #[test]
 fn stat_options_round_trip() {
-    for full in [false, true] {
+    for fields in [
+        InfoFields::empty(),
+        InfoFields::SIZE,
+        InfoFields::CHECKSUMS,
+        InfoFields::all(),
+    ] {
         for pinned in [false, true] {
             let original = StatOptions {
-                full_metadata: full,
+                fields,
                 versioned_address: pinned,
             };
             let back =
@@ -836,14 +841,28 @@ fn stat_options_round_trip() {
     }
 }
 
-/// The trailing `versioned_address` bool sits in padding the struct already
-/// carried, so `struct_size` is the same before and after the ABI bump that
-/// added it; the v19 note in `ffi::v2` relies on this.
 #[test]
-fn stat_options_versioned_address_fits_in_existing_padding() {
+fn stat_options_field_offsets_match_abi_v30() {
     assert_eq!(
-        std::mem::size_of::<ffi::StatOptions>(),
-        2 * std::mem::size_of::<usize>()
+        std::mem::offset_of!(ffi::StatOptions, fields),
+        std::mem::size_of::<usize>()
+    );
+    assert_eq!(
+        std::mem::offset_of!(ffi::StatOptions, versioned_address),
+        std::mem::size_of::<usize>() + std::mem::size_of::<u32>()
+    );
+}
+
+#[test]
+fn stat_options_from_ffi_drops_unknown_field_bits() {
+    let value = ffi::StatOptions {
+        struct_size: std::mem::size_of::<ffi::StatOptions>(),
+        fields: InfoFields::ETAG.bits() | (1 << 31),
+        versioned_address: false,
+    };
+    assert_eq!(
+        options::stat_options_from_ffi(value).unwrap().fields,
+        InfoFields::ETAG
     );
 }
 
@@ -955,29 +974,24 @@ fn delete_options_round_trip() {
 }
 
 #[test]
-fn list_options_round_trip_carries_paging_fields() {
+fn list_options_round_trip() {
     let original = ListOptions {
         recursive: true,
-        max_results: Some(50),
-        page_token: Some("opaque-cursor".into()),
-        full_metadata: true,
+        fields: InfoFields::ETAG | InfoFields::MTIME,
         versioned_address: true,
     };
     let ffi_value = options::list_options_to_ffi(original.clone());
     // SAFETY: just constructed.
-    let back = unsafe { options::list_options_from_ffi(ffi_value).unwrap() };
+    let back = options::list_options_from_ffi(ffi_value).unwrap();
     assert_eq!(original, back);
 }
 
 #[test]
 fn list_versions_options_round_trip() {
-    let original = ListVersionsOptions {
-        max_results: None,
-        page_token: None,
-    };
+    let original = ListVersionsOptions {};
     let ffi_value = options::list_versions_options_to_ffi(original.clone());
     // SAFETY: just constructed.
-    let back = unsafe { options::list_versions_options_from_ffi(ffi_value).unwrap() };
+    let back = options::list_versions_options_from_ffi(ffi_value).unwrap();
     assert_eq!(original, back);
 }
 
@@ -1042,16 +1056,15 @@ fn update_metadata_options_round_trip_with_set_and_remove() {
 }
 
 #[test]
-fn watch_directory_options_round_trip_with_cursor() {
+fn watch_directory_options_round_trip() {
     let original = WatchDirectoryOptions {
         recursive: true,
         include_metadata_changes: true,
-        since: Some(WatchDirectoryCursor(vec![1, 2, 3, 4])),
         poll_interval: std::time::Duration::from_millis(2_500),
     };
     let ffi_value = options::watch_directory_options_to_ffi(original.clone());
     // SAFETY: just constructed.
-    let back = unsafe { options::watch_directory_options_from_ffi(ffi_value).unwrap() };
+    let back = options::watch_directory_options_from_ffi(ffi_value).unwrap();
     assert_eq!(original, back);
 }
 
@@ -1096,7 +1109,7 @@ fn mtime_format_round_trips_each_variant() {
         MtimeFormat::Iso8601,
         MtimeFormat::UnixSeconds,
     ] {
-        let back = redirect::mtime_format_from_ffi(redirect::mtime_format_to_ffi(variant));
+        let back = redirect::mtime_format_from_ffi(redirect::mtime_format_to_ffi(variant)).unwrap();
         assert_eq!(variant, back);
     }
 }
@@ -1129,6 +1142,8 @@ fn read_redirect_round_trip_preserves_every_field() {
         },
         response_parsing: ResponseParsing {
             etag_strength: crate::EtagStrength::Strong,
+            user_metadata_header_prefixes: vec!["x-amz-meta-".into()],
+            declared_etag: Some("identity-1".into()),
             ..ResponseParsing::default()
         },
         expires_at: primitive::system_time_from_unix_ms(1_700_000_000_000),
@@ -1152,6 +1167,10 @@ fn read_redirect_round_trip_preserves_every_field() {
     let ffi_value = redirect::read_redirect_to_ffi(original.clone());
     // SAFETY: just constructed.
     let back = unsafe { redirect::read_redirect_from_ffi(ffi_value).unwrap() };
+    assert_eq!(
+        back.response_parsing.declared_etag.as_deref(),
+        Some("identity-1")
+    );
     assert_eq!(original, back);
 }
 
@@ -1298,14 +1317,14 @@ fn body_stream_plugin_side_latches_failed_terminal_state() {
 
     unsafe {
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
-        assert_eq!(step, ffi::StreamStep::Yielded);
+        assert_eq!(step, ffi::StreamStep::Yielded.to_raw());
         let bytes = chunk.assume_init();
         let recovered = primitive::bytes_from_ffi(bytes);
         assert_eq!(recovered, b"first");
         chunk = std::mem::MaybeUninit::uninit();
 
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
-        assert_eq!(step, ffi::StreamStep::Failed);
+        assert_eq!(step, ffi::StreamStep::Failed.to_raw());
         let err = error::from_ffi(error.assume_init());
         assert_eq!(err.code(), ErrorCode::Internal);
         error = std::mem::MaybeUninit::uninit();
@@ -1313,14 +1332,14 @@ fn body_stream_plugin_side_latches_failed_terminal_state() {
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
         assert_eq!(
             step,
-            ffi::StreamStep::Ended,
+            ffi::StreamStep::Ended.to_raw(),
             "plugin-side latch must short-circuit subsequent calls to Ended"
         );
 
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
         assert_eq!(
             step,
-            ffi::StreamStep::Ended,
+            ffi::StreamStep::Ended.to_raw(),
             "latch stays Ended on follow-up polls"
         );
 
@@ -1328,6 +1347,83 @@ fn body_stream_plugin_side_latches_failed_terminal_state() {
         handle.state = std::ptr::null_mut();
     }
     std::mem::forget(handle);
+}
+
+/// Records the marker on every pull and on drop.
+struct MarkerRecordingBody(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>);
+
+impl Iterator for MarkerRecordingBody {
+    type Item = Result<Vec<u8>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(("next", crate::is_runtime_thread()));
+        None
+    }
+}
+
+impl Drop for MarkerRecordingBody {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(("drop", crate::is_runtime_thread()));
+    }
+}
+
+#[test]
+fn a_foreign_pull_and_release_of_a_host_body_run_marked() {
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stream =
+        crate::BodyStream::from_iter(MarkerRecordingBody(std::sync::Arc::clone(&observed)));
+    let handle = payload::body_stream_to_ffi(stream);
+    let mut chunk = std::mem::MaybeUninit::<ffi::Bytes>::uninit();
+    let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
+    // SAFETY: the handle was just minted; dropping it runs `drop_fn` once.
+    let step = unsafe { (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr()) };
+    assert_eq!(step, ffi::StreamStep::Ended.to_raw());
+    drop(handle);
+    assert_eq!(*observed.lock().unwrap(), [("next", true), ("drop", true)]);
+    assert!(!crate::is_runtime_thread());
+}
+
+/// Records whether the pulling thread was marked: 1 marked, 2 unmarked.
+unsafe extern "C" fn marker_recording_body_next(
+    state: *mut core::ffi::c_void,
+    _out_chunk: *mut ffi::Bytes,
+    _out_error: *mut ffi::Error,
+) -> u32 {
+    let observed = unsafe { &*(state as *const std::sync::atomic::AtomicU8) };
+    let value = if crate::is_runtime_thread() { 1 } else { 2 };
+    observed.store(value, std::sync::atomic::Ordering::SeqCst);
+    ffi::StreamStep::Ended.to_raw()
+}
+
+unsafe extern "C" fn marker_recording_body_drop(_state: *mut core::ffi::c_void) {}
+
+#[test]
+fn the_read_bridge_thread_is_marked() {
+    use futures::StreamExt;
+    let observed: &'static std::sync::atomic::AtomicU8 =
+        Box::leak(Box::new(std::sync::atomic::AtomicU8::new(0)));
+    let value = ffi::ReadResult::from_stream(ffi::ReadResultStream {
+        stream: ffi::BodyStream {
+            state: observed as *const _ as *mut core::ffi::c_void,
+            next_fn: marker_recording_body_next,
+            drop_fn: marker_recording_body_drop,
+        },
+        info: metadata::object_info_to_ffi(read_stream_test_info()),
+    });
+    // SAFETY: the stream's state outlives the bridge thread (leaked).
+    let back = unsafe { payload::read_result_from_ffi(value).unwrap() };
+    let ReadResult::Stream { stream, .. } = back else {
+        panic!("expected a stream");
+    };
+    let collected: Vec<_> = futures::executor::block_on(stream.collect());
+    assert!(collected.is_empty());
+    assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1353,16 +1449,16 @@ fn body_stream_plugin_side_latches_natural_end() {
 
     unsafe {
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
-        assert_eq!(step, ffi::StreamStep::Yielded);
+        assert_eq!(step, ffi::StreamStep::Yielded.to_raw());
         drop(primitive::bytes_from_ffi(chunk.assume_init()));
         chunk = std::mem::MaybeUninit::uninit();
 
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
-        assert_eq!(step, ffi::StreamStep::Ended);
+        assert_eq!(step, ffi::StreamStep::Ended.to_raw());
         let calls_after_first_end = calls.load(Ordering::SeqCst);
 
         let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
-        assert_eq!(step, ffi::StreamStep::Ended);
+        assert_eq!(step, ffi::StreamStep::Ended.to_raw());
         assert_eq!(
             calls.load(Ordering::SeqCst),
             calls_after_first_end,
@@ -1525,6 +1621,475 @@ async fn read_result_stream_round_trips_chunks_through_ffi() {
     }
 }
 
+fn read_stream_test_info() -> ObjectInfo {
+    ObjectInfo {
+        etag_strength: Default::default(),
+        address: crate::address::parse("s3://b/k").unwrap(),
+        kind: ObjectKind::File,
+        etag: None,
+        version: None,
+        size: None,
+        mtime: None,
+        checksums: ChecksumSet::new(),
+        effective_permissions: None,
+        system_metadata: None,
+        user_metadata: None,
+        modified_by: None,
+        versioned_address: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PulledStep {
+    Yielded(Vec<u8>),
+    Failed(Error),
+    Ended,
+}
+
+/// # Safety
+///
+/// `handle` must be a live FFI stream with no concurrent calls to `next_fn`.
+unsafe fn pull_read_stream_step(handle: &ffi::BodyStream) -> PulledStep {
+    let mut chunk = std::mem::MaybeUninit::<ffi::Bytes>::uninit();
+    let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
+    // SAFETY: the caller guarantees a live stream and exclusive polling.
+    // Each step initializes only its corresponding output, consumed once here.
+    unsafe {
+        let step = (handle.next_fn)(handle.state, chunk.as_mut_ptr(), error.as_mut_ptr());
+        match ffi::StreamStep::from_raw(step).expect("a known StreamStep") {
+            ffi::StreamStep::Yielded => {
+                PulledStep::Yielded(primitive::bytes_from_ffi(chunk.assume_init()))
+            }
+            ffi::StreamStep::Failed => PulledStep::Failed(error::from_ffi(error.assume_init())),
+            ffi::StreamStep::Ended => PulledStep::Ended,
+            ffi::StreamStep::TransientError => {
+                let error = error::from_ffi(error.assume_init());
+                panic!("unexpected TransientError from read stream: {error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn read_result_stream_producer_panic_is_reported_as_failed_at_ffi_boundary() {
+    use futures::StreamExt;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let guard = rt.enter();
+    let stream: crate::ReadStream = Box::pin(
+        futures::stream::iter(vec![Ok(bytes::Bytes::from_static(b"prefix"))]).chain(
+            futures::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<bytes::Bytes, Error>>> {
+                    panic!("injected ReadStream panic")
+                },
+            ),
+        ),
+    );
+    let value = payload::read_result_to_ffi(ReadResult::Stream {
+        stream,
+        info: read_stream_test_info(),
+    });
+    assert_eq!(value.tag, ffi::ReadResultTag::Stream.to_raw());
+    // SAFETY: the tag selects the initialized stream, owned by `value`.
+    let handle = unsafe { &(*value.stream.as_ptr()).stream };
+    // SAFETY: `value` stays alive and only this test thread pulls the stream.
+    unsafe {
+        assert_eq!(
+            pull_read_stream_step(handle),
+            PulledStep::Yielded(b"prefix".to_vec())
+        );
+        match pull_read_stream_step(handle) {
+            PulledStep::Failed(error) => {
+                assert_eq!(error.code(), ErrorCode::Internal);
+                assert!(error.message().contains("panicked"));
+            }
+            other => panic!("expected Failed after producer panic, got {other:?}"),
+        }
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+    }
+    drop(value);
+    drop(guard);
+    drop(rt);
+}
+
+#[test]
+fn read_result_stream_dropped_producer_is_reported_as_failed_at_ffi_boundary() {
+    use futures::StreamExt;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let guard = rt.enter();
+    let stream: crate::ReadStream = Box::pin(
+        futures::stream::iter([Ok(bytes::Bytes::from_static(b"prefix"))])
+            .chain(futures::stream::pending()),
+    );
+    let value = payload::read_result_to_ffi(ReadResult::Stream {
+        stream,
+        info: read_stream_test_info(),
+    });
+    assert_eq!(value.tag, ffi::ReadResultTag::Stream.to_raw());
+    // SAFETY: the tag selects the initialized stream, owned by `value`.
+    let handle = unsafe { &(*value.stream.as_ptr()).stream };
+    // SAFETY: `value` stays alive and only this test thread pulls the stream.
+    unsafe {
+        assert_eq!(
+            pull_read_stream_step(handle),
+            PulledStep::Yielded(b"prefix".to_vec())
+        );
+    }
+    // Shut down the runtime to drop the pending producer without a terminal marker.
+    drop(guard);
+    drop(rt);
+    // SAFETY: the FFI stream remains owned by `value` after producer shutdown.
+    unsafe {
+        match pull_read_stream_step(handle) {
+            PulledStep::Failed(error) => {
+                assert_eq!(error.code(), ErrorCode::Internal);
+                assert!(error.message().contains("end-of-stream marker"));
+            }
+            other => panic!("expected Failed after producer drop, got {other:?}"),
+        }
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+    }
+    drop(value);
+}
+
+/// A read source that counts the items it yields and reports when it is
+/// dropped.
+struct DropSignalStream {
+    inner: crate::ReadStream,
+    yielded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+
+impl futures::Stream for DropSignalStream {
+    type Item = Result<bytes::Bytes, Error>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let next = self.inner.as_mut().poll_next(cx);
+        if let std::task::Poll::Ready(Some(_)) = next {
+            self.yielded
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        next
+    }
+}
+
+impl Drop for DropSignalStream {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+/// A host-cancellable bridged read over `chunks` that then either ends or
+/// stalls, with a receiver that fires when the bridge drops its source.
+struct CancellableBridge {
+    rt: tokio::runtime::Runtime,
+    host_handle: ffi::CancelTokenHandle,
+    value: ffi::ReadResult,
+    yielded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dropped: std::sync::mpsc::Receiver<()>,
+}
+
+impl CancellableBridge {
+    fn new(chunks: usize, then_end: bool) -> Self {
+        use futures::StreamExt;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = rt.enter();
+        // A host token whose cancel fires its callbacks synchronously on the
+        // calling thread, as the C host's token does.
+        let host_handle = ffi::CancelTokenHandle::private();
+        // SAFETY: `host_handle` outlives the local token built from it.
+        let cancel_guard = ffi::cancel_token_from_ffi(unsafe { &*host_handle.as_ffi_ptr() });
+        let body =
+            futures::stream::iter((0..chunks).map(|_| Ok(bytes::Bytes::from_static(b"chunk"))));
+        let inner: crate::ReadStream = if then_end {
+            Box::pin(body)
+        } else {
+            Box::pin(body.chain(futures::stream::pending()))
+        };
+        let (dropped_tx, dropped) = std::sync::mpsc::channel();
+        let yielded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream: crate::ReadStream = Box::pin(DropSignalStream {
+            inner,
+            yielded: yielded.clone(),
+            dropped: dropped_tx,
+        });
+        let value = payload::read_result_to_ffi_with_cancel(
+            ReadResult::Stream {
+                stream,
+                info: read_stream_test_info(),
+            },
+            Some(cancel_guard),
+        );
+        drop(entered);
+        Self {
+            rt,
+            host_handle,
+            value,
+            yielded,
+            dropped,
+        }
+    }
+
+    fn handle(&self) -> &ffi::BodyStream {
+        // SAFETY: the tag selects the initialized stream, owned by `value`.
+        unsafe { &(*self.value.stream.as_ptr()).stream }
+    }
+
+    /// Waits until the pump has pulled `items` from the source.
+    fn wait_for_pump_to_pull(&self, items: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.yielded.load(std::sync::atomic::Ordering::SeqCst) < items {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pump never pulled {items} items"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn cancel(&self) {
+        self.host_handle.cancel_producer();
+    }
+
+    fn source_dropped_within(&self, bound: std::time::Duration) -> bool {
+        self.dropped.recv_timeout(bound).is_ok()
+    }
+
+    fn finish(self) {
+        drop(self.value);
+        drop(self.host_handle);
+        drop(self.rt);
+    }
+}
+
+#[test]
+fn a_host_cancel_wins_over_chunks_already_queued_in_the_bridge() {
+    let bridge = CancellableBridge::new(3, false);
+    bridge.wait_for_pump_to_pull(3);
+    bridge.cancel();
+    // SAFETY: `bridge` keeps the stream alive; only this thread pulls it.
+    unsafe {
+        match pull_read_stream_step(bridge.handle()) {
+            PulledStep::Failed(error) => assert_eq!(error.code(), ErrorCode::Cancelled),
+            other => panic!("expected Failed(Cancelled) before queued chunks, got {other:?}"),
+        }
+        assert_eq!(pull_read_stream_step(bridge.handle()), PulledStep::Ended);
+    }
+    assert!(bridge.source_dropped_within(std::time::Duration::from_secs(5)));
+    bridge.finish();
+}
+
+#[test]
+fn a_host_cancel_wins_over_a_queued_end_of_stream() {
+    let bridge = CancellableBridge::new(1, true);
+    assert!(
+        bridge.source_dropped_within(std::time::Duration::from_secs(5)),
+        "the pump finishes a short source on its own"
+    );
+    bridge.cancel();
+    // SAFETY: as above.
+    unsafe {
+        match pull_read_stream_step(bridge.handle()) {
+            PulledStep::Failed(error) => assert_eq!(error.code(), ErrorCode::Cancelled),
+            other => panic!("expected Failed(Cancelled) before a queued end, got {other:?}"),
+        }
+    }
+    bridge.finish();
+}
+
+#[test]
+fn a_host_cancel_drops_the_source_while_the_bridge_channel_is_full() {
+    // More chunks than the bridge channel holds, and nobody pulls: the pump
+    // waits on a full channel, not on its source.
+    let bridge = CancellableBridge::new(64, false);
+    // The channel's 16 slots plus the item the pump is waiting to send.
+    bridge.wait_for_pump_to_pull(17);
+    assert!(!bridge.source_dropped_within(std::time::Duration::from_millis(50)));
+    bridge.cancel();
+    assert!(
+        bridge.source_dropped_within(std::time::Duration::from_secs(5)),
+        "a cancel must reach a pump blocked on a full channel"
+    );
+    bridge.finish();
+}
+
+#[test]
+fn dropping_a_bridged_stream_drops_its_stalled_source() {
+    let bridge = CancellableBridge::new(0, false);
+    let CancellableBridge {
+        rt,
+        host_handle,
+        value,
+        dropped,
+        ..
+    } = bridge;
+    drop(value);
+    assert!(
+        dropped
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok(),
+        "dropping the stream must stop the pump and its stalled source"
+    );
+    drop(host_handle);
+    drop(rt);
+}
+
+#[test]
+fn read_result_stream_ends_cancelled_when_the_host_cancels_after_read_returned() {
+    use futures::StreamExt;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let guard = rt.enter();
+    let host_token = tokio_util::sync::CancellationToken::new();
+    let host_handle = ffi::cancel_token_to_ffi(host_token.clone());
+    // SAFETY: `host_handle` outlives the local token built from it.
+    let cancel_guard = ffi::cancel_token_from_ffi(unsafe { &*host_handle.as_ffi_ptr() });
+    // A source that stalls after its first chunk, as a stalled origin does.
+    let stream: crate::ReadStream = Box::pin(
+        futures::stream::iter([Ok(bytes::Bytes::from_static(b"prefix"))])
+            .chain(futures::stream::pending()),
+    );
+    let value = payload::read_result_to_ffi_with_cancel(
+        ReadResult::Stream {
+            stream,
+            info: read_stream_test_info(),
+        },
+        Some(cancel_guard),
+    );
+    assert_eq!(value.tag, ffi::ReadResultTag::Stream.to_raw());
+    // SAFETY: the tag selects the initialized stream, owned by `value`.
+    let handle = unsafe { &(*value.stream.as_ptr()).stream };
+    // SAFETY: `value` stays alive and only this test thread pulls the stream.
+    unsafe {
+        assert_eq!(
+            pull_read_stream_step(handle),
+            PulledStep::Yielded(b"prefix".to_vec())
+        );
+    }
+    drop(guard);
+    // Without the host link, only runtime shutdown would end the next pull.
+    // The watchdog shuts the runtime down after a bound, so a regression fails
+    // the assertion below instead of hanging the test.
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        drop(rt);
+    });
+    host_token.cancel();
+    // SAFETY: as above.
+    unsafe {
+        match pull_read_stream_step(handle) {
+            PulledStep::Failed(error) => {
+                assert_eq!(error.code(), ErrorCode::Cancelled, "{error:?}")
+            }
+            other => panic!("expected Failed(Cancelled) after host cancel, got {other:?}"),
+        }
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+    }
+    let _ = finished.send(());
+    watchdog.join().unwrap();
+    drop(value);
+    drop(host_handle);
+}
+
+#[test]
+fn read_result_stream_source_error_is_reported_as_failed_at_ffi_boundary() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let guard = rt.enter();
+    let stream: crate::ReadStream = Box::pin(futures::stream::iter([
+        Ok(bytes::Bytes::from_static(b"prefix")),
+        Err(Error::new(ErrorCode::Internal, "synthetic source failure")),
+        Ok(bytes::Bytes::from_static(b"unreachable")),
+    ]));
+    let value = payload::read_result_to_ffi(ReadResult::Stream {
+        stream,
+        info: read_stream_test_info(),
+    });
+    assert_eq!(value.tag, ffi::ReadResultTag::Stream.to_raw());
+    // SAFETY: the tag selects the initialized stream, owned by `value`.
+    let handle = unsafe { &(*value.stream.as_ptr()).stream };
+    // SAFETY: `value` stays alive and only this test thread pulls the stream.
+    unsafe {
+        assert_eq!(
+            pull_read_stream_step(handle),
+            PulledStep::Yielded(b"prefix".to_vec())
+        );
+        match pull_read_stream_step(handle) {
+            PulledStep::Failed(error) => {
+                assert_eq!(error.code(), ErrorCode::Internal);
+                assert!(error.message().contains("synthetic"));
+            }
+            other => panic!("expected Failed after source error, got {other:?}"),
+        }
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+    }
+    drop(value);
+    drop(guard);
+    drop(rt);
+}
+
+#[test]
+fn read_result_stream_clean_end_is_reported_as_ended_at_ffi_boundary() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let guard = rt.enter();
+    let stream: crate::ReadStream = Box::pin(futures::stream::iter([
+        Ok(bytes::Bytes::from_static(b"a")),
+        Ok(bytes::Bytes::from_static(b"b")),
+    ]));
+    let value = payload::read_result_to_ffi(ReadResult::Stream {
+        stream,
+        info: read_stream_test_info(),
+    });
+    assert_eq!(value.tag, ffi::ReadResultTag::Stream.to_raw());
+    // SAFETY: the tag selects the initialized stream, owned by `value`.
+    let handle = unsafe { &(*value.stream.as_ptr()).stream };
+    // SAFETY: `value` stays alive and only this test thread pulls the stream.
+    unsafe {
+        assert_eq!(
+            pull_read_stream_step(handle),
+            PulledStep::Yielded(b"a".to_vec())
+        );
+        assert_eq!(
+            pull_read_stream_step(handle),
+            PulledStep::Yielded(b"b".to_vec())
+        );
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+        assert_eq!(pull_read_stream_step(handle), PulledStep::Ended);
+    }
+    drop(value);
+    drop(guard);
+    drop(rt);
+}
+
 #[test]
 fn write_step_round_trips_each_variant() {
     let info = ObjectInfo {
@@ -1592,7 +2157,6 @@ fn capabilities_round_trip_preserves_every_field() {
         supports_atomic_rename: false,
         has_real_directories: true,
         supports_list: true,
-        supports_list_stream: true,
         wants_list_backed_stat: false,
         supports_recursive_list: true,
         populates_subdirectory_metadata: false,
@@ -1607,40 +2171,27 @@ fn capabilities_round_trip_preserves_every_field() {
             deleted: true,
             metadata_changed: false,
         },
-        watch_directory_resumable: false,
         watch_directory_max_lag: Some(Duration::from_millis(15_000)),
         redirect_size_threshold: Some(8 * 1024 * 1024),
         supports_write: true,
         supports_write_stream: true,
         supports_write_redirect: false,
         supports_delete: true,
+        supports_if_match_delete: true,
+        list_entry_fields: InfoFields::SIZE | InfoFields::MTIME,
+        stat_fields: InfoFields::all(),
         supports_create_directory: false,
         supports_delete_directory: false,
     };
     let ffi_value = capabilities::capabilities_to_ffi(original.clone());
-    assert!(ffi_value.supports_list_stream);
+    assert_eq!(
+        ffi_value.list_entry_fields,
+        original.list_entry_fields.bits()
+    );
+    assert_eq!(ffi_value.stat_fields, original.stat_fields.bits());
     // SAFETY: just constructed.
     let back = unsafe { capabilities::capabilities_from_ffi(ffi_value).unwrap() };
     assert_eq!(original, back);
-}
-
-#[test]
-fn capabilities_list_stream_defaults_false_and_marshals_from_ffi() {
-    let empty = Capabilities::empty();
-    assert!(!empty.supports_list_stream);
-
-    let mut ffi_value = capabilities::capabilities_to_ffi(empty);
-    assert!(!ffi_value.supports_list_stream);
-    ffi_value.supports_list_stream = true;
-
-    // SAFETY: `ffi_value` was constructed by the Rust marshal and only a bool
-    // capability field was changed to model a foreign plugin advertising it.
-    let from_ffi = unsafe { capabilities::capabilities_from_ffi(ffi_value).unwrap() };
-    assert!(from_ffi.supports_list_stream);
-    assert!(
-        capabilities::capabilities_to_ffi(from_ffi).supports_list_stream,
-        "the foreign capability must survive a marshal back to the ABI"
-    );
 }
 
 #[test]
@@ -1884,6 +2435,9 @@ fn connection_round_trip_preserves_full_payload() {
         last_probed: Some(primitive::system_time_from_unix_ms(1_700_000_001_000)),
         user_metadata: HashMap::new(),
         owning_target: Some("s3_prod".into()),
+        access_mode: Some("read-only".into()),
+        visible: Some(false),
+        realm: None,
     };
     let back =
         unsafe { auth::connection_from_ffi(auth::connection_to_ffi(original.clone())).unwrap() };
@@ -1894,6 +2448,8 @@ fn connection_round_trip_preserves_full_payload() {
     // rather than reading them.
     let unattributed = Connection {
         owning_target: None,
+        access_mode: None,
+        visible: None,
         ..original
     };
     let back = unsafe {
@@ -1914,7 +2470,77 @@ fn connection_fixture(owning_target: Option<String>) -> Connection {
         last_probed: None,
         user_metadata: HashMap::new(),
         owning_target,
+        access_mode: None,
+        visible: None,
+        realm: None,
     }
+}
+
+#[test]
+fn connection_access_mode_and_visible_are_not_dropped_by_the_decoder() {
+    for access_mode in [None, Some("read-only".to_owned()), Some(String::new())] {
+        for visible in [None, Some(false), Some(true)] {
+            let original = Connection {
+                access_mode: access_mode.clone(),
+                visible,
+                ..connection_fixture(None)
+            };
+            let encoded = auth::connection_to_ffi(original);
+            assert_eq!(encoded.access_mode.present, access_mode.is_some());
+            assert_eq!(encoded.visible.present, visible.is_some());
+            if let Some(visible) = visible {
+                assert_eq!(
+                    unsafe { encoded.visible.value.assume_init() },
+                    u8::from(visible)
+                );
+            }
+
+            let decoded = unsafe { auth::connection_from_ffi(encoded).unwrap() };
+            assert_eq!(decoded.access_mode, access_mode);
+            assert_eq!(decoded.visible, visible);
+        }
+    }
+}
+
+#[test]
+fn connection_visible_rejects_invalid_boolean_bytes() {
+    for raw in 2..=u8::MAX {
+        let mut encoded = auth::connection_to_ffi(connection_fixture(None));
+        encoded.visible = ffi::Optional::some(raw);
+        let error = unsafe { auth::connection_from_ffi(encoded).unwrap_err() };
+        assert_eq!(
+            error.code(),
+            ErrorCode::InvalidArgument,
+            "visible byte {raw}"
+        );
+    }
+}
+
+#[test]
+fn absent_connection_visible_ignores_payload_bytes() {
+    for raw in 0..=u8::MAX {
+        let mut encoded = auth::connection_to_ffi(connection_fixture(None));
+        assert!(!encoded.visible.present);
+        encoded.visible.value.write(raw);
+        let decoded = unsafe { auth::connection_from_ffi(encoded).unwrap() };
+        assert_eq!(decoded.visible, None, "absent visible byte {raw}");
+    }
+}
+
+#[test]
+fn an_unset_connection_access_mode_payload_decodes_as_absent() {
+    let mut encoded = auth::connection_to_ffi(connection_fixture(None));
+    assert!(!encoded.access_mode.present);
+
+    // A C producer can mark a calloc-initialized string present without
+    // supplying a stored value. This differs from an encoded empty string.
+    encoded.access_mode = ffi::Optional::some(ffi::Str {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    });
+
+    let decoded = unsafe { auth::connection_from_ffi(encoded).unwrap() };
+    assert_eq!(decoded.access_mode, None);
 }
 
 /// An UNSET `owning_target` payload on a `Connection` decodes to `None`.
@@ -2027,6 +2653,9 @@ fn auth_event_round_trips_each_variant() {
         last_probed: None,
         user_metadata: HashMap::new(),
         owning_target: None,
+        access_mode: Some("read-only".into()),
+        visible: Some(false),
+        realm: None,
     };
     let cases = [
         AuthEvent::OpenBrowser {
@@ -2092,12 +2721,11 @@ fn backend_change_event_round_trips_each_variant() {
             size: None,
             mtime: None,
             at: primitive::system_time_from_unix_ms(1_700_000_000_000),
-            cursor: WatchDirectoryCursor(vec![1, 2, 3]),
         },
         BackendChangeEvent::Lapsed {
             since: Some(primitive::system_time_from_unix_ms(1_699_999_000_000)),
-            cursor: WatchDirectoryCursor(vec![]),
         },
+        BackendChangeEvent::Lapsed { since: None },
     ];
     for original in cases {
         let back = unsafe {
@@ -2124,15 +2752,15 @@ fn auth_event_stream_iterator_yields_expected_sequence_then_ends() {
         state: *mut std::ffi::c_void,
         out_item: *mut ffi::AuthEvent,
         _out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         unsafe {
             let state = &mut *(state as *mut State);
             match state.events.next() {
                 Some(event) => {
                     std::ptr::write(out_item, auth::auth_event_to_ffi(event));
-                    ffi::StreamStep::Yielded
+                    ffi::StreamStep::Yielded.to_raw()
                 }
-                None => ffi::StreamStep::Ended,
+                None => ffi::StreamStep::Ended.to_raw(),
             }
         }
     }
@@ -2178,7 +2806,7 @@ fn auth_event_stream_iterator_surfaces_failure_then_ends() {
         state: *mut std::ffi::c_void,
         _out_item: *mut ffi::AuthEvent,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         unsafe {
             let state = &mut *(state as *mut State);
             if !state.yielded {
@@ -2187,9 +2815,9 @@ fn auth_event_stream_iterator_surfaces_failure_then_ends() {
                     out_error,
                     error::to_ffi(&Error::new(ErrorCode::Transient, "lost connection")),
                 );
-                ffi::StreamStep::Failed
+                ffi::StreamStep::Failed.to_raw()
             } else {
-                ffi::StreamStep::Ended
+                ffi::StreamStep::Ended.to_raw()
             }
         }
     }
@@ -2226,15 +2854,15 @@ fn auth_event_stream_drop_fn_runs_on_early_termination() {
         state: *mut std::ffi::c_void,
         out_item: *mut ffi::AuthEvent,
         _out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         unsafe {
             let state = &mut *(state as *mut State);
             match state.events.next() {
                 Some(event) => {
                     std::ptr::write(out_item, auth::auth_event_to_ffi(event));
-                    ffi::StreamStep::Yielded
+                    ffi::StreamStep::Yielded.to_raw()
                 }
-                None => ffi::StreamStep::Ended,
+                None => ffi::StreamStep::Ended.to_raw(),
             }
         }
     }
@@ -2331,7 +2959,7 @@ fn result_constructors_track_discriminant() {
 // -----------------------------------------------------------------
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Build a stub `ffi::HostCallbacks` whose function pointers we
 /// control so we can drive `marshal::HostCallbacks` deterministically
@@ -2339,6 +2967,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 struct StubHost {
     secrets: std::sync::Mutex<HashMap<(String, String, String), SecretBytes>>,
     refresh_calls: AtomicU32,
+    log_calls: AtomicU32,
+    counter_value: AtomicU32,
+    invoke_twice: AtomicBool,
+    contended: AtomicBool,
+    last_lock_timeout_ms: AtomicU64,
 }
 
 impl StubHost {
@@ -2346,6 +2979,11 @@ impl StubHost {
         Box::new(Self {
             secrets: std::sync::Mutex::new(HashMap::new()),
             refresh_calls: AtomicU32::new(0),
+            log_calls: AtomicU32::new(0),
+            counter_value: AtomicU32::new(0),
+            invoke_twice: AtomicBool::new(false),
+            contended: AtomicBool::new(false),
+            last_lock_timeout_ms: AtomicU64::new(0),
         })
     }
 
@@ -2360,16 +2998,256 @@ impl StubHost {
             auth_refresh_lock_with_refresh: stub_auth_refresh,
             host_kind: ffi::HostKindV1::Library as u32,
             log: stub_log,
+            metrics: std::ptr::null(),
+            counter: None,
+            tracer: std::ptr::null(),
+            auth_refresh_lock_try_with_refresh: Some(stub_auth_refresh_try),
+            token_rotated: None,
         }
     }
 }
 
 unsafe extern "C" fn stub_log(
-    _state: *mut core::ffi::c_void,
+    state: *mut core::ffi::c_void,
     _level: u8,
     _target: *const ffi::Str,
     _message: *const ffi::Str,
 ) {
+    // SAFETY: callbacks() supplies the live StubHost as state.
+    unsafe { &*state.cast::<StubHost>() }
+        .log_calls
+        .fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe extern "C" fn stub_counter(
+    state: *mut core::ffi::c_void,
+    _name: *const ffi::Str,
+    _labels: *const ffi::MetricLabel,
+    _label_count: usize,
+    value: u64,
+) {
+    // SAFETY: callbacks() supplies the live StubHost as state.
+    unsafe { &*state.cast::<StubHost>() }
+        .counter_value
+        .fetch_add(value.try_into().unwrap(), Ordering::SeqCst);
+}
+
+const fn registration_table() -> ffi::HostCallbacks {
+    ffi::HostCallbacks {
+        struct_size: std::mem::size_of::<ffi::HostCallbacks>(),
+        host_state: std::ptr::null_mut(),
+        secret_get: stub_secret_get,
+        secret_put: stub_secret_put,
+        secret_delete: stub_secret_delete,
+        auth_refresh_lock_with_refresh: stub_auth_refresh,
+        host_kind: ffi::HostKindV1::Library as u32,
+        log: stub_log,
+        counter: None,
+        tracer: std::ptr::null(),
+        auth_refresh_lock_try_with_refresh: None,
+        metrics: std::ptr::null(),
+        token_rotated: None,
+    }
+}
+
+static REFUSAL_LOGS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn refusal_log(
+    _state: *mut core::ffi::c_void,
+    level: u8,
+    _target: *const ffi::Str,
+    message: *const ffi::Str,
+) {
+    assert_eq!(level, ffi::LogLevelV1::Warn as u8);
+    // SAFETY: HostCallbacks::log lends valid message bytes for this call.
+    let message = unsafe { &*message };
+    let message = unsafe { std::slice::from_raw_parts(message.ptr.cast(), message.len) };
+    let message = std::str::from_utf8(message).unwrap();
+    assert!(message.contains("different host identity"));
+    assert!(message.contains("exactly one runtime copy loads a plugin file; other copies import"));
+    REFUSAL_LOGS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn host_registration_binds_identity_and_restores_equivalent_table() {
+    static FIRST: ffi::HostCallbacks = registration_table();
+    static BROKER: ffi::HostCallbacks = ffi::HostCallbacks {
+        host_kind: ffi::HostKindV1::Broker as u32,
+        ..registration_table()
+    };
+    static STATE: u8 = 0;
+    static OTHER_STATE: ffi::HostCallbacks = ffi::HostCallbacks {
+        host_state: std::ptr::from_ref(&STATE).cast_mut().cast(),
+        ..registration_table()
+    };
+    static OTHER_LOG: ffi::HostCallbacks = ffi::HostCallbacks {
+        log: refusal_log,
+        ..registration_table()
+    };
+    let slot = AtomicPtr::new(std::ptr::null_mut());
+    // SAFETY: all tables are static; comparison does not invoke the callbacks.
+    unsafe {
+        assert_eq!(
+            bind_once(&slot, std::ptr::null()),
+            HostRegistration::AlreadyBound
+        );
+        assert!(slot.load(Ordering::SeqCst).is_null());
+        assert_eq!(bind_once(&slot, &FIRST), HostRegistration::Bound);
+        assert_eq!(bind_once(&slot, &FIRST), HostRegistration::AlreadyBound);
+        assert_ne!(std::ptr::from_ref(&FIRST), std::ptr::from_ref(&BROKER));
+        assert_eq!(bind_once(&slot, &BROKER), HostRegistration::AlreadyBound);
+        assert_eq!(
+            slot.load(Ordering::SeqCst).cast_const(),
+            std::ptr::from_ref(&BROKER)
+        );
+        for candidate in [&OTHER_STATE, &OTHER_LOG] {
+            assert_eq!(
+                bind_once(&slot, candidate),
+                HostRegistration::Conflict { bound: &BROKER }
+            );
+            assert_eq!(
+                slot.load(Ordering::SeqCst).cast_const(),
+                std::ptr::from_ref(&BROKER)
+            );
+        }
+        assert_eq!(
+            bind_once(&slot, std::ptr::null()),
+            HostRegistration::AlreadyBound
+        );
+        assert_eq!(
+            slot.load(Ordering::SeqCst).cast_const(),
+            std::ptr::from_ref(&BROKER)
+        );
+    }
+}
+
+#[test]
+fn host_identity_respects_declared_prefix_and_ignores_counter() {
+    #[repr(C)]
+    struct Prefix {
+        struct_size: usize,
+        host_state: *mut core::ffi::c_void,
+        secret_get: ffi::HostSecretGetFn,
+        secret_put: ffi::HostSecretPutFn,
+        secret_delete: ffi::HostSecretDeleteFn,
+        auth_refresh_lock_with_refresh: ffi::HostAuthRefreshLockFn,
+        host_kind: u32,
+    }
+    let prefix = Prefix {
+        struct_size: std::mem::offset_of!(ffi::HostCallbacks, log),
+        host_state: std::ptr::null_mut(),
+        secret_get: stub_secret_get,
+        secret_put: stub_secret_put,
+        secret_delete: stub_secret_delete,
+        auth_refresh_lock_with_refresh: stub_auth_refresh,
+        host_kind: ffi::HostKindV1::Library as u32,
+    };
+    unsafe extern "C" fn counter(
+        _state: *mut core::ffi::c_void,
+        _name: *const ffi::Str,
+        _labels: *const ffi::MetricLabel,
+        _label_count: usize,
+        _value: u64,
+    ) {
+    }
+    let full = registration_table();
+    let with_counter = ffi::HostCallbacks {
+        counter: Some(counter),
+        ..registration_table()
+    };
+    let other_log = ffi::HostCallbacks {
+        log: refusal_log,
+        ..registration_table()
+    };
+    let other_state = Prefix {
+        host_state: std::ptr::from_ref(&full).cast_mut().cast(),
+        ..prefix
+    };
+    let prefix = std::ptr::from_ref(&prefix).cast();
+    let other_state = std::ptr::from_ref(&other_state).cast();
+    let slot = AtomicPtr::new(std::ptr::null_mut());
+    // SAFETY: each table has the initialized bytes its prefix advertises and
+    // outlives the local registration slot. Comparison never invokes callbacks.
+    unsafe {
+        assert!(same_host(prefix, &full));
+        assert!(same_host(&full, prefix));
+        assert!(same_host(&other_log, prefix));
+        assert!(same_host(&full, &with_counter));
+        assert!(!same_host(&full, &other_log));
+        assert!(!same_host(prefix, other_state));
+        assert!(!same_host(other_state, prefix));
+        assert_eq!(bind_once(&slot, prefix), HostRegistration::Bound);
+        assert_eq!(bind_once(&slot, &full), HostRegistration::AlreadyBound);
+        assert_eq!(bind_once(&slot, prefix), HostRegistration::AlreadyBound);
+        assert_eq!(
+            bind_once(&slot, other_state),
+            HostRegistration::Conflict { bound: prefix }
+        );
+        assert_eq!(slot.load(Ordering::SeqCst).cast_const(), prefix);
+    }
+}
+
+#[test]
+fn plugin_init_refusal_logs_only_through_rejecting_table() {
+    // Registration is permanent for an image. Isolate it from parallel tests
+    // that use the linked copy's host callbacks.
+    const CHILD: &str = "OVSTORAGE_PLUGIN_HOST_REFUSAL_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "marshal::tests::plugin_init_refusal_logs_only_through_rejecting_table",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "host refusal test failed: {status}");
+        return;
+    }
+    static BOUND_LOGS: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn bound_log(
+        _state: *mut core::ffi::c_void,
+        level: u8,
+        _target: *const ffi::Str,
+        _message: *const ffi::Str,
+    ) {
+        if level >= ffi::LogLevelV1::Warn as u8 {
+            BOUND_LOGS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    static BOUND: ffi::HostCallbacks = ffi::HostCallbacks {
+        log: bound_log,
+        ..registration_table()
+    };
+    static REJECTING: ffi::HostCallbacks = ffi::HostCallbacks {
+        log: refusal_log,
+        ..registration_table()
+    };
+    // SAFETY: both tables are fully initialized statics with process-lifetime callbacks.
+    let refused = unsafe {
+        assert!(crate::thunks_v2::bind_host_or_refuse(&BOUND).is_none());
+        assert!(crate::thunks_v2::bind_host_or_refuse(&BOUND).is_none());
+        crate::thunks_v2::bind_host_or_refuse(&REJECTING).expect("different host refused")
+    };
+    assert_eq!(
+        refused.struct_size,
+        std::mem::size_of::<ffi::PluginInitResultV1>()
+    );
+    assert_eq!(refused.abi_version, ffi::OVSTORAGE_PLUGIN_ABI_V2_VERSION);
+    assert!(refused.plugin_state.is_null());
+    assert_eq!(
+        refused.plugin_vtable,
+        &crate::thunks_v2::PLUGIN_VTABLE as *const _
+    );
+    assert!(refused.kinds.is_null());
+    assert_eq!(refused.kind_count, 0);
+    assert_eq!(REFUSAL_LOGS.load(Ordering::SeqCst), 1);
+    assert_eq!(BOUND_LOGS.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        REGISTERED_HOST.load(Ordering::SeqCst).cast_const(),
+        std::ptr::from_ref(&BOUND)
+    );
 }
 
 unsafe fn read_key(key: *const ffi::SecretKey) -> (String, String, String) {
@@ -2454,8 +3332,323 @@ unsafe extern "C" fn stub_auth_refresh(
     unsafe {
         let host = &*(state as *const StubHost);
         host.refresh_calls.fetch_add(1, Ordering::SeqCst);
-        refresh_fn(refresh_state)
+        let err = refresh_fn(refresh_state);
+        if err.is_null() && host.invoke_twice.load(Ordering::SeqCst) {
+            refresh_fn(refresh_state)
+        } else {
+            err
+        }
     }
+}
+
+unsafe extern "C" fn stub_auth_refresh_try(
+    state: *mut core::ffi::c_void,
+    _backend_kind: *const ffi::Str,
+    _connection_id: *const ffi::ConnectionId,
+    _freshness_window_ms: u64,
+    lock_timeout_ms: u64,
+    refresh_state: *mut core::ffi::c_void,
+    refresh_fn: ffi::HostRefreshFn,
+    out_acquired: *mut bool,
+) -> *mut ffi::Error {
+    unsafe {
+        let host = &*(state as *const StubHost);
+        host.last_lock_timeout_ms
+            .store(lock_timeout_ms, Ordering::SeqCst);
+        if host.contended.load(Ordering::SeqCst) {
+            *out_acquired = false;
+            return std::ptr::null_mut();
+        }
+        host.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        let err = refresh_fn(refresh_state);
+        *out_acquired = true;
+        if err.is_null() && host.invoke_twice.load(Ordering::SeqCst) {
+            refresh_fn(refresh_state)
+        } else {
+            err
+        }
+    }
+}
+
+#[test]
+fn host_callbacks_auth_refresh_try_acquired_invokes_closure_once() {
+    let stub = StubHost::new();
+    let cb = stub.callbacks();
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    let invocations = Cell::new(0);
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::from_secs(60),
+            Duration::from_millis(1234),
+            || {
+                invocations.set(invocations.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, RefreshLockAttempt::Acquired);
+    assert_eq!(invocations.get(), 1);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stub.last_lock_timeout_ms.load(Ordering::SeqCst), 1234);
+}
+
+#[test]
+fn host_callbacks_auth_refresh_try_contended_does_not_invoke_closure() {
+    let stub = StubHost::new();
+    stub.contended.store(true, Ordering::SeqCst);
+    let cb = stub.callbacks();
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    let invocations = Cell::new(0);
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::from_secs(60),
+            Duration::from_millis(27),
+            || {
+                invocations.set(invocations.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, RefreshLockAttempt::Contended);
+    assert_eq!(invocations.get(), 0);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.last_lock_timeout_ms.load(Ordering::SeqCst), 27);
+}
+
+#[test]
+fn host_callbacks_auth_refresh_try_rejects_contention_after_invoking_closure() {
+    unsafe extern "C" fn refresh_then_report_contention(
+        _state: *mut core::ffi::c_void,
+        _backend_kind: *const ffi::Str,
+        _connection_id: *const ffi::ConnectionId,
+        _freshness_window_ms: u64,
+        _lock_timeout_ms: u64,
+        refresh_state: *mut core::ffi::c_void,
+        refresh_fn: ffi::HostRefreshFn,
+        out_acquired: *mut bool,
+    ) -> *mut ffi::Error {
+        unsafe {
+            let err = refresh_fn(refresh_state);
+            *out_acquired = false;
+            err
+        }
+    }
+
+    let stub = StubHost::new();
+    let mut cb = stub.callbacks();
+    cb.auth_refresh_lock_try_with_refresh = Some(refresh_then_report_contention);
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    for fails in [false, true] {
+        let invocations = Cell::new(0);
+        let err = host
+            .auth_refresh_lock_try_with_refresh(
+                "nucleus",
+                &ConnectionId("c-1".into()),
+                Duration::ZERO,
+                Duration::ZERO,
+                || {
+                    invocations.set(invocations.get() + 1);
+                    if fails {
+                        Err(Error::new(ErrorCode::Transient, "lost network"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(invocations.get(), 1);
+        if fails {
+            // On an error return, out_acquired has no meaning.
+            assert_eq!(err.code(), ErrorCode::Transient);
+            assert_eq!(err.message(), "lost network");
+        } else {
+            assert_eq!(err.code(), ErrorCode::Internal);
+            assert_eq!(
+                err.message(),
+                "host reported auth-refresh lock contention after invoking the closure"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_callbacks_auth_refresh_try_propagates_error_and_clamps_timeout() {
+    let stub = StubHost::new();
+    let cb = stub.callbacks();
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    let err = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::ZERO,
+            Duration::MAX,
+            || Err(Error::new(ErrorCode::Transient, "lost network")),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Transient);
+    assert_eq!(err.message(), "lost network");
+    assert_eq!(stub.last_lock_timeout_ms.load(Ordering::SeqCst), u64::MAX);
+}
+
+#[test]
+fn host_callbacks_auth_refresh_try_null_slot_uses_serialized_legacy_callback() {
+    let stub = StubHost::new();
+    let mut cb = stub.callbacks();
+    cb.auth_refresh_lock_try_with_refresh = None;
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    let invocations = Cell::new(0);
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                invocations.set(invocations.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, RefreshLockAttempt::Acquired);
+    assert_eq!(invocations.get(), 1);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 1);
+
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                invocations.set(invocations.get() + 1);
+                Err(Error::new(ErrorCode::Transient, "lost network"))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(result.code(), ErrorCode::Transient);
+    assert_eq!(result.message(), "lost network");
+    assert_eq!(invocations.get(), 2);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn host_callbacks_accept_a_shorter_allocation_without_try_lock_slot() {
+    #[repr(C)]
+    struct LegacyHostCallbacks {
+        struct_size: usize,
+        host_state: *mut core::ffi::c_void,
+        secret_get: ffi::HostSecretGetFn,
+        secret_put: ffi::HostSecretPutFn,
+        secret_delete: ffi::HostSecretDeleteFn,
+        auth_refresh_lock_with_refresh: ffi::HostAuthRefreshLockFn,
+        host_kind: u32,
+        log: ffi::HostLogFn,
+        counter: Option<ffi::HostCounterFn>,
+        tracer: *const ffi::HostTracerV1,
+    }
+    let stub = StubHost::new();
+    let cb = stub.callbacks();
+    let legacy = LegacyHostCallbacks {
+        struct_size: std::mem::size_of::<LegacyHostCallbacks>(),
+        host_state: cb.host_state,
+        secret_get: cb.secret_get,
+        secret_put: cb.secret_put,
+        secret_delete: cb.secret_delete,
+        auth_refresh_lock_with_refresh: cb.auth_refresh_lock_with_refresh,
+        host_kind: cb.host_kind,
+        log: cb.log,
+        counter: cb.counter,
+        tracer: cb.tracer,
+    };
+    assert_eq!(
+        legacy.struct_size,
+        std::mem::offset_of!(ffi::HostCallbacks, auth_refresh_lock_try_with_refresh)
+    );
+    // SAFETY: the allocation contains exactly the advertised initialized prefix;
+    // its callbacks and host state remain valid throughout the wrapper's lifetime.
+    let host = unsafe { HostCallbacks::from_raw(std::ptr::from_ref(&legacy).cast()).unwrap() };
+    let invocations = Cell::new(0);
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::ZERO,
+            Duration::from_millis(27),
+            || {
+                invocations.set(invocations.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, RefreshLockAttempt::Acquired);
+    assert_eq!(invocations.get(), 1);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stub.last_lock_timeout_ms.load(Ordering::SeqCst), 0);
+
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                invocations.set(invocations.get() + 1);
+                Err(Error::new(ErrorCode::Transient, "lost network"))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(result.code(), ErrorCode::Transient);
+    assert_eq!(result.message(), "lost network");
+    assert_eq!(invocations.get(), 2);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn host_callbacks_auth_refresh_slots_reject_double_invocation() {
+    let stub = StubHost::new();
+    stub.invoke_twice.store(true, Ordering::SeqCst);
+    let cb = stub.callbacks();
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    let invocations = Cell::new(0);
+    for bounded in [false, true] {
+        let refresh = || {
+            invocations.set(invocations.get() + 1);
+            Ok(())
+        };
+        let err = if bounded {
+            host.auth_refresh_lock_try_with_refresh(
+                "nucleus",
+                &ConnectionId("c-1".into()),
+                Duration::ZERO,
+                Duration::ZERO,
+                refresh,
+            )
+            .unwrap_err()
+        } else {
+            host.auth_refresh_lock_with_refresh(
+                "nucleus",
+                &ConnectionId("c-1".into()),
+                Duration::ZERO,
+                refresh,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert_eq!(err.message(), "host invoked the auth-refresh closure twice");
+    }
+    assert_eq!(invocations.get(), 2);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn host_callbacks_wrapper_is_send_and_sync() {
+    // Plugin code holds the wrapper across threads and `.await` points.
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<HostCallbacks<'static>>();
 }
 
 #[test]
@@ -2531,6 +3724,246 @@ fn host_callbacks_auth_refresh_propagates_error() {
 }
 
 #[test]
+fn host_callbacks_accept_a_shorter_allocation_without_counter_slot() {
+    #[repr(C)]
+    struct LegacyHostCallbacks {
+        struct_size: usize,
+        host_state: *mut core::ffi::c_void,
+        secret_get: ffi::HostSecretGetFn,
+        secret_put: ffi::HostSecretPutFn,
+        secret_delete: ffi::HostSecretDeleteFn,
+        auth_refresh_lock_with_refresh: ffi::HostAuthRefreshLockFn,
+        host_kind: u32,
+        log: ffi::HostLogFn,
+    }
+    let stub = StubHost::new();
+    let cb = stub.callbacks();
+    let legacy = LegacyHostCallbacks {
+        struct_size: std::mem::size_of::<LegacyHostCallbacks>(),
+        host_state: cb.host_state,
+        secret_get: cb.secret_get,
+        secret_put: cb.secret_put,
+        secret_delete: cb.secret_delete,
+        auth_refresh_lock_with_refresh: cb.auth_refresh_lock_with_refresh,
+        host_kind: cb.host_kind,
+        log: cb.log,
+    };
+    // The legacy prefix ends at `log`; the next field in the current table
+    // is `counter`, so a host advertising only through `log` stops there.
+    assert_eq!(
+        legacy.struct_size,
+        std::mem::offset_of!(ffi::HostCallbacks, counter)
+    );
+    assert!(legacy.struct_size < std::mem::offset_of!(ffi::HostCallbacks, tracer));
+    // SAFETY: this is the initialized prefix advertised by legacy.struct_size,
+    // with valid callbacks and state that outlive the borrowed wrapper.
+    let host = unsafe { HostCallbacks::from_raw(std::ptr::from_ref(&legacy).cast()).unwrap() };
+    assert!(host.tracer().is_none());
+    assert!(!host.counter("test_counter", &[("route", "http")], 1));
+    host.log(ffi::LogLevelV1::Info, "test", "compatible");
+    assert!(
+        host.secret_get("http", &ConnectionId("c-1".into()), "token")
+            .unwrap()
+            .is_none()
+    );
+    let invocations = Cell::new(0);
+    let result = host
+        .auth_refresh_lock_try_with_refresh(
+            "nucleus",
+            &ConnectionId("c-1".into()),
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                invocations.set(invocations.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, RefreshLockAttempt::Acquired);
+    assert_eq!(invocations.get(), 1);
+    assert_eq!(stub.refresh_calls.load(Ordering::SeqCst), 1);
+    // A current table may also explicitly decline counter support.
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    assert!(!host.counter("test_counter", &[], 1));
+    assert!(host.tracer().is_none());
+}
+
+#[test]
+fn host_callbacks_accept_a_shorter_allocation_without_tracer_slot() {
+    #[repr(C)]
+    struct LegacyHostCallbacks {
+        struct_size: usize,
+        host_state: *mut core::ffi::c_void,
+        secret_get: ffi::HostSecretGetFn,
+        secret_put: ffi::HostSecretPutFn,
+        secret_delete: ffi::HostSecretDeleteFn,
+        auth_refresh_lock_with_refresh: ffi::HostAuthRefreshLockFn,
+        host_kind: u32,
+        log: ffi::HostLogFn,
+        counter: Option<ffi::HostCounterFn>,
+    }
+    let stub = StubHost::new();
+    let cb = stub.callbacks();
+    let legacy = LegacyHostCallbacks {
+        struct_size: std::mem::size_of::<LegacyHostCallbacks>(),
+        host_state: cb.host_state,
+        secret_get: cb.secret_get,
+        secret_put: cb.secret_put,
+        secret_delete: cb.secret_delete,
+        auth_refresh_lock_with_refresh: cb.auth_refresh_lock_with_refresh,
+        host_kind: cb.host_kind,
+        log: cb.log,
+        counter: Some(stub_counter),
+    };
+    assert_eq!(
+        legacy.struct_size,
+        std::mem::offset_of!(ffi::HostCallbacks, tracer)
+    );
+    // SAFETY: this is the initialized prefix advertised by legacy.struct_size,
+    // with valid callbacks and state that outlive the borrowed wrapper.
+    let host = unsafe { HostCallbacks::from_raw(std::ptr::from_ref(&legacy).cast()).unwrap() };
+    assert!(host.tracer().is_none());
+    assert!(host.counter("test_counter", &[], 7));
+    assert_eq!(stub.counter_value.load(Ordering::SeqCst), 7);
+    host.log(ffi::LogLevelV1::Info, "test", "compatible");
+    assert_eq!(stub.log_calls.load(Ordering::SeqCst), 1);
+
+    // A tracer-capable host allocates exactly the prefix preceding the bounded-refresh slot.
+    #[repr(C)]
+    struct TracerHostCallbacks {
+        prefix: LegacyHostCallbacks,
+        tracer: *const ffi::HostTracerV1,
+    }
+    let mut tracer_host = TracerHostCallbacks {
+        prefix: legacy,
+        tracer: std::ptr::null(),
+    };
+    tracer_host.prefix.struct_size = std::mem::size_of::<TracerHostCallbacks>();
+    assert_eq!(
+        std::mem::offset_of!(TracerHostCallbacks, tracer),
+        std::mem::offset_of!(ffi::HostCallbacks, tracer)
+    );
+    assert_eq!(
+        tracer_host.prefix.struct_size,
+        std::mem::offset_of!(ffi::HostCallbacks, auth_refresh_lock_try_with_refresh)
+    );
+    // SAFETY: the initialized prefix and its state outlive this wrapper.
+    let host = unsafe { HostCallbacks::from_raw(std::ptr::from_ref(&tracer_host).cast()).unwrap() };
+    assert!(host.tracer().is_none());
+    assert!(host.metrics_sink().is_none());
+    assert!(host.counter("test_counter", &[], 3));
+    assert_eq!(stub.counter_value.load(Ordering::SeqCst), 10);
+    stub.secrets.lock().unwrap().insert(
+        ("http".into(), "c-1".into(), "token".into()),
+        SecretBytes(b"stub-secret".to_vec()),
+    );
+    assert_eq!(
+        host.secret_get("http", &ConnectionId("c-1".into()), "token")
+            .unwrap(),
+        Some(SecretBytes(b"stub-secret".to_vec()))
+    );
+}
+
+#[test]
+fn host_callbacks_tracer_rejects_null_and_undersized_subtables() {
+    let stub = StubHost::new();
+    let mut cb = stub.callbacks();
+    assert!(cb.tracer.is_null());
+    // SAFETY: the initialized callbacks and stub outlive the wrapper.
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    assert!(host.tracer().is_none());
+
+    // Aligned, initialized storage advertises one byte less than a full table.
+    // Callback bytes are intentionally invalid and must never be read.
+    let mut short =
+        [0_usize; std::mem::size_of::<ffi::HostTracerV1>() / std::mem::size_of::<usize>()];
+    short[0] = std::mem::size_of::<ffi::HostTracerV1>() - 1;
+    cb.tracer = short.as_ptr().cast();
+    // SAFETY: the subtable's size field and advertised bytes are readable;
+    // the bridge must reject its size before accessing function pointers.
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    assert!(host.tracer().is_none());
+}
+
+#[test]
+fn host_callbacks_gate_bounded_refresh_and_metrics_independently() {
+    let stub = StubHost::new();
+    let mut cb = stub.callbacks();
+    let refresh_end = std::mem::offset_of!(ffi::HostCallbacks, auth_refresh_lock_try_with_refresh)
+        + std::mem::size_of::<Option<ffi::HostAuthRefreshTryLockFn>>();
+    assert_eq!(
+        refresh_end,
+        std::mem::offset_of!(ffi::HostCallbacks, metrics)
+    );
+
+    // A host advertising the bounded-refresh slot need not supply metrics.
+    // An invalid sink pointer proves the wrapper gates it before dereferencing.
+    cb.metrics = std::ptr::dangling();
+    for (size, expected_timeout) in [(refresh_end - 1, 0), (refresh_end, 27)] {
+        cb.struct_size = size;
+        // SAFETY: the advertised prefix is initialized and outlives the wrapper.
+        // The metrics pointer lies outside that prefix and must not be read.
+        let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+        assert!(host.metrics_sink().is_none());
+        let mut called = false;
+        assert_eq!(
+            host.auth_refresh_lock_try_with_refresh(
+                "nucleus",
+                &ConnectionId("c-1".into()),
+                Duration::ZERO,
+                Duration::from_millis(27),
+                || {
+                    called = true;
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            RefreshLockAttempt::Acquired
+        );
+        assert!(called);
+        assert_eq!(
+            stub.last_lock_timeout_ms.load(Ordering::SeqCst),
+            expected_timeout
+        );
+    }
+}
+
+#[test]
+fn host_callbacks_read_tracer_only_when_the_entire_pointer_is_covered() {
+    let stub = StubHost::new();
+    let mut cb = stub.callbacks();
+    // A size-only tracer table advertises no callable slots. Its address is
+    // enough to verify pointer preservation without invoking a tracing sink.
+    let tracer_size = std::mem::size_of::<usize>();
+    cb.tracer = std::ptr::from_ref(&tracer_size).cast();
+    let tracer_end = std::mem::offset_of!(ffi::HostCallbacks, tracer)
+        + std::mem::size_of::<*const ffi::HostTracerV1>();
+    assert_eq!(
+        tracer_end,
+        std::mem::offset_of!(ffi::HostCallbacks, auth_refresh_lock_try_with_refresh)
+    );
+
+    cb.struct_size = tracer_end - 1;
+    // SAFETY: the allocation contains the advertised prefix, and all callbacks,
+    // state, and the tracer table remain alive while the wrapper is used.
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    assert!(host.tracer().is_none());
+
+    cb.struct_size = tracer_end;
+    // SAFETY: the complete callback table and its pointees remain alive.
+    let host = unsafe { HostCallbacks::from_raw(&cb).unwrap() };
+    assert_eq!(host_field!(host, tracer), cb.tracer);
+    assert!(host.metrics_sink().is_none());
+}
+
+#[test]
+fn host_callbacks_reject_an_undersized_prefix_before_reading_fields() {
+    let struct_size = std::mem::size_of::<usize>();
+    // SAFETY: only the advertised size word exists. No later field is read.
+    assert!(unsafe { HostCallbacks::from_raw(std::ptr::from_ref(&struct_size).cast()) }.is_none());
+}
+
+#[test]
 fn ffi_status_constants_distinct_from_error_codes() {
     assert_eq!(ffi::FFI_STATUS_OK, 0);
     assert_ne!(ffi::FFI_STATUS_ERR, ffi::FFI_STATUS_OK);
@@ -2567,14 +4000,12 @@ fn delete_options_undersized_struct_size_is_rejected() {
 fn list_options_undersized_struct_size_is_rejected() {
     let original = ListOptions {
         recursive: false,
-        max_results: None,
-        page_token: None,
-        full_metadata: false,
+        fields: InfoFields::empty(),
         versioned_address: false,
     };
     let mut ffi_value = options::list_options_to_ffi(original);
-    ffi_value.struct_size = 0x10;
-    let err = unsafe { options::list_options_from_ffi(ffi_value).unwrap_err() };
+    ffi_value.struct_size = 0x4;
+    let err = options::list_options_from_ffi(ffi_value).unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
     assert!(err.message().contains("ListOptions"));
 }
@@ -2600,12 +4031,11 @@ fn watch_directory_options_undersized_struct_size_is_rejected() {
     let original = WatchDirectoryOptions {
         recursive: false,
         include_metadata_changes: false,
-        since: None,
         poll_interval: std::time::Duration::from_millis(100),
     };
     let mut ffi_value = options::watch_directory_options_to_ffi(original);
     ffi_value.struct_size = 0x10;
-    let err = unsafe { options::watch_directory_options_from_ffi(ffi_value).unwrap_err() };
+    let err = options::watch_directory_options_from_ffi(ffi_value).unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
     assert!(err.message().contains("WatchDirectoryOptions"));
 }
@@ -2613,7 +4043,7 @@ fn watch_directory_options_undersized_struct_size_is_rejected() {
 #[test]
 fn stat_options_undersized_struct_size_is_rejected() {
     let mut ffi_value = options::stat_options_to_ffi(StatOptions {
-        full_metadata: false,
+        fields: InfoFields::empty(),
         versioned_address: false,
     });
     ffi_value.struct_size = 0x4;
@@ -2625,12 +4055,9 @@ fn stat_options_undersized_struct_size_is_rejected() {
 
 #[test]
 fn list_versions_options_undersized_struct_size_is_rejected() {
-    let mut ffi_value = options::list_versions_options_to_ffi(ListVersionsOptions {
-        max_results: None,
-        page_token: None,
-    });
-    ffi_value.struct_size = 0x10;
-    let err = unsafe { options::list_versions_options_from_ffi(ffi_value).unwrap_err() };
+    let mut ffi_value = options::list_versions_options_to_ffi(ListVersionsOptions {});
+    ffi_value.struct_size = 0x4;
+    let err = options::list_versions_options_from_ffi(ffi_value).unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
     assert!(err.message().contains("ListVersionsOptions"));
 }
@@ -2872,7 +4299,7 @@ fn every_redirect_credential_survives_the_ffi_round_trip_as_itself() {
              contract is the number, not the name"
         );
         assert_eq!(
-            super::redirect::redirect_credential_from_ffi(ffi),
+            super::redirect::redirect_credential_from_ffi(ffi).unwrap(),
             value,
             "{value:?} did not survive the round trip"
         );
@@ -2894,4 +4321,327 @@ fn every_redirect_credential_survives_the_ffi_round_trip_as_itself() {
         "two credential values share an FFI discriminant, so one is unrecoverable \
          on the far side of the boundary"
     );
+}
+
+// ---------------------------------------------------------------------
+// Unknown discriminants a plugin writes
+//
+// Every enum field a plugin writes crosses as a raw integer. A value no
+// variant carries must reach a defined outcome, never be read as the enum.
+// Each test encodes a valid value, overwrites one field with an
+// out-of-range value, and decodes.
+// ---------------------------------------------------------------------
+
+/// Out-of-range values for a `uint32_t` discriminant.
+const UNKNOWN_U32: [u32; 2] = [99, u32::MAX];
+/// Out-of-range values for a `uint8_t` discriminant.
+const UNKNOWN_U8: [u8; 2] = [99, u8::MAX];
+
+/// The decode failed with the `Internal` error naming enum `D`.
+fn assert_unknown<D: ffi::AbiDiscriminant, T: std::fmt::Debug>(result: Result<T, Error>) {
+    let error = result.expect_err("an unknown discriminant must not decode");
+    assert_eq!(error.code(), ErrorCode::Internal, "{error:?}");
+    assert!(
+        error.message().contains(D::NAME),
+        "the error names {}: {error:?}",
+        D::NAME
+    );
+}
+
+fn plain_object_info() -> ObjectInfo {
+    ObjectInfo {
+        etag_strength: Default::default(),
+        address: crate::address::parse("s3://b/k").unwrap(),
+        kind: ObjectKind::File,
+        etag: None,
+        version: None,
+        size: None,
+        mtime: None,
+        checksums: ChecksumSet::new(),
+        effective_permissions: None,
+        system_metadata: None,
+        user_metadata: None,
+        modified_by: None,
+        versioned_address: None,
+    }
+}
+
+#[test]
+fn object_info_with_unknown_kind_or_etag_strength_fails_to_decode() {
+    for bad in UNKNOWN_U8 {
+        let mut value = metadata::object_info_to_ffi(plain_object_info());
+        value.kind = bad;
+        assert_unknown::<ffi::ObjectKindV1, _>(unsafe { metadata::object_info_from_ffi(value) });
+
+        let mut value = metadata::object_info_to_ffi(plain_object_info());
+        value.etag_strength = bad;
+        assert_unknown::<ffi::EtagStrengthV1, _>(unsafe { metadata::object_info_from_ffi(value) });
+
+        let mut value = payload::backend_item_info_to_ffi(BackendItemInfo::default());
+        value.kind = bad;
+        assert_unknown::<ffi::ObjectKindV1, _>(unsafe {
+            payload::backend_item_info_from_ffi(value)
+        });
+
+        let mut value = payload::backend_item_info_to_ffi(BackendItemInfo::default());
+        value.etag_strength = bad;
+        assert_unknown::<ffi::EtagStrengthV1, _>(unsafe {
+            payload::backend_item_info_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn connection_source_with_unknown_tag_or_layer_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value =
+            connection::connection_source_to_ffi(ConnectionSource::Runtime { persisted: false });
+        value.tag = bad;
+        assert_unknown::<ffi::ConnectionSourceTag, _>(unsafe {
+            connection::connection_source_from_ffi(value)
+        });
+
+        let value = ffi::ConnectionSource::from_static(bad);
+        assert_unknown::<ffi::ConfigLayer, _>(unsafe {
+            connection::connection_source_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn config_value_with_unknown_tag_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = descriptor::config_value_to_ffi(ConfigValue::Int(1));
+        value.tag = bad;
+        assert_unknown::<ffi::ConfigValueTag, _>(unsafe {
+            descriptor::config_value_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn config_field_kind_with_unknown_tag_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = descriptor::config_field_kind_to_ffi(ConfigFieldKind::Url);
+        value.tag = bad;
+        assert_unknown::<ffi::ConfigFieldKindTag, _>(unsafe {
+            descriptor::config_field_kind_from_ffi(value)
+        });
+
+        let mut value = descriptor::enum_source_to_ffi(EnumSource::Discovered);
+        value.tag = bad;
+        assert_unknown::<ffi::EnumSourceTag, _>(unsafe { descriptor::enum_source_from_ffi(value) });
+    }
+}
+
+#[test]
+fn response_parsing_with_unknown_mtime_format_or_etag_strength_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = redirect::response_parsing_to_ffi(ResponseParsing::default());
+        value.mtime_format = bad;
+        assert_unknown::<ffi::MtimeFormat, _>(unsafe {
+            redirect::response_parsing_from_ffi(value)
+        });
+    }
+    for bad in UNKNOWN_U8 {
+        let mut value = redirect::response_parsing_to_ffi(ResponseParsing::default());
+        value.etag_strength = bad;
+        assert_unknown::<ffi::EtagStrengthV1, _>(unsafe {
+            redirect::response_parsing_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn redirect_scope_with_unknown_credential_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = redirect::redirect_scope_to_ffi(RedirectScope {
+            physical_url_prefix: "https://b.example.com/".into(),
+            operations: AccessOps::default(),
+            expires_at: primitive::system_time_from_unix_ms(0),
+            credential: RedirectCredential::Request,
+        });
+        value.credential = bad;
+        assert_unknown::<ffi::RedirectCredential, _>(unsafe {
+            redirect::redirect_scope_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn redirect_body_source_with_unknown_tag_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = redirect::redirect_body_source_to_ffi(RedirectBodySource::Empty);
+        value.tag = bad;
+        assert_unknown::<ffi::RedirectBodySourceTag, _>(unsafe {
+            redirect::redirect_body_source_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn read_result_and_write_step_with_unknown_tag_fail_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = payload::read_result_to_ffi(ReadResult::Bytes {
+            bytes: vec![1],
+            info: plain_object_info(),
+        });
+        value.tag = bad;
+        assert_unknown::<ffi::ReadResultTag, _>(unsafe { payload::read_result_from_ffi(value) });
+
+        let mut value = payload::write_step_to_ffi(WriteStep::Done(WriteResult {
+            info: plain_object_info(),
+        }));
+        value.tag = bad;
+        assert_unknown::<ffi::WriteStepTag, _>(unsafe { payload::write_step_from_ffi(value) });
+    }
+}
+
+/// An unknown error code still delivers the error: it decodes as
+/// `Internal` and keeps the plugin's message.
+#[test]
+fn error_with_unknown_code_decodes_as_internal() {
+    for bad in UNKNOWN_U32 {
+        let mut value = error::to_ffi(&Error::new(ErrorCode::NotFound, "gone"));
+        value.code = bad;
+        let decoded = unsafe { error::from_ffi(value) };
+        assert_eq!(decoded.code(), ErrorCode::Internal);
+        assert_eq!(decoded.message(), "gone");
+    }
+}
+
+#[test]
+fn error_context_with_unknown_kind_or_partial_field_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = error::context_to_ffi(&ErrorContext::Identity { new_etag: None });
+        value.kind = bad;
+        assert_unknown::<ffi::ErrorContextKindV1, _>(unsafe { error::context_from_ffi(value) });
+
+        let partial = ErrorContext::Partial {
+            completed: PartialStage::ObjectData,
+            failed: PartialStage::UserMetadata,
+            failed_outcome: StageOutcome::NotApplied,
+            rollback: RollbackEffect::RestoresPriorState,
+        };
+        let pokes: [fn(&mut ffi::PartialErrorContextV1, u32); 4] = [
+            |p, v| p.completed = v,
+            |p, v| p.failed = v,
+            |p, v| p.failed_outcome = v,
+            |p, v| p.rollback = v,
+        ];
+        for poke in pokes {
+            let mut value = error::context_to_ffi(&partial);
+            // SAFETY: `context_to_ffi` initialized the partial slot.
+            poke(unsafe { value.partial.assume_init_mut() }, bad);
+            // A partial-completion context is dropped whole rather than
+            // guessed, so the decode fails.
+            let result = unsafe { error::context_from_ffi(value) };
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Internal);
+        }
+    }
+}
+
+#[test]
+fn change_event_with_unknown_tag_or_kind_fails_to_decode() {
+    let object = || BackendChangeEvent::Object {
+        address: Url::parse("test://root/foo").unwrap(),
+        kind: ChangeKind::Created,
+        etag: None,
+        version: None,
+        size: None,
+        mtime: None,
+        at: primitive::system_time_from_unix_ms(0),
+    };
+    for bad in UNKNOWN_U32 {
+        let mut value = change::backend_change_event_to_ffi(object());
+        value.tag = bad;
+        assert_unknown::<ffi::BackendChangeEventTag, _>(unsafe {
+            change::backend_change_event_from_ffi(value)
+        });
+
+        let mut value = change::backend_change_event_to_ffi(object());
+        // SAFETY: the encoder initialized the object slot.
+        unsafe { value.object.assume_init_mut() }.kind = bad;
+        assert_unknown::<ffi::ChangeKind, _>(unsafe {
+            change::backend_change_event_from_ffi(value)
+        });
+
+        let mut value =
+            change::address_roots_change_to_ffi(crate::AddressRootsChange::Added(Vec::new()));
+        value.tag = bad;
+        assert_unknown::<ffi::BackendAddressRootsChangeTag, _>(unsafe {
+            change::address_roots_change_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn capabilities_with_unknown_version_list_order_fail_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = capabilities::capabilities_to_ffi(Capabilities::empty());
+        value.version_list_order = ffi::Optional::some(bad);
+        assert_unknown::<ffi::VersionListOrder, _>(unsafe {
+            capabilities::capabilities_from_ffi(value)
+        });
+    }
+}
+
+#[test]
+fn auth_values_with_unknown_tags_fail_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value = auth::auth_reason_to_ffi(AuthReason::NeverAuthenticated);
+        value.tag = bad;
+        assert_unknown::<ffi::AuthReasonTag, _>(unsafe { auth::auth_reason_from_ffi(value) });
+
+        let mut value = auth::connection_auth_state_to_ffi(ConnectionAuthState::Anonymous);
+        value.tag = bad;
+        assert_unknown::<ffi::ConnectionAuthStateTag, _>(unsafe {
+            auth::connection_auth_state_from_ffi(value)
+        });
+
+        let mut value = auth::auth_event_to_ffi(AuthEvent::Cancelled);
+        value.tag = bad;
+        assert_unknown::<ffi::AuthEventTag, _>(unsafe { auth::auth_event_from_ffi(value) });
+    }
+}
+
+/// A `next_fn` that returns a step no variant carries ends the stream with
+/// an `Internal` error instead of reading either out-pointer.
+#[test]
+fn change_stream_with_unknown_step_ends_with_an_error() {
+    unsafe extern "C" fn next(
+        _state: *mut core::ffi::c_void,
+        _out_item: *mut ffi::BackendChangeEvent,
+        _out_error: *mut ffi::Error,
+    ) -> u32 {
+        99
+    }
+    unsafe extern "C" fn drop_state(_state: *mut core::ffi::c_void) {}
+
+    let mut stream = unsafe {
+        change::BackendChangeStream::from_ffi(ffi::BackendChangeStream {
+            state: std::ptr::null_mut(),
+            next_fn: next,
+            drop_fn: drop_state,
+        })
+    };
+    assert_unknown::<ffi::StreamStep, _>(stream.next().expect("the step is reported"));
+    assert!(
+        stream.next().is_none(),
+        "the stream ends after the unknown step"
+    );
+}
+
+/// A plugin writes `SecretValue::tag` in the credentials of
+/// `AuthEvent::Succeeded`, so an unknown tag fails the decode.
+#[test]
+fn secret_value_with_unknown_tag_fails_to_decode() {
+    for bad in UNKNOWN_U32 {
+        let mut value =
+            descriptor::secret_value_to_ffi(SecretValue::Bytes(SecretBytes(b"secret".to_vec())));
+        value.tag = bad;
+        assert_unknown::<ffi::SecretValueTag, _>(unsafe {
+            descriptor::secret_value_from_ffi(value)
+        });
+    }
 }

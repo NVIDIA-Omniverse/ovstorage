@@ -9,8 +9,9 @@
 //!
 //! Positional KIND + required-field values skip the wizard end-to-end
 //! (secrets for the chosen auth method are still prompted at the TTY).
-//! `--advanced` re-exposes hidden config fields and falls back to walking
-//! every credential field individually (the legacy per-field path);
+//! `--advanced` re-exposes hidden config fields and expands the credential
+//! method picker. Descriptors without declared methods use a per-field
+//! credential walk, with advanced fields included only in advanced mode;
 //! wizard-only — incompatible with positional fields.
 //!
 //! `reauth <name>` (also in this module) drives the same auth flow for an
@@ -775,14 +776,21 @@ pub(crate) async fn owner_at(
     url: &Url,
     cancel: &CancellationToken,
 ) -> ovstorage::Result<Option<ConnectionKey>> {
-    let root =
-        match ovstorage::Layer::root_info_for(graph, url, &Extensions::new(), Some(cancel.clone()))
-            .await
-        {
-            Ok(root) => root,
-            Err(err) if err.code() == ErrorCode::NoRoute => return Ok(None),
-            Err(err) => return Err(err),
-        };
+    // The no-wait lookup first, so checking a candidate for an incumbent is
+    // never held behind a connection still settling; only when it declines
+    // does the held lookup answer.
+    let looked_up = match ovstorage::Layer::root_info_for_cached(graph, url, &Extensions::new()) {
+        Some(answer) => answer,
+        None => {
+            ovstorage::Layer::root_info_for(graph, url, &Extensions::new(), Some(cancel.clone()))
+                .await
+        }
+    };
+    let root = match looked_up {
+        Ok(root) => root,
+        Err(err) if err.code() == ErrorCode::NoRoute => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let Some(id) = incumbent_id(&root, url) else {
         return Ok(None);
     };
@@ -1382,7 +1390,8 @@ fn walk_config_schema(
 ) -> ovstorage::Result<HashMap<String, ConfigValue>> {
     let mut config = HashMap::new();
     for field in &descriptor.config_schema {
-        if field.advanced && !advanced {
+        if ovstorage::content_cache::is_host_owned_key(&field.key) || (field.advanced && !advanced)
+        {
             continue;
         }
         if let Some(value) = prompt_config_field(field)? {
@@ -1455,21 +1464,22 @@ fn prompt_config_field(field: &ConfigField) -> ovstorage::Result<Option<ConfigVa
 /// Pick a credential method (when the descriptor advertises any) and
 /// prompt only that method's referenced fields. The picker always offers
 /// a `None` entry that produces an empty bundle (the plugin decides what
-/// to do — anonymous, OAuth, no-op). Falls back to the per-field walk
-/// when `--advanced` was passed.
+/// to do — anonymous, OAuth, no-op). A descriptor with no methods uses the
+/// per-field walk instead.
 fn gather_credentials(
     descriptor: &StorageBackendKindDescriptor,
     config: &HashMap<String, ConfigValue>,
     advanced: bool,
 ) -> ovstorage::Result<GatheredCredentials> {
-    let visible_methods = visible_credential_methods(descriptor, config, advanced);
-    if advanced {
+    if descriptor.credential_methods.is_empty() {
         return Ok(GatheredCredentials::backend_decides(
-            walk_credential_schema(descriptor)?,
+            walk_credential_schema(descriptor, advanced)?,
         ));
     }
+    let visible_methods = visible_credential_methods(descriptor, config, advanced);
     if visible_methods.is_empty() {
-        // Backend declares no methods (e.g. filesystem): no picker, empty bundle.
+        // No declared method applies to the current mode/configuration: let
+        // the backend decide without prompting for an unrelated field.
         return Ok(GatheredCredentials::backend_decides(HashMap::new()));
     }
     let Some(method) = pick_credential_method(&visible_methods)? else {
@@ -1516,19 +1526,29 @@ fn pick_credential_method<'a>(
     Ok(Some(methods[idx - 1]))
 }
 
-/// Legacy per-field walk: prompt every credential field individually.
-/// Reachable via `--advanced` or when a backend's `credential_methods`
-/// are empty.
+/// Per-field walk for a descriptor that declares no credential methods.
 fn walk_credential_schema(
     descriptor: &StorageBackendKindDescriptor,
+    advanced: bool,
 ) -> ovstorage::Result<HashMap<String, String>> {
     let mut out = HashMap::new();
-    for field in &descriptor.credential_schema {
+    for field in visible_credential_fields(descriptor, advanced) {
         if let Some(cred) = prompt_credential_field(field)? {
             out.insert(field.key.clone(), cred);
         }
     }
     Ok(out)
+}
+
+fn visible_credential_fields(
+    descriptor: &StorageBackendKindDescriptor,
+    advanced: bool,
+) -> Vec<&CredentialField> {
+    descriptor
+        .credential_schema
+        .iter()
+        .filter(|field| !field.advanced || advanced)
+        .collect()
 }
 
 /// Prompt for a credential field driven by a chosen credential method.
@@ -1607,8 +1627,8 @@ pub async fn reauth(
     eprintln!("authenticating '{}'…", connection.display_name);
     // `NoFlowOffered` is "the first `authenticate_connection` answered
     // `Unsupported`". That is usually the `Layer` leaf default, but not
-    // always — an alias layer refuses a credentialless visibility-override
-    // row with `Unsupported` too, and so does a remote service that does not
+    // always — a credentialless local connection may answer `Unsupported`
+    // too, and so does a remote service that does not
     // implement the RPC. Each says something different and more useful than
     // "this backend kind has no flow", so the backend's own error is what
     // `drive_authentication` hands back rather than one invented here.
@@ -1848,9 +1868,9 @@ enum AuthOutcome {
     /// No flow was ever offered: the very first `authenticate_connection`
     /// answered `Unsupported`, carried here verbatim.
     ///
-    /// That is usually the `Layer` leaf default, but not only — an alias
-    /// layer refuses a credentialless visibility-override row the same way,
-    /// and so does a remote service that has not implemented the RPC. Each
+    /// That is usually the `Layer` leaf default, but not only — a
+    /// credentialless local connection may answer the same way, as can a
+    /// remote service that has not implemented the RPC. Each
     /// explains itself better than any message this module could invent, so
     /// the error travels with the outcome instead of being discarded.
     ///
@@ -2220,7 +2240,10 @@ async fn unresolved_alias_roots(
             continue;
         }
         for address in connection.current_addresses {
-            if advertised.contains(&address) {
+            if advertised
+                .iter()
+                .any(|root| ovstorage::address::same_node(root, &address))
+            {
                 continue;
             }
             match ovstorage::Layer::root_info_for(
@@ -2238,8 +2261,10 @@ async fn unresolved_alias_roots(
                         .is_some_and(|state| state != &ovstorage::AliasState::Live);
                     if unresolved
                         && info.visibility == AddressVisibility::Visible
-                        && !advertised.contains(&info.root)
-                        && seen.insert(info.root.clone())
+                        && !advertised
+                            .iter()
+                            .any(|root| ovstorage::address::same_node(root, &info.root))
+                        && seen.insert(ovstorage::address::node_key_owned(&info.root))
                     {
                         roots.push(info);
                     }
@@ -2254,8 +2279,8 @@ async fn unresolved_alias_roots(
 
 fn route_row(root: &RootInfo) -> Option<String> {
     // Hidden roots stay addressable and appear in doctor/MCP with their true
-    // visibility. Suppressed roots never reach this surface because the
-    // advertised-root projection omits them.
+    // visibility. Suppressed is a carried marker; omission of suppressed roots
+    // from discovery listings is the authorization layer's responsibility.
     (root.visibility == AddressVisibility::Visible).then(|| {
         format!(
             "{}\t{}\t{:?}\t{}",
@@ -2289,16 +2314,17 @@ mod tests {
 
     use super::{
         Args, AuthenticationIntent, GatheredCredentials, backend_target_named,
-        credential_method_applies, is_unusable, pick_credentials_non_interactive,
-        populate_from_method, require_credential_method_applies, resolve_backend_target, route_row,
-        run, unresolved_alias_roots, visible_credential_methods,
+        credential_method_applies, gather_credentials, is_unusable,
+        pick_credentials_non_interactive, populate_from_method, require_credential_method_applies,
+        resolve_backend_target, route_row, run, unresolved_alias_roots, visible_credential_fields,
+        visible_credential_methods,
     };
     use ovstorage::{
         AddressVisibility, AliasState, AuthAttempt, AuthReason, CancellationToken, Capabilities,
         ConfigValue, Connection, ConnectionAuthState, ConnectionId, ConnectionSnapshot,
-        ConnectionSource, ConnectionUpdateStream, CredentialMethod, Error, ErrorCode, Extensions,
-        Layer, LayerKindDescriptor, LayerSpec, LayerType, RootInfo, StackSpec,
-        StorageBackendKindDescriptor, Url, UserMetadata,
+        ConnectionSource, ConnectionUpdateStream, CredentialField, CredentialMethod, Error,
+        ErrorCode, Extensions, Layer, LayerKindDescriptor, LayerSpec, LayerType, RootInfo,
+        StackSpec, StorageBackendKindDescriptor, Url, UserMetadata,
     };
     use tokio::sync::Notify;
 
@@ -2386,6 +2412,9 @@ mod tests {
                             "missing:///target/".to_string(),
                         )]),
                         owning_target: None,
+                        access_mode: None,
+                        visible: None,
+                        realm: None,
                     }],
                     updates: false,
                 },
@@ -2396,6 +2425,10 @@ mod tests {
 
     fn route_with_visibility(visibility: AddressVisibility) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: ovstorage::address::parse("https://user:secret@example.test/assets/").unwrap(),
             display_name: None,
             layer_kind: "test".into(),
@@ -2485,58 +2518,13 @@ kind = "file"
                 .is_empty(),
             "a root already advertised must not be repeated as a local diagnostic"
         );
-    }
-
-    #[tokio::test]
-    async fn live_alias_visibility_rows_do_not_duplicate_advertised_routes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = Url::from_directory_path(tmp.path()).unwrap();
-        let config = ovstorage::StackConfig::from_toml_str(&format!(
-            r#"
-[ovstorage]
-root = "alias"
-
-[ovstorage.layers.alias]
-kind = "alias"
-inner = "file"
-
-[[ovstorage.layers.alias.aliases]]
-from = "alias:///content/"
-to = "{root}"
-
-[[ovstorage.layers.alias.visibility]]
-address = "alias:///content/sub/"
-visibility = "hidden"
-
-[ovstorage.layers.file]
-kind = "file"
-
-[[ovstorage.connections]]
-backend_kind = "file"
-
-[ovstorage.connections.config]
-root = "{root}"
-"#
-        ))
-        .unwrap();
-        let stack = ovstorage::host::build_stack(&config, crate::commands::test_layer_factories())
-            .await
-            .unwrap();
-        let advertised: HashSet<_> =
-            ovstorage::ext::LayerExt::list_address_roots(stack.as_ref(), None)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|info| info.root)
-                .collect();
-
-        assert!(advertised.contains(&Url::parse("alias:///content/").unwrap()));
+        let respelled = HashSet::from([Url::parse("alias:/content").unwrap()]);
         assert!(
-            unresolved_alias_roots(stack.as_ref(), &advertised, &CancellationToken::new())
+            unresolved_alias_roots(stack.as_ref(), &respelled, &cancel)
                 .await
                 .unwrap()
                 .is_empty(),
-            "a visibility-only connection must neither be queried nor duplicate its live alias root"
+            "an advertised node must not be diagnosed under another spelling"
         );
     }
 
@@ -2703,6 +2691,91 @@ kind = "file"
                 .should_drive(&authenticated),
             "the synthetic backend-decides path still accepts a settled identity",
         );
+    }
+
+    #[test]
+    fn methodless_credential_schema_honors_advanced_visibility() {
+        let descriptor = StorageBackendKindDescriptor {
+            kind: "methodless".into(),
+            display_name: "Methodless".into(),
+            description: None,
+            config_schema: Vec::new(),
+            credential_schema: vec![
+                CredentialField {
+                    key: "token".into(),
+                    display_name: "Token".into(),
+                    default: None,
+                    help: None,
+                    advanced: false,
+                },
+                CredentialField {
+                    key: "refresh_token".into(),
+                    display_name: "Refresh token".into(),
+                    default: None,
+                    help: None,
+                    advanced: true,
+                },
+            ],
+            credential_methods: Vec::new(),
+            icon: None,
+            supports_runtime_add: true,
+            supports_user_metadata: false,
+        };
+
+        assert_eq!(
+            visible_credential_fields(&descriptor, false)
+                .iter()
+                .map(|field| field.key.as_str())
+                .collect::<Vec<_>>(),
+            ["token"]
+        );
+        assert_eq!(
+            visible_credential_fields(&descriptor, true)
+                .iter()
+                .map(|field| field.key.as_str())
+                .collect::<Vec<_>>(),
+            ["token", "refresh_token"]
+        );
+    }
+
+    #[test]
+    fn advanced_mode_expands_declared_methods_and_does_not_walk_schema() {
+        let descriptor = StorageBackendKindDescriptor {
+            kind: "declared".into(),
+            display_name: "Declared".into(),
+            description: None,
+            config_schema: Vec::new(),
+            credential_schema: vec![CredentialField {
+                key: "unreferenced".into(),
+                display_name: "Unreferenced".into(),
+                default: None,
+                help: None,
+                advanced: false,
+            }],
+            credential_methods: vec![CredentialMethod {
+                key: "advanced_method".into(),
+                display_name: "Advanced method".into(),
+                fields: Vec::new(),
+                help: None,
+                advanced: true,
+            }],
+            icon: None,
+            supports_runtime_add: true,
+            supports_user_metadata: false,
+        };
+        let config = HashMap::new();
+
+        assert!(visible_credential_methods(&descriptor, &config, false).is_empty());
+        assert_eq!(
+            visible_credential_methods(&descriptor, &config, true)
+                .iter()
+                .map(|method| method.key.as_str())
+                .collect::<Vec<_>>(),
+            ["advanced_method"]
+        );
+        let bundle = gather_credentials(&descriptor, &config, false)
+            .expect("no visible methods should produce an empty bundle");
+        assert!(bundle.fields.is_empty());
     }
 
     /// A field-bearing method names the complete intended identity. A concrete
@@ -2884,6 +2957,9 @@ kind = "file"
             last_probed: None,
             user_metadata: ovstorage::UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -3084,6 +3160,10 @@ kind = "file"
 
         fn root_at(root: &str, connection_id: Option<&str>) -> RootInfo {
             RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: url(root),
                 display_name: None,
                 layer_kind: "http".to_string(),
@@ -3214,6 +3294,63 @@ kind = "file"
                 owner.is_none(),
                 "a fallback-served address names nothing to act on: {owner:?}"
             );
+        }
+
+        /// [`SchemeFallbackGraph`] as a Router shows it while a connection is
+        /// parked: its held lookup waits, and its no-wait lookup answers with
+        /// the fallback root from the table as published.
+        struct HeldSchemeFallbackGraph;
+
+        #[async_trait::async_trait]
+        impl ovstorage::Layer for HeldSchemeFallbackGraph {
+            fn name(&self) -> &str {
+                SchemeFallbackGraph.name()
+            }
+
+            fn descriptor(&self) -> ovstorage::LayerKindDescriptor {
+                SchemeFallbackGraph.descriptor()
+            }
+
+            fn root_info_for_cached(
+                &self,
+                _url: &Url,
+                _cx: &ovstorage::Extensions,
+            ) -> Option<ovstorage::Result<RootInfo>> {
+                Some(ovstorage::fallback::scheme_fallback_root(
+                    "s3",
+                    "s3",
+                    ovstorage::Capabilities::empty(),
+                    None,
+                ))
+            }
+
+            async fn root_info_for(
+                &self,
+                _url: &Url,
+                _cx: &ovstorage::Extensions,
+                _cancel: Option<ovstorage::CancellationToken>,
+            ) -> ovstorage::Result<RootInfo> {
+                std::future::pending().await
+            }
+        }
+
+        /// Checking a candidate for an incumbent never waits on a connection
+        /// still settling: the no-wait lookup answers, and a fallback-served
+        /// address names no incumbent.
+        #[tokio::test]
+        async fn owner_at_reads_a_held_address_without_waiting() {
+            let owner = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                owner_at(
+                    &HeldSchemeFallbackGraph,
+                    &url("s3://x/"),
+                    &ovstorage::CancellationToken::new(),
+                ),
+            )
+            .await
+            .expect("the incumbent check waited on the held lookup")
+            .expect("a resolving address is not an error");
+            assert!(owner.is_none(), "{owner:?}");
         }
 
         /// A graph whose published root names the layer that holds the
@@ -3625,6 +3762,9 @@ kind = "file"
                 last_probed: None,
                 user_metadata: ovstorage::UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             }
         }
 
@@ -5302,6 +5442,33 @@ kind = "file"
                 ),
                 "the corrected credential must have replaced the refused one: {:?}",
                 connections[0].auth_state,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_owned_schema_tests {
+    use super::*;
+    use ovstorage::BackendFactory;
+
+    #[test]
+    fn advanced_connect_never_prompts_for_host_owned_cache_fields() {
+        let raw = ovstorage_plugin_http::HttpBackendLayerFactory::default().descriptor();
+        let mut descriptor = ovstorage::layer_kind_to_backend_descriptor(&raw);
+        descriptor
+            .config_schema
+            .retain(|field| ovstorage::content_cache::is_host_owned_key(&field.key));
+        assert_eq!(
+            descriptor.config_schema.len(),
+            2,
+            "the internal schema retains both keys"
+        );
+        for advanced in [false, true] {
+            assert!(
+                walk_config_schema(&descriptor, advanced)
+                    .unwrap()
+                    .is_empty()
             );
         }
     }

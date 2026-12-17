@@ -90,9 +90,9 @@ struct RestConfig {
 /// Operator control over the auth directory — `auth.sqlite`, its advisory
 /// refresh locks, and the credential bytes.
 ///
-/// Not to be confused with a byte-cache `state_root`: those are layer config
-/// under `[ovstorage.layers.*]` and hold cache index state, which is safe to
-/// delete. This directory is not.
+/// Not to be confused with the byte cache's index, which lives under the
+/// byte_cache layer's `cache_root` and is safe to delete with it. This
+/// directory is not.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthStateConfig {
@@ -438,7 +438,7 @@ async fn build_gateway_stack_from_config(
             "could not resolve a default plugin directory; set OVSTORAGE_PLUGIN_DIR",
         )
     })?;
-    let auth_root = rest_auth_state_root(cfg.auth.state_root.as_deref());
+    let auth_root = rest_auth_state_root(cfg.auth.state_root.as_deref())?;
     // The declared `[ovstorage]` graph (layers + connections) is handed verbatim
     // to `build_stack`; the gateway carries only the host concerns config cannot
     // (attribution strategy + the resolved auth-layer config).
@@ -482,9 +482,11 @@ fn validate_auth_state_root(state_root: Option<&std::path::Path>) -> ovstorage::
 /// does in the broker: a gateway running as its own service user is
 /// configured by a file an operator owns, and an inherited environment
 /// variable should not silently redirect where its credentials land.
-fn rest_auth_state_root(configured_root: Option<&std::path::Path>) -> std::path::PathBuf {
+fn rest_auth_state_root(
+    configured_root: Option<&std::path::Path>,
+) -> ovstorage::Result<std::path::PathBuf> {
     match configured_root {
-        Some(path) => path.to_path_buf(),
+        Some(path) => Ok(path.to_path_buf()),
         None => ovstorage::auth::default_state_root(),
     }
 }
@@ -785,11 +787,6 @@ root = "/tmp/ovstorage-rest-refused"
         use ovstorage_rest::router;
         use tower::ServiceExt as _;
 
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-
         // Pin the build-script fixture so the real build path discovers the
         // core and HTTP utility plugins required by the shipped graph, without
         // depending on an ambient installation.
@@ -799,12 +796,14 @@ root = "/tmp/ovstorage-rest-refused"
         // resolution (one errors in `resolve_listener_auth`, one only parses).
         unsafe { std::env::set_var("OVSTORAGE_PLUGIN_DIR", &plugin_dir) };
 
-        let root = std::env::temp_dir().join(format!(
-            "ovstorage-rest-cfgtest-root-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let root_string = root.to_string_lossy().replace('\\', "/");
+        // The bin harness cannot reach the lib's #[cfg(test)] unique_temp_dir.
+        // One root needs no serial: tempfile's random suffix and exclusive
+        // creation ensure uniqueness.
+        let root_dir = tempfile::Builder::new()
+            .prefix("ovstorage-rest-cfgtest-root-")
+            .tempdir()
+            .unwrap();
+        let root = root_dir.path().to_path_buf();
 
         // The gating policy lives ENTIRELY in `[server.auth.config.policy]`: allow
         // read, deny write. No allow-all rule appears anywhere in the file.
@@ -838,9 +837,9 @@ inner = "redirect_follower"
 inner = "router"
 follow_reads = false
 
-# The `file` backend carries no user metadata, so its branch is the bare
-# backend layer: the host composes no attribution wrapper over it, and a config
-# declaring one here is refused at startup.
+# The `file` backend carries no user metadata. The host composes a sanitize-only
+# attribution wrapper over it at startup. A declared wrapper must use
+# mode = "sanitize"; a stamp instance over `file` is refused.
 [ovstorage.layers.router]
 children = ["file"]
 
@@ -851,9 +850,9 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-            root_string.replace('"', "\\\"")
+            ovstorage::toml_path_literal(&root).unwrap()
         );
         let cfg = parse(&contents);
         let gateway = build_gateway_stack_from_config(&cfg, cfg.attribution_strategy.into())
@@ -861,7 +860,7 @@ root = "{}"
             .expect("gateway builds from the gated auth config");
 
         // `file:`-prefixed address for the backend root, plus a leaf object.
-        let mut prefix = root_string.clone();
+        let mut prefix = root.to_string_lossy().replace('\\', "/");
         if !prefix.starts_with('/') {
             prefix.insert(0, '/');
         }
@@ -908,8 +907,6 @@ root = "{}"
         assert_eq!(get.status(), StatusCode::OK);
         let get_body = get.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&get_body[..], b"visible");
-
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -979,19 +976,21 @@ auth = "anonymous"
         use ovstorage::{LoadedLayerFactory, StackConfig};
 
         let shipped = include_str!("../ovstorage-rest.toml");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let data = std::env::temp_dir().join(format!("ovstorage-rest-shipped-{stamp}"));
-        std::fs::create_dir_all(&data).unwrap();
-        let substituted = shipped.replace("/srv/ovstorage/data", &data.to_string_lossy());
+        let data_dir = tempfile::Builder::new()
+            .prefix("ovstorage-rest-shipped-")
+            .tempdir()
+            .unwrap();
+        let data = data_dir.path().to_path_buf();
+        let substituted = shipped.replace(
+            "\"/srv/ovstorage/data\"",
+            &ovstorage::toml_path_literal(&data).unwrap(),
+        );
 
         let config = StackConfig::from_toml_str(&substituted).unwrap();
         assert_eq!(config.root.as_deref(), Some("alias"));
-        // The shipped `file` branch carries no attribution wrapper: `file`
-        // stores no user metadata, so the router's child is the backend layer
-        // itself and the graph declares no `attribution` layer at all.
+        // The shipped graph declares `file` directly as the router's child.
+        // At startup the host composes a sanitize-only attribution wrapper
+        // over it; the TOML itself declares no attribution layer.
         assert_eq!(config.layers["router"].children, vec!["file".to_string()]);
         assert!(
             !config
@@ -1018,7 +1017,7 @@ auth = "anonymous"
         // Load the public utility providers from the same build-script fixture
         // the REST integration tests use. The gateway's two private wrappers
         // remain in-process host concerns.
-        let auth_root = rest_auth_state_root(None);
+        let auth_root = rest_auth_state_root(None).unwrap();
         ovstorage::init_auth_substrate(Some(&auth_root)).unwrap();
         let mut factories: Vec<LoadedLayerFactory> = unsafe {
             ovstorage::load_layer_plugins_from_dir(
@@ -1032,9 +1031,8 @@ auth = "anonymous"
                 ovstorage_authz::AttributionStrategy::UserMetadata,
             ),
         ))]);
-        // The shipped graph must be a FIXED POINT of the branch-attribution
-        // guarantee, which runs over every graph the host builds. If it changed
-        // this one, the documented graph would not be the graph that runs.
+        // The only change the branch-attribution guarantee makes to the
+        // documented graph is the sanitizer it composes over `file`.
         let after = ovstorage_authz::ensure_branch_attribution(
             config.clone(),
             &ovstorage_authz::layer_types(&factories),
@@ -1042,10 +1040,23 @@ auth = "anonymous"
         )
         .expect("the shipped graph is accepted");
         assert_eq!(config.root, after.root);
-        assert_eq!(config.layers, after.layers);
         assert_eq!(config.connections, after.connections);
+        assert_eq!(after.layers.len(), config.layers.len() + 1);
+        assert_eq!(after.layers["router"].children, ["attribution_file"]);
+        let mut sanitizer = ovstorage::host::wrapper_layer("attribution", "file");
+        sanitizer
+            .config
+            .insert("mode".into(), toml::Value::String("sanitize".into()));
+        assert_eq!(after.layers["attribution_file"], sanitizer);
+        for (name, table) in &config.layers {
+            let mut expected = table.clone();
+            if name == "router" {
+                expected.children = vec!["attribution_file".into()];
+            }
+            assert_eq!(after.layers[name], expected, "unexpected change to {name}");
+        }
 
-        let stack = ovstorage::host::build_stack(&config, factories)
+        let stack = ovstorage::host::build_stack(&after, factories)
             .await
             .expect("shipped ovstorage-rest.toml must build_stack");
 
@@ -1056,7 +1067,5 @@ auth = "anonymous"
             "expected the full gateway graph, got {} layer(s)",
             stack.spec().layers.len()
         );
-
-        std::fs::remove_dir_all(&data).ok();
     }
 }

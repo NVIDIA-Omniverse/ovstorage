@@ -19,14 +19,21 @@
 //! Provenance plays no part: a literal loaded from TOML is treated exactly
 //! like one typed at `connect`, because the session records no origin for a
 //! credential.
+//!
+//! The session retains `[ovstorage.content_cache]` independently of the layer
+//! graph. The writer also lifts the host-stamped reader layer keys into
+//! that table, so the saved policy covers stacks with or without a follower.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use clap::ValueEnum;
+use ovstorage::content_cache::{TLS_VERIFY_KEY, URL_KEY};
+#[cfg(test)]
+use ovstorage::host::REDIRECT_FOLLOWER_LAYER_KIND;
 use ovstorage::{
-    ConfigValue, ConnectionConfig, Error, ErrorCode, LayerTable, StackConfig, StackSpec,
-    config_value_to_toml, contains_env_ref,
+    ConfigValue, ConnectionConfig, ContentCacheTable, Error, ErrorCode, LayerTable, Stack,
+    StackConfig, StackSpec, config_value_to_toml, contains_env_ref,
 };
 
 use crate::commands::util::stack_is_unconfigured;
@@ -122,7 +129,26 @@ pub fn run(
 
     // Emit the running stack made portable: the live layer graph from
     // `state.stack.spec()` plus the session connections, under `[ovstorage]`.
-    let toml_str = spec_to_stack_config(state.stack.spec(), connections).to_toml_string()?;
+    // A graph that has no portable spelling fails here, before the output
+    // path is touched.
+    let descriptors =
+        ovstorage::Layer::list_kinds(state.stack.as_ref(), &ovstorage::Extensions::new())?;
+    let mut config = stack_to_stack_config(&state.stack, connections, &descriptors)?;
+    if let Some(cache) = &state.content_cache {
+        if config
+            .content_cache
+            .as_ref()
+            .is_some_and(|live| live != cache)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "session content-cache policy disagrees with the cache keys on the live \
+                 cache-reading layers",
+            ));
+        }
+        config.content_cache = Some(cache.clone());
+    }
+    let toml_str = config.to_toml_string()?;
     write_config_atomic(path, &toml_str, force, emitted_plaintext)?;
 
     println!("wrote {}", path.display());
@@ -137,36 +163,168 @@ pub fn run(
     Ok(())
 }
 
-/// Convert the live [`StackSpec`] into a portable [`StackConfig`] — the running
+/// Convert the live [`Stack`] into a portable [`StackConfig`] — the running
 /// stack graph made declarative, runnable verbatim under any host.
+///
+/// The layer graph and the lifted `[ovstorage.content_cache]` table come from
+/// [`spec_to_stack_config`]; the product identity comes from the stack, which
+/// retains it independently of layer config.
+///
+/// # Errors
+///
+/// The [`spec_to_stack_config`] refusals.
+fn stack_to_stack_config(
+    stack: &Stack,
+    connections: Vec<ConnectionConfig>,
+    descriptors: &[ovstorage::LayerKindDescriptor],
+) -> ovstorage::Result<StackConfig> {
+    let identity = stack.product_identity();
+    Ok(StackConfig {
+        product_name: identity.name().map(str::to_owned),
+        product_version: identity.version().map(str::to_owned),
+        ..spec_to_stack_config(stack.spec(), connections, descriptors)?
+    })
+}
+
+/// Convert a [`StackSpec`] layer graph into a portable [`StackConfig`].
 ///
 /// `kind` is omitted when it equals the layer name (the config default);
 /// `inner`/`children` carry the structure; each layer config value is marshaled
 /// back to TOML via [`config_value_to_toml`]. `connections` are passed through
-/// (already credential-planned by the caller).
-fn spec_to_stack_config(spec: &StackSpec, connections: Vec<ConnectionConfig>) -> StackConfig {
-    let layers = spec
-        .layers
-        .iter()
-        .map(|layer| {
-            let table = LayerTable {
+/// (already credential-planned by the caller). The product identity is not part
+/// of the spec and is left unset; [`stack_to_stack_config`] supplies it.
+///
+/// The host applies `[ovstorage.content_cache]` by stamping the flat
+/// `content_cache_url`/`content_cache_tls_verify` keys onto reader layers,
+/// so the live spec holds the operator's table in each layer's
+/// spelling. Emitted verbatim, that spelling is a document the host refuses to
+/// reload once the table is present (a follower may not set the host-owned keys
+/// itself) and one that quietly leaves every backend uncached while it is
+/// absent. The keys are lifted back into the table here, so the emitted config
+/// spells the cache the one way an operator is meant to.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] — two cache-reading layers (redirect
+///   followers, `copy_rename_fallback` layers, or any other layer whose kind
+///   declares the cache fields) disagree about the cache: different values, or
+///   only one of them carries any. One table stamps every such layer
+///   identically, so no portable document can express that graph; it can only
+///   come from a config that set the per-layer keys by hand instead of the
+///   table.
+fn spec_to_stack_config(
+    spec: &StackSpec,
+    connections: Vec<ConnectionConfig>,
+    descriptors: &[ovstorage::LayerKindDescriptor],
+) -> ovstorage::Result<StackConfig> {
+    let mut readers = Vec::new();
+    let mut layers = HashMap::with_capacity(spec.layers.len());
+    for layer in &spec.layers {
+        let mut config: HashMap<String, toml::Value> = layer
+            .config
+            .iter()
+            .map(|(key, value)| (key.clone(), layer_config_value_to_toml(key, value)))
+            .collect();
+        if descriptors.iter().any(|descriptor| {
+            descriptor.kind == layer.kind
+                && ovstorage::content_cache::declares_fields(&descriptor.config_schema)
+        }) {
+            let cache = lift_content_cache(&layer.name, &mut config)?;
+            readers.push((layer.name.as_str(), cache));
+        }
+        layers.insert(
+            layer.name.clone(),
+            LayerTable {
                 kind: (layer.kind != layer.name).then(|| layer.kind.clone()),
                 inner: layer.inner.clone(),
                 children: layer.children.clone(),
-                config: layer
-                    .config
-                    .iter()
-                    .map(|(key, value)| (key.clone(), layer_config_value_to_toml(key, value)))
-                    .collect(),
-            };
-            (layer.name.clone(), table)
-        })
-        .collect();
-    StackConfig {
+                config,
+            },
+        );
+    }
+    Ok(StackConfig {
+        product_name: None,
+        product_version: None,
         root: Some(spec.root.clone()),
+        content_cache: agreed_content_cache(readers)?,
         layers,
         connections,
+    })
+}
+
+/// Remove the host-stamped content-cache keys from one reader layer's
+/// emitted config and return the operator table they were stamped from.
+///
+/// `tls_verify` defaults to `true` when the key is absent — the default the
+/// table's deserializer and the follower's own key reading both apply — so a
+/// table authored without the field lifts back to an equal table.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] — the keys are present but not in the shape
+///   the host stamps (a verify flag without a URL, or a mistyped value). The
+///   follower validates the same keys before it builds, so a running stack
+///   never trips this; a spec assembled without building can.
+fn lift_content_cache(
+    layer: &str,
+    config: &mut HashMap<String, toml::Value>,
+) -> ovstorage::Result<Option<ContentCacheTable>> {
+    let tls_verify = config.remove(TLS_VERIFY_KEY);
+    let Some(url) = config.remove(URL_KEY) else {
+        if tls_verify.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("layer `{layer}` sets `{TLS_VERIFY_KEY}` without `{URL_KEY}`"),
+            ));
+        }
+        return Ok(None);
+    };
+    let toml::Value::String(url) = url else {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("layer `{layer}`: `{URL_KEY}` must be a string"),
+        ));
+    };
+    let tls_verify = match tls_verify {
+        None => true,
+        Some(toml::Value::Boolean(value)) => value,
+        Some(_) => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("layer `{layer}`: `{TLS_VERIFY_KEY}` must be a boolean"),
+            ));
+        }
+    };
+    Ok(Some(ContentCacheTable { url, tls_verify }))
+}
+
+/// The one cache every cache-reading layer carries, or `None` when none does.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] — two readers disagree, including one
+///   carrying a cache while another carries none.
+fn agreed_content_cache(
+    readers: Vec<(&str, Option<ContentCacheTable>)>,
+) -> ovstorage::Result<Option<ContentCacheTable>> {
+    let mut readers = readers.into_iter();
+    let Some((first, cache)) = readers.next() else {
+        return Ok(None);
+    };
+    if let Some((other, _)) = readers.find(|(_, candidate)| *candidate != cache) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "layers `{first}` and `{other}` both read the content cache but disagree about \
+                 it; the host stamps `[ovstorage.content_cache]` identically onto every \
+                 cache-reading layer (redirect followers, `copy_rename_fallback`, and any \
+                 other layer whose kind declares the cache fields), so the running stack \
+                 cannot be written as one portable config. Reload from a config that sets the \
+                 table rather than per-layer `{URL_KEY}` keys, then re-run"
+            ),
+        ));
     }
+    Ok(cache)
 }
 
 /// Marshal one live layer-config value back to TOML for emit.
@@ -499,7 +657,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let backend_root = tmp.path().join("data");
         std::fs::create_dir_all(&backend_root).unwrap();
-        let root_str = backend_root.to_string_lossy().replace('\\', "\\\\");
+        let root_str = ovstorage::toml_path_literal(&backend_root).unwrap();
 
         // A known stack: alias -> router -> file backend, plus one connection.
         let toml = format!(
@@ -518,7 +676,7 @@ children = ["file"]
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{root_str}"
+root = {root_str}
 "#
         );
         let config = StackConfig::from_toml_str(&toml).unwrap();
@@ -587,7 +745,7 @@ root = "{root_str}"
         let tmp = tempfile::tempdir().unwrap();
         let backend_root = tmp.path().join("data");
         std::fs::create_dir_all(&backend_root).unwrap();
-        let root_str = backend_root.to_string_lossy().replace('\\', "\\\\");
+        let root_str = ovstorage::toml_path_literal(&backend_root).unwrap();
 
         // Backend layer `prod` of kind `file`; the connection pins `target = "prod"`.
         let toml = format!(
@@ -608,7 +766,7 @@ backend_kind = "file"
 target = "prod"
 
 [ovstorage.connections.config]
-root = "{root_str}"
+root = {root_str}
 "#
         );
         let config = StackConfig::from_toml_str(&toml).unwrap();
@@ -639,6 +797,55 @@ root = "{root_str}"
         ovstorage::host::build_stack(&reparsed, crate::commands::test_layer_factories())
             .await
             .expect("emitted config with explicit target must rebuild");
+    }
+
+    #[tokio::test]
+    async fn write_config_preserves_product_identity_after_connection_edit() {
+        for (name, version) in [
+            (Some("Kit"), Some("107.1")),
+            (Some("Kit"), None),
+            (Some(""), Some("")),
+            (None, Some("107.1")),
+            (None, None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config =
+                StackConfig::from_toml_str("[ovstorage]\nroot = 'file'\n[ovstorage.layers.file]")
+                    .unwrap();
+            config.product_name = name.map(str::to_owned);
+            config.product_version = version.map(str::to_owned);
+            config.connections.push(ConnectionConfig {
+                backend_kind: "file".into(),
+                config: [(
+                    "root".into(),
+                    toml::Value::String(tmp.path().to_string_lossy().into_owned()),
+                )]
+                .into(),
+                target: None,
+                display_name: None,
+                credentials: HashMap::new(),
+            });
+            let stack =
+                ovstorage::host::build_stack(&config, crate::commands::test_layer_factories())
+                    .await
+                    .unwrap();
+            let mut state = SessionState::build(stack, config).await.unwrap();
+            state.connections[0].display_name = Some("edited".into());
+            let path = tmp.path().join("out.toml");
+            run(&state, &path, false, None).unwrap();
+            let saved =
+                StackConfig::from_toml_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(saved.product_name.as_deref(), name);
+            assert_eq!(saved.product_version.as_deref(), version);
+            assert_eq!(saved.connections[0].display_name.as_deref(), Some("edited"));
+            assert!(saved.layers["file"].config.is_empty());
+            let rebuilt =
+                ovstorage::host::build_stack(&saved, crate::commands::test_layer_factories())
+                    .await
+                    .unwrap();
+            assert_eq!(rebuilt.product_identity().name(), name);
+            assert_eq!(rebuilt.product_identity().version(), version);
+        }
     }
 
     /// A layer whose config holds a nested array (the `alias` layer's `aliases`
@@ -756,7 +963,7 @@ root = "{root}"
         let tmp = tempfile::tempdir().unwrap();
         let backend_root = tmp.path().join("data");
         std::fs::create_dir_all(&backend_root).unwrap();
-        let root_str = backend_root.to_string_lossy().replace('\\', "\\\\");
+        let root_str = ovstorage::toml_path_literal(&backend_root).unwrap();
 
         // Root layer NAMED `empty` but of kind `file` — a real backend, not the
         // EmptyLayer fallback.
@@ -772,7 +979,7 @@ backend_kind = "file"
 target = "empty"
 
 [ovstorage.connections.config]
-root = "{root_str}"
+root = {root_str}
 "#
         );
         let config = StackConfig::from_toml_str(&toml).unwrap();
@@ -788,6 +995,359 @@ root = "{root_str}"
         run(&state, &out_path, false, None)
             .expect("a real-kind root layer named `empty` must be write-config'able");
         assert!(out_path.exists(), "the config must have been written");
+    }
+
+    /// The CLI test factories plus the real redirect follower, a layer kind
+    /// the host stamps `[ovstorage.content_cache]` onto.
+    fn follower_factories() -> Vec<ovstorage::LoadedLayerFactory> {
+        let mut factories = crate::commands::test_layer_factories();
+        factories.push(ovstorage::LoadedLayerFactory::Wrapper(std::sync::Arc::new(
+            ovstorage_plugin_http::RedirectFollowerWrapperFactory,
+        )));
+        factories.push(ovstorage::LoadedLayerFactory::Wrapper(std::sync::Arc::new(
+            ovstorage_plugin_core::RetryWrapperFactory,
+        )));
+        factories
+    }
+
+    /// The live config of a built stack's redirect follower, as the host
+    /// stamped it.
+    fn follower_config(stack: &ovstorage::Stack) -> &HashMap<String, ConfigValue> {
+        &stack
+            .spec()
+            .layers
+            .iter()
+            .find(|layer| layer.kind == REDIRECT_FOLLOWER_LAYER_KIND)
+            .expect("follower layer present")
+            .config
+    }
+
+    /// A redirect follower [`ovstorage::LayerSpec`] over `file`, carrying the
+    /// flat cache keys the host would have stamped.
+    fn test_cache_descriptors(spec: &StackSpec) -> Vec<ovstorage::LayerKindDescriptor> {
+        use ovstorage::WrapperFactory as _;
+        spec.layers
+            .iter()
+            .filter(|layer| layer.kind != "file")
+            .map(|layer| {
+                let mut descriptor =
+                    ovstorage_plugin_http::RedirectFollowerWrapperFactory.descriptor();
+                descriptor.kind = layer.kind.clone();
+                descriptor
+            })
+            .collect()
+    }
+
+    fn follower_spec(name: &str, cache: Option<(&str, bool)>) -> ovstorage::LayerSpec {
+        let mut config = HashMap::new();
+        if let Some((url, tls_verify)) = cache {
+            config.insert(URL_KEY.to_string(), ConfigValue::String(url.to_string()));
+            config.insert(TLS_VERIFY_KEY.to_string(), ConfigValue::Bool(tls_verify));
+        }
+        ovstorage::LayerSpec {
+            name: name.to_string(),
+            kind: REDIRECT_FOLLOWER_LAYER_KIND.to_string(),
+            layer_type: ovstorage::LayerType::Wrapper,
+            config,
+            inner: Some("file".to_string()),
+            children: Vec::new(),
+        }
+    }
+
+    /// The host stamps `[ovstorage.content_cache]` onto the redirect follower
+    /// as flat layer keys, so the live spec spells the cache the follower's
+    /// way. `write-config` must lift it back into the table: emitted verbatim,
+    /// the follower keys make `stamp_content_cache` refuse the document on
+    /// reload, and the missing table would leave every backend uncached.
+    #[tokio::test]
+    async fn write_config_lifts_content_cache_back_into_the_operator_table() {
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend_root = tmp.path().join("data");
+        std::fs::create_dir_all(&backend_root).unwrap();
+        let root_str = ovstorage::toml_path_literal(&backend_root).unwrap();
+
+        // A non-default `tls_verify` so the round-trip proves the flag is
+        // carried rather than defaulted; `http` keeps the parse warning-free.
+        // The table touches neither retry layer, so the bare one round-trips
+        // bare and the hand-set one keeps exactly its own bounds.
+        let toml = format!(
+            r#"[ovstorage]
+root = "redirect_follower"
+
+[ovstorage.content_cache]
+url = "http://cache.example:8080"
+tls_verify = false
+
+[ovstorage.layers.redirect_follower]
+inner = "retry"
+
+[ovstorage.layers.retry]
+inner = "custom_retry"
+
+[ovstorage.layers.custom_retry]
+kind = "retry"
+inner = "file"
+initial_delay_ms = 50
+max_attempts = 3
+max_delay_ms = 1200
+
+[ovstorage.layers.file]
+
+[[ovstorage.connections]]
+backend_kind = "file"
+
+[ovstorage.connections.config]
+root = {root_str}
+"#
+        );
+        let config = StackConfig::from_toml_str(&toml).unwrap();
+        let stack = ovstorage::host::build_stack(&config, follower_factories())
+            .await
+            .unwrap();
+
+        // The premise: the built stack carries the table as follower keys.
+        let live = follower_config(&stack);
+        assert_eq!(
+            live.get(URL_KEY),
+            Some(&ConfigValue::String("http://cache.example:8080".into())),
+            "the host must have stamped the follower"
+        );
+        assert_eq!(live.get(TLS_VERIFY_KEY), Some(&ConfigValue::Bool(false)));
+
+        let state = SessionState::build(Arc::clone(&stack), config.clone())
+            .await
+            .unwrap();
+        let out_path = tmp.path().join("out.toml");
+        run(&state, &out_path, false, None).unwrap();
+        let emitted = std::fs::read_to_string(&out_path).unwrap();
+
+        let reparsed = StackConfig::from_toml_str(&emitted).unwrap();
+        assert_eq!(
+            reparsed.content_cache,
+            Some(ContentCacheTable {
+                url: "http://cache.example:8080".into(),
+                tls_verify: false,
+            }),
+            "the operator table must be emitted: {emitted}"
+        );
+        for (name, table) in &reparsed.layers {
+            for key in [URL_KEY, TLS_VERIFY_KEY] {
+                assert!(
+                    !table.config.contains_key(key),
+                    "layer `{name}` leaked the host-owned `{key}`: {emitted}"
+                );
+            }
+        }
+        assert_eq!(
+            reparsed, config,
+            "the emitted config must equal the loaded one: {emitted}"
+        );
+
+        // The host takes the document back and stamps the follower exactly as
+        // before — the reload that a verbatim emit would have failed.
+        let rebuilt = ovstorage::host::build_stack(&reparsed, follower_factories())
+            .await
+            .expect("the emitted config must reload under the host");
+        assert_eq!(follower_config(&rebuilt), live);
+    }
+
+    #[tokio::test]
+    async fn write_config_preserves_cache_policy_without_a_redirect_follower() {
+        for tls_verify in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = StackConfig::from_toml_str(&format!(
+                r#"[ovstorage]
+root = "http"
+[ovstorage.content_cache]
+url = "http://cache.example:8080"
+tls_verify = {tls_verify}
+[ovstorage.layers.http]
+"#
+            ))
+            .unwrap();
+            let factories = || {
+                vec![ovstorage::LoadedLayerFactory::Backend(std::sync::Arc::new(
+                    ovstorage_plugin_http::HttpBackendLayerFactory::default(),
+                ))]
+            };
+            let stack = ovstorage::host::build_stack(&config, factories())
+                .await
+                .unwrap();
+            let state = SessionState::build(stack, config.clone()).await.unwrap();
+            let out_path = tmp.path().join("out.toml");
+            run(&state, &out_path, false, None).unwrap();
+            let emitted = std::fs::read_to_string(out_path).unwrap();
+            let reloaded = StackConfig::from_toml_str(&emitted).unwrap();
+            assert_eq!(reloaded, config);
+            ovstorage::host::build_stack(&reloaded, factories())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn host_refuses_flat_layer_cache_keys_without_a_table() {
+        let config = StackConfig::from_toml_str(
+            r#"[ovstorage]
+root = "reader"
+[ovstorage.layers.reader]
+kind = "http"
+content_cache_url = "http://cache.example"
+"#,
+        )
+        .unwrap();
+        let error = ovstorage::host::build_stack(&config, follower_factories())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(error.message().contains("[ovstorage.content_cache]"));
+    }
+
+    /// Two followers stamped from one table lift back into one table, with the
+    /// flat keys gone from both. A graph whose followers carry no cache has
+    /// nothing to lift.
+    #[test]
+    fn spec_to_stack_config_lifts_anonymous_backend_and_copy_cache_keys() {
+        for kind in [
+            "copy_rename_fallback",
+            "s3",
+            "gcs",
+            "azure",
+            "third-party-cached-store",
+        ] {
+            let mut spec = StackSpec::new("reader");
+            let mut layer = follower_spec("reader", Some(("http://cache.example:8080", true)));
+            layer.kind = kind.into();
+            spec.layers.push(layer);
+            let config =
+                spec_to_stack_config(&spec, Vec::new(), &test_cache_descriptors(&spec)).unwrap();
+            assert_eq!(
+                config.content_cache.unwrap().url,
+                "http://cache.example:8080"
+            );
+            assert!(config.layers["reader"].config.is_empty());
+        }
+    }
+
+    #[test]
+    fn spec_to_stack_config_lifts_identical_follower_keys_into_one_table() {
+        let cache = Some(("https://cache.example:8443", false));
+        let mut spec = StackSpec::new("a");
+        spec.layers.push(follower_spec("a", cache));
+        spec.layers.push(follower_spec("b", cache));
+        spec.layers
+            .push(ovstorage::LayerSpec::backend("file", "file"));
+
+        let config =
+            spec_to_stack_config(&spec, Vec::new(), &test_cache_descriptors(&spec)).unwrap();
+        assert_eq!(
+            config.content_cache,
+            Some(ContentCacheTable {
+                url: "https://cache.example:8443".into(),
+                tls_verify: false,
+            })
+        );
+        for name in ["a", "b"] {
+            assert!(
+                config.layers[name].config.is_empty(),
+                "follower `{name}` must not keep the host-owned keys: {:?}",
+                config.layers[name].config
+            );
+        }
+
+        let mut spec = StackSpec::new("a");
+        spec.layers.push(follower_spec("a", None));
+        spec.layers
+            .push(ovstorage::LayerSpec::backend("file", "file"));
+        let config =
+            spec_to_stack_config(&spec, Vec::new(), &test_cache_descriptors(&spec)).unwrap();
+        assert_eq!(config.content_cache, None);
+    }
+
+    /// One `[ovstorage.content_cache]` table stamps every cache-reading layer
+    /// identically, so readers that disagree — different values, or only one
+    /// of them carrying a cache — have no portable spelling. Refuse rather
+    /// than pick one and silently re-route the other on reload. The refusal
+    /// covers every reader kind, not only redirect followers, and must not
+    /// call a backend or `copy_rename_fallback` layer a follower.
+    #[test]
+    fn spec_to_stack_config_refuses_readers_that_disagree_about_the_cache() {
+        let cases = [
+            (Some(("http://a", true)), Some(("http://b", true))),
+            (Some(("http://a", true)), Some(("http://a", false))),
+            (Some(("http://a", true)), None),
+        ];
+        for second_kind in [REDIRECT_FOLLOWER_LAYER_KIND, "copy_rename_fallback", "s3"] {
+            for (first, second) in cases {
+                let mut spec = StackSpec::new("a");
+                spec.layers.push(follower_spec("a", first));
+                let mut reader = follower_spec("b", second);
+                reader.kind = second_kind.into();
+                spec.layers.push(reader);
+
+                let err = spec_to_stack_config(&spec, Vec::new(), &test_cache_descriptors(&spec))
+                    .unwrap_err();
+                assert_eq!(
+                    err.code(),
+                    ErrorCode::InvalidArgument,
+                    "{second_kind}: {first:?} vs {second:?}"
+                );
+                let message = err.message();
+                assert!(
+                    message.contains("`a`") && message.contains("`b`"),
+                    "both layers must be named: {message}"
+                );
+                assert!(
+                    message.contains("[ovstorage.content_cache]"),
+                    "the operator table must be pointed at: {message}"
+                );
+                assert!(
+                    !message.contains("redirect follower layers"),
+                    "the layers must not all be called followers: {message}"
+                );
+            }
+        }
+    }
+
+    /// The lift mirrors the host's stamping scope: an absent `tls_verify`
+    /// means `true` (the table's own default), a verify flag without a URL is
+    /// not a shape the host stamps, and a key on a non-follower layer is the
+    /// operator's own config that must round-trip verbatim.
+    #[test]
+    fn lift_content_cache_mirrors_the_host_stamping_scope() {
+        let mut config = HashMap::new();
+        let url = toml::Value::String("http://cache".into());
+        config.insert(URL_KEY.to_string(), url);
+        assert_eq!(
+            lift_content_cache("f", &mut config).unwrap(),
+            Some(ContentCacheTable {
+                url: "http://cache".into(),
+                tls_verify: true,
+            })
+        );
+        assert!(config.is_empty(), "the lifted keys must be removed");
+
+        let mut config = HashMap::new();
+        config.insert(TLS_VERIFY_KEY.to_string(), toml::Value::Boolean(false));
+        let err = lift_content_cache("f", &mut config).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains(URL_KEY), "{}", err.message());
+
+        let mut spec = StackSpec::new("file");
+        let mut backend = ovstorage::LayerSpec::backend("file", "file");
+        let url = ConfigValue::String("http://cache".into());
+        backend.config.insert(URL_KEY.to_string(), url);
+        spec.layers.push(backend);
+        let config =
+            spec_to_stack_config(&spec, Vec::new(), &test_cache_descriptors(&spec)).unwrap();
+        assert_eq!(config.content_cache, None);
+        assert_eq!(
+            config.layers["file"].config.get(URL_KEY),
+            Some(&toml::Value::String("http://cache".into()))
+        );
     }
 
     #[test]
@@ -951,7 +1511,7 @@ root = "{root_str}"
         let tmp = tempfile::tempdir().unwrap();
         let backend_root = tmp.path().join("data");
         std::fs::create_dir_all(&backend_root).unwrap();
-        let root_str = backend_root.to_string_lossy().replace('\\', "\\\\");
+        let root_str = ovstorage::toml_path_literal(&backend_root).unwrap();
 
         let toml = format!(
             r#"
@@ -965,7 +1525,7 @@ backend_kind = "file"
 display_name = "leaky"
 
 [ovstorage.connections.config]
-root = "{root_str}"
+root = {root_str}
 
 [ovstorage.connections.credentials]
 access_key = "secret${{unterminated"
@@ -1016,7 +1576,7 @@ access_key = "secret${{unterminated"
         let tmp = tempfile::tempdir().unwrap();
         let backend_root = tmp.path().join("data");
         std::fs::create_dir_all(&backend_root).unwrap();
-        let root_str = backend_root.to_string_lossy().replace('\\', "\\\\");
+        let root_str = ovstorage::toml_path_literal(&backend_root).unwrap();
 
         let toml = format!(
             r#"
@@ -1030,7 +1590,7 @@ backend_kind = "file"
 display_name = "refs"
 
 [ovstorage.connections.config]
-root = "{root_str}"
+root = {root_str}
 
 [ovstorage.connections.credentials]
 plain_ref = "${{OVSTORAGE_TEST_PLAIN_REF}}"

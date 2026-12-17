@@ -1,0 +1,1116 @@
+{
+ "repos/example/ovstorage/actions/runs/41935209424/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-04T23:37:52Z",
+    "conclusion": "failure",
+    "name": "prepare",
+    "started_at": "2026-11-04T23:37:49Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "verify",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "validate",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "public-source",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "dist",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "c-source-linux",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "c-source-windows",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "test",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "test-python-interpreter",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "ovtasks",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "test-python",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "package-kit",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "manifest",
+    "started_at": "2026-11-04T23:37:53Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-04T23:37:53Z",
+    "conclusion": "skipped",
+    "name": "publish-kit",
+    "started_at": "2026-11-04T23:37:54Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 14
+ },
+ "repos/example/ovstorage/actions/runs/42280491963/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T19:50:00Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:32:21Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T19:51:33Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:32:21Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42280671934/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T19:59:48Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:33:47Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T19:50:30Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:33:37Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42280859056/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T19:59:38Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:34:48Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T19:58:04Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:34:48Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42281031505/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T19:57:13Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:35:55Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T19:59:50Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:35:55Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42281215965/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:00:36Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:37:12Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T19:57:38Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:37:12Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42281311619/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:14:52Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:59:42Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T20:25:18Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:59:42Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42281414035/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:03:56Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:39:06Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T19:59:22Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:39:07Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42282175388/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:19:30Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:59:52Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T20:19:51Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:59:52Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42283602948/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:20:49Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T19:53:41Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T20:13:18Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T19:53:41Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42286349057/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:37:01Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T20:12:30Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T20:36:41Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T20:12:30Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42286575935/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:33:51Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T20:14:04Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T20:38:57Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T20:14:04Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42286587114/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T20:38:49Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-06T20:19:55Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T20:44:59Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-06T20:19:55Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42307573976/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T00:13:44Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-06T23:13:28Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T22:49:37Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-06T22:49:37Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42310967706/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-06T23:57:14Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-06T23:18:15Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T23:18:15Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-06T23:18:16Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42315186059/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T00:01:35Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-06T23:57:13Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-06T23:57:13Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-06T23:57:14Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42315639135/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T01:14:04Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T00:13:46Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T00:01:34Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T00:01:35Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42320920928/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T02:14:23Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T01:14:06Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T00:53:12Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T00:53:12Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42323233524/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T03:14:40Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T02:14:24Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T01:17:15Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T01:17:16Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42330830827/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T04:15:00Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T03:14:43Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T02:45:57Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T02:45:57Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42341507012/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T06:09:41Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T05:09:25Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T05:09:23Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T05:09:23Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42344322015/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T07:09:59Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T06:09:43Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T05:49:16Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T05:49:16Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42350477723/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T07:29:10Z",
+    "conclusion": "success",
+    "name": "live",
+    "started_at": "2026-11-07T07:15:02Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T07:14:59Z",
+    "conclusion": "skipped",
+    "name": "micro",
+    "started_at": "2026-11-07T07:14:59Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42355157512/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T09:22:05Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T08:21:49Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T08:21:46Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T08:21:47Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42356732041/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T09:08:39Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T08:44:13Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T09:08:43Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T08:44:13Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42357356741/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T09:12:00Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T08:53:14Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T09:18:47Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T08:53:15Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42357483830/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T09:21:09Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T08:55:07Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T09:19:30Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T08:55:07Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42365925007/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T11:10:16Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T10:54:46Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T11:10:19Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T10:54:46Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42372260019/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T12:47:00Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T12:23:25Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T12:41:03Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T12:23:25Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42385728881/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T16:18:44Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T15:18:28Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T15:18:26Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T15:18:26Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42385728905/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T15:35:02Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T15:18:28Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T15:44:48Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T15:18:29Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42387081993/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T15:51:10Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T15:35:03Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T16:00:57Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T15:35:03Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42388310030/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T16:14:39Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T15:50:25Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T16:07:32Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T15:50:25Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42389486674/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T16:25:10Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T16:05:07Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T16:23:26Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T16:05:07Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42390347139/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T16:39:36Z",
+    "conclusion": "success",
+    "name": "live (direct)",
+    "started_at": "2026-11-07T16:15:11Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T16:40:34Z",
+    "conclusion": "success",
+    "name": "live (content-cache)",
+    "started_at": "2026-11-07T16:15:11Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42390347564/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [],
+  "total_count": 0
+ },
+ "repos/example/ovstorage/actions/runs/42390635185/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [],
+  "total_count": 0
+ },
+ "repos/example/ovstorage/actions/workflows/cloud-live.yml/runs?status=completed&created=%3E%3D2026-10-31&per_page=100&page=1": {
+  "total_count": 24,
+  "workflow_runs": [
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T16:18:33Z",
+    "event": "pull_request",
+    "id": 42390635185,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T16:15:08Z",
+    "event": "pull_request",
+    "id": 42390347139,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T16:15:08Z",
+    "event": "pull_request",
+    "id": 42390347564,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T16:05:04Z",
+    "event": "pull_request",
+    "id": 42389486674,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T15:50:22Z",
+    "event": "pull_request",
+    "id": 42388310030,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T15:35:00Z",
+    "event": "pull_request",
+    "id": 42387081993,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T15:18:25Z",
+    "event": "push",
+    "id": 42385728905,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T12:23:22Z",
+    "event": "pull_request",
+    "id": 42372260019,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T10:54:43Z",
+    "event": "pull_request",
+    "id": 42365925007,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T08:55:04Z",
+    "event": "pull_request",
+    "id": 42357483830,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T08:53:12Z",
+    "event": "pull_request",
+    "id": 42357356741,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T08:44:10Z",
+    "event": "pull_request",
+    "id": 42356732041,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   }
+  ]
+ },
+ "repos/example/ovstorage/actions/workflows/cloud-live.yml/runs?status=completed&created=%3E%3D2026-10-31&per_page=100&page=2": {
+  "total_count": 24,
+  "workflow_runs": [
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T20:14:04Z",
+    "event": "pull_request",
+    "id": 42286587114,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T20:14:00Z",
+    "event": "pull_request",
+    "id": 42286575935,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T20:12:26Z",
+    "event": "push",
+    "id": 42286349057,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:53:37Z",
+    "event": "pull_request",
+    "id": 42283602948,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:43:46Z",
+    "event": "pull_request",
+    "id": 42282175388,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:38:31Z",
+    "event": "pull_request",
+    "id": 42281414035,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:37:48Z",
+    "event": "pull_request",
+    "id": 42281311619,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:37:07Z",
+    "event": "pull_request",
+    "id": 42281215965,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:35:52Z",
+    "event": "pull_request",
+    "id": 42281031505,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:34:45Z",
+    "event": "pull_request",
+    "id": 42280859056,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:33:31Z",
+    "event": "pull_request",
+    "id": 42280671934,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-06T19:32:18Z",
+    "event": "pull_request",
+    "id": 42280491963,
+    "name": "cloud-live",
+    "run_attempt": 1,
+    "workflow_id": 331432764
+   }
+  ]
+ },
+ "repos/example/ovstorage/actions/workflows/perf.yml/runs?status=completed&created=%3E%3D2026-10-31&per_page=100&page=1": {
+  "total_count": 12,
+  "workflow_runs": [
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T15:18:25Z",
+    "event": "push",
+    "id": 42385728881,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T08:21:46Z",
+    "event": "push",
+    "id": 42355157512,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "success",
+    "created_at": "2026-11-07T07:14:58Z",
+    "event": "schedule",
+    "id": 42350477723,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T05:49:15Z",
+    "event": "push",
+    "id": 42344322015,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T05:09:22Z",
+    "event": "push",
+    "id": 42341507012,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T02:45:56Z",
+    "event": "push",
+    "id": 42330830827,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T01:17:15Z",
+    "event": "push",
+    "id": 42323233524,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T00:53:11Z",
+    "event": "push",
+    "id": 42320920928,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-07T00:01:34Z",
+    "event": "push",
+    "id": 42315639135,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-06T23:57:13Z",
+    "event": "push",
+    "id": 42315186059,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-06T23:18:15Z",
+    "event": "push",
+    "id": 42310967706,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   },
+   {
+    "conclusion": "cancelled",
+    "created_at": "2026-11-06T22:49:36Z",
+    "event": "push",
+    "id": 42307573976,
+    "name": "perf",
+    "run_attempt": 1,
+    "workflow_id": 344108679
+   }
+  ]
+ },
+ "repos/example/ovstorage/actions/workflows/release-candidate-macos.yml/runs?status=completed&created=%3E%3D2026-10-31&per_page=100&page=1": {
+  "total_count": 0,
+  "workflow_runs": []
+ },
+ "repos/example/ovstorage/actions/workflows/release-candidate.yml/runs?status=completed&created=%3E%3D2026-10-31&per_page=100&page=1": {
+  "total_count": 1,
+  "workflow_runs": [
+   {
+    "conclusion": "failure",
+    "created_at": "2026-11-04T23:37:41Z",
+    "event": "workflow_dispatch",
+    "id": 41935209424,
+    "name": "release-candidate",
+    "run_attempt": 1,
+    "workflow_id": 280368792
+   }
+  ]
+ }
+}

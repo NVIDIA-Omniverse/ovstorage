@@ -15,7 +15,18 @@
 //!   `(backend_kind, connection_id, field)`, the plugin ABI's own key.
 //!   [`SqliteSecretStore`] is the shipping implementation.
 //! - [`AuthRefreshLock`]: cross-process refresh-coalescing lock built on
-//!   `auth.sqlite` + advisory file locks.
+//!   `auth.sqlite` + advisory file locks. Bounded acquisition reports contention
+//!   without granting or writing. [`OAuthCredentialProvider`] retains the
+//!   credential captured before its refresh attempt only while it remains valid.
+//!   An expired or missing access token requires bounded retries within two
+//!   acquisition windows; exhausting the budget returns a retryable contention
+//!   error. Replacement and invalidation
+//!   require the guard. [`AuthRefreshLock::with_refresh`] uses the default
+//!   acquisition bound and returns a retryable error on contention;
+//!   [`AuthRefreshLock::try_with_refresh`] reports contention as `Ok(None)`.
+//!   Only the legacy host callback waits for serialization without an
+//!   acquisition bound.
+//!   The OS releases the lock when its holder dies.
 //! - [`pkce`]: PKCE verifier/challenge generator for providers driving
 //!   OAuth authorisation-code-with-PKCE or device-code flows.
 //! - [`CredentialProvider`]: trait abstracting where credential bytes
@@ -32,7 +43,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fs2::FileExt;
@@ -40,6 +51,13 @@ use ovstorage_cache::map_sql;
 use ovstorage_plugin::{Error, ErrorCode, Result, SecretBytes};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+
+/// Bounds lock acquisition to the OAuth token-endpoint request timeout.
+/// The critical section also includes credential reads and persistence, so a
+/// healthy but slow holder can exceed this bound. Contention is not proof that
+/// it is wedged; callers may retain a still-valid credential without granting.
+/// The OS releases locks when a holder dies.
+pub use ovstorage_plugin::marshal::REFRESH_LOCK_TIMEOUT as DEFAULT_REFRESH_LOCK_TIMEOUT;
 
 pub mod cache;
 pub mod capability;
@@ -146,9 +164,13 @@ pub trait SecretStore: Send + Sync {
 ///
 /// Built on `state_root/auth.sqlite` (last refresh timestamp + expiry)
 /// plus advisory file locks under `state_root/locks/auth/`. Two
-/// processes that both hit `AuthExpired` on the same connection
+/// processes that both hit `AuthExpired` on the same connection normally
 /// serialise on the file lock; only one issues the refresh and the
-/// second observes the freshly persisted token.
+/// second observes the freshly persisted token. [`Self::with_refresh`] and
+/// [`Self::try_with_refresh`] bound acquisition and report contention without
+/// running the grant. The legacy host callback waits for serialization without
+/// a bound through a separate internal entry point.
+/// The OS releases the lock when its holder dies.
 pub struct AuthRefreshLock {
     state_root: PathBuf,
     locks_root: PathBuf,
@@ -174,9 +196,10 @@ pub struct PersistedSecretToken {
     pub source_name: String,
 }
 
-/// Result of [`AuthRefreshLock::with_refresh`].
+/// Outcome of an acquired [`AuthRefreshLock::with_refresh`] or
+/// [`AuthRefreshLock::try_with_refresh`] attempt.
 pub enum RefreshOutcome<T> {
-    /// Held the lock; ran the refresh closure.
+    /// Ran the refresh closure while holding the lock.
     Refreshed(T),
     /// Another process refreshed within `freshness_window`; closure not
     /// called. Snapshot reflects what they wrote.
@@ -243,9 +266,14 @@ impl AuthRefreshLock {
         })
     }
 
-    /// Run `refresh` exactly once per `freshness_window` across every
-    /// process sharing this `state_root`. `Duration::ZERO` always
-    /// refreshes.
+    /// Coalesce `refresh` within `freshness_window` across processes sharing
+    /// this `state_root`, waiting up to [`DEFAULT_REFRESH_LOCK_TIMEOUT`] for
+    /// the lock. Once acquired, `Duration::ZERO` always refreshes.
+    ///
+    /// Returns a retryable contention error when the acquisition bound expires.
+    /// The refresh closure is not invoked and no refresh record is read or
+    /// written. Use [`Self::try_with_refresh`] to choose a different acquisition
+    /// bound and handle contention as `Ok(None)`.
     ///
     /// # Errors
     ///
@@ -253,8 +281,9 @@ impl AuthRefreshLock {
     /// - [`ErrorCode::StateRootUnavailable`] — the advisory lock file
     ///   cannot be opened or locked, any non-retryable `auth.sqlite`
     ///   failure, or the connection lock is poisoned.
-    /// - [`ErrorCode::Transient`] — `auth.sqlite` stays BUSY/LOCKED past
-    ///   the retry budget.
+    /// - [`ErrorCode::Transient`] — the refresh lock remains contended past
+    ///   the acquisition bound, or `auth.sqlite` stays BUSY/LOCKED past the
+    ///   retry budget.
     pub fn with_refresh<T>(
         &self,
         backend_kind: &str,
@@ -262,7 +291,73 @@ impl AuthRefreshLock {
         freshness_window: Duration,
         refresh: impl FnOnce() -> Result<RefreshRecord<T>>,
     ) -> Result<RefreshOutcome<T>> {
+        self.try_with_refresh(
+            backend_kind,
+            connection_id,
+            freshness_window,
+            DEFAULT_REFRESH_LOCK_TIMEOUT,
+            refresh,
+        )?
+        .ok_or_else(|| {
+            tracing::warn!(
+                target: "ovstorage.auth",
+                backend_kind,
+                timeout_ms = DEFAULT_REFRESH_LOCK_TIMEOUT.as_millis() as u64,
+                "auth refresh lock acquisition timed out; refresh deferred",
+            );
+            Error::new(
+                ErrorCode::Transient,
+                "auth refresh-lock contention exhausted the acquisition bound; retry the refresh",
+            )
+        })
+    }
+
+    /// Preserve unbounded serialization for the separately callable legacy
+    /// host callback. Core refresh callers use the bounded public entry points.
+    pub(crate) fn with_refresh_unbounded<T>(
+        &self,
+        backend_kind: &str,
+        connection_id: &str,
+        freshness_window: Duration,
+        refresh: impl FnOnce() -> Result<RefreshRecord<T>>,
+    ) -> Result<RefreshOutcome<T>> {
         let lock = self.lock_for(backend_kind, connection_id)?;
+        self.refresh_with_guard(backend_kind, connection_id, freshness_window, lock, refresh)
+    }
+
+    /// Attempt a coalesced refresh, waiting up to `lock_timeout` for the lock.
+    ///
+    /// Returns `Ok(None)` on contention without invoking `refresh` or changing
+    /// refresh records. Once acquired, uses the same freshness check as
+    /// [`Self::with_refresh`]; `Duration::ZERO` always refreshes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same closure, storage, and non-contention lock errors as
+    /// [`Self::with_refresh`].
+    pub fn try_with_refresh<T>(
+        &self,
+        backend_kind: &str,
+        connection_id: &str,
+        freshness_window: Duration,
+        lock_timeout: Duration,
+        refresh: impl FnOnce() -> Result<RefreshRecord<T>>,
+    ) -> Result<Option<RefreshOutcome<T>>> {
+        let Some(lock) = self.try_lock_for(backend_kind, connection_id, lock_timeout)? else {
+            return Ok(None);
+        };
+        self.refresh_with_guard(backend_kind, connection_id, freshness_window, lock, refresh)
+            .map(Some)
+    }
+
+    fn refresh_with_guard<T>(
+        &self,
+        backend_kind: &str,
+        connection_id: &str,
+        freshness_window: Duration,
+        lock: AuthRefreshGuard,
+        refresh: impl FnOnce() -> Result<RefreshRecord<T>>,
+    ) -> Result<RefreshOutcome<T>> {
         if let Some(snapshot) = self.snapshot(backend_kind, connection_id)?
             && !is_stale(&snapshot, freshness_window)
         {
@@ -441,16 +536,32 @@ impl AuthRefreshLock {
         )))
     }
 
-    async fn lock_for_async(
+    fn try_lock_for(
         &self,
         backend_kind: &str,
         connection_id: &str,
-    ) -> Result<AuthRefreshGuard> {
+        timeout: Duration,
+    ) -> Result<Option<AuthRefreshGuard>> {
+        try_lock_refresh_file(
+            self.locks_root.join(format!(
+                "{}.lock",
+                sha256_hex(format!("{backend_kind}\0{connection_id}").as_bytes())
+            )),
+            timeout,
+        )
+    }
+
+    async fn try_lock_for_async(
+        &self,
+        backend_kind: &str,
+        connection_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<AuthRefreshGuard>> {
         let path = self.locks_root.join(format!(
             "{}.lock",
             sha256_hex(format!("{backend_kind}\0{connection_id}").as_bytes())
         ));
-        tokio::task::spawn_blocking(move || lock_refresh_file(path))
+        tokio::task::spawn_blocking(move || try_lock_refresh_file(path, timeout))
             .await
             .map_err(|error| {
                 Error::new(
@@ -467,6 +578,25 @@ impl AuthRefreshLock {
                 "auth.sqlite connection lock is poisoned",
             )
         })
+    }
+
+    /// Release the OS handles this lock holds on `auth.sqlite` (and its
+    /// `-wal`/`-shm` siblings) by dropping the file-backed connection and
+    /// swapping in a throwaway in-memory one.
+    ///
+    /// The advisory file locks under `locks/auth/` are opened and dropped within
+    /// each `with_refresh`, so this connection is the only handle into the auth
+    /// root that outlives a refresh. The process-global substrate never drops,
+    /// so on Windows — where SQLite opens without `FILE_SHARE_DELETE` — the
+    /// handle would otherwise block a test harness from removing its
+    /// per-process auth root. This runs only at test-process exit.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn close_open_handles(&self) {
+        if let Ok(mut guard) = self.conn.lock()
+            && let Ok(empty) = Connection::open_in_memory()
+        {
+            *guard = empty;
+        }
     }
 
     /// Cached top-level address roots for the connection identity. `Ok(None)`
@@ -681,16 +811,44 @@ struct AuthRefreshGuard {
     file: File,
 }
 
-fn lock_refresh_file(path: PathBuf) -> Result<AuthRefreshGuard> {
-    let file = OpenOptions::new()
+fn open_refresh_file(path: PathBuf) -> Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&path)
-        .map_err(map_io)?;
+        .map_err(map_io)
+}
+
+fn lock_refresh_file(path: PathBuf) -> Result<AuthRefreshGuard> {
+    let file = open_refresh_file(path)?;
     file.lock_exclusive().map_err(map_io)?;
     Ok(AuthRefreshGuard { file })
+}
+
+fn try_lock_refresh_file(path: PathBuf, timeout: Duration) -> Result<Option<AuthRefreshGuard>> {
+    let file = open_refresh_file(path)?;
+    let started = Instant::now();
+    let deadline = started.checked_add(timeout);
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(Some(AuthRefreshGuard { file })),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                // Durations beyond Instant's range still have a finite budget.
+                let remaining = deadline
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|| timeout.saturating_sub(started.elapsed()));
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(Duration::from_millis(50));
+            }
+            Err(error) => return Err(map_io(error)),
+        }
+    }
 }
 
 impl Drop for AuthRefreshGuard {
@@ -817,7 +975,7 @@ mod tests {
             .unwrap();
         match outcome {
             RefreshOutcome::Refreshed(token) => assert_eq!(token, "fresh-token"),
-            RefreshOutcome::Skipped(_) => panic!("expected Refreshed"),
+            _ => panic!("expected Refreshed"),
         }
 
         let outcome = lock
@@ -829,7 +987,7 @@ mod tests {
             RefreshOutcome::Skipped(snapshot) => {
                 assert!(snapshot.expires_at_unix_ms.is_some());
             }
-            RefreshOutcome::Refreshed(_) => panic!("expected Skipped"),
+            _ => panic!("expected Skipped"),
         }
     }
 
@@ -860,7 +1018,7 @@ mod tests {
             .unwrap();
         match outcome {
             RefreshOutcome::Refreshed(value) => assert_eq!(value, 2),
-            RefreshOutcome::Skipped(_) => panic!("expected Refreshed after expiry"),
+            _ => panic!("expected Refreshed after expiry"),
         }
     }
 
@@ -905,6 +1063,184 @@ mod tests {
             1,
             "AuthRefreshLock must coalesce concurrent refreshes within freshness window"
         );
+    }
+
+    #[test]
+    fn try_with_refresh_reports_contention_without_running_the_closure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = temp_root();
+        let lock = AuthRefreshLock::open(temp.path()).unwrap();
+        let guard = lock.lock_for("kind", "conn").unwrap();
+        let ran = AtomicBool::new(false);
+        let timeout = Duration::from_millis(200);
+        let refresh = || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(RefreshRecord {
+                value: (),
+                snapshot: AuthRefreshSnapshot {
+                    refreshed_unix_ms: unix_ms(),
+                    expires_at_unix_ms: None,
+                },
+            })
+        };
+        let started = Instant::now();
+        let outcome = lock
+            .try_with_refresh("kind", "conn", Duration::ZERO, timeout, refresh)
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(outcome.is_none());
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(elapsed >= timeout);
+        assert!(elapsed < Duration::from_secs(10));
+        assert!(lock.snapshot("kind", "conn").unwrap().is_none());
+
+        drop(guard);
+        let outcome = lock
+            .try_with_refresh("kind", "conn", Duration::ZERO, timeout, refresh)
+            .unwrap();
+        assert!(matches!(outcome, Some(RefreshOutcome::Refreshed(()))));
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(lock.snapshot("kind", "conn").unwrap().is_some());
+    }
+
+    #[test]
+    fn with_refresh_default_bound_preserves_the_record_without_granting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let temp = temp_root();
+        let lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let snapshot = AuthRefreshSnapshot {
+            refreshed_unix_ms: unix_ms() - 10_000,
+            expires_at_unix_ms: Some(unix_ms() - 5_000),
+        };
+        lock.record_refresh("kind", "conn", snapshot.clone())
+            .unwrap();
+        let peer = AuthRefreshLock::open(temp.path()).unwrap();
+        let guard = peer.lock_for("kind", "conn").unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let (result_tx, result_rx) = mpsc::channel();
+        let waiting_lock = Arc::clone(&lock);
+        let refresh_ran = Arc::clone(&ran);
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            let result = waiting_lock.with_refresh("kind", "conn", Duration::ZERO, || {
+                refresh_ran.store(true, Ordering::SeqCst);
+                Ok(RefreshRecord {
+                    value: (),
+                    snapshot: AuthRefreshSnapshot {
+                        refreshed_unix_ms: unix_ms(),
+                        expires_at_unix_ms: None,
+                    },
+                })
+            });
+            result_tx.send(result).unwrap();
+        });
+        let deadline = DEFAULT_REFRESH_LOCK_TIMEOUT + Duration::from_secs(5);
+        let result = result_rx.recv_timeout(deadline);
+        let elapsed = started.elapsed();
+        let observed = lock.snapshot("kind", "conn").unwrap();
+        // Release only after observing completion (or the test deadline), so
+        // an unbounded regression is detected without stranding the waiter.
+        drop(guard);
+        waiter.join().unwrap();
+        let error = match result
+            .expect("the default bound must return while the peer still holds the lock")
+        {
+            Err(error) => error,
+            Ok(_) => panic!("contention must return a retryable error without refreshing"),
+        };
+        assert_eq!(error.code(), ErrorCode::Transient);
+        assert!(error.message().contains("refresh-lock contention"));
+        assert!(elapsed >= DEFAULT_REFRESH_LOCK_TIMEOUT);
+        assert!(elapsed < deadline);
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(observed, Some(snapshot));
+    }
+
+    #[test]
+    fn legacy_with_refresh_waits_without_granting_until_the_guard_is_released() {
+        use std::sync::{Arc, mpsc};
+
+        let temp = temp_root();
+        let lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let guard = lock.lock_for("kind", "conn").unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (granted_tx, granted_rx) = mpsc::channel();
+        let peer = Arc::clone(&lock);
+        let thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            peer.with_refresh_unbounded("kind", "conn", Duration::ZERO, || {
+                granted_tx.send(()).unwrap();
+                Ok(RefreshRecord {
+                    value: (),
+                    snapshot: AuthRefreshSnapshot {
+                        refreshed_unix_ms: unix_ms(),
+                        expires_at_unix_ms: None,
+                    },
+                })
+            })
+            .unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            granted_rx.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+        );
+        assert!(lock.snapshot("kind", "conn").unwrap().is_none());
+        drop(guard);
+        granted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+        assert!(lock.snapshot("kind", "conn").unwrap().is_some());
+    }
+
+    #[test]
+    fn unbounded_lock_for_does_not_return_while_a_peer_holds_the_lock() {
+        use std::sync::{Arc, mpsc};
+
+        let temp = temp_root();
+        let lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
+        let guard = lock.lock_for("kind", "conn").unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let peer = Arc::clone(&lock);
+        let thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _guard = peer.lock_for("kind", "conn").unwrap();
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            acquired_rx.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(guard);
+        acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn auth_refresh_lock_io_errors_do_not_degrade_to_unlocked_refresh() {
+        let temp = temp_root();
+        let lock = AuthRefreshLock::open(temp.path()).unwrap();
+        fs::remove_dir(&lock.locks_root).unwrap();
+        fs::write(&lock.locks_root, b"not a directory").unwrap();
+
+        let attempt =
+            lock.try_with_refresh::<()>("kind", "conn", Duration::ZERO, Duration::ZERO, || {
+                panic!("lock I/O errors must not run refresh")
+            });
+        assert!(matches!(attempt, Err(error) if error.code() == ErrorCode::StateRootUnavailable));
+        let attempt = lock.with_refresh::<()>("kind", "conn", Duration::ZERO, || {
+            panic!("lock I/O errors must not run refresh")
+        });
+        assert!(matches!(attempt, Err(error) if error.code() == ErrorCode::StateRootUnavailable));
+        let attempt = lock.with_refresh_unbounded::<()>("kind", "conn", Duration::ZERO, || {
+            panic!("lock I/O errors must not run refresh")
+        });
+        assert!(matches!(attempt, Err(error) if error.code() == ErrorCode::StateRootUnavailable));
+        assert!(lock.snapshot("kind", "conn").unwrap().is_none());
     }
 
     #[test]

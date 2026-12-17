@@ -219,6 +219,7 @@ pub(crate) struct BlobListEntry {
     pub last_modified: Option<SystemTime>,
     pub content_md5: Option<Vec<u8>>,
     pub content_type: Option<String>,
+    pub user_metadata: UserMetadata,
     pub version_id: Option<String>,
     pub is_current_version: Option<bool>,
 }
@@ -227,7 +228,6 @@ pub(crate) struct BlobListEntry {
 /// `Blobs/Blob/...` vs `Blobs/BlobPrefix` nesting that serde-derive doesn't capture cleanly.
 pub(crate) fn parse_blob_list_xml(xml: &str) -> Result<ParsedBlobList> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut out = ParsedBlobList::default();
     let mut path: Vec<String> = Vec::new();
@@ -235,6 +235,14 @@ pub(crate) fn parse_blob_list_xml(xml: &str) -> Result<ParsedBlobList> {
     let mut text_buf: Vec<String> = Vec::new();
 
     loop {
+        // Preserve whitespace and empty values in user metadata without
+        // changing the parsing of Azure's property and pagination elements.
+        let metadata_map =
+            matches!(path.as_slice(), [.., blob, map] if blob == "Blob" && map == "Metadata");
+        let metadata_value =
+            matches!(path.as_slice(), [.., blob, map, _] if blob == "Blob" && map == "Metadata");
+        reader.config_mut().trim_text(!metadata_value);
+        reader.config_mut().expand_empty_elements = metadata_map;
         match reader.read_event() {
             Err(e) => {
                 return Err(Error::new(
@@ -250,7 +258,7 @@ pub(crate) fn parse_blob_list_xml(xml: &str) -> Result<ParsedBlobList> {
                 let name = std::str::from_utf8(start.name().as_ref())
                     .map_err(|_| invalid_xml("non-utf8 element name"))?
                     .to_string();
-                if name == "Blob" {
+                if name == "Blob" && path.last().is_some_and(|parent| parent == "Blobs") {
                     current_blob = Some(BlobListEntry {
                         name: String::new(),
                         etag_strength: EtagStrength::Unspecified,
@@ -259,6 +267,7 @@ pub(crate) fn parse_blob_list_xml(xml: &str) -> Result<ParsedBlobList> {
                         last_modified: None,
                         content_md5: None,
                         content_type: None,
+                        user_metadata: UserMetadata::new(),
                         version_id: None,
                         is_current_version: None,
                     });
@@ -275,6 +284,14 @@ pub(crate) fn parse_blob_list_xml(xml: &str) -> Result<ParsedBlobList> {
                     );
                 }
             }
+            Ok(Event::CData(text)) if metadata_value => {
+                if let Some(top) = text_buf.last_mut() {
+                    top.push_str(
+                        std::str::from_utf8(&text)
+                            .map_err(|_| invalid_xml("non-utf8 metadata value"))?,
+                    );
+                }
+            }
             Ok(Event::End(end)) => {
                 let name = std::str::from_utf8(end.name().as_ref())
                     .map_err(|_| invalid_xml("non-utf8 element name"))?
@@ -286,6 +303,14 @@ pub(crate) fn parse_blob_list_xml(xml: &str) -> Result<ParsedBlobList> {
                 path.pop();
 
                 match name.as_str() {
+                    key if metadata_value => {
+                        // Azure reports legacy invalid keys by name only.
+                        if key != "x-ms-invalid-name"
+                            && let Some(blob) = current_blob.as_mut()
+                        {
+                            blob.user_metadata.insert(key.to_ascii_lowercase(), text);
+                        }
+                    }
                     "NextMarker" if !text.is_empty() => {
                         out.next_marker = Some(text);
                     }
@@ -452,20 +477,26 @@ pub(crate) fn parse_dfs_path_list_json(
 }
 
 /// Convert decoded `BlobListEntry`s into addressed `ObjectInfo`s.
+/// `versions_requested` selects current entries from an `include=versions` page.
 pub(crate) fn list_xml_to_object_infos(
     parsed: &ParsedBlobList,
     address_root: &Url,
+    versions_requested: bool,
 ) -> Result<Vec<ObjectInfo>> {
     let mut items = Vec::new();
     let mut marker_addresses = std::collections::HashSet::new();
     for blob in &parsed.items {
-        // Under `include=versions` every version of every blob travels. Only
-        // the current version is an object a caller can list, so a superseded
-        // one is skipped before it can stand in as a marker fact for a
-        // BlobPrefix. A blob whose current version was deleted has no `true`
-        // entry and vanishes, as it does without the include. Entries without
-        // the element (versioning off) are kept.
-        if blob.is_current_version == Some(false) {
+        // Azure marks only the current version with IsCurrentVersion=true;
+        // older versions omit that element. Filter before collecting marker
+        // facts so a deleted marker cannot suppress a live BlobPrefix.
+        // Entries without VersionId remain listable on unversioned containers
+        // and when written before versioning was enabled.
+        let current = if versions_requested {
+            blob.is_current_version == Some(true) || blob.version_id.is_none()
+        } else {
+            blob.is_current_version != Some(false)
+        };
+        if !current {
             continue;
         }
         let Ok(blob_address) = address::join_relative(address_root, &blob.name) else {
@@ -611,7 +642,7 @@ pub(crate) fn blob_to_object_info(blob: &BlobListEntry, address: Url) -> Result<
         } else {
             Some(system_metadata)
         },
-        user_metadata: None,
+        user_metadata: (!blob.user_metadata.is_empty()).then(|| blob.user_metadata.clone()),
         modified_by: None,
         versioned_address,
     })
@@ -662,6 +693,7 @@ mod tests {
         let headers = HeaderMap::from_pairs([
             ("ETag", "\"0x8DBABCD\""),
             ("Content-Length", "1024"),
+            ("Content-Type", "application/json"),
             ("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
             ("x-ms-version-id", "2024-01-01T00:00:00.0000000Z"),
             ("x-ms-meta-author", "Alice"),
@@ -677,6 +709,10 @@ mod tests {
             Some("2024-01-01T00:00:00.0000000Z")
         );
         assert!(info.mtime.is_some());
+        assert_eq!(
+            info.system_metadata.unwrap()["content-type"],
+            "application/json"
+        );
         let metadata = info.user_metadata.unwrap();
         assert_eq!(metadata.get("author").map(String::as_str), Some("Alice"));
         assert!(info.checksums.get(&ChecksumAlgorithm::md5()).is_some());
@@ -724,12 +760,16 @@ mod tests {
         assert_eq!(parsed.next_marker.as_deref(), Some("opaque-marker"));
 
         let root = address::parse("azure://acct/container/").unwrap();
-        let infos = list_xml_to_object_infos(&parsed, &root).unwrap();
+        let infos = list_xml_to_object_infos(&parsed, &root, false).unwrap();
         let file = infos
             .iter()
             .find(|info| info.kind == ObjectKind::File)
             .unwrap();
         assert_eq!(file.etag_strength, EtagStrength::Strong);
+        assert_eq!(
+            file.system_metadata.as_ref().unwrap()["content-type"],
+            "application/json"
+        );
         let inferred = infos
             .iter()
             .find(|info| info.kind == ObjectKind::DirectoryInferred)
@@ -755,6 +795,15 @@ mod tests {
         assert!(parsed.paths[1].is_directory);
         assert_eq!(parsed.paths[1].etag_strength, EtagStrength::Unspecified);
         assert!(parsed.paths[1].size.is_none());
+
+        let root = address::parse("azure://acct/container/").unwrap();
+        let infos = dfs_paths_to_object_infos(&parsed, &root).unwrap();
+        let file = &infos[0];
+        assert_eq!(file.kind, ObjectKind::File);
+        assert_eq!(file.size, Some(12345));
+        assert_eq!(file.etag.as_deref(), Some("0x8DC1A"));
+        assert_eq!(file.etag_strength, EtagStrength::Strong);
+        assert!(file.mtime.is_some());
     }
 
     #[test]
@@ -767,6 +816,7 @@ mod tests {
             last_modified: None,
             content_md5: None,
             content_type: None,
+            user_metadata: UserMetadata::new(),
             version_id: Some("v1".into()),
             is_current_version: Some(false),
         };
@@ -797,6 +847,7 @@ mod tests {
             last_modified: None,
             content_md5: None,
             content_type: None,
+            user_metadata: UserMetadata::new(),
             version_id: Some("v1".into()),
             is_current_version: Some(false),
         };
@@ -822,7 +873,6 @@ mod tests {
       <Name>a.bin</Name>
       <Properties><Etag>0xA1</Etag><Content-Length>1</Content-Length></Properties>
       <VersionId>v1</VersionId>
-      <IsCurrentVersion>false</IsCurrentVersion>
     </Blob>
     <Blob>
       <Name>a.bin</Name>
@@ -840,7 +890,6 @@ mod tests {
       <Name>dir/</Name>
       <Properties><Etag>0xD1</Etag><Content-Length>0</Content-Length></Properties>
       <VersionId>m1</VersionId>
-      <IsCurrentVersion>false</IsCurrentVersion>
     </Blob>
     <Blob>
       <Name>dir/</Name>
@@ -852,7 +901,6 @@ mod tests {
       <Name>old/</Name>
       <Properties><Etag>0xO1</Etag><Content-Length>0</Content-Length></Properties>
       <VersionId>o1</VersionId>
-      <IsCurrentVersion>false</IsCurrentVersion>
     </Blob>
     <BlobPrefix><Name>dir/</Name></BlobPrefix>
     <BlobPrefix><Name>old/</Name></BlobPrefix>
@@ -862,7 +910,7 @@ mod tests {
 </EnumerationResults>"#;
         let parsed = parse_blob_list_xml(xml).unwrap();
         let root = address::parse("azure://acct/container/").unwrap();
-        let infos = list_xml_to_object_infos(&parsed, &root).unwrap();
+        let infos = list_xml_to_object_infos(&parsed, &root, true).unwrap();
         let summary: Vec<(&str, ObjectKind, Option<&str>)> = infos
             .iter()
             .map(|info| {
@@ -919,7 +967,11 @@ mod tests {
   <Blobs>
     <Blob>
       <Name>logs/plain.log</Name>
-      <Properties><Etag>0x1</Etag><Content-Length>5</Content-Length></Properties>
+      <Properties>
+        <Etag>0x1</Etag>
+        <Content-Length>5</Content-Length>
+        <Last-Modified>Mon, 01 Jan 2024 00:00:00 GMT</Last-Modified>
+      </Properties>
     </Blob>
     <BlobPrefix><Name>logs/sub/</Name></BlobPrefix>
   </Blobs>
@@ -928,13 +980,42 @@ mod tests {
         let parsed = parse_blob_list_xml(xml).unwrap();
         assert_eq!(parsed.items[0].is_current_version, None);
         let root = address::parse("azure://acct/container/").unwrap();
-        let infos = list_xml_to_object_infos(&parsed, &root).unwrap();
+        let infos = list_xml_to_object_infos(&parsed, &root, false).unwrap();
         assert_eq!(infos.len(), 2);
-        assert_eq!(infos[0].kind, ObjectKind::File);
-        assert_eq!(infos[0].version, None);
-        assert_eq!(infos[0].versioned_address, None);
+        let file = &infos[0];
+        assert_eq!(file.kind, ObjectKind::File);
+        assert_eq!(file.size, Some(5));
+        assert_eq!(file.etag.as_deref(), Some("0x1"));
+        assert_eq!(file.etag_strength, EtagStrength::Strong);
+        assert!(file.mtime.is_some());
+        assert_eq!(file.system_metadata, None);
+        assert_eq!(file.version, None);
+        assert_eq!(file.versioned_address, None);
         assert_eq!(infos[1].kind, ObjectKind::DirectoryInferred);
         assert_eq!(infos[1].versioned_address, None);
+    }
+
+    #[test]
+    fn versioned_listing_keeps_unversioned_blobs_and_omits_deleted_blobs() {
+        let xml = r#"<EnumerationResults><Blobs>
+<Blob><Name>plain.bin</Name><Properties><Content-Length>3</Content-Length></Properties></Blob>
+<Blob><Name>gone.bin</Name><VersionId>old-1</VersionId><Properties><Content-Length>1</Content-Length></Properties></Blob>
+<Blob><Name>gone.bin</Name><VersionId>old-2</VersionId><Properties><Content-Length>2</Content-Length></Properties></Blob>
+</Blobs></EnumerationResults>"#;
+        let parsed = parse_blob_list_xml(xml).unwrap();
+        let root = address::parse("azure://acct/container/").unwrap();
+        let infos = list_xml_to_object_infos(&parsed, &root, true).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(
+            infos[0].address.as_str(),
+            "azure://acct/container/plain.bin"
+        );
+        assert_eq!(infos[0].version, None);
+        assert_eq!(infos[0].versioned_address, None);
+
+        // Without include=versions, absence of IsCurrentVersion is not a filter.
+        let unflagged = list_xml_to_object_infos(&parsed, &root, false).unwrap();
+        assert_eq!(unflagged.len(), 3);
     }
 
     #[test]

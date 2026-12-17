@@ -23,6 +23,77 @@ pub async fn shutdown_test_server(mut server: BrokerGrpcServer) {
     }
 }
 
+/// A discovery endpoint that serves `first` on the first services fetch (the
+/// client's channel) and holds every later fetch (the root watcher's) until
+/// [`ScriptedDiscovery::release`], then serves `later`. The watcher fetches
+/// the document before it opens `WatchAddressRoots`, so holding the fetch
+/// holds the snapshot it republishes until the test has subscribed to root
+/// updates. The documents can differ to test refreshed services. Every other
+/// discovery route is the daemon's own.
+pub struct ScriptedDiscovery {
+    pub base_url: String,
+    release: tokio::sync::watch::Sender<bool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedDiscovery {
+    pub async fn spawn(
+        first: crate::discovery::BrokerDiscoveryConfig,
+        later: crate::discovery::BrokerDiscoveryConfig,
+        grpc_endpoint: &str,
+    ) -> Self {
+        use std::sync::atomic::Ordering;
+        let first_document = first.services_document(grpc_endpoint).unwrap();
+        let later_document = later.services_document(grpc_endpoint).unwrap();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let services = move || {
+            let fetches = fetches.clone();
+            let mut released = released.clone();
+            let first_document = first_document.clone();
+            let later_document = later_document.clone();
+            async move {
+                if fetches.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Json(first_document);
+                }
+                released
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("the scripted discovery outlives its server");
+                Json(later_document)
+            }
+        };
+        let app = Router::new()
+            .route(
+                ovstorage_plugin::service_discovery::SERVICES_PATH_V2,
+                get(services),
+            )
+            .fallback_service(crate::discovery::broker_discovery_app(
+                crate::discovery::BrokerDiscoveryState::new(first, grpc_endpoint.to_owned()),
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            base_url,
+            release,
+            server,
+        }
+    }
+
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
+}
+
+impl Drop for ScriptedDiscovery {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
 /// Three crates keep their own copy of this helper (this one,
 /// `ovstorage-rest/src/tests.rs`, `ovstorage-rest/tests/rest_conformance.rs`)
 /// because they share no test-support crate: two are `#[cfg(test)]` modules in
@@ -34,6 +105,12 @@ pub async fn shutdown_test_server(mut server: BrokerGrpcServer) {
 /// rejects a second call naming a different `auth_dir`, so that name must stay
 /// one-per-process and carries no serial.
 static TEMP_DIR_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    // libtest gives each test its own thread. Keep roots alive through the
+    // test, including async awaits, and remove them when that thread exits.
+    static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 fn next_temp_dir_serial() -> u64 {
     TEMP_DIR_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -48,7 +125,7 @@ fn next_temp_dir_serial() -> u64 {
 /// which is a regression guard that does not guard.
 fn temp_dir_named(stamp: u128, serial: u64) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
-        "ovstorage-broker-test-{}-{stamp}-{serial}",
+        "ovstorage-broker-test-{}-{stamp}-{serial}-",
         std::process::id()
     ))
 }
@@ -64,12 +141,45 @@ fn temp_dir_named(stamp: u128, serial: u64) -> std::path::PathBuf {
 /// the same nanosecond, and a collision then silently collapses the two roots
 /// into one and the test passes for the wrong reason. The serial removes the
 /// possibility instead of shrinking it.
+///
+/// `tempfile::Builder::tempdir()` also appends a random suffix and creates the
+/// directory with `O_EXCL`, so the path this returns is unique on disk on its
+/// own. That is why the same-tick and concurrency guards exercise
+/// `temp_dir_named` directly: routing them through this helper would pass on
+/// `tempfile`'s randomness even with the serial removed, so they would no
+/// longer guard the naming rule they describe.
 pub fn unique_temp_dir() -> std::path::PathBuf {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    temp_dir_named(stamp, next_temp_dir_serial())
+    let name = temp_dir_named(stamp, next_temp_dir_serial());
+    let dir = tempfile::Builder::new()
+        .prefix(name.file_name().unwrap())
+        .tempdir()
+        .expect("create broker test directory");
+    let path = dir.path().to_path_buf();
+    TEST_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+    path
+}
+
+#[test]
+fn test_root_is_removed_after_unwind() {
+    // Naming the thread so the expected panic line in CI logs self-identifies
+    // as intentional; a scoped panic hook is not an option since it is
+    // process-global and tests run in parallel.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("expected-panic-temp-root-cleanup".into())
+        .spawn(move || {
+            let root = unique_temp_dir();
+            std::fs::write(root.join("payload"), b"test").unwrap();
+            sender.send(root).unwrap();
+            panic!("exercise test-thread cleanup");
+        })
+        .expect("spawn cleanup-exercise thread");
+    assert!(worker.join().is_err());
+    assert!(!receiver.recv().unwrap().exists());
 }
 
 #[test]
@@ -89,6 +199,13 @@ fn same_tick_temp_dirs_differ() {
 
 #[test]
 fn concurrent_temp_dirs_are_all_distinct() {
+    // Freeze the clock so the serial is the only thing that can keep these
+    // names apart: with a shared stamp a collision can only mean
+    // `next_temp_dir_serial()` handed the same value to two threads. Names are
+    // formatted directly rather than through `unique_temp_dir()`, whose
+    // `tempfile` suffix would make the paths distinct even with the serial
+    // removed -- and minting 1024 real directories just to compare strings.
+    const FROZEN_TICK: u128 = 1_700_000_000_000_000_000;
     const THREADS: usize = 16;
     const PER_THREAD: usize = 64;
 
@@ -100,7 +217,7 @@ fn concurrent_temp_dirs_are_all_distinct() {
         for _ in 0..THREADS {
             handles.push(scope.spawn(|| {
                 (0..PER_THREAD)
-                    .map(|_| unique_temp_dir())
+                    .map(|_| temp_dir_named(FROZEN_TICK, next_temp_dir_serial()))
                     .collect::<Vec<_>>()
             }));
         }
@@ -118,6 +235,80 @@ fn concurrent_temp_dirs_are_all_distinct() {
         THREADS * PER_THREAD - distinct.len(),
         THREADS * PER_THREAD
     );
+}
+
+/// The per-process auth root is removed when the test binary exits, even though
+/// the substrate's SQLite handles are still open in the never-dropped loader
+/// `static`.
+///
+/// Re-executes this one test in a child process so the `#[ctor::dtor]` in
+/// `test_utils` runs for real at exit. The child opens the actual process-global
+/// substrate under its auth root, then returns; the parent checks the root is
+/// gone. Removing the dtor, or its `close_auth_substrate_handles_for_test` call,
+/// leaves the root behind and fails this test (the handle release is what makes
+/// removal succeed on Windows, where an open SQLite file blocks it).
+#[test]
+fn auth_root_is_removed_after_process_exit() {
+    const CHILD_ENV: &str = "OVSTORAGE_BROKER_AUTH_ROOT_EXIT_TEST_CHILD";
+    const MARKER: &str = "OVSTORAGE_AUTH_ROOT_EXIT_TEST_PATH=";
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("current broker test binary"),
+        )
+        .args([
+            "tests::helpers::auth_root_is_removed_after_process_exit",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("run isolated auth-root exit test");
+        assert!(
+            output.status.success(),
+            "child auth-root exit test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // libtest prints the child's stdout inline after `test NAME ... `, so
+        // the marker is mid-line rather than at a line start; split on it and
+        // take the path up to the next newline.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let root = stdout
+            .split(MARKER)
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .map(str::trim)
+            .expect("child prints its auth root path");
+        assert!(
+            !std::path::Path::new(root).exists(),
+            "auth root {root} survived the child's process-exit cleanup"
+        );
+        return;
+    }
+
+    // Child: open the real process-global substrate under the per-process auth
+    // root, then return so the `#[ctor::dtor]` runs at process exit.
+    crate::test_utils::ensure_test_plugin_env();
+    let auth_root = std::env::var("OVSTORAGE_AUTH_DIR")
+        .expect("ensure_test_plugin_env sets OVSTORAGE_AUTH_DIR");
+    ovstorage::init_auth_substrate(Some(std::path::Path::new(&auth_root)))
+        .expect("init auth substrate under the test auth root");
+    ovstorage::marshal::host()
+        .expect("registered host")
+        .secret_put(
+            "test",
+            &ovstorage::ConnectionId("exit-cleanup".into()),
+            "token",
+            &ovstorage::SecretBytes(b"secret".to_vec()),
+        )
+        .expect("materialize auth.sqlite via secret_put");
+    assert!(
+        std::path::Path::new(&auth_root)
+            .join("auth.sqlite")
+            .exists(),
+        "storing a credential opens auth.sqlite under the auth root"
+    );
+    println!("{MARKER}{auth_root}");
 }
 
 pub const TEST_TLS_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
@@ -233,6 +424,7 @@ pub fn test_listener_config() -> BrokerListenerConfig {
         bind: "127.0.0.1:0".into(),
         tls: None,
         trusted_proxy: false,
+        allow_plaintext: false,
         trusted_peers: vec![],
         auth: Some(toml::Value::String("anonymous".into())),
     }
@@ -294,7 +486,7 @@ pub fn signed_test_jwt_with_nbf(
             exp: jwt_timestamp(expiry_offset_seconds),
             nbf: jwt_timestamp(nbf_offset_seconds),
         },
-        &jsonwebtoken::EncodingKey::from_secret(secret),
+        &jsonwebtoken::EncodingKey::from_secret(secret).unwrap(),
     )
     .unwrap()
 }
@@ -352,6 +544,10 @@ pub fn spawn_test_jwks_server(kid: &str, secret: &[u8]) -> (String, oneshot::Sen
         }),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+    )]
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown, shutdown_rx) = oneshot::channel();

@@ -27,7 +27,7 @@ CMake package includes that static C API library and the ovstorage public
 headers, preserving their upstream notices. The C API includes the MIT-licensed
 tomlc17 parser, Copyright 2024-2026 CK Tan. Its license is installed at:
 
-- Wheel: `ovstorage_usd_resolver/licenses/tomlc17-LICENSE`.
+- Wheel: `ovstorage_usd_resolver_kit_25_11/licenses/tomlc17-LICENSE`.
 - Native CMake package: `licenses/tomlc17-LICENSE`, relative to the install prefix.
 
 This notice, `LICENSE`, and `NOTICE` are installed in the wheel's

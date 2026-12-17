@@ -8,12 +8,14 @@
 //! plugin's symbols from their own binaries.
 
 use ovstorage_plugin_core::{
-    AliasWrapperFactory, CopyRenameFallbackWrapperFactory, RetryWrapperFactory, RouterFactoryImpl,
+    AliasWrapperFactory, CopyRenameFallbackWrapperFactory, HideWrapperFactory, RetryWrapperFactory,
+    RouterFactoryImpl,
 };
 
 ovstorage_plugin::ovstorage_layer_plugin!((
     (router, || RouterFactoryImpl),
     (wrapper, AliasWrapperFactory::default),
+    (wrapper, HideWrapperFactory::default),
     (wrapper, || CopyRenameFallbackWrapperFactory),
     (wrapper, || RetryWrapperFactory),
 ));

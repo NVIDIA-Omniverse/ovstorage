@@ -1,16 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ovstorage_usd_resolver/build_config.hpp"
-
-#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <string_view>
-#include <vector>
 
 namespace
 {
@@ -60,86 +55,48 @@ void require(bool condition, const std::string& message)
     }
 }
 
-// Extract the JSON array that follows `"uriSchemes":` — the plugInfo
-// template is small and stable, so a hand-rolled scanner beats pulling in
-// a JSON dep just for the test. Returns the list of scheme strings; empty
-// vector on parse failure (which the caller flags as a test failure).
-std::vector<std::string> extractUriSchemesArray(const std::string& text)
+// The body of one type's declaration: the text between the braces after
+// `"<typeName>":`. Type declarations hold no nested objects. Empty when the
+// type is not declared.
+std::string typeDeclaration(const std::string& text, const std::string& typeName)
 {
-    static constexpr std::string_view kKey = "\"uriSchemes\"";
-    const auto keyStart = text.find(kKey);
-    if (keyStart == std::string::npos)
+    const auto key = text.find("\"" + typeName + "\":");
+    if (key == std::string::npos)
     {
         return {};
     }
-    const auto arrayOpen = text.find('[', keyStart);
-    const auto arrayClose = text.find(']', arrayOpen);
-    if (arrayOpen == std::string::npos || arrayClose == std::string::npos)
+    const auto open = text.find('{', key);
+    const auto close = text.find('}', open);
+    if (open == std::string::npos || close == std::string::npos)
     {
         return {};
     }
-    std::vector<std::string> out;
-    std::size_t cursor = arrayOpen + 1;
-    while (cursor < arrayClose)
-    {
-        const auto stringOpen = text.find('"', cursor);
-        if (stringOpen == std::string::npos || stringOpen >= arrayClose)
-        {
-            break;
-        }
-        const auto stringClose = text.find('"', stringOpen + 1);
-        if (stringClose == std::string::npos || stringClose > arrayClose)
-        {
-            return {};
-        }
-        out.emplace_back(text.substr(stringOpen + 1, stringClose - stringOpen - 1));
-        cursor = stringClose + 1;
-    }
-    return out;
+    return text.substr(open + 1, close - open - 1);
 }
 
-void validatePlugInfo(const std::string& text, const std::string& label, bool isTemplate)
+void validatePlugInfo(const std::string& text, const std::string& label)
 {
     require(contains(text, "\"Plugins\""), label + " declares OpenUSD plugin list");
     require(contains(text, "\"Types\""), label + " declares plugin types");
-    require(countOccurrences(text, "\"OvStorageUsdResolver\"") == 1, label + " declares exactly one resolver type");
-    require(contains(text, "\"bases\": [ \"ArResolver\" ]"), label + " declares ArResolver base");
-    require(contains(text, "\"implementsContexts\": true"), label + " advertises implemented context support");
+    require(countOccurrences(text, "\"OvStorageUsdResolver\"") == 0, label + " omits the URI resolver type");
     require(
-        contains(text, "\"implementsScopedCaches\": false"),
-        label + " does not advertise scoped cache support before source lands");
-    if (isTemplate)
-    {
-        // Template holds the CMake substitution placeholder; the concrete
-        // scheme list appears only in the configured output.
-        require(
-            contains(text, "\"uriSchemes\": @OVS_USD_RESOLVER_URI_SCHEMES_JSON@"),
-            label + " declares the URI-schemes placeholder for CMake substitution");
-    }
-    else
-    {
-        // Configured plugInfo must advertise EXACTLY the scheme set the
-        // compiled claim gate uses (`kBuildTimeRemoteUriSchemes`). Same
-        // size, same values, same order — extras, duplicates, or missing
-        // entries are all divergence.
-        const auto advertised = extractUriSchemesArray(text);
-        require(
-            !advertised.empty(),
-            label + " has a parseable uriSchemes array");
-        const auto& built = ovstorage::usd_resolver::kBuildTimeRemoteUriSchemes;
-        require(
-            advertised.size() == built.size(),
-            label + " uriSchemes array size matches build-time scheme count");
-        const auto count = std::min(advertised.size(), built.size());
-        for (std::size_t i = 0; i < count; ++i)
-        {
-            require(
-                advertised[i] == built[i],
-                label + " uriSchemes[" + std::to_string(i)
-                    + "] matches build-time scheme: expected '"
-                    + std::string(built[i]) + "', got '" + advertised[i] + "'");
-        }
-    }
+        countOccurrences(text, "\"OvStorageUsdPrimaryResolver\"") == 1,
+        label + " declares exactly one primary resolver type");
+    require(countOccurrences(text, "\"bases\"") == 1, label + " declares exactly one resolver base list");
+    require(!contains(text, "uriSchemes"), label + " omits uriSchemes");
+    require(!contains(text, "OVS_USD_RESOLVER_URI_SCHEMES"), label + " omits the removed build option");
+
+    const std::string primaryType = typeDeclaration(text, "OvStorageUsdPrimaryResolver");
+    require(
+        contains(primaryType, "\"bases\": [ \"ArResolver\" ]"),
+        label + " declares the primary type's ArResolver base");
+    require(
+        contains(primaryType, "\"implementsContexts\": true"),
+        label + " advertises the primary type's implemented context support");
+    require(
+        contains(primaryType, "\"implementsScopedCaches\": true"),
+        label + " advertises the primary type's scoped cache support");
+
     require(!contains(text, "\"implementsPrimaryResolver\""), label + " does not advertise primary-resolver mode");
     require(!contains(text, "\"resolverPriority\""), label + " does not advertise primary-resolver priority");
     require(contains(text, "\"LibraryPath\""), label + " has a LibraryPath entry");
@@ -150,8 +107,8 @@ void validatePlugInfo(const std::string& text, const std::string& label, bool is
 
 int main()
 {
-    validatePlugInfo(readTextFile(OVS_USD_RESOLVER_PLUG_INFO_TEMPLATE), "template plugInfo", true);
-    validatePlugInfo(readTextFile(OVS_USD_RESOLVER_PLUG_INFO_CONFIGURED), "configured plugInfo", false);
+    validatePlugInfo(readTextFile(OVS_USD_RESOLVER_PLUG_INFO_TEMPLATE), "template plugInfo");
+    validatePlugInfo(readTextFile(OVS_USD_RESOLVER_PLUG_INFO_CONFIGURED), "configured plugInfo");
 
     if (g_failures != 0)
     {

@@ -31,10 +31,11 @@ use ovstorage::{
     DeleteOptions, DeleteRequest, ErrorCode, InteractiveAuthCapability, Layer, LayerConfig,
     LayerConnectionRequest, LayerKindDescriptor, LayerSpec, LayerType, ListVersionsOptions,
     ListVersionsRequest, LoadedLayerFactory, ObjectKind, ReadOptions, ReadRequest,
-    RedirectResultBatch, RenameOptions, RenameRequest, Request, RouterFactory, SecretBundle, Stack,
-    UpdateConnectionAttributesRequest, UpdateConnectionCredentialsRequest, UpdateMetadataOptions,
-    UpdateMetadataRequest, Url, WatchDirectoryOptions, WatchDirectoryRequest, WrapperFactory,
-    WriteOptions, WriteRedirectBatch, WriteRequest, WriteStep,
+    RedirectResultBatch, RenameOptions, RenameRequest, ReplaceConnectionRequest, Request,
+    RouterFactory, SecretBundle, Stack, UpdateConnectionAttributesRequest,
+    UpdateConnectionCredentialsRequest, UpdateMetadataOptions, UpdateMetadataRequest, Url,
+    WatchDirectoryOptions, WatchDirectoryRequest, WrapperFactory, WriteOptions, WriteRedirectBatch,
+    WriteRequest, WriteStep,
 };
 use ovstorage_plugin::consume_v2::{ForeignVtableLayer, KindsFallback};
 use ovstorage_plugin::ffi;
@@ -256,18 +257,23 @@ async fn loaded_v2_forwards_operational_slots() {
         .expect("check_access");
     assert!(decision.allowed);
 
-    // list_versions → VersionPage.
-    let versions = layer
-        .list_versions(
-            Request::new(ListVersionsRequest {
-                address: Url::parse("mini://slots/obj.bin").unwrap(),
-                options: ListVersionsOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect("list_versions");
-    assert_eq!(versions.items.len(), 1);
+    // list_versions → ListStream.
+    let versions = ovstorage::collect_complete_list_stream(
+        layer
+            .list_versions(
+                Request::new(ListVersionsRequest {
+                    address: Url::parse("mini://slots/obj.bin").unwrap(),
+                    options: ListVersionsOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .expect("list_versions"),
+        usize::MAX,
+    )
+    .await
+    .expect("list_versions entries decode");
+    assert_eq!(versions.len(), 1);
 
     // get_latest_version → ObjectInfo.
     let latest = layer
@@ -345,6 +351,60 @@ async fn loaded_v2_forwards_operational_slots() {
         )
         .await
         .expect("remove_connection");
+
+    let incumbent = layer
+        .add_connection(
+            Request::new(LayerConnectionRequest {
+                target: "v2".into(),
+                connection: ConnectionRequest {
+                    backend_kind: "mini-v2".into(),
+                    config: std::collections::HashMap::from([(
+                        "root".into(),
+                        ConfigValue::String("mini://incumbent/".into()),
+                    )]),
+                    credentials: SecretBundle::default(),
+                    persist: false,
+                    display_name: None,
+                },
+            }),
+            None,
+        )
+        .await
+        .expect("add incumbent across the cdylib");
+    let successor = layer
+        .replace_connection(
+            Request::new(ReplaceConnectionRequest {
+                key: ConnectionKey {
+                    target: "v2".into(),
+                    id: incumbent.id.clone(),
+                },
+                connection: ConnectionRequest {
+                    backend_kind: "mini-v2".into(),
+                    config: std::collections::HashMap::from([(
+                        "root".into(),
+                        ConfigValue::String("mini://replaced/".into()),
+                    )]),
+                    credentials: SecretBundle::default(),
+                    persist: false,
+                    display_name: None,
+                },
+            }),
+            None,
+        )
+        .await
+        .expect("replace_connection across the cdylib");
+    assert_ne!(successor.id, incumbent.id);
+    assert_eq!(successor.owning_target.as_deref(), Some("v2"));
+    assert!(
+        successor
+            .current_addresses
+            .contains(&Url::parse("mini://replaced/").unwrap())
+    );
+    let (snapshot, _) = layer
+        .list_connections(&ovstorage::Extensions::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.connections, vec![successor]);
 
     // update_connection_credentials / update_connection_attributes → Connection.
     let creds_conn = layer

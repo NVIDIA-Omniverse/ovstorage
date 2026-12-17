@@ -6,9 +6,11 @@
 Cdylib `Backend` plugin that speaks gRPC + OIDC to the Omniverse Storage
 Service. Loads through the C ABI declared by
 `ovstorage-plugin`; behaves as a sibling to `ovstorage-plugin-file` and
-`ovstorage-plugin-http`. The canonical wire contracts live in
-[`ovstorage-services/apis/`](../../ovstorage-services/apis/) and are
-treated as vendored source of truth — do not edit in place.
+`ovstorage-plugin-http`. The wire contracts it compiles against are vendored in
+[`ovstorage-services-protos/proto/`](../ovstorage-services-protos/proto/README.md)
+— do not edit them in place. The full Storage Service API contracts,
+conformance material, and deployment guidance are in the
+[Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html).
 
 ## Internal architecture
 

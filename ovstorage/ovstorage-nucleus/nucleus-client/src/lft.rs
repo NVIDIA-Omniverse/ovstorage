@@ -55,10 +55,16 @@ pub struct LftClient {
     /// the server divides `Content-Start` by this to derive the part number.
     multipart_chunk_size: u64,
     http: reqwest::Client,
+    user_agent: Option<String>,
+    cleartext_session: bool,
 }
 
 impl LftClient {
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the workspace routes plugin callers away from this constructor, not the type itself"
+    )]
     pub fn new(
         lft_address: String,
         threshold: u64,
@@ -69,7 +75,8 @@ impl LftClient {
         username: Option<String>,
         multipart_chunk_size: u64,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = ovstorage_http::client_builder()
+            .http1_only()
             .connect_timeout(LFT_CONNECT_TIMEOUT)
             .timeout(LFT_REQUEST_TIMEOUT)
             .build()
@@ -111,11 +118,43 @@ impl LftClient {
             username,
             multipart_chunk_size,
             http,
+            user_agent: None,
+            cleartext_session: false,
         }
+    }
+
+    /// Record whether the Nucleus session uses a cleartext WebSocket connection.
+    pub fn with_cleartext_session(mut self, cleartext: bool) -> Self {
+        self.cleartext_session = cleartext;
+        self
+    }
+
+    /// Whether the Nucleus session was marked as cleartext.
+    pub fn cleartext_session(&self) -> bool {
+        self.cleartext_session
+    }
+
+    /// Identify the application on setup calls and delegated transfer requests.
+    pub fn with_user_agent(mut self, user_agent: String) -> Self {
+        self.user_agent = Some(user_agent);
+        self
     }
 
     pub fn should_use_lft(&self, size: u64) -> bool {
         self.threshold > 0 && size > self.threshold
+    }
+
+    /// Whether a download URL shares this session's HTTP(S) scheme, host and port.
+    pub fn is_same_http_origin(&self, destination: &str) -> bool {
+        let (Ok(base), Ok(target)) = (
+            reqwest::Url::parse(&self.lft_address),
+            reqwest::Url::parse(destination),
+        ) else {
+            return false;
+        };
+        matches!(base.scheme(), "http" | "https")
+            && target.scheme() == base.scheme()
+            && target.origin() == base.origin()
     }
 
     /// Server-advertised multipart part size, for computing part count and
@@ -149,8 +188,17 @@ impl LftClient {
         headers
     }
 
+    /// Headers for an off-origin read redirect, containing only the configured User-Agent.
+    pub fn user_agent_headers(&self) -> Vec<(String, String)> {
+        self.user_agent
+            .iter()
+            .map(|agent| ("User-Agent".into(), agent.clone()))
+            .collect()
+    }
+
     pub fn auth_headers(&self) -> Vec<(String, String)> {
         let mut headers = vec![("X-OV-Connection-ID".into(), self.connection_id.clone())];
+        headers.extend(self.user_agent_headers());
         if let Some(ref token) = self.connlib_token {
             headers.push(("Authorization-Token".into(), token.clone()));
         }
@@ -246,6 +294,10 @@ impl LftClient {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the client's own tests construct it directly"
+)]
 mod tests {
     use super::*;
 
@@ -327,6 +379,13 @@ mod tests {
         let client = make_client(0);
         let headers = client.part_headers("opaque-cid", 0, 0, "/path");
         assert!(headers.iter().all(|(k, _)| k != "Content-ID-Numeric"));
+    }
+
+    #[test]
+    fn cleartext_session_requires_explicit_opt_in() {
+        let client = make_client(0);
+        assert!(!client.cleartext_session());
+        assert!(client.with_cleartext_session(true).cleartext_session());
     }
 
     #[test]
@@ -430,7 +489,15 @@ mod tests {
             TEST_CHUNK,
         )
         .unwrap();
+        assert!(client.user_agent_headers().is_empty());
+        let client = client.with_user_agent("Kit/107.1".into());
+        let agent_header = ("User-Agent".into(), "Kit/107.1".into());
+        assert_eq!(
+            client.user_agent_headers(),
+            std::slice::from_ref(&agent_header)
+        );
         let headers = client.auth_headers();
+        assert!(headers.contains(&agent_header));
         assert!(headers.iter().any(|(k, _)| k == "X-OV-Connection-ID"));
         assert!(headers.iter().any(|(k, _)| k == "Authorization-Token"));
         assert!(headers.iter().any(|(k, _)| k == "Authorization"));
@@ -497,6 +564,75 @@ mod tests {
         let (numeric, string) = parse_generate_response(&body).unwrap();
         assert_eq!(numeric, 7);
         assert_eq!(string, "abc-not-numeric");
+    }
+
+    #[tokio::test]
+    async fn product_identity_covers_lft_setup_and_transfer_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0 && request.len() + count <= 8192);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = r#"{"content_id":"42"}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let client = LftClient::new(
+            endpoint,
+            0,
+            "connection".into(),
+            None,
+            None,
+            None,
+            None,
+            TEST_CHUNK,
+        )
+        .unwrap()
+        .with_user_agent("Kit/107.1 ovstorage-plugin-nucleus/fixture".into());
+        let info = client.generate_upload("/big.bin").await.unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.starts_with("POST /content/ "));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("user-agent: kit/107.1 ovstorage-plugin-nucleus/fixture\r\n")
+        );
+        for headers in [
+            client.auth_headers(),
+            info.headers,
+            client.part_headers("42", 42, 0, "/big.bin"),
+        ] {
+            assert_eq!(
+                headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+                    .count(),
+                1
+            );
+            assert!(headers.iter().any(|(key, value)| key == "User-Agent"
+                && value == "Kit/107.1 ovstorage-plugin-nucleus/fixture"));
+        }
     }
 
     #[tokio::test]

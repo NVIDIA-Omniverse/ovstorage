@@ -33,6 +33,14 @@ PY_MODULE_REL = "ovstorage-core/ovstorage-python/src/lib.rs"
 OPENAPI_REL = "ovstorage-remote/ovstorage-rest/spec/openapi.yaml"
 PUBLIC_DOCS_REL = "docs/public"
 
+# The C source drop's header names the release it was cut from in three
+# `OVSTORAGE_VERSION_*` macros. A bump restamps them with the Cargo version, so
+# the header-drift gate in the cc-test stays green across automated releases.
+C_HEADER_REL = "ovstorage-c-source/include/ovstorage.h"
+_C_HEADER_VERSION_RE = re.compile(
+    r"^(#define OVSTORAGE_VERSION_(MAJOR|MINOR|PATCH) )(\d+)$", re.M
+)
+
 # The Rust release version lives in `[workspace.package]`, and every
 # intra-workspace dependency pin must name that same numeric version. Python
 # prerelease suffixes stay on the wheel/module surfaces because Cargo versions
@@ -362,6 +370,24 @@ def stamp_openapi_version(text: str, version: str) -> str:
     return stamped
 
 
+def parse_c_header_version(text: str) -> str:
+    parts = {match.group(2): match.group(3) for match in _C_HEADER_VERSION_RE.finditer(text)}
+    if set(parts) != {"MAJOR", "MINOR", "PATCH"}:
+        raise TaskError(f"missing OVSTORAGE_VERSION_* macros in {C_HEADER_REL}")
+    return f"{parts['MAJOR']}.{parts['MINOR']}.{parts['PATCH']}"
+
+
+def stamp_c_header_version(text: str, version: str) -> str:
+    major, minor, patch = cargo_version_for(version).split(".")
+    values = {"MAJOR": major, "MINOR": minor, "PATCH": patch}
+    stamped, count = _C_HEADER_VERSION_RE.subn(
+        lambda match: f"{match.group(1)}{values[match.group(2)]}", text
+    )
+    if count != 3:
+        raise TaskError(f"missing OVSTORAGE_VERSION_* macros in {C_HEADER_REL}")
+    return stamped
+
+
 def cargo_version_for(python_version: str) -> str:
     """Return the numeric Cargo spelling of a Python release version."""
     parsed = PyVersion.parse(python_version)
@@ -650,6 +676,7 @@ def bump_release_version(kind: str) -> None:
     module_stamped = stamp_py_module_version(module_original, nxt)
 
     openapi = root / OPENAPI_REL
+    header = root / C_HEADER_REL
     changes = _cargo_version_changes(root, nxt)
     changes.update(_public_crate_requirement_changes(root, nxt))
     changes.update(
@@ -658,6 +685,9 @@ def bump_release_version(kind: str) -> None:
             module: module_stamped,
             openapi: stamp_openapi_version(
                 openapi.read_text(encoding="utf-8"), nxt
+            ),
+            header: stamp_c_header_version(
+                header.read_text(encoding="utf-8"), nxt
             ),
         }
     )

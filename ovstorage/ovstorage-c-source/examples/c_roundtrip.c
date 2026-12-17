@@ -15,6 +15,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+
+/* The C source's Win32 removals: they outlive a scanner's brief hold on a
+ * file this example just wrote, and report the errno the library would. */
+#include "../src/win32_file_primitives.h"
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -96,6 +100,11 @@ static wchar_t *example_wide_path(const char *path)
     return wide;
 }
 
+/* How long the example's cleanup waits for another process (a scanner that
+ * did not share delete) to let go of a file before reporting the removal as
+ * failed. The deadline is the caller's to choose; the primitives take it. */
+#define EXAMPLE_HELD_FILE_WAIT_NS UINT64_C(5000000000)
+
 static int example_remove_file(const char *path)
 {
     wchar_t *wide;
@@ -105,30 +114,36 @@ static int example_remove_file(const char *path)
     if (wide == NULL) {
         return -1;
     }
-    if (DeleteFileW(wide) != 0) {
+    if (ovc_win32_delete_file(wide,
+                              ovc_win32_transient_deadline_after(
+                                  EXAMPLE_HELD_FILE_WAIT_NS))) {
         free(wide);
         return 0;
     }
     error = GetLastError();
     free(wide);
-    errno = error == ERROR_FILE_NOT_FOUND ? ENOENT : EIO;
+    errno = ovc_win32_errno_for(error);
     return -1;
 }
 
 static int example_remove_directory(const char *path)
 {
     wchar_t *wide;
+    DWORD error;
 
     wide = example_wide_path(path);
     if (wide == NULL) {
         return -1;
     }
-    if (RemoveDirectoryW(wide) != 0) {
+    if (ovc_win32_remove_directory(wide,
+                                   ovc_win32_transient_deadline_after(
+                                       EXAMPLE_HELD_FILE_WAIT_NS))) {
         free(wide);
         return 0;
     }
+    error = GetLastError();
     free(wide);
-    errno = EIO;
+    errno = ovc_win32_errno_for(error);
     return -1;
 }
 
@@ -217,20 +232,23 @@ typedef struct Completion {
     ExampleCondition changed;
     int done;
     int had_error;
-    OvStorage_Status status;
-    OvStorage_Info *info;
-    OvStorage_Bytes bytes;
-    OvStorage_List *list;
+    ovstorage_status_t status;
+    ovstorage_info_t *info;
+    ovstorage_bytes_t bytes;
+    /* Streamed listing: entries are borrowed for one fire each, so the
+     * count and the first address are what survive the stream. */
+    size_t listed;
+    char first_listed[512];
     char error_message[512];
 } Completion;
 
 static void completion_clear_outputs(Completion *completion)
 {
-    ovstorage_info_destroy(completion->info);
+    ovstorage_destroy_info(completion->info);
     completion->info = NULL;
-    ovstorage_bytes_destroy(&completion->bytes);
-    ovstorage_list_destroy(completion->list);
-    completion->list = NULL;
+    ovstorage_destroy_bytes(&completion->bytes);
+    completion->listed = 0;
+    completion->first_listed[0] = '\0';
 }
 
 static int completion_init(Completion *completion)
@@ -260,13 +278,13 @@ static void completion_prepare(Completion *completion)
     completion_clear_outputs(completion);
     completion->done = 0;
     completion->had_error = 0;
-    completion->status = OvStorage_Status_Internal;
+    completion->status = OVSTORAGE_STATUS_INTERNAL;
     completion->error_message[0] = '\0';
     (void)example_mutex_unlock(&completion->mutex);
 }
 
 static void completion_copy_error(Completion *completion,
-                                  const OvStorage_Error *error)
+                                  const ovstorage_error_t *error)
 {
     completion->had_error = error != NULL;
     if (error != NULL && error->message != NULL) {
@@ -286,9 +304,9 @@ static void completion_signal(Completion *completion)
     (void)example_mutex_unlock(&completion->mutex);
 }
 
-static void on_info(OvStorage_Status status,
-                    OvStorage_Info *info,
-                    const OvStorage_Error *error,
+static void on_info(ovstorage_status_t status,
+                    ovstorage_info_t *info,
+                    const ovstorage_error_t *error,
                     void *user_data)
 {
     Completion *completion = (Completion *)user_data;
@@ -300,10 +318,10 @@ static void on_info(OvStorage_Status status,
     completion_signal(completion);
 }
 
-static void on_read(OvStorage_Status status,
-                    OvStorage_Bytes bytes,
-                    OvStorage_Info *info,
-                    const OvStorage_Error *error,
+static void on_read(ovstorage_status_t status,
+                    ovstorage_bytes_t bytes,
+                    ovstorage_info_t *info,
+                    const ovstorage_error_t *error,
                     void *user_data)
 {
     Completion *completion = (Completion *)user_data;
@@ -316,16 +334,30 @@ static void on_read(OvStorage_Status status,
     completion_signal(completion);
 }
 
-static void on_list(OvStorage_Status status,
-                    OvStorage_List *list,
-                    const OvStorage_Error *error,
-                    void *user_data)
+/* One fire per listed entry, then the terminal fire. The entry is borrowed:
+ * anything kept past the callback is copied here. */
+static void on_list_entry(const ovstorage_info_t *entry,
+                          const ovstorage_error_t *error,
+                          bool done,
+                          void *user_data)
 {
     Completion *completion = (Completion *)user_data;
 
+    if (!done) {
+        (void)example_mutex_lock(&completion->mutex);
+        if (completion->listed == 0 && entry != NULL &&
+            entry->address != NULL) {
+            snprintf(completion->first_listed,
+                     sizeof(completion->first_listed),
+                     "%s",
+                     entry->address);
+        }
+        ++completion->listed;
+        (void)example_mutex_unlock(&completion->mutex);
+        return;
+    }
     (void)example_mutex_lock(&completion->mutex);
-    completion->status = status;
-    completion->list = list;
+    completion->status = error == NULL ? OVSTORAGE_STATUS_OK : error->code;
     completion_copy_error(completion, error);
     completion_signal(completion);
 }
@@ -342,7 +374,7 @@ static void completion_wait(Completion *completion)
 static int completion_succeeded(const char *operation,
                                 const Completion *completion)
 {
-    if (completion->status == OvStorage_Status_Ok &&
+    if (completion->status == OVSTORAGE_STATUS_OK &&
         !completion->had_error) {
         return 1;
     }
@@ -364,10 +396,10 @@ static void completion_destroy(Completion *completion)
 }
 
 static int status_succeeded(const char *operation,
-                            OvStorage_Status status,
-                            const OvStorage_Error *error)
+                            ovstorage_status_t status,
+                            const ovstorage_error_t *error)
 {
-    if (status == OvStorage_Status_Ok) {
+    if (status == OVSTORAGE_STATUS_OK) {
         return 1;
     }
 
@@ -390,17 +422,17 @@ int main(void)
     char root_address[3 * OVC_TEMP_DIR_PATH_MAX + 64];
     char object_address[3 * OVC_TEMP_DIR_PATH_MAX + 128];
     char native_object[512];
-    OvStorage_Registry *registry = NULL;
-    OvStorage_Stack *stack = NULL;
-    OvStorage_ConnectionRequest *request = NULL;
-    OvStorage_ConfigValue *root_value = NULL;
-    OvStorage_LayerHandle *layer = NULL;
-    OvStorage_Error error = {0};
-    OvStorage_StackBuildOptions build_options = {0};
-    OvStorage_WriteOptions write_options = {0};
-    OvStorage_StatOptions stat_options = {0};
-    OvStorage_ReadOptions read_options = {0};
-    OvStorage_ListOptions list_options = {0};
+    ovstorage_registry_t *registry = NULL;
+    ovstorage_stack_t *stack = NULL;
+    ovstorage_connection_request_t *request = NULL;
+    ovstorage_config_value_t *root_value = NULL;
+    ovstorage_layer_handle_t *layer = NULL;
+    ovstorage_error_t error = {0};
+    ovstorage_stack_build_options_t build_options = {0};
+    ovstorage_write_options_t write_options = {0};
+    ovstorage_stat_options_t stat_options = {0};
+    ovstorage_read_options_t read_options = {0};
+    ovstorage_list_options_t list_options = {0};
     Completion completion;
     const char *listed_address;
     char *directory = NULL;
@@ -492,8 +524,8 @@ int main(void)
     }
     completion_initialized = 1;
 
-    registry = ovstorage_registry_create();
-    stack = ovstorage_stack_create();
+    registry = ovstorage_create_registry();
+    stack = ovstorage_create_stack();
     if (registry == NULL || stack == NULL) {
         fprintf(stderr, "failed to create the registry or Stack builder\n");
         goto cleanup;
@@ -501,25 +533,25 @@ int main(void)
 
     if (!status_succeeded(
             "stack_add_layer",
-            ovstorage_stack_add_layer(
+            ovstorage_add_layer_to_stack(
                 stack, registry, "files", "file", &error),
             &error)) {
         goto cleanup;
     }
     if (!status_succeeded(
             "stack_set_root",
-            ovstorage_stack_set_root(stack, "files", &error),
+            ovstorage_set_stack_root(stack, "files", &error),
             &error)) {
         goto cleanup;
     }
 
-    request = ovstorage_connection_request_create("file");
-    root_value = ovstorage_config_value_create_string(root_address);
+    request = ovstorage_create_connection_request("file");
+    root_value = ovstorage_create_config_value_from_string(root_address);
     if (request == NULL || root_value == NULL) {
         fprintf(stderr, "failed to create the file connection config\n");
         goto cleanup;
     }
-    if (!ovstorage_connection_request_add_config(request, "root", root_value)) {
+    if (!ovstorage_add_config_to_connection_request(request, "root", root_value)) {
         fprintf(stderr, "failed to add the file connection root config\n");
         goto cleanup;
     }
@@ -527,17 +559,17 @@ int main(void)
 
     if (!status_succeeded(
             "stack_add_connection",
-            ovstorage_stack_add_connection(stack, "files", &request, &error),
+            ovstorage_add_connection_to_stack(stack, "files", &request, &error),
             &error)) {
         goto cleanup;
     }
     /* The call NULLs the slot exactly when it takes the builder, so this is
      * correct whether or not it did. */
-    ovstorage_connection_request_destroy(request);
+    ovstorage_destroy_connection_request(request);
 
     if (!status_succeeded(
             "stack_build",
-            ovstorage_stack_build(stack, &build_options, &layer, &error),
+            ovstorage_build_stack_sync(stack, &build_options, &layer, &error),
             &error)) {
         goto cleanup;
     }
@@ -610,18 +642,14 @@ int main(void)
                    root_address,
                    &list_options,
                    NULL,
-                   on_list,
+                   on_list_entry,
                    &completion);
     completion_wait(&completion);
-    listed_address = completion.list == NULL ||
-            completion.list->len == 0
-        ? NULL
-        : completion.list->items[0].address;
+    listed_address = completion.listed == 0 ? NULL : completion.first_listed;
     if (!completion_succeeded("list", &completion)) {
         goto cleanup;
     }
-    if (completion.list == NULL ||
-        completion.list->len != 1 ||
+    if (completion.listed != 1 ||
         listed_address == NULL ||
         strcmp(listed_address, object_address) != 0) {
         fprintf(stderr, "list did not return the round-trip object\n");
@@ -632,12 +660,12 @@ int main(void)
     exit_code = EXIT_SUCCESS;
 
 cleanup:
-    ovstorage_layer_handle_destroy(layer);
-    ovstorage_stack_destroy(stack);
-    ovstorage_connection_request_destroy(request);
-    ovstorage_config_value_destroy(root_value);
-    ovstorage_registry_destroy(registry);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_layer_handle(layer);
+    ovstorage_destroy_stack(stack);
+    ovstorage_destroy_connection_request(request);
+    ovstorage_destroy_config_value(root_value);
+    ovstorage_destroy_registry(registry);
+    ovstorage_clear_error(&error);
     if (completion_initialized) {
         completion_destroy(&completion);
     }

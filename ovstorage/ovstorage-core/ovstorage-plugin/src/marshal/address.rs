@@ -178,6 +178,9 @@ pub unsafe fn address_root_entry_from_ffi(
         let address = object_address_from_ffi(address_ffi);
         let capabilities = capabilities::capabilities_from_ffi(capabilities_ffi);
         Ok(AddressRoot {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            case_insensitive: false,
             address: address?,
             display_name: None,
             backend_kind: String::new(),

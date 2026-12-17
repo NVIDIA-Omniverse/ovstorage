@@ -7,15 +7,17 @@
 //! against the `TestLayer` surface. The protocol-slot half of the
 //! capability contract needs host wrappers and lives in `ovstorage`'s test suite.
 
+use futures::StreamExt as _;
 use std::collections::HashMap;
 
 use ovstorage_plugin::{
     AccessOps, BackendFactory as _, Body, ConfigValue, CopyOptions, CopyRequest,
     CreateDirectoryOptions, CreateDirectoryRequest, DeleteDirectoryOptions, DeleteDirectoryRequest,
-    DeleteOptions, DeleteRequest, ErrorCode, LayerHandle, ListOptions, ListRequest,
-    ListVersionsOptions, ListVersionsRequest, ReadOptions, ReadRequest, ReadResult, RenameOptions,
-    RenameRequest, Request, StatOptions, StatRequest, UpdateMetadataOptions, UpdateMetadataRequest,
-    Url, WatchDirectoryOptions, WatchDirectoryRequest, WriteOptions, WriteRequest, address,
+    DeleteOptions, DeleteRequest, ErrorCode, ErrorContext, Extensions, IfDestExists, LayerHandle,
+    ListOptions, ListRequest, ListVersionsOptions, ListVersionsRequest, ReadOptions, ReadRequest,
+    ReadResult, RenameOptions, RenameRequest, Request, StatOptions, StatRequest,
+    UpdateMetadataOptions, UpdateMetadataRequest, Url, WatchDirectoryOptions,
+    WatchDirectoryRequest, WriteOptions, WriteRequest, address,
 };
 use ovstorage_plugin_test::{
     CAPABILITY_GATE_SCENARIOS, ConformanceReport, Recorder, ScenarioRegistry, ScenarioRunner,
@@ -146,8 +148,8 @@ async fn runner_drives_type_mismatch_scenarios() {
     // list-on-file-type-mismatch.
     recorder.clear();
     write_object(&layer, "listed.txt", b"bytes").await;
-    let err = layer
-        .list(
+    let err = match layer
+        .list_stream(
             Request::new(ListRequest {
                 prefix: address_of("listed.txt"),
                 options: ListOptions::default(),
@@ -155,7 +157,13 @@ async fn runner_drives_type_mismatch_scenarios() {
             None,
         )
         .await
-        .expect_err("list on a file must be a type mismatch");
+    {
+        Err(err) => err,
+        Ok(mut stream) => match stream.next().await {
+            Some(Err(err)) => err,
+            other => panic!("list on a file must be a type mismatch, got {other:?}"),
+        },
+    };
     assert!(err.message().contains("not a directory"), "{err}");
     report.push(runner.verify_with_failure(
         "list-on-file-type-mismatch",
@@ -306,9 +314,9 @@ async fn delete_directory_refuses_and_never_orphans_child_directories() {
             .expect("bottom-up delete_directory succeeds");
     }
 
-    // No orphaned entry: a later delete at the child's key must be a
-    // plain NotFound, not a directory type mismatch.
-    let err = layer
+    // No orphaned entry: a later delete at the child's key is the plain
+    // missing-target success, not a directory type mismatch.
+    layer
         .delete(
             Request::new(DeleteRequest {
                 address: address_of("parent/child"),
@@ -317,8 +325,7 @@ async fn delete_directory_refuses_and_never_orphans_child_directories() {
             None,
         )
         .await
-        .expect_err("nothing exists at the deleted child's key");
-    assert_eq!(err.code(), ErrorCode::NotFound, "{err}");
+        .expect("nothing exists at the deleted child's key, so the delete is a no-op success");
 }
 
 /// `write-no-overwrite-existing`: the
@@ -355,6 +362,229 @@ async fn runner_drives_no_overwrite_scenario() {
     ));
     assert!(report.ok(), "{}", report.render_human());
     assert_eq!(report.passed(), 1);
+}
+
+/// `read-if-match-stale`: a stale caller precondition is refused with
+/// `PreconditionFailed` before any bytes are returned.
+#[tokio::test]
+async fn runner_drives_read_if_match_stale_scenario() {
+    let (layer, recorder) = layer_with_knobs(&[]).await;
+    let registry = ScenarioRegistry::with_defaults();
+    let runner = ScenarioRunner::new(&registry);
+    let mut report = ConformanceReport::new();
+
+    recorder.clear();
+    write_object(&layer, "guarded.txt", b"first").await;
+    let err = layer
+        .read(
+            Request::new(ReadRequest {
+                address: address_of("guarded.txt"),
+                options: ReadOptions {
+                    if_match: Some("stale".into()),
+                    ..ReadOptions::default()
+                },
+            }),
+            None,
+        )
+        .await
+        .expect_err("a stale if_match must refuse the read");
+    report.push(runner.verify_with_failure(
+        "read-if-match-stale",
+        recorder.snapshot(),
+        Some(("read".into(), err.code())),
+    ));
+    assert!(report.ok(), "{}", report.render_human());
+    assert_eq!(report.passed(), 1);
+}
+
+/// `write-if-match-stale`: a write whose `IfDestExists::MatchEtag` names
+/// an etag the existing object does not have is refused with
+/// `PreconditionFailed` carrying the object's current etag as
+/// `ErrorContext::Identity`, and commits nothing.
+#[tokio::test]
+async fn runner_drives_write_if_match_stale_scenario() {
+    let (layer, recorder) =
+        layer_with_knobs(&[("test_caps", ConfigValue::String("full".into()))]).await;
+    let registry = ScenarioRegistry::with_defaults();
+    let runner = ScenarioRunner::new(&registry);
+    let mut report = ConformanceReport::new();
+
+    recorder.clear();
+    let seeded = layer
+        .write(
+            Request::new(WriteRequest {
+                address: address_of("guarded.txt"),
+                body: Body::Bytes(b"first".to_vec()),
+                options: WriteOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect("seed write");
+    let seeded_etag = seeded.info.etag.expect("the seeded object has an etag");
+    let stale_etag = format!("{seeded_etag}-stale");
+    let err = layer
+        .write(
+            Request::new(WriteRequest {
+                address: address_of("guarded.txt"),
+                body: Body::Bytes(b"second".to_vec()),
+                options: WriteOptions {
+                    if_dest: IfDestExists::MatchEtag(stale_etag),
+                    ..WriteOptions::default()
+                },
+            }),
+            None,
+        )
+        .await
+        .expect_err("a stale IfDestExists::MatchEtag must refuse the write");
+    report.push(runner.verify_with_failure(
+        "write-if-match-stale",
+        recorder.snapshot(),
+        Some(("write".into(), err.code())),
+    ));
+    assert_eq!(
+        err.context(),
+        Some(&ErrorContext::Identity {
+            new_etag: Some(seeded_etag.clone()),
+        }),
+        "the refusal names the etag the target holds: {err}"
+    );
+
+    // Nothing was committed: the seeded bytes and etag are what a read sees.
+    let read = layer
+        .read(
+            Request::new(ReadRequest {
+                address: address_of("guarded.txt"),
+                options: ReadOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect("the seeded object survives the refused write");
+    let ReadResult::Bytes { bytes, info } = read else {
+        panic!("test backend read returns Bytes");
+    };
+    assert_eq!(bytes, b"first", "a refused write must commit no bytes");
+    assert_eq!(info.etag.as_deref(), Some(seeded_etag.as_str()));
+
+    assert!(report.ok(), "{}", report.render_human());
+    assert_eq!(report.passed(), 1);
+}
+
+/// `delete-missing-is-ok`: deleting a target that does not exist answers
+/// `Ok(())`, unguarded and with `if_match` alike, and leaves nothing
+/// behind. The default capability set advertises `supports_if_match_delete`,
+/// so both legs are driven.
+#[tokio::test]
+async fn runner_drives_delete_missing_is_ok_scenario() {
+    let (layer, recorder) = layer_with_knobs(&[]).await;
+    let registry = ScenarioRegistry::with_defaults();
+    let runner = ScenarioRunner::new(&registry);
+    let mut report = ConformanceReport::new();
+    let advertised = layer
+        .root_info_for(&address_of("never-written.txt"), &Extensions::new(), None)
+        .await
+        .expect("the test root is announced")
+        .capabilities;
+    assert!(advertised.supports_delete);
+    assert!(
+        advertised.supports_if_match_delete,
+        "the guarded leg is driven only where the bit is advertised"
+    );
+
+    recorder.clear();
+    layer
+        .delete(
+            Request::new(DeleteRequest {
+                address: address_of("never-written.txt"),
+                options: DeleteOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect("an unguarded delete of a missing target is Ok(())");
+    layer
+        .delete(
+            Request::new(DeleteRequest {
+                address: address_of("never-written.txt"),
+                options: DeleteOptions {
+                    if_match: Some("any-etag".into()),
+                },
+            }),
+            None,
+        )
+        .await
+        .expect("a delete with if_match of a missing target is Ok(())");
+    report.push(runner.verify_with_failure("delete-missing-is-ok", recorder.snapshot(), None));
+
+    // The post-condition `Ok(())` promises: nothing is at the address.
+    let err = layer
+        .stat(
+            Request::new(StatRequest {
+                address: address_of("never-written.txt"),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect_err("a no-op delete creates nothing");
+    assert_eq!(err.code(), ErrorCode::NotFound, "{err}");
+
+    assert!(report.ok(), "{}", report.render_human());
+    assert_eq!(report.passed(), 1);
+}
+
+/// The guarded delete still evaluates its precondition against a target
+/// that exists: the missing-target success is not a blanket pass for
+/// `if_match`. A stale etag refuses with `PreconditionFailed` and the
+/// object's current etag, and the object survives.
+#[tokio::test]
+async fn delete_if_match_stale_on_an_existing_object_still_refuses() {
+    let (layer, _recorder) = layer_with_knobs(&[]).await;
+    write_object(&layer, "kept.txt", b"bytes").await;
+    let current = layer
+        .stat(
+            Request::new(StatRequest {
+                address: address_of("kept.txt"),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect("stat the seeded object")
+        .etag
+        .expect("the seeded object has an etag");
+
+    let err = layer
+        .delete(
+            Request::new(DeleteRequest {
+                address: address_of("kept.txt"),
+                options: DeleteOptions {
+                    if_match: Some(format!("{current}-stale")),
+                },
+            }),
+            None,
+        )
+        .await
+        .expect_err("a stale if_match on an existing object must refuse the delete");
+    assert_eq!(err.code(), ErrorCode::PreconditionFailed, "{err}");
+    assert_eq!(
+        err.context(),
+        Some(&ErrorContext::Identity {
+            new_etag: Some(current),
+        }),
+        "{err}"
+    );
+    layer
+        .stat(
+            Request::new(StatRequest {
+                address: address_of("kept.txt"),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect("the object survives the refused delete");
 }
 
 /// The data-safety scenarios: `copy(src, src)` round-trips the

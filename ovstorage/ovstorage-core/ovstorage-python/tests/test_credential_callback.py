@@ -17,6 +17,10 @@ import asyncio
 import gc
 import itertools
 import pathlib
+import re
+import signal
+import sys
+import threading
 import weakref
 
 import pytest
@@ -118,6 +122,57 @@ async def test_callback_governs_bringup(style: str) -> None:
     assert calls == [("test", "alice")]
     await stack.write(root + "obj", b"payload")
     assert (await stack.read_bytes(root + "obj"))[0] == b"payload"
+
+
+async def test_sync_callback_runs_on_a_runtime_thread() -> None:
+    """A synchronous wrapper inside the callback must see that it may not block."""
+    observed: list[tuple[bool, str]] = []
+
+    def fetch(backend_id: str, principal_id: str) -> dict[str, object]:
+        observed.append((ovstorage.is_runtime_thread(), threading.current_thread().name))
+        return _cred(GOOD)
+
+    assert not ovstorage.is_runtime_thread()
+    await _build_gated(
+        _root(),
+        connection_config={"test_require_token": GOOD},
+        credential_callback=fetch,
+        credential_callback_name="portal",
+    )
+    assert observed, "the credential callback never ran"
+    assert all(marked for marked, _thread in observed), observed
+    assert not ovstorage.is_runtime_thread()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no per-thread signal mask")
+async def test_sync_callback_runs_with_the_host_signal_mask() -> None:
+    """Python code on a native thread can be interrupted and terminated.
+
+    Native threads block SIGINT and SIGTERM so that a process-directed signal
+    reaches the interpreter's main thread. A callback runs with the mask the
+    importing thread had for them, which in this suite leaves both unblocked,
+    because a child process inherits the mask of the thread that spawns it:
+    a token helper started from a callback must still stop on
+    ``terminate()`` and on Ctrl-C.
+    """
+    assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & {signal.SIGINT, signal.SIGTERM}
+    observed: list[tuple[bool, set[signal.Signals]]] = []
+
+    def fetch(backend_id: str, principal_id: str) -> dict[str, object]:
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        observed.append((ovstorage.is_runtime_thread(), set(mask)))
+        return _cred(GOOD)
+
+    await _build_gated(
+        _root(),
+        connection_config={"test_require_token": GOOD},
+        credential_callback=fetch,
+        credential_callback_name="portal",
+    )
+    assert observed, "the credential callback never ran"
+    for on_runtime_thread, blocked in observed:
+        assert on_runtime_thread
+        assert not blocked & {signal.SIGINT, signal.SIGTERM}, blocked
 
 
 # --- (b) without credentials the gate proves itself --------------------------
@@ -224,6 +279,166 @@ async def test_refresh_credentials_rotates_via_callback() -> None:
     assert (await stack.read_bytes(root + "obj"))[0] == b"payload"
     # The refresh re-ran the chain and reused the build-time principal.
     assert calls == [("test", "alice"), ("test", "alice")]
+
+
+async def test_refresh_credentials_without_callback_raises_auth_required() -> None:
+    # The callback is the Python chain's only provider; without it a refresh
+    # has nothing to resolve.
+    stack = await _build_gated(_root())
+    with pytest.raises(ovstorage.AuthRequiredError, match="no credential providers"):
+        await asyncio.wait_for(stack.refresh_credentials("test"), timeout=5)
+
+
+@pytest.mark.parametrize("method", ["set_credential", "refresh_credentials"])
+async def test_runtime_added_connection_is_outside_credential_fanout(method: str) -> None:
+    declared_root, runtime_root = _root(), _root()
+
+    def fetch(backend_id: str, principal_id: str) -> dict[str, object]:
+        return _cred(GOOD)
+
+    stack = await asyncio.wait_for(
+        _build_gated(
+            declared_root,
+            connection_config={"test_require_token": GOOD},
+            credentials={"token": BAD.encode()},
+            credential_callback=fetch,
+            credential_callback_name="portal",
+            principal_id="alice",
+        ),
+        timeout=5,
+    )
+    request = make_test_connection_request(runtime_root, test_require_token=GOOD)
+    request.add_credential("token", ovstorage.SecretValue.bytes(BAD.encode()))
+    runtime = await asyncio.wait_for(stack.add_connection("test", request), timeout=5)
+    for root in (declared_root, runtime_root):
+        await asyncio.wait_for(stack.write(root + "obj", b"payload"), timeout=5)
+        with pytest.raises(ovstorage.AuthRequiredError):
+            await asyncio.wait_for(stack.read_bytes(root + "obj", max_bytes=64), timeout=5)
+
+    if method == "set_credential":
+        await asyncio.wait_for(stack.set_credential("test", "alice", _cred(GOOD)), timeout=5)
+    else:
+        await asyncio.wait_for(stack.refresh_credentials("test"), timeout=5)
+
+    # The same kind's declared connection receives the credential; the runtime one does not.
+    data, _info = await asyncio.wait_for(
+        stack.read_bytes(declared_root + "obj", max_bytes=64), timeout=5
+    )
+    assert data == b"payload"
+    with pytest.raises(ovstorage.AuthRequiredError):
+        await asyncio.wait_for(
+            stack.read_bytes(runtime_root + "obj", max_bytes=64), timeout=5
+        )
+
+    await asyncio.wait_for(
+        stack.update_connection_credentials(
+            "test", runtime.id, {"token": ovstorage.SecretValue.bytes(GOOD.encode())}
+        ),
+        timeout=5,
+    )
+    data, _info = await asyncio.wait_for(
+        stack.read_bytes(runtime_root + "obj", max_bytes=64), timeout=5
+    )
+    assert data == b"payload"
+
+
+@pytest.mark.parametrize("method", ["set_credential", "refresh_credentials"])
+async def test_removed_declared_connection_fails_one_rotation(method: str) -> None:
+    kept_root, removed_root = _root(), _root()
+
+    def fetch(backend_id: str, principal_id: str) -> dict[str, object]:
+        return _cred(GOOD)
+
+    def declared(root: str) -> ovstorage.ConnectionRequest:
+        request = make_test_connection_request(root, test_require_token=GOOD)
+        request.add_credential("token", ovstorage.SecretValue.bytes(BAD.encode()))
+        return request
+
+    stack = await asyncio.wait_for(
+        ovstorage.Stack(
+            root="routes",
+            allow_test_plugins=True,
+            credential_callback=fetch,
+            credential_callback_name="portal",
+            principal_id="alice",
+        )
+        .with_registry(_registry())
+        .router(ovstorage.router.Router("routes", ["test"]))
+        .backend(ovstorage.plugin.PluginBackend("test", "test"))
+        .connection("test", declared(kept_root))
+        .connection("test", declared(removed_root))
+        .build(),
+        timeout=5,
+    )
+    [removed] = [
+        row for row in await stack.list_connections() if removed_root in row.addresses
+    ]
+    await asyncio.wait_for(stack.remove_connection("test", removed.id), timeout=5)
+    await asyncio.wait_for(stack.write(kept_root + "obj", b"payload"), timeout=5)
+
+    async def rotate() -> None:
+        if method == "set_credential":
+            await stack.set_credential("test", "alice", _cred(GOOD))
+        else:
+            await stack.refresh_credentials("test")
+
+    # The first rotation still reaches the surviving connection, then reports
+    # the removed one and drops its record.
+    with pytest.raises(ovstorage.NotFoundError, match=re.escape(removed.id)) as error:
+        await asyncio.wait_for(rotate(), timeout=5)
+    # The README quotes this hint and says it does not apply here.
+    assert "declare and add it again explicitly" in str(error.value)
+    data, _info = await asyncio.wait_for(
+        stack.read_bytes(kept_root + "obj", max_bytes=64), timeout=5
+    )
+    assert data == b"payload"
+
+    await asyncio.wait_for(rotate(), timeout=5)
+
+
+@pytest.mark.parametrize("method", ["set_credential", "refresh_credentials"])
+async def test_fanout_selects_by_plugin_kind_not_instance_name(method: str) -> None:
+    root = _root()
+
+    def fetch(backend_id: str, principal_id: str) -> dict[str, object]:
+        return _cred(GOOD)
+
+    request = make_test_connection_request(root, test_require_token=GOOD)
+    request.add_credential("token", ovstorage.SecretValue.bytes(BAD.encode()))
+    # Instance "tenant" of plugin kind "test".
+    stack = await asyncio.wait_for(
+        ovstorage.Stack(
+            root="routes",
+            allow_test_plugins=True,
+            credential_callback=fetch,
+            credential_callback_name="portal",
+            principal_id="alice",
+        )
+        .with_registry(_registry())
+        .router(ovstorage.router.Router("routes", ["tenant"]))
+        .backend(ovstorage.plugin.PluginBackend("test", "tenant"))
+        .connection("tenant", request)
+        .build(),
+        timeout=5,
+    )
+    await asyncio.wait_for(stack.write(root + "obj", b"payload"), timeout=5)
+
+    async def rotate(backend_id: str) -> None:
+        if method == "set_credential":
+            await stack.set_credential(backend_id, "alice", _cred(GOOD))
+        else:
+            await stack.refresh_credentials(backend_id)
+
+    with pytest.raises(ovstorage.NotFoundError, match="no declared connection has backend kind"):
+        await asyncio.wait_for(rotate("tenant"), timeout=5)
+    with pytest.raises(ovstorage.AuthRequiredError):
+        await asyncio.wait_for(stack.read_bytes(root + "obj", max_bytes=64), timeout=5)
+
+    await asyncio.wait_for(rotate("test"), timeout=5)
+    data, _info = await asyncio.wait_for(
+        stack.read_bytes(root + "obj", max_bytes=64), timeout=5
+    )
+    assert data == b"payload"
 
 
 # --- (f) exported handles observe in-place credential swaps ------------------

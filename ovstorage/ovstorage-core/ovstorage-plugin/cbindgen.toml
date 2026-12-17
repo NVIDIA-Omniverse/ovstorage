@@ -43,9 +43,16 @@ header = """/* SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & A
 # aggregate functional cast in C++ — a compound literal is not standard
 # C++). Keep the bit values in lock-step with the Rust definitions.
 # TOML literal string: the C line continuations must stay literal.
+# build.rs and tools/ovtasks/_headers.py tag only LayerHandle's generated
+# definition to match its forward typedef without changing other C type names.
 after_includes = '''
+/* The push slot borrows its owner before LayerHandle's full definition. */
+typedef struct OvStoragePlugin_LayerHandle OvStoragePlugin_LayerHandle;
+
 /** Well-known extension keys shared by hosts and auth Layer plugins. */
 #define OVSTORAGE_EXT_AUTH_CREDENTIAL "org.omniverse.ovstorage/auth-credential@1"
+#define OVSTORAGE_EXT_TRACE_PARENT "org.omniverse.ovstorage/traceparent@1"
+#define OVSTORAGE_EXT_TRACE_STATE "org.omniverse.ovstorage/tracestate@1"
 #define OVSTORAGE_EXT_PRINCIPAL_ID "org.omniverse.ovstorage/principal@1"
 #define OVSTORAGE_EXT_PRINCIPAL_DISPLAY_NAME "org.omniverse.ovstorage/principal-display-name@1"
 
@@ -54,6 +61,23 @@ after_includes = '''
 #define OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_TCP 0u
 #define OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_UDS 1u
 #define OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_NAMED_PIPE 2u
+
+/**
+ * Metadata field masks for stat and list options and capability declarations.
+ * Keep these values in lock-step with InfoFields in ovstorage-layer/src/types.rs.
+ * SYSTEM_METADATA includes CONTENT_TYPE.
+ */
+#define OvStoragePlugin_InfoFields_SIZE_BITS 0x1u
+#define OvStoragePlugin_InfoFields_MTIME_BITS 0x2u
+#define OvStoragePlugin_InfoFields_ETAG_BITS 0x4u
+#define OvStoragePlugin_InfoFields_VERSION_BITS 0x8u
+#define OvStoragePlugin_InfoFields_CONTENT_TYPE_BITS 0x10u
+#define OvStoragePlugin_InfoFields_PERMISSIONS_BITS 0x20u
+#define OvStoragePlugin_InfoFields_USER_METADATA_BITS 0x40u
+#define OvStoragePlugin_InfoFields_SYSTEM_METADATA_BITS 0x90u
+#define OvStoragePlugin_InfoFields_CHECKSUMS_BITS 0x100u
+#define OvStoragePlugin_InfoFields_MODIFIED_BY_BITS 0x200u
+#define OvStoragePlugin_InfoFields_ALL_BITS 0x3ffu
 
 /**
  * `OvStoragePlugin_EffectivePermissions` bit values, mirroring the Rust
@@ -129,11 +153,70 @@ include = [
     # Plugin authors typing `ovstorage_plugin_init_v1` need the host
     # callback parameter even though no emitted declaration reaches it.
     "HostCallbacks",
+    # Tracer wire fields use bytes; publish their named tag values explicitly.
+    "SpanKindV1",
+    "SpanStatusV1",
+    "SpanAttributeKindV1",
+    # The nullable slot spells its signature inline; retain its named typedef too.
+    "HostAuthRefreshTryLockFn",
+    # Metrics descriptors carry the kind as `uint32_t`; publish the named
+    # discriminants so C/C++ hosts can interpret `register_instrument`.
+    "InstrumentKindV1",
+    # Service entries carry `tls` and `source` as `uint32_t` so a host never
+    # reads an unknown value as an enum; publish the named discriminants.
+    "TransportSecurity",
+    "ServiceSource",
     "PluginVTableV1",
     "PluginInitResultV1",
     # Object-operation completion callbacks are erased to `void *result`, so
     # cbindgen cannot discover this concrete current result payload itself.
     "BackendItemInfo",
+    # Keep these after the vtables so existing dependencies retain their order.
+    "LayerWatchDirectoryPushFn",
+    "ChangeSink",
+    # `token_rotated` carries the reason as `uint32_t`, and the
+    # `current_access_token` slot spells its signature inline.
+    "TokenChangeReasonV1",
+    "LayerCurrentAccessTokenFn",
+    "LayerByteCacheFailureFn",
+    "LayerRootInfoForCachedFn",
+    # Fields a plugin writes and the host reads carry these discriminants as
+    # `uint32_t` (`uint8_t` for the `V1` object enums), so a host never reads
+    # an unknown value as an enum; publish the named discriminants.
+    "ObjectKindV1",
+    "EtagStrengthV1",
+    "ConfigLayer",
+    "ConnectionSourceTag",
+    "ConfigValueTag",
+    "EnumSourceTag",
+    "ConfigFieldKindTag",
+    "LayerType",
+    "MtimeFormat",
+    "RedirectCredential",
+    "RedirectBodySourceTag",
+    "ReadResultTag",
+    "WriteStepTag",
+    "ErrorCode",
+    "ErrorContextKindV1",
+    "PartialStageV1",
+    "StageOutcomeV1",
+    "RollbackEffectV1",
+    "ChangeKind",
+    "VersionListOrder",
+    "BackendChangeEventTag",
+    "BackendAddressRootsChangeTag",
+    "StreamStep",
+    "AuthReasonTag",
+    "ConnectionAuthStateTag",
+    "AuthEventTag",
+    "AddressVisibility",
+    "RangeReadStrategy",
+    "AliasSourceTag",
+    "AliasStateTag",
+    "RouteSourceTag",
+    "RootInfoChangeTag",
+    "ConnectionChangeTag",
+    "SecretValueTag",
 ]
 
 # An item present in `[export.rename]` is emitted with the listed C

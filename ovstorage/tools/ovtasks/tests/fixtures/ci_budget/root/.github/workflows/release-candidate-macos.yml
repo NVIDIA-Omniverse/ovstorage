@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The timeout-minutes of release-candidate-macos.yml's jobs, for the ci_budget tests.
+jobs:
+  candidate:
+    timeout-minutes: 45
+  candidate-test-macos:
+    timeout-minutes: 120
+  candidate-c-source-macos:
+    timeout-minutes: 90
+  candidate-test-python-macos:
+    timeout-minutes: 90
+  record:
+    timeout-minutes: 45

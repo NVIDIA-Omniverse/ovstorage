@@ -97,6 +97,14 @@ mod portable_tests {
             ErrorCode::DirectoryNotEmpty
         );
     }
+
+    #[test]
+    fn maps_unclassified_io_errors_as_transient() {
+        assert_eq!(
+            map_io(io::Error::other("unclassified I/O failure")).code(),
+            ErrorCode::Transient
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

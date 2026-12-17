@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Explicit exports for this source revision, not a stable C++ ABI.
+
+# Private core/bootstrap entry point in builds with the ovstorage bridge.
+?^ovstorage_usd_resolver_openusd_entry$
+
+# host.hpp: exported stack handoff in builds with the ovstorage bridge.
+?^ovstorage::usd_resolver::createStorageForSharedStack\(
+
+# openusd_context.hpp: native embedding and default-context consumers.
+^ovstorage::usd_resolver::setDefaultResolverStorage\(
+^ovstorage::usd_resolver::getDefaultResolverStorage\(
+^ovstorage::usd_resolver::getDefaultResolverStorageScope\(
+^ovstorage::usd_resolver::setDefaultSearchPath\(
+^ovstorage::usd_resolver::getDefaultSearchPath(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::setDefaultWriteMessage\(
+^ovstorage::usd_resolver::clearDefaultWriteMessage\(
+^ovstorage::usd_resolver::ScopedWriteMessage::ScopedWriteMessage\(
+^ovstorage::usd_resolver::ScopedWriteMessage::~ScopedWriteMessage\(
+# The plugin creates and queries this context across the library boundary.
+^typeinfo for ovstorage::usd_resolver::OpenUsdResolverContext$
+^typeinfo name for ovstorage::usd_resolver::OpenUsdResolverContext$
+
+# src/openusd/writable_asset.hpp: existing smoke-test consumers only.
+^ovstorage::usd_resolver::OvstorageWritableAsset::Open\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::~OvstorageWritableAsset\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::Close\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::Write\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::SetSimulateCloseFailureForTests\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::SetSimulateWriteFailureForTests\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::SetSimulateReadbackAllocationFailureForTests\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::MissingTargetCreateOnlyRefusal(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::OvstorageWritableAsset::MissingTargetCreateOnlyUnconfirmed(\[abi:cxx11\])?\(
+?^vtable for ovstorage::usd_resolver::OvstorageWritableAsset$
+?^typeinfo for ovstorage::usd_resolver::OvstorageWritableAsset$
+?^typeinfo name for ovstorage::usd_resolver::OvstorageWritableAsset$
+
+# openusd_host.hpp: the chained primary type's downstream choice, by TfType
+# and by registered type name, and the address-roots notice.
+^ovstorage::usd_resolver::setPrimaryDownstreamResolver\(
+^ovstorage::usd_resolver::refreshAddressRoots\(
+^ovstorage::usd_resolver::resolveForExistenceCheck\(
+^ovstorage::usd_resolver::ExpectedMissScope::ExpectedMissScope\(\)$
+^ovstorage::usd_resolver::ExpectedMissScope::~ExpectedMissScope\(\)$
+
+# openusd_host.hpp: the chained primary type's network-share setting.
+^ovstorage::usd_resolver::setPrimaryNetworkShareAccess\(
+
+# openusd_host.hpp: the chained primary type's local-form routing (#392).
+^ovstorage::usd_resolver::setPrimaryLocalFormRouting\(

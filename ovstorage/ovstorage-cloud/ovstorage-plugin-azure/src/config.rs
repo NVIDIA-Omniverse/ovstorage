@@ -8,11 +8,15 @@
 //! re-exporting validation helpers from the factory module.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use ovstorage_plugin::{
     ConfigField, ConfigFieldKind, ConfigValue, ConnectionRequest, CredentialField,
     CredentialMethod, Error, ErrorCode, LayerConfig, Result, SecretBundle, Url, address,
+    content_cache::{self, ContentCache},
 };
+
+use crate::backend::AZURE_HNS_KIND_PROBE_DEADLINE;
 
 pub(crate) const BACKEND_KIND: &str = "azure";
 pub(crate) const DEFAULT_ENDPOINT_SUFFIX: &str = "core.windows.net";
@@ -26,6 +30,8 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
     "change_feed_enabled",
     "change_feed_segment_lag_seconds",
     "change_feed_poll_interval_seconds",
+    content_cache::URL_KEY,
+    content_cache::TLS_VERIFY_KEY,
 ];
 pub(crate) const DEFAULT_CHANGE_FEED_SEGMENT_LAG_SECONDS: u64 = 60;
 pub(crate) const DEFAULT_CHANGE_FEED_POLL_INTERVAL_SECONDS: u64 = 15;
@@ -219,6 +225,7 @@ fn raw_authority(raw: &str) -> &str {
 /// fields stay `pub(crate)` to keep the runtime surface narrow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AzureConnectionConfig {
+    pub(crate) product_token: Option<String>,
     pub(crate) account: String,
     pub(crate) container: String,
     pub(crate) endpoint_suffix: String,
@@ -236,14 +243,25 @@ pub struct AzureConnectionConfig {
     pub(crate) change_feed_enabled: bool,
     pub(crate) change_feed_segment_lag_seconds: u64,
     pub(crate) change_feed_poll_interval_seconds: u64,
+    pub(crate) content_cache: Option<ContentCache>,
     pub(crate) test_change_feed_endpoint: Option<AzureEndpoint>,
     /// Test-only override for the data-path base URL (e.g.
     /// `http://127.0.0.1:NNNN`). When set, `blob_url_base()` /
     /// `dfs_url_base()` skip the natural `https://<account>.blob.<suffix>`
     /// construction and route at the override instead, so integration
-    /// tests in `tests/precondition.rs` can point the backend at a
+    /// tests in `tests/blob/precondition.rs` can point the backend at a
     /// capture-style fake server without needing TLS.
     pub(crate) test_endpoint_override: Option<AzureEndpoint>,
+    /// How long `read`'s advisory HNS kind preflight waits for an answer.
+    /// [`AZURE_HNS_KIND_PROBE_DEADLINE`] outside tests; a loopback test
+    /// whose subject is not that deadline raises it through
+    /// `__test_hns_kind_probe_deadline_ms`, so an instrumented build's
+    /// latency cannot turn an answered preflight into an unanswered one.
+    pub(crate) hns_kind_probe_deadline: Duration,
+    /// Connect budget for the content-cache proxy hop:
+    /// [`content_cache::CONNECT_TIMEOUT`] unless a test with a loopback cache
+    /// raises it through [`content_cache::TEST_CONNECT_TIMEOUT_KEY`].
+    pub(crate) content_cache_connect_timeout: Duration,
     pub(crate) address_root: Url,
 }
 
@@ -296,6 +314,9 @@ impl AzureConnectionConfig {
             "change_feed_poll_interval_seconds",
             DEFAULT_CHANGE_FEED_POLL_INTERVAL_SECONDS,
         )?;
+        let content_cache = ContentCache::from_config(&request.config)?;
+        let content_cache_connect_timeout =
+            content_cache::connect_timeout_from_config(&request.config, content_cache.as_ref())?;
         let test_change_feed_endpoint = optional_test_endpoint(
             &request.config,
             &request.credentials,
@@ -303,9 +324,12 @@ impl AzureConnectionConfig {
         )?;
         let test_endpoint_override =
             optional_test_data_endpoint(&request.config, &request.credentials, "__test_endpoint")?;
+        let hns_kind_probe_deadline =
+            test_hns_kind_probe_deadline(&request.config, test_endpoint_override.is_some())?;
         let address_root = azure_address_root(&account, &container)?;
 
         Ok(Self {
+            product_token: ovstorage_plugin::product_identity::product_token(&request.config),
             account,
             container,
             endpoint_suffix,
@@ -315,8 +339,11 @@ impl AzureConnectionConfig {
             change_feed_enabled,
             change_feed_segment_lag_seconds,
             change_feed_poll_interval_seconds,
+            content_cache,
             test_change_feed_endpoint,
             test_endpoint_override,
+            hns_kind_probe_deadline,
+            content_cache_connect_timeout,
             address_root,
         })
     }
@@ -346,6 +373,7 @@ impl AzureConnectionConfig {
         validate_container_name(container)?;
         validate_endpoint_suffix(endpoint_suffix)?;
         Ok(Self {
+            product_token: None,
             account: account.to_string(),
             container: container.to_string(),
             endpoint_suffix: endpoint_suffix.to_string(),
@@ -355,8 +383,11 @@ impl AzureConnectionConfig {
             change_feed_enabled: false,
             change_feed_segment_lag_seconds: DEFAULT_CHANGE_FEED_SEGMENT_LAG_SECONDS,
             change_feed_poll_interval_seconds: DEFAULT_CHANGE_FEED_POLL_INTERVAL_SECONDS,
+            content_cache: None,
             test_change_feed_endpoint: None,
             test_endpoint_override: test_endpoint,
+            hns_kind_probe_deadline: AZURE_HNS_KIND_PROBE_DEADLINE,
+            content_cache_connect_timeout: content_cache::CONNECT_TIMEOUT,
             address_root: azure_address_root(account, container)?,
         })
     }
@@ -630,7 +661,7 @@ fn extract_version_id(addr: &Url) -> Option<String> {
 }
 
 pub(crate) fn azure_config_schema() -> Vec<ConfigField> {
-    vec![
+    let mut fields = vec![
         text_field("account", "Account", true, Some("examplestorage"), false),
         text_field("container", "Container", true, Some("assets"), false),
         ConfigField {
@@ -712,7 +743,9 @@ pub(crate) fn azure_config_schema() -> Vec<ConfigField> {
             "Polling interval for Blob Change Feed discovery",
             Some("15"),
         ),
-    ]
+    ];
+    fields.extend(content_cache::config_fields());
+    fields
 }
 
 pub(crate) fn azure_credential_methods() -> Vec<CredentialMethod> {
@@ -836,8 +869,11 @@ pub(crate) fn reject_unknown_config_keys(config: &HashMap<String, ConfigValue>) 
         .keys()
         .filter(|key| {
             !CONFIG_KEYS.contains(&key.as_str())
+                && !ovstorage_plugin::product_identity::is_product_identity_key(key)
                 && key.as_str() != "__test_change_feed_endpoint"
                 && key.as_str() != "__test_endpoint"
+                && key.as_str() != "__test_hns_kind_probe_deadline_ms"
+                && key.as_str() != content_cache::TEST_CONNECT_TIMEOUT_KEY
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1012,6 +1048,33 @@ fn optional_test_data_endpoint(
         ));
     };
     require_loopback_endpoint(value, key)
+}
+
+/// The `__test_hns_kind_probe_deadline_ms` hook: the HNS kind preflight's
+/// deadline for a test whose data path is a loopback `__test_endpoint`.
+/// Refused without that endpoint, so no configuration that reaches a real
+/// service can change the deadline.
+fn test_hns_kind_probe_deadline(
+    config: &HashMap<String, ConfigValue>,
+    loopback_data_path: bool,
+) -> Result<Duration> {
+    const KEY: &str = "__test_hns_kind_probe_deadline_ms";
+    if !config.contains_key(KEY) {
+        return Ok(AZURE_HNS_KIND_PROBE_DEADLINE);
+    }
+    if !loopback_data_path {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Azure config field '{KEY}' is only supported with a loopback __test_endpoint"),
+        ));
+    }
+    match optional_u64(config, KEY, 0)? {
+        0 => Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Azure config field '{KEY}' must be positive"),
+        )),
+        millis => Ok(Duration::from_millis(millis)),
+    }
 }
 
 /// The loopback-only `__test_endpoint` hook read off a LAYER table, for the
@@ -1464,6 +1527,74 @@ mod tests {
     }
 
     #[test]
+    fn hns_kind_probe_deadline_is_the_product_value_unless_a_loopback_test_sets_it() {
+        assert_eq!(
+            config_with(&[]).hns_kind_probe_deadline,
+            AZURE_HNS_KIND_PROBE_DEADLINE
+        );
+        let loopback = (
+            "__test_endpoint",
+            ConfigValue::String("http://127.0.0.1:9999".into()),
+        );
+        let raised = config_with(&[
+            loopback.clone(),
+            (
+                "__test_hns_kind_probe_deadline_ms",
+                ConfigValue::Int(60_000),
+            ),
+        ]);
+        assert_eq!(raised.hns_kind_probe_deadline, Duration::from_secs(60));
+
+        let without_loopback = AzureConnectionConfig::from_request(&request_with(&[(
+            "__test_hns_kind_probe_deadline_ms",
+            ConfigValue::Int(60_000),
+        )]))
+        .unwrap_err();
+        assert_eq!(without_loopback.code(), ErrorCode::InvalidArgument);
+        let zero = AzureConnectionConfig::from_request(&request_with(&[
+            loopback,
+            ("__test_hns_kind_probe_deadline_ms", ConfigValue::Int(0)),
+        ]))
+        .unwrap_err();
+        assert_eq!(zero.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn content_cache_connect_timeout_is_the_product_budget_unless_a_loopback_test_raises_it() {
+        let cache = (
+            content_cache::URL_KEY,
+            ConfigValue::String("http://127.0.0.1:3128".into()),
+        );
+        assert_eq!(
+            config_with(std::slice::from_ref(&cache)).content_cache_connect_timeout,
+            content_cache::CONNECT_TIMEOUT
+        );
+        let raised = config_with(&[
+            cache,
+            (
+                content_cache::TEST_CONNECT_TIMEOUT_KEY,
+                ConfigValue::Int(60_000),
+            ),
+        ]);
+        assert_eq!(
+            raised.content_cache_connect_timeout,
+            Duration::from_secs(60)
+        );
+        let remote = AzureConnectionConfig::from_request(&request_with(&[
+            (
+                content_cache::URL_KEY,
+                ConfigValue::String("http://cache.example.com:3128".into()),
+            ),
+            (
+                content_cache::TEST_CONNECT_TIMEOUT_KEY,
+                ConfigValue::Int(60_000),
+            ),
+        ]))
+        .unwrap_err();
+        assert_eq!(remote.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
     fn test_endpoint_override_still_wins_over_blob_endpoint() {
         let config = config_with(&[
             (
@@ -1876,5 +2007,34 @@ mod tests {
                 err.message()
             );
         }
+    }
+
+    #[test]
+    fn content_cache_keys_are_parsed_and_published() {
+        let config = config_with(&[(
+            content_cache::URL_KEY,
+            ConfigValue::String("https://cache.example.test:8443".into()),
+        )]);
+        let cache = config.content_cache.expect("content cache is configured");
+        assert_eq!(cache.proxy.as_str(), "https://cache.example.test:8443/");
+        assert!(cache.tls_verify, "TLS verification defaults to enabled");
+
+        let config = config_with(&[
+            (
+                content_cache::URL_KEY,
+                ConfigValue::String("http://cache.example.test".into()),
+            ),
+            (content_cache::TLS_VERIFY_KEY, ConfigValue::Bool(false)),
+        ]);
+        assert!(!config.content_cache.unwrap().tls_verify);
+
+        let keys = azure_config_schema()
+            .into_iter()
+            .map(|field| field.key)
+            .collect::<Vec<_>>();
+        assert!(keys.contains(&content_cache::URL_KEY.to_string()));
+        assert!(keys.contains(&content_cache::TLS_VERIFY_KEY.to_string()));
+        assert!(CONFIG_KEYS.contains(&content_cache::URL_KEY));
+        assert!(CONFIG_KEYS.contains(&content_cache::TLS_VERIFY_KEY));
     }
 }

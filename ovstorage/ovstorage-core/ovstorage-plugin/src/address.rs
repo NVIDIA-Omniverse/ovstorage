@@ -9,7 +9,34 @@
 
 use url::Url;
 
-use crate::{Error, ErrorCode, Result};
+use crate::{Error, ErrorCode, Result, RootInfo};
+
+#[doc(hidden)]
+pub use ovstorage_layer::{clean_url_parser_input, resolve_rfc3986_reference};
+pub use ovstorage_layer::{
+    keeps_escape, keeps_reserved_escapes, node_address, try_canonicalize, try_canonicalize_parsed,
+};
+
+/// Path comparison semantics for a root's canonical encoded addresses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaseRule {
+    /// Compare the path byte-for-byte.
+    Exact,
+    /// Ignore ASCII case in the path; Unicode case variants remain distinct.
+    AsciiFold,
+}
+
+impl CaseRule {
+    /// Select the comparison rule advertised by the root.
+    #[must_use]
+    pub fn for_root(root: &RootInfo) -> Self {
+        if root.case_insensitive {
+            Self::AsciiFold
+        } else {
+            Self::Exact
+        }
+    }
+}
 
 /// The WHATWG special schemes, re-exported so the authorization matcher and
 /// the address layer share one definition of the set.
@@ -29,45 +56,113 @@ pub use ovstorage_layer::encode_canonical_path;
 /// for `url::ParseError → InvalidArgument`. Output is RFC 3986 canonical:
 /// scheme lowercased, default ports stripped, dot-segments resolved, and all
 /// components percent-encoded by `Url::parse`; host lowercased and the
-/// empty-authority path normalized by [`ovstorage_layer::canonicalize`].
+/// empty-authority path normalized by [`ovstorage_layer::try_canonicalize_parsed`].
 ///
 /// `Url::parse` only lowercases the host for special schemes (http/https/…),
 /// so the host-case and empty-authority-path (`omniverse://host` →
 /// `omniverse://host/`) normalizations for ovstorage's non-special schemes come
-/// from [`ovstorage_layer::canonicalize`] — the single source of truth for both
-/// rules, the same canonicalization a [`Stack`](ovstorage_layer::Stack)
-/// re-applies to every address-bearing request at its entry, so the contract
-/// holds for callers that drive the `Stack` API directly.
+/// from [`ovstorage_layer::try_canonicalize_parsed`] — the single source of truth for
+/// both rules, the same canonicalization a [`Stack`](ovstorage_layer::Stack)
+/// re-applies to every address-bearing request at its entry. A `Url` this
+/// function returns re-enters `Stack` unchanged. One built with `Url::parse` has
+/// already had the parser's own dot-segment pass, which keeps no record of the
+/// spelling (`s3://b/a/b%2Fc/../d` is already `s3://b/a/d`), so build addresses
+/// from strings with this function.
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::InvalidArgument`] — the string is not a valid RFC 3986 URL,
-///   or it has no authority (`s3:a/b`). The path state machine never runs for
-///   an authority-less URL, so `canonicalize` cannot normalize one — it would
-///   manufacture a separator and leave a traversal unresolved. Every ovstorage
-///   scheme is written with an authority, so refusing here costs nothing and
-///   keeps the invariant that a parsed address is a canonical address.
+/// - [`ErrorCode::InvalidArgument`] — the string is not a valid URL, is opaque
+///   (`s3:a/b`), loses a file share's host during parsing or RFC normalization,
+///   or has a path whose dot segments climb above its root once `%2F` is decoded
+///   to a separator (`a/../../b`, `a%2F..%2F..%2Fb`, `file:///C:/../x`). Every
+///   other dot segment normalizes the way a browser resolves it (`a//../b` →
+///   `a/b`, `a%2F..%2Fb` → `b`, and `a/b%2Fc/../d` → `a/b/d`, read from the
+///   raw spelling because the parser spends that `..` on the whole `b%2Fc`).
+///   Malformed host, userinfo and query percent-escapes and reserved host
+///   escapes decoded by special-scheme parsing are also refused.
+///   Hierarchical authority-less URLs such as `broker:/x` remain supported.
+///   Request parsing applies the URL parser's ASCII whitespace cleanup before
+///   authority validation; configuration and returned-address validation keep
+///   their stricter spelling-preservation checks.
 pub fn parse(value: &str) -> Result<Url> {
-    let url = Url::parse(value)
-        .map_err(|error| Error::new(ErrorCode::InvalidArgument, format!("invalid URL: {error}")))?;
-    if url.cannot_be_a_base() {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            // The opaque payload is NOT interpolated. For a cannot-be-a-base
-            // URL everything after the scheme is one opaque string, userinfo
-            // included, and `Error`'s redactor cannot normalize it — it only
-            // recognizes URL-shaped tokens. A policy loader forwards this
-            // message, so `s3:reader:hunter2@h/x` would print the credential
-            // into a startup error and the log. The scheme is the part that
-            // helps and the part that is safe.
-            format!(
-                "address must have an authority; scheme '{}' was parsed as \
-                 authority-less",
-                url.scheme()
-            ),
-        ));
+    ovstorage_layer::parse_address(value)
+}
+
+/// A parsed address read from configuration.
+///
+/// Configuration values name stable address spaces.  Unlike request addresses,
+/// they cannot carry a query or fragment: a fragment is discarded by address
+/// canonicalization and a query changes matching semantics.  [`ConfigAddress::scope`]
+/// additionally enforces the rules for values that select a caller address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigAddress(Url);
+
+impl ConfigAddress {
+    /// Parse a configuration address and reject components that configuration
+    /// matching cannot preserve.
+    pub fn parse(value: &str) -> Result<Self> {
+        if let Some(component) = refused_config_component(value) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "configuration address must not carry a {}; configuration addresses name \
+                     scheme, authority and path",
+                    component.name()
+                ),
+            ));
+        }
+        if value
+            .bytes()
+            .any(|byte| matches!(byte, b'\t' | b'\n' | b'\r'))
+            || value.starts_with(|c: char| c.is_ascii() && c as u8 <= b' ')
+            || value.ends_with(|c: char| c.is_ascii() && c as u8 <= b' ')
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "configuration address contains whitespace removed by URL parsing",
+            ));
+        }
+        let authority = value.split_once("://").map(|(_, rest)| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .rsplit('@')
+                .next()
+                .unwrap_or_default()
+        });
+        if authority.is_some_and(|authority| authority.contains('\\'))
+            || !ovstorage_layer::parsing_preserves_authority(value)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "configuration address does not resolve to the authority its spelling names",
+            ));
+        }
+        parse(value).map(Self)
     }
-    Ok(ovstorage_layer::canonicalize(url))
+
+    /// Parse a configuration address used to select a caller-visible scope.
+    pub fn scope(value: &str) -> Result<Self> {
+        let address = Self::parse(value)?;
+        if config_prefix_carries_credentials(address.as_url()) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "configuration scope must not carry credentials; scope matching reads scheme, \
+                 authority and path, not userinfo",
+            ));
+        }
+        Ok(address)
+    }
+
+    #[must_use]
+    pub fn as_url(&self) -> &Url {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_url(self) -> Url {
+        self.0
+    }
 }
 
 /// A URL component that a **configuration** address may not carry.
@@ -389,13 +484,18 @@ pub fn node_rank(url: &Url) -> (usize, bool) {
 }
 
 /// Normalize an **already-parsed** URL into the canonical spelling of the node
-/// it names.
+/// it names, as an infallible total projection.
 ///
-/// [`parse`] is `Url::parse` followed by this, and is what a consumer holding a
-/// string wants. This is for a consumer that already holds a `Url` and must
-/// compare it against something canonical — the authorization matcher, which
-/// works over decoded path components and so needs dot segments and empty
-/// segments resolved before it can compare anything.
+/// Unlike [`parse`], [`try_canonicalize_parsed`], and [`try_canonicalize`],
+/// this helper does not refuse a path whose dot segments climb above its root
+/// (for example, it rewrites `s3://b/a%2F..%2F..%2Fb` to `s3://b/b` instead of
+/// returning `InvalidArgument`).
+/// Entry boundaries validating caller or backend addresses must call [`parse`],
+/// [`try_canonicalize_parsed`], or [`try_canonicalize`]. This function is for
+/// internal comparison sites that already hold a `Url` and need an infallible
+/// canonical projection — such as the authorization matcher, which works over
+/// decoded path components and needs dot segments and empty segments resolved
+/// before comparing scopes.
 ///
 /// Idempotent: the canonical encoding set includes `%`, so a second pass cannot
 /// peel another escape layer, and every other step is a fixed point.
@@ -404,13 +504,13 @@ pub fn canonicalize(url: Url) -> Url {
     ovstorage_layer::canonicalize(url)
 }
 
-/// Resolve dot segments and collapse runs of `/` in an already-decoded path.
+/// Collapse runs of `/` and then resolve dot segments in an already-decoded
+/// native path, the order an operating system applies.
 ///
-/// The same pipeline `canonicalize` applies, exposed for a consumer that has
-/// rewritten a path itself and must normalize the result the same way. The
-/// authorization matcher does exactly that on Windows, where `\` is a
-/// component separator: rewriting it creates dot segments and empty segments
-/// that nothing else would resolve.
+/// For a consumer that has rewritten a canonical path into native separators
+/// itself. The authorization matcher does exactly that on Windows, where `\`
+/// is a component separator: rewriting it creates dot segments and empty
+/// segments that the filesystem resolves this way.
 #[must_use]
 pub fn normalize_decoded_path(decoded: &[u8]) -> Vec<u8> {
     ovstorage_layer::normalize_decoded_path(decoded)
@@ -603,11 +703,20 @@ pub fn same_node(a: &Url, b: &Url) -> bool {
 /// surgery is what stops it from becoming a caveat on the identity predicate.
 #[must_use]
 pub fn relative_suffix<'a>(addr: &'a Url, prefix: &Url) -> Option<&'a str> {
-    if !is_ancestor_or_self(prefix, addr) {
+    relative_suffix_with(addr, prefix, CaseRule::Exact)
+}
+
+/// Like [`relative_suffix`], with a path comparison rule.
+///
+/// The same trailing-slash asymmetry and never-guess-a-suffix rule apply. The
+/// returned slice borrows the address's own spelling, including case and query.
+#[must_use]
+pub fn relative_suffix_with<'a>(addr: &'a Url, prefix: &Url, rule: CaseRule) -> Option<&'a str> {
+    if !is_ancestor_or_self_with(prefix, addr, rule) {
         return None;
     }
     let serialized = addr.as_str();
-    if let Some(suffix) = serialized.strip_prefix(prefix.as_str()) {
+    if let Some(suffix) = strip_head(serialized, prefix.as_str(), rule) {
         return Some(suffix);
     }
     // `prefix` names an ancestor-or-self whose own spelling is not a string
@@ -624,14 +733,14 @@ pub fn relative_suffix<'a>(addr: &'a Url, prefix: &Url) -> Option<&'a str> {
     head.set_query(None);
     head.set_fragment(None);
     head.set_path(prefix.path());
-    if let Some(suffix) = serialized.strip_prefix(head.as_str()) {
+    if let Some(suffix) = strip_head(serialized, head.as_str(), rule) {
         return Some(suffix);
     }
     // `addr` is the other spelling of the prefix's node. Strip the node form,
     // so a modifier tail survives the projection instead of being dropped with
     // the slash.
     head.set_path(ovstorage_layer::node_path(prefix));
-    serialized.strip_prefix(head.as_str())
+    strip_head(serialized, head.as_str(), rule)
 }
 
 /// True when `prefix` names an ancestor of `addr`, or the same node.
@@ -656,15 +765,24 @@ pub fn relative_suffix<'a>(addr: &'a Url, prefix: &Url) -> Option<&'a str> {
 /// around it, and it can only narrow containment.
 #[must_use]
 pub fn is_ancestor_or_self(prefix: &Url, addr: &Url) -> bool {
+    is_ancestor_or_self_with(prefix, addr, CaseRule::Exact)
+}
+
+/// Like [`is_ancestor_or_self`], with a path comparison rule.
+///
+/// Scheme, host, port and query pins retain their exact comparison semantics.
+#[must_use]
+pub fn is_ancestor_or_self_with(prefix: &Url, addr: &Url, rule: CaseRule) -> bool {
     if prefix.scheme() != addr.scheme()
         || prefix.host_str() != addr.host_str()
         || prefix.port() != addr.port()
     {
         return false;
     }
-    if !path_contains(
+    if !path_contains_with(
         ovstorage_layer::node_path(prefix),
         ovstorage_layer::node_path(addr),
+        rule,
     ) {
         return false;
     }
@@ -680,17 +798,43 @@ pub fn is_ancestor_or_self(prefix: &Url, addr: &Url) -> bool {
 /// either equal or followed by a separator. The `ends_with('/')` arm is for the
 /// root, whose node path is `/` and which therefore contains everything under
 /// its authority.
-fn path_contains(prefix: &str, path: &str) -> bool {
-    if prefix == path {
-        return true;
-    }
-    match path.strip_prefix(prefix) {
-        Some(rest) => prefix.ends_with('/') || rest.starts_with('/'),
+fn path_contains_with(prefix: &str, path: &str, rule: CaseRule) -> bool {
+    match strip_head(path, prefix, rule) {
+        Some(rest) => rest.is_empty() || prefix.ends_with('/') || rest.starts_with('/'),
         None => false,
     }
 }
 
-/// Append or replace one query parameter with URL-parser semantics.
+fn strip_head<'a>(serialized: &'a str, head: &str, rule: CaseRule) -> Option<&'a str> {
+    match rule {
+        CaseRule::Exact => serialized.strip_prefix(head),
+        CaseRule::AsciiFold => {
+            if serialized.len() >= head.len()
+                && serialized.is_char_boundary(head.len())
+                && serialized[..head.len()].eq_ignore_ascii_case(head)
+            {
+                serialized.get(head.len()..)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True when the root covers the address under its advertised case rule.
+#[must_use]
+pub fn root_covers(root: &RootInfo, addr: &Url) -> bool {
+    is_ancestor_or_self_with(&root.root, addr, CaseRule::for_root(root))
+}
+
+/// The address's own suffix below the root under its advertised case rule.
+#[must_use]
+pub fn root_relative_suffix<'a>(addr: &'a Url, root: &RootInfo) -> Option<&'a str> {
+    relative_suffix_with(addr, &root.root, CaseRule::for_root(root))
+}
+
+/// Append or replace one query parameter with form encoding, then normalize
+/// the resulting query's escapes.
 ///
 /// # Errors
 ///
@@ -716,6 +860,8 @@ pub fn with_query_pair(url: &Url, key: &str, value: &str) -> Result<Url> {
         }
         q.append_pair(key, value);
     }
+    let query = ovstorage_layer::normalize_query(out.query().expect("a pair was appended"));
+    out.set_query(Some(&query));
     Ok(out)
 }
 
@@ -830,6 +976,24 @@ fn hex_digit(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn config_addresses_refuse_parser_retargeting_and_preserve_object_spelling() {
+        for raw in [
+            "s3://bucket/team/.\t.",
+            " s3://bucket/team",
+            "https:///host/team",
+            "file://server/C:/team",
+        ] {
+            assert!(ConfigAddress::parse(raw).is_err(), "{raw:?}");
+        }
+        let plain = ConfigAddress::scope("s3://bucket/docs").unwrap();
+        let slash = ConfigAddress::scope("s3://bucket/docs/").unwrap();
+        assert_ne!(plain, slash);
+        assert!(same_node(plain.as_url(), slash.as_url()));
+        assert!(ConfigAddress::parse("https://reader:token@host/team").is_ok());
+        assert!(ConfigAddress::scope("https://reader:token@host/team").is_err());
+    }
+
     /// The shared config-address predicate, on the raw string.
     ///
     /// This is a unit test of the predicate alone. Whether each loader calls
@@ -874,6 +1038,22 @@ mod tests {
         let parsed = parse("s3://b/x?v=1#note").unwrap();
         assert_eq!(parsed.fragment(), None);
         assert_eq!(parsed.query(), Some("v=1"));
+    }
+
+    #[test]
+    fn config_address_centralizes_component_and_scope_validation() {
+        let address = ConfigAddress::parse("s3://bucket/team//").unwrap();
+        assert_eq!(address.as_url().as_str(), "s3://bucket/team/");
+        assert!(ConfigAddress::parse("s3://bucket/team?version=1").is_err());
+        assert!(ConfigAddress::parse("s3://bucket/team#note").is_err());
+        assert!(ConfigAddress::scope("s3://reader:secret@bucket/team/").is_err());
+        assert_eq!(
+            ConfigAddress::scope("s3://bucket/team/")
+                .unwrap()
+                .into_url()
+                .as_str(),
+            "s3://bucket/team/"
+        );
     }
 
     /// An alias projection carries the ADDRESS's own trailing slash, whatever
@@ -1195,6 +1375,164 @@ mod tests {
     }
 
     #[test]
+    fn ascii_fold_containment_preserves_suffix_case_and_segment_boundaries() {
+        let prefix = parse("file:///C:/Data/").unwrap();
+        for (raw, suffix) in [
+            ("file:///c:/data/x", "x"),
+            (
+                "file:///c:/data/MiXeD.txt?Version=UP",
+                "MiXeD.txt?Version=UP",
+            ),
+        ] {
+            let addr = parse(raw).unwrap();
+            assert!(is_ancestor_or_self_with(
+                &prefix,
+                &addr,
+                CaseRule::AsciiFold
+            ));
+            assert_eq!(
+                relative_suffix_with(&addr, &prefix, CaseRule::AsciiFold),
+                Some(suffix)
+            );
+            assert!(!is_ancestor_or_self_with(&prefix, &addr, CaseRule::Exact));
+            assert_eq!(relative_suffix_with(&addr, &prefix, CaseRule::Exact), None);
+            assert!(!is_ancestor_or_self(&prefix, &addr));
+            assert_eq!(relative_suffix(&addr, &prefix), None);
+            assert_eq!(addr.as_str(), raw);
+        }
+        let sibling = parse("file:///c:/datax").unwrap();
+        assert!(!is_ancestor_or_self_with(
+            &prefix,
+            &sibling,
+            CaseRule::AsciiFold
+        ));
+        assert_eq!(
+            relative_suffix_with(&sibling, &prefix, CaseRule::AsciiFold),
+            None
+        );
+    }
+
+    #[test]
+    fn ascii_fold_keeps_query_pins_and_authority_exact() {
+        let prefix = parse("s3://bucket/Data/?Version=UP").unwrap();
+        let matching = parse("s3://bucket/data/X?Version=UP").unwrap();
+        assert!(is_ancestor_or_self_with(
+            &prefix,
+            &matching,
+            CaseRule::AsciiFold
+        ));
+        assert_eq!(
+            relative_suffix_with(&matching, &prefix, CaseRule::AsciiFold),
+            Some("X?Version=UP")
+        );
+        for raw in [
+            "s3://bucket/data/X?version=UP",
+            "s3://bucket/data/X?Version=up",
+            "s3://bucket/data/X?Version=UP&extra=1",
+            "s3://bucket/data/X",
+            "other://bucket/data/X?Version=UP",
+            "s3://other/data/X?Version=UP",
+            "s3://bucket:123/data/X?Version=UP",
+        ] {
+            let addr = parse(raw).unwrap();
+            assert!(
+                !is_ancestor_or_self_with(&prefix, &addr, CaseRule::AsciiFold),
+                "{raw}"
+            );
+            assert_eq!(
+                relative_suffix_with(&addr, &prefix, CaseRule::AsciiFold),
+                None,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_fold_does_not_fold_unicode_case_variants() {
+        let prefix = parse("file:///C:/Ä/").unwrap();
+        let addr = parse("file:///c:/ä/X").unwrap();
+        assert!(!is_ancestor_or_self_with(
+            &prefix,
+            &addr,
+            CaseRule::AsciiFold
+        ));
+        assert_eq!(
+            relative_suffix_with(&addr, &prefix, CaseRule::AsciiFold),
+            None
+        );
+        assert_eq!(strip_head("é/x", "a", CaseRule::AsciiFold), None);
+        assert_eq!(strip_head("x", "longer", CaseRule::AsciiFold), None);
+    }
+
+    #[test]
+    fn ascii_fold_suffix_carries_the_addresss_own_trailing_slash() {
+        // The projection matrix's suffix must agree for every combination of
+        // prefix, address and replacement slash, at and below the prefix node.
+        for prefix_slash in ["", "/"] {
+            let exact = parse(&format!("s3://b/p{prefix_slash}")).unwrap();
+            let folded = parse(&format!("s3://b/P{prefix_slash}")).unwrap();
+            for addr_slash in ["", "/"] {
+                for child in ["", "/MiXeD"] {
+                    let addr = parse(&format!("s3://b/p{child}{addr_slash}")).unwrap();
+                    for replacement_slash in ["", "/"] {
+                        let replacement = parse(&format!("s3://c/q{replacement_slash}")).unwrap();
+                        let suffix = relative_suffix_with(&addr, &folded, CaseRule::AsciiFold);
+                        assert_eq!(suffix, relative_suffix(&addr, &exact));
+                        let expected_suffix = if child.is_empty() {
+                            if prefix_slash.is_empty() {
+                                addr_slash
+                            } else {
+                                ""
+                            }
+                            .to_owned()
+                        } else {
+                            format!(
+                                "{}MiXeD{addr_slash}",
+                                if prefix_slash.is_empty() { "/" } else { "" }
+                            )
+                        };
+                        assert_eq!(suffix, Some(expected_suffix.as_str()));
+                        let projected = replace_prefix(&addr, &exact, &replacement).unwrap();
+                        assert_eq!(projected.as_str(), format!("s3://c/q{child}{addr_slash}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_fold_suffix_aligns_userinfo_and_preserves_query_tail() {
+        let prefix = parse("logical://h/Pub/").unwrap();
+        for (raw, expected) in [
+            ("logical://user:PW@h/pub/MiXeD?Pin=UP", "MiXeD?Pin=UP"),
+            ("logical://user:PW@h/pub?Pin=UP", "?Pin=UP"),
+            ("logical://user:PW@h/pub/", ""),
+        ] {
+            let addr = parse(raw).unwrap();
+            assert_eq!(
+                relative_suffix_with(&addr, &prefix, CaseRule::AsciiFold),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn root_helpers_follow_the_advertised_case_rule() {
+        let mut root =
+            ovstorage_layer::scheme_fallback_root("s3", "s3", crate::Capabilities::empty(), None)
+                .unwrap();
+        root.root = parse("file:///C:/Data/").unwrap();
+        let addr = parse("file:///c:/data/MiXeD").unwrap();
+        assert_eq!(CaseRule::for_root(&root), CaseRule::Exact);
+        assert!(!root_covers(&root, &addr));
+        assert_eq!(root_relative_suffix(&addr, &root), None);
+        root.case_insensitive = true;
+        assert_eq!(CaseRule::for_root(&root), CaseRule::AsciiFold);
+        assert!(root_covers(&root, &addr));
+        assert_eq!(root_relative_suffix(&addr, &root), Some("MiXeD"));
+    }
+
+    #[test]
     fn is_ancestor_or_self_directory_form_matches_descendants() {
         let prefix = parse("s3://bucket/dir/").unwrap();
         let child = parse("s3://bucket/dir/sub/file.txt").unwrap();
@@ -1233,9 +1571,9 @@ mod tests {
     #[test]
     fn with_query_pair_appends_to_existing_query() {
         let url = parse("s3://bucket/foo.txt?other=ignored").unwrap();
-        let out = with_query_pair(&url, "versionId", "abc").unwrap();
-        assert!(out.as_str().contains("versionId=abc"));
-        assert!(out.as_str().contains("other=ignored"));
+        let out = with_query_pair(&url, "versionId", "release~1").unwrap();
+        assert_eq!(out.query(), Some("other=ignored&versionId=release~1"));
+        assert_eq!(out, parse(out.as_str()).unwrap());
     }
 
     #[test]
@@ -1309,5 +1647,156 @@ mod join_relative_round_trip {
         let root = parse("s3://bucket/").unwrap();
         let address = join_relative(&root, "dir/sub/x.txt").unwrap();
         assert_eq!(address.as_str(), "s3://bucket/dir/sub/x.txt");
+    }
+
+    #[test]
+    fn parse_normalizes_dot_segments_and_refuses_root_escapes() {
+        for (raw, expected) in [
+            ("s3://b/a//../b", "s3://b/a/b"),
+            ("s3://b/a%2F..%2Fb", "s3://b/b"),
+            (
+                "omniverse://server/root/private//../public/x",
+                "omniverse://server/root/private/public/x",
+            ),
+            (
+                "omniverse://server/root/private%2F..%2Fpublic/x",
+                "omniverse://server/root/public/x",
+            ),
+        ] {
+            assert_eq!(parse(raw).unwrap().as_str(), expected, "{raw}");
+        }
+        for refused in [
+            "s3://b/a/../../b",
+            "s3://b/a%2F..%2F..%2Fb",
+            "s3://%6%32ucket/key",
+            "s3://%6%31/key",
+            "s3://%41lice@bucket/key?revision=%6%32",
+        ] {
+            let error = parse(refused).expect_err(refused);
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{refused}");
+        }
+
+        assert_eq!(
+            parse("omniverse://server//path").unwrap().as_str(),
+            "omniverse://server/path"
+        );
+        assert_eq!(parse("s3://b/a%2Fb").unwrap().as_str(), "s3://b/a/b");
+    }
+
+    #[test]
+    fn shared_address_test_vectors() {
+        use std::collections::HashSet;
+
+        let root: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/addresses.json"))
+                .expect("test-vectors/addresses.json must be valid JSON");
+        assert_eq!(root["schema_version"].as_u64(), Some(1));
+
+        let mut seen_ids = HashSet::new();
+        let mut record_id = |id: &str| {
+            assert!(
+                !id.is_empty() && seen_ids.insert(id.to_owned()),
+                "duplicate or empty vector id: {id:?}"
+            );
+        };
+
+        let resolve_vectors = root["resolve"].as_array().expect("resolve array");
+        assert!(!resolve_vectors.is_empty());
+        for entry in resolve_vectors {
+            let id = entry["id"].as_str().expect("resolve.id");
+            record_id(id);
+            let base_raw = entry["base"].as_str().expect("resolve.base");
+            let reference = entry["reference"].as_str().expect("resolve.reference");
+            if let Some(reason) = entry["refused"].as_str() {
+                assert!(
+                    matches!(reason, "escapes_root" | "contradicts_rfc3986"),
+                    "{id}: unexpected reason {reason:?}"
+                );
+                let error = resolve_rfc3986_reference(base_raw, reference)
+                    .expect_err(&format!("{id}: resolution must be refused"));
+                assert_eq!(error.code(), ErrorCode::InvalidArgument, "{id}");
+                continue;
+            }
+            let expected = entry["resolved"].as_str().expect("resolve.resolved");
+
+            let resolved = resolve_rfc3986_reference(base_raw, reference).unwrap();
+            assert_eq!(resolved, expected, "{id}: RFC 3986 §5.2 resolution");
+            let canonical = parse(&resolved).unwrap();
+            let expected_canonical = entry["canonical"]
+                .as_str()
+                .unwrap_or_else(|| expected.split('#').next().unwrap());
+            assert_eq!(
+                canonical.as_str(),
+                expected_canonical,
+                "{id}: canonical resolved form"
+            );
+        }
+
+        let canonical_vectors = root["canonicalize"].as_array().expect("canonicalize array");
+        assert!(!canonical_vectors.is_empty());
+        for entry in canonical_vectors {
+            let id = entry["id"].as_str().expect("canonicalize.id");
+            record_id(id);
+            let raw = entry["address"].as_str().expect("canonicalize.address");
+            let expected = entry["canonical"].as_str().expect("canonicalize.canonical");
+
+            let canonical =
+                parse(raw).unwrap_or_else(|e| panic!("{id}: parse({raw:?}) failed: {e}"));
+            assert_eq!(canonical.as_str(), expected, "{id}");
+            let idempotent =
+                parse(expected).unwrap_or_else(|e| panic!("{id}: parse({expected:?}) failed: {e}"));
+            assert_eq!(idempotent.as_str(), expected, "{id}: idempotence");
+        }
+
+        let refused_vectors = root["refused"].as_array().expect("refused array");
+        assert!(!refused_vectors.is_empty());
+        for entry in refused_vectors {
+            let id = entry["id"].as_str().expect("refused.id");
+            record_id(id);
+            let raw = entry["address"].as_str().expect("refused.address");
+            let reason = entry["reason"].as_str().expect("refused.reason");
+            assert!(
+                matches!(
+                    reason,
+                    "contradicts_rfc3986" | "escapes_root" | "missing_authority" | "invalid_url"
+                ),
+                "{id}: unexpected reason {reason:?}"
+            );
+
+            let error = parse(raw).expect_err(&format!("{id}: {raw:?} must be refused"));
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{id}: {raw:?}");
+        }
+
+        let file_path_vectors = root["file_paths"].as_array().expect("file_paths array");
+        assert!(!file_path_vectors.is_empty());
+        for entry in file_path_vectors {
+            let id = entry["id"].as_str().expect("file_paths.id");
+            record_id(id);
+            let platform = entry["platform"].as_str().expect("file_paths.platform");
+            let path = entry["path"].as_str().expect("file_paths.path");
+            let expected_url = entry["url"].as_str().expect("file_paths.url");
+
+            let parsed_url =
+                parse(expected_url).unwrap_or_else(|e| panic!("{id}: invalid url: {e}"));
+            assert_eq!(parsed_url.as_str(), expected_url, "{id}: url is canonical");
+
+            let native_matches =
+                (platform == "posix" && cfg!(unix)) || (platform == "windows" && cfg!(windows));
+            if native_matches {
+                let from_path = Url::from_file_path(path)
+                    .unwrap_or_else(|()| panic!("{id}: Url::from_file_path({path:?}) failed"));
+                let canonical = try_canonicalize(from_path)
+                    .unwrap_or_else(|e| panic!("{id}: try_canonicalize failed: {e}"));
+                assert_eq!(canonical.as_str(), expected_url, "{id}: path -> url");
+                let round_tripped = canonical
+                    .to_file_path()
+                    .unwrap_or_else(|()| panic!("{id}: to_file_path({expected_url:?}) failed"));
+                assert_eq!(
+                    round_tripped,
+                    std::path::Path::new(path),
+                    "{id}: url -> path"
+                );
+            }
+        }
     }
 }

@@ -121,19 +121,20 @@ pub fn context_to_ffi(context: &ErrorContext) -> ffi::ErrorContextV1 {
 }
 
 /// Convert a [`PartialStage`] into its FFI counterpart.
-pub fn partial_stage_to_ffi(stage: PartialStage) -> ffi::PartialStageV1 {
-    match stage {
+pub fn partial_stage_to_ffi(stage: PartialStage) -> u32 {
+    let value = match stage {
         PartialStage::ObjectData => ffi::PartialStageV1::ObjectData,
         PartialStage::UserMetadata => ffi::PartialStageV1::UserMetadata,
         PartialStage::SourceRemoval => ffi::PartialStageV1::SourceRemoval,
-    }
+    };
+    value.to_raw()
 }
 
 /// Convert an [`ffi::PartialStageV1`] into its crate-root counterpart.
 /// `None` on `Unspecified`: a zero-initialised struct must not decode as a
 /// real value. See [`ffi::RollbackEffectV1::Unspecified`].
-pub fn partial_stage_from_ffi(stage: ffi::PartialStageV1) -> Option<PartialStage> {
-    match stage {
+pub fn partial_stage_from_ffi(stage: u32) -> Option<PartialStage> {
+    match ffi::PartialStageV1::from_raw(stage)? {
         ffi::PartialStageV1::Unspecified => None,
         ffi::PartialStageV1::ObjectData => Some(PartialStage::ObjectData),
         ffi::PartialStageV1::UserMetadata => Some(PartialStage::UserMetadata),
@@ -142,18 +143,19 @@ pub fn partial_stage_from_ffi(stage: ffi::PartialStageV1) -> Option<PartialStage
 }
 
 /// Convert a [`StageOutcome`] into its FFI counterpart.
-pub fn stage_outcome_to_ffi(outcome: StageOutcome) -> ffi::StageOutcomeV1 {
-    match outcome {
+pub fn stage_outcome_to_ffi(outcome: StageOutcome) -> u32 {
+    let value = match outcome {
         StageOutcome::NotApplied => ffi::StageOutcomeV1::NotApplied,
         StageOutcome::Unknown => ffi::StageOutcomeV1::Unknown,
-    }
+    };
+    value.to_raw()
 }
 
 /// Convert an [`ffi::StageOutcomeV1`] into its crate-root counterpart.
 /// `None` on `Unspecified`: a zero-initialised struct must not decode as a
 /// real value. See [`ffi::RollbackEffectV1::Unspecified`].
-pub fn stage_outcome_from_ffi(outcome: ffi::StageOutcomeV1) -> Option<StageOutcome> {
-    match outcome {
+pub fn stage_outcome_from_ffi(outcome: u32) -> Option<StageOutcome> {
+    match ffi::StageOutcomeV1::from_raw(outcome)? {
         ffi::StageOutcomeV1::Unspecified => None,
         ffi::StageOutcomeV1::NotApplied => Some(StageOutcome::NotApplied),
         ffi::StageOutcomeV1::Unknown => Some(StageOutcome::Unknown),
@@ -161,18 +163,19 @@ pub fn stage_outcome_from_ffi(outcome: ffi::StageOutcomeV1) -> Option<StageOutco
 }
 
 /// Convert a [`RollbackEffect`] into its FFI counterpart.
-pub fn rollback_effect_to_ffi(effect: RollbackEffect) -> ffi::RollbackEffectV1 {
-    match effect {
+pub fn rollback_effect_to_ffi(effect: RollbackEffect) -> u32 {
+    let value = match effect {
         RollbackEffect::RestoresPriorState => ffi::RollbackEffectV1::RestoresPriorState,
         RollbackEffect::DestroysRequestedWork => ffi::RollbackEffectV1::DestroysRequestedWork,
-    }
+    };
+    value.to_raw()
 }
 
 /// Convert an [`ffi::RollbackEffectV1`] into its crate-root counterpart.
 /// `None` on `Unspecified`: a zero-initialised struct must not decode as a
 /// real value. See [`ffi::RollbackEffectV1::Unspecified`].
-pub fn rollback_effect_from_ffi(effect: ffi::RollbackEffectV1) -> Option<RollbackEffect> {
-    match effect {
+pub fn rollback_effect_from_ffi(effect: u32) -> Option<RollbackEffect> {
+    match ffi::RollbackEffectV1::from_raw(effect)? {
         ffi::RollbackEffectV1::Unspecified => None,
         ffi::RollbackEffectV1::RestoresPriorState => Some(RollbackEffect::RestoresPriorState),
         ffi::RollbackEffectV1::DestroysRequestedWork => Some(RollbackEffect::DestroysRequestedWork),
@@ -193,7 +196,7 @@ pub unsafe fn context_from_ffi(value: ffi::ErrorContextV1) -> Result<ErrorContex
         // the wrong half: read kind, `assume_init_read` the payload,
         // then forget `value`.
         let kind = value.kind;
-        let payload = match kind {
+        let payload = match discriminant::<ffi::ErrorContextKindV1>(kind)? {
             ffi::ErrorContextKindV1::Identity => {
                 let inner = value.identity.assume_init_read();
                 std::mem::forget(value);
@@ -256,8 +259,8 @@ pub unsafe fn context_from_ffi(value: ffi::ErrorContextV1) -> Result<ErrorContex
 
 /// Convert a crate-root [`ErrorCode`] into its [`ffi::ErrorCode`]
 /// counterpart.
-pub fn code_to_ffi(code: ErrorCode) -> ffi::ErrorCode {
-    match code {
+pub fn code_to_ffi(code: ErrorCode) -> u32 {
+    let value = match code {
         ErrorCode::NotFound => ffi::ErrorCode::NotFound,
         ErrorCode::AlreadyExists => ffi::ErrorCode::AlreadyExists,
         ErrorCode::PermissionDenied => ffi::ErrorCode::PermissionDenied,
@@ -299,6 +302,7 @@ pub fn code_to_ffi(code: ErrorCode) -> ffi::ErrorCode {
         ErrorCode::ContentChecksumMismatch => ffi::ErrorCode::ContentChecksumMismatch,
         ErrorCode::PluginRejected => ffi::ErrorCode::PluginRejected,
         ErrorCode::PartialCompletion => ffi::ErrorCode::PartialCompletion,
+        ErrorCode::ReadCapExceeded => ffi::ErrorCode::ReadCapExceeded,
         // `ErrorCode` is `#[non_exhaustive]` and lives in another crate, so
         // this arm cannot be dropped. It is a hazard rather than a safety
         // net: a code added without an arm above compiles clean and is
@@ -308,11 +312,22 @@ pub fn code_to_ffi(code: ErrorCode) -> ffi::ErrorCode {
         // `every_known_code_round_trips_through_the_ffi` walks
         // `ErrorCode::KNOWN` and is what actually catches the omission.
         _ => ffi::ErrorCode::Internal,
-    }
+    };
+    value.to_raw()
 }
 
-/// Convert an [`ffi::ErrorCode`] into its crate-root counterpart.
-pub fn code_from_ffi(code: ffi::ErrorCode) -> ErrorCode {
+/// Convert a raw [`ffi::ErrorCode`] discriminant into its crate-root
+/// counterpart. A value no variant carries decodes as
+/// [`ErrorCode::Internal`] with a WARN naming it, so the error and its
+/// message still reach the caller.
+pub fn code_from_ffi(code: u32) -> ErrorCode {
+    let Some(code) = ffi::ErrorCode::from_raw(code) else {
+        tracing::warn!(
+            code,
+            "unknown ErrorCode discriminant on the plugin ABI; decoded as Internal"
+        );
+        return ErrorCode::Internal;
+    };
     match code {
         ffi::ErrorCode::NotFound => ErrorCode::NotFound,
         ffi::ErrorCode::AlreadyExists => ErrorCode::AlreadyExists,
@@ -355,5 +370,6 @@ pub fn code_from_ffi(code: ffi::ErrorCode) -> ErrorCode {
         ffi::ErrorCode::ContentChecksumMismatch => ErrorCode::ContentChecksumMismatch,
         ffi::ErrorCode::PluginRejected => ErrorCode::PluginRejected,
         ffi::ErrorCode::PartialCompletion => ErrorCode::PartialCompletion,
+        ffi::ErrorCode::ReadCapExceeded => ErrorCode::ReadCapExceeded,
     }
 }

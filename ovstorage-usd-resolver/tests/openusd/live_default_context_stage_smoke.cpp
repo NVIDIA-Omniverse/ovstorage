@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Env-var-gated live smoke that proves the
-// `setDefaultResolverRuntime` + `ScopedDefaultContext` ergonomic path
+// `setDefaultResolverStorage` + `ScopedDefaultContext` ergonomic path
 // works against a real HTTP(S)-hosted USD asset. Skipped unless
 // `OVS_USD_RESOLVER_LIVE_HTTP_STAGE_URL` is set (the same env var the
 // live_http_stage smoke uses — one URL exercises both smokes).
 //
 // The point of this smoke, distinct from `live_http_stage`, is that it
 // calls `UsdStage::Open(url)` with **no context argument** — the
-// registered default runtime and the RAII binder do the work. Also
-// verifies that plain `UsdStage::Open` fails closed outside the
-// `ScopedDefaultContext` scope.
+// registered default storage and the RAII binder do the work. Also
+// verifies that plain `UsdStage::Open` fails closed after the binding ends
+// and the process default is cleared.
 
 #include <pxr/pxr.h>
 #include <pxr/base/plug/registry.h>
@@ -20,7 +20,7 @@
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/host_stack_builder.hpp"
 #include "support/stage_acceptance.hpp"
 
@@ -104,9 +104,13 @@ int main(int argc, char** argv)
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
 
-    ::ovstorage::Registry registry;
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> pinnedPlugins;
     std::string buildMessage;
+    auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(buildMessage);
+    if (!registry.valid())
+    {
+        std::cerr << buildMessage << '\n';
+        return EXIT_FAILURE;
+    }
     std::set<std::string> routeRoots{ routePrefix.value() };
     const auto additionalRoots =
         ovstorage::usd_resolver::test_support::environmentList(
@@ -115,8 +119,8 @@ int main(int argc, char** argv)
     auto handle = ovstorage::usd_resolver::test_support::buildHostHttpStack(
         registry, argv[2],
         std::vector<std::string>(routeRoots.begin(), routeRoots.end()),
-        pinnedPlugins, buildMessage);
-    if (handle.get() == nullptr)
+        buildMessage);
+    if (!handle.valid())
     {
         std::cerr << "host http stack build failed: " << buildMessage << '\n';
         return EXIT_FAILURE;
@@ -130,10 +134,10 @@ int main(int argc, char** argv)
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
     resolverOptions.traceSink = trace.sink();
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        std::cerr << "failed to create resolver runtime: " << runtime.status.message << '\n';
+        std::cerr << "failed to create resolver storage: " << storage.status.message << '\n';
         return EXIT_FAILURE;
     }
 
@@ -159,7 +163,7 @@ int main(int argc, char** argv)
         ovstorage::usd_resolver::test_support::environmentList(
             "OVS_USD_RESOLVER_LIVE_HTTP_REQUIRED_PRIMS");
 
-    ovstorage::usd_resolver::setDefaultResolverRuntime(runtime.runtime);
+    ovstorage::usd_resolver::setDefaultResolverStorage(storage.storage);
     int failures = 0;
     {
         ovstorage::usd_resolver::ScopedDefaultContext scoped;
@@ -186,28 +190,28 @@ int main(int argc, char** argv)
         }
     }
 
-    // Outside the RAII scope, the plain-Open path must fail closed. If
-    // it succeeds here, the RAII scope is not what enabled resolution —
-    // there is a residual global binding somewhere.
+    // Clearing the process default after the RAII scope ends leaves no
+    // serving storage. A fresh identifier must fail without reaching storage.
+    ovstorage::usd_resolver::setDefaultResolverStorage(nullptr);
     const auto traceSizeBeforeControl = trace.snapshot().size();
     auto stageOutside = UsdStage::Open(
         withControlFragment(stageUrl), UsdStage::LoadAll);
     if (stageOutside)
     {
-        std::cerr << "FAIL: plain UsdStage::Open succeeded outside the ScopedDefaultContext scope\n";
+        std::cerr << "FAIL: plain UsdStage::Open succeeded after clearing the default\n";
         ++failures;
     }
     else
     {
-        std::cout << "OK: plain UsdStage::Open fails closed after the ScopedDefaultContext scope ends\n";
+        std::cout << "OK: plain UsdStage::Open fails closed after clearing the default\n";
     }
     if (trace.snapshot().size() != traceSizeBeforeControl)
     {
-        std::cerr << "FAIL: unbound control reached the registered runtime\n";
+        std::cerr << "FAIL: unbound control reached the registered storage\n";
         ++failures;
     }
 
-    ovstorage::usd_resolver::setDefaultResolverRuntime(nullptr);
+    ovstorage::usd_resolver::setDefaultResolverStorage(nullptr);
     std::filesystem::remove_all(root);
     if (failures != 0)
     {

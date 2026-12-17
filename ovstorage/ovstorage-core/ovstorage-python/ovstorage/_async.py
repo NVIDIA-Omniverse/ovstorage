@@ -9,6 +9,25 @@ helpers so that callers receive a true coroutine object — compatible with
 else in the asyncio ecosystem that calls ``asyncio.iscoroutine``.
 """
 
+import asyncio
+from typing import Protocol
+
+
+class _ReadReceipt(Protocol):
+    def take(self) -> bytes: ...
+
+    def release(self) -> None: ...
+
+
+async def _read_next(future: asyncio.Future[_ReadReceipt], _owner: object) -> bytes:
+    """Retain the owner and commit the read result when its awaiting task resumes."""
+    try:
+        receipt = await future
+        return receipt.take()
+    finally:
+        if future.done() and not future.cancelled() and future.exception() is None:
+            future.result().release()
+
 
 async def _dispatch(start: object) -> object:
     """Await a deferred native operation.

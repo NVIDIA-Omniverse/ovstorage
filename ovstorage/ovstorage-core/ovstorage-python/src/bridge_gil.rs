@@ -131,6 +131,42 @@ impl Drop for AttachTicket {
     }
 }
 
+/// Attach to the interpreter and run `f`; every admitted attach ends here.
+/// The thread keeps its signal mask: an attach that only converts values
+/// runs ovstorage's code, and a thread ovstorage starts blocks the host's
+/// signals throughout (`ovstorage_layer::host_signals`). Code that calls into
+/// the host's own Python goes through [`call_host_code`].
+fn attach<T>(f: impl FnOnce(Python<'_>) -> T) -> T {
+    Python::with_gil(f)
+}
+
+/// The importing thread's choice for each host signal, captured at module
+/// initialization, before ovstorage starts any thread.
+static HOST_SIGNAL_MASK: std::sync::OnceLock<ovs::host_signals::HostSignalMask> =
+    std::sync::OnceLock::new();
+
+/// Record the importing thread's host-signal mask. Called once, on the thread
+/// that imports the module, which the host owns.
+pub(crate) fn capture_host_signal_mask() {
+    let _ = HOST_SIGNAL_MASK.set(ovs::host_signals::HostSignalMask::of_this_thread());
+}
+
+/// Run `f`, a call into a Python callable the host supplied (a credential
+/// callback, a `LayerBase` override), with the host's own choice for each
+/// host signal, as captured when the module was imported.
+///
+/// The host's code runs as it would on a thread the host starts: a signal the
+/// host leaves unblocked can interrupt it, one the host keeps blocked (for
+/// `sigwait`) stays blocked and pending, and a process the code spawns
+/// inherits that same choice instead of ovstorage's, since a child inherits
+/// the mask of the thread that forks it. The thread's own mask is restored
+/// when `f` returns. Every call of a host-supplied callable from a thread
+/// ovstorage owns goes through here.
+pub(crate) fn call_host_code<T>(f: impl FnOnce() -> T) -> T {
+    let _host_signals = HOST_SIGNAL_MASK.get().map(|mask| mask.apply_for_scope());
+    f()
+}
+
 /// Take a ticket unless the gate refuses.
 ///
 /// `for_dispatch` distinguishes new work from the cleanup of work already
@@ -176,7 +212,7 @@ pub(crate) fn with_bridge_gil_as<T>(
     let Some(_ticket) = admit(admission == Admission::Dispatch) else {
         return Err(finalizing_error());
     };
-    Python::with_gil(f)
+    attach(f)
 }
 
 /// Attach to the interpreter from a Rust-owned thread to run `f`.
@@ -201,7 +237,7 @@ pub(crate) fn with_bridge_gil<T>(
     let Some(_ticket) = admit(true) else {
         return Err(finalizing_error());
     };
-    Python::with_gil(f)
+    attach(f)
 }
 
 /// [`with_bridge_gil`] for closures that speak `PyResult`.
@@ -219,7 +255,7 @@ pub(crate) fn with_bridge_gil_py<T>(f: impl FnOnce(Python<'_>) -> PyResult<T>) -
     let Some(_ticket) = admit(true) else {
         return Err(crate::py_error(finalizing_error()));
     };
-    Python::with_gil(f)
+    attach(f)
 }
 
 /// [`with_bridge_gil`] for callers whose error type is neither `ovs::Error`
@@ -234,7 +270,7 @@ pub(crate) fn attach_for_dispatch<T>(f: impl FnOnce(Python<'_>) -> T) -> Option<
         return None;
     }
     let _ticket = admit(true)?;
-    Some(Python::with_gil(f))
+    Some(attach(f))
 }
 
 /// Attach to retire work that has already started.
@@ -252,7 +288,7 @@ pub(crate) fn with_bridge_gil_cleanup<T>(
     let Some(_ticket) = admit(false) else {
         return Err(finalizing_error());
     };
-    Python::with_gil(f)
+    attach(f)
 }
 
 /// Render a `PyErr` to text from a Rust-owned thread.

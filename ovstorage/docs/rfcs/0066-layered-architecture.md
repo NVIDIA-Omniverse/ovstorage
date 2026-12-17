@@ -1194,7 +1194,6 @@ pub struct Capabilities {
     pub supports_access_check:             bool,
     pub supports_watch_directory:          bool,
     pub watch_directory_kinds:             ChangeKindSet,
-    pub watch_directory_resumable:         bool,
     pub watch_directory_max_lag:           Option<Duration>,
     pub redirect_size_threshold:           Option<u64>,
 }
@@ -1888,7 +1887,7 @@ Retry re-invokes everything below it including the redirect-asking step; this na
 `stack.write("s3://prod/big.bin", Body::Stream(chunks), opts, cancel)`:
 
 1. **`Alias`** / **`CopyRenameFallback`** — pass through.
-2. **`Cache.write`** — pass through; queues invalidation on success.
+2. **`Cache.write`** — arms an RAII invalidation guard before delegating; invalidation runs on success, error, or a dropped future.
 3. **`Retry.write`** — stream-bodied writes can't be replayed once started, so `RetryWrapper` refuses to retry past the first chunk; it passes through.
 4. **`RedirectFollower.write`** — calls `inner.write(...)`.
 5. **`Router`** — forwards to `S3Backend`.
@@ -1900,7 +1899,7 @@ Retry re-invokes everything below it including the redirect-asking step; this na
 11. **`RedirectFollower`** — executes Complete, calls `inner.continue_write(batch_3, results_3)`.
 12. **`S3Backend.continue_write`** — returns `WriteStep::Done(WriteResult { info })`.
 13. **`RedirectFollower`** — returns `Done` up the Stack.
-14. **`Retry / Cache / CopyRenameFallback / Alias`** — see `Ok`, return. `Cache` fires its invalidation hook for the dest URL.
+14. **`Retry / Cache / CopyRenameFallback / Alias`** — see `Ok`, return. `Cache` fires its invalidation hook for the dest URL. The armed guard also invalidates if the call returns an error or its future is dropped mid-await.
 
 `continue_write` is a vtable slot, so it threads through the Stack identically
 to `write`. The multipart state lives in the S3 backend layer, keyed by the
@@ -1954,12 +1953,17 @@ expresses raw-passthrough semantics — the role served by `read_raw`.
 `stack.write("s3://prod/dir/file.bin", body, opts, cancel)`:
 
 1. **`AliasWrapper`** / **`CopyRenameFallbackWrapper`** — pass through.
-2. **`MetadataCacheWrapper.write`** — queues invalidations for `stat("s3://prod/dir/file.bin")`, `list("s3://prod/dir/")`, `list_versions("s3://prod/dir/file.bin")`, `get_latest_version("s3://prod/dir/file.bin")`. Does not fire them yet — only on `Ok`. Passes through.
-3. **`ByteCacheWrapper.write`** — queues byte-cache invalidation for the dest canonical URL in the request policy partition. Passes through.
+2. **`MetadataCacheWrapper.write`** — arms an RAII guard for the destination address before delegating. On drop, the guard invalidates the address's cached `Stat` row and all containing `List` rows, including `list("s3://prod/dir/")`.
+3. **`ByteCacheWrapper.write`** — arms its mutation guard for the dest canonical URL in the request policy partition before delegating.
 4. **`RetryWrapper`** through to the owning backend layer — see the multipart walkthrough.
-5. On `Ok(WriteResult)` returning up the Stack:
+5. Invalidation runs on every exit: `Ok(WriteResult)`, any `Err` (including `PartialCompletion`, `CommitAmbiguous`, or a post-commit `Transient`), and a future dropped mid-await. The original backend error propagates unchanged; an error does not prove that the object is unchanged.
    - `ByteCacheWrapper` invalidates byte-cache rows for the dest canonical URL in the request policy partition. Hits still require an etag, so stale URL-only reuse is impossible; eager invalidation reclaims rows and keeps materialize locality reports conservative.
-   - `MetadataCacheWrapper` invalidates all queued metadata entries. If the metadata cache has a watch subscription on `s3://prod/dir/`, the underlying `watch_directory` will produce a `Created` / `Modified` event soon; the cache refreshes from that event rather than from a cold list.
+   - `MetadataCacheWrapper` drops its armed guard, invalidating the address and containing listings. If the metadata cache has a watch subscription on `s3://prod/dir/`, the underlying `watch_directory` will produce a `Created` / `Modified` event soon; the cache refreshes from that event rather than from a cold list.
+
+Both wrappers disarm the guard when `continue_write` returns
+`Ok(WriteStep::Redirects(_))`: this mid-flight exit leaves the object unchanged
+and preserves the cache. `Ok(WriteStep::Done(_))`, errors, and dropped futures
+still invalidate.
 
 The fan-out pattern (one mutation invalidates entries at multiple keys) is the difference between byte cache and metadata cache. `MetadataCacheWrapper` indexes its entries by parent-prefix so `list(parent)` invalidations are O(1) lookups rather than scans.
 
@@ -2370,7 +2374,7 @@ pub trait Layer: Send + Sync {
 
     async fn stat(&self, req: Request<StatRequest>) -> Result<ObjectInfo>;
     async fn read(&self, req: Request<ReadRequest>) -> Result<ReadResult>;
-    async fn list(&self, req: Request<ListRequest>) -> Result<ListPage>;
+    async fn list_stream(&self, req: Request<ListRequest>) -> Result<ListStream>;
     /* ... full operational surface ... */
 
     async fn add_connection(&self, req: Request<ConnectionRequest>) -> Result<Connection>;
@@ -2786,7 +2790,7 @@ typedef struct OvStorage_Extensions OvStorage_Extensions;
 typedef struct OvStorage_ExtensionKey {
     size_t struct_size;
     const char* namespace_uri;  /* e.g. "org.omniverse.ovstorage" */
-    const char* name;           /* e.g. "trace_context" */
+    const char* name;           /* e.g. "traceparent" */
     uint32_t version;
     void* _reserved[8];
 } OvStorage_ExtensionKey;
@@ -2829,32 +2833,28 @@ impl<T> Request<T> {
     pub fn insert_extension<E: RequestExtension>(&mut self, value: E::Value) {
         self.extensions.insert::<E>(value);
     }
-
-    pub fn trace_context(&self) -> Option<&TraceContext> {
-        self.extension::<TraceContextExt>()
-    }
-
-    pub fn set_trace_context(&mut self, ctx: TraceContext) {
-        self.insert_extension::<TraceContextExt>(ctx);
-    }
 }
 ```
 
 Layer methods consume `Request<T>` and pass a fresh `Request<T>` to inner
 layers when they change cross-cutting state. For example, a tracing Layer
-reads `req.trace_context()` as its parent, starts a span, then passes inner a
-request whose trace-context extension contains the new span context.
+decodes its parent headers with `ext::trace_context(&req.extensions)`, starts a
+span, then writes the new span's headers with `ext::insert_trace_context` before
+passing the request to its inner layer.
 
 ### Extension-trait pattern and well-known registry
 
-Every extension key is represented by a zero-sized marker type implementing
-`RequestExtension`. Well-known extensions live in a central registry in the
-public crate so all languages agree on the key name, value shape, ownership,
-and absence semantics:
+The extension-trait design represents keys with zero-sized marker types
+implementing `RequestExtension`. The trace-context carrier uses the shipped
+`ext::TRACE_PARENT` and `ext::TRACE_STATE` constants, with each W3C header stored
+as UTF-8 bytes. Well-known extensions live in a central registry in the public
+crate so all languages agree on the key name, value shape, ownership, and
+absence semantics:
 
-| Marker type | Key | Value newtype | Absence means |
+| Marker type / constant | Key | Value / newtype | Absence means |
 |---|---|---|---|
-| `TraceContextExt` | `org.omniverse.ovstorage/trace_context@1` | `TraceContext` | No parent context was supplied; a layer that starts a span starts a root span. |
+| `ext::TRACE_PARENT` | `org.omniverse.ovstorage/traceparent@1` | UTF-8 W3C `traceparent` | No parent context was supplied; a layer that starts a span starts a root span. |
+| `ext::TRACE_STATE` | `org.omniverse.ovstorage/tracestate@1` | UTF-8 W3C `tracestate` | No vendor state was supplied; this value alone does not supply a parent. |
 | `AuditIdExt` | `org.omniverse.ovstorage/audit_id@1` | `AuditId` | No host audit correlation ID was supplied; layers do not synthesize one unless they are the host entry point. |
 | `RequestDeadlineExt` | `org.omniverse.ovstorage/deadline@1` | `RequestDeadline` | No deadline beyond cancellation was supplied. |
 | `ResolvedTargetExt` | `org.omniverse.ovstorage/resolved_target@1` | `ResolvedTargetView` | Recompute from the address and inner Stack when possible; otherwise surface `Internal` if structurally required. |
@@ -2871,22 +2871,20 @@ Additions to the well-known registry require a doc update here and matching
 typed accessors in the Rust, Python, C++, and C helper surfaces. Private
 extensions use a reverse-DNS namespace owned by the plugin or host.
 
-**Implementation status of this table.** None of it is built yet. There is no
-`RequestExtension` trait, no marker type and no value newtype anywhere in the
-tree; `Extensions` is a `BTreeMap<String, Vec<u8>>` and a key is read with
-`Extensions::get`. Only two of the keys above are defined at all —
-`org.omniverse.ovstorage/principal@1` and
-`org.omniverse.ovstorage/attributed_modified_by@1`, both as bare `&str`
-constants in `ovstorage-layer/src/ext.rs` — and neither has a typed accessor in
-Rust, Python, C++ or C. The remaining eight rows name keys no code references.
-Two of the names in the `Value newtype` column, `PrincipalView` and
-`ConnectionKey`, do exist as types in the tree but serve other purposes and are
-not extension values.
+**Implementation status of this table.** The `RequestExtension` trait and
+marker-type registry are a design surface. The shipped `Extensions` bag stores
+byte values, and `ovstorage-layer/src/ext.rs` publishes well-known string keys
+and their helpers. `ext::trace_context` decodes the two trace keys into
+`TraceContextHeaders`; `ext::insert_trace_context` writes the header pair and
+removes stale state when no `tracestate` is supplied. Tracing consumers validate
+W3C syntax and ignore malformed context. The C header publishes the same keys
+as `OVSTORAGE_EXT_TRACE_PARENT` and `OVSTORAGE_EXT_TRACE_STATE`. Two of the
+names in the value column, `PrincipalView` and `ConnectionKey`, exist as types
+in the tree but serve other purposes and are not extension values.
 
-So read the first and third columns as the shape the extension-trait registry
-will introduce, and the requirement above — a doc update here plus matching
-typed accessors — as binding on whoever builds that registry rather than as a
-description of anything that ships today.
+For marker-type entries, the first and third columns describe the shape the
+extension-trait registry will introduce. The requirement above — a doc update
+here plus matching typed accessors — binds whoever builds that registry.
 
 The authentication entries are the exception and already meet that
 cross-language requirement. The C plugin SDK publishes
@@ -2906,11 +2904,14 @@ links the equivalent implementation from `ovstorage-plugin`. The host provides
 the credential bytes through the request extension and does not participate in
 resolving those helper symbols.
 
-**Newtype-wrap rule.** Extension values are never stored as bare primitives,
-generic maps, or SDK-native catch-alls (`String`, `bool`, `HeaderMap`,
-`serde_json::Value`, etc.) under a well-known key. Wrap them in a domain type
-(`AuditId`, `RequestDeadline`, `TraceContext`) so type identity, redaction, FFI
-ownership, and future schema evolution stay explicit.
+**Newtype-wrap rule.** The extension-trait design wraps values rather than
+exposing bare primitives, generic maps, or SDK-native catch-alls (`String`,
+`bool`, `HeaderMap`, `serde_json::Value`, etc.) under a well-known key. Wrap them
+in a domain type
+(`AuditId`, `RequestDeadline`, `TraceContextHeaders`) so type identity, redaction,
+FFI ownership, and future schema evolution stay explicit. The trace carrier's
+wire values are the two UTF-8 headers; `TraceContextHeaders` is their decoded
+Rust view.
 
 **Absence semantics.** Missing is not false, empty, denied, or defaulted. Missing
 means "not supplied." A layer that reads an extension picks one of three
@@ -3384,6 +3385,10 @@ Trace context (W3C traceparent + tracestate + baggage) is the spine of OTel
 correlation. Propagation has two halves: how the context enters the Stack
 (host-side) and how it flows through the Stack (layer-side).
 
+The shipped `HostTracerV1` carrier contains a `(traceparent, tracestate)` string
+pair and does not propagate baggage. Request extensions carry this pair under
+`ext::TRACE_PARENT` and `ext::TRACE_STATE`, using the registry keys above.
+
 #### Entry: the library facade captures the OTel current context
 
 The library's user-facing methods (the facade — `library.read_bytes(addr, opts, cancel)`
@@ -3405,9 +3410,7 @@ impl Library {
         // This is the ONE place we read from thread-local; everything below
         // reads from extensions, not thread-local. That keeps propagation
         // intact across runtime hops within the Stack.
-        if let Some(ctx) = self.host_callbacks.tracer.current_context() {
-            req.set_trace_context(ctx);
-        }
+        req.extensions = ovstorage::host_tracer::entry_extensions();
 
         self.root.read_bytes(req).await
     }
@@ -3872,6 +3875,37 @@ PR that merges this RFC); each resolution is recorded inline below.
    ```
 
    There are **no per-kind handle aliases** — exactly as `OvStorage_OnComplete` is one type for every async object op, with the concrete result conveyed by which slot was called plus a comment (`/* type per method */`). The stream slots use `OvStorage_Stream` the same way, documenting the item type per slot (`/* items: RootInfo changes */`, etc.); typing is recovered in each language's generic `Stream<T>` wrapper, so the `void*` cast lives in exactly one site per kind. The producer owns the stream until `drop`; the host drains to end-of-stream or `drop`s early; cancellation rides the shared `OvStorage_CancelToken`. The raw byte-read stream (`OvStorage_AsyncByteStream`, from `read`) is a separate byte-oriented primitive, out of scope here. (Chosen over per-kind vtables — which multiply layouts and bindings — and over a shared tagged-union `OvStorage_AsyncIter` — which is less type-safe and forces every consumer to match a union.)
+   **Resolution (2026-10-29):** the owner-driven callback watch stream is the
+   required Layer ABI 27 `watch_directory_push` slot, immediately after
+   `replace_connection`, with `OvStoragePlugin_ChangeSink`. It consumes one
+   reserved pointer (14 → 13) without changing the vtable size. Pull
+   `watch_directory` remains available for Rust and other pull consumers.
+
+   - The producer copies the sink during the synchronous open prologue. A
+     successful open completes before any sink delivery; a failed open never
+     invokes the sink. Events transfer ownership by value and arrive in order,
+     serialized per subscription. Exactly one terminal follows the final event:
+     `Ended` with a NULL error or `Failed` with an owned error. Cancellation
+     triggers terminal delivery promptly.
+   - The consumer keeps the sink context and callbacks valid until terminal
+     delivery returns, reclaims transferred events and errors, and returns
+     promptly without calling back into the producer. Sink callbacks may run on
+     producer threads. The C runtime delivers application watch callbacks on
+     runtime workers, serialized per subscription, without a dedicated pump
+     thread per watch. List-stream entry and terminal delivery retain their
+     pump-thread contract.
+   - The push slot takes a borrowed Layer handle, identifying both the state
+     and its own vtable. C default tables bridge that handle's own, possibly
+     decorated, `watch_directory` across independently linked images and host
+     implementations. Forwarders pass their inner Layer's handle; pure
+     forwarding wrappers may use `ovstorage_passthrough_watch_directory_push`.
+   - Rust `ChangeStream` is a struct with private Pull and Push forms. Iterator
+     producers use `ChangeStream::from_iter` or convert a boxed trait-object
+     iterator with `.into()`; asynchronous producers use `from_stream` and
+     consumers use `into_stream`. Iterating Push synchronously blocks the caller.
+     Exact ABI matching and a required non-NULL push slot reject incompatible
+     plugins with `IncompatibleType`.
+
 4. **Connection identity across the Stack.** *Resolved:* a connection is identified by `(target, id)` — `id` is unique within its owning Layer and the `target` Layer name disambiguates across the Stack. Layer names are single-instance by construction (the builder rejects more than one reference to any configured Layer name), so `target` names exactly one owner and `list_connections()` returns globally distinct `(target, id)` keys without a `(kind, id)` pair. Every connection op carries `target`.
 5. **SecretStore default for headless services.** *Resolved:* an **ephemeral per-process key** — a random key minted at startup, held only in memory, never persisted. Persisted secrets therefore do not survive a restart; headless principals re-authenticate each run (device-code / non-interactive flow), the intended posture for stateless workers. The OS keyring stays the default where present (secrets persist across sessions); the broker-mediated store stays the option for deployments needing persistence without a local keyring. This deliberately keeps a host-master-key management surface out of v1.
 6. **OAuth helper packaging.** *Resolved:* one canonical Rust implementation in an `ovstorage-oauth` crate (PKCE, device-code, refresh rotation, OIDC `.well-known` discovery, loopback listener bind/capture). Python and C consume it through thin bindings — a PyO3 wrapper and a small `extern "C"` shim exported from the same crate — not parallel reimplementations; the protocol logic has exactly one home. The helper is not part of the plugin ABI; a backend may still bring its own flow when an SDK requires it.
@@ -4271,3 +4305,20 @@ for declarations and fails if the C source set does not define every one.
 has to be: plugins are prebuilt cdylibs the host `dlopen`s at runtime, so host
 and plugin compile separately and must agree on struct layout. That is a real
 binary contract, and it is the one place a generated header earns its cost.
+
+## Addendum: one status for a stale precondition (2026-10)
+
+The Layer contract uses `PreconditionFailed` for a caller identity precondition that is evaluated and refused on every verb. This decision aligns reads with mutations and HTTP 412, and gives conditional-retry loops one code to handle. `ObjectModified` identifies a change detected after the operation started.
+
+### Superseded statements
+
+- **CONFORMANCE §`read`, edge cases** — the read-contract instruction to return `ObjectModified` for a stale `opts.if_match` before yielding bytes is superseded. Refusal before yielding bytes is `PreconditionFailed`; the fact that the verb is a read does not justify a different code.
+- **GLOSSARY §Error model, Preconditions and validation** — routing rejected or garbage-collected backend identity/precondition tokens to `ObjectModified`, and asking conditional-retry loops to accommodate either code for a refused precondition, is superseded by the single-code rule.
+- **CONFORMANCE §Error code mapping** — limiting the `PreconditionFailed` distinction to write-side mismatches, or choosing `ObjectModified` when an initial HTTP 412 refuses a caller identity precondition, is superseded. The distinction is refusal versus a change detected after start, not read versus write.
+
+### The shipped model
+
+- **Refused caller identity preconditions use `PreconditionFailed`.** This covers `if_match` on read, delete, and update_metadata; `if_source` on copy and rename; and `if_dest = IfDestExists::MatchEtag(etag)` on write, copy, and rename. It includes rejected or garbage-collected backend-native identity tokens. The refusal delivers no bytes to the caller and commits no changes. `IfDestExists::Fail` against an existing destination reports `AlreadyExists`. A version selected by address that is purged or lifecycle-deleted remains `NotFound`.
+- **Changes detected after start use `ObjectModified`.** The retained cases are a change detected after read bytes have been yielded, a copy source that moves after staging, a resumed range whose validator differs or whose request receives HTTP 412 after bytes have been delivered, and S3 multipart commit failures `InvalidPart` / `EntityTooSmall`. A terminal read-stream error does not roll back delivered bytes.
+- **Identity context is shared.** Both codes carry `ErrorContext::Identity { new_etag: Option<String> }`; `None` means the observed etag is unavailable. Callers inspect this payload rather than parse an error message. Neither code is automatically retryable.
+- **The ABI is unchanged.** No enum variant, numeric status, struct layout, or ABI version changes. Rust uses the existing `PreconditionFailed` variant; Python exposes `PreconditionFailedError`; stale C reads use `OvStorage_Status_PreconditionFailed` (4) instead of `OvStorage_Status_ObjectModified` (9), and the plugin ABI uses existing code 3 instead of 27. REST retains HTTP 412, gRPC retains `FAILED_PRECONDITION`, and MCP retains its error-envelope and per-code mappings. The CLI's existing mapping yields exit code 4 for a stale pinned read.

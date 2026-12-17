@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `ByteCacheWrapper` behavior: hit/miss, conditional/range bypass,
-//! write-through, materialize leases, invalidation across mutating ops, and
-//! factory config validation.
+//! `ByteCacheWrapper` behavior: hit/miss, ranged hits, pinned whole-object
+//! admission, pinned ranged hits, write-through, materialize leases,
+//! invalidation across mutating ops, and factory config validation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,25 +15,20 @@ use ovstorage::{
     DeleteDirectoryOptions, DeleteDirectoryRequest, DeleteOptions, DeleteRequest, ErrorCode,
     EtagStrength, Layer, LayerConfig, LayerHandle, LayerKindDescriptor, LocalDelegate, ObjectInfo,
     ReadRequest, ReadResult, ReadStream, RenameOptions, RenameRequest, Request, Result, Stack,
-    StatRequest, UpdateMetadataOptions, UpdateMetadataRequest, Url, WriteOptions, WriteRequest,
-    WriteResult, WriteStep,
+    StatRequest, UpdateMetadataOptions, UpdateMetadataRequest, Url, UserMetadata, WriteOptions,
+    WriteRequest, WriteResult, WriteStep,
 };
 use ovstorage_plugin_cache::ByteCacheWrapperFactory;
 
 use crate::common::*;
 
-/// Byte-cache wrapper config pointing at fresh dirs under `dir`.
+/// Byte-cache wrapper config over a fresh `<dir>/cache`.
 fn byte_cache_config(dir: &std::path::Path) -> LayerConfig {
     std::fs::create_dir_all(dir.join("cache")).unwrap();
-    std::fs::create_dir_all(dir.join("state")).unwrap();
     let mut config = LayerConfig::new();
     config.insert(
         "cache_root".into(),
         ConfigValue::String(dir.join("cache").to_string_lossy().into_owned()),
-    );
-    config.insert(
-        "state_root".into(),
-        ConfigValue::String(dir.join("state").to_string_lossy().into_owned()),
     );
     config
 }
@@ -88,6 +83,60 @@ async fn drain_stream(result: ReadResult) -> Vec<u8> {
     }
 }
 
+#[tokio::test]
+async fn unusable_cache_passes_through_stack_reads_only_when_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_root = tmp.path().join("cache");
+    let _network = ovstorage_cache::treat_as_network_filesystem(tmp.path());
+    let backend = StreamProbe::new(b"backend-object-body", 4, Some("etag-A"));
+    let mut config = LayerConfig::new();
+    config.insert(
+        "cache_root".into(),
+        ConfigValue::String(cache_root.to_string_lossy().into_owned()),
+    );
+    config.insert(
+        "when_unusable".into(),
+        ConfigValue::String("pass_through".into()),
+    );
+
+    let stack = build_stack(
+        BYTE_CACHE_KIND,
+        Arc::new(ByteCacheWrapperFactory::default()),
+        backend.clone(),
+        config.clone(),
+    )
+    .await
+    .expect("pass-through must allow a stack with an unusable cache root to build");
+
+    for _ in 0..2 {
+        let result = stack.read(read_request("file:///obj"), None).await.unwrap();
+        assert_eq!(collect(result).await, b"backend-object-body");
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    assert!(
+        !cache_root.exists(),
+        "pass-through must not create the cache root"
+    );
+
+    config.remove("when_unusable");
+    let error = match build_stack(
+        BYTE_CACHE_KIND,
+        Arc::new(ByteCacheWrapperFactory::default()),
+        backend,
+        config,
+    )
+    .await
+    {
+        Ok(_) => panic!("an unusable cache root must fail the stack build by default"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), ErrorCode::NetworkFilesystemRefused);
+    assert!(
+        !cache_root.exists(),
+        "a refused stack must not create the cache root"
+    );
+}
+
 // --- stream-tee fill (streamed-result remainder) on the validator keying ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -107,6 +156,227 @@ async fn tee_fill_commits_and_serves_subsequent_hit() {
         backend.reads.load(Ordering::SeqCst),
         1,
         "the tee'd stream must serve the second read from cache"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ranged_stat_after_refused_head_validates_byte_cache_hit() {
+    use ovstorage::{ConnectionRequest, LayerConnectionRequest, LayerSpec, SecretBundle};
+    use ovstorage_plugin_http::HttpBackendLayerFactory;
+    use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+    let body = b"cached object";
+    let head = ScriptedResponse {
+        status: 403,
+        headers: vec![],
+        body: vec![],
+    };
+    let partial = ScriptedResponse {
+        status: 206,
+        headers: vec![
+            ("Content-Range".into(), format!("bytes 0-0/{}", body.len())),
+            ("ETag".into(), "\"abc\"".into()),
+            (
+                "Last-Modified".into(),
+                "Wed, 21 Oct 2015 07:28:00 GMT".into(),
+            ),
+        ],
+        body: body[..1].to_vec(),
+    };
+    let whole = ScriptedResponse {
+        status: 200,
+        headers: vec![("ETag".into(), "\"abc\"".into())],
+        body: body.to_vec(),
+    };
+    let responder = Responder::start(vec![
+        Route::new("HEAD", "/object.bin", head),
+        Route::new("GET", "/object.bin", partial).requiring_header("range", "bytes=0-0"),
+        Route::new("GET", "/object.bin", whole),
+    ])
+    .unwrap();
+
+    ovstorage::init_auth_substrate(None).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cache = LayerSpec::wrapper("cache", BYTE_CACHE_KIND, "http");
+    cache.config = byte_cache_config(tmp.path());
+    let stack = Stack::builder("cache")
+        .wrapper_factory(Arc::new(ByteCacheWrapperFactory::default()))
+        .backend_factory(Arc::new(HttpBackendLayerFactory::default()))
+        .layer(cache)
+        .layer(LayerSpec::backend("http", "http"))
+        .connection(LayerConnectionRequest {
+            target: "http".into(),
+            connection: ConnectionRequest {
+                backend_kind: "http".into(),
+                config: LayerConfig::from([(
+                    "root_url".into(),
+                    ConfigValue::String(responder.base_url()),
+                )]),
+                credentials: SecretBundle::default(),
+                persist: false,
+                display_name: None,
+            },
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let url = format!("{}object.bin", responder.base_url());
+    for _ in 0..2 {
+        let result = stack.read(read_request(&url), None).await.unwrap();
+        let info = match &result {
+            ReadResult::Bytes { info, .. } | ReadResult::Stream { info, .. } => info,
+            ReadResult::LocalDelegate(local) => &local.info,
+            ReadResult::Redirect(_) => panic!("unexpected redirect"),
+        };
+        assert_eq!(info.etag.as_deref(), Some("abc"));
+        assert_eq!(collect(result).await, body);
+    }
+
+    let captures = responder.captures();
+    let mut requests = captures
+        .iter()
+        .map(|r| (r.method.as_str(), r.header("range")));
+    let mut stats = 0;
+    let mut whole_gets = 0;
+    while let Some(request) = requests.next() {
+        match request {
+            ("HEAD", None) => {
+                assert_eq!(requests.next(), Some(("GET", Some("bytes=0-0"))));
+                stats += 1;
+            }
+            ("GET", None) => whole_gets += 1,
+            other => panic!("unexpected origin request {other:?}"),
+        }
+    }
+    assert!(stats > 0, "the cache must validate the object");
+    assert_eq!(whole_gets, 1, "the second read must hit the cache");
+}
+
+/// An HTTP object served without an `ETag`, whose `Last-Modified` is more than
+/// 60 s before the response `Date`, is cached under its size and whole-second
+/// mtime. Every later read is a hit that reports the size and mtime the origin
+/// sent, so a caller that pinned the object by its stat can tie the cached
+/// bytes to that revision: the buffered hit and the leased delegate a
+/// streaming caller gets alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn etagless_http_hits_report_the_last_modified_their_fill_proved() {
+    use ovstorage::{ConnectionRequest, LayerConnectionRequest, LayerSpec, SecretBundle};
+    use ovstorage_plugin_http::HttpBackendLayerFactory;
+    use ovstorage_plugin_test::{Responder, Route, ScriptedResponse};
+
+    let body = b"aged object without an etag";
+    let last_modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+    // 2015-10-21T07:28:00Z, the instant `last_modified` names.
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_445_412_480);
+    let headers = |length: usize| {
+        vec![
+            ("Last-Modified".to_string(), last_modified.to_string()),
+            (
+                "Date".to_string(),
+                "Wed, 16 Dec 2026 12:00:00 GMT".to_string(),
+            ),
+            ("Content-Length".to_string(), length.to_string()),
+        ]
+    };
+    let responder = Responder::start(vec![
+        Route::new(
+            "HEAD",
+            "/aged.bin",
+            ScriptedResponse {
+                status: 200,
+                headers: headers(body.len()),
+                body: vec![],
+            },
+        ),
+        Route::new(
+            "GET",
+            "/aged.bin",
+            ScriptedResponse {
+                status: 200,
+                headers: headers(body.len()),
+                body: body.to_vec(),
+            },
+        ),
+    ])
+    .unwrap();
+
+    ovstorage::init_auth_substrate(None).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cache = LayerSpec::wrapper("cache", BYTE_CACHE_KIND, "http");
+    cache.config = byte_cache_config(tmp.path());
+    let stack = Stack::builder("cache")
+        .wrapper_factory(Arc::new(ByteCacheWrapperFactory::default()))
+        .backend_factory(Arc::new(HttpBackendLayerFactory::default()))
+        .layer(cache)
+        .layer(LayerSpec::backend("http", "http"))
+        .connection(LayerConnectionRequest {
+            target: "http".into(),
+            connection: ConnectionRequest {
+                backend_kind: "http".into(),
+                config: LayerConfig::from([(
+                    "root_url".into(),
+                    ConfigValue::String(responder.base_url()),
+                )]),
+                credentials: SecretBundle::default(),
+                persist: false,
+                display_name: None,
+            },
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let url = format!("{}aged.bin", responder.base_url());
+    let whole_gets = || {
+        responder
+            .captures()
+            .iter()
+            .filter(|r| r.method == "GET" && r.header("range").is_none())
+            .count()
+    };
+
+    // The first read fills from the origin and reports what it sent.
+    let first = stack.read(read_request(&url), None).await.unwrap();
+    let first_info = match &first {
+        ReadResult::Bytes { info, .. } | ReadResult::Stream { info, .. } => info.clone(),
+        ReadResult::LocalDelegate(local) => local.info.clone(),
+        ReadResult::Redirect(_) => panic!("unexpected redirect"),
+    };
+    assert_eq!(collect(first).await, body);
+    assert_eq!(first_info.etag, None, "the origin sends no ETag");
+    assert_eq!(first_info.mtime, Some(modified));
+
+    // A streaming caller's hit is the leased CAS delegate.
+    let ReadResult::LocalDelegate(hit) = stack.read(read_request(&url), None).await.unwrap() else {
+        panic!("a streaming whole-object hit answers with a delegate");
+    };
+    assert_eq!(whole_gets(), 1, "the second read is served from the cache");
+    assert!(hit.guard.is_some(), "the cached copy is pinned");
+    assert_eq!(std::fs::read(&hit.path).unwrap(), body);
+    assert_eq!(
+        (hit.info.size, hit.info.mtime),
+        (Some(body.len() as u64), Some(modified))
+    );
+
+    // A buffered caller's hit reports the same.
+    let (bytes, info) = ovstorage::ext::LayerExt::read_bytes(
+        &stack,
+        Url::parse(&url).unwrap(),
+        Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes, body);
+    assert_eq!(
+        whole_gets(),
+        1,
+        "the buffered read is served from the cache"
+    );
+    assert_eq!(
+        (info.size, info.mtime),
+        (Some(body.len() as u64), Some(modified))
     );
 }
 
@@ -298,6 +568,34 @@ async fn byte_cache_hit_avoids_second_backend_read() {
     assert_eq!(local.info.etag_strength, EtagStrength::Strong);
     assert_eq!(collect(second).await, b"content");
     // Second read served from the byte cache — backend read only once.
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_hit_info_carries_observed_stat_user_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+    let first = stack.read(read_request("file:///obj"), None).await.unwrap();
+    assert_eq!(collect(first).await, b"content");
+    let mut metadata = UserMetadata::new();
+    metadata.insert("author".into(), "ada".into());
+    backend.set_stat_user_metadata(Some(metadata));
+
+    let second = stack.read(read_request("file:///obj"), None).await.unwrap();
+    match second {
+        ReadResult::LocalDelegate(local) => {
+            let carried = local
+                .info
+                .user_metadata
+                .as_ref()
+                .expect("cache hit info carries observed metadata");
+            assert_eq!(carried.get("author").map(String::as_str), Some("ada"));
+            assert_eq!(tokio::fs::read(&local.path).await.unwrap(), b"content");
+        }
+        other => panic!("expected cache hit LocalDelegate, got {other:?}"),
+    }
     assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
 }
 
@@ -513,13 +811,95 @@ async fn assert_untrusted_strength_bypasses_cache(strength: EtagStrength) {
 }
 
 #[tokio::test]
-async fn weak_validators_bypass_read_materialize_and_write_through() {
-    assert_untrusted_strength_bypasses_cache(EtagStrength::Weak).await;
+async fn weak_validators_fill_read_and_materialize_without_becoming_strong() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = ValidatorStrengthProbe::new(EtagStrength::Weak, tmp.path().join("source"));
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+    for _ in 0..2 {
+        let result = stack.read(read_request("mem:///obj"), None).await.unwrap();
+        assert_eq!(collect(result).await, b"backend-body");
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    for _ in 0..2 {
+        let local = stack
+            .materialize(read_request("mem:///other"), None)
+            .await
+            .unwrap();
+        assert_ne!(local.path, backend.source);
+        assert!(local.guard.is_some());
+        assert_eq!(local.info.etag_strength, EtagStrength::Weak);
+    }
+    assert_eq!(backend.materializes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn unspecified_validators_bypass_read_materialize_and_write_through() {
     assert_untrusted_strength_bypasses_cache(EtagStrength::Unspecified).await;
+}
+
+#[tokio::test]
+async fn a_changed_bare_etag_cannot_relabel_cached_bytes_at_the_same_size_and_mtime() {
+    struct BareEtag(std::sync::Mutex<&'static str>);
+
+    impl BareEtag {
+        fn info(&self, address: Url) -> ObjectInfo {
+            let token = *self.0.lock().unwrap();
+            ObjectInfo {
+                etag: Some(token.into()),
+                etag_strength: EtagStrength::Unspecified,
+                version: Some(format!("version-{token}")),
+                mtime: Some(std::time::UNIX_EPOCH),
+                ..object_info(address, 4)
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Layer for BareEtag {
+        fn name(&self) -> &str {
+            "bare-etag"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            backend_descriptor(PROBE_KIND)
+        }
+
+        async fn stat(
+            &self,
+            request: Request<StatRequest>,
+            _: Option<CancellationToken>,
+        ) -> Result<ObjectInfo> {
+            Ok(self.info(request.input.address))
+        }
+
+        async fn read(
+            &self,
+            request: Request<ReadRequest>,
+            _: Option<CancellationToken>,
+        ) -> Result<ReadResult> {
+            let info = self.info(request.input.address);
+            let bytes = info.etag.as_deref().unwrap().repeat(4).into_bytes();
+            Ok(ReadResult::Bytes { bytes, info })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(BareEtag(std::sync::Mutex::new("A")));
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+    for (token, expected) in [("A", b"AAAA"), ("B", b"BBBB")] {
+        *backend.0.lock().unwrap() = token;
+        let result = stack.read(read_request("mem:///obj"), None).await.unwrap();
+        let info = match &result {
+            ReadResult::Bytes { info, .. } | ReadResult::Stream { info, .. } => info,
+            ReadResult::LocalDelegate(local) => &local.info,
+            ReadResult::Redirect(_) => panic!("unexpected redirect"),
+        };
+        assert_eq!(info.etag.as_deref(), Some(token));
+        assert_eq!(info.etag_strength, EtagStrength::Unspecified);
+        let version = info.version.clone();
+        assert_eq!(collect(result).await, expected);
+        assert_eq!(version, Some(format!("version-{token}")));
+    }
 }
 
 /// Origin-shaped probe whose authenticated representation varies by principal
@@ -696,26 +1076,201 @@ async fn credentialed_reads_and_materialize_bypass_principal_agnostic_byte_cache
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn byte_cache_skips_range_read() {
+async fn byte_cache_ranged_miss_passes_through_and_fills_nothing() {
+    for stream_reads in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = CacheProbe::new(b"content", Vec::new());
+        if stream_reads {
+            backend.stream_reads();
+        }
+        let stack =
+            byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+        let mut request = read_request("file:///obj");
+        request.input.options.range = Some(ByteRange {
+            start: 0,
+            end_inclusive: Some(2),
+        });
+        for _ in 0..2 {
+            let result = stack.read(request.clone(), None).await.unwrap();
+            match &result {
+                ReadResult::Bytes { info, .. } | ReadResult::Stream { info, .. } => {
+                    assert_eq!(info.size, Some(7));
+                }
+                other => panic!("expected backend bytes or stream, got {other:?}"),
+            }
+            assert_eq!(collect(result).await, b"con");
+        }
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(content_row_count(tmp.path()), 0);
+        assert_eq!(availability_validator(tmp.path()), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_ranged_hit_serves_the_window_with_zero_inner_reads() {
     let tmp = tempfile::tempdir().unwrap();
     let backend = CacheProbe::new(b"content", Vec::new());
-    let stack = build_stack(
-        BYTE_CACHE_KIND,
-        Arc::new(ByteCacheWrapperFactory::default()),
-        backend.clone(),
-        byte_cache_config(tmp.path()),
-    )
-    .await
-    .unwrap();
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+    let filled = stack.read(read_request("file:///obj"), None).await.unwrap();
+    assert_eq!(collect(filled).await, b"content");
+    let full_hit = stack.read(read_request("file:///obj"), None).await.unwrap();
+    let ReadResult::LocalDelegate(local) = full_hit else {
+        panic!("expected a full cache hit LocalDelegate, got {full_hit:?}");
+    };
+    assert_eq!(local.info.size, Some(7));
+
+    for (start, end_inclusive, expected) in [
+        (2, Some(4), b"nte".as_slice()),
+        (3, None, b"tent".as_slice()),
+        (0, None, b"content".as_slice()),
+        (3, Some(u64::MAX), b"tent".as_slice()),
+        (6, Some(6), b"t".as_slice()),
+    ] {
+        let mut request = read_request("file:///obj");
+        request.input.options.range = Some(ByteRange {
+            start,
+            end_inclusive,
+        });
+        let result = stack.read(request, None).await.unwrap();
+        let ReadResult::Stream { info, .. } = &result else {
+            panic!("expected ranged cache hit Stream, got {result:?}");
+        };
+        assert_eq!(info, &local.info);
+        assert_eq!(drain_stream(result).await, expected);
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(content_row_count(tmp.path()), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_ranged_read_reuses_a_warm_whole_object_proved_by_the_stat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+    let mut pinned_request = read_request("file:///obj");
+    pinned_request.input.options.if_match = Some(backend.etag());
+    let filled = stack.read(pinned_request.clone(), None).await.unwrap();
+    assert_eq!(collect(filled).await, b"content");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+
+    let mut ranged_request = read_request("file:///obj");
+    ranged_request.input.options.range = Some(ByteRange {
+        start: 2,
+        end_inclusive: Some(4),
+    });
+    let hit = stack.read(ranged_request.clone(), None).await.unwrap();
+    assert!(matches!(&hit, ReadResult::Stream { .. }));
+    assert_eq!(drain_stream(hit).await, b"nte");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+
+    let stats_before_pinned_ranges = backend.stats.load(Ordering::SeqCst);
+    ranged_request.input.options.if_match = pinned_request.input.options.if_match;
+    for pinned_ranges in 1..=2 {
+        let result = stack.read(ranged_request.clone(), None).await.unwrap();
+        let ReadResult::Stream { info, .. } = &result else {
+            panic!("expected a cached Stream, got {result:?}");
+        };
+        let info = info.clone();
+        assert_eq!(drain_stream(result).await, b"nte");
+        assert_eq!(info.etag, ranged_request.input.options.if_match);
+        assert_eq!(info.size, Some(7));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backend.stats.load(Ordering::SeqCst),
+            stats_before_pinned_ranges + pinned_ranges
+        );
+        assert_eq!(content_row_count(tmp.path()), 1);
+        assert_eq!(availability_validator(tmp.path()), Some(backend.etag()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_stale_validator_sends_the_ranged_read_to_the_inner_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+    stack.read(read_request("file:///obj"), None).await.unwrap();
+    backend.bump_version();
 
     let mut request = read_request("file:///obj");
     request.input.options.range = Some(ByteRange {
-        start: 0,
-        end_inclusive: Some(2),
+        start: 2,
+        end_inclusive: Some(4),
     });
-    stack.read(request.clone(), None).await.unwrap();
-    stack.read(request, None).await.unwrap();
-    // Ranged reads are never cached — both hit the backend.
+    let result = stack.read(request, None).await.unwrap();
+    let ReadResult::Bytes { bytes, info } = result else {
+        panic!("expected backend Bytes, got {result:?}");
+    };
+    assert_eq!(bytes, b"nte");
+    assert_eq!(info.etag.as_deref(), Some("v2"));
+    assert_eq!(info.size, Some(7));
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(content_row_count(tmp.path()), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_transient_stat_after_origin_change_bypasses_ranged_hits_without_filling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+    stack.read(read_request("file:///obj"), None).await.unwrap();
+    assert_eq!(availability_validator(tmp.path()).as_deref(), Some("v1"));
+    backend.bump_version();
+    backend.set_stat_error(Some(ErrorCode::Transient));
+
+    let mut request = read_request("file:///obj");
+    request.input.options.range = Some(ByteRange {
+        start: 2,
+        end_inclusive: Some(4),
+    });
+    for expected_reads in 2..=3 {
+        let result = stack.read(request.clone(), None).await.unwrap();
+        let ReadResult::Bytes { bytes, info } = result else {
+            panic!("expected backend Bytes, got {result:?}");
+        };
+        assert_eq!(bytes, b"nte");
+        assert_eq!(info.etag.as_deref(), Some("v2"));
+        assert_eq!(info.size, Some(7));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), expected_reads);
+        assert_eq!(content_row_count(tmp.path()), 1);
+        assert_eq!(availability_validator(tmp.path()).as_deref(), Some("v1"));
+    }
+
+    let fallback = stack.read(read_request("file:///obj"), None).await.unwrap();
+    let ReadResult::LocalDelegate(local) = fallback else {
+        panic!("expected whole-object availability fallback, got {fallback:?}");
+    };
+    assert_eq!(local.info.etag.as_deref(), Some("v1"));
+    assert_eq!(std::fs::read(local.path).unwrap(), b"content");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_out_of_bounds_ranged_hit_returns_the_uncached_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;
+
+    let mut request = read_request("file:///obj");
+    request.input.options.range = Some(ByteRange {
+        start: 7,
+        end_inclusive: None,
+    });
+    let cold_error = stack.read(request.clone(), None).await.unwrap_err();
+    assert_eq!(cold_error.code(), ErrorCode::InvalidArgument);
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+
+    stack.read(read_request("file:///obj"), None).await.unwrap();
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(content_row_count(tmp.path()), 1);
+    let hit_error = stack.read(request, None).await.unwrap_err();
+    assert_eq!(hit_error.code(), cold_error.code());
+    assert_eq!(hit_error.code(), ErrorCode::InvalidArgument);
     assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
 }
 
@@ -899,7 +1454,7 @@ async fn byte_cache_invalidates_on_write_stream() {
     assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
 }
 
-// --- materialize fill / hit / conditional passthrough -----------------------
+// --- materialize fill / hit / matching pins ---------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn byte_cache_materialize_fills_then_hits() {
@@ -931,7 +1486,7 @@ async fn byte_cache_materialize_fills_then_hits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn byte_cache_materialize_skips_conditional() {
+async fn pinned_materialize_matching_the_current_etag_fills_then_hits() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("source.bin");
     std::fs::write(&source, b"staged-bytes").unwrap();
@@ -939,10 +1494,22 @@ async fn byte_cache_materialize_skips_conditional() {
     let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
 
     let mut request = read_request("file:///obj");
-    request.input.options.if_match = Some("etag-1".to_string());
-    let delegate = stack.materialize(request, None).await.unwrap();
-    // Conditional materialize isn't cached — the backend delegate passes through.
-    assert_eq!(delegate.path, source);
+    request.input.options.if_match = Some(backend.etag());
+    let first = stack.materialize(request.clone(), None).await.unwrap();
+    assert_ne!(first.path, source);
+    assert!(
+        first.guard.is_some(),
+        "cache fill must return a lease guard"
+    );
+    assert_eq!(std::fs::read(&first.path).unwrap(), b"staged-bytes");
+
+    let second = stack.materialize(request, None).await.unwrap();
+    assert_ne!(second.path, source);
+    assert!(
+        second.guard.is_some(),
+        "cache hit must return a lease guard"
+    );
+    assert_eq!(std::fs::read(&second.path).unwrap(), b"staged-bytes");
     assert_eq!(backend.materializes.load(Ordering::SeqCst), 1);
 }
 
@@ -1050,17 +1617,137 @@ async fn byte_cache_invalidates_on_delete_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn byte_cache_skips_if_match_read() {
+async fn pinned_read_matching_the_current_etag_fills_then_hits() {
     let tmp = tempfile::tempdir().unwrap();
     let backend = CacheProbe::new(b"content", Vec::new());
     let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
 
     let mut request = read_request("file:///obj");
-    request.input.options.if_match = Some("etag-1".to_string());
-    stack.read(request.clone(), None).await.unwrap();
-    stack.read(request, None).await.unwrap();
-    // Conditional reads are never cached — both hit the backend.
+    request.input.options.if_match = Some(backend.etag());
+    for _ in 0..2 {
+        let result = stack.read(request.clone(), None).await.unwrap();
+        assert_eq!(collect(result).await, b"content");
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(content_row_count(tmp.path()), 1);
+    assert_eq!(availability_validator(tmp.path()), Some(backend.etag()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_streaming_read_fills_through_the_tee_then_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    backend.stream_reads();
+    let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
+
+    let mut request = read_request("file:///obj");
+    request.input.options.if_match = Some(backend.etag());
+    let first = stack.read(request.clone(), None).await.unwrap();
+    assert_eq!(drain_stream(first).await, b"content");
+    let second = stack.read(request.clone(), None).await.unwrap();
+    assert_eq!(collect(second).await, b"content");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_read_with_a_stale_etag_reaches_the_backend_and_caches_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"content", Vec::new());
+    let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
+
+    let mut request = read_request("file:///obj");
+    request.input.options.if_match = Some("v0".to_string());
+    let error = stack.read(request.clone(), None).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PreconditionFailed);
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(content_row_count(tmp.path()), 0);
+    assert_eq!(availability_validator(tmp.path()), None);
+
+    let error = stack.read(request.clone(), None).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PreconditionFailed);
     assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(content_row_count(tmp.path()), 0);
+    assert_eq!(availability_validator(tmp.path()), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_and_unconditional_reads_share_one_cache_entry() {
+    let pinned_first_tmp = tempfile::tempdir().unwrap();
+    let pinned_first_backend = CacheProbe::new(b"content", Vec::new());
+    let pinned_first_stack =
+        byte_cache_stack(pinned_first_tmp.path(), pinned_first_backend.clone()).await;
+
+    let mut pinned_request = read_request("file:///obj");
+    pinned_request.input.options.if_match = Some(pinned_first_backend.etag());
+    let first = pinned_first_stack.read(pinned_request, None).await.unwrap();
+    assert_eq!(collect(first).await, b"content");
+    let second = pinned_first_stack
+        .read(read_request("file:///obj"), None)
+        .await
+        .unwrap();
+    assert_eq!(collect(second).await, b"content");
+    assert_eq!(pinned_first_backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(content_row_count(pinned_first_tmp.path()), 1);
+
+    let unconditional_first_tmp = tempfile::tempdir().unwrap();
+    let unconditional_first_backend = CacheProbe::new(b"content", Vec::new());
+    let unconditional_first_stack = byte_cache_stack(
+        unconditional_first_tmp.path(),
+        unconditional_first_backend.clone(),
+    )
+    .await;
+
+    let first = unconditional_first_stack
+        .read(read_request("file:///obj"), None)
+        .await
+        .unwrap();
+    assert_eq!(collect(first).await, b"content");
+    let mut pinned_request = read_request("file:///obj");
+    pinned_request.input.options.if_match = Some(unconditional_first_backend.etag());
+    let second = unconditional_first_stack
+        .read(pinned_request, None)
+        .await
+        .unwrap();
+    assert_eq!(collect(second).await, b"content");
+    assert_eq!(unconditional_first_backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(content_row_count(unconditional_first_tmp.path()), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_read_over_a_weak_or_absent_validator_passes_through_uncached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let weak_root = tmp.path().join("weak-cache");
+    let weak_backend =
+        ValidatorStrengthProbe::new(EtagStrength::Weak, tmp.path().join("weak-source"));
+    let weak_stack =
+        byte_cache_stack_with_config(weak_backend.clone(), byte_cache_config(&weak_root)).await;
+    let mut weak_request = read_request("file:///obj");
+    weak_request.input.options.if_match = Some("validator".to_string());
+    for _ in 0..2 {
+        let result = weak_stack.read(weak_request.clone(), None).await.unwrap();
+        assert_eq!(collect(result).await, b"backend-body");
+    }
+    assert_eq!(weak_backend.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(content_row_count(&weak_root), 0);
+    assert_eq!(availability_validator(&weak_root), None);
+
+    let absent_root = tmp.path().join("absent-cache");
+    let absent_backend = CacheProbe::new(b"content", Vec::new());
+    absent_backend.omit_stat_validator();
+    let absent_stack =
+        byte_cache_stack_with_config(absent_backend.clone(), byte_cache_config(&absent_root)).await;
+    let mut absent_request = read_request("file:///obj");
+    absent_request.input.options.if_match = Some(absent_backend.etag());
+    for _ in 0..2 {
+        let result = absent_stack
+            .read(absent_request.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(collect(result).await, b"content");
+    }
+    assert_eq!(absent_backend.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(content_row_count(&absent_root), 0);
+    assert_eq!(availability_validator(&absent_root), None);
 }
 
 // --- cache config validation ------------------------------------------------
@@ -1068,11 +1755,7 @@ async fn byte_cache_skips_if_match_read() {
 #[tokio::test]
 async fn byte_cache_factory_requires_cache_root() {
     let backend = CacheProbe::new(b"", Vec::new());
-    let mut config = LayerConfig::new();
-    config.insert(
-        "state_root".into(),
-        ConfigValue::String("/tmp/state".into()),
-    );
+    let config = LayerConfig::new();
     let error = build_stack(
         BYTE_CACHE_KIND,
         Arc::new(ByteCacheWrapperFactory::default()),
@@ -1090,10 +1773,6 @@ async fn byte_cache_factory_rejects_non_string_path() {
     let backend = CacheProbe::new(b"", Vec::new());
     let mut config = LayerConfig::new();
     config.insert("cache_root".into(), ConfigValue::Int(7));
-    config.insert(
-        "state_root".into(),
-        ConfigValue::String("/tmp/state".into()),
-    );
     let error = build_stack(
         BYTE_CACHE_KIND,
         Arc::new(ByteCacheWrapperFactory::default()),
@@ -1287,6 +1966,95 @@ async fn byte_cache_transient_stat_serves_the_availability_fallback() {
 }
 
 #[tokio::test]
+async fn pinned_read_during_a_stat_outage_reaches_the_backend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"payload", Vec::new());
+    let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
+    let mut request = read_request("file:///obj");
+    request.input.options.if_match = Some(backend.etag());
+
+    let first = stack.read(request.clone(), None).await.unwrap();
+    assert_eq!(collect(first).await, b"payload");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(availability_validator(tmp.path()), Some(backend.etag()));
+
+    backend.set_stat_error(Some(ErrorCode::Transient));
+    let during_outage = stack.read(request.clone(), None).await.unwrap();
+    assert_eq!(collect(during_outage).await, b"payload");
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        2,
+        "a last-known validator must not admit a pinned cache hit"
+    );
+
+    backend.bump_version();
+    let error = stack.read(request.clone(), None).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PreconditionFailed);
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        availability_validator(tmp.path()),
+        request.input.options.if_match
+    );
+
+    let unconditional = stack.read(read_request("file:///obj"), None).await.unwrap();
+    assert_eq!(collect(unconditional).await, b"payload");
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        3,
+        "unpinned reads keep the availability fallback"
+    );
+    assert_eq!(content_row_count(tmp.path()), 1);
+}
+
+#[tokio::test]
+async fn pinned_materialize_during_a_stat_outage_reaches_the_backend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source.bin");
+    std::fs::write(&source, b"staged-bytes").unwrap();
+    let backend = CacheProbe::materializing(b"staged-bytes", source.clone());
+    let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
+    let mut request = read_request("file:///obj");
+    request.input.options.if_match = Some(backend.etag());
+
+    let first = stack.materialize(request.clone(), None).await.unwrap();
+    assert_ne!(first.path, source);
+    assert!(first.guard.is_some());
+    assert_eq!(std::fs::read(&first.path).unwrap(), b"staged-bytes");
+    assert_eq!(backend.materializes.load(Ordering::SeqCst), 1);
+    assert_eq!(availability_validator(tmp.path()), Some(backend.etag()));
+
+    backend.set_stat_error(Some(ErrorCode::Transient));
+    let during_outage = stack.materialize(request.clone(), None).await.unwrap();
+    assert_eq!(during_outage.path, source);
+    assert!(during_outage.guard.is_none());
+    assert_eq!(std::fs::read(&during_outage.path).unwrap(), b"staged-bytes");
+    assert_eq!(backend.materializes.load(Ordering::SeqCst), 2);
+
+    backend.bump_version();
+    let error = stack.materialize(request.clone(), None).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PreconditionFailed);
+    assert_eq!(backend.materializes.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        availability_validator(tmp.path()),
+        request.input.options.if_match
+    );
+
+    let unconditional = stack
+        .materialize(read_request("file:///obj"), None)
+        .await
+        .unwrap();
+    assert_eq!(unconditional.path, first.path);
+    assert!(unconditional.guard.is_some());
+    assert_eq!(std::fs::read(&unconditional.path).unwrap(), b"staged-bytes");
+    assert_eq!(
+        backend.materializes.load(Ordering::SeqCst),
+        3,
+        "unpinned materializes keep the availability fallback"
+    );
+    assert_eq!(content_row_count(tmp.path()), 1);
+}
+
+#[tokio::test]
 async fn byte_cache_permission_denied_stat_never_serves_cached_bytes() {
     // Answer-shaped stat errors bypass the cache: a principal the backend
     // refuses must not be served partition-shared content another caller
@@ -1370,6 +2138,53 @@ async fn byte_cache_lost_backing_fallback_serves_on_not_found() {
         backend.reads.load(Ordering::SeqCst),
         1,
         "the opted-in composition survives lost backing store"
+    );
+}
+
+/// The caller-driven metadata sweep does NOT reach cached bytes. The byte
+/// cache leaves `invalidate_cached_metadata_subtree` at the forwarding
+/// default, so a host clearing a subtree's listings keeps serving content
+/// whose validator is still current — and the lifecycle sweep, which the
+/// watch machinery drives, still drops those bytes.
+#[tokio::test]
+async fn metadata_invalidation_keeps_cached_bytes_and_the_lifecycle_sweep_drops_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"payload", Vec::new());
+    let stack = build_stack(
+        BYTE_CACHE_KIND,
+        Arc::new(ByteCacheWrapperFactory::default()),
+        backend.clone(),
+        byte_cache_config(tmp.path()),
+    )
+    .await
+    .unwrap();
+    let address = Url::parse("mem:///dir/obj").unwrap();
+    let prefix = Url::parse("mem:///dir/").unwrap();
+
+    stack
+        .read(read_request(address.as_str()), None)
+        .await
+        .unwrap();
+    stack.root().invalidate_cached_metadata_subtree(&prefix);
+    stack
+        .read(read_request(address.as_str()), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        1,
+        "a metadata invalidation must leave the cached bytes in place"
+    );
+
+    stack.root().invalidate_cached_subtree(&prefix);
+    stack
+        .read(read_request(address.as_str()), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        2,
+        "the lifecycle sweep still drops the cached bytes"
     );
 }
 
@@ -1545,6 +2360,158 @@ async fn byte_cache_delete_directory_clears_child_fallback_entries() {
         3,
         "the sibling outside the deleted prefix keeps its fallback entry"
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Succeeds,
+    CommitsThenErrs(ErrorCode),
+    Dropped,
+}
+
+async fn assert_directory_mutation_clears_children(operation: &str, outcome: Outcome) {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(b"payload", Vec::new());
+    let stack = byte_cache_stack(tmp.path(), backend.clone()).await;
+    let (affected, untouched): (&[&str], &[&str]) = match operation {
+        "rename" => (
+            &["mem:///src/child", "mem:///dest/child"],
+            &["mem:///src2/child", "mem:///dest2/child"],
+        ),
+        "delete_directory" => (&["mem:///dir/child"], &["mem:///dir2/child"]),
+        "copy" => (
+            &["mem:///dest/child"],
+            &[
+                "mem:///src/child",
+                "mem:///src2/child",
+                "mem:///dest2/child",
+            ],
+        ),
+        _ => panic!("unknown directory mutation: {operation}"),
+    };
+
+    for address in affected.iter().chain(untouched) {
+        let served = stack.read(read_request(address), None).await.unwrap();
+        assert_eq!(collect(served).await, b"payload");
+    }
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        affected.len() + untouched.len(),
+        "{operation}: {outcome:?}: every child must be filled"
+    );
+
+    match outcome {
+        Outcome::Succeeds => {}
+        Outcome::CommitsThenErrs(code) => backend.set_post_commit_error(Some(code)),
+        Outcome::Dropped => backend.hang_mutations(),
+    }
+    let mutation = async {
+        match operation {
+            "rename" => {
+                stack
+                    .rename(
+                        Request::new(RenameRequest {
+                            source: Url::parse("mem:///src").unwrap(),
+                            destination: Url::parse("mem:///dest").unwrap(),
+                            options: RenameOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+            }
+            "delete_directory" => {
+                stack
+                    .delete_directory(
+                        Request::new(DeleteDirectoryRequest {
+                            address: Url::parse("mem:///dir").unwrap(),
+                            options: DeleteDirectoryOptions,
+                        }),
+                        None,
+                    )
+                    .await
+            }
+            "copy" => stack
+                .copy(
+                    Request::new(CopyRequest {
+                        source: Url::parse("mem:///src").unwrap(),
+                        destination: Url::parse("mem:///dest").unwrap(),
+                        options: CopyOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            _ => unreachable!(),
+        }
+    };
+    match outcome {
+        Outcome::Succeeds => mutation.await.unwrap(),
+        Outcome::CommitsThenErrs(code) => {
+            let error = mutation.await.unwrap_err();
+            assert_eq!(error.code(), code, "{operation}: {outcome:?}");
+            assert_eq!(error.message(), "injected post-commit failure");
+        }
+        Outcome::Dropped => {
+            tokio::time::timeout(std::time::Duration::from_millis(50), mutation)
+                .await
+                .expect_err("the committed mutation stays pending until timeout drops its future");
+        }
+    }
+    assert_eq!(
+        backend.etag(),
+        "v2",
+        "{operation}: {outcome:?}: the backend committed the mutation"
+    );
+
+    backend.set_stat_error(Some(ErrorCode::Transient));
+    for address in affected {
+        let reads_before = backend.reads.load(Ordering::SeqCst);
+        let served = stack.read(read_request(address), None).await.unwrap();
+        assert_eq!(collect(served).await, b"payload");
+        assert_eq!(
+            backend.reads.load(Ordering::SeqCst),
+            reads_before + 1,
+            "{operation}: {outcome:?}: {address} must reach the backend during a stat outage"
+        );
+    }
+    for address in untouched {
+        let reads_before = backend.reads.load(Ordering::SeqCst);
+        let served = stack.read(read_request(address), None).await.unwrap();
+        assert_eq!(collect(served).await, b"payload");
+        assert_eq!(
+            backend.reads.load(Ordering::SeqCst),
+            reads_before,
+            "{operation}: {outcome:?}: {address} keeps its availability fallback"
+        );
+    }
+}
+
+#[tokio::test]
+async fn byte_cache_directory_mutations_clear_children_on_success() {
+    for operation in ["rename", "delete_directory", "copy"] {
+        assert_directory_mutation_clears_children(operation, Outcome::Succeeds).await;
+    }
+}
+
+#[tokio::test]
+async fn byte_cache_directory_mutations_clear_children_after_a_post_commit_error() {
+    for operation in ["rename", "delete_directory", "copy"] {
+        for code in [
+            ErrorCode::CommitAmbiguous,
+            ErrorCode::Transient,
+            ErrorCode::NotFound,
+        ] {
+            assert_directory_mutation_clears_children(operation, Outcome::CommitsThenErrs(code))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn byte_cache_directory_mutations_clear_children_when_dropped_mid_flight() {
+    for operation in ["rename", "delete_directory", "copy"] {
+        assert_directory_mutation_clears_children(operation, Outcome::Dropped).await;
+    }
 }
 
 #[tokio::test]
@@ -1813,7 +2780,9 @@ impl Layer for WatchProbe {
         _cancel: Option<ovstorage::CancellationToken>,
     ) -> Result<ovstorage::ChangeStream> {
         let events = self.events.clone();
-        Ok(Box::new(events.into_iter().map(Ok)))
+        Ok(ovstorage::ChangeStream::from_iter(
+            events.into_iter().map(Ok),
+        ))
     }
 }
 
@@ -1826,15 +2795,11 @@ fn deleted_object_event(address: &str) -> ovstorage::ChangeEvent {
         size: None,
         mtime: None,
         at: std::time::SystemTime::now(),
-        cursor: ovstorage::WatchDirectoryCursor::default(),
     }
 }
 
 fn lapsed_event() -> ovstorage::ChangeEvent {
-    ovstorage::ChangeEvent::Lapsed {
-        since: None,
-        cursor: ovstorage::WatchDirectoryCursor::default(),
-    }
+    ovstorage::ChangeEvent::Lapsed { since: None }
 }
 
 fn modified_object_event(address: &str) -> ovstorage::ChangeEvent {
@@ -1846,7 +2811,6 @@ fn modified_object_event(address: &str) -> ovstorage::ChangeEvent {
         size: None,
         mtime: None,
         at: std::time::SystemTime::now(),
-        cursor: ovstorage::WatchDirectoryCursor::default(),
     }
 }
 
@@ -1970,7 +2934,7 @@ impl Layer for InjectableWatchProbe {
         cancel: Option<ovstorage::CancellationToken>,
     ) -> Result<ovstorage::ChangeStream> {
         self.shared.opens.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(InjectableWatchIter {
+        Ok(ovstorage::ChangeStream::from_iter(InjectableWatchIter {
             shared: self.shared.clone(),
             cancel,
         }))
@@ -2043,9 +3007,8 @@ async fn direct_stack_watch_invalidation_drives_invalidation() {
     drop(stack);
 }
 
-/// Drain a `watch_directory` change stream over `prefix`, propagating errors.
-async fn drain_watch(stack: &Stack, prefix: &str) {
-    let events = stack
+async fn open_watch(stack: &Stack, prefix: &str) -> ovstorage::ChangeStream {
+    stack
         .watch_directory(
             Request::new(ovstorage::WatchDirectoryRequest {
                 prefix: Url::parse(prefix).unwrap(),
@@ -2054,30 +3017,20 @@ async fn drain_watch(stack: &Stack, prefix: &str) {
             None,
         )
         .await
-        .unwrap();
-    for event in events {
-        event.unwrap();
-    }
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn byte_cache_watch_deleted_directory_clears_children() {
-    // A `Deleted` directory event must drop its children's
-    // availability index (mirroring MetadataCacheWrapper), not just the exact
-    // directory address; a sibling outside the watched prefix is preserved.
-    //
-    // The watch is scoped to `mem:///dir` so the sibling under `mem:///other`
-    // is outside the watched prefix: the per-event `Deleted` clear drops the
-    // child, and the stream-end gap sweep (which drops the whole watched
-    // subtree once the scripted stream ends) also stays within `mem:///dir`,
-    // leaving the sibling untouched.
     let tmp = tempfile::tempdir().unwrap();
     let inner = CacheProbe::new(b"payload", Vec::new());
-    let backend = WatchProbe::new(inner.clone(), vec![deleted_object_event("mem:///dir")]);
+    let deleted = deleted_object_event("mem:///dir");
+    let backend = WatchProbe::new(inner.clone(), vec![deleted.clone()]);
     let stack = byte_cache_stack(tmp.path(), backend).await;
     let child = Url::parse("mem:///dir/child").unwrap();
     let sibling = Url::parse("mem:///other/child").unwrap();
 
+    let mut events = open_watch(&stack, "mem:///dir").await;
     stack
         .read(read_request(child.as_str()), None)
         .await
@@ -2088,10 +3041,16 @@ async fn byte_cache_watch_deleted_directory_clears_children() {
         .unwrap(); // fill sibling
     assert_eq!(inner.reads.load(Ordering::SeqCst), 2);
 
-    drain_watch(&stack, "mem:///dir").await;
-
-    // The deleted directory's child does not answer via the fallback.
     inner.set_stat_error(Some(ErrorCode::Transient));
+    for address in [&child, &sibling] {
+        stack
+            .read(read_request(address.as_str()), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(inner.reads.load(Ordering::SeqCst), 2);
+
+    assert_eq!(events.next().unwrap().unwrap(), deleted);
     stack
         .read(read_request(child.as_str()), None)
         .await
@@ -2111,6 +3070,7 @@ async fn byte_cache_watch_deleted_directory_clears_children() {
         3,
         "a sibling outside the deleted directory keeps its fallback entry"
     );
+    assert!(events.next().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2122,12 +3082,16 @@ async fn byte_cache_empty_watch_end_sweeps_only_watched_subtree() {
     let inside = "mem:///dir/inside";
     let outside = "mem:///other/outside";
 
+    let mut events = open_watch(&stack, "mem:///dir/").await;
     stack.read(read_request(inside), None).await.unwrap();
     stack.read(read_request(outside), None).await.unwrap();
     assert_eq!(inner.reads.load(Ordering::SeqCst), 2);
 
-    drain_watch(&stack, "mem:///dir/").await;
     inner.set_stat_error(Some(ErrorCode::Transient));
+    stack.read(read_request(inside), None).await.unwrap();
+    stack.read(read_request(outside), None).await.unwrap();
+    assert_eq!(inner.reads.load(Ordering::SeqCst), 2);
+    assert!(events.next().is_none());
 
     stack.read(read_request(inside), None).await.unwrap();
     assert_eq!(
@@ -2154,6 +3118,7 @@ async fn byte_cache_watch_lapsed_prefix_clears_the_watched_subtree() {
     let stack = byte_cache_stack(tmp.path(), backend).await;
     let child = Url::parse("mem:///dir/child").unwrap();
 
+    let mut events = open_watch(&stack, "mem:///").await;
     stack
         .read(read_request(child.as_str()), None)
         .await
@@ -2171,13 +3136,7 @@ async fn byte_cache_watch_lapsed_prefix_clears_the_watched_subtree() {
         1,
         "the availability fallback serves while the index is intact"
     );
-    inner.set_stat_error(None);
-
-    drain_watch(&stack, "mem:///").await;
-
-    // The Lapsed event cleared the watched subtree: with the backend
-    // unanswerable there is no fallback, so the read re-enters the backend.
-    inner.set_stat_error(Some(ErrorCode::Transient));
+    assert_eq!(events.next().unwrap().unwrap(), lapsed_event());
     stack
         .read(read_request(child.as_str()), None)
         .await
@@ -2187,6 +3146,7 @@ async fn byte_cache_watch_lapsed_prefix_clears_the_watched_subtree() {
         2,
         "a Lapsed event must prefix-clear the watched subtree's index"
     );
+    assert!(events.next().is_none());
 }
 
 // --- shared tee-generations registry across a SIGHUP rebuild ----------------
@@ -2202,12 +3162,10 @@ async fn shared_generations_block_cross_stack_tee_resurrection() {
 
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("cache")).unwrap();
-    std::fs::create_dir_all(tmp.path().join("state")).unwrap();
     // One process-cached Cache + one shared tee-generations registry, exactly as
     // the broker threads both (keyed by `cache_root`) across a SIGHUP reload.
     let cache = Arc::new(
         Cache::open(CacheConfig {
-            state_root: tmp.path().join("state"),
             cache_root: tmp.path().join("cache"),
         })
         .unwrap(),
@@ -2953,44 +3911,40 @@ async fn slow_materialize_does_not_republish_over_a_concurrent_mutation() {
 
 // --- a cache that cannot be written must degrade, not fail or go stale ------
 
-/// A byte-cache config whose `cache_root` is a symlink, so a test can repoint
-/// it mid-run at a tree where CAS publication is impossible (`sha256` is a
-/// regular file, so `create_dir_all` fails for every shard). The SQLite index
-/// lives under `state_root` and is unaffected, so rows written while the cache
-/// was healthy survive the switch.
+/// A byte-cache config over `<dir>/cache`, returned with that root, so a test
+/// can block one of the store's directories mid-run with [`block_cache_dir`]
+/// and restore it with [`unblock_cache_dir`]. The SQLite index lives under
+/// `<cache_root>/ovcache-1/state` and is never blocked, so rows written while the cache
+/// was healthy survive the block.
 #[cfg(unix)]
-fn byte_cache_config_repointable(dir: &std::path::Path) -> (LayerConfig, std::path::PathBuf) {
-    let healthy = dir.join("cache-healthy");
-    let blocked = dir.join("cache-blocked");
-    std::fs::create_dir_all(&healthy).unwrap();
-    std::fs::create_dir_all(&blocked).unwrap();
-    std::fs::write(blocked.join("sha256"), b"").unwrap();
-    std::fs::create_dir_all(dir.join("state")).unwrap();
-    let link = dir.join("cache");
-    std::os::unix::fs::symlink(&healthy, &link).unwrap();
-
-    let mut config = LayerConfig::new();
-    config.insert(
-        "cache_root".into(),
-        ConfigValue::String(link.to_string_lossy().into_owned()),
-    );
-    config.insert(
-        "state_root".into(),
-        ConfigValue::String(dir.join("state").to_string_lossy().into_owned()),
-    );
-    (config, link)
+fn byte_cache_config_blockable(dir: &std::path::Path) -> (LayerConfig, std::path::PathBuf) {
+    (byte_cache_config(dir), dir.join("cache"))
 }
 
-/// Repoint the symlink from `byte_cache_config_repointable` at `target`.
+/// Set the store's `name` directory aside and put a regular file in its place,
+/// so every operation that needs it fails: `sha256` blocks CAS publication
+/// (`create_dir_all` fails for every shard), `staging` blocks the staging
+/// files a fill writes.
 #[cfg(unix)]
-fn repoint_cache_root(dir: &std::path::Path, link: &std::path::Path, target: &str) {
-    let staging = dir.join("cache-repoint-staging");
-    std::os::unix::fs::symlink(dir.join(target), &staging).unwrap();
-    std::fs::rename(&staging, link).unwrap();
+fn block_cache_dir(cache_root: &std::path::Path, name: &str) {
+    let store = ovstorage_cache::CacheConfig::new(cache_root).store_dir();
+    let path = store.join(name);
+    std::fs::rename(&path, store.join(format!("{name}.aside"))).unwrap();
+    std::fs::write(&path, b"").unwrap();
 }
 
-// Unix-only: drives the failure by repointing a symlinked cache root
-// (`std::os::unix::fs::symlink`).
+/// Undo [`block_cache_dir`], so what the directory held is readable again.
+#[cfg(unix)]
+fn unblock_cache_dir(cache_root: &std::path::Path, name: &str) {
+    let store = ovstorage_cache::CacheConfig::new(cache_root).store_dir();
+    let path = store.join(name);
+    std::fs::remove_file(&path).unwrap();
+    let aside = store.join(format!("{name}.aside"));
+    std::fs::rename(aside, path).unwrap();
+}
+
+// Unix-only: drives the failure by renaming a directory of the live cache
+// root, which Windows refuses while the cache holds files open under it.
 #[cfg(unix)]
 #[tokio::test]
 async fn byte_cache_fill_failure_degrades_to_uncached_and_clears_the_stale_index() {
@@ -3001,7 +3955,7 @@ async fn byte_cache_fill_failure_degrades_to_uncached_and_clears_the_stale_index
     // serves bytes the read disproved), and it converts a successful backend
     // read into a hard error.
     let tmp = tempfile::tempdir().unwrap();
-    let (config, link) = byte_cache_config_repointable(tmp.path());
+    let (config, cache_root) = byte_cache_config_blockable(tmp.path());
     let backend = CacheProbe::new(b"payload", Vec::new());
     let stack = byte_cache_stack_with_config(backend.clone(), config).await;
     let address = Url::parse("mem:///obj").unwrap();
@@ -3015,7 +3969,7 @@ async fn byte_cache_fill_failure_degrades_to_uncached_and_clears_the_stale_index
 
     // The cache disk stops accepting writes, and the object changes
     // out-of-band. The next read proves v2 current but cannot cache it.
-    repoint_cache_root(tmp.path(), &link, "cache-blocked");
+    block_cache_dir(&cache_root, "sha256");
     backend.bump_version();
 
     let served = stack
@@ -3027,7 +3981,7 @@ async fn byte_cache_fill_failure_degrades_to_uncached_and_clears_the_stale_index
     // Restore the cache disk, so the index and v1's cached body are readable
     // again. Without this the fallback would be unavailable for an unrelated
     // reason and the assertion below would pass without proving anything.
-    repoint_cache_root(tmp.path(), &link, "cache-healthy");
+    unblock_cache_dir(&cache_root, "sha256");
 
     // The index must no longer name v1: this read proved it superseded, and a
     // stat outage would otherwise serve v1's cached body as current.
@@ -3195,20 +4149,18 @@ impl Layer for WriteRefusingBackend {
     }
 }
 
-/// Make `begin_streaming_put` fail by pointing the cache root at a tree whose
-/// `staging` is a regular file, so the staging directory cannot be created.
-/// Models the ordinary case the degraded branch exists for -- the streaming
-/// fill-slot budget being exhausted on a perfectly healthy cache -- which is
-/// load-dependent and so cannot be triggered deterministically.
+/// Make `begin_streaming_put` fail by blocking the store's `staging`, so no
+/// staging file can be created. Models the ordinary case the degraded branch
+/// exists for -- the streaming fill-slot budget being exhausted on a perfectly
+/// healthy cache -- which is load-dependent and so cannot be triggered
+/// deterministically.
 #[cfg(unix)]
-fn block_streaming_fills(dir: &std::path::Path) {
-    let blocked = dir.join("cache-nostage");
-    std::fs::create_dir_all(&blocked).unwrap();
-    std::fs::write(blocked.join("staging"), b"").unwrap();
+fn block_streaming_fills(cache_root: &std::path::Path) {
+    block_cache_dir(cache_root, "staging");
 }
 
-// Unix-only: drives the failure by repointing a symlinked cache root
-// (`std::os::unix::fs::symlink`).
+// Unix-only: drives the failure by renaming a directory of the live cache
+// root, which Windows refuses while the cache holds files open under it.
 #[cfg(unix)]
 #[tokio::test]
 async fn byte_cache_degraded_streamed_write_invalidates_when_the_backend_fails() {
@@ -3227,8 +4179,7 @@ async fn byte_cache_degraded_streamed_write_invalidates_when_the_backend_fails()
     // is kept as an end-to-end guard on the invariant, not as a witness for
     // that ordering, which is now structural.
     let tmp = tempfile::tempdir().unwrap();
-    let (config, link) = byte_cache_config_repointable(tmp.path());
-    block_streaming_fills(tmp.path());
+    let (config, cache_root) = byte_cache_config_blockable(tmp.path());
     let backend = WriteRefusingBackend::new(b"payload");
     let stack = byte_cache_stack_with_config(backend.clone(), config).await;
     let address = Url::parse("mem:///obj").unwrap();
@@ -3241,7 +4192,7 @@ async fn byte_cache_degraded_streamed_write_invalidates_when_the_backend_fails()
     assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
 
     // No streaming fill can be opened, so the write takes the degraded branch.
-    repoint_cache_root(tmp.path(), &link, "cache-nostage");
+    block_streaming_fills(&cache_root);
     let wrote = stack
         .write(
             Request {
@@ -3259,7 +4210,7 @@ async fn byte_cache_degraded_streamed_write_invalidates_when_the_backend_fails()
 
     // Restore the cache disk so the index and the cached body are readable
     // again -- otherwise the assertion below would be measuring unreadability.
-    repoint_cache_root(tmp.path(), &link, "cache-healthy");
+    unblock_cache_dir(&cache_root, "staging");
 
     backend.set_stat_error(Some(ErrorCode::Transient));
     let reads_before = backend.reads.load(Ordering::SeqCst);
@@ -3277,24 +4228,30 @@ async fn byte_cache_degraded_streamed_write_invalidates_when_the_backend_fails()
 /// availability row exists.
 #[cfg(unix)]
 fn availability_blob_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let conn = rusqlite::Connection::open(dir.join("state").join("index.sqlite")).unwrap();
+    let conn = rusqlite::Connection::open(
+        ovstorage_cache::CacheConfig::new(dir.join("cache"))
+            .state_dir()
+            .join("index.sqlite"),
+    )
+    .unwrap();
     let cas_key: Option<String> = conn
         .query_row(
-            "SELECT cas_key FROM entries WHERE resolved_target LIKE '%' || char(4) || '%'",
+            "SELECT cas_key FROM entries WHERE resolved_target LIKE '%' || char(6) || '%'",
             [],
             |row| row.get(0),
         )
         .ok();
     cas_key.map(|key| {
-        dir.join("cache")
+        ovstorage_cache::CacheConfig::new(dir.join("cache"))
+            .store_dir()
             .join("sha256")
             .join(&key[..2])
             .join(&key[2..])
     })
 }
 
-// Unix-only: drives the failure by repointing a symlinked cache root
-// (`std::os::unix::fs::symlink`).
+// Unix-only: drives the failure by renaming a directory of the live cache
+// root, which Windows refuses while the cache holds files open under it.
 #[cfg(unix)]
 #[tokio::test]
 async fn byte_cache_unprovable_publish_does_not_disarm_the_read_guard() {
@@ -3400,16 +4357,20 @@ async fn byte_cache_create_directory_invalidates_the_address() {
 /// Read the availability row's validator straight from the index, exactly as
 /// `last_known_validator` would. `None` means no row, or a tombstone.
 fn availability_validator(dir: &std::path::Path) -> Option<String> {
-    let conn = rusqlite::Connection::open(dir.join("state").join("index.sqlite")).ok()?;
+    let index = ovstorage_cache::CacheConfig::new(dir.join("cache"))
+        .state_dir()
+        .join("index.sqlite");
+    assert!(index.is_file());
+    let conn = rusqlite::Connection::open(index).unwrap();
     let cas_key: String = conn
         .query_row(
-            "SELECT cas_key FROM entries WHERE resolved_target LIKE '%' || char(4) || '%'",
+            "SELECT cas_key FROM entries WHERE resolved_target LIKE '%' || char(6) || '%'",
             [],
             |row| row.get(0),
         )
         .ok()?;
-    let blob = dir
-        .join("cache")
+    let blob = ovstorage_cache::CacheConfig::new(dir.join("cache"))
+        .store_dir()
         .join("sha256")
         .join(&cas_key[..2])
         .join(&cas_key[2..]);
@@ -3703,13 +4664,18 @@ async fn byte_cache_budget_admits_an_object_that_fits_beside_its_row() {
 /// after an invalidation, so counting all rows would conflate it with the
 /// orphaned body this asserts against.
 fn content_row_count(dir: &std::path::Path) -> i64 {
-    let conn = rusqlite::Connection::open(dir.join("state").join("index.sqlite")).unwrap();
+    let conn = rusqlite::Connection::open(
+        ovstorage_cache::CacheConfig::new(dir.join("cache"))
+            .state_dir()
+            .join("index.sqlite"),
+    )
+    .unwrap();
     let total: i64 = conn
         .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
         .unwrap();
     let availability: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM entries WHERE resolved_target LIKE '%' || char(4) || '%'",
+            "SELECT COUNT(*) FROM entries WHERE resolved_target LIKE '%' || char(6) || '%'",
             [],
             |row| row.get(0),
         )
@@ -3725,8 +4691,7 @@ async fn byte_cache_delete_reclaims_the_superseded_body() {
     // destroys the only pointer to it.
     //
     // Nothing else ever revisits that content row: it is keyed by an etag no
-    // future read will look up, invisible to the strict path, and with no
-    // `max_bytes` there is no eviction to catch it either. `delete` is the
+    // future read will look up, invisible until eviction. `delete` is the
     // sharpest case because it publishes no replacement validator at all.
     let tmp = tempfile::tempdir().unwrap();
     let backend = CacheProbe::new(b"payload", Vec::new());
@@ -3843,15 +4808,169 @@ async fn byte_cache_materialize_never_returns_an_evicted_path() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_pinned_delegate_survives_eviction_and_rewrite() {
+    // A delegate from a cache hit is pinned: until it drops, nothing the stack
+    // does may unlink, replace or rewrite the file at its path, so a consumer
+    // may map it (`OvStorage_LocalDelegate` in ovstorage.h). Here the cache is
+    // filled past its budget, which evicts every blob it may, and the object
+    // is rewritten, which supersedes the held blob's row.
+    const SIZE: usize = 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source.bin");
+    let original = vec![b'o'; SIZE];
+    std::fs::write(&source, &original).unwrap();
+    let backend = CacheProbe::materializing(&original, source.clone());
+    // Room for two objects.
+    let stack = byte_cache_stack_with_config(
+        backend.clone(),
+        byte_cache_config_budgeted(tmp.path(), 2 * SIZE as i64),
+    )
+    .await;
+    let write = |address: &str, body: Vec<u8>| {
+        stack.write(
+            Request::new(WriteRequest {
+                address: Url::parse(address).unwrap(),
+                body: Body::Bytes(body),
+                options: WriteOptions::default(),
+            }),
+            None,
+        )
+    };
+
+    stack
+        .materialize(read_request("file:///obj"), None)
+        .await
+        .unwrap(); // fill
+    let held = stack
+        .materialize(read_request("file:///obj"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.materializes.load(Ordering::SeqCst),
+        1,
+        "setup: the second materialize is a cache hit"
+    );
+    assert_ne!(held.path, source, "setup: the hit names the cache's blob");
+    assert!(held.guard.is_some(), "a cache hit's delegate is pinned");
+    let identity = same_file::Handle::from_path(&held.path).unwrap();
+
+    // Fill the cache past its budget: each buffered write is cached
+    // write-through as a blob of its own.
+    for filler in 0..4u8 {
+        write(&format!("file:///filler-{filler}"), vec![filler; SIZE])
+            .await
+            .unwrap();
+    }
+    let reads_before = backend.reads.load(Ordering::SeqCst);
+    stack
+        .read(read_request("file:///filler-0"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        reads_before + 1,
+        "setup: the fills ran eviction, which took the oldest filler"
+    );
+    // A new version of the object, through the stack: its row moves to the
+    // new body, superseding the held blob.
+    write("file:///obj", vec![b'n'; SIZE]).await.unwrap();
+
+    assert!(
+        held.path.exists(),
+        "eviction or the rewrite removed a pinned delegate's file"
+    );
+    assert!(
+        same_file::Handle::from_path(&held.path).unwrap() == identity,
+        "a pinned delegate's path must keep naming the file it was handed"
+    );
+    assert_eq!(
+        std::fs::read(&held.path).unwrap(),
+        original,
+        "a pinned delegate's bytes must stay the original content"
+    );
+
+    // Once the delegate drops, the blob is evictable like any other.
+    let held_path = held.path.clone();
+    drop(held);
+    for filler in 4..8u8 {
+        write(&format!("file:///filler-{filler}"), vec![filler; SIZE])
+            .await
+            .unwrap();
+    }
+    assert!(
+        !held_path.exists(),
+        "with its delegate dropped, the blob is evicted under pressure"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_cache_ranged_stream_pins_the_blob_until_dropped() {
+    const SIZE: usize = 256 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = CacheProbe::new(&vec![b'o'; SIZE], Vec::new());
+    let stack = byte_cache_stack_with_config(
+        backend.clone(),
+        byte_cache_config_budgeted(tmp.path(), 2 * SIZE as i64),
+    )
+    .await;
+    let write_filler = |filler: u8| {
+        stack.write(
+            Request::new(WriteRequest {
+                address: Url::parse(&format!("file:///filler-{filler}")).unwrap(),
+                body: Body::Bytes(vec![filler; SIZE]),
+                options: WriteOptions::default(),
+            }),
+            None,
+        )
+    };
+
+    stack.read(read_request("file:///obj"), None).await.unwrap();
+    let full_hit = stack.read(read_request("file:///obj"), None).await.unwrap();
+    let ReadResult::LocalDelegate(local) = full_hit else {
+        panic!("expected full cache hit LocalDelegate, got {full_hit:?}");
+    };
+    let blob_path = local.path.clone();
+    drop(local);
+
+    let mut request = read_request("file:///obj");
+    request.input.options.range = Some(ByteRange {
+        start: 0,
+        end_inclusive: None,
+    });
+    let ranged_hit = stack.read(request, None).await.unwrap();
+    let ReadResult::Stream { mut stream, info } = ranged_hit else {
+        panic!("expected ranged cache hit Stream, got {ranged_hit:?}");
+    };
+    assert_eq!(info.size, Some(SIZE as u64));
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+
+    for filler in 0..4 {
+        write_filler(filler).await.unwrap();
+    }
+    assert!(blob_path.exists(), "the unpolled stream must pin its blob");
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    assert!(first.iter().all(|&byte| byte == b'o'));
+    assert!(first.len() < SIZE, "the stream must read bounded chunks");
+    drop(stream);
+
+    for filler in 4..8 {
+        write_filler(filler).await.unwrap();
+    }
+    assert!(
+        !blob_path.exists(),
+        "dropping the stream must release its eviction pin"
+    );
+}
+
 #[tokio::test]
 async fn byte_cache_over_cap_read_reclaims_the_superseded_body() {
     // A read that proves a new validator but fills nothing -- over-cap here,
     // and equally a failed fill or a pass-through delegate -- drops its guard.
     // The guard clears the availability row, which is the ONLY pointer to the
     // superseded validator's content row: nothing keys on that etag again, the
-    // strict path can't see it, and the default cache has no budget to evict
-    // it. Clearing the row without reclaiming the body it named leaks one
-    // content row per such transition, forever.
+    // strict path cannot see it, and eviction can leave it below the target.
     let tmp = tempfile::tempdir().unwrap();
     let big = vec![9u8; 64];
     let backend = ResizingProbe::new(b"tiny", &big);
@@ -4338,7 +5457,7 @@ impl Layer for UntrustedStatStrongReadProbe {
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         let mut info = self.inner.stat(request, cancel).await?;
-        info.etag_strength = EtagStrength::Weak;
+        info.etag_strength = EtagStrength::Unspecified;
         Ok(info)
     }
 
@@ -4409,7 +5528,7 @@ async fn byte_cache_present_untrusted_stat_suppresses_read_result_fallback() {
     assert_eq!(
         availability_validator(tmp.path()),
         None,
-        "a present Weak stat must not publish a lost-backing fallback"
+        "an Unspecified stat without size/mtime must not publish a lost-backing fallback"
     );
 
     inner.set_stat_error(Some(ErrorCode::Transient));
@@ -4428,7 +5547,12 @@ async fn byte_cache_present_untrusted_stat_suppresses_read_result_fallback() {
 /// Every row in the cache index, availability rows included -- the residue a
 /// read leaves behind.
 fn total_row_count(dir: &std::path::Path) -> i64 {
-    let conn = rusqlite::Connection::open(dir.join("state").join("index.sqlite")).unwrap();
+    let conn = rusqlite::Connection::open(
+        ovstorage_cache::CacheConfig::new(dir.join("cache"))
+            .state_dir()
+            .join("index.sqlite"),
+    )
+    .unwrap();
     conn.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
         .unwrap()
 }
@@ -4479,7 +5603,7 @@ async fn byte_cache_probing_a_missing_address_leaves_no_rows() {
     // Snapshotting seeds an absent row, so a read that will never publish
     // against that seed has to take it back. An asset resolver walking
     // candidate paths would otherwise leave a row and a CAS blob per miss, and
-    // the default cache has no size budget to reclaim them.
+    // eviction leaves them alone below the target.
     let tmp = tempfile::tempdir().unwrap();
     let backend = MissingProbe::new();
     let stack = byte_cache_stack_with_config(backend.clone(), byte_cache_config(tmp.path())).await;

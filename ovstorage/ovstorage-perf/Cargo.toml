@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
+build = "build.rs"
 name = "ovstorage-perf"
 version.workspace = true
 edition.workspace = true
@@ -9,7 +10,8 @@ license.workspace = true
 publish = false
 
 # Performance measurement for ovstorage: criterion micro-benchmarks of the
-# hot read path (this crate's `benches/`), the stats + JSON report schema in
+# hot read path, the native C++17 stack-latency bench with POSIX baselines,
+# the stats + JSON report schema in
 # `src/lib.rs` (pure measurement bookkeeping, consumable without the storage
 # stack), and the live read-perf harness binary. The binary reuses the
 # integration suite's harness wholesale — same env-resolved targets, same
@@ -33,12 +35,14 @@ serde_json = "1.0.150"
 [dev-dependencies]
 async-trait = "0.1.89"
 bytes = "1.11.1"
+cc = "1.2.63"
 criterion = { version = "=0.8.2", default-features = false, features = [
     "async_tokio",
     "cargo_bench_support",
 ] }
 ovstorage = { workspace = true, features = ["test-codec"] }
 ovstorage-plugin-test.workspace = true
+tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["rt-multi-thread"] }
 
 # `bench = false` on the lib and bin targets keeps `cargo bench` from also
@@ -50,6 +54,11 @@ bench = false
 [[bench]]
 harness = false
 name = "stack_read"
+
+# Builds and runs the standalone native driver when the launcher executes.
+[[bench]]
+harness = false
+name = "stack_latency"
 
 [[bin]]
 bench = false

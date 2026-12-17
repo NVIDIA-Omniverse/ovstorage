@@ -49,43 +49,8 @@ typedef struct {
     InnerPluginState *plugin;
 } InnerLayerState;
 
-/*
- * The default vtables this fixture copies mint ABI values with the plugin-ABI
- * allocator, which plat.c defines as plain malloc/free on POSIX. Matching it
- * here is what lets the host reclaim anything this plugin hands over.
- */
-void *ovc_abi_alloc(size_t byte_count);
+/* plat.c provides the fixture's POSIX malloc/free ABI allocator. */
 void ovc_abi_free(void *allocation);
-
-void *ovc_abi_alloc(size_t byte_count)
-{
-    return malloc(byte_count == 0 ? 1 : byte_count);
-}
-
-void ovc_abi_free(void *allocation)
-{
-    free(allocation);
-}
-
-/*
- * plugin_values.c wipes secret payloads through this before releasing them,
- * and plat.c cannot come along: it defines the allocator pair above, and
- * overriding that pair is this fixture's entire mechanism. So the seam is
- * supplied here, matching plat.c's POSIX body.
- */
-void ovc_secure_zero(void *data, size_t byte_count);
-
-void ovc_secure_zero(void *data, size_t byte_count)
-{
-    volatile unsigned char *cursor;
-
-    cursor = (volatile unsigned char *)data;
-    while (byte_count != 0) {
-        *cursor = 0;
-        ++cursor;
-        --byte_count;
-    }
-}
 
 static void inner_layer_drop(void *state)
 {

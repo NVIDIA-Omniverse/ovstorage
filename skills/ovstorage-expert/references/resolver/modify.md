@@ -8,11 +8,11 @@ Before editing, read [architecture.md](../../../../ovstorage-usd-resolver/docs/a
 
 | Change | Edit | Tests to extend |
 | --- | --- | --- |
-| Claim another URI scheme | Build flag only: `OVS_USD_RESOLVER_URI_SCHEMES` ([configure.md](configure.md)) | Plugin-registration smoke; add a routed smoke if behavior differs |
+| Serve another URI scheme | Select `OvStorageUsdPrimaryResolver` and configure a provider route for the address ([configure.md](configure.md)) | `openusd_primary_only_schemes` covers resolver dispatch with a fake bridge. Open a stage with the configured stack to verify the provider. |
 | Identifier parsing, normalization, packages, SDF args | `src/identifier.cpp` | `tests/unit/identifier_tests.cpp` |
 | Resolve, open, write gates | `src/openusd/resolver.cpp`, `src/openusd/writable_asset.cpp` | `tests/openusd/*_smoke.cpp` |
-| Runtime options and validation | `include/ovstorage_usd_resolver/configuration.hpp`, `src/configuration.cpp` | `tests/unit/configuration_tests.cpp` |
-| Existence cache, tracing | `src/runtime.cpp` | `tests/unit/runtime_tests.cpp` |
+| `ResolverStorage` options and validation | `include/ovstorage_usd_resolver/configuration.hpp`, `src/configuration.cpp` | `tests/unit/configuration_tests.cpp` |
+| Existence cache, tracing | `src/storage.cpp` | `tests/unit/storage_tests.cpp` |
 | How ovstorage is called | `src/ovstorage_stack_bridge.cpp`; the contract is `include/ovstorage_usd_resolver/storage_bridge.hpp` | Bridge unit tests plus SDK-backed bridge smokes |
 | CLI output or errors | `tools/ovstorage_usd_resolver_cli.cpp` and [cli-reference.md](../../../../ovstorage-usd-resolver/docs/cli-reference.md) | `tests/no_sdk/` CLI scripts |
 

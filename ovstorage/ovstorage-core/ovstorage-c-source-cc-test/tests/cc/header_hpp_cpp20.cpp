@@ -20,6 +20,7 @@
 // coroutine method, and every builder verb to be instantiated, which is
 // what turns a stale signature into a compile error here.
 
+#define OVSTORAGE_NO_ORIGINAL_NAMES 1
 #include "ovstorage.hpp"
 
 #include <cstddef>
@@ -27,9 +28,14 @@
 namespace {
 
 // Opaque-handle pointer sizes from the C ABI.
-constexpr std::size_t sz_handle_ptr = sizeof(::OvStorage_LayerHandle *);
-constexpr std::size_t sz_stack_ptr = sizeof(::OvStorage_Stack *);
-constexpr std::size_t sz_status = sizeof(::OvStorage_Status);
+constexpr std::size_t sz_handle_ptr = sizeof(::ovstorage_layer_handle_t *);
+constexpr std::size_t sz_stack_ptr = sizeof(::ovstorage_stack_t *);
+constexpr std::size_t sz_status = sizeof(::ovstorage_status_t);
+
+static_assert(!std::is_copy_constructible_v<ovstorage::ConnectionChange>);
+static_assert(!std::is_copy_assignable_v<ovstorage::ConnectionChange>);
+static_assert(std::is_nothrow_move_constructible_v<ovstorage::ConnectionChange>);
+static_assert(std::is_nothrow_move_assignable_v<ovstorage::ConnectionChange>);
 
 // The three read verbs are overloaded on `ReadOptions`, so `auto` cannot
 // deduce a member pointer to them. Spelling both signatures is the stronger
@@ -83,23 +89,34 @@ template <class T>
 using ranged_read_fn = ovstorage::task<T> (ovstorage::LayerHandle::*)(
     std::string, ovstorage::ReadOptions, const ovstorage::CancelToken*) const;
 
+// `read_into` is overloaded the same way, with the caller's buffer.
+using read_into_result = std::pair<std::size_t, ovstorage::Info>;
+using read_into_fn = ovstorage::task<read_into_result> (ovstorage::LayerHandle::*)(
+    std::string, std::span<std::byte>, const ovstorage::CancelToken*) const;
+using ranged_read_into_fn =
+    ovstorage::task<read_into_result> (ovstorage::LayerHandle::*)(
+        std::string, std::span<std::byte>, ovstorage::ReadOptions,
+        const ovstorage::CancelToken*) const;
+
 // `stat` and `list` are overloaded on their C options struct, so `auto`
 // cannot deduce a member pointer to either; both arities are pinned.
 using stat_fn = ovstorage::task<ovstorage::Info> (ovstorage::LayerHandle::*)(
-    std::string, bool, const ovstorage::CancelToken*) const;
+    std::string, ovstorage::InfoFields, const ovstorage::CancelToken*) const;
 using options_stat_fn =
     ovstorage::task<ovstorage::Info> (ovstorage::LayerHandle::*)(
-        std::string, OvStorage_StatOptions, const ovstorage::CancelToken*) const;
+        std::string, ovstorage_stat_options_t, const ovstorage::CancelToken*) const;
 using list_fn = ovstorage::task<ovstorage::List> (ovstorage::LayerHandle::*)(
     std::string,
     bool,
-    std::uint32_t,
-    std::string,
-    bool,
+    ovstorage::InfoFields,
+    std::size_t,
     const ovstorage::CancelToken*) const;
 using options_list_fn =
     ovstorage::task<ovstorage::List> (ovstorage::LayerHandle::*)(
-        std::string, OvStorage_ListOptions, const ovstorage::CancelToken*) const;
+        std::string, ovstorage_list_options_t, std::size_t,
+        const ovstorage::CancelToken*) const;
+using invalidate_cached_metadata_subtree_fn = ovstorage::task<void> (
+    ovstorage::LayerHandle::*)(std::string, const ovstorage::CancelToken*) const;
 
 template <class T>
 concept has_rvalue_info = requires(T&& value) {
@@ -154,19 +171,19 @@ void instantiate_wrapper_types()
     ovstorage::RootInfoList root_infos;
     ovstorage::KindDescriptorList kinds;
     ovstorage::CancelToken cancel;
-    OvStorage_Info raw_info{};
+    ovstorage_info_t raw_info{};
     raw_info.address = "file:///moved";
-    raw_info.kind = OvStorage_ObjectKind_Directory;
+    raw_info.kind = OVSTORAGE_OBJECT_KIND_DIRECTORY;
     raw_info.etag_strength = OVSTORAGE_ETAG_STRENGTH_WEAK;
     raw_info.versioned_address = "file:///moved?v=1";
-    ovstorage::Info owned_info(ovstorage_info_clone(&raw_info));
+    ovstorage::Info owned_info(ovstorage_clone_info(&raw_info));
     ovstorage::Info moved_info(std::move(owned_info));
     assert(moved_info.address() == "file:///moved");
     assert(moved_info.etag_strength() == OVSTORAGE_ETAG_STRENGTH_WEAK);
     assert(moved_info.has_versioned_address());
     assert(moved_info.versioned_address() == "file:///moved?v=1");
     assert(owned_info.address().empty());
-    assert(owned_info.kind() == OvStorage_ObjectKind_File);
+    assert(owned_info.kind() == OVSTORAGE_OBJECT_KIND_FILE);
     assert(owned_info.etag_strength() == OVSTORAGE_ETAG_STRENGTH_UNSPECIFIED);
     assert(!owned_info.has_versioned_address());
     assert(!owned_info.versioned_address().has_value());
@@ -187,11 +204,11 @@ void instantiate_wrapper_types()
     (void)info.system_metadata();
     (void)info.user_metadata();
     (void)list.size();
-    (void)list.next_page_token();
+    (void)list.truncated();
     (void)list.address(0);
     (void)list.info(0).clone();
     (void)versions.size();
-    (void)versions.next_page_token();
+    (void)versions.truncated();
     (void)versions.address(0);
     (void)versions.info(0).clone();
     (void)write_stream.valid();
@@ -204,23 +221,25 @@ void instantiate_wrapper_types()
     //
     // The C structs and the C++ wrapper are separate hand-written models of
     // one surface, and a field added to the first and forgotten in the
-    // second is invisible: `WatchDirectoryOptions::has_since` shipped that
-    // way, and only the empty-cursor case — the one the flag exists for —
-    // misbehaved, silently. Naming each one costs a line and turns the next
-    // omission into a build failure instead of a review finding.
+    // second is invisible until a caller reaches for it. Naming each one
+    // costs a line and turns the next omission into a build failure instead
+    // of a review finding.
     //
     // Options-shaped structs are ASSIGNED, so a missing field fails to
     // compile here. Result-shaped types are read through their accessor,
     // so a missing accessor does the same.
+    read_options.if_match_etag = std::string("etag");
+    read_options.max_bytes = std::uint64_t{0};
     write_options.no_overwrite = false;
     write_options.if_match_etag = std::string("etag");
     write_options.size_hint = std::uint64_t{0};
-    watch_options.has_since = true;
+    watch_options.include_metadata_changes = true;
 
     (void)caps.supports_write();
     (void)caps.supports_write_stream();
     (void)caps.supports_write_redirect();
     (void)caps.supports_delete();
+    (void)caps.supports_if_match_delete();
     (void)caps.supports_create_directory();
     (void)caps.supports_delete_directory();
     (void)caps.supports_no_overwrite_write();
@@ -235,7 +254,6 @@ void instantiate_wrapper_types()
     (void)caps.wants_list_backed_stat();
     (void)caps.populates_subdirectory_metadata();
     (void)caps.populates_effective_permissions_on_stat();
-    (void)caps.watch_directory_resumable();
     (void)caps.watch_directory_kinds();
     (void)caps.version_list_order();
     (void)caps.watch_directory_max_lag_nanos();
@@ -262,13 +280,15 @@ void instantiate_wrapper_types()
 
     (void)root_info.owning_target();
     (void)root_info.range_read_strategy();
+    (void)root_info.services();
+    (void)root_info.services_refreshed_at_unix_nanos();
 
     (void)event.failed_error_code_name();
 
     // `PluginRejected` needs no wrapper work: `Error::code()` returns the
     // C enum itself, so a new discriminant is reachable the moment the
     // header carries it. Named anyway, so the accounting is complete.
-    (void)OvStorage_Status_PluginRejected;
+    (void)OVSTORAGE_STATUS_PLUGIN_REJECTED;
     (void)attribute_patch.visible;
     (void)caps.raw();
     (void)connection.id();
@@ -319,9 +339,9 @@ void instantiate_wrapper_types()
     (void)event.succeeded_connection();
     (void)event.failed_error_code();
     (void)event.failed_error_message();
-    assert(connection.source_kind() == OvStorage_ConnectionSourceKind_Runtime);
-    assert(event.kind() == OvStorage_AuthEventKind_Cancelled);
-    assert(event.failed_error_code() == OvStorage_Status_Ok);
+    assert(connection.source_kind() == OVSTORAGE_CONNECTION_SOURCE_KIND_RUNTIME);
+    assert(event.kind() == OVSTORAGE_AUTH_EVENT_KIND_CANCELLED);
+    assert(event.failed_error_code() == OVSTORAGE_STATUS_OK);
 
     // task<T> awaiter machinery: just name the types.
     using task_info = ovstorage::task<ovstorage::Info>;
@@ -342,6 +362,8 @@ void instantiate_wrapper_types()
         &ovstorage::LayerHandle::read_stream;
     ranged_read_fn<std::vector<std::byte>> ranged_read_stream_fn =
         &ovstorage::LayerHandle::read_stream;
+    read_into_fn plain_read_into_fn = &ovstorage::LayerHandle::read_into;
+    ranged_read_into_fn ranged_read_into = &ovstorage::LayerHandle::read_into;
     read_fn<ovstorage::LocalDelegate> read_local_file_fn =
         &ovstorage::LayerHandle::read_local_file;
     ranged_read_fn<ovstorage::LocalDelegate> ranged_read_local_file_fn =
@@ -363,16 +385,21 @@ void instantiate_wrapper_types()
     auto delete_fn = &ovstorage::LayerHandle::delete_object;
     list_fn plain_list_fn = &ovstorage::LayerHandle::list;
     options_list_fn options_list = &ovstorage::LayerHandle::list;
+    invalidate_cached_metadata_subtree_fn invalidate_cached_metadata_subtree =
+        &ovstorage::LayerHandle::invalidate_cached_metadata_subtree;
     auto list_versions_fn = &ovstorage::LayerHandle::list_versions;
     auto copy_fn = &ovstorage::LayerHandle::copy;
     auto rename_fn = &ovstorage::LayerHandle::rename;
     auto mkdir_fn = &ovstorage::LayerHandle::create_directory;
     auto rmdir_fn = &ovstorage::LayerHandle::delete_directory;
+    auto update_layer_config_fn = &ovstorage::LayerHandle::update_layer_config;
     auto update_md_fn = &ovstorage::LayerHandle::update_metadata;
     auto check_access_fn = &ovstorage::LayerHandle::check_access;
     auto probe_fn = &ovstorage::LayerHandle::probe;
     auto add_conn_fn = &ovstorage::LayerHandle::add_connection;
+    auto replace_conn_fn = &ovstorage::LayerHandle::replace_connection;
     auto list_conns_fn = &ovstorage::LayerHandle::list_connections;
+    auto watch_connections_fn = &ovstorage::LayerHandle::watch_connections;
     auto remove_conn_fn = &ovstorage::LayerHandle::remove_connection;
     auto update_creds_fn = &ovstorage::LayerHandle::update_connection_credentials;
     auto update_attributes_fn =
@@ -384,11 +411,15 @@ void instantiate_wrapper_types()
     auto export_handle_fn = &ovstorage::LayerHandle::export_handle;
     auto import_handle_fn = &ovstorage::LayerHandle::import_handle;
     (void)plain_stat_fn;
+    (void)invalidate_cached_metadata_subtree;
+    (void)update_layer_config_fn;
     (void)options_stat;
     (void)read_bytes_fn;
     (void)ranged_read_bytes_fn;
     (void)read_stream_fn;
     (void)ranged_read_stream_fn;
+    (void)plain_read_into_fn;
+    (void)ranged_read_into;
     (void)read_local_file_fn;
     (void)ranged_read_local_file_fn;
     (void)plain_write_fn;
@@ -412,7 +443,9 @@ void instantiate_wrapper_types()
     (void)check_access_fn;
     (void)probe_fn;
     (void)add_conn_fn;
+    (void)replace_conn_fn;
     (void)list_conns_fn;
+    (void)watch_connections_fn;
     (void)remove_conn_fn;
     (void)update_creds_fn;
     (void)update_attributes_fn;

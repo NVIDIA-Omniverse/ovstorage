@@ -5,8 +5,9 @@
 
 use ovstorage_plugin::connection::GrantPolicy;
 use ovstorage_plugin::{
-    AuthAttempt, AuthReason, Capabilities, ConnectionAuthState, ConnectionRequest, Error,
-    ErrorCode, Result, SecretBundle, SecretValue, StorageBackendKindDescriptor, Url, race_cancel,
+    AddressVisibility, AuthAttempt, AuthReason, Capabilities, ConnectionAuthState,
+    ConnectionRequest, Error, ErrorCode, InfoFields, Result, SecretBundle, SecretValue,
+    StorageBackendKindDescriptor, Url, address, race_cancel,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +15,7 @@ use crate::auth::{
     self, DiscoveryState, drive_client_credentials_grant, drive_refresh_token_grant,
 };
 use crate::config;
+use crate::setup::{CallDeadline, with_setup_deadline};
 use crate::transport::OmniverseStorageTransport;
 
 pub(crate) const PLUGIN_NAME: &str = "omniverse-storage-service";
@@ -120,13 +122,25 @@ pub fn descriptor_capabilities() -> Capabilities {
         supports_write_stream: true,
         supports_write_redirect: true,
         supports_delete: true,
+        supports_if_match_delete: true,
         supports_server_side_copy: true,
         supports_server_side_rename: true,
         supports_atomic_rename: true,
         has_real_directories: true,
         supports_list: true,
-        supports_list_stream: true,
-        wants_list_backed_stat: false,
+        // A `ListStat` entry's `resource_info` is the `ResourceInfo` a `Stat`
+        // answers, decoded by the same `object_info_from` (identity as a
+        // strong etag, size, modification time), so a metadata cache may
+        // answer a plain object stat from the parent listing: one listing
+        // answers every probe in a folder, found or missing, instead of a
+        // `Stat` each, and a missing object costs no trailing-slash
+        // `ListStat` folder probe after its NotFound. The cache still sends
+        // two shapes to `Stat`: a `;` path-suffixed version (`file.usd;2`),
+        // which the listing does not hold, and an item listed without
+        // `resource_info`, which carries none of these fields.
+        wants_list_backed_stat: true,
+        list_entry_fields: InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG,
+        stat_fields: InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG,
         supports_recursive_list: false,
         supports_create_directory: true,
         supports_delete_directory: true,
@@ -145,7 +159,6 @@ pub fn descriptor_capabilities() -> Capabilities {
             modified: false,
             metadata_changed: false,
         },
-        watch_directory_resumable: true,
         watch_directory_max_lag: None,
         // Always offer write_redirect first; the server's FetchWriteTypeInfo
         // tells us per-write whether to actually surface a redirect.
@@ -156,24 +169,16 @@ pub fn descriptor_capabilities() -> Capabilities {
 /// The capability set a *connection* advertises, as opposed to the kind-wide
 /// set in [`descriptor_capabilities`].
 ///
-/// They differ only in directory watching. `watch_directory` runs over the
-/// `notification-consumer` service, and only `/api/v1/services` can name that
-/// endpoint — a connection configured with a direct gRPC endpoint has no way to
-/// reach it, so it does not advertise it. This is the same rule the auth
-/// surface follows, one layer down: a capability whose only transport is
-/// unreachable is not a capability, and saying so up front beats failing at the
-/// first `watch_directory` call.
+/// They differ only in directory watching. Watch is offered exactly when a
+/// `notification-consumer` endpoint is reachable: always through discovery,
+/// and on a direct connection only with `notification_address` configured.
 ///
-/// The descriptive fields are cleared with it, because a `kinds` set or a
-/// resumable flag on a watch that is not offered describes nothing. Azure does
-/// the same for `watch_directory_kinds`, emptying it in the arm where watch is
-/// unavailable. It is not evidence for `watch_directory_resumable`, and neither
-/// is S3: both hold that field `false` unconditionally, so this is the only
-/// backend where clearing it is a live question. It is cleared on its own
-/// merits.
-pub fn connection_capabilities(has_discovery: bool) -> Capabilities {
+/// The descriptive `kinds` set is cleared with it, because a `kinds` set on a
+/// watch that is not offered describes nothing. Azure does the same for
+/// `watch_directory_kinds`, emptying it in the arm where watch is unavailable.
+pub fn connection_capabilities(has_notification_endpoint: bool) -> Capabilities {
     let mut capabilities = descriptor_capabilities();
-    if !has_discovery {
+    if !has_notification_endpoint {
         capabilities.supports_watch_directory = false;
         capabilities.watch_directory_kinds = ovstorage_plugin::ChangeKindSet {
             created: false,
@@ -181,71 +186,122 @@ pub fn connection_capabilities(has_discovery: bool) -> Capabilities {
             modified: false,
             metadata_changed: false,
         };
-        capabilities.watch_directory_resumable = false;
     }
     capabilities
 }
 
-pub(crate) async fn list_top_level_addresses(
+/// Discover the connection's browsable roots and literal-prefix routing roots.
+/// Visible roots win at the same node; hidden ancestors still route siblings
+/// of a visible folder. Both bring-up and watcher snapshots use this policy.
+/// `ListTopLevelAddresses` and `ListRoutes` are independent, so both are in
+/// flight at once and a discovery costs the slower of the two. When both
+/// fail, `ListTopLevelAddresses`'s error is reported. Each runs
+/// under its own setup deadline. Channel setup has its own bounds: each
+/// services-document request its setup deadline, and the connect its connect
+/// timeout.
+pub(crate) async fn discover_address_space(
     transport: &OmniverseStorageTransport,
-) -> Result<Vec<Url>> {
+) -> Result<Vec<(Url, AddressVisibility)>> {
     use ovstorage_services_protos::nvidia::omniverse::storage::capabilities::v1alpha as cap;
-    let mut client = transport.capabilities_client().await?;
-    let response = client
-        .list_top_level_addresses(cap::ListTopLevelAddressesRequest {})
-        .await
-        .map_err(crate::convert::map_status)?;
-    Ok(response
-        .into_inner()
-        .items
-        .into_iter()
-        // Validated by the SAME function the backend's copy of this RPC uses.
-        // Two validators over one wire format is two answers to "is this root
-        // admissible", and the two are not consulted at the same time: this
-        // copy runs at bring-up and on credential rotation, the backend's runs
-        // for `watch_address_roots`, whose `Snapshot` replaces the route table
-        // outright. A root only this copy admits is therefore installed at
-        // bring-up and disappears on the first watcher snapshot, never to
-        // return — a route that flickers rather than one that is refused.
-        //
-        // The rule it applies: an address the URL parser or ovstorage's
-        // canonicalization would move names a different node than it spells,
-        // and an authority-less one can never match a request at all, because
-        // every request address is parsed through `address::parse`, which
-        // refuses that class.
-        //
-        // Skipping is right here where the other returned-address boundaries
-        // refuse: a listing has a remainder the caller still sees, and one
-        // unusable root must not cost every usable sibling. It warns because a
-        // silently shorter route table is indistinguishable from a server that
-        // published fewer roots.
-        //
-        // Per rejected root, where the backend's copy of this RPC emits one
-        // aggregated `warn!` with counts. The shapes differ on purpose: this
-        // copy runs once at bring-up, where naming each rejected root is what
-        // an operator needs and the cardinality is the configuration's; the
-        // backend's runs on every watcher snapshot, where per-entry logging
-        // would repeat forever.
-        .filter_map(|entry| {
-            match crate::backend::parse_server_address(
-                &entry.top_level_address,
-                "top-level address",
-            ) {
-                Ok(address) => Some(address),
-                Err(error) => {
-                    tracing::warn!(
-                        target: "ovstorage.omniverse_storage_service.factory",
-                        plugin = "omniverse-storage-service",
-                        address = %crate::backend::redacted_address(&entry.top_level_address),
-                        reason = %error.message(),
-                        "omniverse-storage-service: top-level address is not addressable; \
-                         omitted from the route table",
-                    );
-                    None
-                }
+    // Routine refreshes preserve identity; direct bearers have no readable principal.
+    let generation = transport.address_space_generation();
+    let client = transport.capabilities_client().await?;
+    let top_level_call = async {
+        with_setup_deadline("ListTopLevelAddresses", || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .list_top_level_addresses(cap::ListTopLevelAddressesRequest {})
+                    .await
             }
         })
-        .collect())
+        .await?
+        .map(tonic::Response::into_inner)
+        .map_err(crate::convert::map_status)
+    };
+    let routes_call = async {
+        let answer = with_setup_deadline("ListRoutes", || {
+            let mut client = client.clone();
+            async move { client.list_routes(cap::ListRoutesRequest {}).await }
+        })
+        .await?;
+        match answer {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Default::default()),
+            Err(status) => Err(crate::convert::map_status(status)),
+        }
+    };
+    // Either failure fails the discovery, and when both fail the
+    // `ListTopLevelAddresses` error is the one reported, whichever reply
+    // arrives first: a run must not park on one code and hard-fail on
+    // another by timing alone. So only a `ListTopLevelAddresses` failure ends
+    // the discovery early (it wins anyway); a `ListRoutes` failure is held
+    // until `ListTopLevelAddresses` has answered.
+    let (top_level, routes) = tokio::try_join!(top_level_call, async { Ok(routes_call.await) })?;
+    let routes = routes?;
+    if transport.address_space_generation() != generation {
+        return Err(Error::new(
+            ErrorCode::Transient,
+            "omniverse-storage-service: address discovery was superseded by newer credentials",
+        ));
+    }
+    let mut roots: Vec<(Url, AddressVisibility)> = Vec::new();
+    let mut rejected_addresses = Vec::new();
+    for entry in top_level.items {
+        match crate::backend::parse_server_address(&entry.top_level_address, "top-level address") {
+            Ok(url) => {
+                if !roots.iter().any(|(root, _)| address::same_node(root, &url)) {
+                    roots.push((url, AddressVisibility::Visible));
+                }
+            }
+            Err(_) => {
+                rejected_addresses.push(crate::backend::redacted_address(&entry.top_level_address))
+            }
+        }
+    }
+    if !rejected_addresses.is_empty() {
+        tracing::warn!(
+            target: "ovstorage.omniverse_storage_service.factory",
+            plugin = "omniverse-storage-service",
+            rejected = ?rejected_addresses,
+            "omniverse-storage-service: ListTopLevelAddresses returned entries that failed address validation",
+        );
+    }
+    let mut rejected_routes = Vec::new();
+    for route in routes.items {
+        let Some(cap::route::RouteType::WildcardPattern(pattern)) = route.route_type else {
+            continue;
+        };
+        let prefix = pattern
+            .strip_suffix("/**")
+            .filter(|prefix| !prefix.contains('*'));
+        let parsed = prefix
+            .and_then(|prefix| crate::backend::parse_server_address(prefix, "route prefix").ok());
+        let Some(url) = parsed else {
+            rejected_routes.push(crate::backend::redacted_address(&pattern));
+            continue;
+        };
+        if roots
+            .iter()
+            .any(|(root, _)| address::is_ancestor_or_self(root, &url))
+        {
+            continue;
+        }
+        // Hidden ancestors subsume hidden descendants while preserving browsable folders.
+        roots.retain(|(root, visibility)| {
+            *visibility == AddressVisibility::Visible || !address::is_ancestor_or_self(&url, root)
+        });
+        roots.push((url, AddressVisibility::Hidden));
+    }
+    if !rejected_routes.is_empty() {
+        tracing::warn!(
+            target: "ovstorage.omniverse_storage_service.factory",
+            plugin = "omniverse-storage-service",
+            rejected = ?rejected_routes,
+            "omniverse-storage-service: ListRoutes entries omitted; routing requires an addressable literal prefix ending in /** with no other wildcard",
+        );
+    }
+    Ok(roots)
 }
 
 /// Build a `DiscoveryState` from a `ConnectionRequest`, optionally seeding it
@@ -263,7 +319,10 @@ pub async fn build_auth_state(
     // Share one `reqwest::Client` between discovery and the initial grant.
     // `reqwest::Client` is internally Arc'd, so the clone into the state is
     // cheap and reuses the connection pool / TLS config.
-    let http = reqwest::Client::new();
+    let http = ovstorage_http::client_builder()
+        .http1_only()
+        .build()
+        .expect("direct HTTP client init");
     let state = DiscoveryState::new(client_name);
     // Connection bring-up is a registered path → `AllowConsuming` (never a probe), so a
     // warm-continue refresh-token grant is driven rather than reported
@@ -279,6 +338,14 @@ pub async fn build_auth_state(
     .await?
     {
         SeedOutcome::State(state) => state,
+        SeedOutcome::NoAuthConfig => {
+            if let Some(discovery_url) = discovery_url
+                && !crate::driver::offers_no_credential(&request.credentials)
+            {
+                warn_credentials_ignored_without_auth_config(discovery_url);
+            }
+            ConnectionAuthState::Anonymous
+        }
         // Unreachable under `AllowConsuming` (only a `NonConsumingOnly` probe
         // yields `WouldConsume`); park defensively rather than panic.
         SeedOutcome::WouldConsume => ConnectionAuthState::AwaitingAuth {
@@ -320,6 +387,39 @@ pub(crate) fn warn_direct_credentials_unusable() {
     );
 }
 
+/// Say that a credential supplied for a discovery connection is ignored
+/// because the deployment publishes no auth-config, so the connection is
+/// anonymous. Without this, a host that supplied a token gets an anonymous
+/// connection and no signal that its token is not being sent.
+///
+/// Names the discovery address, redacted, and nothing from the bundle: every
+/// field of it is a secret by construction.
+pub(crate) fn warn_credentials_ignored_without_auth_config(discovery_url: &str) {
+    tracing::warn!(
+        target: "ovstorage.omniverse_storage_service.auth",
+        plugin = "omniverse-storage-service",
+        discovery_url = %crate::transport::redacted(discovery_url),
+        "omniverse-storage-service: the credential supplied for this connection is ignored \
+         because the deployment publishes no auth-config; the connection is anonymous",
+    );
+}
+
+/// Whether a failed token grant produced no verdict on the credential: the
+/// grant future did not finish within the setup deadline, which covers
+/// sending the request and reading the whole response, body included. Such a
+/// failure is returned as an error rather than as an auth state, so the
+/// connection parks as `BackendUnreachable` instead of asking for a sign-in
+/// the credential may not need. The endpoint may have sent a refusal's status
+/// before its body stalled; that grant parks as an outage, and the next attempt
+/// after the cooldown classifies the refusal once its body arrives. Every
+/// error the grant itself reports keeps its auth-state mapping: its
+/// `Transient` covers refusals the endpoint answered (a 403, or a 400 such as
+/// `unauthorized_client`) as well as failures to reach it, so nothing but the
+/// deadline's expiry marks a grant that produced no verdict.
+fn gave_no_verdict(err: &Error) -> bool {
+    err.code() == ErrorCode::DeadlineExceeded
+}
+
 /// Result of [`seed_connection_auth`]: the resolved [`ConnectionAuthState`], or a
 /// signal that the ONLY path to a bearer would consume a one-time refresh token —
 /// which a [`GrantPolicy::NonConsumingOnly`] probe must refuse rather than burn
@@ -328,6 +428,11 @@ pub(crate) fn warn_direct_credentials_unusable() {
 pub(crate) enum SeedOutcome {
     State(ConnectionAuthState),
     WouldConsume,
+    /// The deployment answered `/api/v1/auth-config` with `NotConfigured`: it
+    /// is anonymous, and no credential in the bundle was installed. Distinct
+    /// from `State(Anonymous)` so the caller, which holds the connection's
+    /// warn-once latch, can report a credential that was supplied and ignored.
+    NoAuthConfig,
 }
 
 /// Seed `state` from `creds` — fetch auth-config/OIDC (a `NotConfigured`
@@ -362,15 +467,15 @@ pub(crate) async fn seed_connection_auth(
     };
     race_cancel(cancel.as_ref(), async move {
         // No auth-config published → server is anonymous-friendly.
-        let auth_config = match auth::fetch_auth_config(http, discovery_url).await {
+        let auth_config = match auth::fetch_auth_config(http, discovery_url, CallDeadline::Setup).await {
             Ok(cfg) => cfg,
             Err(err) if err.code() == ErrorCode::NotConfigured => {
-                return Ok(SeedOutcome::State(ConnectionAuthState::Anonymous));
+                return Ok(SeedOutcome::NoAuthConfig);
             }
             Err(err) => return Err(err),
         };
         state.install_auth_config(auth_config.clone()).await;
-        let oidc_config = auth::fetch_oidc_config(http, &auth_config).await?;
+        let oidc_config = auth::fetch_oidc_config(http, &auth_config, CallDeadline::Setup).await?;
         state.install_oidc_config(oidc_config).await;
         if let Some(SecretValue::OAuthToken {
             token,
@@ -407,12 +512,27 @@ pub(crate) async fn seed_connection_auth(
                 if policy == GrantPolicy::NonConsumingOnly {
                     return Ok(SeedOutcome::WouldConsume);
                 }
-                if let Err(err) = drive_refresh_token_grant(http, state).await {
+                // One bounded attempt: a stalled token endpoint parks the
+                // connection instead of holding the add. A provider that
+                // rotates the refresh token and answers after the deadline
+                // loses the rotated token, as a host's cancellation of the add
+                // loses it; a later attempt replays the stored token, which
+                // either succeeds (the grant never consumed it) or is refused
+                // and asks for a sign-in, which is what marking the stored
+                // token spent would have asked for at once.
+                let grant = crate::setup::once_within_setup_deadline(
+                    "refresh-token grant",
+                    drive_refresh_token_grant(http, state),
+                );
+                if let Err(err) = grant.await {
                     tracing::warn!(
                         target: "ovstorage.omniverse_storage_service.auth",
                         error = %err.message(),
                         "omniverse-storage-service: initial refresh failed; connection awaits auth"
                     );
+                    if gave_no_verdict(&err) {
+                        return Err(err);
+                    }
                     return Ok(SeedOutcome::State(ConnectionAuthState::AwaitingAuth {
                         reason: AuthReason::RefreshTokenExpired,
                         last_attempt: Some(AuthAttempt {
@@ -441,7 +561,12 @@ pub(crate) async fn seed_connection_auth(
             state
                 .set_client_credentials(client_id.clone(), client_secret.clone())
                 .await;
-            match drive_client_credentials_grant(http, state, &client_id, &client_secret).await {
+            // One bounded attempt, like the refresh-token grant above.
+            let grant = crate::setup::once_within_setup_deadline(
+                "client_credentials grant",
+                drive_client_credentials_grant(http, state, &client_id, &client_secret),
+            );
+            match grant.await {
                 Ok(_) => {
                     let expires_at = state.access_token_expires_at().await;
                     return Ok(SeedOutcome::State(ConnectionAuthState::Authenticated {
@@ -455,6 +580,9 @@ pub(crate) async fn seed_connection_auth(
                         error = %err.message(),
                         "omniverse-storage-service: initial client_credentials grant failed; connection awaits auth"
                     );
+                    if gave_no_verdict(&err) {
+                        return Err(err);
+                    }
                     let reason = match err.code() {
                         ErrorCode::AuthRequired
                         | ErrorCode::AuthExpired
@@ -478,6 +606,10 @@ pub(crate) async fn seed_connection_auth(
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "address_discovery_tests.rs"]
+mod address_discovery_tests;
 
 #[cfg(test)]
 mod tests {

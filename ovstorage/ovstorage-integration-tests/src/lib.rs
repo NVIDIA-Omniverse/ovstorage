@@ -47,14 +47,20 @@
 //!   turning the live job vacuously green. "Connected" means the connection
 //!   authenticated: an `Ok` carrying `AwaitingAuth` is a rejected credential
 //!   parked for a re-auth that will never come, and counts as a failure.
-//! - `OVSTORAGE_FORBID_LIVE_BACKENDS=azure,s3,gcs,huggingface` — a listed
-//!   target the environment supplied a live fixture (and, where the backend
-//!   needs one, credentials) for fails the run, at RESOLVE time, before any
-//!   connection is constructed. This is what makes the credential-free PR job
-//!   provably off the live services, and checking it before connecting is what
-//!   stops the hermetic run from doing the live I/O it is about to declare
-//!   forbidden. An anonymous-capable backend trips it on the fixture variable
-//!   alone.
+//! - `OVSTORAGE_FORBID_LIVE_BACKENDS=azure,s3,gcs,huggingface,huggingface-public-bucket,huggingface-write,huggingface-bucket`
+//!   — a listed target the environment supplied a live fixture (and, where the
+//!   backend needs one, credentials) for fails the run, at RESOLVE time,
+//!   before any connection is constructed. This is what makes the
+//!   credential-free PR job provably off the live services, and checking it
+//!   before connecting is what stops the hermetic run from doing the live I/O
+//!   it is about to declare forbidden. An anonymous-capable backend trips it
+//!   on the fixture variable alone: the two Hugging Face read targets,
+//!   `huggingface` and `huggingface-public-bucket`, are the cases, and
+//!   neither reads a token. The Hugging Face write target trips it
+//!   only when a repository, a run branch and a token are all present, which
+//!   is exactly when the harness could write. The Hugging Face bucket target
+//!   follows the same rule with a run prefix in the branch's place: it trips
+//!   only when a bucket, a run prefix and a token are all present.
 //! - `OVSTORAGE_REQUIRE_HERMETIC_BACKENDS=file,azure,gcs` — a listed local or
 //!   emulator target that did NOT connect fails the run. This is independent
 //!   of the live requirement: an emulator can never satisfy a live gate, and a
@@ -72,19 +78,20 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ovstorage::content_cache::{ContentCache, TLS_VERIFY_KEY, URL_KEY};
 use ovstorage::ext::LayerExt as _;
 use ovstorage::layers::{
     ALIAS_KIND, FILE_BACKEND_KIND, REDIRECT_FOLLOWER_KIND, RETRY_KIND, ROUTER_KIND,
-    register_default_layer_factories,
 };
 use ovstorage::{
-    Capabilities, ConfigValue, Connection, ConnectionRequest, DeleteDirectoryOptions,
-    DeleteOptions, ErrorCode, LayerConnectionRequest, LayerSpec, ListVersionsOptions,
-    ListVersionsRequest, LoadedLayerFactory, ReadOptions, Request, SecretBundle, SecretBytes,
-    SecretValue, Stack, StatOptions, Url, WriteOptions, WriteResult, address,
+    Capabilities, ConfigValue, Connection, ConnectionRequest, ContentCacheTable,
+    DeleteDirectoryOptions, DeleteOptions, ErrorCode, LayerConnectionRequest, LayerTable,
+    ListVersionsOptions, ListVersionsRequest, LoadedLayerFactory, ReadOptions, Request,
+    SecretBundle, SecretBytes, SecretValue, Stack, StackConfig, StatOptions, Url, WriteOptions,
+    WriteResult, address,
 };
 
 pub mod scenarios;
@@ -97,6 +104,38 @@ const REQUIRE_HERMETIC_BACKENDS: &str = "OVSTORAGE_REQUIRE_HERMETIC_BACKENDS";
 const FORBID_LIVE_BACKENDS: &str = "OVSTORAGE_FORBID_LIVE_BACKENDS";
 /// Repository gate: `=1` means a staged plugin set is mandatory.
 const REQUIRE_TEST_PLUGINS: &str = "OVSTORAGE_REQUIRE_TEST_PLUGINS";
+/// Opts storage-origin reads into the content-cache live tier.
+const CONTENT_CACHE_URL: &str = "OVSTORAGE_CONTENT_CACHE_URL";
+/// The part-size key the redirect follower and the `gcs` and `huggingface`
+/// connections declare for parallel ranged reads.
+const PARALLEL_READ_PART_BYTES_KEY: &str = "parallel_read_part_bytes";
+/// Live objects are a few MiB, at or below the 8 MiB default part. 1 MiB parts
+/// make their reads split, so every live backend exercises parallel ranged
+/// GETs: through the redirect follower, and on GCS bearer and Hugging Face reads.
+const LIVE_PARALLEL_PART_BYTES: i64 = 1024 * 1024;
+/// Controls certificate verification on an HTTPS content-cache proxy hop.
+const CONTENT_CACHE_TLS_VERIFY: &str = "OVSTORAGE_CONTENT_CACHE_TLS_VERIFY";
+/// Declares that the token of this run may not read the commit history of
+/// the Hugging Face write target. See [`COMMIT_HISTORY_SCENARIOS`].
+pub const HUGGINGFACE_WRITE_COMMIT_HISTORY: &str = "OVSTORAGE_HUGGINGFACE_WRITE_COMMIT_HISTORY";
+/// The one value [`HUGGINGFACE_WRITE_COMMIT_HISTORY`] accepts.
+pub const COMMIT_HISTORY_UNREADABLE: &str = "unreadable";
+
+/// The scenarios that read the commit history of the Hugging Face write
+/// target: the plugin answers `list_versions` there from the Hub's commit
+/// listing.
+///
+/// The Hub refuses that listing, with the `401` it gives a rejected
+/// credential, to some tokens that may otherwise read and commit: the token a
+/// trusted-publisher exchange hands a CI job is one. The plugin has no way to
+/// refresh a token, so one such answer parks the connection, and every later
+/// scenario of the binary fails with it. A run under such a token therefore
+/// sets `OVSTORAGE_HUGGINGFACE_WRITE_COMMIT_HISTORY=unreadable`, and these
+/// scenarios then skip on that target before they send anything, with a
+/// reason that names the variable. The coverage baseline does not owe them in
+/// such a run. Without the variable nothing changes: both are owed, and a
+/// token that cannot list commits fails them.
+pub const COMMIT_HISTORY_SCENARIOS: [&str; 2] = ["list_versions", "hf_commit_message_lands"];
 
 /// Backend kinds the staged plugin set must provide under
 /// [`REQUIRE_TEST_PLUGINS`]. Every cloud backend this suite can address, so a
@@ -124,7 +163,53 @@ pub enum Backend {
     /// Read-only Hugging Face Hub backend: live-only, anonymous-capable, and
     /// outside the write family — it owns the read-family scenarios instead.
     Huggingface,
+    /// A Hugging Face repository the suite writes to: live-only, tokened, and
+    /// confined to one run branch under [`HUGGINGFACE_WRITE_BRANCH_PREFIX`].
+    /// It is the same plugin kind as [`Backend::Huggingface`] under its own
+    /// label, so a selector naming `huggingface` keeps meaning the read
+    /// fixture.
+    HuggingfaceWrite,
+    /// A Hugging Face Storage Bucket the suite writes to: live-only, tokened,
+    /// and confined to one run prefix under
+    /// [`HUGGINGFACE_BUCKET_RUN_NAMESPACE`]. It is the same plugin kind as the
+    /// other two Hub targets under its own label.
+    HuggingfaceBucket,
+    /// A public Hugging Face Storage Bucket the suite only reads: live-only,
+    /// anonymous and connected `read_only`. It owns the read-family scenarios
+    /// a bucket can run, which leaves out the version one. It has its own
+    /// label because one process holds one target per backend and access, so
+    /// only a second label lets a run require the read repository and the
+    /// read bucket together.
+    HuggingfacePublicBucket,
 }
+
+/// The namespace every branch the Hugging Face write target may commit to
+/// lives under. A branch outside it is refused before any connection, which
+/// keeps `main` and every other long-lived ref out of the suite's reach.
+pub const HUGGINGFACE_WRITE_BRANCH_PREFIX: &str = "ovstorage-it/";
+
+/// The key namespace every run prefix of the Hugging Face bucket target lives
+/// under. A bucket has no branch, so a run is told from every other run, and
+/// from anything else the bucket holds, by one prefix of its own inside this
+/// namespace. A run prefix outside it is refused before any connection.
+pub const HUGGINGFACE_BUCKET_RUN_NAMESPACE: &str = "ovstorage-it/";
+
+/// Where the Hugging Face bucket target reads its token from, first match
+/// wins: a token for this target alone, then the write target's token, then
+/// the one a developer's own token arrives through.
+pub const HUGGINGFACE_BUCKET_TOKEN_VARS: [&str; 3] = [
+    "OVSTORAGE_HUGGINGFACE_BUCKET_TOKEN",
+    "OVSTORAGE_HUGGINGFACE_WRITE_TOKEN",
+    "HF_TOKEN",
+];
+
+/// Backend labels whose plugin kind is not the label itself, as
+/// `(label, kind)`. Every label absent from this table names its own kind.
+pub const ALIASED_KINDS: [(&str, &str); 3] = [
+    ("huggingface-write", "huggingface"),
+    ("huggingface-bucket", "huggingface"),
+    ("huggingface-public-bucket", "huggingface"),
+];
 
 impl Backend {
     pub fn label(self) -> &'static str {
@@ -134,7 +219,22 @@ impl Backend {
             Backend::S3 => "s3",
             Backend::Gcs => "gcs",
             Backend::Huggingface => "huggingface",
+            Backend::HuggingfaceWrite => "huggingface-write",
+            Backend::HuggingfaceBucket => "huggingface-bucket",
+            Backend::HuggingfacePublicBucket => "huggingface-public-bucket",
         }
+    }
+
+    /// Whether this backend is served by the Hugging Face plugin, whichever
+    /// of its targets it names.
+    pub fn is_hub(self) -> bool {
+        matches!(
+            self,
+            Backend::Huggingface
+                | Backend::HuggingfaceWrite
+                | Backend::HuggingfaceBucket
+                | Backend::HuggingfacePublicBucket
+        )
     }
 
     /// The `backend_kind` the host knows this backend by — also the name of the
@@ -146,7 +246,10 @@ impl Backend {
             Backend::Azure => "azure",
             Backend::S3 => "s3",
             Backend::Gcs => "gcs",
-            Backend::Huggingface => "huggingface",
+            Backend::Huggingface
+            | Backend::HuggingfaceWrite
+            | Backend::HuggingfaceBucket
+            | Backend::HuggingfacePublicBucket => "huggingface",
         }
     }
 }
@@ -206,6 +309,11 @@ pub struct Target {
     /// Advertised address root, e.g. `azure://acct/container/`, `s3://bucket/`,
     /// `gs://bucket/`, `file:///tmp/…/`. Keys are appended to this.
     pub root: Url,
+    /// Where this run's keys live under [`Self::root`]: empty, or a prefix
+    /// ending in `/`. The root stays the connection's advertised root, and
+    /// [`Self::addr`] puts this between it and every key. Only the Hugging
+    /// Face bucket target sets it, to its run prefix.
+    pub key_prefix: String,
     pub caps: Capabilities,
     /// The Layer instance name that owns this root's connection, as reported by
     /// [`ovstorage::RootInfo::owning_target`]. Kept for diagnostics and for any
@@ -221,16 +329,17 @@ impl Target {
             access,
             origin: self.origin,
             root: self.root.clone(),
+            key_prefix: self.key_prefix.clone(),
             caps: self.caps.clone(),
             owning_target: self.owning_target.clone(),
             stack: self.stack.clone(),
         }
     }
 
-    /// Build a routed address from a key relative to [`Self::root`].
+    /// Build a routed address from a key relative to [`Self::root`], under
+    /// [`Self::key_prefix`].
     pub fn addr(&self, key: &str) -> Url {
-        address::join_relative(&self.root, key)
-            .unwrap_or_else(|e| panic!("compose address root={} key={key:?}: {e:?}", self.root))
+        join_key(&self.root, &self.key_prefix, key)
     }
 
     /// The routed Stack, for ops not covered by the convenience helpers.
@@ -258,6 +367,31 @@ impl Target {
             .map(|(bytes, _)| bytes)
     }
 
+    /// Buffered read of `key` pinned to `etag` (content only).
+    ///
+    /// This is the read-your-writes form: a read right after a mutation
+    /// carries the validator it expects. Through a content cache an unpinned
+    /// read is always fresh, since the cache's default policy stores only a
+    /// read carrying `If-Match`. A pinned one is cached under its validator
+    /// where it travels as `If-Match` (S3 and Azure), so a stored answer can
+    /// only be the pinned bytes. GCS signed and anonymous redirects carry the
+    /// pin as the `x-goog-if-generation-match` header (signed on the V4 path),
+    /// which the default policy does not store. GCS bearer reads use the JSON
+    /// API's `ifGenerationMatch` query and go direct.
+    pub async fn get_pinned(&self, key: &str, etag: &str) -> ovstorage::Result<Vec<u8>> {
+        self.stack
+            .read_bytes(
+                self.addr(key),
+                ReadOptions {
+                    if_match: Some(etag.to_string()),
+                    ..ReadOptions::default()
+                },
+                None,
+            )
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
     pub async fn stat(&self, key: &str) -> ovstorage::Result<ovstorage::ObjectInfo> {
         self.stat_with(key, StatOptions::default()).await
     }
@@ -277,6 +411,14 @@ impl Target {
             .delete(self.addr(key), DeleteOptions::default(), None)
             .await
     }
+}
+
+/// The address of `key` under `key_prefix` under `root`. With an empty prefix
+/// this is the key joined to the root.
+fn join_key(root: &Url, key_prefix: &str, key: &str) -> Url {
+    let relative = format!("{key_prefix}{key}");
+    address::join_relative(root, &relative)
+        .unwrap_or_else(|e| panic!("compose address root={root} key={relative:?}: {e:?}"))
 }
 
 /// Process-wide application state: one routed `Stack` and one [`Target`] per
@@ -383,6 +525,9 @@ async fn build_app() -> AppState {
         Backend::S3,
         Backend::Gcs,
         Backend::Huggingface,
+        Backend::HuggingfaceWrite,
+        Backend::HuggingfaceBucket,
+        Backend::HuggingfacePublicBucket,
     ] {
         for access in [Access::Default, Access::Versioned, Access::Hns] {
             if let Some((kind, config, creds)) = resolve_request(backend, access) {
@@ -430,7 +575,7 @@ async fn build_app() -> AppState {
         .map(|request| request.kind.clone())
         .collect();
 
-    let stack = Arc::new(build_stack(factories, &composed).await);
+    let stack = build_stack(factories, &composed).await;
 
     requests.sort_by(|a, b| {
         resolved_request_root(a.backend, &a.config)
@@ -462,13 +607,19 @@ async fn build_app() -> AppState {
             }
             continue;
         }
+        let mut config = resolved.config;
+        if matches!(resolved.kind.as_str(), "gcs" | "huggingface") {
+            config
+                .entry(PARALLEL_READ_PART_BYTES_KEY.into())
+                .or_insert(ConfigValue::Int(LIVE_PARALLEL_PART_BYTES));
+        }
         let layer_request = LayerConnectionRequest {
             // The Stack composes one backend Layer per kind, named after the
             // kind, so the connection target is that Layer's instance name.
             target: resolved.kind.clone(),
             connection: ConnectionRequest {
                 backend_kind: resolved.kind,
-                config: resolved.config,
+                config,
                 credentials: resolved.credentials,
                 persist: false,
                 display_name: Some(format!(
@@ -486,6 +637,7 @@ async fn build_app() -> AppState {
                     resolved.backend,
                     resolved.access,
                     resolved.origin,
+                    key_prefix_for(resolved.backend),
                     conn,
                 )
                 .await
@@ -533,13 +685,94 @@ fn available_backend_kinds(factories: &[LoadedLayerFactory]) -> BTreeSet<String>
     kinds
 }
 
-fn integration_layer_specs(children: Vec<String>) -> Vec<LayerSpec> {
-    vec![
-        LayerSpec::wrapper("alias", ALIAS_KIND, "redirect_follower"),
-        LayerSpec::wrapper("redirect_follower", REDIRECT_FOLLOWER_KIND, "retry"),
-        LayerSpec::wrapper("retry", RETRY_KIND, "router"),
-        LayerSpec::router("router", ROUTER_KIND, children),
-    ]
+fn integration_stack_config(
+    children: Vec<String>,
+    content_cache: &HashMap<String, ConfigValue>,
+) -> StackConfig {
+    let mut layers = HashMap::from([
+        (
+            "alias".into(),
+            LayerTable {
+                kind: Some(ALIAS_KIND.into()),
+                inner: Some("redirect_follower".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "redirect_follower".into(),
+            LayerTable {
+                kind: Some(REDIRECT_FOLLOWER_KIND.into()),
+                inner: Some("retry".into()),
+                config: HashMap::from([(
+                    PARALLEL_READ_PART_BYTES_KEY.into(),
+                    toml::Value::Integer(LIVE_PARALLEL_PART_BYTES),
+                )]),
+                ..Default::default()
+            },
+        ),
+        (
+            "retry".into(),
+            LayerTable {
+                kind: Some(RETRY_KIND.into()),
+                inner: Some("router".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "router".into(),
+            LayerTable {
+                kind: Some(ROUTER_KIND.into()),
+                children: children.clone(),
+                ..Default::default()
+            },
+        ),
+    ]);
+    for kind in children {
+        layers.insert(
+            kind.clone(),
+            LayerTable {
+                kind: Some(kind),
+                ..Default::default()
+            },
+        );
+    }
+    let content_cache = content_cache.get(URL_KEY).map(|url| {
+        let ConfigValue::String(url) = url else {
+            panic!("validated cache URL")
+        };
+        ContentCacheTable {
+            url: url.clone(),
+            tls_verify: content_cache.get(TLS_VERIFY_KEY) != Some(&ConfigValue::Bool(false)),
+        }
+    });
+    StackConfig {
+        root: Some("alias".into()),
+        layers,
+        content_cache,
+        ..Default::default()
+    }
+}
+
+fn content_cache_config_from(
+    url: Option<String>,
+    tls_verify: Option<String>,
+) -> HashMap<String, ConfigValue> {
+    let Some(url) = url else {
+        return HashMap::new();
+    };
+    let tls_verify = tls_verify.is_none_or(|raw| {
+        raw.parse::<bool>().unwrap_or_else(|_| {
+            panic!("{CONTENT_CACHE_TLS_VERIFY} must be `true` or `false`, got {raw:?}")
+        })
+    });
+    let cache = ContentCache::parse(&url, tls_verify)
+        .unwrap_or_else(|error| panic!("{CONTENT_CACHE_URL}: {}", error.message()));
+
+    eprintln!("◆ CONTENT-CACHE: {}", cache.proxy);
+    HashMap::from([
+        (URL_KEY.to_string(), ConfigValue::String(url)),
+        (TLS_VERIFY_KEY.to_string(), ConfigValue::Bool(tls_verify)),
+    ])
 }
 
 /// Compose the Stack: the default factories, the loaded plugin factories, the
@@ -550,26 +783,11 @@ fn integration_layer_specs(children: Vec<String>) -> Vec<LayerSpec> {
 /// credential fail the whole composition, taking the credential-free `file`
 /// gate down with it. Registering at runtime keeps each failure local and
 /// visible (see [`record_connect_failure`]).
-async fn build_stack(factories: Vec<LoadedLayerFactory>, kinds: &BTreeSet<String>) -> Stack {
-    let mut builder = register_default_layer_factories(Stack::builder("alias"));
-    for factory in factories {
-        builder = match factory {
-            LoadedLayerFactory::Backend(f) => builder.backend_factory(f),
-            LoadedLayerFactory::Wrapper(f) => builder.wrapper_factory(f),
-            LoadedLayerFactory::Router(f) => builder.router_factory(f),
-        };
-    }
-    // alias → redirect_follower → retry → router. The redirect follower is
-    // mandatory for cloud reads and supplies the `materialize` fallback the
-    // read_stream_and_materialize scenario needs without a byte cache.
-    for spec in integration_layer_specs(kinds.iter().cloned().collect()) {
-        builder = builder.layer(spec);
-    }
-    for kind in kinds {
-        builder = builder.layer(LayerSpec::backend(kind.clone(), kind.clone()));
-    }
-    builder
-        .build()
+async fn build_stack(factories: Vec<LoadedLayerFactory>, kinds: &BTreeSet<String>) -> Arc<Stack> {
+    let content_cache =
+        content_cache_config_from(env(CONTENT_CACHE_URL), env(CONTENT_CACHE_TLS_VERIFY));
+    let config = integration_stack_config(kinds.iter().cloned().collect(), &content_cache);
+    ovstorage::host::build_stack(&config, factories)
         .await
         .expect("compose the integration-test Stack")
 }
@@ -640,13 +858,18 @@ fn resolved_request_root(
         )),
         Backend::S3 => Some(format!("s3://{}/", string_field(config, "bucket")?)),
         Backend::Gcs => Some(format!("gs://{}/", string_field(config, "bucket")?)),
-        Backend::Huggingface => {
+        Backend::Huggingface
+        | Backend::HuggingfaceWrite
+        | Backend::HuggingfaceBucket
+        | Backend::HuggingfacePublicBucket => {
             let repo_id = string_field(config, "repo_id")?;
-            // The same plural mapping the plugin builds its address root from.
+            // The same plural mapping the plugin builds its address root from;
+            // a Storage Bucket is flat and unversioned but roots the same way.
             let plural = match string_field(config, "repo_type") {
                 None | Some("model") => "models",
                 Some("dataset") => "datasets",
                 Some("space") => "spaces",
+                Some("bucket") => "buckets",
                 // Unknown type: no dedupe key rather than a wrong one; the
                 // connection itself will refuse the config.
                 Some(_) => return None,
@@ -661,6 +884,7 @@ async fn into_target(
     backend: Backend,
     access: Access,
     origin: Origin,
+    key_prefix: String,
     conn: Connection,
 ) -> Result<Target, String> {
     let connection_id = conn.id.clone();
@@ -677,6 +901,7 @@ async fn into_target(
         access,
         origin,
         root,
+        key_prefix,
         caps: conn.capabilities,
         owning_target,
         stack: stack.clone(),
@@ -948,6 +1173,23 @@ fn resolve_emulator_requests() -> Vec<ResolvedRequest> {
 /// Hugging Face resolves from the fixture variable alone: the backend is
 /// anonymous-capable, so `OVSTORAGE_HUGGINGFACE_REPO_ID`, not a credential, is
 /// what makes the target live (and what the forbid list guards against).
+///
+/// The Hugging Face write target is the opposite case: it resolves only when
+/// `OVSTORAGE_HUGGINGFACE_WRITE_REPO_ID`, `OVSTORAGE_HUGGINGFACE_WRITE_BRANCH`
+/// and a token are all present. The repository variable alone must not make
+/// it live, because a shell may export it permanently, and the branch
+/// variable is what says a run branch exists to write to.
+///
+/// The Hugging Face bucket target follows the write target: it resolves only
+/// when `OVSTORAGE_HUGGINGFACE_BUCKET`, `OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX`
+/// and a token are all present. A bucket has no branch, so the run prefix is
+/// what says a run exists: the live entry points mint one, and a shell that
+/// exports only the bucket name and a token resolves nothing.
+///
+/// The Hugging Face public bucket target resolves as the read target does,
+/// from its fixture variable alone: `OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET` is
+/// what makes it live and what the forbid list guards against. It reads no
+/// token variable, so no token in the shell reaches it.
 pub fn resolve_request(
     backend: Backend,
     access: Access,
@@ -958,6 +1200,9 @@ pub fn resolve_request(
         Backend::S3 => s3_request(access),
         Backend::Gcs => gcs_request(access),
         Backend::Huggingface => huggingface_request(access),
+        Backend::HuggingfaceWrite => huggingface_write_request(access),
+        Backend::HuggingfaceBucket => huggingface_bucket_request(access),
+        Backend::HuggingfacePublicBucket => huggingface_public_bucket_request(access),
     }
 }
 
@@ -1094,33 +1339,315 @@ fn gcs_request(access: Access) -> Option<(String, HashMap<String, ConfigValue>, 
     Some((Backend::Gcs.kind().to_string(), config, credentials))
 }
 
+/// Describe the live GCS credential's read path without exposing its contents.
+pub fn gcs_read_shape() -> String {
+    let credentials = env("OVSTORAGE_GCS_SERVICE_ACCOUNT_KEY").or_else(|| {
+        let file = env_any(&[
+            "OVSTORAGE_GCS_CREDENTIALS_FILE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ])?;
+        std::fs::read_to_string(file).ok()
+    });
+    credentials
+        .as_deref()
+        .map(gcs_read_shape_from_credentials)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn gcs_read_shape_from_credentials(credentials: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(credentials) else {
+        return "unknown".into();
+    };
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("service_account") => {
+            "service-account key: V4-signed redirect with signed x-goog-if-generation-match".into()
+        }
+        Some(kind) => format!(
+            "keyless {kind}: bearer alt=media JSON read (not evidence for the signed/public paths)"
+        ),
+        None => "unknown".into(),
+    }
+}
+
 fn huggingface_request(
     access: Access,
 ) -> Option<(String, HashMap<String, ConfigValue>, SecretBundle)> {
-    // One target: the Hub is read-only here, and versions are commits of the
-    // same repo, not a second fixture.
+    // One target: the live fixture is pinned read-only (see
+    // `huggingface_request_from`), and versions are commits of the same
+    // repo, not a second fixture.
     if !matches!(access, Access::Default) {
         return None;
     }
-    let repo_id = env("OVSTORAGE_HUGGINGFACE_REPO_ID")?;
+    Some(huggingface_request_from(
+        env("OVSTORAGE_HUGGINGFACE_REPO_ID")?,
+        env("OVSTORAGE_HUGGINGFACE_REPO_TYPE"),
+        env("OVSTORAGE_HUGGINGFACE_REVISION"),
+        // No token variable is read. A programmatic bundle holds resolved
+        // values and the host applies no descriptor default to it, so the
+        // empty bundle built below is what the connection gets: an ambient
+        // `HF_TOKEN` cannot turn this target into an authenticated run.
+    ))
+}
 
+/// The Default Hugging Face request from its already-resolved inputs, with no
+/// environment read, so its shape can be pinned by a unit test.
+fn huggingface_request_from(
+    repo_id: String,
+    repo_type: Option<String>,
+    revision: Option<String>,
+) -> (String, HashMap<String, ConfigValue>, SecretBundle) {
     let mut config = HashMap::new();
     config.insert("repo_id".into(), ConfigValue::String(repo_id));
-    if let Some(repo_type) = env("OVSTORAGE_HUGGINGFACE_REPO_TYPE") {
+    if let Some(repo_type) = repo_type {
         config.insert("repo_type".into(), ConfigValue::String(repo_type));
     }
-    if let Some(revision) = env("OVSTORAGE_HUGGINGFACE_REVISION") {
+    if let Some(revision) = revision {
         config.insert("revision".into(), ConfigValue::String(revision));
     }
+    // This target is a read fixture: its baseline row owns the read-only
+    // scenarios, which self-skip on a write-capable target, and a baselined
+    // skip fails the run. The pin is explicit, so the target stays a read
+    // fixture by its config and not only by the absence of a token.
+    config.insert("read_only".into(), ConfigValue::Bool(true));
+    // The credentials are always empty: the fixture is public, and the
+    // target is the anonymous read coverage of a repository.
+    (
+        Backend::Huggingface.kind().to_string(),
+        config,
+        SecretBundle::default(),
+    )
+}
 
-    // Anonymous is the exercised path; a token only raises rate limits or
-    // reaches a gated fixture. The descriptor's `${HF_TOKEN}` default applies
-    // to TOML-loaded connections only, so the ambient fallback lives here.
-    let credentials = match env_any(&["OVSTORAGE_HUGGINGFACE_TOKEN", "HF_TOKEN"]) {
-        Some(token) => bundle(&[("token", &token)]),
-        None => SecretBundle::default(),
+/// What a resolved target connects with: the backend kind, the connection
+/// config and the credentials.
+type ConnectionParts = (String, HashMap<String, ConfigValue>, SecretBundle);
+
+/// The Hugging Face write target, from the environment.
+///
+/// `Access::Default` and `Access::Versioned` resolve the same request: a
+/// repository's versions are the commits of the branch the suite writes to,
+/// not a second fixture, so the versioned access becomes an alias of the
+/// default connection.
+fn huggingface_write_request(access: Access) -> Option<ConnectionParts> {
+    huggingface_write_request_from(
+        access,
+        env("OVSTORAGE_HUGGINGFACE_WRITE_REPO_ID"),
+        env("OVSTORAGE_HUGGINGFACE_WRITE_REPO_TYPE"),
+        env("OVSTORAGE_HUGGINGFACE_WRITE_BRANCH"),
+        // A token for this target alone wins; `HF_TOKEN` is the fallback a
+        // developer's own token arrives through.
+        env_any(&["OVSTORAGE_HUGGINGFACE_WRITE_TOKEN", "HF_TOKEN"]),
+    )
+    .unwrap_or_else(|refusal| panic!("{refusal}"))
+}
+
+/// The Hugging Face write request from its already-resolved inputs, with no
+/// environment read, so its shape can be pinned by a unit test.
+///
+/// `Ok(None)` means the target is not configured: the access has no meaning
+/// here, or the repository, the branch or the token is missing. `Err` is a
+/// branch outside [`HUGGINGFACE_WRITE_BRANCH_PREFIX`]. That is an error and
+/// not a skip for two reasons. The plugin defaults an absent revision to
+/// `main` and cannot tell a tag from a branch, so this is the last place that
+/// can keep the suite off a ref it does not own. And a branch value that was
+/// silently ignored would hide a typo behind a run that tested nothing.
+fn huggingface_write_request_from(
+    access: Access,
+    repo_id: Option<String>,
+    repo_type: Option<String>,
+    branch: Option<String>,
+    token: Option<String>,
+) -> Result<Option<ConnectionParts>, String> {
+    if matches!(access, Access::Hns) {
+        return Ok(None);
+    }
+    let (Some(repo_id), Some(branch), Some(token)) = (repo_id, branch, token) else {
+        return Ok(None);
     };
-    Some((Backend::Huggingface.kind().to_string(), config, credentials))
+    if !is_huggingface_write_branch(&branch) {
+        return Err(format!(
+            "OVSTORAGE_HUGGINGFACE_WRITE_BRANCH={branch:?} is not a branch this suite may write \
+             to: the name must start with {HUGGINGFACE_WRITE_BRANCH_PREFIX:?} and continue with \
+             a non-empty run name. No connection was attempted.",
+        ));
+    }
+    let mut config = HashMap::new();
+    config.insert("repo_id".into(), ConfigValue::String(repo_id));
+    if let Some(repo_type) = repo_type {
+        config.insert("repo_type".into(), ConfigValue::String(repo_type));
+    }
+    // The branch is the connection's revision. No `read_only` key: this target
+    // exists to advertise and exercise writes.
+    config.insert("revision".into(), ConfigValue::String(branch));
+    Ok(Some((
+        Backend::HuggingfaceWrite.kind().to_string(),
+        config,
+        bundle(&[("token", &token)]),
+    )))
+}
+
+/// Whether `branch` is a name the Hugging Face write target may commit to.
+fn is_huggingface_write_branch(branch: &str) -> bool {
+    branch
+        .strip_prefix(HUGGINGFACE_WRITE_BRANCH_PREFIX)
+        .is_some_and(|run| !run.is_empty())
+}
+
+/// Names the run prefix of the Hugging Face bucket target, with its trailing
+/// slash.
+const HUGGINGFACE_BUCKET_RUN_PREFIX: &str = "OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX";
+
+/// The longest run name a run prefix may carry. The Python leg and the
+/// run-prefix script read this declaration, so all three refuse the same
+/// names.
+pub const HUGGINGFACE_BUCKET_RUN_NAME_MAX: usize = 120;
+
+/// The Hugging Face bucket target, from the environment.
+///
+/// Only `Access::Default` resolves: a bucket keeps no versions, and there is
+/// no second fixture for a hierarchical namespace.
+fn huggingface_bucket_request(access: Access) -> Option<ConnectionParts> {
+    huggingface_bucket_request_with(access, env).unwrap_or_else(|refusal| panic!("{refusal}"))
+}
+
+/// The Hugging Face bucket request as `lookup` answers for each variable it
+/// reads, so which variables decide the request can be pinned without
+/// touching the process environment.
+///
+/// The token is the first of [`HUGGINGFACE_BUCKET_TOKEN_VARS`] that `lookup`
+/// has a value for. A missing run prefix is never replaced by a default: the
+/// target is then not configured, whatever else is set.
+fn huggingface_bucket_request_with(
+    access: Access,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ConnectionParts>, String> {
+    huggingface_bucket_request_from(
+        access,
+        lookup("OVSTORAGE_HUGGINGFACE_BUCKET"),
+        lookup(HUGGINGFACE_BUCKET_RUN_PREFIX),
+        HUGGINGFACE_BUCKET_TOKEN_VARS
+            .iter()
+            .find_map(|name| lookup(name)),
+    )
+}
+
+/// The Hugging Face bucket request from its already-resolved inputs, with no
+/// environment read, so its shape can be pinned by a unit test.
+///
+/// `Ok(None)` means the target is not configured: the access has no meaning
+/// here, or the bucket, the run prefix or the token is missing. `Err` is a
+/// run prefix that is not one run directory inside
+/// [`HUGGINGFACE_BUCKET_RUN_NAMESPACE`]. That is an error and not a skip for
+/// two reasons. The run prefix is what the cleanup deletes under, so a value
+/// such as the namespace itself or another directory of the bucket must never
+/// reach a connection. And a run prefix that was silently ignored would hide a
+/// typo behind a run that tested nothing.
+fn huggingface_bucket_request_from(
+    access: Access,
+    bucket: Option<String>,
+    run_prefix: Option<String>,
+    token: Option<String>,
+) -> Result<Option<ConnectionParts>, String> {
+    if access != Access::Default {
+        return Ok(None);
+    }
+    let (Some(bucket), Some(run_prefix), Some(token)) = (bucket, run_prefix, token) else {
+        return Ok(None);
+    };
+    if !is_huggingface_bucket_run_prefix(&run_prefix) {
+        return Err(format!(
+            "{HUGGINGFACE_BUCKET_RUN_PREFIX}={run_prefix:?} is not a run prefix this suite may \
+             write under: it must be {HUGGINGFACE_BUCKET_RUN_NAMESPACE:?}, one run name of 1 to \
+             {HUGGINGFACE_BUCKET_RUN_NAME_MAX} characters from a-z, 0-9, '.' and '-', and a closing '/'. No \
+             connection was attempted.",
+        ));
+    }
+    let mut config = HashMap::new();
+    config.insert("repo_id".into(), ConfigValue::String(bucket));
+    config.insert("repo_type".into(), ConfigValue::String("bucket".into()));
+    // No `revision`: a bucket has none. No `read_only` key: this target
+    // exists to advertise and exercise writes. The run prefix is not a config
+    // key either; it reaches the keys through `Target::key_prefix`.
+    Ok(Some((
+        Backend::HuggingfaceBucket.kind().to_string(),
+        config,
+        bundle(&[("token", &token)]),
+    )))
+}
+
+/// Whether `prefix` is one run directory inside
+/// [`HUGGINGFACE_BUCKET_RUN_NAMESPACE`]: the namespace, exactly one segment,
+/// and a trailing slash.
+fn is_huggingface_bucket_run_prefix(prefix: &str) -> bool {
+    let Some(run) = prefix
+        .strip_prefix(HUGGINGFACE_BUCKET_RUN_NAMESPACE)
+        .and_then(|rest| rest.strip_suffix('/'))
+    else {
+        return false;
+    };
+    (1..=HUGGINGFACE_BUCKET_RUN_NAME_MAX).contains(&run.len())
+        && run != "."
+        && run != ".."
+        && run
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+/// Names the public bucket the Hugging Face public bucket target reads, as
+/// `<namespace>/<name>`.
+const HUGGINGFACE_PUBLIC_BUCKET: &str = "OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET";
+
+/// The Hugging Face public bucket target, from the environment.
+///
+/// Only `Access::Default` resolves: a bucket keeps no versions, and there is
+/// no second fixture for a hierarchical namespace.
+fn huggingface_public_bucket_request(access: Access) -> Option<ConnectionParts> {
+    huggingface_public_bucket_request_with(access, env)
+}
+
+/// The Hugging Face public bucket request as `lookup` answers for each
+/// variable it reads, so which variables decide the request can be pinned
+/// without touching the process environment.
+///
+/// The bucket name is the only variable read, and it alone makes the target
+/// live. No token name is looked up and the credentials are always empty, so
+/// the connection is anonymous whatever the shell holds. There is no run
+/// prefix and no revision: the suite writes nothing here, and a bucket has no
+/// commits to pin.
+fn huggingface_public_bucket_request_with(
+    access: Access,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<ConnectionParts> {
+    if access != Access::Default {
+        return None;
+    }
+    let bucket = lookup(HUGGINGFACE_PUBLIC_BUCKET)?;
+    let mut config = HashMap::new();
+    config.insert("repo_id".into(), ConfigValue::String(bucket));
+    config.insert("repo_type".into(), ConfigValue::String("bucket".into()));
+    // The row of this target owns read-only scenarios, which self-skip on a
+    // write-capable root, so the pin is in the config and does not rest on
+    // the connection being anonymous.
+    config.insert("read_only".into(), ConfigValue::Bool(true));
+    Some((
+        Backend::HuggingfacePublicBucket.kind().to_string(),
+        config,
+        SecretBundle::default(),
+    ))
+}
+
+/// The key prefix a target of `backend` puts its keys under: the run prefix
+/// for the Hugging Face bucket target, nothing for every other backend.
+///
+/// The bucket target resolves only with a valid run prefix, so by the time a
+/// connection of that backend exists the variable holds one.
+fn key_prefix_for(backend: Backend) -> String {
+    if backend != Backend::HuggingfaceBucket {
+        return String::new();
+    }
+    env(HUGGINGFACE_BUCKET_RUN_PREFIX)
+        .filter(|prefix| is_huggingface_bucket_run_prefix(prefix))
+        .expect("a connected bucket target resolved with a valid run prefix")
 }
 
 // === skip + connect-failure registries ===
@@ -1169,6 +1696,7 @@ pub fn skip(backend: Backend, access: Access, scenario: &str, why: &str) {
     if let Some(origin) = preferred_origin(backend, access)
         && let Some(row) = baseline_for(backend, access, origin)
         && row.requires(scenario)
+        && commit_history_exclusion(backend, scenario).is_none()
     {
         let guard = match origin {
             Origin::Live => REQUIRE_LIVE_BACKENDS,
@@ -1251,6 +1779,9 @@ fn parse_target_selector(var: &str, raw: &str) -> (Backend, Option<Access>) {
         "s3" => Backend::S3,
         "gcs" => Backend::Gcs,
         "huggingface" => Backend::Huggingface,
+        "huggingface-write" => Backend::HuggingfaceWrite,
+        "huggingface-bucket" => Backend::HuggingfaceBucket,
+        "huggingface-public-bucket" => Backend::HuggingfacePublicBucket,
         other => panic!("{var}: unknown backend {other:?}"),
     };
     let access = match access {
@@ -1513,7 +2044,12 @@ pub struct TargetBaseline {
     pub scenarios: &'static [&'static str],
     /// Scenarios this target does not owe: the production backend advertises
     /// them but the pinned emulator does not implement them faithfully, or the
-    /// backend refuses the verb by contract. Live rows keep this empty.
+    /// backend refuses the verb by contract. Live rows keep this empty, with
+    /// two exceptions, both on the Hub. A Hugging Face repository stores no
+    /// user metadata and has no metadata patch, so its write row excludes the
+    /// three scenarios that need either, as the file row does. A Storage
+    /// Bucket excludes the same three and `conditional_write`, since its
+    /// batch endpoint judges no precondition.
     pub excluded_scenarios: &'static [&'static str],
 }
 
@@ -1525,9 +2061,10 @@ pub struct TargetBaseline {
 /// to a backend that cannot write — in `scenarios` directly.
 const CORE_OBJECT_SCENARIOS: &[&str] = &[
     "write_stat_read",
+    "write_creates_missing_ancestors",
     "delete",
     "list_prefix_delimiter",
-    "list_recursive_and_pagination",
+    "list_recursive_and_streaming",
     "copy",
     "rename",
     "update_metadata",
@@ -1709,6 +2246,103 @@ const COVERAGE_BASELINE: &[TargetBaseline] = &[
         excluded_scenarios: &[],
     },
     TargetBaseline {
+        backend: Backend::HuggingfaceWrite,
+        access: Access::Default,
+        origin: Origin::Live,
+        write_family: true,
+        capabilities: capabilities![
+            supports_write,
+            supports_write_stream,
+            supports_delete,
+            supports_list,
+            supports_recursive_list,
+            has_real_directories,
+            // Not what decides cleanup here: every commit of the run branch is
+            // a version of every path, so the guards leave reclaim to the
+            // branch instead of purging by version.
+            supports_version_listing,
+            supports_no_overwrite_write,
+            supports_if_match_write,
+            supports_copy,
+            supports_rename,
+        ],
+        // `check_access` is absent because the plugin advertises
+        // supports_access_check=false; the directory scenarios because a
+        // repository has real directories and no directory verbs.
+        scenarios: &["hf_commit_message_lands"],
+        // A repository write that carries user metadata is refused
+        // `Unsupported`, and the plugin has neither a native metadata patch
+        // nor a rewrite emulation. A message is the commit title here, which
+        // `hf_commit_message_lands` covers in place of `message_annotation`.
+        excluded_scenarios: &[
+            "update_metadata",
+            "attribution_round_trip",
+            "message_annotation",
+        ],
+    },
+    TargetBaseline {
+        backend: Backend::HuggingfaceWrite,
+        access: Access::Versioned,
+        origin: Origin::Live,
+        write_family: false,
+        capabilities: capabilities![supports_write, supports_version_listing],
+        scenarios: &["list_versions", "get_latest_version"],
+        excluded_scenarios: &[],
+    },
+    TargetBaseline {
+        backend: Backend::HuggingfaceBucket,
+        access: Access::Default,
+        origin: Origin::Live,
+        write_family: true,
+        capabilities: capabilities![
+            supports_write,
+            supports_write_stream,
+            supports_delete,
+            supports_list,
+            supports_recursive_list,
+            supports_copy,
+            supports_server_side_copy,
+            supports_rename,
+            // No scenario watches. The flag is pinned because a bucket
+            // advertises it only on a tokened connection, so losing it means
+            // the target stopped being the one this row describes.
+            supports_watch_directory,
+        ],
+        // `check_access` is absent because the plugin advertises
+        // supports_access_check=false; the directory scenarios because a
+        // bucket has neither real directories nor directory verbs; the
+        // version scenarios because a bucket keeps no history.
+        scenarios: &[],
+        // A bucket write that carries user metadata is refused `Unsupported`,
+        // a bucket batch has no slot for a message, and the plugin has
+        // neither a native metadata patch nor a rewrite emulation. The batch
+        // endpoint judges no precondition, so a conditional write is refused
+        // before any request and neither conditional capability is raised.
+        excluded_scenarios: &[
+            "update_metadata",
+            "attribution_round_trip",
+            "message_annotation",
+            "conditional_write",
+        ],
+    },
+    TargetBaseline {
+        backend: Backend::HuggingfacePublicBucket,
+        access: Access::Default,
+        origin: Origin::Live,
+        write_family: false,
+        // What an anonymous bucket root advertises besides reads. A bucket
+        // has neither real directories nor a version listing.
+        capabilities: capabilities![supports_list, supports_recursive_list],
+        // The read family without `read_only_version_pinning`, which needs a
+        // version listing and skips here.
+        scenarios: &[
+            "error_path_not_found",
+            "read_only_list_stat_read",
+            "read_only_range_read",
+        ],
+        excluded_scenarios: &[],
+    },
+    TargetBaseline {
         backend: Backend::Azure,
         access: Access::Default,
         origin: Origin::Emulator,
@@ -1783,11 +2417,57 @@ impl TargetBaseline {
 /// The same baseline row decides both whether this skip is allowed and whether
 /// it is taken, so the Rust, C++, and anti-vacuity paths cannot disagree.
 pub fn scenario_exclusion(target: &Target, scenario: &str) -> Option<&'static str> {
+    if let Some(why) = commit_history_exclusion(target.backend, scenario) {
+        return Some(why);
+    }
     let row = baseline_for(target.backend, target.access, target.origin)?;
     row.excluded_scenarios.contains(&scenario).then_some(
         "excluded by this target's coverage baseline: the pinned emulator does not implement the \
          production semantic faithfully, or the backend refuses the verb by contract",
     )
+}
+
+/// Why `scenario` does not run on `backend` in this run, when the run
+/// declared the commit history of the Hugging Face write target unreadable.
+///
+/// [`scenario_exclusion`] takes the skip from here and [`skip`] takes the
+/// permission for it from here, so the two cannot disagree.
+fn commit_history_exclusion(backend: Backend, scenario: &str) -> Option<&'static str> {
+    commit_history_exclusion_from(
+        backend,
+        scenario,
+        env(HUGGINGFACE_WRITE_COMMIT_HISTORY).as_deref(),
+    )
+    .unwrap_or_else(|refusal| panic!("{refusal}"))
+}
+
+/// [`commit_history_exclusion`] from the declared value, with no environment
+/// read. A value other than the one the variable accepts is an error: a
+/// misspelt declaration must not read as "the history is readable" in a run
+/// whose token cannot read it.
+fn commit_history_exclusion_from(
+    backend: Backend,
+    scenario: &str,
+    declared: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    let unreadable = match declared {
+        None => false,
+        Some(COMMIT_HISTORY_UNREADABLE) => true,
+        Some(other) => {
+            return Err(format!(
+                "{HUGGINGFACE_WRITE_COMMIT_HISTORY}={other:?} is not a value this suite reads: \
+                 leave it unset, or set it to {COMMIT_HISTORY_UNREADABLE:?} for a run whose \
+                 token may not list the commits of the write target.",
+            ));
+        }
+    };
+    let excluded = unreadable
+        && backend == Backend::HuggingfaceWrite
+        && COMMIT_HISTORY_SCENARIOS.contains(&scenario);
+    Ok(excluded.then_some(
+        "OVSTORAGE_HUGGINGFACE_WRITE_COMMIT_HISTORY=unreadable: the token of this run may not \
+         list the commits of the write target, and this scenario reads them",
+    ))
 }
 
 /// Assert that a runner's actual macro invocation is exactly the scenario
@@ -1896,19 +2576,51 @@ enum Reclaim {
     /// what the default Azure target does today, because it is pointed at the
     /// same version-enabled container as the versioned one.
     AllVersions,
+    /// Nothing, because the root is a branch that exists for this run alone
+    /// and is deleted after it.
+    ///
+    /// On a Hugging Face repository every delete is a commit, the version
+    /// listing of any path is the whole history of the branch, and a pinned
+    /// address cannot be deleted at all. A per-object delete would therefore
+    /// add commits without reclaiming anything the branch's own deletion does
+    /// not, and a purge by version would fail once per commit per key.
+    WithBranch,
+    /// Nothing, because the root has no directory object. Only a directory
+    /// mode: [`Reclaim::for_backend`] never returns it.
+    ///
+    /// A flat root with no directory verb cannot have created a marker
+    /// through this suite, and a prefix there is gone when its objects are.
+    NoMarker,
 }
 
 impl Reclaim {
+    /// The mode for objects on a root of `backend` advertising `caps`.
+    ///
     /// Objects on a root that can enumerate versions have to be purged by
     /// version, whether or not the *scenario* was about versioning: the
-    /// retention is a property of the container, not of the test.
-    fn for_objects(caps: &Capabilities) -> Self {
-        if caps.supports_version_listing {
+    /// retention is a property of the container, not of the test. The Hugging
+    /// Face write target is decided by the backend and not by its
+    /// capabilities, since its version listing is the branch history.
+    fn for_backend(backend: Backend, caps: &Capabilities) -> Self {
+        if backend == Backend::HuggingfaceWrite {
+            Self::WithBranch
+        } else if caps.supports_version_listing {
             Self::AllVersions
         } else {
             Self::Current
         }
     }
+
+    fn for_target(target: &Target) -> Self {
+        Self::for_backend(target.backend, &target.caps)
+    }
+}
+
+/// Whether nothing on `target` is reclaimed object by object, because the
+/// branch it writes to is deleted as a whole after the run. A caller that
+/// would list a prefix only to reclaim its entries can skip the listing.
+pub fn reclaim_is_left_to_the_branch(target: &Target) -> bool {
+    Reclaim::for_target(target) == Reclaim::WithBranch
 }
 
 /// Best-effort reclaim of one address, including versions a version-enabled
@@ -1919,13 +2631,13 @@ impl Reclaim {
 /// silent net that stopped working is exactly how a fixture starts growing
 /// without bound, so anything it could not reclaim goes to stderr.
 pub async fn reclaim_object(target: &Target, address: Url) {
-    reclaim(&target.stack, address, Reclaim::for_objects(&target.caps)).await
+    reclaim(&target.stack, address, Reclaim::for_target(target)).await
 }
 
 /// The directory counterpart of [`reclaim_object`]: `delete_directory`, plus
 /// the marker object's version history where the root keeps one.
 pub async fn reclaim_directory(target: &Target, dir: Url) {
-    reclaim_dir(&target.stack, dir, marker_reclaim(&target.caps)).await
+    reclaim_dir(&target.stack, dir, marker_reclaim(target)).await
 }
 
 /// How a root's directory MARKER has to be reclaimed.
@@ -1934,16 +2646,27 @@ pub async fn reclaim_directory(target: &Target, dir: Url) {
 /// `delete_directory` is the whole reclaim and there is no version history. A
 /// flat store backs it with an empty marker BLOB that versions like any other
 /// object, so on a version-enabled container `delete_directory` alone leaves
-/// one retained version behind per run.
-fn marker_reclaim(caps: &Capabilities) -> Reclaim {
-    if caps.has_real_directories {
-        Reclaim::Current
-    } else {
-        Reclaim::for_objects(caps)
+/// one retained version behind per run. A root whose objects are left to the
+/// run branch leaves its directories there too. A flat root with no
+/// `delete_directory` has no marker at all, with or without a version
+/// history: nothing the suite did could have created one.
+fn marker_reclaim(target: &Target) -> Reclaim {
+    marker_reclaim_for(target.backend, &target.caps)
+}
+
+fn marker_reclaim_for(backend: Backend, caps: &Capabilities) -> Reclaim {
+    match Reclaim::for_backend(backend, caps) {
+        Reclaim::WithBranch => Reclaim::WithBranch,
+        _ if caps.has_real_directories => Reclaim::Current,
+        _ if !caps.supports_delete_directory => Reclaim::NoMarker,
+        objects => objects,
     }
 }
 
 async fn reclaim_dir(stack: &Arc<Stack>, dir: Url, marker: Reclaim) {
+    if matches!(marker, Reclaim::WithBranch | Reclaim::NoMarker) {
+        return;
+    }
     let marker_address = directory_marker_address(&dir);
     let deleted = stack
         .delete_directory(dir.clone(), DeleteDirectoryOptions, None)
@@ -1957,6 +2680,9 @@ async fn reclaim_dir(stack: &Arc<Stack>, dir: Url, marker: Reclaim) {
 }
 
 async fn reclaim(stack: &Arc<Stack>, address: Url, mode: Reclaim) {
+    if matches!(mode, Reclaim::WithBranch | Reclaim::NoMarker) {
+        return;
+    }
     if mode == Reclaim::Current {
         report_cleanup(
             stack
@@ -2017,68 +2743,62 @@ struct VersionSweep {
 /// not fail a test, it hangs the process after the suite has otherwise
 /// finished. The bound is far above anything this suite can mint — the busiest
 /// scenario writes a handful of versions to one key, and a page is typically
-/// hundreds — so reaching it means the pagination contract is broken, and it
+/// hundreds — so reaching it means the streaming contract is broken, and it
 /// says so instead of exiting quietly.
-const MAX_VERSION_PAGES: usize = 100;
+const MAX_VERSION_ENTRIES: usize = 100_000;
 
 /// Delete every version-pinned address the root lists for `address`.
 ///
-/// Walks EVERY page. One page is not the history: `list_versions` pages like
-/// any other listing, so stopping at the first response silently leaves the
-/// tail of a long-lived key's versions in the fixture — the same unbounded
-/// growth [`Reclaim::AllVersions`] exists to prevent, just further out.
+/// Drains the WHOLE stream. The backend follows its own continuation inside
+/// `list_versions`, so stopping early silently leaves the tail of a long-lived
+/// key's versions in the fixture — the same unbounded growth
+/// [`Reclaim::AllVersions`] exists to prevent, just further out.
 ///
 /// Failures are returned rather than printed: the first pass is EXPECTED to
 /// fail on Azure's current version, and reporting that would train readers to
 /// ignore the line that matters.
 async fn sweep_versions(stack: &Arc<Stack>, address: &Url) -> VersionSweep {
     let mut sweep = VersionSweep::default();
-    let mut page_token = None;
-    for _ in 0..MAX_VERSION_PAGES {
-        let page = ovstorage::Layer::list_versions(
+    let listing = async {
+        let stream = ovstorage::Layer::list_versions(
             stack.as_ref(),
             Request::new(ListVersionsRequest {
                 address: address.clone(),
-                options: ListVersionsOptions {
-                    page_token: page_token.take(),
-                    ..ListVersionsOptions::default()
-                },
+                options: ListVersionsOptions::default(),
             }),
             None,
         )
-        .await;
-        let (items, next_page_token) = match page {
-            Ok(page) => (page.items, page.next_page_token),
-            Err(e) => {
-                if e.code() != ErrorCode::NotFound {
-                    eprintln!("⚠ CLEANUP-FAILED list_versions {address}: {}", e.message());
-                }
-                return sweep;
+        .await?;
+        ovstorage::collect_list_stream(stream, MAX_VERSION_ENTRIES).await
+    }
+    .await;
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(e) => {
+            if e.code() != ErrorCode::NotFound {
+                eprintln!("⚠ CLEANUP-FAILED list_versions {address}: {}", e.message());
             }
-        };
-        for version in items.into_iter().filter(|v| v.version.is_some()) {
-            sweep.listed += 1;
-            if let Err(e) = stack
-                .delete(version.address.clone(), DeleteOptions::default(), None)
-                .await
-                && e.code() != ErrorCode::NotFound
-            {
-                sweep
-                    .failures
-                    .push((version.address, e.message().to_string()));
-            }
+            return sweep;
         }
-        match next_page_token {
-            // Deleting the entries a page named can itself shorten the listing,
-            // so the token — not a computed offset — is what advances.
-            Some(token) => page_token = Some(token),
-            None => return sweep,
+    };
+    for version in listing.items.into_iter().filter(|v| v.version.is_some()) {
+        sweep.listed += 1;
+        if let Err(e) = stack
+            .delete(version.address.clone(), DeleteOptions::default(), None)
+            .await
+            && e.code() != ErrorCode::NotFound
+        {
+            sweep
+                .failures
+                .push((version.address, e.message().to_string()));
         }
     }
-    eprintln!(
-        "⚠ CLEANUP-FAILED list_versions {address}: stopped after {MAX_VERSION_PAGES} pages with a \
-         continuation token still outstanding; retained versions were left behind"
-    );
+    if listing.truncated {
+        eprintln!(
+            "⚠ CLEANUP-FAILED list_versions {address}: stopped after {MAX_VERSION_ENTRIES} \
+             versions with the stream still open; retained versions were left behind"
+        );
+    }
     sweep
 }
 
@@ -2116,7 +2836,7 @@ impl TempKeys {
     pub fn new(target: &Target) -> Self {
         Self {
             stack: target.stack.clone(),
-            reclaim: Reclaim::for_objects(&target.caps),
+            reclaim: Reclaim::for_target(target),
             keys: Vec::new(),
         }
     }
@@ -2129,7 +2849,7 @@ impl TempKeys {
 
 impl Drop for TempKeys {
     fn drop(&mut self) {
-        if self.keys.is_empty() {
+        if self.keys.is_empty() || self.reclaim == Reclaim::WithBranch {
             return;
         }
         let stack = self.stack.clone();
@@ -2156,7 +2876,7 @@ impl TempDirs {
     pub fn new(target: &Target) -> Self {
         Self {
             stack: target.stack.clone(),
-            marker_reclaim: marker_reclaim(&target.caps),
+            marker_reclaim: marker_reclaim(target),
             dirs: Vec::new(),
         }
     }
@@ -2168,7 +2888,9 @@ impl TempDirs {
 
 impl Drop for TempDirs {
     fn drop(&mut self) {
-        if self.dirs.is_empty() {
+        if self.dirs.is_empty()
+            || matches!(self.marker_reclaim, Reclaim::WithBranch | Reclaim::NoMarker)
+        {
             return;
         }
         let stack = self.stack.clone();
@@ -2200,6 +2922,7 @@ fn directory_marker_address(dir: &Url) -> Url {
 /// version behind each tracked base key.
 pub struct VersionedTempKeys {
     stack: Arc<Stack>,
+    reclaim: Reclaim,
     bases: Vec<Url>,
     pinned: Vec<Url>,
 }
@@ -2208,6 +2931,12 @@ impl VersionedTempKeys {
     pub fn new(target: &Target) -> Self {
         Self {
             stack: target.stack.clone(),
+            // A versioned fixture is purged by version whatever its
+            // capabilities say; only a root left to its run branch differs.
+            reclaim: match Reclaim::for_target(target) {
+                Reclaim::WithBranch => Reclaim::WithBranch,
+                _ => Reclaim::AllVersions,
+            },
             bases: Vec::new(),
             pinned: Vec::new(),
         }
@@ -2224,10 +2953,12 @@ impl VersionedTempKeys {
 
 impl Drop for VersionedTempKeys {
     fn drop(&mut self) {
-        if self.bases.is_empty() && self.pinned.is_empty() {
+        if (self.bases.is_empty() && self.pinned.is_empty()) || self.reclaim == Reclaim::WithBranch
+        {
             return;
         }
         let stack = self.stack.clone();
+        let mode = self.reclaim;
         let bases = std::mem::take(&mut self.bases);
         let pinned = std::mem::take(&mut self.pinned);
         cleanup_blocking(move |handle| {
@@ -2239,7 +2970,7 @@ impl Drop for VersionedTempKeys {
                     let _ = stack.delete(address, DeleteOptions::default(), None).await;
                 }
                 for base in bases {
-                    reclaim(&stack, base, Reclaim::AllVersions).await;
+                    reclaim(&stack, base, mode).await;
                 }
             });
         });
@@ -2255,15 +2986,95 @@ fn nanos() -> u128 {
         .unwrap_or(0)
 }
 
+/// A value drawn at random once per process. It separates this process's
+/// keys and payload bytes from those of every other process writing to the
+/// same target, including one that reuses this process id.
+fn process_salt() -> u64 {
+    static SALT: OnceLock<u64> = OnceLock::new();
+    *SALT.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        // `RandomState` is keyed from the operating system's random source.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(nanos());
+        hasher.finish()
+    })
+}
+
+/// The next value of the process-wide payload counter.
+fn next_payload_counter() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Per-run unique key prefix so parallel cases / prior runs never collide.
+/// The process salt keeps two processes apart even when their process id and
+/// clock reading coincide.
 pub fn unique_prefix(scenario: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(
-        "ovstorage-it/{scenario}/{}-{}-{n}/",
+        "ovstorage-it/{scenario}/{}-{}-{n}-{:016x}/",
         std::process::id(),
         nanos(),
+        process_salt(),
     )
+}
+
+/// 32 lowercase hex digits no other call returns, in this process or another:
+/// the process salt followed by a process-wide counter.
+pub fn unique_token() -> String {
+    format!("{:016x}{:016x}", process_salt(), next_payload_counter())
+}
+
+/// `literal` followed by `" #"` and a [`unique_token`], so the body is 34
+/// bytes longer than the literal and no other write carries the same bytes.
+///
+/// Every body a scenario writes goes through this or [`seeded_bytes`]. A
+/// content-addressed backend stores one copy of identical bytes for all
+/// writers, so a delete by one writer can withdraw content another writer is
+/// in the middle of committing. Bytes unique to each write share nothing.
+pub fn unique_payload(literal: &[u8]) -> Vec<u8> {
+    let token = unique_token();
+    let mut body = Vec::with_capacity(literal.len() + 2 + token.len());
+    body.extend_from_slice(literal);
+    body.extend_from_slice(b" #");
+    body.extend_from_slice(token.as_bytes());
+    body
+}
+
+/// A seed for [`seeded_bytes`] no other call returns, mixed from the process
+/// salt and the process-wide counter.
+pub fn payload_seed() -> u64 {
+    splitmix64(process_salt() ^ next_payload_counter())
+}
+
+/// `len` bytes of the pseudo-random sequence `seed` names, starting at
+/// absolute byte `offset`. The sequence is the SplitMix64 output stream
+/// written as little-endian words, so a caller can produce it chunk by chunk
+/// and a reader can regenerate the whole of it from the seed to compare.
+/// Two seeds name two different whole bodies. Stretches of two sequences
+/// can coincide at different offsets, so only the whole body is unique.
+pub fn seeded_bytes(seed: u64, offset: u64, len: usize) -> Vec<u8> {
+    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    let mut word = offset / 8;
+    let mut skip = (offset % 8) as usize;
+    while out.len() < len {
+        let value = splitmix64(seed.wrapping_add(word.wrapping_add(1).wrapping_mul(GAMMA)));
+        let bytes = value.to_le_bytes();
+        let take = (8 - skip).min(len - out.len());
+        out.extend_from_slice(&bytes[skip..skip + take]);
+        skip = 0;
+        word += 1;
+    }
+    out
 }
 
 /// Install a `tracing` subscriber once so plugin events are visible under
@@ -2279,6 +3090,26 @@ pub fn init_test_tracing() {
             .with_test_writer()
             .try_init();
     });
+}
+
+/// The lock that keeps one backend's scenarios from overlapping, or `None`
+/// for a backend whose scenarios may run in parallel.
+///
+/// Only the Hugging Face write target needs it. All of its scenarios in one
+/// test binary share one connection and so one branch. Every delete, guarded
+/// write, copy and rename there names the branch head as its parent commit
+/// and gives up with `Conflict` once the head has moved a few times, and the
+/// version scenarios compare a file's last-touching commit with the branch
+/// head, which holds only while no other commit lands. libtest runs cases on
+/// parallel threads, so each case of this backend holds the lock from before
+/// its scenario starts until its cleanup guards have dropped.
+///
+/// A poisoned lock is taken anyway: a scenario that panicked has already
+/// failed its own case, and the next one must still run alone.
+pub fn serial_guard(backend: Backend) -> Option<MutexGuard<'static, ()>> {
+    static RUN_BRANCH: Mutex<()> = Mutex::new(());
+    (backend == Backend::HuggingfaceWrite)
+        .then(|| RUN_BRANCH.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Expand the shared scenario contract into one `#[test]` per
@@ -2297,6 +3128,7 @@ macro_rules! app_suite {
             $(
                 #[test]
                 fn $scenario() {
+                    let _serial = $crate::serial_guard($crate::Backend::$backend);
                     $crate::block_on(async {
                         let app = $crate::app().await;
                         $crate::scenarios::$scenario(app, $crate::Backend::$backend).await;
@@ -2321,6 +3153,97 @@ mod tests {
         ConnectionSource, Error, RangeReadStrategy, RootInfo, RouteSource,
     };
 
+    #[test]
+    fn unique_payloads_are_pairwise_distinct_and_keep_the_literal() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let body = unique_payload(b"x");
+            assert_eq!(body.len(), 1 + 34, "the suffix is 34 bytes");
+            assert!(body.starts_with(b"x #"), "the literal leads the body");
+            assert!(
+                body[3..]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)),
+                "the token is lowercase hex",
+            );
+            assert!(seen.insert(body), "a payload repeated");
+        }
+        assert_eq!(unique_payload(b"").len(), 34);
+        assert_ne!(payload_seed(), payload_seed());
+    }
+
+    #[test]
+    fn seeded_bytes_depend_only_on_the_seed_and_the_absolute_offset() {
+        let n = (1usize << 16) + 5;
+        let whole = seeded_bytes(42, 0, 2 * n);
+        assert_eq!(whole.len(), 2 * n);
+        assert_eq!(whole, seeded_bytes(42, 0, 2 * n), "same seed, same bytes");
+        let mut joined = seeded_bytes(42, 0, n);
+        joined.extend(seeded_bytes(42, n as u64, n));
+        assert!(
+            whole == joined,
+            "a split at an unaligned offset changes nothing"
+        );
+        // A chunk that starts and ends inside a word.
+        assert_eq!(seeded_bytes(42, 3, 2), whole[3..5]);
+        assert_eq!(seeded_bytes(42, 13, 20), whole[13..33]);
+        assert!(seeded_bytes(42, 9, 0).is_empty());
+    }
+
+    #[test]
+    fn two_seeds_share_no_window_of_their_bytes() {
+        let window = 64 << 10;
+        let a = seeded_bytes(1, 0, 1 << 20);
+        let b = seeded_bytes(2, 0, 1 << 20);
+        for (i, (x, y)) in a.chunks(window).zip(b.chunks(window)).enumerate() {
+            assert!(x != y, "window {i} is the same under both seeds");
+        }
+        // Nor does one body repeat itself window to window.
+        let distinct: std::collections::HashSet<&[u8]> = a.chunks(window).collect();
+        assert_eq!(distinct.len(), (1 << 20) / window);
+    }
+
+    #[test]
+    fn unique_prefixes_differ_and_end_in_the_process_salt() {
+        let first = unique_prefix("case");
+        let second = unique_prefix("case");
+        assert_ne!(first, second);
+        let salt = format!("{:016x}", process_salt());
+        for prefix in [&first, &second] {
+            assert!(prefix.starts_with("ovstorage-it/case/"), "{prefix}");
+            assert!(prefix.ends_with(&format!("-{salt}/")), "{prefix}");
+        }
+        assert!(unique_token().starts_with(&salt));
+    }
+
+    #[test]
+    fn gcs_read_shape_distinguishes_signed_and_keyless_credentials() {
+        assert_eq!(
+            gcs_read_shape_from_credentials(r#"{"type":"service_account"}"#),
+            "service-account key: V4-signed redirect with signed x-goog-if-generation-match",
+        );
+        for kind in [
+            "authorized_user",
+            "external_account",
+            "impersonated_service_account",
+        ] {
+            let credentials = serde_json::json!({ "type": kind }).to_string();
+            assert_eq!(
+                gcs_read_shape_from_credentials(&credentials),
+                format!(
+                    "keyless {kind}: bearer alt=media JSON read (not evidence for the signed/public paths)"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn gcs_read_shape_is_unknown_without_a_readable_credential_type() {
+        for credentials in ["", "not json", "{}", r#"{"type":null}"#, r#"{"type":42}"#] {
+            assert_eq!(gcs_read_shape_from_credentials(credentials), "unknown");
+        }
+    }
+
     fn authenticated_connection(id: &str, current_addresses: Vec<Url>) -> Connection {
         Connection {
             id: ConnectionId(id.into()),
@@ -2336,12 +3259,62 @@ mod tests {
             last_probed: None,
             user_metadata: Default::default(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
+    }
+
+    #[test]
+    fn content_cache_env_is_inert_without_a_url() {
+        assert!(content_cache_config_from(None, Some("false".into())).is_empty());
+
+        let config = integration_stack_config(vec!["file".into()], &HashMap::new());
+        assert!(config.content_cache.is_none());
+        assert_eq!(
+            config.layers["redirect_follower"].config,
+            HashMap::from([(
+                PARALLEL_READ_PART_BYTES_KEY.into(),
+                toml::Value::Integer(LIVE_PARALLEL_PART_BYTES)
+            )])
+        );
+    }
+
+    #[test]
+    fn content_cache_env_configures_the_host_table() {
+        let defaults = content_cache_config_from(Some("https://cache.example:8443".into()), None);
+        let config = integration_stack_config(vec!["s3".into()], &defaults);
+        assert_eq!(
+            config.content_cache,
+            Some(ContentCacheTable {
+                url: "https://cache.example:8443".into(),
+                tls_verify: true
+            })
+        );
+        assert!(
+            config.layers.values().all(|layer| {
+                !layer.config.contains_key(URL_KEY) && !layer.config.contains_key(TLS_VERIFY_KEY)
+            }),
+            "only the host may stamp flat cache keys"
+        );
+    }
+
+    #[test]
+    fn content_cache_env_accepts_disabled_proxy_tls_verification() {
+        let config = content_cache_config_from(
+            Some("http://cache.example:8080".into()),
+            Some("false".into()),
+        );
+        assert_eq!(config.get(TLS_VERIFY_KEY), Some(&ConfigValue::Bool(false)));
     }
 
     fn routed_root(id: &str, root: &str, owning_target: &str) -> RootInfo {
         let connection_id = ConnectionId(id.into());
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: Url::parse(root).expect("test root parses"),
             display_name: None,
             layer_kind: ROUTER_KIND.into(),
@@ -2475,6 +3448,16 @@ mod tests {
         // Inapplicable, not missing: a flat bucket has no real directories.
         assert!(!flat.requires("directory_ops"));
         assert!(!flat.requires("list_versions"));
+
+        // The Hugging Face write target's versioned access is an alias of its
+        // default connection, and its row is still the two version scenarios.
+        let hub = baseline_for(Backend::HuggingfaceWrite, Access::Versioned, Origin::Live)
+            .expect("huggingface-write:versioned row");
+        assert!(!hub.write_family);
+        assert!(hub.requires("list_versions"));
+        assert!(hub.requires("get_latest_version"));
+        assert!(!hub.requires("write_stat_read"));
+        assert!(!hub.requires("hf_commit_message_lands"));
     }
 
     /// A read-only row owes nothing from the write-family core except what it
@@ -2498,6 +3481,49 @@ mod tests {
         assert!(!row.requires("list_versions"));
     }
 
+    /// The public bucket row owes the read family a bucket can run: a bucket
+    /// lists no versions, so the version scenario is not owed and skips.
+    #[test]
+    fn the_public_bucket_row_requires_the_read_scenarios_without_version_pinning() {
+        let row = baseline_for(
+            Backend::HuggingfacePublicBucket,
+            Access::Default,
+            Origin::Live,
+        )
+        .expect("huggingface-public-bucket:default row");
+        assert!(!row.write_family);
+        assert_eq!(
+            row.scenarios,
+            [
+                "error_path_not_found",
+                "read_only_list_stat_read",
+                "read_only_range_read",
+            ]
+        );
+        assert!(row.excluded_scenarios.is_empty());
+        // Of the write-family core it owes the one scenario it names.
+        let owed: Vec<&str> = CORE_OBJECT_SCENARIOS
+            .iter()
+            .copied()
+            .filter(|name| row.requires(name))
+            .collect();
+        assert_eq!(owed, ["error_path_not_found"]);
+        for name in [
+            "read_only_version_pinning",
+            "list_versions",
+            "get_latest_version",
+            "range_read",
+        ] {
+            assert!(!row.requires(name), "{name}");
+        }
+        let names: Vec<&str> = row.capabilities.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["supports_list", "supports_recursive_list"]);
+        // Only the default access has a row, as only it resolves.
+        for access in [Access::Versioned, Access::Hns] {
+            assert!(baseline_for(Backend::HuggingfacePublicBucket, access, Origin::Live).is_none());
+        }
+    }
+
     /// The read family belongs only to rows that own it explicitly; a
     /// write-family row must not silently inherit it.
     #[test]
@@ -2508,6 +3534,148 @@ mod tests {
         assert!(!row.requires("read_only_range_read"));
         assert!(!row.requires("read_only_version_pinning"));
         assert!(row.requires("error_path_not_found"));
+
+        let hub = baseline_for(Backend::HuggingfaceWrite, Access::Default, Origin::Live)
+            .expect("huggingface-write:default row");
+        assert!(hub.write_family);
+        assert!(!hub.requires("read_only_list_stat_read"));
+        assert!(!hub.requires("read_only_range_read"));
+        assert!(!hub.requires("read_only_version_pinning"));
+        assert!(hub.requires("error_path_not_found"));
+    }
+
+    /// The write row owes the whole write family except the three scenarios
+    /// that need user metadata or a metadata patch, plus the commit-message
+    /// scenario that stands in for `message_annotation`. `write_stream` is
+    /// owed: a streamed repository write is supported.
+    #[test]
+    fn the_huggingface_write_row_excludes_only_the_metadata_scenarios() {
+        let row = baseline_for(Backend::HuggingfaceWrite, Access::Default, Origin::Live)
+            .expect("huggingface-write:default row");
+        assert_eq!(
+            row.excluded_scenarios,
+            [
+                "update_metadata",
+                "attribution_round_trip",
+                "message_annotation",
+            ]
+        );
+        assert_eq!(row.scenarios, ["hf_commit_message_lands"]);
+        for name in CORE_OBJECT_SCENARIOS {
+            assert_eq!(
+                row.requires(name),
+                !row.excluded_scenarios.contains(name),
+                "{name}"
+            );
+        }
+        assert!(row.requires("write_stream"));
+        assert!(row.requires("copy"));
+        assert!(row.requires("key_encoding"));
+        assert!(row.requires("hf_commit_message_lands"));
+        // Inapplicable, not missing: no access check, no directory verbs.
+        assert!(!row.requires("check_access"));
+        assert!(!row.requires("directory_ops"));
+        assert!(!row.requires("directory_marker_ops"));
+
+        // No other row owes the commit-message scenario, so its skip on
+        // every other backend is legal.
+        for other in COVERAGE_BASELINE {
+            if other.backend != Backend::HuggingfaceWrite {
+                assert!(
+                    !other.requires("hf_commit_message_lands"),
+                    "{}:{}",
+                    other.backend.label(),
+                    other.access.label()
+                );
+            }
+        }
+    }
+
+    /// The declaration takes exactly the history-reading scenarios off the
+    /// write target and nothing else off anything.
+    #[test]
+    fn an_unreadable_commit_history_excludes_only_the_scenarios_that_read_it() {
+        let declared = Some(COMMIT_HISTORY_UNREADABLE);
+        for scenario in COMMIT_HISTORY_SCENARIOS {
+            let why = commit_history_exclusion_from(Backend::HuggingfaceWrite, scenario, declared)
+                .expect("the declared value is accepted")
+                .unwrap_or_else(|| panic!("{scenario} is excluded"));
+            // The skip line has to say which variable took the scenario away.
+            assert!(why.contains(HUGGINGFACE_WRITE_COMMIT_HISTORY), "{why}");
+            // Undeclared, the scenario is owed like any other.
+            assert_eq!(
+                commit_history_exclusion_from(Backend::HuggingfaceWrite, scenario, None),
+                Ok(None),
+                "{scenario}"
+            );
+            // The declaration is about this target alone.
+            for backend in [
+                Backend::File,
+                Backend::Azure,
+                Backend::S3,
+                Backend::Gcs,
+                Backend::Huggingface,
+            ] {
+                assert_eq!(
+                    commit_history_exclusion_from(backend, scenario, declared),
+                    Ok(None),
+                    "{} {scenario}",
+                    backend.label()
+                );
+            }
+            // Each name is one a row of the target owes, so the declaration
+            // removes coverage that exists and cannot go stale unnoticed.
+            assert!(
+                COVERAGE_BASELINE
+                    .iter()
+                    .any(|row| row.backend == Backend::HuggingfaceWrite && row.requires(scenario)),
+                "{scenario} is not baselined on the write target"
+            );
+        }
+
+        // Everything else the two rows owe stays owed under the declaration.
+        let mut still_owed = 0;
+        for row in COVERAGE_BASELINE {
+            if row.backend != Backend::HuggingfaceWrite {
+                continue;
+            }
+            for scenario in CORE_OBJECT_SCENARIOS.iter().chain(row.scenarios) {
+                if !row.requires(scenario) || COMMIT_HISTORY_SCENARIOS.contains(scenario) {
+                    continue;
+                }
+                still_owed += 1;
+                assert_eq!(
+                    commit_history_exclusion_from(row.backend, scenario, declared),
+                    Ok(None),
+                    "{scenario}"
+                );
+            }
+        }
+        assert!(still_owed > 10, "{still_owed}");
+        assert_eq!(
+            commit_history_exclusion_from(
+                Backend::HuggingfaceWrite,
+                "get_latest_version",
+                declared
+            ),
+            Ok(None),
+            "the head is read from the revision route, not from the commit listing"
+        );
+    }
+
+    /// A value the variable does not define is refused, whatever the target.
+    #[test]
+    fn a_misspelt_commit_history_declaration_is_refused() {
+        for value in ["readable", "Unreadable", "1", "true", " unreadable"] {
+            for backend in [Backend::File, Backend::HuggingfaceWrite] {
+                let refusal = commit_history_exclusion_from(backend, "list_versions", Some(value))
+                    .expect_err(value);
+                assert!(
+                    refusal.contains(HUGGINGFACE_WRITE_COMMIT_HISTORY),
+                    "{refusal}"
+                );
+            }
+        }
     }
 
     /// The dedupe key pluralizes the repo type exactly as the plugin's address
@@ -2530,6 +3698,1125 @@ mod tests {
             resolved_request_root(Backend::Huggingface, &config).as_deref(),
             Some("hf://spaces/acme/demo/"),
         );
+        config.insert("repo_type".into(), ConfigValue::String("bucket".into()));
+        assert_eq!(
+            resolved_request_root(Backend::Huggingface, &config).as_deref(),
+            Some("hf://buckets/acme/demo/"),
+        );
+        // An unknown type yields no key rather than a wrong one.
+        config.insert("repo_type".into(), ConfigValue::String("wheel".into()));
+        assert_eq!(
+            resolved_request_root(Backend::Huggingface, &config).as_deref(),
+            None,
+        );
+
+        // The write target roots exactly as the read fixture does: the branch
+        // is the connection's revision and is no part of the root.
+        let mut config = HashMap::new();
+        config.insert("repo_id".into(), ConfigValue::String("acme/demo".into()));
+        config.insert(
+            "revision".into(),
+            ConfigValue::String("ovstorage-it/run".into()),
+        );
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceWrite, &config).as_deref(),
+            Some("hf://models/acme/demo/"),
+        );
+        config.insert("repo_type".into(), ConfigValue::String("dataset".into()));
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceWrite, &config).as_deref(),
+            Some("hf://datasets/acme/demo/"),
+        );
+        config.insert("repo_type".into(), ConfigValue::String("wheel".into()));
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceWrite, &config).as_deref(),
+            None,
+        );
+
+        // The bucket target roots at the bucket: the run prefix is no part of
+        // the root.
+        let mut config = HashMap::new();
+        config.insert("repo_id".into(), ConfigValue::String("acme/demo".into()));
+        config.insert("repo_type".into(), ConfigValue::String("bucket".into()));
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceBucket, &config).as_deref(),
+            Some("hf://buckets/acme/demo/"),
+        );
+
+        // The public bucket target roots the same way, from the config its
+        // own request builds.
+        let (_, config, _) = huggingface_public_bucket_request_with(
+            Access::Default,
+            lookup_in(&[("OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET", "acme/demo")]),
+        )
+        .expect("a configured public bucket target");
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfacePublicBucket, &config).as_deref(),
+            Some("hf://buckets/acme/demo/"),
+        );
+    }
+
+    /// Every backend the suite knows, for the pins that must cover each one.
+    const ALL_BACKENDS: [Backend; 8] = [
+        Backend::File,
+        Backend::Azure,
+        Backend::S3,
+        Backend::Gcs,
+        Backend::Huggingface,
+        Backend::HuggingfaceWrite,
+        Backend::HuggingfaceBucket,
+        Backend::HuggingfacePublicBucket,
+    ];
+
+    /// `ALIASED_KINDS` is the statement other tools read; `Backend::kind` is
+    /// what the harness connects with. They must say the same thing.
+    #[test]
+    fn backend_kinds_agree_with_the_aliased_kinds_table() {
+        for backend in ALL_BACKENDS {
+            // Exhaustive on purpose: a new variant must be added to
+            // `ALL_BACKENDS` before this compiles.
+            match backend {
+                Backend::File
+                | Backend::Azure
+                | Backend::S3
+                | Backend::Gcs
+                | Backend::Huggingface
+                | Backend::HuggingfaceWrite
+                | Backend::HuggingfaceBucket
+                | Backend::HuggingfacePublicBucket => {}
+            }
+            let label = backend.label();
+            let expected = ALIASED_KINDS
+                .iter()
+                .find(|(aliased, _)| *aliased == label)
+                .map_or(label, |(_, kind)| *kind);
+            assert_eq!(backend.kind(), expected, "{label}");
+        }
+        for (label, kind) in ALIASED_KINDS {
+            assert!(
+                ALL_BACKENDS.iter().any(|backend| backend.label() == label),
+                "{label} names no backend"
+            );
+            assert_ne!(label, kind, "an alias row must change the name");
+        }
+        assert!(Backend::Huggingface.is_hub());
+        assert!(Backend::HuggingfaceWrite.is_hub());
+        assert!(Backend::HuggingfaceBucket.is_hub());
+        assert!(Backend::HuggingfacePublicBucket.is_hub());
+        assert!(!Backend::S3.is_hub());
+    }
+
+    fn write_request(
+        access: Access,
+        repo_id: Option<&str>,
+        branch: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Option<ConnectionParts>, String> {
+        huggingface_write_request_from(
+            access,
+            repo_id.map(str::to_owned),
+            Some("dataset".into()),
+            branch.map(str::to_owned),
+            token.map(str::to_owned),
+        )
+    }
+
+    /// The repository variable alone must not make the target live: a shell
+    /// may export it permanently, and a resolved target trips the forbid
+    /// guard of every hermetic run.
+    #[test]
+    fn the_write_request_needs_repo_branch_and_token() {
+        let repo = Some("acme/scratch");
+        let branch = Some("ovstorage-it/1700000000-local.1-0a1b2c3d");
+        let token = Some("hf_synthetic");
+        for access in [Access::Default, Access::Versioned] {
+            assert!(
+                write_request(access, repo, branch, token)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                write_request(access, None, branch, token)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(write_request(access, repo, None, token).unwrap().is_none());
+            assert!(write_request(access, repo, branch, None).unwrap().is_none());
+        }
+        assert!(
+            write_request(Access::Hns, repo, branch, token)
+                .unwrap()
+                .is_none()
+        );
+        // Not configured wins over a bad branch: without a repository or a
+        // token there is nothing the branch could be used for.
+        assert!(
+            write_request(Access::Default, None, Some("main"), token)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            write_request(Access::Default, repo, Some("main"), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_write_request_refuses_a_branch_outside_the_scratch_namespace() {
+        for branch in [
+            "main",
+            "refs/heads/x",
+            HUGGINGFACE_WRITE_BRANCH_PREFIX,
+            "scratch",
+        ] {
+            for access in [Access::Default, Access::Versioned] {
+                let refusal = write_request(
+                    access,
+                    Some("acme/scratch"),
+                    Some(branch),
+                    Some("hf_synthetic"),
+                )
+                .expect_err(branch);
+                assert!(
+                    refusal.contains("OVSTORAGE_HUGGINGFACE_WRITE_BRANCH"),
+                    "{refusal}"
+                );
+                assert!(
+                    refusal.contains(HUGGINGFACE_WRITE_BRANCH_PREFIX),
+                    "{refusal}"
+                );
+                assert!(!refusal.contains("hf_synthetic"), "{refusal}");
+            }
+        }
+        assert_eq!(HUGGINGFACE_WRITE_BRANCH_PREFIX, "ovstorage-it/");
+        assert!(is_huggingface_write_branch("ovstorage-it/run"));
+        // The prefix is a path segment, not a string prefix of another name.
+        assert!(!is_huggingface_write_branch("ovstorage-it"));
+        assert!(!is_huggingface_write_branch("ovstorage-itx/run"));
+        assert!(!is_huggingface_write_branch("x/ovstorage-it/run"));
+    }
+
+    #[test]
+    fn the_write_request_names_the_branch_and_never_pins_read_only() {
+        let (kind, config, credentials) = write_request(
+            Access::Default,
+            Some("acme/scratch"),
+            Some("ovstorage-it/run"),
+            Some("hf_synthetic"),
+        )
+        .unwrap()
+        .expect("a configured write target");
+        assert_eq!(kind, "huggingface");
+        assert_eq!(
+            config.get("repo_id"),
+            Some(&ConfigValue::String("acme/scratch".into()))
+        );
+        assert_eq!(
+            config.get("repo_type"),
+            Some(&ConfigValue::String("dataset".into()))
+        );
+        assert_eq!(
+            config.get("revision"),
+            Some(&ConfigValue::String("ovstorage-it/run".into()))
+        );
+        assert!(!config.contains_key("read_only"));
+        assert_eq!(config.len(), 3);
+        assert_eq!(credentials.fields.len(), 1);
+        assert!(credentials.fields.contains_key("token"));
+
+        // The repository type is optional and is not invented.
+        let (_, config, _) = huggingface_write_request_from(
+            Access::Default,
+            Some("acme/scratch".into()),
+            None,
+            Some("ovstorage-it/run".into()),
+            Some("hf_synthetic".into()),
+        )
+        .unwrap()
+        .expect("a configured write target");
+        assert!(!config.contains_key("repo_type"));
+    }
+
+    /// One root for both accesses is what turns the versioned access into an
+    /// alias of the default connection. A second connection to the same
+    /// repository would be refused.
+    #[test]
+    fn the_versioned_write_request_shares_the_default_root() {
+        let request = |access| {
+            write_request(
+                access,
+                Some("acme/scratch"),
+                Some("ovstorage-it/run"),
+                Some("hf_synthetic"),
+            )
+            .unwrap()
+            .expect("a configured write target")
+        };
+        let (default_kind, default_config, _) = request(Access::Default);
+        let (versioned_kind, versioned_config, _) = request(Access::Versioned);
+        assert_eq!(default_kind, versioned_kind);
+        assert_eq!(default_config, versioned_config);
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceWrite, &default_config),
+            resolved_request_root(Backend::HuggingfaceWrite, &versioned_config),
+        );
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceWrite, &default_config).as_deref(),
+            Some("hf://datasets/acme/scratch/"),
+        );
+    }
+
+    #[test]
+    fn forbidden_resolved_trips_on_a_resolved_write_target() {
+        let (kind, config, credentials) = write_request(
+            Access::Default,
+            Some("acme/scratch"),
+            Some("ovstorage-it/run"),
+            Some("hf_synthetic"),
+        )
+        .unwrap()
+        .expect("a configured write target");
+        let requests = [ResolvedRequest {
+            backend: Backend::HuggingfaceWrite,
+            access: Access::Default,
+            origin: Origin::Live,
+            kind,
+            config,
+            credentials,
+        }];
+        assert_eq!(
+            forbidden_resolved(&requests, &[(Backend::HuggingfaceWrite, None)]),
+            ["huggingface-write:default:live"]
+        );
+        // The two Hub targets are told apart by label: forbidding the read
+        // fixture says nothing about the write target, and the reverse.
+        assert!(forbidden_resolved(&requests, &[(Backend::Huggingface, None)]).is_empty());
+        let read = [ResolvedRequest {
+            backend: Backend::Huggingface,
+            access: Access::Default,
+            origin: Origin::Live,
+            kind: "huggingface".into(),
+            config: HashMap::new(),
+            credentials: SecretBundle::default(),
+        }];
+        assert!(forbidden_resolved(&read, &[(Backend::HuggingfaceWrite, None)]).is_empty());
+    }
+
+    #[test]
+    fn parse_target_selector_reads_huggingface_write() {
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-write"),
+            (Backend::HuggingfaceWrite, None)
+        );
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-write:versioned"),
+            (Backend::HuggingfaceWrite, Some(Access::Versioned))
+        );
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface"),
+            (Backend::Huggingface, None)
+        );
+    }
+
+    /// The capability that selects a purge by version everywhere else is set
+    /// on this target too, so the mode has to come from the backend.
+    #[test]
+    fn huggingface_write_targets_leave_reclaim_to_their_branch() {
+        let mut caps = Capabilities::empty();
+        caps.supports_version_listing = true;
+        caps.has_real_directories = true;
+        assert_eq!(
+            Reclaim::for_backend(Backend::HuggingfaceWrite, &caps),
+            Reclaim::WithBranch
+        );
+        assert_eq!(
+            marker_reclaim_for(Backend::HuggingfaceWrite, &caps),
+            Reclaim::WithBranch
+        );
+        assert_eq!(
+            Reclaim::for_backend(Backend::HuggingfaceWrite, &Capabilities::empty()),
+            Reclaim::WithBranch
+        );
+
+        // Every other backend keeps the capability rule.
+        for backend in ALL_BACKENDS {
+            if backend == Backend::HuggingfaceWrite {
+                continue;
+            }
+            assert_eq!(
+                Reclaim::for_backend(backend, &caps),
+                Reclaim::AllVersions,
+                "{}",
+                backend.label()
+            );
+            assert_eq!(
+                Reclaim::for_backend(backend, &Capabilities::empty()),
+                Reclaim::Current,
+                "{}",
+                backend.label()
+            );
+            assert_eq!(
+                marker_reclaim_for(backend, &caps),
+                Reclaim::Current,
+                "{}",
+                backend.label()
+            );
+        }
+        // What every flat versioned root advertises: a version listing and
+        // a directory verb.
+        let mut flat = Capabilities::empty();
+        flat.supports_version_listing = true;
+        flat.supports_delete_directory = true;
+        assert_eq!(
+            marker_reclaim_for(Backend::Azure, &flat),
+            Reclaim::AllVersions
+        );
+    }
+
+    /// A bucket keeps no history, so one unpinned delete reclaims an object.
+    /// The mode follows from the capabilities and needs no backend arm.
+    #[test]
+    fn huggingface_bucket_objects_are_reclaimed_by_one_delete() {
+        let row = baseline_for(Backend::HuggingfaceBucket, Access::Default, Origin::Live)
+            .expect("huggingface-bucket:default row");
+        let mut caps = Capabilities::empty();
+        caps.supports_write = true;
+        caps.supports_delete = true;
+        caps.supports_list = true;
+        assert_eq!(
+            Reclaim::for_backend(Backend::HuggingfaceBucket, &caps),
+            Reclaim::Current
+        );
+        assert!(
+            !row.capabilities
+                .iter()
+                .any(|(name, _)| *name == "supports_version_listing"),
+            "a bucket row that pinned a version listing would be purged by version"
+        );
+        assert_eq!(
+            marker_reclaim_for(Backend::HuggingfaceBucket, &caps),
+            Reclaim::NoMarker
+        );
+    }
+
+    /// A flat root with no `delete_directory` has no directory object, so
+    /// there is nothing to delete and no marker history to purge.
+    #[test]
+    fn a_flat_root_without_a_directory_verb_has_no_marker_to_reclaim() {
+        let empty = Capabilities::empty();
+        let mut versioned = Capabilities::empty();
+        versioned.supports_version_listing = true;
+        let mut with_verb = Capabilities::empty();
+        with_verb.supports_delete_directory = true;
+        let mut versioned_with_verb = versioned.clone();
+        versioned_with_verb.supports_delete_directory = true;
+        let mut real = Capabilities::empty();
+        real.has_real_directories = true;
+
+        for backend in ALL_BACKENDS {
+            if backend == Backend::HuggingfaceWrite {
+                continue;
+            }
+            let label = backend.label();
+            assert_eq!(
+                marker_reclaim_for(backend, &empty),
+                Reclaim::NoMarker,
+                "{label}"
+            );
+            assert_eq!(
+                marker_reclaim_for(backend, &versioned),
+                Reclaim::NoMarker,
+                "{label}"
+            );
+            assert_eq!(
+                marker_reclaim_for(backend, &with_verb),
+                Reclaim::Current,
+                "{label}"
+            );
+            assert_eq!(
+                marker_reclaim_for(backend, &versioned_with_verb),
+                Reclaim::AllVersions,
+                "{label}"
+            );
+            // A real directory is one delete whether or not the root has
+            // the verb's flag in this table.
+            assert_eq!(
+                marker_reclaim_for(backend, &real),
+                Reclaim::Current,
+                "{label}"
+            );
+        }
+        // Never an object mode.
+        for backend in ALL_BACKENDS {
+            for caps in [&empty, &versioned, &with_verb, &versioned_with_verb, &real] {
+                assert_ne!(
+                    Reclaim::for_backend(backend, caps),
+                    Reclaim::NoMarker,
+                    "{}",
+                    backend.label()
+                );
+            }
+        }
+        // The bucket row is the only write-family row with neither real
+        // directories nor the verb: every other flat write row pins the verb,
+        // so the rule changes nothing for it.
+        for row in COVERAGE_BASELINE {
+            let advertises = |name: &str| row.capabilities.iter().any(|(flag, _)| *flag == name);
+            if !row.write_family || row.backend == Backend::HuggingfaceWrite {
+                continue;
+            }
+            let has_a_directory_object =
+                advertises("has_real_directories") || advertises("supports_delete_directory");
+            assert_eq!(
+                has_a_directory_object,
+                row.backend != Backend::HuggingfaceBucket,
+                "{}:{}:{}",
+                row.backend.label(),
+                row.access.label(),
+                row.origin.label()
+            );
+        }
+    }
+
+    fn bucket_request(
+        access: Access,
+        bucket: Option<&str>,
+        run_prefix: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Option<ConnectionParts>, String> {
+        huggingface_bucket_request_from(
+            access,
+            bucket.map(str::to_owned),
+            run_prefix.map(str::to_owned),
+            token.map(str::to_owned),
+        )
+    }
+
+    const BUCKET_RUN_PREFIX: &str = "ovstorage-it/1700000000-local.1-0a1b2c3d/";
+
+    #[test]
+    fn the_bucket_request_needs_bucket_run_prefix_and_token() {
+        let bucket = Some("acme/scratch");
+        let prefix = Some(BUCKET_RUN_PREFIX);
+        let token = Some("hf_synthetic");
+        let request =
+            |bucket, prefix, token| bucket_request(Access::Default, bucket, prefix, token).unwrap();
+        assert!(request(bucket, prefix, token).is_some());
+        assert!(request(None, prefix, token).is_none());
+        assert!(request(bucket, None, token).is_none());
+        assert!(request(bucket, prefix, None).is_none());
+        // Not configured wins over a bad run prefix: without a bucket or a
+        // token there is nothing the prefix could be used for.
+        assert!(request(None, Some("main/"), token).is_none());
+        assert!(request(bucket, Some("main/"), None).is_none());
+    }
+
+    /// A shell may export the bucket name permanently and carry a token for
+    /// other work. That must not make the target live: a resolved target
+    /// trips the forbid guard of every hermetic run. Only a run prefix, which
+    /// the live entry points mint, says a run exists to write under.
+    #[test]
+    fn a_bucket_name_and_an_ambient_token_do_not_resolve_the_bucket_target() {
+        for access in [Access::Default, Access::Versioned, Access::Hns] {
+            assert!(
+                bucket_request(access, Some("acme/scratch"), None, Some("hf_synthetic"))
+                    .unwrap()
+                    .is_none(),
+                "{}",
+                access.label()
+            );
+        }
+        // The guard is asked about what that shell resolves to, and about
+        // the same shell once a run prefix is added.
+        let shell = [
+            ("OVSTORAGE_HUGGINGFACE_BUCKET", "acme/scratch"),
+            ("OVSTORAGE_HUGGINGFACE_WRITE_REPO_ID", "acme/scratch"),
+            ("OVSTORAGE_HUGGINGFACE_WRITE_REPO_TYPE", "dataset"),
+            ("HF_TOKEN", "hf_synthetic"),
+        ];
+        let forbidden = [(Backend::HuggingfaceBucket, None)];
+        assert!(forbidden_resolved(&bucket_requests_in(&shell), &forbidden).is_empty());
+        let mut live = shell.to_vec();
+        live.push(("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX", BUCKET_RUN_PREFIX));
+        assert_eq!(
+            forbidden_resolved(&bucket_requests_in(&live), &forbidden),
+            ["huggingface-bucket:default:live"]
+        );
+    }
+
+    /// Every token name a Hugging Face target of this suite reads, and the
+    /// one the Hub's own client also honours. None of them is the public
+    /// bucket target's.
+    const HUB_TOKEN_NAMES: [&str; 5] = [
+        "OVSTORAGE_HUGGINGFACE_TOKEN",
+        "OVSTORAGE_HUGGINGFACE_WRITE_TOKEN",
+        "OVSTORAGE_HUGGINGFACE_BUCKET_TOKEN",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+    ];
+
+    /// The public bucket target is `{repo_id, repo_type: "bucket",
+    /// read_only: true}` with empty credentials, from the bucket variable
+    /// alone, on the default access only.
+    #[test]
+    fn the_public_bucket_request_is_the_bucket_name_pinned_read_only() {
+        let vars = [("OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET", "acme/public")];
+        let (kind, config, credentials) =
+            huggingface_public_bucket_request_with(Access::Default, lookup_in(&vars))
+                .expect("a configured public bucket target");
+        assert_eq!(kind, "huggingface");
+        let mut expected = HashMap::new();
+        expected.insert(
+            "repo_id".to_owned(),
+            ConfigValue::String("acme/public".into()),
+        );
+        expected.insert("repo_type".to_owned(), ConfigValue::String("bucket".into()));
+        expected.insert("read_only".to_owned(), ConfigValue::Bool(true));
+        assert_eq!(config, expected);
+        assert!(credentials.fields.is_empty());
+
+        for access in [Access::Versioned, Access::Hns] {
+            assert!(
+                huggingface_public_bucket_request_with(access, lookup_in(&vars)).is_none(),
+                "{}",
+                access.label()
+            );
+        }
+        // Unset and empty are the same: not configured.
+        assert!(huggingface_public_bucket_request_with(Access::Default, lookup_in(&[])).is_none());
+        let empty = [("OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET", "")];
+        assert!(
+            huggingface_public_bucket_request_with(Access::Default, lookup_in(&empty)).is_none()
+        );
+        // The tokened bucket target's variables name another fixture.
+        let scratch = [
+            ("OVSTORAGE_HUGGINGFACE_BUCKET", "acme/scratch"),
+            ("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX", BUCKET_RUN_PREFIX),
+            ("HF_TOKEN", "hf_synthetic"),
+        ];
+        assert!(
+            huggingface_public_bucket_request_with(Access::Default, lookup_in(&scratch)).is_none()
+        );
+        // And the public bucket variable does not configure the tokened one.
+        let mut public = vars.to_vec();
+        public.push(("HF_TOKEN", "hf_synthetic"));
+        public.push(("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX", BUCKET_RUN_PREFIX));
+        assert!(bucket_requests_in(&public).is_empty());
+    }
+
+    /// A shell that holds every Hub token still connects the public bucket
+    /// anonymously: the request asks for the bucket variable and for no other
+    /// name, so no token can reach the credentials.
+    #[test]
+    fn ambient_tokens_never_reach_the_public_bucket_request() {
+        let mut vars = vec![("OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET", "acme/public")];
+        vars.extend(HUB_TOKEN_NAMES.iter().map(|name| (*name, "hf_synthetic")));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |name: &str| {
+            asked.borrow_mut().push(name.to_owned());
+            lookup_in(&vars)(name)
+        };
+        let (_, config, credentials) =
+            huggingface_public_bucket_request_with(Access::Default, lookup)
+                .expect("a configured public bucket target");
+        assert!(credentials.fields.is_empty());
+        assert_eq!(config.get("read_only"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(*asked.borrow(), ["OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET"]);
+    }
+
+    /// The target is anonymous-capable, so its fixture variable alone makes
+    /// it live and trips the forbid guard of a hermetic run.
+    #[test]
+    fn forbidden_resolved_trips_on_the_public_bucket_variable_alone() {
+        let vars = [("OVSTORAGE_HUGGINGFACE_PUBLIC_BUCKET", "acme/public")];
+        let requests: Vec<ResolvedRequest> = [Access::Default, Access::Versioned, Access::Hns]
+            .into_iter()
+            .filter_map(|access| {
+                let (kind, config, credentials) =
+                    huggingface_public_bucket_request_with(access, lookup_in(&vars))?;
+                Some(ResolvedRequest {
+                    backend: Backend::HuggingfacePublicBucket,
+                    access,
+                    origin: Origin::Live,
+                    kind,
+                    config,
+                    credentials,
+                })
+            })
+            .collect();
+        assert_eq!(
+            forbidden_resolved(&requests, &[(Backend::HuggingfacePublicBucket, None)]),
+            ["huggingface-public-bucket:default:live"]
+        );
+        // The Hub targets are told apart by label.
+        for other in [
+            Backend::Huggingface,
+            Backend::HuggingfaceWrite,
+            Backend::HuggingfaceBucket,
+        ] {
+            assert!(
+                forbidden_resolved(&requests, &[(other, None)]).is_empty(),
+                "{}",
+                other.label()
+            );
+        }
+    }
+
+    #[test]
+    fn parse_target_selector_reads_huggingface_public_bucket() {
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-public-bucket"),
+            (Backend::HuggingfacePublicBucket, None)
+        );
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-public-bucket:default"),
+            (Backend::HuggingfacePublicBucket, Some(Access::Default))
+        );
+        // The tokened bucket target keeps its own label.
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-bucket"),
+            (Backend::HuggingfaceBucket, None)
+        );
+    }
+
+    /// Every bucket request the variables in `vars` resolve, one per access,
+    /// through the function the environment is read with.
+    fn bucket_requests_in(vars: &[(&str, &str)]) -> Vec<ResolvedRequest> {
+        [Access::Default, Access::Versioned, Access::Hns]
+            .into_iter()
+            .filter_map(|access| {
+                let (kind, config, credentials) =
+                    huggingface_bucket_request_with(access, lookup_in(vars)).unwrap()?;
+                Some(ResolvedRequest {
+                    backend: Backend::HuggingfaceBucket,
+                    access,
+                    origin: Origin::Live,
+                    kind,
+                    config,
+                    credentials,
+                })
+            })
+            .collect()
+    }
+
+    /// A stand-in for the environment: the value of a name in `vars`, with an
+    /// empty value read as unset, as `env` reads it.
+    fn lookup_in<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+                .filter(|value| !value.is_empty())
+        }
+    }
+
+    fn token_of(parts: &ConnectionParts) -> String {
+        match parts.2.fields.get("token") {
+            Some(SecretValue::Bytes(SecretBytes(bytes))) => {
+                String::from_utf8(bytes.clone()).expect("a UTF-8 token")
+            }
+            _ => panic!("the bucket request carries no token bytes"),
+        }
+    }
+
+    #[test]
+    fn the_bucket_request_refuses_a_run_prefix_outside_the_scratch_namespace() {
+        let too_long = format!(
+            "ovstorage-it/{}/",
+            "a".repeat(HUGGINGFACE_BUCKET_RUN_NAME_MAX + 1)
+        );
+        for prefix in [
+            "main/",
+            "data/",
+            HUGGINGFACE_BUCKET_RUN_NAMESPACE,
+            "ovstorage-it",
+            "ovstorage-it//",
+            "ovstorage-it/run/extra/",
+            "ovstorage-it/run",
+            "ovstorage-it/./",
+            "ovstorage-it/../",
+            "ovstorage-it/Run/",
+            "ovstorage-it/a b/",
+            " ovstorage-it/run/",
+            "ovstorage-it/run/ ",
+            "ovstorage-it/run_1/",
+            "ovstorage-itx/run/",
+            "x/ovstorage-it/run/",
+            too_long.as_str(),
+        ] {
+            let refusal = bucket_request(
+                Access::Default,
+                Some("acme/scratch"),
+                Some(prefix),
+                Some("hf_synthetic"),
+            )
+            .expect_err(prefix);
+            assert!(
+                refusal.contains("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(HUGGINGFACE_BUCKET_RUN_NAMESPACE),
+                "{refusal}"
+            );
+            assert!(!refusal.contains("hf_synthetic"), "{refusal}");
+        }
+        assert_eq!(HUGGINGFACE_BUCKET_RUN_NAMESPACE, "ovstorage-it/");
+        assert!(is_huggingface_bucket_run_prefix(BUCKET_RUN_PREFIX));
+        assert!(is_huggingface_bucket_run_prefix("ovstorage-it/r/"));
+        let longest = format!(
+            "ovstorage-it/{}/",
+            "a".repeat(HUGGINGFACE_BUCKET_RUN_NAME_MAX)
+        );
+        assert!(is_huggingface_bucket_run_prefix(&longest));
+    }
+
+    #[test]
+    fn the_bucket_request_is_a_bucket_root_with_no_revision_and_no_read_only() {
+        let (kind, config, credentials) = bucket_request(
+            Access::Default,
+            Some("acme/scratch"),
+            Some(BUCKET_RUN_PREFIX),
+            Some("hf_synthetic"),
+        )
+        .unwrap()
+        .expect("a configured bucket target");
+        assert_eq!(kind, "huggingface");
+        assert_eq!(
+            config.get("repo_id"),
+            Some(&ConfigValue::String("acme/scratch".into()))
+        );
+        assert_eq!(
+            config.get("repo_type"),
+            Some(&ConfigValue::String("bucket".into()))
+        );
+        assert!(!config.contains_key("revision"));
+        assert!(!config.contains_key("read_only"));
+        assert_eq!(config.len(), 2);
+        assert_eq!(credentials.fields.len(), 1);
+        assert!(credentials.fields.contains_key("token"));
+        assert_eq!(
+            resolved_request_root(Backend::HuggingfaceBucket, &config).as_deref(),
+            Some("hf://buckets/acme/scratch/"),
+        );
+    }
+
+    #[test]
+    fn the_bucket_request_has_no_versioned_or_hns_access() {
+        for access in [Access::Versioned, Access::Hns] {
+            assert!(
+                bucket_request(
+                    access,
+                    Some("acme/scratch"),
+                    Some(BUCKET_RUN_PREFIX),
+                    Some("hf_synthetic"),
+                )
+                .unwrap()
+                .is_none(),
+                "{}",
+                access.label()
+            );
+            // An access that resolves nothing is not asked about its prefix.
+            assert!(
+                bucket_request(
+                    access,
+                    Some("acme/scratch"),
+                    Some("main/"),
+                    Some("hf_synthetic")
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(baseline_for(Backend::HuggingfaceBucket, access, Origin::Live).is_none());
+        }
+    }
+
+    /// The order the prelude and the cleanup tool follow too: a token for
+    /// this target alone, the write target's, then `HF_TOKEN`.
+    #[test]
+    fn the_bucket_token_order_is_bucket_then_write_then_hf_token() {
+        assert_eq!(
+            HUGGINGFACE_BUCKET_TOKEN_VARS,
+            [
+                "OVSTORAGE_HUGGINGFACE_BUCKET_TOKEN",
+                "OVSTORAGE_HUGGINGFACE_WRITE_TOKEN",
+                "HF_TOKEN",
+            ]
+        );
+        // The request follows the constant: with the names before it unset,
+        // each name supplies the token, and a name after it never wins.
+        let tokens = ["hf_first", "hf_second", "hf_third"];
+        for first in 0..HUGGINGFACE_BUCKET_TOKEN_VARS.len() {
+            let mut vars = vec![
+                ("OVSTORAGE_HUGGINGFACE_BUCKET", "acme/scratch"),
+                ("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX", BUCKET_RUN_PREFIX),
+            ];
+            // An empty earlier name is unset, not an empty token.
+            for name in &HUGGINGFACE_BUCKET_TOKEN_VARS[..first] {
+                vars.push((*name, ""));
+            }
+            for index in first..HUGGINGFACE_BUCKET_TOKEN_VARS.len() {
+                vars.push((HUGGINGFACE_BUCKET_TOKEN_VARS[index], tokens[index]));
+            }
+            let parts = huggingface_bucket_request_with(Access::Default, lookup_in(&vars))
+                .unwrap()
+                .expect("a configured bucket target");
+            assert_eq!(
+                token_of(&parts),
+                tokens[first],
+                "{}",
+                HUGGINGFACE_BUCKET_TOKEN_VARS[first]
+            );
+        }
+    }
+
+    /// The request reads the bucket name, the run prefix and the token names
+    /// and nothing else, and invents none of them.
+    #[test]
+    fn the_bucket_request_reads_only_its_own_variables() {
+        let every_token: Vec<(&str, &str)> = HUGGINGFACE_BUCKET_TOKEN_VARS
+            .iter()
+            .map(|name| (*name, "hf_synthetic"))
+            .collect();
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = every_token.clone();
+            vars.extend_from_slice(extra);
+            huggingface_bucket_request_with(Access::Default, lookup_in(&vars)).unwrap()
+        };
+        let bucket = ("OVSTORAGE_HUGGINGFACE_BUCKET", "acme/scratch");
+        let prefix = ("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX", BUCKET_RUN_PREFIX);
+        assert!(with(&[bucket, prefix]).is_some());
+        // No run prefix: not configured, with the bucket and every token set.
+        assert!(with(&[bucket]).is_none());
+        assert!(with(&[bucket, ("OVSTORAGE_HUGGINGFACE_BUCKET_RUN_PREFIX", "")]).is_none());
+        // The write target's branch is not a run prefix, and its repository
+        // is not a bucket name.
+        assert!(
+            with(&[
+                bucket,
+                ("OVSTORAGE_HUGGINGFACE_WRITE_BRANCH", "ovstorage-it/run"),
+            ])
+            .is_none()
+        );
+        assert!(
+            with(&[
+                prefix,
+                ("OVSTORAGE_HUGGINGFACE_WRITE_REPO_ID", "acme/scratch"),
+            ])
+            .is_none()
+        );
+        // A token under any other name is not read.
+        let other_token = [bucket, prefix, ("HUGGING_FACE_HUB_TOKEN", "hf_synthetic")];
+        assert!(
+            huggingface_bucket_request_with(Access::Default, lookup_in(&other_token))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn forbidden_resolved_trips_on_a_resolved_bucket_target() {
+        let (kind, config, credentials) = bucket_request(
+            Access::Default,
+            Some("acme/scratch"),
+            Some(BUCKET_RUN_PREFIX),
+            Some("hf_synthetic"),
+        )
+        .unwrap()
+        .expect("a configured bucket target");
+        let requests = [ResolvedRequest {
+            backend: Backend::HuggingfaceBucket,
+            access: Access::Default,
+            origin: Origin::Live,
+            kind,
+            config,
+            credentials,
+        }];
+        assert_eq!(
+            forbidden_resolved(&requests, &[(Backend::HuggingfaceBucket, None)]),
+            ["huggingface-bucket:default:live"]
+        );
+        // The Hub targets are told apart by label.
+        assert!(forbidden_resolved(&requests, &[(Backend::Huggingface, None)]).is_empty());
+        assert!(forbidden_resolved(&requests, &[(Backend::HuggingfaceWrite, None)]).is_empty());
+    }
+
+    #[test]
+    fn parse_target_selector_reads_huggingface_bucket() {
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-bucket"),
+            (Backend::HuggingfaceBucket, None)
+        );
+        assert_eq!(
+            parse_target_selector("TEST", "huggingface-bucket:default"),
+            (Backend::HuggingfaceBucket, Some(Access::Default))
+        );
+    }
+
+    /// The bucket row owes the write family except the four scenarios a
+    /// bucket cannot run, and nothing outside it.
+    #[test]
+    fn the_huggingface_bucket_row_excludes_only_what_a_bucket_cannot_do() {
+        let row = baseline_for(Backend::HuggingfaceBucket, Access::Default, Origin::Live)
+            .expect("huggingface-bucket:default row");
+        assert!(row.write_family);
+        assert_eq!(
+            row.excluded_scenarios,
+            [
+                "update_metadata",
+                "attribution_round_trip",
+                "message_annotation",
+                "conditional_write",
+            ]
+        );
+        assert!(row.scenarios.is_empty());
+        let owed: Vec<&str> = CORE_OBJECT_SCENARIOS
+            .iter()
+            .copied()
+            .filter(|name| row.requires(name))
+            .collect();
+        assert_eq!(
+            owed,
+            [
+                "write_stat_read",
+                "write_creates_missing_ancestors",
+                "delete",
+                "list_prefix_delimiter",
+                "list_recursive_and_streaming",
+                "copy",
+                "rename",
+                "error_path_not_found",
+                "range_read",
+                "read_stream_and_materialize",
+                "key_encoding",
+                "write_stream",
+            ]
+        );
+        for name in [
+            "check_access",
+            "directory_ops",
+            "directory_marker_ops",
+            "list_versions",
+            "get_latest_version",
+            "hf_commit_message_lands",
+            "read_only_list_stat_read",
+            "read_only_range_read",
+            "read_only_version_pinning",
+        ] {
+            assert!(!row.requires(name), "{name}");
+        }
+        let names: Vec<&str> = row.capabilities.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "supports_write",
+                "supports_write_stream",
+                "supports_delete",
+                "supports_list",
+                "supports_recursive_list",
+                "supports_copy",
+                "supports_server_side_copy",
+                "supports_rename",
+                "supports_watch_directory",
+            ]
+        );
+    }
+
+    /// The run prefix sits between the root and the key, and the key is
+    /// encoded the same with and without it.
+    #[test]
+    fn a_run_key_prefix_sits_between_the_root_and_the_key() {
+        let root = Url::parse("hf://buckets/acme/scratch/").unwrap();
+        let key = "ovstorage-it/key_encoding/1-2-3/dir/a b%literal?query#fragment.txt";
+        let plain = join_key(&root, "", key);
+        assert_eq!(plain, address::join_relative(&root, key).unwrap());
+        let prefixed = join_key(&root, BUCKET_RUN_PREFIX, key);
+        let encoded_key = plain
+            .as_str()
+            .strip_prefix(root.as_str())
+            .expect("the address starts with the root");
+        assert_eq!(
+            prefixed.as_str(),
+            format!("{root}{BUCKET_RUN_PREFIX}{encoded_key}")
+        );
+        assert_eq!(
+            join_key(&root, BUCKET_RUN_PREFIX, "obj.bin").as_str(),
+            "hf://buckets/acme/scratch/ovstorage-it/1700000000-local.1-0a1b2c3d/obj.bin"
+        );
+        for backend in ALL_BACKENDS {
+            if backend != Backend::HuggingfaceBucket {
+                assert_eq!(key_prefix_for(backend), "", "{}", backend.label());
+            }
+        }
+    }
+
+    #[test]
+    fn serial_guard_is_taken_only_for_the_branch_backend() {
+        for backend in ALL_BACKENDS {
+            if backend != Backend::HuggingfaceWrite {
+                assert!(serial_guard(backend).is_none(), "{}", backend.label());
+            }
+        }
+
+        let held = serial_guard(Backend::HuggingfaceWrite).expect("the branch backend locks");
+        let (taken, waiter) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let guard = serial_guard(Backend::HuggingfaceWrite);
+            taken.send(guard.is_some()).unwrap();
+        });
+        assert!(
+            waiter.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second case of the branch backend ran while the first held the lock"
+        );
+        drop(held);
+        assert_eq!(waiter.recv_timeout(Duration::from_secs(30)), Ok(true));
+        second.join().unwrap();
+
+        // A case that panicked while holding the lock must not stop the next.
+        let poisoned = std::thread::spawn(|| {
+            let _held = serial_guard(Backend::HuggingfaceWrite);
+            panic!("a failed scenario");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(serial_guard(Backend::HuggingfaceWrite).is_some());
+    }
+
+    /// The live Hugging Face read target is anonymous and read-only by
+    /// construction: the request takes no token, so its credentials are
+    /// empty whatever the shell holds, and it pins `read_only` in the config.
+    #[test]
+    fn the_default_huggingface_request_carries_no_credential() {
+        let (kind, config, credentials) = huggingface_request_from(
+            "acme/demo".into(),
+            Some("dataset".into()),
+            Some("main".into()),
+        );
+        assert_eq!(kind, "huggingface");
+        assert_eq!(config.get("read_only"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(
+            config.get("repo_id"),
+            Some(&ConfigValue::String("acme/demo".into()))
+        );
+        assert_eq!(
+            config.get("repo_type"),
+            Some(&ConfigValue::String("dataset".into()))
+        );
+        assert_eq!(
+            config.get("revision"),
+            Some(&ConfigValue::String("main".into()))
+        );
+        assert_eq!(config.len(), 4);
+        assert!(credentials.fields.is_empty());
+
+        // With only the fixture variable set: the same pin, and no optional
+        // key is invented.
+        let (_, config, credentials) = huggingface_request_from("acme/demo".into(), None, None);
+        assert_eq!(config.get("read_only"), Some(&ConfigValue::Bool(true)));
+        assert!(!config.contains_key("repo_type"));
+        assert!(!config.contains_key("revision"));
+        assert!(credentials.fields.is_empty());
     }
 
     #[test]

@@ -223,16 +223,16 @@ when absent. `ovstorage.hpp:1235` already routes it through `cstring()`
 ### Lists own contiguous item arrays
 
 ```c
-typedef struct OvStorage_List {
-    const OvStorage_Info *items;   /* len entries, contiguous */
+typedef struct OvStorage_ConnectionList {
+    const OvStorage_Connection *items;   /* len entries, contiguous */
     size_t len;
-    const char *next_page_token;   /* NULL when absent */
-} OvStorage_List;
+} OvStorage_ConnectionList;
 ```
 
-and likewise `OvStorage_VersionList`, `OvStorage_ConnectionList` and
-`OvStorage_RootInfoList` (neither of the latter two has a page token). The list
-owns its items; `_destroy` frees them, and `items` is borrowed.
+and likewise `OvStorage_RootInfoList`. The list owns its items; `_destroy`
+frees them, and `items` is borrowed. Object listings are not snapshots at
+all: `ovstorage_list` and `ovstorage_list_versions` stream one borrowed
+`OvStorage_Info` per callback fire.
 
 Contiguity loses no representable state: the four builders abort and destroy the
 partially-built list on a failed item conversion (`dispatch.c:2409`, `:2453`,

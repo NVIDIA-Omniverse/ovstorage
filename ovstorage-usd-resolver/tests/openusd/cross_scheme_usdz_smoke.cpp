@@ -7,7 +7,7 @@
 #include <pxr/usd/usd/stage.h>
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/fake_storage_bridge.hpp"
 #include "support/stage_acceptance.hpp"
 
@@ -154,16 +154,16 @@ int main(int argc, char** argv)
             ovstorage::usd_resolver::test_support::FakeStorageBridge>(objects);
     };
     options.traceSink = trace.sink();
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(
+    auto storage = ovstorage::usd_resolver::createResolverStorage(
         std::move(options));
-    require(runtime.ok(), "cross-scheme resolver runtime creation succeeds");
+    require(storage.ok(), "cross-scheme resolver storage creation succeeds");
     require(
-        static_cast<bool>(runtime.runtime),
-        "cross-scheme resolver runtime handle is populated");
+        static_cast<bool>(storage.storage),
+        "cross-scheme resolver storage handle is populated");
 
     PlugRegistry::GetInstance().RegisterPlugins(argv[1]);
     auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(
-        runtime.runtime, "cross-scheme-usdz-smoke");
+        storage.storage, "cross-scheme-usdz-smoke");
 
     trace.clear();
     auto stage = UsdStage::Open(packageRoot, context, UsdStage::LoadAll);

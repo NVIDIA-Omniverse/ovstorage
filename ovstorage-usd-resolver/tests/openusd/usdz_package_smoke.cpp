@@ -10,8 +10,9 @@
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/stage.h>
 
+#include "ovstorage_usd_resolver/configuration.hpp"
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/fake_storage_bridge.hpp"
 #include "support/stage_acceptance.hpp"
 
@@ -110,6 +111,7 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
+    const std::string scheme = ovstorage::usd_resolver::defaultResolverOptions().remoteUriSchemes.front();
     const std::string pluginResourceDirectory = argv[1];
     const auto root = std::filesystem::temp_directory_path() / "ovstorage-usd-resolver-usdz-package-smoke";
     std::filesystem::remove_all(root);
@@ -119,7 +121,7 @@ int main(int argc, char** argv)
 
     auto objects = std::make_shared<ObjectMap>();
     const std::string packageUrl =
-        "https://example.com/assets/generated.usdz";
+        scheme + "://example.com/assets/generated.usdz";
     (*objects)[packageUrl] = readBytes(packagePath);
 
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
@@ -129,14 +131,14 @@ int main(int argc, char** argv)
             ovstorage::usd_resolver::test_support::FakeStorageBridge>(objects);
     };
     options.traceSink = trace.sink();
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(
+    auto storage = ovstorage::usd_resolver::createResolverStorage(
         std::move(options));
-    require(runtime.ok(), "resolver runtime creation succeeds");
-    require(static_cast<bool>(runtime.runtime), "resolver runtime handle is populated");
+    require(storage.ok(), "resolver storage creation succeeds");
+    require(static_cast<bool>(storage.storage), "resolver storage handle is populated");
 
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
 
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "usdz-package-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "usdz-package-smoke");
     const std::string remotePackageRoot = packageUrl + "[root.usda]";
     const std::string remotePackageChild = packageUrl + "[child.usda]";
     trace.clear();
@@ -173,7 +175,7 @@ int main(int argc, char** argv)
                 std::string::npos,
             "remote USDZ internal child layer bytes match");
     }
-    const ArResolvedPath textureResolved = resolver.Resolve("https://example.com/assets/generated.usdz[texture.txt]");
+    const ArResolvedPath textureResolved = resolver.Resolve(packageUrl + "[texture.txt]");
     require(static_cast<bool>(textureResolved), "remote USDZ internal non-layer asset resolves");
     auto texture = resolver.OpenAsset(textureResolved);
     require(static_cast<bool>(texture), "remote USDZ internal non-layer asset opens");
@@ -184,7 +186,7 @@ int main(int argc, char** argv)
             "remote USDZ internal non-layer bytes match");
     }
 
-    const ArResolvedPath missingResolved = resolver.Resolve("https://example.com/assets/generated.usdz[missing.txt]");
+    const ArResolvedPath missingResolved = resolver.Resolve(packageUrl + "[missing.txt]");
     require(!missingResolved, "missing remote USDZ internal asset fails closed");
 
     std::filesystem::remove_all(root);

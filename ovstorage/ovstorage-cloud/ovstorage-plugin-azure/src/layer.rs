@@ -90,12 +90,16 @@ impl BackendFactory for AzureLayerFactory {
         config: &LayerConfig,
         cancel: Option<CancellationToken>,
     ) -> Result<LayerHandle> {
+        let mut config = config.clone();
+        let product_identity =
+            ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         // The fallback keys are policy for this layer, not a connection to
         // seed, so they come off the table before the seed check below reads
         // it. The tunables are validated whether or not the grant names this
         // kind's scheme, so a misplaced key is refused at startup rather than
         // sitting inert.
-        let (policy, mut connection) = split_anonymous_fallback_keys(config);
+        let (policy, mut connection) = split_anonymous_fallback_keys(&config);
+        let content_cache = ovstorage_plugin::content_cache::ContentCache::from_config(&config)?;
         let grant = decode_anonymous_fallback(&policy)?;
         let served = schemes_for_kind(&self.descriptor.kind);
         if let Some(scheme) = grant
@@ -119,31 +123,53 @@ impl BackendFactory for AzureLayerFactory {
             // nothing else, the hook is the fallback's alone and no static
             // connection is seeded from it.
             let test_endpoint = config::layer_test_endpoint(&connection)?;
-            if connection.keys().all(|key| key == TEST_ENDPOINT_KEY) {
+            if connection.keys().all(|key| {
+                key == TEST_ENDPOINT_KEY
+                    || matches!(
+                        key.as_str(),
+                        ovstorage_plugin::content_cache::URL_KEY
+                            | ovstorage_plugin::content_cache::TLS_VERIFY_KEY
+                    )
+            }) {
                 connection.clear();
             }
             Some(Arc::new(AzureSchemeFallback::new(
                 &self.descriptor,
                 tunables,
+                product_identity.token(),
                 test_endpoint,
+                content_cache,
             )?))
         } else {
             None
         };
         let layer = Arc::new(AzureLayer {
+            product_identity,
             name: name.to_string(),
             descriptor: self.descriptor.clone(),
             connection_set: Arc::new(ConnectionSet::with_defaults()),
             state: RwLock::new(AzureLayerState {
                 instances: Vec::new(),
+                pending_roots: Vec::new(),
                 routes: build_routes(&[], fallback.as_ref()),
             }),
             fallback,
             next_instance_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            replace_commit_seam: std::sync::Mutex::new(None),
         });
         // A non-empty connection table seeds one static connection (the
         // config-as-Stack path); runtime connections arrive via
         // `add_connection`.
+        if connection.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                ovstorage_plugin::content_cache::URL_KEY
+                    | ovstorage_plugin::content_cache::TLS_VERIFY_KEY
+            )
+        }) {
+            connection.clear();
+        }
         if !connection.is_empty() {
             let request = ConnectionRequest {
                 backend_kind: self.descriptor.kind.clone(),
@@ -172,6 +198,7 @@ impl BackendFactory for AzureLayerFactory {
 
 /// Native ABI-v2 `Layer` for the Azure backend.
 pub(crate) struct AzureLayer {
+    product_identity: ovstorage_plugin::product_identity::ProductIdentity,
     name: String,
     descriptor: StorageBackendKindDescriptor,
     /// Owns connection identity + auth lifecycle (RFC-0066). The layer
@@ -187,11 +214,34 @@ pub(crate) struct AzureLayer {
     /// Disambiguates trace/routing-only `BackendId`s for byte-identical configs;
     /// connection identity is the `ConnectionId`.
     next_instance_counter: AtomicU64,
+    #[cfg(test)]
+    replace_commit_seam: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 struct AzureLayerState {
     instances: Vec<Arc<AzureInstance>>,
+    pending_roots: Vec<Url>,
     routes: RouteTable<AzureRoute>,
+}
+
+/// Holds a runtime root across credential verification and route installation.
+/// Dropping an add future releases its reservation too.
+struct RootReservation<'a> {
+    state: &'a RwLock<AzureLayerState>,
+    root: Url,
+}
+
+impl Drop for RootReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.write();
+        if let Some(index) = state
+            .pending_roots
+            .iter()
+            .position(|root| address::same_node(root, &self.root))
+        {
+            state.pending_roots.swap_remove(index);
+        }
+    }
 }
 
 /// What a route-table entry binds an address to: a configured connection's
@@ -230,7 +280,7 @@ struct AzureInstance {
     backend_id: BackendId,
     backend: Arc<AzureBackend>,
     /// ADLS Gen2 (hierarchical namespace) has REAL directories; flat blob
-    /// namespaces fold markers. Drives the `Layer::list` fold.
+    /// namespaces fold markers. Drives the `Layer::list_stream` fold.
     has_real_directories: bool,
     roots: Vec<RootInfo>,
 }
@@ -399,7 +449,82 @@ fn spellings_metadata(config: &AzureConnectionConfig) -> UserMetadata {
     user_metadata
 }
 
+/// Render a route node for an operator-facing `RouteConflict`. Azure keeps the
+/// container in the URL path (`azure://account/container`), so `origin_only`
+/// alone — which stops at the authority — would name only the account and hide
+/// which container collided, even though two containers on one account are
+/// distinct nodes that do not conflict. The node path is appended so the
+/// operator sees the full `account/container` the route table publishes through
+/// `list_address_roots`; query and userinfo stay stripped, keeping the
+/// redaction rule `origin_only` documents.
+fn conflict_node_display(root: &Url) -> String {
+    let origin = origin_only(root);
+    match root.path().trim_end_matches('/') {
+        "" => origin,
+        path => format!("{origin}{path}"),
+    }
+}
+
 impl AzureLayer {
+    fn reserve_root(&self, root: &Url) -> Result<RootReservation<'_>> {
+        self.reserve_root_except(root, None)
+    }
+
+    fn reserve_root_except(
+        &self,
+        root: &Url,
+        except: Option<&ConnectionId>,
+    ) -> Result<RootReservation<'_>> {
+        let mut state = self.state.write();
+        let occupied = state.instances.iter().any(|instance| {
+            Some(&instance.connection_id) != except
+                && instance
+                    .roots
+                    .iter()
+                    .any(|info| address::same_node(&info.root, root))
+        }) || state
+            .pending_roots
+            .iter()
+            .any(|pending| address::same_node(pending, root));
+        if occupied {
+            return Err(Error::new(
+                ErrorCode::RouteConflict,
+                format!(
+                    "another connection already serves an address root on '{}'",
+                    conflict_node_display(root)
+                ),
+            ));
+        }
+        state.pending_roots.push(root.clone());
+        Ok(RootReservation {
+            state: &self.state,
+            root: root.clone(),
+        })
+    }
+
+    /// Validate a connection request against this layer and return its parsed
+    /// config. `add_connection` calls this to learn the root before reserving
+    /// it, then `instantiate_connection` calls it again on the same request;
+    /// keeping the backend-kind, fallback-key, and `from_request` guards in one
+    /// place stops the two entry points from drifting and keeps their
+    /// `InvalidArgument` ahead of any `RouteConflict` or credential work.
+    fn validate_connection_config(
+        &self,
+        request: &ConnectionRequest,
+    ) -> Result<AzureConnectionConfig> {
+        if request.backend_kind != self.descriptor.kind {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "connection backend_kind '{}' does not match layer kind '{}'",
+                    request.backend_kind, self.descriptor.kind
+                ),
+            ));
+        }
+        self.refuse_fallback_keys(&request.config)?;
+        AzureConnectionConfig::from_request(request)
+    }
+
     /// Refuse a connection request that carries a fallback layer key. The
     /// parser would refuse it as an unknown field anyway; it gets its own
     /// message here because the operator's mistake is one of placement rather
@@ -433,21 +558,12 @@ impl AzureLayer {
     /// parked connection.
     async fn instantiate_connection(
         &self,
-        request: ConnectionRequest,
+        mut request: ConnectionRequest,
         source: ConnectionSource,
         cancel: Option<CancellationToken>,
     ) -> Result<Arc<AzureInstance>> {
-        if request.backend_kind != self.descriptor.kind {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "connection backend_kind '{}' does not match layer kind '{}'",
-                    request.backend_kind, self.descriptor.kind
-                ),
-            ));
-        }
-        self.refuse_fallback_keys(&request.config)?;
-        let config = AzureConnectionConfig::from_request(&request)?;
+        self.product_identity.apply(&mut request.config);
+        let config = self.validate_connection_config(&request)?;
         warn_on_instance_metadata_endpoint(&config);
         let counter = self.next_instance_counter.fetch_add(1, Ordering::Relaxed);
         // The label is the effective endpoint, not the raw suffix, so two
@@ -463,7 +579,8 @@ impl AzureLayer {
         // Auth is resolved ONCE and frozen into the backend (no live cell;
         // OAuth arms self-refresh inside `AzureAuth`). The same resolution
         // failure surfaces here before any lifecycle registration.
-        let auth = AzureAuth::resolve(&request.credentials)?;
+        let auth =
+            AzureAuth::resolve_identified(&request.credentials, config.product_token.as_deref())?;
         let backend = Arc::new(AzureBackend::new(config.clone(), auth)?);
         let capabilities = backend.capabilities();
         let driver = Arc::new(AzureDriver::new(config.clone()));
@@ -474,6 +591,8 @@ impl AzureLayer {
         });
         let user_metadata = spellings_metadata(&config);
         let connection = Connection {
+            access_mode: None,
+            visible: None,
             id: connection_id.clone(),
             backend_kind: self.descriptor.kind.clone(),
             display_name,
@@ -492,6 +611,7 @@ impl AzureLayer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         // `ConnectionSet` validates (via the driver) and records auth state; a
         // soft obtain/verify failure parks the connection (`AwaitingAuth`)
@@ -536,6 +656,10 @@ impl AzureLayer {
             },
         };
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: address,
             display_name: None,
             layer_kind: self.descriptor.kind.clone(),
@@ -564,6 +688,33 @@ impl AzureLayer {
         let mut state = self.state.write();
         state.instances.push(instance);
         state.routes = build_routes(&state.instances, self.fallback.as_ref());
+    }
+
+    /// Replace the installed instance and its routes under one write guard.
+    fn swap_installed(
+        &self,
+        state: &mut AzureLayerState,
+        incumbent: &ConnectionId,
+        successor: Arc<AzureInstance>,
+    ) -> bool {
+        if !state
+            .instances
+            .iter()
+            .any(|instance| instance.connection_id == *incumbent)
+        {
+            return false;
+        }
+        if let Some(fallback) = &self.fallback {
+            for root in &successor.roots {
+                fallback.evict_node(&root.root);
+            }
+        }
+        state
+            .instances
+            .retain(|instance| instance.connection_id != *incumbent);
+        state.instances.push(successor);
+        state.routes = build_routes(&state.instances, self.fallback.as_ref());
+        true
     }
 
     /// Route `url`: the connection whose root is its longest prefix, or the
@@ -725,6 +876,286 @@ impl AzureLayer {
     }
 }
 
+#[cfg(test)]
+mod root_reservation_tests {
+    use super::*;
+
+    fn test_layer() -> AzureLayer {
+        AzureLayer {
+            product_identity: Default::default(),
+            name: "azure".into(),
+            descriptor: kind_descriptor(),
+            connection_set: Arc::new(ConnectionSet::with_defaults()),
+            state: RwLock::new(AzureLayerState {
+                instances: Vec::new(),
+                pending_roots: Vec::new(),
+                routes: RouteTable::empty(),
+            }),
+            fallback: None,
+            next_instance_counter: AtomicU64::new(0),
+            replace_commit_seam: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn root_info_for_cached_matches_configured_and_anonymous_roots() {
+        let mut config = LayerConfig::from([
+            ("account".into(), ConfigValue::String("account".into())),
+            ("container".into(), ConfigValue::String("container".into())),
+            (
+                TEST_ENDPOINT_KEY.into(),
+                ConfigValue::String("http://127.0.0.1:1".into()),
+            ),
+        ]);
+        config.insert(
+            "anonymous_fallback".into(),
+            ConfigValue::Toml(r#"anonymous_fallback = ["azure"]"#.into()),
+        );
+        let layer = AzureLayerFactory::default()
+            .create_backend("assets", &config, None)
+            .await
+            .unwrap();
+        let cx = Extensions::new();
+        for (address, owner) in [
+            ("azure://account/container/scene.usd", Some("assets")),
+            ("azure://account/other/scene.usd", None),
+        ] {
+            let url = address::parse(address).unwrap();
+            let root = layer.root_info_for_cached(&url, &cx).unwrap().unwrap();
+            assert_eq!(root, layer.root_info_for(&url, &cx, None).await.unwrap());
+            assert_eq!(root.connection_id.is_some(), owner.is_some());
+            assert_eq!(root.owning_target.as_deref(), owner);
+        }
+        let miss = address::parse("file:///scene.usd").unwrap();
+        let err = layer.root_info_for_cached(&miss, &cx).unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoRoute);
+    }
+
+    #[test]
+    fn in_flight_root_is_reserved_by_route_node_and_released_on_drop() {
+        let layer = test_layer();
+        let first = layer
+            .reserve_root(&address::parse("azure://account/container").unwrap())
+            .unwrap();
+        let err = layer
+            .reserve_root(&address::parse("azure://account/container/").unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        // The message must name the full node so an operator can tell which
+        // container collided; `origin_only` alone would stop at the account.
+        assert!(
+            err.message().contains("azure://account/container"),
+            "conflict message should name the container: {}",
+            err.message()
+        );
+        drop(first);
+        layer
+            .reserve_root(&address::parse("azure://account/container/").unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn conflict_node_display_keeps_the_container_but_drops_query_and_slash() {
+        // The container lives in the path, so it must survive; a trailing slash
+        // is not part of node identity and a query could carry a secret, so
+        // both are dropped.
+        assert_eq!(
+            conflict_node_display(&address::parse("azure://account/container").unwrap()),
+            "azure://account/container"
+        );
+        assert_eq!(
+            conflict_node_display(&address::parse("azure://account/container/").unwrap()),
+            "azure://account/container"
+        );
+        assert_eq!(
+            conflict_node_display(&address::parse("azure://account/container?sig=secret").unwrap()),
+            "azure://account/container"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_orders_events_before_a_concurrent_incumbent_removal() {
+        use futures::{FutureExt, TryStreamExt};
+        use ovstorage_plugin_test::HANG_GUARD;
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        let layer = Arc::new(test_layer());
+        let connection = ConnectionRequest {
+            backend_kind: "azure".into(),
+            config: LayerConfig::from([
+                ("account".into(), ConfigValue::String("account".into())),
+                ("container".into(), ConfigValue::String("container".into())),
+                (
+                    "__test_endpoint".into(),
+                    ConfigValue::String("http://127.0.0.1:1".into()),
+                ),
+            ]),
+            credentials: SecretBundle::default(),
+            persist: false,
+            display_name: None,
+        };
+        let incumbent = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "azure".into(),
+                    connection: connection.clone(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut updates = layer.connection_set.subscribe();
+        let (entered, waiting) = mpsc::channel();
+        let (resume, parked) = mpsc::channel();
+        let parked = Mutex::new(parked);
+        let weak = Arc::downgrade(&layer);
+        *layer.replace_commit_seam.lock().unwrap() = Some(Arc::new(move || {
+            assert!(weak.upgrade().unwrap().state.try_write().is_none());
+            entered.send(()).unwrap();
+            parked.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+        }));
+        let replacing = tokio::spawn({
+            let layer = layer.clone();
+            let id = incumbent.id.clone();
+            async move {
+                layer
+                    .replace_connection(
+                        Request::new(ReplaceConnectionRequest {
+                            key: ConnectionKey {
+                                target: "azure".into(),
+                                id,
+                            },
+                            connection,
+                        }),
+                        None,
+                    )
+                    .await
+            }
+        });
+        waiting.recv_timeout(HANG_GUARD).unwrap();
+
+        let (started, removing) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        let removal = std::thread::spawn({
+            let layer = layer.clone();
+            let id = incumbent.id.clone();
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                started.send(()).unwrap();
+                let result = runtime.block_on(layer.remove_connection(
+                    Request::new(ConnectionKey {
+                        target: "azure".into(),
+                        id,
+                    }),
+                    None,
+                ));
+                finished.send(()).unwrap();
+                result
+            }
+        });
+        removing.recv_timeout(HANG_GUARD).unwrap();
+        let early_completion = completion.recv_timeout(Duration::from_millis(100));
+        let early_event = updates.try_next().now_or_never();
+        resume.send(()).unwrap();
+
+        let successor = tokio::time::timeout(HANG_GUARD, replacing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        completion.recv_timeout(HANG_GUARD).unwrap();
+        let removal_error = removal.join().unwrap().unwrap_err();
+        assert_eq!(removal_error.code(), ErrorCode::NotFound);
+        assert!(matches!(
+            early_completion,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            early_event.is_none(),
+            "removal must wait for the replacement commit"
+        );
+        assert_eq!(
+            updates.try_next().await.unwrap().unwrap(),
+            ConnectionChange::Added(successor.clone())
+        );
+        assert_eq!(
+            updates.try_next().await.unwrap().unwrap(),
+            ConnectionChange::Removed { id: incumbent.id }
+        );
+        assert_eq!(
+            layer.current_roots()[0].connection_id.as_ref(),
+            Some(&successor.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_reports_ambiguous_when_incumbent_retirement_fails_after_commit() {
+        let layer = Arc::new(test_layer());
+        let connection = ConnectionRequest {
+            backend_kind: "azure".into(),
+            config: LayerConfig::from([
+                ("account".into(), ConfigValue::String("account".into())),
+                ("container".into(), ConfigValue::String("container".into())),
+                (
+                    "__test_endpoint".into(),
+                    ConfigValue::String("http://127.0.0.1:1".into()),
+                ),
+            ]),
+            credentials: SecretBundle::default(),
+            persist: false,
+            display_name: None,
+        };
+        let incumbent = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "azure".into(),
+                    connection: connection.clone(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let (retired, cleanup) = std::sync::mpsc::channel::<
+            std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+        >();
+        let weak = Arc::downgrade(&layer);
+        let id = incumbent.id.clone();
+        *layer.replace_commit_seam.lock().unwrap() = Some(Arc::new(move || {
+            // Model a missing registry entry at the post-swap retirement seam.
+            let layer = weak.upgrade().unwrap();
+            let cleanup = layer
+                .connection_set
+                .remove_connection_deferred(&id)
+                .unwrap();
+            retired.send(Box::pin(cleanup)).unwrap();
+        }));
+
+        let error = layer
+            .replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: ConnectionKey {
+                        target: "azure".into(),
+                        id: incumbent.id.clone(),
+                    },
+                    connection,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        cleanup.try_recv().unwrap().await;
+        assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+        let successor = layer.connection_set.list_connections().connections[0].clone();
+        assert_ne!(successor.id, incumbent.id);
+        assert_eq!(
+            layer.current_roots()[0].connection_id.as_ref(),
+            Some(&successor.id)
+        );
+    }
+}
+
 #[async_trait]
 impl Layer for AzureLayer {
     fn name(&self) -> &str {
@@ -739,6 +1170,17 @@ impl Layer for AzureLayer {
         vec![self.name.clone()]
     }
 
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let state = self.state.try_read()?;
+        Some(
+            state
+                .routes
+                .lookup_quiet(url)
+                .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
+                .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address")),
+        )
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
@@ -750,7 +1192,7 @@ impl Layer for AzureLayer {
             .read()
             .routes
             .lookup(url)
-            .map(|(root, _)| root.clone())
+            .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
             .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
     }
 
@@ -929,116 +1371,42 @@ impl Layer for AzureLayer {
         .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        // Pull the full set
-        // (no backend-side paging), fold flat directory markers / infer
-        // subdirectory kinds, then paginate the folded result so synthesized
-        // entries land on stable page boundaries. ADLS Gen2 (HNS) has real
-        // directories, so the fold passes through concrete kinds there.
-        let prefix = request.input.prefix.clone();
-        let options = request.input.options;
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        // The fold flag is read from the SAME routed instance that serves the
-        // listing (inside the closure — a single lookup), so a concurrent
-        // remove/re-add with a different `hierarchical_namespace` can't fold
-        // one instance's items with another's flag.
-        let (items, has_real_directories) = self
-            .recover(
-                &request.input.prefix,
-                cancel.clone(),
-                move |routed, target| {
-                    let options = backend_options.clone();
-                    let cancel = cancel.clone();
-                    async move {
-                        let items = routed.backend.list(target, options, cancel).await?;
-                        Ok((items, routed.has_real_directories))
-                    }
-                },
-            )
-            .await?;
-        let items =
-            fold_markers_and_infer_subdir_kinds(&prefix, items, has_real_directories, recursive);
-        paginate_list_items(items, max_results, page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
         let prefix = request.input.prefix;
-        let options = request.input.options;
-        if options.max_results.is_some() || options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let stream_cancel = cancel.clone();
-        // Read the namespace model from the same routed instance that opens
-        // the stream, exactly as buffered `list` does for its whole-set fold.
-        let (stream, has_real_directories) = self
-            .recover(&prefix, cancel.clone(), move |routed, target| {
-                let options = backend_options.clone();
-                let cancel = cancel.clone();
-                async move {
-                    let stream = routed.backend.list_stream(target, options, cancel).await?;
-                    Ok((stream, routed.has_real_directories))
-                }
-            })
-            .await?;
-        Ok(cancel_list_stream(
-            Box::pin(IncrementalListFold::new(
-                stream,
-                &prefix,
-                has_real_directories,
-                recursive,
-            )),
-            stream_cancel,
-        ))
+        let backend_options = request.input.options;
+        self.recover(&prefix, cancel.clone(), move |routed, target| {
+            let options = backend_options.clone();
+            let cancel = cancel.clone();
+            async move {
+                routed
+                    .backend
+                    .open_list_stream(target, options, cancel, Some(routed.has_real_directories))
+                    .await
+            }
+        })
+        .await
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let options = request.input.options;
-        let items = self
-            .recover(
-                &request.input.address,
-                cancel.clone(),
-                move |routed, target| {
-                    let options = options.clone();
-                    let cancel = cancel.clone();
-                    async move { routed.backend.list_versions(target, options, cancel).await }
-                },
-            )
-            .await?;
-        // Current behavior: the backend paginates natively and internally;
-        // the host never chained pages.
-        Ok(VersionPage {
-            items,
-            next_page_token: None,
-        })
+        self.recover(
+            &request.input.address,
+            cancel.clone(),
+            move |routed, target| {
+                let options = options.clone();
+                let cancel = cancel.clone();
+                async move { routed.backend.list_versions(target, options, cancel).await }
+            },
+        )
+        .await
     }
 
     async fn get_latest_version(
@@ -1080,7 +1448,7 @@ impl Layer for AzureLayer {
                 }
             })
             .await?;
-        Ok(Box::new(
+        Ok(ChangeStream::from_iter(
             stream.map(|event| event.and_then(backend_change_to_change)),
         ))
     }
@@ -1268,7 +1636,8 @@ impl Layer for AzureLayer {
         // A probe is transient and side-effect-free: it validates the
         // prospective credentials but never registers the connection or
         // emits connection-change events.
-        let req = request.input.connection;
+        let mut req = request.input.connection;
+        self.product_identity.apply(&mut req.config);
         if req.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -1292,6 +1661,8 @@ impl Layer for AzureLayer {
         let driver = Arc::new(AzureDriver::new(config.clone()));
         let now = SystemTime::now();
         let mut view = Connection {
+            access_mode: None,
+            visible: None,
             id: ConnectionId(fresh_id("azure")),
             backend_kind: self.descriptor.kind.clone(),
             display_name: req.display_name.clone().unwrap_or_else(|| {
@@ -1315,6 +1686,7 @@ impl Layer for AzureLayer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         let outcome = self
             .connection_set
@@ -1370,6 +1742,10 @@ impl Layer for AzureLayer {
         if request.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
+        let root = self
+            .validate_connection_config(&request.input.connection)?
+            .address_root;
+        let _reservation = self.reserve_root(&root)?;
         let persist = request.input.connection.persist;
         let instance = self
             .instantiate_connection(
@@ -1403,6 +1779,83 @@ impl Layer for AzureLayer {
         Ok(connection)
     }
 
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let incumbent = self.checked_key_id(&request.input.key)?;
+        if !self
+            .state
+            .read()
+            .instances
+            .iter()
+            .any(|instance| instance.connection_id == incumbent)
+        {
+            return Err(Error::new(ErrorCode::NotFound, "connection not found"));
+        }
+        let root = self
+            .validate_connection_config(&request.input.connection)?
+            .address_root;
+        let _reservation = self.reserve_root_except(&root, Some(&incumbent))?;
+        let persisted = request.input.connection.persist;
+        let successor = self
+            .instantiate_connection(
+                request.input.connection,
+                ConnectionSource::Runtime { persisted },
+                cancel,
+            )
+            .await?;
+        let successor_id = successor.connection_id.clone();
+        // Capture the deferred row before publishing its route or announcing it.
+        let Some(connection) = self.connection_set.connection(&successor_id) else {
+            let _ = self
+                .connection_set
+                .unregister_connection(&successor_id)
+                .await;
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "replace_connection did not create a connection",
+            ));
+        };
+        let cleanup = {
+            let mut state = self.state.write();
+            if self.swap_installed(&mut state, &incumbent, successor) {
+                #[cfg(test)]
+                {
+                    let seam = self.replace_commit_seam.lock().unwrap().clone();
+                    if let Some(seam) = seam {
+                        seam();
+                    }
+                }
+                // Both events share the route-swap guard with explicit removal.
+                // Durable-secret cleanup runs after releasing the guard.
+                self.connection_set.announce_connection(&successor_id);
+                Some(self.connection_set.remove_connection_deferred(&incumbent))
+            } else {
+                None
+            }
+        };
+        let Some(cleanup) = cleanup else {
+            self.connection_set
+                .unregister_connection(&successor_id)
+                .await?;
+            return Err(Error::new(ErrorCode::NotFound, "connection not found"));
+        };
+        cleanup
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::CommitAmbiguous,
+                    format!(
+                        "connection replaced, but incumbent retirement failed: {}",
+                        error.message()
+                    ),
+                )
+            })?
+            .await;
+        Ok(connection)
+    }
+
     async fn list_connections(
         &self,
         _cx: &Extensions,
@@ -1422,14 +1875,17 @@ impl Layer for AzureLayer {
         _cancel: Option<CancellationToken>,
     ) -> Result<()> {
         let id = self.checked_key_id(&key.input)?;
-        self.connection_set.remove_connection(&id).await?;
-        // Single write guard: drop the instance and republish the route
-        // table atomically.
-        let mut state = self.state.write();
-        state
-            .instances
-            .retain(|instance| instance.connection_id != id);
-        state.routes = build_routes(&state.instances, self.fallback.as_ref());
+        let cleanup = {
+            // Serialize retirement with replacement's route and event commit.
+            let mut state = self.state.write();
+            let cleanup = self.connection_set.remove_connection_deferred(&id)?;
+            state
+                .instances
+                .retain(|instance| instance.connection_id != id);
+            state.routes = build_routes(&state.instances, self.fallback.as_ref());
+            cleanup
+        };
+        cleanup.await;
         Ok(())
     }
 
@@ -1473,6 +1929,24 @@ impl Layer for AzureLayer {
     ) -> Result<Connection> {
         let id = self.checked_key_id(&request.input.key)?;
         let patch = request.input.patch;
+        // Fail closed on patch fields this layer cannot store/enforce (the
+        // http layer's rule): silently dropping a requested restriction
+        // (`access_mode: read-only`, `visible: false`) while returning Ok
+        // would let a caller mistake an ignored restriction for an applied
+        // one. Rejected BEFORE any part of the patch applies, so a mixed
+        // patch cannot be half-honored.
+        if patch.access_mode.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the azure backend does not support updating 'access_mode'",
+            ));
+        }
+        if patch.visible.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the azure backend does not support updating 'visible'",
+            ));
+        }
         self.connection_set.update_attributes(
             &id,
             patch.display_name,

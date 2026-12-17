@@ -38,6 +38,32 @@ hashing the file.
     URL; defaults to `file:<root>/`. The prefix must resolve under
     the configured `root`; cross-root rewriting is not supported
     and is rejected with `InvalidArgument` at instantiate time.
+  - `case_insensitive` (optional, boolean, Rust and C host default `true` on
+    Windows, `false` elsewhere) — compares root and request paths with
+    ASCII case folding. Set it per connection in static config or runtime
+    `add_connection` config; either boolean overrides the platform default.
+    A folded match accesses the configured root directory plus the request's
+    relative suffix; a request for `data/x` under a configured `Data/` root
+    accesses `Data/x`, even when a distinct sibling `data/` exists. Returned
+    addresses keep the caller's spelling, including listing and watch
+    prefixes. The suffix retains its spelling and uses the filesystem's own
+    case rules. The `confine_to_root` realpath jail checks the resolved native
+    path exactly. An unscoped Windows backend applies the configured bit to
+    its synthetic `file:/` root as well (the C host accepts no Layer config,
+    so its synthetic root uses the platform default).
+    The built-in auth Layer resolves the selected file root and applies
+    ASCII folding to policy denies when this bit is set, including on POSIX.
+    Allows retain their existing case semantics, so enabling root folding
+    cannot grant a spelling the policy does not allow.
+  - `held_name_wait_ms` (optional, non-negative integer, default `30000`;
+    C host on Windows) — how long a delete, rename, `delete_directory` or
+    write/copy publish waits for another process to stop holding the name
+    without sharing delete, before reporting `PermissionDenied`. Holders that
+    share delete (an antivirus scanner, the search indexer) do not block these
+    operations at all: the C host deletes and renames with POSIX semantics.
+    The wait occupies neither the layer nor a runtime worker, and the
+    caller's cancel token ends it sooner (`Cancelled`). `0` makes a single
+    attempt. The Rust host makes a single attempt today and ignores the key.
   - `confine_to_root` (optional, boolean, default `false`) — when
     `true`, applies a realpath jail so an in-root symlink whose
     target resolves outside `root` is denied with `PermissionDenied`.
@@ -45,7 +71,13 @@ hashing the file.
     virtual tree that redirects to real data outside `root` (see the
     *Threat model* and *Canonical scope* sections). Meaningful only
     for Brokered deployments under a privileged service account.
-    Leaving it unset means such symlinks are followed.
+    Leaving it unset means such symlinks are followed. The Rust and C
+    hosts read the key the same way, from a connection's config: a root
+    that leaves it unset follows such a symlink in both, and a root that
+    sets it refuses the address with `PermissionDenied` in both.
+    A recursive listing under a root that sets it leaves such an entry
+    out. In the C host a directory watch does not go on past one: the
+    watch ends with `PermissionDenied`.
 - **Credential keys**: none. POSIX / NTFS owns access; no
   application-level credentials are collected.
 
@@ -66,6 +98,8 @@ not `localhost` (case-insensitive) with `InvalidArgument`, naming
 the offending host in the error message.
 
 Windows drive paths use the RFC form `file:///C:/path/to/object`.
+In the Rust and C hosts, the drive designator and path are matched
+case-insensitively (ASCII) on Windows by default.
 UNC paths (`file://server/share/...`) are rejected uniformly by the
 same authority check — the built-in `file` backend does not
 serve UNC shares. Percent-encoded characters in the path are
@@ -83,13 +117,28 @@ native separators, **rejects** any `..` components that survived,
 rejects an address whose final component matches the atomic-write
 staging pattern described under *Internals* (with `InvalidArgument`;
 the check is final-component-only), and verifies the resulting path
-stays under the configured `root` **lexically** (by name). With the
+matches the configured `root` **lexically** (by name). It then accesses that
+root's native directory with the request's relative suffix, so a case-folded
+root match cannot select a differently cased sibling directory. With the
 optional `confine_to_root` knob enabled it
 additionally requires the canonical target or nearest existing
 ancestor to resolve under the canonical `root` (a realpath jail); by
 default that realpath check is off so operator-configured in-root
 symlinks may redirect to real data outside `root` — see *Canonical
 scope* below.
+
+**Serving the whole filesystem**
+
+On Windows, in both the Rust and C hosts, `file:///` names no native path, so a `file` Layer serves it as a synthetic directory whose entries are the logical drives. A Layer serves the whole local filesystem this way in two configurations, which behave the same at the scheme root:
+
+- **No root**: no connection and, in the Rust host, no static `root` config. The Layer publishes one root, `file:///`, which no connection owns (static programmatic source, no connection id).
+- **`file:///` as a root**: a connection (or, in the Rust host, a static `root`) whose root is the scheme root. The Layer publishes `file:///` as that connection's root, with its connection id. Other roots on the same Layer keep their own scopes: an address under a narrower root resolves through it, and `file:///` owns every address no narrower root claims. In the Rust host a `prefix` under a `file:///` root may name any local path.
+
+The published root advertises the backend's capabilities. Every `file:///X:/...` address it owns resolves with no containment scope (a `confine_to_root` jail on a `file:///` root has nothing to contain). `stat` of `file:///` answers a directory with no metadata, at the spelling `file:///` whichever scheme-root spelling the caller used, and `root_info_for` answers the published root. A non-recursive `list` of `file:///` yields one `file:///X:/` directory per logical drive that `GetLogicalDrives()` reports at the time of the call, in drive-letter order. The root is a directory listing rather than one route per drive, so the published route topology does not depend on which drives the machine happens to have. A recursive `list` of `file:///` itself is refused with `Unsupported` ("recursive listing is not supported for the synthetic file root"); recursive listing below a drive works as anywhere else. Operations that need a native path at the root itself — `read`, `write`, `delete`, `create_directory`, `watch_directory` and the rest — answer `InvalidArgument` ("URL is not a valid file path"). A Layer whose roots are all narrower than `file:///` does not serve it: the Layer publishes its configured roots, and `file:///` answers `InvalidArgument` ("URL is not a valid file path").
+
+`file:`, `file:/` and `file:///` are one root, as a connection root and as an address, in both hosts and on every platform. The Rust host recognizes the root on its parsed URL (host-less, path `/`). The C host recognizes it with a scanner that accepts an absent, empty or `localhost` authority, `/` and `\` as separators, `.` and `..` segments (either dot possibly spelled `%2e`), `..` removing the segment before it without climbing above `/` or removing a drive-letter segment, and empty segments, which are dropped while the path is empty and count as segments after that: `file:`, `file://`, `file:///`, `file:///.`, `file:///folder/..` and `file://localhost/` all name the root, and `file:///a/../b` and `file:///a//..` do not. The C host does not apply a query or fragment (it refuses either with `InvalidArgument`, as on every file address), nor the URL parser's input preprocessing (stripping control characters and spaces, removing tabs and newlines, percent-decoding the host).
+
+On POSIX `file:///` is the filesystem root `/` and an ordinary connection root, and a `file` Layer with no root publishes none, so nothing routes to it.
 
 **Internals**
 
@@ -140,6 +189,17 @@ enforcement**: the host serving this backend (broker / REST gateway)
 must run with OS-level write permissions that exclude every other
 writer to the served root.
 
+Cancellation: `materialize`, `write`, `delete`, `create_directory`,
+`delete_directory` and `rename` answer a token that is already
+cancelled with `Cancelled` before they touch the filesystem. `delete`,
+`create_directory`, `delete_directory` and `rename` check the token
+again once they hold the lock that serializes them, so a call
+cancelled while it waits for that lock changes nothing. `write` checks
+it again before each chunk it stages (in the Rust host, each chunk of
+a streamed body) and once the bytes are staged, before the rename: a
+write cancelled by then publishes nothing and removes its staging
+temp, and ancestor directories it created remain.
+
 Populates `etag = "size:N,mtime:T"` (synthesized from the file size and
 mtime in nanoseconds since the Unix epoch) on every `stat` and read response.
 `version` is `None` (the filesystem has no per-object version concept; cache
@@ -156,9 +216,13 @@ lookups and fills; it does not cache file content under this validator.
 
 `ReadOptions::if_match` and `DeleteOptions::if_match` compare the
 supplied etag string against the freshly synthesized etag before the
-operation. A mismatch on the read fails with `ObjectModified`; on the
-delete it fails with `PreconditionFailed`, because nothing was
-committed. `UpdateMetadataOptions::if_match` is never evaluated:
+operation. A mismatch on read, `materialize`, `get_latest_version` or
+delete fails with `PreconditionFailed`. `materialize` hands out the
+file's own path, so it checks `if_match` before returning it, as `read`
+does. `get_latest_version` returns the live file's `ObjectInfo`, the
+only version a filesystem has, and checks `if_match` against the same
+stat that answers the call.
+`UpdateMetadataOptions::if_match` is never evaluated:
 `update_metadata` resolves the address and then returns `Unsupported`
 without reading the etag. Writes use `WriteOptions::if_dest`:
 `IfDestExists::Fail` fails with `AlreadyExists` if the destination
@@ -172,6 +236,17 @@ and before the destination is committed, which fails with
 second check narrows that window rather than closing it; the source
 lock excludes only writers inside this process.
 
+`copy` answers its preconditions in one order, in the Rust and C
+hosts alike. A set `if_source` answers first: a missing source is
+`NotFound` and a stale etag is `PreconditionFailed` carrying the
+source's etag, whatever the destination holds. `if_dest` is evaluated
+once `if_source` passes. A copy without `if_source` evaluates `if_dest`
+first, so `IfDestExists::Fail` onto an existing destination is
+`AlreadyExists` even when the source is missing. Either way, each
+precondition the call sets is first evaluated before the source is
+opened for reading, so it answers ahead of the refusal of a source
+that cannot be copied, such as a directory.
+
 The backend stores no user metadata. A POSIX or NTFS file has no
 native, atomic, crash-durable home for a metadata map, and a reader
 that opens the file directly on disk would not see one, so the
@@ -179,8 +254,10 @@ plugin declares `supports_native_metadata_patch = false`,
 `update_metadata` returns `Unsupported`, and `stat` / `list` report
 an empty map. The kind descriptor declares
 `supports_user_metadata = false`, so a broker or REST host composes
-no attribution layer over a `file` branch: a brokered write's
-principal is not stamped as `ovstorage_modified_by`, and
+a sanitize-only attribution instance over a `file` branch. It strips
+inbound reserved `ovstorage_*` keys without stamping, asserting,
+harvesting or hiding: a brokered write's principal is not stamped as
+`ovstorage_modified_by`, and
 `modified_by` on `file` reflects the filesystem owner of the file —
 the broker process's user, for a brokered write. A `.ovstorage-meta`
 directory under the root is ordinary content: `list` shows it, its
@@ -191,6 +268,18 @@ configured `root` **lexically** (by name). URL-level normalization
 collapses `..` / `.` / double-slash segments before they reach the
 plugin, and any `..` that survives is rejected, so a caller cannot
 name a path outside the served namespace.
+
+A valid `file:` address that no configured root owns is a routing
+miss for `root_info_for`, which answers `NoRoute` in both hosts, so
+a caller that asks which provider serves an address can try the
+next one. The data operations refuse such an address: the Rust host
+with `InvalidArgument` ("file URL is outside the configured roots"),
+the C host with `NoRoute`. An address that is not a valid local file
+path, one whose final component matches the atomic-write staging
+pattern, or one a `confine_to_root` jail refuses keeps its own error
+on `root_info_for` as on every operation. The staging-pattern check
+runs before the roots are consulted, so such an address is refused
+outside every configured root too, and is never a routing miss.
 
 **Virtual tree (default).** By default the backend *follows*
 operator-configured in-root symlinks, including ones whose target
@@ -204,7 +293,7 @@ operator deliberately wired up. It is operator-controlled
 indirection, not a path by which an untrusted client can escape to
 arbitrary host files.
 
-**`confine_to_root` (opt-in realpath jail).** Setting
+**`confine_to_root` (opt-in realpath jail).** In both hosts, setting
 `confine_to_root = true` applies a realpath check: the resolved
 native path, after following symlinks for existing components, must
 remain under the canonical `root`. A direct object operation
@@ -214,7 +303,10 @@ recursive `list` / `watch_directory` walkers apply the same check to
 every descended entry — an entry whose realpath resolves outside the
 root is **omitted** from the listing / change snapshot rather than
 enumerated, so a walk through an escaping directory symlink cannot
-disclose the outside tree's entry metadata. Use it for deployments
+disclose the outside tree's entry metadata. The C host's
+`watch_directory` differs on this point: it ends the watch with
+`PermissionDenied` at such an entry instead of leaving it out. Use it
+for deployments
 that run the backend under a privileged service account (Brokered
 mode) and want defense in depth against a mis-wired on-disk symlink.
 Direct mode runs in-process under the app's own UID (no privilege
@@ -286,14 +378,28 @@ device nodes are rejected with `Unsupported` before opening so a
 served directory cannot hang a reader on a special file. An address
 that names a directory is refused with `InvalidArgument` and guidance
 to use `list`, and `materialize` applies the same guard.
+`materialize` refuses a `ReadOptions::range` with `InvalidArgument`
+before it resolves the address or stats the file: the delegate is the
+whole file, and a ranged `read` is what returns a window.
 Whole-object reads return
 `ReadResult::LocalDelegate { path, info, guard: None }` so the host
 can stream bytes off the filesystem directly without copying through
-the plugin. Ranged reads return `ReadResult::Stream` driven by an
+the plugin. With no guard the delegate is unpinned: its path is the
+user's file itself, which any other writer may replace or modify while
+the delegate is held. The plugin's own writes replace a file
+atomically by rename, so on POSIX an open handle or mapping keeps the
+old version. Ranged reads return `ReadResult::Stream` driven by an
 open-then-seek-then-take handle. Permissions advertised via
 `populates_effective_permissions_on_stat = true` use a readonly
 approximation: readonly entries emit `EffectivePermissions::READ`;
-writable entries emit the full set.
+writable entries emit the full set. On Windows the read-only flag is
+`FILE_ATTRIBUTE_READONLY`, which Windows enforces on a file but not on
+the entries of a directory (the shell sets it on Documents, Desktop and
+any folder customized with a `desktop.ini`). In both hosts a
+directory carrying it emits `READ`, `WRITE` and `UPDATE_METADATA`, and
+`check_access` denies only that directory's own `delete` for it, never
+`write` into it or `delete` of an entry in it; the directory's ACL
+decides.
 
 Although `file` supports one-level list, it sets
 `wants_list_backed_stat = false`. Native filesystem `stat` is cheap
@@ -312,28 +418,22 @@ Capability bits are intentionally narrow: `supports_if_match_write`,
 reads/writes, metadata-rewrite emulation, and broker-managed
 credentials are not part of the plugin.
 
-`supports_watch_directory` is **false**, and `watch_directory`
-nevertheless works. The bit reports the absence of a native
-push-event source; the verb is served by polling instead. The two
-disagree, so a caller that gates on the capability bit will never
-call a verb that would have succeeded — call it anyway, and handle
-`Unsupported`.
+`supports_watch_directory` is **true** for the pure-C file backend: `watch_directory` and the push-watch surface are implemented, and on Linux and Windows the backend has a native change source. The Rust file backend reports the bit as **false** and serves the verb by polling, so a caller that gates on the bit will skip a verb that would have succeeded; call it anyway and handle `Unsupported`.
 
-`watch_directory` is implemented as an explicit polling stream. The
-stream snapshots the watched directory, sleeps for
-`max(WatchDirectoryOptions.poll_interval, 10ms)`, diffs the next
-snapshot, and emits `Created`, `Modified`, and `Deleted` object
-events using full file-backed addresses under the watched prefix.
-`MetadataChanged` is never emitted: the backend has no user-metadata
-channel to observe. `WatchDirectoryOptions.include_metadata_changes`
-is accepted and changes nothing.
-In the pure-C source distribution, `recursive = false` watches direct children, including directory creation, deletion, and rename lifecycle events, but excludes their descendants. A stable direct-child directory does not emit a `Modified` roll-up when a descendant changes, and directory change events omit `size`. The Rust library host excludes directory entries from watch snapshots. `recursive = true` walks the subtree. A
-`watch_directory` opened with `since` emits `Lapsed` first because
-the polling implementation is not resumable. The cancellation token
+Every C file watch is served by the Layer's scan hub: subscriptions with the same resolved path and `recursive` setting form one group, and a scan of the group snapshots the directory, diffs it against each member's private baseline, and emits `Created`, `Modified` and `Deleted` object events under the prefix each member opened. A native change source only decides *when* a group scans. It never produces an event itself, so the event shapes, `size` and `etag`, root confinement, recursive semantics and each member's `NotFound` terminal are the same whether the group is woken by the kernel or by its timer.
+
+On Linux the hub uses `inotify`. A group arms the source on its first scan: it watches its directory and, for a recursive watch, every subdirectory the scan descended into, and reconciles that watch set from each later scan's directory list (new subdirectories gain a watch and a follow-up scan covers anything created in them before the watch existed; a directory replaced at the same path, or moved away, is re-watched by inode). A notification wakes the group for an immediate scan, wake-ups during a scan coalesce into one follow-up scan, and a kernel queue overflow rescans every group. An armed group keeps a backstop rescan at the larger of its fastest member's `poll_interval_ms` and `OVSTORAGE_C_WATCH_NATIVE_BACKSTOP_MS` (1000 ms by default), so the idle cost of a 10 ms subscriber is one scan per second, and a notification the kernel dropped costs at most one backstop interval. The hub adds no thread for this: its scheduler waits on the inotify descriptor and its timer together.
+
+On Windows the hub uses `ReadDirectoryChangesW` over one I/O completion port per Layer, which the scheduler waits on with a timeout equal to the next deadline, so it adds no thread either. A group arms the source on its first scan: it opens its directory with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` and keeps one overlapped read (64 KiB buffer) outstanding on it, covering the whole subtree for a recursive watch and re-issued after every completion. Because the handle grants delete sharing, a watched directory and everything in it stay deletable and renamable while watched: deleting the watched directory completes its read, the handle closes and the rescan reports each member's `NotFound`; renaming it away is noticed by the backstop rescan, which finds nothing at the path; a directory replaced at the same path is noticed by that rescan's identity check and re-armed. A buffer overflow (`ERROR_NOTIFY_ENUM_DIR`, or a completion with no records) rescans the group in full. Cancelling the last member of a group cancels its read and closes the handle only after that read's completion has been dequeued, so no completion ever reaches freed memory. The same wake-up, coalescing and backstop rules as on Linux apply.
+
+A group polls at its members' interval instead, and says so once in the plugin log, when the source is unavailable to it: on Linux, the directory, or a filesystem mounted inside a recursive watch, is on a network or userspace filesystem (NFS, SMB/CIFS, 9p, AFS, Ceph, FUSE), where `inotify` cannot see other clients' changes, or `inotify_init1` or `inotify_add_watch` fails (the `fs.inotify.max_user_watches` limit, or memory); on Windows, the directory is on a network share (a UNC path, or a drive whose type is `DRIVE_REMOTE`, such as a mapped drive), or the directory cannot be opened or read for change notification; on both, `OVSTORAGE_C_WATCH_NATIVE=0` is set in the environment, which turns the source off for the process. The fallback is final for that group. macOS polls: the hub there sleeps for `max(poll_interval_ms, 10ms)` between scans.
+
+`MetadataChanged` is never emitted: the backend has no user-metadata channel to observe. `WatchDirectoryOptions.include_metadata_changes` is accepted and changes nothing.
+In the pure-C source distribution, `recursive = false` watches direct children, including directory creation, deletion, and rename lifecycle events, but excludes their descendants. A stable direct-child directory does not emit a `Modified` roll-up when a descendant changes, and directory change events omit `size`. The Rust library host excludes directory entries from watch snapshots. `recursive = true` walks the subtree. A watch starts from the
+snapshot taken at open and emits only changes after it. The cancellation token
 passed to `watch_directory` is threaded into the stream and checked
-both before and after each poll-interval sleep. Native `inotify` /
-`FSEvents` / `ReadDirectoryChangesW` integration is not
-implemented.
+both before and after each poll-interval sleep.
+Rust subscriptions keep separate snapshots and do not share scans; the Rust file backend has no native change source and polls on every platform. A native source for the Rust backend is not implemented.
 
 **Threat model**
 

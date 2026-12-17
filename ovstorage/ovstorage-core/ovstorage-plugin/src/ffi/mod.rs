@@ -45,6 +45,66 @@ pub struct PluginManifestV1 {
 
 unsafe impl Sync for PluginManifestV1 {}
 
+/// A fieldless ABI enum whose value crosses the boundary as a raw integer.
+///
+/// A field a plugin writes and the host reads carries the integer the C
+/// header declares (`uint32_t`, or `uint8_t` for a `#[repr(u8)]` enum), never
+/// the Rust enum: a plugin built against another header revision, or a buggy
+/// one, can write any value, and reading a value no variant carries as the
+/// enum is undefined behaviour. The reader converts with
+/// [`from_raw`](AbiDiscriminant::from_raw) and gives an unknown value a
+/// defined outcome (an error, or a dropped item with a WARN).
+pub trait AbiDiscriminant: Copy + Sized + 'static {
+    /// The integer the C header declares for fields of this type.
+    type Raw: Copy + core::fmt::Display;
+    /// The enum's name, for diagnostics.
+    const NAME: &'static str;
+    /// Checked conversion; `None` for a value no variant carries.
+    fn from_raw(raw: Self::Raw) -> Option<Self>;
+    /// The value this variant carries on the ABI.
+    fn to_raw(self) -> Self::Raw;
+}
+
+/// Implement [`AbiDiscriminant`] for a fieldless enum, plus inherent
+/// `const fn` `from_raw` / `to_raw`. Every variant must be listed: `to_raw`
+/// matches exhaustively, so a variant missing from the list fails to compile.
+macro_rules! abi_discriminant {
+    ($ty:ident: $raw:ty { $($variant:ident),+ $(,)? }) => {
+        impl $ty {
+            /// Checked conversion of a raw discriminant read from ABI memory;
+            /// `None` for a value no variant carries.
+            pub const fn from_raw(raw: $raw) -> Option<Self> {
+                $(
+                    if raw == Self::$variant as $raw {
+                        return Some(Self::$variant);
+                    }
+                )+
+                None
+            }
+
+            /// The value this variant carries on the ABI.
+            pub const fn to_raw(self) -> $raw {
+                match self {
+                    $(Self::$variant => Self::$variant as $raw,)+
+                }
+            }
+        }
+
+        impl $crate::ffi::AbiDiscriminant for $ty {
+            type Raw = $raw;
+            const NAME: &'static str = stringify!($ty);
+
+            fn from_raw(raw: $raw) -> Option<Self> {
+                $ty::from_raw(raw)
+            }
+
+            fn to_raw(self) -> $raw {
+                $ty::to_raw(self)
+            }
+        }
+    };
+}
+
 pub mod abi_alloc;
 mod cancel;
 mod capabilities;

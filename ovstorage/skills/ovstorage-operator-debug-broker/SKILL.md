@@ -2,7 +2,7 @@
 name: ovstorage-operator-debug-broker
 description: Use when triaging a misbehaving ovstorage-broker - covers startup failures, authz denies, listener authn mismatches, streaming write aborts, reload misfires, and drain hangs.
 license: CC-BY-4.0
-version: "0.1.0"
+version: "0.2.0"
 author: NVIDIA Omniverse
 tags: [ovstorage, broker, debugging]
 tools: [Read, Bash]
@@ -28,7 +28,9 @@ any backend dispatch.
    against the broker's config. The same TOML validator the daemon
    runs at startup will report bad routes, unresolvable secret
    refs, and invalid listener authn config without binding any
-   sockets.
+   sockets. A plaintext TCP bind beyond loopback is refused until the
+   listener sets `allow_plaintext = true` (no transport security; rely on
+   network policy), serves TLS, or sits behind a real trusted proxy.
 3. For authz denies, look at the tracing output for
    `broker_authz_decisions_total{outcome="deny"}`. The deny path
    threads the plugin's `reason` and `explanation` into the gRPC
@@ -41,13 +43,19 @@ any backend dispatch.
 5. For listener authn failures (`Unauthenticated`), confirm the
    mode matches what your callers send:
    - `jwt_verify` mode: bearer JWT against the configured
-     `issuer` / `audience` / `jwks_url`. JWKS is cached
-     5 minutes; an unknown `kid` triggers one refetch before
-     `Unauthenticated`.
+     `issuer` / `audience` / `jwks_url`. JWKS is refreshed every
+     5 minutes; an unknown `kid` waits (up to 20 s) for one refetch
+     and is retried once before `Unauthenticated`.
    - `peer_cred` mode: UDS / npipe only. Invalid on TCP
      listeners.
    - `trusted_*` modes: only on `trusted_proxy = true` listeners
      with `trusted_peers` CIDR allow-list.
+   - `... is not in this listener's trusted_peers allowlist`: the
+     listener has a non-empty `trusted_peers` and the connection's
+     source address is outside it, in any authn mode. The address is
+     the one the broker sees (a NAT, node port or load balancer may
+     have rewritten it). Add it, or leave the list empty; a changed
+     list needs a restart, not SIGHUP.
    - `mtls`: reserved; startup fails with `Unsupported` if
      configured.
 6. For "broker is up but no routes are visible," check
@@ -69,10 +77,11 @@ any backend dispatch.
      `status.code() == Cancelled`) — broker aborts with
      `Status::cancelled`. Look for `broker.write` spans
      ending in `Cancelled` to identify these.
-   - Inline upload is bounded by `WRITE_BODY_BYTE_CAP` (64 MiB)
-     after authz. Larger writes need the redirect branch (S3
-     multipart, GCS resumable, etc.); the plugin must mint
-     redirects via `WriteStep::Redirects`.
+   - Inline upload has no broker cumulative size cap (backend
+     limits and write outcomes still apply). Above 1 MiB the body
+     streams to the plugin through an 8 MiB window: a slow plugin
+     slows the client down, and a mid-stream failure fails the
+     write without a replay.
 8. For lifecycle issues:
    - `broker_lifecycle_events_total{event="reload_failed"}`
      increments on validation failure; old broker stays live.

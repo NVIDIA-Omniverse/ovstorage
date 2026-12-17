@@ -9,9 +9,49 @@
 //! the routing state. Roots are config-derived (`hf://{plural}/{repo_id}/`)
 //! and fixed at connect time, so `list_address_roots` is snapshot-only.
 //!
-//! Only the read slots are implemented. Every mutating slot keeps the `Layer`
-//! trait default, which answers `ErrorCode::Unsupported` on a leaf backend —
-//! matching the all-false write bits in [`crate::hf_capabilities`].
+//! The read slots, `write`, `write_stream`, `delete`, `copy`, `rename` and
+//! `watch_directory` are implemented. `watch_directory` follows a Storage
+//! Bucket's change feed on a connection that carries a token; on a
+//! repository connection and on a bucket connection added without a token
+//! it answers `ErrorCode::Unsupported` before the prefix, the options or
+//! the wire is touched. `copy` and `rename` act within one connection, a
+//! Storage Bucket or a repository on a branch, that carries a token and may
+//! mutate; `write_stream` is the write on every connection that may mutate.
+//! On a connection that may not mutate `copy`, `rename` and `write_stream`
+//! answer `ErrorCode::Unsupported` before the request's addresses, its body
+//! or the wire is touched, matching the bits [`crate::capabilities_for`]
+//! leaves false; an anonymous connection answers the same for `write` and
+//! `delete`. Every other mutating slot keeps the `Layer` trait default,
+//! which answers `ErrorCode::Unsupported` on a leaf backend.
+//!
+//! No answer of this layer's own to a streamed write is `Unsupported` once
+//! its stream was pulled, so a Hub refusal never makes an emulated copy or
+//! rename read as not performed after its source was read; an error the
+//! stream itself yields keeps the code its source gave it.
+//!
+//! `write`, `write_stream`, a bucket `rename` and a repository `copy` and
+//! `rename` run once under the connection set's promotion-only dispatch;
+//! `delete` and a bucket `copy` run under the replayable recovery loop. A
+//! write's body is consumed once. A bucket rename is two batches, and a
+//! replay after the copy landed would misread the source. A repository
+//! rename is one commit, and a replay after it landed would look up a
+//! source its own commit moved; a repository copy replayed under
+//! `IfDestExists::Fail` would answer `AlreadyExists` to its own commit.
+//!
+//! A retry layer above may still repeat a `copy` or a `rename` that failed
+//! with a retryable code. A bucket rename fails retryably only up to and
+//! including its copy batch, and the repeat converges; a failure after the
+//! copy was confirmed is `CommitAmbiguous`. A repository copy or rename
+//! answers no retryable code while a commit's fate is unknown: a commit
+//! whose answer was lost is settled against the branch head or reported
+//! `CommitAmbiguous`. Nor does either answer `Unsupported` for a commit the
+//! Hub refused or for one whose fate is unknown, and a repository rename
+//! within one connection that may mutate answers it on no path, so a layer
+//! that emulates on that code never turns a rename the Hub refused into a
+//! copy and a delete. A repository copy's one `Unsupported` is the decline of a regular
+//! source; it follows a commit only when that commit applied nothing and
+//! the judgement at the new head finds the source replaced by a regular
+//! file.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,11 +59,16 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use ovstorage_plugin::connection::{ConnectionSet, ProbeOutcome};
+use ovstorage_plugin::content_cache::reqwest::parallel::LayerPartLimits;
 use ovstorage_plugin::*;
 use parking_lot::RwLock;
 
 use crate::driver::{HfDriver, validate_credentials};
-use crate::{HfBackend, HfConnectionConfig, build_http_client, hf_capabilities, kind_descriptor};
+use crate::promotion::{OperationEvidence, with_operation_evidence};
+use crate::{
+    HfBackend, HfConnectionConfig, build_http_client, build_http_clients, capabilities_for,
+    kind_descriptor,
+};
 
 /// `BackendFactory` the `ovstorage_layer_plugin!` macro instantiates. Holds
 /// the static kind descriptor; every built layer owns its own `ConnectionSet`
@@ -52,9 +97,14 @@ impl BackendFactory for HfLayerFactory {
         config: &LayerConfig,
         cancel: Option<CancellationToken>,
     ) -> Result<LayerHandle> {
+        let mut config = config.clone();
+        let product_identity =
+            ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         let layer = Arc::new(HfLayer {
+            product_identity,
             name: name.to_string(),
             descriptor: self.descriptor.clone(),
+            part_limits: LayerPartLimits::default(),
             connection_set: Arc::new(ConnectionSet::with_defaults()),
             state: RwLock::new(HfLayerState {
                 instances: Vec::new(),
@@ -62,13 +112,14 @@ impl BackendFactory for HfLayerFactory {
             }),
             next_instance_counter: AtomicU64::new(0),
         });
-        // A non-empty layer config seeds one static connection (the
-        // config-as-Stack path); runtime connections arrive via
-        // `add_connection`. Static credentials arrive on the
-        // `[[ovstorage.connections]]` path, where the descriptor's
-        // `${HF_TOKEN}` default resolves at TOML load — this seed is
-        // anonymous.
-        if !config.is_empty() {
+        // Layer-config seeds are anonymous; credentials arrive via connections.
+        if config.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                ovstorage_plugin::content_cache::URL_KEY
+                    | ovstorage_plugin::content_cache::TLS_VERIFY_KEY
+            )
+        }) {
             let request = ConnectionRequest {
                 backend_kind: self.descriptor.kind.clone(),
                 config: config.clone(),
@@ -99,6 +150,8 @@ impl BackendFactory for HfLayerFactory {
 
 /// Native ABI-v2 `Layer` for the Hugging Face Hub backend.
 pub(crate) struct HfLayer {
+    part_limits: LayerPartLimits,
+    product_identity: ovstorage_plugin::product_identity::ProductIdentity,
     name: String,
     descriptor: StorageBackendKindDescriptor,
     /// Owns connection identity + auth lifecycle. The layer keeps
@@ -129,6 +182,67 @@ struct HfInstance {
     /// anonymous/tokened distinction is frozen here so credential updates can
     /// refuse a shape change whose halves the live cell cannot express.
     anonymous: bool,
+}
+
+/// The refusal a mutating slot answers on a connection added without a
+/// token, before its body or the wire is touched: the frozen shape has no
+/// credential a commit or a bucket batch could carry, and the advertised set
+/// said so. The next action names the root kind the token must be scoped to.
+fn refuse_anonymous_mutation(instance: &HfInstance, op: &str) -> Result<()> {
+    if !instance.anonymous {
+        return Ok(());
+    }
+    let root_kind = if instance.backend.config.repo_type.is_bucket() {
+        "Storage Bucket"
+    } else {
+        "repository"
+    };
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        format!("this huggingface connection was added without a token, so it cannot {op}"),
+    )
+    .with_next_action(format!(
+        "add the connection with a write-scoped token to modify the {root_kind}"
+    )))
+}
+
+/// The refusals of a connection that may not mutate, before the request's
+/// addresses, options or body are judged: a connection without a token,
+/// then the configuration's own refusal (`read_only`, or for a repository a
+/// revision that is not a branch). This is the predicate
+/// [`crate::capabilities_for`] widens the advertised set on, so a root that
+/// does not advertise a mutating slot answers `Unsupported` for it. `verb`
+/// is what an anonymous connection is told it cannot do.
+fn require_writable(instance: &HfInstance, verb: &str) -> Result<()> {
+    refuse_anonymous_mutation(instance, verb)?;
+    match instance.backend.config.mutation_refusal() {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// The refusal `watch_directory` answers on a root that does not advertise
+/// it, before the prefix, the options or the wire is touched: a repository,
+/// for which the Hub publishes no change feed, and a Storage Bucket
+/// connection added without a token, on which a change stream has not been
+/// observed. This is the predicate [`crate::capabilities_for`] raises the
+/// watch set on.
+fn refuse_unwatchable(instance: &HfInstance) -> Result<()> {
+    if !instance.backend.config.repo_type.is_bucket() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "huggingface repository connections do not support watch_directory: the Hub \
+             publishes a change feed for Storage Buckets only",
+        ));
+    }
+    if instance.anonymous {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "this huggingface bucket connection was added without credentials (anonymous) \
+             and does not watch; remove it and re-add it with a token to watch the bucket",
+        ));
+    }
+    Ok(())
 }
 
 /// Longest-prefix route table over the current instance set.
@@ -177,10 +291,11 @@ impl HfLayer {
     /// so callers can still locate and re-credential a parked connection.
     async fn instantiate_connection(
         &self,
-        request: ConnectionRequest,
+        mut request: ConnectionRequest,
         source: ConnectionSource,
         cancel: Option<CancellationToken>,
     ) -> Result<Arc<HfInstance>> {
+        self.product_identity.apply(&mut request.config);
         if request.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -197,16 +312,26 @@ impl HfLayer {
 
         // The live cell starts empty; the `ConnectionSet` grant path
         // (obtain → verify → activate) installs the proven token, and the
-        // backend re-reads the cell per request.
-        let http = build_http_client(crate::endpoint_is_cleartext_loopback(&config.endpoint))?;
+        // backend re-reads the cell per request. The driver shares the
+        // backend's direct client: credential verification never rides the
+        // content cache.
+        let clients = build_http_clients(&config)?;
         let live_token = Arc::new(RwLock::new(None));
+        // The driver raises this each time it installs a token; the
+        // backend's bucket watch reopens its stream under the new one.
+        let token_changed = crate::watch::token_signal();
+        let driver = Arc::new(
+            HfDriver::new(config.clone(), clients.direct.clone(), live_token.clone())
+                .with_token_signal(token_changed.clone()),
+        );
         let backend = Arc::new(HfBackend::new(
             config.clone(),
-            http.clone(),
-            live_token.clone(),
+            clients,
+            live_token,
+            token_changed,
+            &self.part_limits,
         ));
-        let capabilities = hf_capabilities();
-        let driver = Arc::new(HfDriver::new(config.clone(), http, live_token));
+        let capabilities = capabilities_for(&config, anonymous);
 
         let connection_id = ConnectionId(fresh_id("huggingface"));
         let display_name = request.display_name.clone().unwrap_or_else(|| {
@@ -217,6 +342,8 @@ impl HfLayer {
             )
         });
         let connection = Connection {
+            access_mode: None,
+            visible: None,
             id: connection_id.clone(),
             backend_kind: self.descriptor.kind.clone(),
             display_name,
@@ -233,6 +360,7 @@ impl HfLayer {
             // `ConnectionKey::target` that reaches it — the same name
             // `owned_targets` reports and `remove_connection` gates on.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         // `ConnectionSet` validates (via the driver) and records auth state; a
         // soft obtain/verify failure parks the connection (`AwaitingAuth`)
@@ -277,6 +405,10 @@ impl HfLayer {
             },
         };
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: address,
             display_name: None,
             layer_kind: self.descriptor.kind.clone(),
@@ -328,6 +460,17 @@ impl HfLayer {
         Ok(())
     }
 
+    /// Whether `instance` is still the one installed for its connection: an
+    /// operation resolved against a retired instance must not vindicate
+    /// whatever is registered now.
+    fn instance_is_installed(&self, instance: &Arc<HfInstance>) -> bool {
+        self.state
+            .read()
+            .instances
+            .iter()
+            .any(|installed| Arc::ptr_eq(installed, instance))
+    }
+
     fn target(&self, url: &Url) -> Result<(Arc<HfInstance>, ResolvedTarget)> {
         let instance = self
             .state
@@ -346,7 +489,8 @@ impl HfLayer {
     /// Route `url` to its instance and run `op` under the connection's
     /// data-path recovery loop. With `HfDriver::refresh` unsupported the
     /// recovery half degrades to classify-and-surface, which is correct for a
-    /// static bearer. `op` must be replayable (all read slots are).
+    /// static bearer. `op` must be replayable (every read slot is, and so is
+    /// `delete`, whose request carries no body).
     async fn recover<T, F, Fut>(&self, url: &Url, op: F) -> Result<T>
     where
         F: Fn(Arc<HfInstance>, ResolvedTarget) -> Fut,
@@ -357,6 +501,82 @@ impl HfLayer {
         self.connection_set
             .with_recovery(&id, || op(instance.clone(), target.clone()))
             .await
+    }
+
+    /// Run `op` once, outside the replaying recovery loop. The Hub's answers
+    /// to it still count as credential evidence, under the shared promotion
+    /// bookkeeping: acceptance is credited to this operation's own sink,
+    /// installed around it, so a neighbour's request on the same connection
+    /// vindicates nothing; a `401` to anyone bumps the connection's refusal
+    /// epoch, so a bearer revoked between two requests of this operation
+    /// withholds the promotion the earlier request would have earned; and
+    /// the instance that ran the operation must still be the one installed.
+    async fn run_once<T, Fut>(&self, instance: &Arc<HfInstance>, op: Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let id = instance.connection_id.clone();
+        let evidence = Arc::new(OperationEvidence::default());
+        let epoch_before = instance.backend.refusal_epoch();
+        let witness = {
+            let instance = instance.clone();
+            let evidence = evidence.clone();
+            move || {
+                evidence.require_installed("huggingface")
+                    && evidence.saw_acceptance()
+                    && instance.backend.refusal_epoch() == epoch_before
+                    && self.instance_is_installed(&instance)
+            }
+        };
+        self.connection_set
+            .with_promotion_if(&id, witness, with_operation_evidence(evidence, op))
+            .await
+    }
+
+    /// A write on a routed instance: the anonymous refusal, then the
+    /// backend write under [`Self::run_once`]. A write consumes its body
+    /// (bytes moved, a file handed over, a stream pulled), so it is never
+    /// replayed.
+    async fn dispatch_write(
+        &self,
+        instance: Arc<HfInstance>,
+        target: ResolvedTarget,
+        input: WriteRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<WriteResult> {
+        refuse_anonymous_mutation(&instance, "write")?;
+        let backend = instance.backend.clone();
+        let WriteRequest { body, options, .. } = input;
+        self.run_once(&instance, async move {
+            backend.write(target, body, options, cancel).await
+        })
+        .await
+    }
+
+    /// Both ends of a copy or rename on one connection that may mutate, a
+    /// Storage Bucket or a repository: the instance and the two targets. An
+    /// address that routes nowhere is `NoRoute`; ends on two connections are
+    /// `Unsupported`, as is every connection [`require_writable`] refuses.
+    /// The two ends are one connection when they route to the same
+    /// instance: two connections to one repository cannot be installed, and
+    /// a retired instance is not the installed one. Nothing here sends a
+    /// request.
+    fn transfer_pair(
+        &self,
+        source: &Url,
+        destination: &Url,
+        op: &str,
+    ) -> Result<(Arc<HfInstance>, ResolvedTarget, ResolvedTarget)> {
+        let (source_instance, source) = self.target(source)?;
+        let (dest_instance, destination) = self.target(destination)?;
+        if !Arc::ptr_eq(&source_instance, &dest_instance) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("huggingface does not support cross-connection {op}"),
+            ));
+        }
+        require_writable(&source_instance, op)?;
+        Ok((source_instance, source, destination))
     }
 
     /// Resolve a `ConnectionKey` to its id, enforcing the target-plus-id
@@ -389,6 +609,17 @@ impl Layer for HfLayer {
         vec![self.name.clone()]
     }
 
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let state = self.state.try_read()?;
+        Some(
+            state
+                .routes
+                .lookup_quiet(url)
+                .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
+                .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address")),
+        )
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
@@ -400,7 +631,7 @@ impl Layer for HfLayer {
             .read()
             .routes
             .lookup(url)
-            .map(|(root, _)| root.clone())
+            .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
             .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
     }
 
@@ -453,67 +684,45 @@ impl Layer for HfLayer {
         .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        // Pull the full set (pagination is the shared numeric-offset
-        // convention, never the Hub cursor), fold, then paginate so
-        // normalized entries land on stable page boundaries.
-        let prefix = request.input.prefix.clone();
-        let options = request.input.options;
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let items = self
-            .recover(&request.input.prefix, move |instance, target| {
-                let options = backend_options.clone();
-                let cancel = cancel.clone();
-                async move { instance.backend.list(target, options, cancel).await }
-            })
-            .await?;
-        // Real directories: the fold dedups concrete-over-inferred and
-        // normalizes directory spellings; nothing is synthesized.
-        let items = fold_markers_and_infer_subdir_kinds(&prefix, items, true, recursive);
-        paginate_list_items(items, max_results, page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
         let prefix = request.input.prefix;
-        let options = request.input.options;
-        if options.max_results.is_some() || options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
+        let backend_options = request.input.options;
+        let recursive = backend_options.recursive;
         let stream_cancel = cancel.clone();
-        let stream = self
+        // The fold runs in the mode the root advertises: a repository has
+        // real directories, a Storage Bucket is a flat namespace whose
+        // prefixes the fold infers from byte-sorted pages (the bucket tree
+        // sorts by path, which is that order). The bit is read from the
+        // instance that opens the stream, so a route rebound mid-call cannot
+        // pair one root's pages with another root's fold mode.
+        let (stream, has_real_directories) = self
             .recover(&prefix, move |instance, target| {
                 let options = backend_options.clone();
                 let cancel = cancel.clone();
-                async move { instance.backend.list_stream(target, options, cancel).await }
+                async move {
+                    let has_real_directories = instance
+                        .roots
+                        .first()
+                        .is_some_and(|root| root.capabilities.has_real_directories);
+                    let stream = instance
+                        .backend
+                        .list_stream(target, options, cancel)
+                        .await?;
+                    Ok((stream, has_real_directories))
+                }
             })
             .await?;
         Ok(cancel_list_stream(
-            Box::pin(IncrementalListFold::new(stream, &prefix, true, recursive)),
+            Box::pin(IncrementalListFold::new(
+                stream,
+                &prefix,
+                has_real_directories,
+                recursive,
+            )),
             stream_cancel,
         ))
     }
@@ -522,14 +731,11 @@ impl Layer for HfLayer {
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
-        // The backend walks the full commit history; the layer applies the
-        // shared numeric-offset paging so a truncated page still yields a
-        // resumable `next_page_token` and `max_results = 0` is rejected — the
-        // same convention `list` uses.
+    ) -> Result<ListStream> {
+        // The backend walks the Hub's commit history, following the `Link`
+        // cursor privately; the layer streams the collected history.
         let options = request.input.options.clone();
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
+        let stream_cancel = cancel.clone();
         let items = self
             .recover(&request.input.address, move |instance, target| {
                 let options = options.clone();
@@ -542,11 +748,10 @@ impl Layer for HfLayer {
                 }
             })
             .await?;
-        let page = paginate_list_items(items, max_results, page_token)?;
-        Ok(VersionPage {
-            items: page.items,
-            next_page_token: page.next_page_token,
-        })
+        Ok(cancel_list_stream(
+            Box::pin(futures::stream::iter(items.into_iter().map(Ok))),
+            stream_cancel,
+        ))
     }
 
     async fn get_latest_version(
@@ -561,6 +766,146 @@ impl Layer for HfLayer {
         .await
     }
 
+    async fn write(
+        &self,
+        request: Request<WriteRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<WriteResult> {
+        let (instance, target) = self.target(&request.input.address)?;
+        self.dispatch_write(instance, target, request.input, cancel)
+            .await
+    }
+
+    async fn write_stream(
+        &self,
+        request: Request<WriteRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<WriteResult> {
+        let (instance, target) = self.target(&request.input.address)?;
+        // Only a connection that may mutate advertises the slot; on one, it
+        // is the write, whatever the body kind.
+        require_writable(&instance, "write")?;
+        self.dispatch_write(instance, target, request.input, cancel)
+            .await
+    }
+
+    async fn delete(
+        &self,
+        request: Request<DeleteRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        let (instance, _) = self.target(&request.input.address)?;
+        refuse_anonymous_mutation(&instance, "delete")?;
+        let options = request.input.options;
+        self.recover(&request.input.address, move |instance, target| {
+            let options = options.clone();
+            let cancel = cancel.clone();
+            async move { instance.backend.delete(target, options, cancel).await }
+        })
+        .await
+    }
+
+    async fn copy(
+        &self,
+        request: Request<CopyRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<WriteStep> {
+        let CopyRequest {
+            source,
+            destination,
+            options,
+        } = request.input;
+        let (instance, source, destination) = self.transfer_pair(&source, &destination, "copy")?;
+        if !instance.backend.config.repo_type.is_bucket() {
+            // Run once: a replay under `IfDestExists::Fail` would answer
+            // `AlreadyExists` to the commit the first run landed.
+            let backend = instance.backend.clone();
+            return self
+                .run_once(&instance, async move {
+                    backend
+                        .repo_copy(source, destination, options, cancel)
+                        .await
+                })
+                .await;
+        }
+        let id = instance.connection_id.clone();
+        // Replayable: every request a bucket copy sends is idempotent, and
+        // its one batch line names content by hash, so a replay lands the
+        // same state.
+        self.connection_set
+            .with_recovery(&id, || {
+                let (instance, source, destination, options, cancel) = (
+                    instance.clone(),
+                    source.clone(),
+                    destination.clone(),
+                    options.clone(),
+                    cancel.clone(),
+                );
+                async move {
+                    instance
+                        .backend
+                        .bucket_copy(source, destination, options, cancel)
+                        .await
+                }
+            })
+            .await
+    }
+
+    async fn rename(
+        &self,
+        request: Request<RenameRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        let RenameRequest {
+            source,
+            destination,
+            options,
+        } = request.input;
+        let (instance, source, destination) =
+            self.transfer_pair(&source, &destination, "rename")?;
+        // Run once, on either root kind: a replay after a bucket's copy
+        // batch or a repository's commit landed would look the source up
+        // again, find it gone or changed, and misreport a rename that is
+        // half done or finished.
+        let backend = instance.backend.clone();
+        self.run_once(&instance, async move {
+            if backend.config.repo_type.is_bucket() {
+                backend
+                    .bucket_rename(source, destination, options, cancel)
+                    .await
+            } else {
+                backend
+                    .repo_rename(source, destination, options, cancel)
+                    .await
+            }
+        })
+        .await
+    }
+
+    async fn watch_directory(
+        &self,
+        request: Request<WatchDirectoryRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<ChangeStream> {
+        let WatchDirectoryRequest { prefix, options } = request.input;
+        let (instance, _) = self.target(&prefix)?;
+        refuse_unwatchable(&instance)?;
+        let stream = self
+            .recover(&prefix, move |instance, target| {
+                let (options, cancel) = (options.clone(), cancel.clone());
+                async move {
+                    instance
+                        .backend
+                        .watch_directory(target, options, cancel)
+                        .await
+                }
+            })
+            .await?;
+        Ok(ChangeStream::from_iter(
+            stream.map(|event| event.and_then(backend_change_to_change)),
+        ))
+    }
+
     async fn probe(
         &self,
         request: Request<LayerConnectionRequest>,
@@ -572,7 +917,8 @@ impl Layer for HfLayer {
         // A probe is transient and side-effect-free: it validates the
         // prospective credentials but never registers the connection or emits
         // connection-change events.
-        let req = request.input.connection;
+        let mut req = request.input.connection;
+        self.product_identity.apply(&mut req.config);
         if req.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -584,14 +930,19 @@ impl Layer for HfLayer {
         }
         let config = HfConnectionConfig::from_request(&req)?;
         let is_anonymous = validate_credentials(&req.credentials)?.is_none();
-        let capabilities = hf_capabilities();
+        let capabilities = capabilities_for(&config, is_anonymous);
         let driver = Arc::new(HfDriver::new(
             config.clone(),
-            build_http_client(crate::endpoint_is_cleartext_loopback(&config.endpoint))?,
+            build_http_client(
+                crate::endpoint_is_cleartext_loopback(&config.endpoint),
+                config.product_token.as_deref(),
+            )?,
             Arc::new(RwLock::new(None)),
         ));
         let now = SystemTime::now();
         let mut view = Connection {
+            access_mode: None,
+            visible: None,
             id: ConnectionId(fresh_id("huggingface")),
             backend_kind: self.descriptor.kind.clone(),
             display_name: req.display_name.clone().unwrap_or_else(|| {
@@ -611,6 +962,7 @@ impl Layer for HfLayer {
             last_probed: None,
             user_metadata: spellings_metadata(&config),
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         let outcome = self
             .connection_set
@@ -719,13 +1071,26 @@ impl Layer for HfLayer {
     ) -> Result<()> {
         let id = self.checked_key_id(&key.input)?;
         self.connection_set.remove_connection(&id).await?;
-        // Single write guard: drop the instance and republish the route
-        // table atomically.
-        let mut state = self.state.write();
-        state
-            .instances
-            .retain(|instance| instance.connection_id != id);
-        state.routes = build_routes(&state.instances);
+        // One write guard unpublishes the instance and the route table that
+        // held it atomically; both drop after the guard is released, so the
+        // backend's teardown (the removal of hf-xet's staging directory, a
+        // filesystem walk) never runs under the route-table lock. The
+        // connection's watches are ended first: dropping the instance ends
+        // them only when nothing else holds a clone of its backend.
+        let unpublished = {
+            let mut state = self.state.write();
+            let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.instances)
+                .into_iter()
+                .partition(|instance| instance.connection_id == id);
+            state.instances = kept;
+            let rebuilt = build_routes(&state.instances);
+            let routes = std::mem::replace(&mut state.routes, rebuilt);
+            (removed, routes)
+        };
+        for instance in &unpublished.0 {
+            instance.backend.close_watches();
+        }
+        drop(unpublished);
         Ok(())
     }
 
@@ -787,6 +1152,24 @@ impl Layer for HfLayer {
     ) -> Result<Connection> {
         let id = self.checked_key_id(&request.input.key)?;
         let patch = request.input.patch;
+        // Fail closed on patch fields this layer cannot store/enforce (the
+        // http layer's rule): silently dropping a requested restriction
+        // (`access_mode: read-only`, `visible: false`) while returning Ok
+        // would let a caller mistake an ignored restriction for an applied
+        // one. Rejected BEFORE any part of the patch applies, so a mixed
+        // patch cannot be half-honored.
+        if patch.access_mode.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the huggingface backend does not support updating 'access_mode'",
+            ));
+        }
+        if patch.visible.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the huggingface backend does not support updating 'visible'",
+            ));
+        }
         self.connection_set.update_attributes(
             &id,
             patch.display_name,
@@ -797,4 +1180,29 @@ impl Layer for HfLayer {
     // `authenticate_connection` deliberately keeps the trait default
     // (`Unsupported`): there is no interactive flow, and the default is the
     // simpler honest spelling of the same answer the driver would give.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn root_info_for_cached_matches_connection_root() {
+        let config =
+            LayerConfig::from([("repo_id".into(), ConfigValue::String("acme/demo".into()))]);
+        let layer = HfLayerFactory::default()
+            .create_backend("assets", &config, None)
+            .await
+            .unwrap();
+        let cx = Extensions::new();
+        let url = address::parse("hf://models/acme/demo/scene.usd").unwrap();
+        let root = layer.root_info_for_cached(&url, &cx).unwrap().unwrap();
+        assert_eq!(root, layer.root_info_for(&url, &cx, None).await.unwrap());
+        assert!(root.connection_id.is_some());
+        assert_eq!(root.owning_target.as_deref(), Some("assets"));
+
+        let miss = address::parse("file:///scene.usd").unwrap();
+        let err = layer.root_info_for_cached(&miss, &cx).unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoRoute);
+    }
 }

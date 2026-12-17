@@ -59,8 +59,8 @@ pub const ALIAS_DERIVED_FROM_METADATA_KEY: &str = "org.omniverse.ovstorage/alias
 /// GCS `generation`, Hugging Face `revision` (a git ref or commit sha naming
 /// one snapshot of the same repository). These name a version of the same
 /// object, so a generated rule answering one is still answering for the
-/// address it spells, and the anonymous scheme fallback (which consults the
-/// same list through [`generated_rule_may_answer`]) still reaches the object a
+/// address it spells, and the cloud-scheme fallbacks (which consult the
+/// same list through [`generated_rule_may_answer`]) still reach the object a
 /// caller pinned. The list decides only whether the address is routed; a
 /// backend that does not read a listed key ignores or refuses it on its own
 /// terms. The spellings the rules are generated from reach the wrapper under
@@ -179,6 +179,23 @@ mod tests {
             "hf://models/acme/demo/config.json?revision=refs%2Fpr%2F1",
         ] {
             assert!(may_answer(ordinary), "must answer: {ordinary}");
+        }
+    }
+
+    /// A Hugging Face Storage Bucket is flat and unversioned: its web
+    /// spelling and its canonical form carry no pin. This list still routes a
+    /// bucket address that names `revision`, because it decides only whether
+    /// an address is routed; refusing the pin a bucket cannot honour is the
+    /// plugin's call, made on its own terms.
+    #[test]
+    fn a_generated_rule_answers_a_bucket_spelling_and_leaves_its_pin_to_the_plugin() {
+        for bucket in [
+            "https://huggingface.co/buckets/acme/demo/",
+            "https://huggingface.co/buckets/acme/demo/weights/model.safetensors",
+            "hf://buckets/acme/demo/weights/model.safetensors",
+            "hf://buckets/acme/demo/weights/model.safetensors?revision=main",
+        ] {
+            assert!(may_answer(bucket), "must answer: {bucket}");
         }
     }
 

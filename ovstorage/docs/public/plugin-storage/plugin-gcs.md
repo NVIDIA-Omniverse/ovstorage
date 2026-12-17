@@ -195,11 +195,12 @@ Impersonation-hop failures carry their own reason tags
 and an empty grant are definitive refusals (they latch and park),
 while the `iamcredentials` 403 — a missing principal-to-service-account
 binding, or IAM propagation lag — parks connection verification
-without latching a promotion veto. A subject-token source the
-platform fails to serve (`CredentialUnavailable`) also parks at
-verify time: it is the same deterministic local misconfiguration an
-unreadable ADC `file_path` parks at resolution time, discovered at
-token time because external-account sources are read per exchange.
+without latching a promotion veto. Verification also rejects a
+`CredentialUnavailable` subject-token failure, such as an unreadable
+file or an endpoint redirect loop. A URL source that still returns 5xx
+or cannot be reached after retries yields `Transient` instead.
+Verification passes in that case: the outage does not refute the
+credential, even though the probe did not obtain a token.
 
 `impersonated_service_account` specifics: `source_credentials` is
 parsed recursively (any accepted type except another impersonation),
@@ -280,9 +281,12 @@ Resolution failures name their cause: malformed or unsupported
 credentials JSON surfaces `ErrorCode::InvalidArgument`, an unreadable
 `file_path` ADC file surfaces `ErrorCode::NotConfigured`, a non-empty
 bundle carrying neither field surfaces `ErrorCode::AuthRequired`, and
-a subject-token source the platform fails to serve surfaces
-`ErrorCode::CredentialUnavailable`. Token-exchange failures surface
-as `ErrorCode::AuthRequired`.
+an unreadable subject-token file, an invalid request header, a redirect
+limit failure, a 4xx response, or a malformed subject-token payload surfaces
+`ErrorCode::CredentialUnavailable` without retry. The plugin retries a
+5xx or transport failure reaching a URL subject-token endpoint and
+returns `ErrorCode::Transient` if the attempts are exhausted.
+Token-exchange failures surface as `ErrorCode::AuthRequired`.
 
 Cross-process token-refresh coalescing through a shared `auth.sqlite`
 substrate is not wired in here; the in-process `Mutex` keeps two
@@ -333,7 +337,17 @@ carries `ObjectInfo.versioned_address =
 gs://<bucket>/<object>?generation=<n>`: the generation is on every
 object resource, so the pin is populated whether or not
 `StatOptions::versioned_address` / `ListOptions::versioned_address` is
-set. Directory kinds carry `None`.
+set. `write`, `write_stream`, `continue_write` and `copy` results carry
+it too, from the generation of the object resource that the insert, the
+resumable session's final chunk or the finished rewrite answers with:
+the result's pin is the address `stat` reports for that generation, and
+no request is added to obtain it. Directory kinds carry `None`, as do a
+write to an object name ending in `/` and `update_metadata` and
+`create_directory` results. `None` on a write or copy result means that
+the result supplies no known pin. It does not establish whether the
+bucket keeps noncurrent generations, and a later `stat` reports the
+generation that is current at that time, which does not establish which
+generation the operation created.
 Mutating ops whose wire format cannot carry a generation pin —
 `write`, `write_stream`, `write_redirect`, `copy(destination)`,
 `rename(both endpoints)`, `update_metadata` — reject any pinned
@@ -347,9 +361,12 @@ historical version.
 The V4 signer implements the GCS variant of AWS-style V4: algorithm
 `GOOG4-RSA-SHA256`, credential service component `storage`,
 request-type token `goog4_request`, host pinned to
-`storage.googleapis.com`, signed headers fixed to `host`. Canonical
+`storage.googleapis.com`, signed headers `host` plus
+`x-goog-if-generation-match` when the read is pinned. Canonical
 URI percent-encoding uses uppercase hex digits. Default expiry is
-5 minutes. Signatures are produced by `RSA-SHA256` over the V4
+5 minutes (an epoch-aligned 5-to-10-minute window when a content cache
+is configured; see [Content cache routing](#content-cache-routing)).
+Signatures are produced by `RSA-SHA256` over the V4
 string-to-sign using the service account's RSA private key, so
 authorized-user, external-account, and impersonated credentials
 **cannot** mint signed URLs.
@@ -366,14 +383,46 @@ V4-sign and instead pull bytes through the JSON download endpoint
 (`alt=media`) under the cached bearer token: whole-object reads
 return `ReadResult::Stream` (chunk-by-chunk, no `to_vec()` copy);
 ranged reads return `ReadResult::Bytes` because the caller already
-requested a bounded slice.
+requested a bounded slice. These inline reads fetch metadata first, then
+select the generation it reports with `alt=media&generation=<N>`, so the
+returned bytes, size, checksums, and version describe that one object
+generation. The media request retains any caller `if_match` as
+`ifGenerationMatch`; a mismatch with the metadata generation returns
+`PreconditionFailed` before media is fetched, and a selected generation that is
+no longer available returns an error, never an unpinned fallback.
+
+For inline bearer reads, GCS always reports a generation, but metadata that
+omits one (an emulator, say) keeps the plain download: unpinned, or pinned by the address's own
+`?generation=<N>`, with any caller `if_match` passed as `ifGenerationMatch`
+for the origin to enforce. Such a read has no same-generation guarantee: the
+object can be overwritten between the metadata and the media request, and the
+bytes then come from the newer generation.
 
 `ReadOptions.range` is wired into a `Range:` request header on the
-redirect (GCS V4 signs only `host`; `Range` passes through unsigned)
-and onto the `alt=media` GET. `ReadOptions.if_match` is an etag-only
-precondition; generation selection belongs in the address as
-`?generation=<N>`. When the wire cannot apply the etag directly, the
-host compares the returned `ObjectInfo.etag` after the read.
+redirect (`Range` passes through unsigned) and onto the `alt=media` GET.
+`ReadOptions.if_match` is an etag-only precondition; GCS uses the generation
+as the etag. Generation selection belongs in the address as
+`?generation=<N>`. An address generation that disagrees with `if_match` is
+refused locally with `PreconditionFailed` and
+`ErrorContext::Identity { new_etag }` carrying the address generation.
+
+Signed and anonymous XML download redirects carry `if_match` as the
+`x-goog-if-generation-match` request header, signed on the service-account
+path. GCS evaluates this precondition and answers a mismatch with HTTP 412,
+which the follower maps to `PreconditionFailed` on the initial response with
+`ErrorContext::Identity { new_etag }`, using `None` when the response has no
+ETag. HTTP 404 stays `NotFound`. The follower also compares the response's
+`x-goog-generation` with the pin, using the producer's `Strong` validator
+declaration, and returns `PreconditionFailed` with identity context carrying
+the observed generation on a mismatch before exposing any body bytes. A 412
+or validator change detected while resuming after bytes have been delivered
+reports `ObjectModified`.
+
+The REST gateway follows these pinned redirects server-side and streams the
+bytes, preserving the required header and the follower's validator check.
+Unpinned redirects can be returned as HTTP 307. A gateway graph without a
+redirect follower refuses a header-pinned read with `Unsupported` because a
+`Location` alone cannot carry the precondition or satisfy the signed request.
 
 The signed URL respects the connection's `endpoint` override: when
 set, both the URL host and the V4 `host:` canonical header resolve to
@@ -390,8 +439,8 @@ and one over a whole bucket are the same shape on the wire.
 
 | Mode | Declares | What the party executing the redirect holds |
 |---|---|---|
-| Anonymous read (public bucket) | `none` | The unsigned public download URL, plus the `generation` / `ifGenerationMatch` pins the caller asked for. No credential rides on it. |
-| Service-account read | `request` | A `GOOG4-RSA-SHA256` signature over this bucket, this object, `GET` and the pinned query, valid for the 5-minute default expiry. `Range` is supplied by the follower and is not signed (GCS V4 here signs only `host`), so the signature binds the object and the window, not the slice. |
+| Anonymous read (public bucket) | `none` | The unsigned public download URL with any address `generation` selector, plus the `x-goog-if-generation-match` header when the caller supplies `if_match`. No credential rides on it. |
+| Service-account read | `request` | A `GOOG4-RSA-SHA256` signature over this bucket, this object, `GET`, the query, and the `x-goog-if-generation-match` header when pinned, valid for the 5-minute default expiry (5 to 10 minutes with a content cache configured). `Range` is supplied by the follower and is not signed (GCS V4 signs `host` and any `x-goog-if-generation-match` header), so the signature binds the object and the window, not the slice. |
 | Keyless read (authorized-user, external-account, impersonated) | — | Nothing. These credentials hold no RSA key to V4-sign with, and the plugin does not fall back to a broader credential: it pulls the bytes itself and answers `ReadResult::Stream` (whole object) or `ReadResult::Bytes` (range). |
 | `write_redirect` (every credential mode) | `request` | The resumable session URL GCS returned in `Location`. The session names one object and accepts uploads to that session alone; the redirect's own request carries only `content-type`, never the connection's bearer, which is spent on the plugin's `uploadType=resumable` POST and not passed on. The declared expiry on that scope is seven days. |
 
@@ -408,7 +457,7 @@ is finished or expires.
 
 | Layer method | GCS API |
 |---|---|
-| `add_connection` | Validates the connection config, builds the `reqwest` client, and constructs the `Authenticator` from the `SecretBundle`. Bearer-token acquisition is deferred to the first data-path call. Capabilities are returned through `RootInfo`. |
+| `add_connection` | Validates the connection config, then refuses a runtime add with `RouteConflict` — nothing registered, no credential used — when the bucket root it would publish is already served by one of this layer's own live or in-flight connections, the same code `nucleus` and `http` answer for a duplicate root. A bucket the anonymous fallback has been serving is not an incumbent, so adding its first real connection is not a conflict (see [Anonymous fallback](#anonymous-fallback)). Otherwise it builds the `reqwest` client and constructs the `Authenticator` from the `SecretBundle`. Bearer-token acquisition is deferred to the first data-path call. Capabilities are returned through `RootInfo`. The build-time seed path does not take the conflict check. |
 | `stat` | `GET /b/{bucket}/o/{name}` (or `?generation=N` for a version-pinned target). Parses `etag`, `generation`, `metageneration`, `size`, `updated`, `crc32c`, `md5Hash`, `storageClass`, `contentType`, `contentEncoding`, `metadata`. Populates `versioned_address` from `generation`, flag or not; directory kinds carry `None`. |
 | `read` | V4-signed presigned GET (service-account creds) or `alt=media` JSON-API streaming GET (authorized-user, external-account, and impersonated creds). |
 | `write` (Body::Bytes) | Single-shot upload through the JSON API (preconditions inline). |
@@ -425,6 +474,12 @@ is finished or expires.
 | `update_metadata` | `PATCH /b/{bucket}/o/{name}` with `metadata` map (set → string values, remove → JSON `null`). `if_match` (etag) → `ifGenerationMatch`. **Native** patch — does not rewrite the object's bytes. |
 | `check_access` | `GET /b/{bucket}/iam/testPermissions?permissions=…` for the requested ops (the method is named `testIamPermissions`, but its URL path segment is `iam/testPermissions`). |
 | `watch_directory` | Pub/Sub `:pull` against `pubsub_subscription`; one coalesced consumer per connection, ack after fan-out. |
+
+### Requesting checksums
+
+A stat or list naming `CHECKSUMS`, including `InfoFields::all()`, requires access to the digests for the selected generation. GCS withholds hashes for objects encrypted with a customer-supplied key. The plugin returns `Unsupported` if those hashes are missing. The CLI's `--full-metadata` and MCP or REST's `full_metadata=true` omit `CHECKSUMS`, so those requests can return the object's other metadata.
+
+For objects encrypted with a Cloud KMS key, a listing that requests checksums fetches missing hashes with a metadata GET pinned to the listed generation as the consumer pulls that file. A bounded collector can pull one extra entry to decide whether the listing is truncated.
 
 ### Metadata keys
 
@@ -450,7 +505,115 @@ calls cannot have its new bytes stamped with the old metadata. ACLs,
 holds and retention are outside an empty body's copy and stay out of an
 annotated one as well.
 
+### Content cache routing
+
+JSON API GET and HEAD metadata calls route through the content cache with
+`Cache-Control: no-cache, no-store`, bearer and all; an `alt=media` GET routes
+as payload data. The cache key leaves out `Authorization`, so a
+bearer-authorized `alt=media` GET — the inline read of an authorized-user,
+external-account, or impersonated credential — could never be stored for reuse.
+It goes direct to the origin on the plugin's direct client instead, so the
+bearer never crosses the proxy hop for it (see the cache isolation rule in
+[Configuration](../configuration.md#content-cache-usd-content-cache)). A
+service-account `read` first produces its V4-signed HTTPS URL without the
+cache, and the `redirect_follower` routes that completed signature at transmit
+time; its grant is in the URL, so it stays on the cache route. Upload, delete, rewrite,
+patch, and resumable-session calls stay direct. Identity-provider subject-token
+fetches, OAuth and STS exchanges, IAM service-account impersonation, and
+Pub/Sub pull and acknowledgement calls also stay direct. So do two requests
+that look like storage reads but ask the origin what it makes of this
+credential: the connection verify probe (`objects.list` with `maxResults=1`)
+and `check_access` (`testIamPermissions`) are always sent direct, even with a
+cache configured, because only the origin can answer them. A cache that is down would fail them
+`Transient`, which the lenient verify reads as "not refuted" and would report
+`Authenticated` with no origin ever having seen the bearer; a cache that
+misbehaves — keying on the URL without the `Authorization` header, as nginx
+does — would hand one principal's verdict to another. Against an `https://`
+cache the cache-routed client negotiates `h2` or `http/1.1` by ALPN and stays
+on HTTP/1.1 for a plain `http://` cache URL.
+
+A plain-`http://` `endpoint` (an emulator, say) never uses the cache: every
+request to it goes direct, because no cache can tell a cleartext origin from a
+rewritten `https://` one (see
+[Content cache](../configuration.md#content-cache-usd-content-cache)).
+
+A cache-routed response whose `X-Cache-Status` (or `X-Cache`) is `HIT`,
+`STALE`, `UPDATING`, or an unrecognised value replays a body the origin
+produced for some earlier request, keyed without the bearer, so it is counted
+as promotion evidence in neither direction — a hit must not promote (promotion
+is permanent here, since `refresh` is `Unsupported`), and a replayed `401` is
+not the origin refusing this bearer. `MISS`, `BYPASS`, `EXPIRED`,
+`REVALIDATED`, and a response with no cache-status header are judged as origin
+verdicts, unless the response carries an `Age` header: any `Age` value marks it
+cache-served whatever its status (see the `Age` rule under
+[Content cache](../configuration.md#content-cache-usd-content-cache)).
+Connections behind a cache therefore promote on fetched answers and on
+direct requests: writes, the keyless `alt=media` reads, and the two probes
+above. This is the same lean as Azure and differs from S3, which still counts a
+replayed `400`, `401`, or `403` as a refusal. Metadata hops carry
+`Cache-Control: no-cache, no-store` and are `BYPASS` at the reference proxy,
+so the rule never fires on them there. Only a cache that ignores
+`Cache-Control` can `HIT` on a body some earlier reader fetched, and that
+replay is exactly what the rule withholds evidence for.
+Every cache-routed hop emits the `gcs: content-cache response` debug event
+with `content_cache.status`, `content_cache.via`, `content_cache.age`,
+`http.method`, `http.version`, and the redacted origin `url` (never the signed
+query).
+
+With the cache configured, the service-account V4 signature uses an
+epoch-aligned window: `X-Goog-Date` is the start of the current 300 s epoch and
+`X-Goog-Expires` is 600 s, so readers of one object with the same precondition
+within an epoch mint the identical URL. usd-content-cache keeps the V4 signature in its key, so a
+cache that stores these reads needs that to serve a repeat. The
+`x-goog-if-generation-match` precondition header is on the layer's inert-header
+allowlist, so pinned signed and anonymous redirects stay delegable and take
+the cache route; the epoch-aligned signed URL still applies. Under its default
+policy the cache stores none of these reads: it stores only a `GET` carrying
+`If-Match`, which signed and anonymous GCS redirects do not send. The read pin
+travels as `x-goog-if-generation-match`, while an address generation selector
+stays in the query. Both pinned and unpinned reads are therefore fetched fresh
+through the cache. Caching pinned GCS reads is being designed.
+
+Inline bearer reads select the generation returned by their uncached metadata
+request, so an overwrite selects the new generation's media. Their media is
+never cached: the bearer authorizes it, and the cache key leaves the bearer
+out. This applies to whole streams and ranges, with or without a
+caller-supplied generation selector.
+
 ## Streaming guarantees
+
+Whole-object bearer downloads longer than one part can use parallel ranged
+GETs. Each part repeats the initial media GET, including its `generation`
+selector, which the plugin takes from the object's metadata. A generation
+names immutable bytes, so every part must report the same
+`x-goog-generation` (or the same ETag, from an emulator that omits that
+header) and sends no `If-Match`. The JSON API's media ETag also
+changes with the metageneration, so a metadata update during the read does
+not fail it. A part answered with HTTP 404 or 412 ends the read with
+`ObjectModified`, because the generation was replaced or deleted. Only when
+neither the metadata nor the address names a generation (some emulators)
+does each part send the media ETag, exactly as the response spelled it, as
+`If-Match`.
+
+The initial GET and its parts follow redirects by the same rule as every
+other request: a hop to another origin carries neither the bearer nor any
+`x-goog-*` header, a hop back to the origin the GET started on carries them
+again, and no hop carries a `Referer`. A Google-managed media endpoint can accept a
+refreshed bearer when the settled URL selects the same object generation and
+each part reports that generation for the requested byte range. On custom
+endpoints and reads without those guards, a changed bearer during discovery
+keeps the read on the original stream. After the probe succeeds, it ends the
+read with `Transient`, so a retried read starts under the new bearer. The
+media responses' CORS `Vary` selectors (`X-Goog-Allowed-Resources`,
+`Origin`, `X-Origin`) do not stop a read from splitting, because the plugin
+never sends those headers.
+
+The parallel reader checks the assembled bytes against the initial media
+response's `x-goog-hash` CRC32C digest, falling back to its MD5 digest.
+If neither digest is usable, the reader uses a valid `Content-MD5` header
+from that response. A mismatch yields `ContentChecksumMismatch` at
+the end of the stream. See [Parallel ranged reads](../configuration.md#parallel-ranged-reads)
+for the part size, concurrency limit, and validator requirements.
 
 `write` with `Body::Bytes` (zero-byte payloads included) PUTs through
 the JSON API in one round-trip, skipping the resumable-session
@@ -473,7 +636,7 @@ copy-plus-delete with rollback, so `supports_server_side_rename` and
 (with `version_list_order = Some(Newest)`),
 `supports_native_metadata_patch`, `supports_access_check`,
 `supports_watch_directory` (only when `pubsub_subscription` is
-configured; `watch_directory_resumable = false`, advertised kinds:
+configured; advertised kinds:
 created / deleted / metadata-changed,
 `watch_directory_max_lag = 30s`).
 
@@ -490,9 +653,11 @@ would require an extra IAM `testIamPermissions` call beyond
 - `if_match` (read / delete / update_metadata), `if_source` (copy /
   rename), and `IfDestExists::MatchEtag` (write / copy / rename)
   accept an opaque etag string. GCS uses the object generation
-  number as the etag, mapped onto `ifGenerationMatch` /
-  `ifSourceGenerationMatch` on the wire. `IfDestExists::Fail` maps
-  to `ifGenerationMatch=0`.
+  number as the etag. Signed and anonymous reads carry the pin as
+  `x-goog-if-generation-match`, not `If-Match`; the service-account path signs
+  that header. Inline bearer reads, writes, deletes, and metadata updates use
+  `ifGenerationMatch` on the JSON API; copy / rename source preconditions use
+  `ifSourceGenerationMatch`. `IfDestExists::Fail` maps to `ifGenerationMatch=0`.
 - A present numeric generation is declared `Strong` in object metadata.
 - Background OAuth refresh runs at ~90% of the access token's TTL with a
   30s retry floor on failure. The refresh task holds a weak reference to
@@ -541,9 +706,9 @@ competing-consumer transport: each message is delivered to one puller).
 The coalescer is principal-blind: it keys solely on the Pub/Sub
 subscription resource, never on the caller.
 
-A `since` request coalesces like any other watch: the stream is prefixed
-with one `Lapsed` (GCS keeps no resume history) and then delivers live
-events off the shared consumer — no dedicated puller.
+Every watch coalesces onto the shared consumer and starts from "now": GCS
+keeps no resume history, so a reconnect the plugin performs itself is
+reported as `Lapsed` and the caller relists.
 
 **Operational rule — one notification resource per consumer.**
 Coalescing is in-process, per connection: each `GcsBackend` owns its own

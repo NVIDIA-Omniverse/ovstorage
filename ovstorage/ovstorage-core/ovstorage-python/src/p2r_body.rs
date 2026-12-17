@@ -23,9 +23,7 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::ovs::{Body, BodyStream, CancellationToken, Error as OvError, ErrorCode};
-use crate::p2r_adapter::{
-    PY_BRIDGE_CHANNEL_CAPACITY, decrement_bridge_task_count, increment_bridge_task_count,
-};
+use crate::p2r_adapter::{PY_BRIDGE_CHANNEL_CAPACITY, counted_bridge_blocking};
 
 type BodyInputReceiver = mpsc::Receiver<Vec<u8>>;
 
@@ -37,21 +35,6 @@ type BodyInputReceiver = mpsc::Receiver<Vec<u8>>;
 // scheduling turn for normal workloads.
 const PRODUCER_SEND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const LOCAL_FILE_CHUNK_SIZE: usize = 64 * 1024;
-
-struct BodyBridgeTaskGuard;
-
-impl BodyBridgeTaskGuard {
-    fn new() -> Self {
-        increment_bridge_task_count();
-        Self
-    }
-}
-
-impl Drop for BodyBridgeTaskGuard {
-    fn drop(&mut self) {
-        decrement_bridge_task_count();
-    }
-}
 
 struct ProducerControl {
     cancel: CancellationToken,
@@ -248,22 +231,21 @@ fn streaming_body_to_python(
     let task_cancel = producer_cancel.clone();
     let task_state = state.clone();
     // Count before scheduling so the queued spawn-blocking window is visible.
-    // If an immediately-aborted task never starts, dropping its captured guard
-    // still retires the count exactly once.
-    let task_guard = BodyBridgeTaskGuard::new();
-    let handle = crate::pyo3_tokio::get_runtime().spawn_blocking(move || {
-        let _task_guard = task_guard;
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            produce(&tx, &task_cancel, &task_state);
+    // An immediately-aborted task that never starts still retires the count
+    // exactly once, after its captures drop.
+    let handle =
+        crate::pyo3_tokio::get_runtime().spawn_blocking(counted_bridge_blocking(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                produce(&tx, &task_cancel, &task_state);
+            }));
+            if outcome.is_err() {
+                task_state.fail(OvError::new(
+                    ErrorCode::Internal,
+                    "write_stream body producer panicked",
+                ));
+            }
+            drop(tx);
         }));
-        if outcome.is_err() {
-            task_state.fail(OvError::new(
-                ErrorCode::Internal,
-                "write_stream body producer panicked",
-            ));
-        }
-        drop(tx);
-    });
     Py::new(
         py,
         AsyncBodyInput {
@@ -582,15 +564,6 @@ mod tests {
         let cancel = super::CancellationToken::new();
         cancel.cancel();
         assert!(!super::send_while_active(&tx, &cancel, vec![2]));
-    }
-
-    #[test]
-    fn task_guard_accounts_exactly_once() {
-        let before = crate::p2r_adapter::bridge_task_count();
-        let guard = super::BodyBridgeTaskGuard::new();
-        assert_eq!(crate::p2r_adapter::bridge_task_count(), before + 1);
-        drop(guard);
-        assert_eq!(crate::p2r_adapter::bridge_task_count(), before);
     }
 
     #[test]

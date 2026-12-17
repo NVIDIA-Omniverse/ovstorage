@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ovstorage-test-log"
+version.workspace = true
+edition = "2024"
+description = "Test-only capture of tracing events, correct under the parallel test harness."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ctor = "0.4.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+    "registry",
+    "std",
+] }
+
+[lints]
+workspace = true

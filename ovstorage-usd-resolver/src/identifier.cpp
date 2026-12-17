@@ -123,6 +123,43 @@ bool isDiagnosticTokenTerminator(char value)
         || value == '`';
 }
 
+// Userinfo may legally contain quotes and ; , | & = ? #, so no field boundary
+// can end it. Fail closed: after each "://", the authority runs to the first
+// '/' or whitespace, and everything through its last '@' is removed. A later
+// field with an '@' in the same span is over-redacted by design. If that text
+// holds a '?' or '#', it may be a query or fragment that the token scan would
+// no longer see, so everything up to the next whitespace is redacted instead.
+std::string stripDiagnosticUserInfo(std::string_view message)
+{
+    constexpr std::string_view kWhitespace = " \t\n\r\f\v";
+    std::string result;
+    result.reserve(message.size());
+    std::size_t keepFrom = 0;
+    for (auto marker = message.find("://"); marker != std::string_view::npos;
+         marker = message.find("://", std::max(marker + 3, keepFrom)))
+    {
+        const auto start = marker + 3;
+        const auto end = message.find_first_of("/ \t\n\r\f\v", start);
+        const auto at = message.substr(start, end - start).rfind('@');
+        if (at == std::string_view::npos)
+        {
+            continue;
+        }
+        result.append(message.substr(keepFrom, start - keepFrom));
+        if (message.substr(start, at).find_first_of("?#") == std::string_view::npos)
+        {
+            keepFrom = start + at + 1;
+        }
+        else
+        {
+            result.append(kRedacted);
+            keepFrom = std::min(message.find_first_of(kWhitespace, start), message.size());
+        }
+    }
+    result.append(message.substr(keepFrom));
+    return result;
+}
+
 std::string normalizeDotSegments(std::string_view path)
 {
     const bool absolute = startsWith(path, "/");
@@ -176,6 +213,130 @@ std::string normalizeDotSegments(std::string_view path)
     {
         return "/";
     }
+    return result;
+}
+
+bool isUrlShaped(std::string_view identifier)
+{
+    return hasUriScheme(identifier)
+        && startsWith(identifier.substr(identifier.find(':') + 1), "//");
+}
+
+// `<scheme>:/<path>`: a hierarchical URI with an absolute path and no
+// authority (RFC 3986 section 3, path-absolute), such as `file:/x`.
+bool isPathAbsoluteWithoutAuthority(std::string_view identifier)
+{
+    if (!hasUriScheme(identifier))
+    {
+        return false;
+    }
+    const auto rest = identifier.substr(identifier.find(':') + 1);
+    return startsWith(rest, "/") && !startsWith(rest, "//");
+}
+
+struct UriComponents
+{
+    std::string_view scheme;
+    std::string_view authority;
+    std::string_view path;
+    // Include delimiters to distinguish absent and explicitly empty values.
+    std::string_view query;
+    std::string_view fragment;
+    bool hasAuthority = false;
+};
+
+UriComponents parseUriComponents(std::string_view identifier)
+{
+    UriComponents result;
+    if (hasUriScheme(identifier))
+    {
+        const auto colon = identifier.find(':');
+        result.scheme = identifier.substr(0, colon);
+        identifier.remove_prefix(colon + 1);
+    }
+    const auto fragment = identifier.find('#');
+    if (fragment != std::string_view::npos)
+    {
+        result.fragment = identifier.substr(fragment);
+        identifier = identifier.substr(0, fragment);
+    }
+    const auto query = identifier.find('?');
+    if (query != std::string_view::npos)
+    {
+        result.query = identifier.substr(query);
+        identifier = identifier.substr(0, query);
+    }
+    if (startsWith(identifier, "//"))
+    {
+        result.hasAuthority = true;
+        identifier.remove_prefix(2);
+        const auto slash = identifier.find('/');
+        result.authority = identifier.substr(0, slash);
+        identifier = slash == std::string_view::npos
+            ? std::string_view{} : identifier.substr(slash);
+    }
+    result.path = identifier;
+    return result;
+}
+
+// RFC 3986 section 5.2 for a URL-shaped or path-absolute base and a
+// scheme-less reference. A base without an authority keeps that form unless
+// the reference supplies one.
+std::string resolveHierarchicalReference(std::string_view base, std::string_view reference)
+{
+    const auto anchor = parseUriComponents(base);
+    const auto relative = parseUriComponents(reference);
+    const auto authority = relative.hasAuthority ? relative.authority : anchor.authority;
+    std::string path;
+    std::string_view query = relative.query;
+    if (relative.hasAuthority)
+    {
+        path = relative.path;
+    }
+    else if (relative.path.empty())
+    {
+        path = anchor.path;
+        if (query.empty())
+        {
+            query = anchor.query;
+        }
+    }
+    else if (startsWith(relative.path, "/"))
+    {
+        path = relative.path;
+    }
+    else
+    {
+        // An authority with an empty path still supplies the root directory.
+        const auto slash = anchor.path.rfind('/');
+        path = slash == std::string_view::npos
+            ? "/" : std::string(anchor.path.substr(0, slash + 1));
+        path.append(relative.path);
+    }
+
+    if (relative.hasAuthority || !relative.path.empty())
+    {
+        // Removing a final dot segment leaves a directory's trailing slash.
+        const auto slash = path.rfind('/');
+        const auto last = std::string_view(path).substr(
+            slash == std::string::npos ? 0 : slash + 1);
+        if (last == "." || last == "..")
+        {
+            path.push_back('/');
+        }
+        path = normalizeDotSegments(path);
+    }
+
+    std::string result(anchor.scheme);
+    result.push_back(':');
+    if (anchor.hasAuthority || relative.hasAuthority)
+    {
+        result.append("//");
+        result.append(authority);
+    }
+    result.append(path);
+    result.append(query);
+    result.append(relative.fragment);
     return result;
 }
 
@@ -297,14 +458,28 @@ std::string normalizeIdentifierWithoutSdfArgs(std::string_view identifier)
 
 std::string joinPackageInnerIdentifier(std::string_view innerIdentifier, std::string_view assetPath)
 {
+    if (assetPath.empty())
+    {
+        return {};
+    }
     const auto package = parsePackageIdentifier(innerIdentifier);
     if (package.isPackage && package.valid)
     {
+        const auto innerPath = joinPackageInnerIdentifier(package.innerPath, assetPath);
+        if (innerPath.empty())
+        {
+            return {};
+        }
         std::string result = normalizeIdentifierWithoutSdfArgs(package.outerAsset);
         result.push_back('[');
-        result.append(joinPackageInnerIdentifier(package.innerPath, assetPath));
+        result.append(innerPath);
         result.push_back(']');
         return result;
+    }
+
+    if (startsWith(assetPath, "/"))
+    {
+        return normalizeDotSegments(assetPath).substr(1);
     }
 
     const auto innerSlash = innerIdentifier.rfind('/');
@@ -526,39 +701,87 @@ std::string redactIdentifierForDiagnostics(std::string_view identifier)
     return result;
 }
 
-std::string redactDiagnosticMessage(std::string_view message)
+std::string redactDiagnosticMessage(std::string_view rawMessage)
 {
+    // Strip userinfo first: query and fragment redaction below can hide its '@'.
+    const std::string withoutUserInfo = stripDiagnosticUserInfo(rawMessage);
+    const std::string_view message(withoutUserInfo);
     std::string result;
     result.reserve(message.size());
 
     std::size_t position = 0;
+    std::size_t requestStart = std::string_view::npos;
+    // A single quote is also legal request data. Only close a quoted field
+    // at its boundary, so /O'Brien stays intact and the next field is scanned.
+    const auto endsToken = [&](std::size_t index, bool splitAdjacentFields) {
+        const char ch = message[index];
+        if (ch != '\'' || requestStart == std::string_view::npos)
+        {
+            return isDiagnosticTokenTerminator(ch);
+        }
+        const bool quoted = requestStart > 0 && message[requestStart - 1] == '\'';
+        const auto next = index + 1;
+        if (splitAdjacentFields && quoted && next < message.size() && message[next] == ';')
+        {
+            // Stop scanning the current value so an adjacent URL gets its
+            // own redaction. The outer scan keeps requestStart: the same
+            // assignment can be path data before a signed query.
+            const auto name = next + 1;
+            auto end = name;
+            while (end < message.size() && (isSchemeChar(message[end]) || message[end] == '_'))
+            {
+                ++end;
+            }
+            const auto assignment = message.substr(end, 2);
+            return end > name && (assignment == "='" || assignment == "=\"" || assignment == "=`");
+        }
+        return quoted && (next == message.size() || isDiagnosticTokenTerminator(message[next])
+            || message[next] == ',' || message[next] == '=');
+    };
     while (position < message.size())
     {
-        if (!isSchemeFirstChar(message[position]))
+        const char ch = message[position];
+        if (endsToken(position, /*splitAdjacentFields=*/false))
         {
+            requestStart = std::string_view::npos;
             result.push_back(message[position++]);
             continue;
         }
 
-        std::size_t schemeEnd = position + 1;
-        while (schemeEnd < message.size() && isSchemeChar(message[schemeEnd]))
+        if (ch == '/' && (position == 0 || isDiagnosticTokenTerminator(message[position - 1])
+                || message[position - 1] == '='))
         {
-            ++schemeEnd;
+            // A target may also be the value of a log field: request=/path.
+            requestStart = position;
         }
-        if (schemeEnd >= message.size() || message[schemeEnd] != ':')
+        const bool inRequest = requestStart != std::string_view::npos;
+        const bool requestSuffix = inRequest && (ch == '?' || ch == '#');
+        std::size_t tokenEnd = position + 1;
+        if (!requestSuffix)
         {
-            result.push_back(message[position++]);
-            continue;
+            if (!isSchemeFirstChar(ch))
+            {
+                result.push_back(message[position++]);
+                continue;
+            }
+            while (tokenEnd < message.size() && isSchemeChar(message[tokenEnd]))
+            {
+                ++tokenEnd;
+            }
+            if (tokenEnd >= message.size() || message[tokenEnd] != ':')
+            {
+                result.push_back(message[position++]);
+                continue;
+            }
+            ++tokenEnd;
         }
 
-        std::size_t tokenEnd = schemeEnd + 1;
-        while (tokenEnd < message.size()
-            && !isDiagnosticTokenTerminator(message[tokenEnd]))
+        while (tokenEnd < message.size() && !endsToken(tokenEnd, /*splitAdjacentFields=*/true))
         {
             ++tokenEnd;
         }
-        result.append(redactIdentifierForDiagnostics(
-            message.substr(position, tokenEnd - position)));
+        const auto token = message.substr(position, tokenEnd - position);
+        result.append(requestSuffix ? redactIdentifierToken(token) : redactIdentifierForDiagnostics(token));
         position = tokenEnd;
     }
     return result;
@@ -571,34 +794,63 @@ std::string joinIdentifier(std::string_view baseIdentifier, std::string_view ass
         return normalizeIdentifier(baseIdentifier);
     }
 
-    if (hasUriScheme(assetPath) || startsWith(assetPath, "/"))
+    const auto referenceSdf = splitSdfFormatArgs(assetPath);
+    assetPath = referenceSdf.assetPath;
+    if (hasUriScheme(assetPath))
     {
-        return normalizeIdentifier(assetPath);
+        return normalizeIdentifier(assetPath) + referenceSdf.suffix;
     }
 
     const auto baseSdf = splitSdfFormatArgs(baseIdentifier);
     const auto basePackage = parsePackageIdentifier(baseSdf.assetPath);
     if (basePackage.isPackage && basePackage.valid)
     {
+        if (startsWith(assetPath, "//") || startsWith(assetPath, "?") || startsWith(assetPath, "#"))
+        {
+            return normalizeIdentifier(assetPath) + referenceSdf.suffix;
+        }
+        const auto innerPath = joinPackageInnerIdentifier(basePackage.innerPath, assetPath);
+        // A reference must name a member after joining, even in nested packages.
+        // Keep root-only and arguments-only references unanchored instead of
+        // constructing an invalid empty-inner package identifier.
+        if (innerPath.empty())
+        {
+            return normalizeIdentifier(assetPath) + referenceSdf.suffix;
+        }
         std::string result = normalizeIdentifier(basePackage.outerAsset);
         result.push_back('[');
-        result.append(joinPackageInnerIdentifier(basePackage.innerPath, assetPath));
+        result.append(innerPath);
         result.push_back(']');
+        result.append(referenceSdf.suffix);
         return result;
     }
 
-    const std::string baseForJoin = baseSdf.assetPath;
-
-    const auto schemeEnd = baseForJoin.find("://");
-    const auto lastSlash = baseForJoin.rfind('/');
-    if (schemeEnd == std::string::npos || lastSlash == std::string::npos || lastSlash < schemeEnd + 3)
+    // A path-absolute base (`file:/x`) has no authority for a network-path
+    // reference (`//host/x`) to replace, so that reference is only normalized.
+    if (isUrlShaped(baseSdf.assetPath) ||
+        (isPathAbsoluteWithoutAuthority(baseSdf.assetPath) && !startsWith(assetPath, "//")))
     {
-        return normalizeIdentifier(assetPath);
+        // Give authority-relative references a scheme while parsing so IPv6
+        // host brackets are distinguished from package brackets.
+        const std::string prefix = startsWith(assetPath, "//")
+            ? baseSdf.assetPath.substr(0, baseSdf.assetPath.find(':') + 1) : "";
+        const auto referencePackage = parsePackageIdentifier(prefix + std::string(assetPath));
+        if (referencePackage.isPackage && referencePackage.valid)
+        {
+            // Only the outer asset is a URI reference. Package-member bytes,
+            // including dot segments, belong to OpenUSD's package machinery.
+            std::string result = resolveHierarchicalReference(baseSdf.assetPath,
+                std::string_view(referencePackage.outerAsset).substr(prefix.size()));
+            result.push_back('[');
+            result.append(referencePackage.innerPath);
+            result.push_back(']');
+            return normalizeIdentifier(result) + referenceSdf.suffix;
+        }
+        return normalizeIdentifier(resolveHierarchicalReference(baseSdf.assetPath, assetPath))
+            + referenceSdf.suffix;
     }
 
-    std::string joined = baseForJoin.substr(0, lastSlash + 1);
-    joined.append(assetPath);
-    return normalizeIdentifier(joined);
+    return normalizeIdentifier(assetPath) + referenceSdf.suffix;
 }
 
 std::string identifierExtension(std::string_view identifier)

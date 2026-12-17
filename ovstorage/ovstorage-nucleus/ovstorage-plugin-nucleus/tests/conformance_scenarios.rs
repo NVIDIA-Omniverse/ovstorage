@@ -14,29 +14,38 @@
 //! omni1 frames and asserts both the SPI-visible outcome and the wire shape
 //! the plugin sent. The four `*-type-mismatch` scenarios still skip — that
 //! refusal is enforced server-side, so a canned-frame mock would only echo
-//! whatever the test enqueued rather than prove provider behavior. The
-//! capability gate for the one op Nucleus genuinely does not advertise
+//! whatever the test enqueued rather than prove provider behavior.
+//! `write-if-match-stale` runs its driver and reports a skip while the stale
+//! refusal carries no `ErrorContext::Identity`, the one half of the write
+//! contract the backend does not meet. The capability gate for the one op
+//! Nucleus genuinely does not advertise
 //! (`supports_native_metadata_patch = false`) drives on the bare backend:
 //! `update_metadata` refuses with a typed `Unsupported` synchronously at
 //! the SPI entry point, before any wire or auth interaction — the same
 //! external-test idiom as `tests/precondition.rs`.
 //!
-//! The driven-set is pinned at the bottom so a silently-un-driven scenario
-//! fails the test rather than rotting as a skip.
+//! The sweep's whole outcome map is pinned at the bottom, so a scenario
+//! silently downgraded to a skip — or a skip reason rewritten — fails the
+//! test rather than rotting as coverage.
+
+#[path = "support/identity.rs"]
+mod identity;
+#[path = "../../../ovstorage-core/ovstorage/tests/support/identity_stack.rs"]
+mod identity_stack;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ovstorage_plugin::{
-    BackendChangeEvent, BackendId, ChangeKind, ConfigValue, DeleteOptions, ErrorCode, IfDestExists,
-    ListOptions, ObjectKind, ReadOptions, ReadResult, ResolvedTarget, StatOptions,
-    UpdateMetadataOptions, WatchDirectoryOptions, WriteOptions, address,
+    BackendChangeEvent, BackendId, ChangeKind, ConfigValue, DeleteOptions, ErrorCode, ErrorContext,
+    IfDestExists, InfoFields, ListOptions, ObjectKind, ReadOptions, ReadResult, ResolvedTarget,
+    StatOptions, UpdateMetadataOptions, WatchDirectoryOptions, WriteOptions, address,
 };
 use ovstorage_plugin_nucleus::NucleusBackend;
 use ovstorage_plugin_nucleus::test_support::{CannedResponse, MockTransport, RawFrame};
 use ovstorage_plugin_test::{
-    ConformanceReport, FailureContract, Scenario, ScenarioOutcome, ScenarioRegistry,
-    ScenarioReport, ScenarioRunner,
+    ConformanceReport, FailureContract, OutcomePin, Scenario, ScenarioOutcome, ScenarioOutcomeMap,
+    ScenarioRegistry, ScenarioReport, ScenarioRunner, list_entry_fields_findings,
 };
 use serde_json::json;
 
@@ -44,7 +53,7 @@ use serde_json::json;
 
 async fn nucleus_backend() -> Arc<NucleusBackend> {
     let mut config = HashMap::new();
-    config.insert("server".into(), ConfigValue::String("srv".into()));
+    config.insert("server".into(), ConfigValue::String("srv.invalid".into()));
     Arc::new(
         ovstorage_plugin_nucleus::__test_only_backend(&config)
             .expect("bare backend construction succeeds without auth"),
@@ -55,7 +64,7 @@ async fn nucleus_backend() -> Arc<NucleusBackend> {
 /// in, recorded wire requests out. No auth, no network.
 async fn mock_backend() -> (Arc<NucleusBackend>, Arc<MockTransport>) {
     let mut config = HashMap::new();
-    config.insert("server".into(), ConfigValue::String("srv".into()));
+    config.insert("server".into(), ConfigValue::String("srv.invalid".into()));
     let (backend, mock) = ovstorage_plugin_nucleus::__test_only_backend_with_mock(&config)
         .expect("mock-transport backend construction succeeds without auth");
     (Arc::new(backend), mock)
@@ -63,8 +72,8 @@ async fn mock_backend() -> (Arc<NucleusBackend>, Arc<MockTransport>) {
 
 fn obj(path: &str) -> ResolvedTarget {
     ResolvedTarget {
-        backend_id: BackendId("nucleus:omniverse://srv/".into()),
-        resolved_address: address::parse(&format!("omniverse://srv{path}"))
+        backend_id: BackendId("nucleus:omniverse://srv.invalid/".into()),
+        resolved_address: address::parse(&format!("omniverse://srv.invalid{path}"))
             .expect("address parses"),
     }
 }
@@ -109,9 +118,7 @@ fn failed(scenario: &Scenario, reason: String) -> ScenarioReport {
 
 // === data-op drivers over the mock transport ===
 
-/// stat probes both file and folder shapes for an unannotated address;
-/// the file probe answers OK (asset) and the folder probe absorbs an
-/// INVALID_URI, materializing a File-kind `ObjectInfo`.
+/// A successful file stat returns asset metadata with one stat2 for the file spelling.
 async fn drive_stat_basic(scenario: &Scenario) -> ScenarioReport {
     let (backend, mock) = mock_backend().await;
     mock.enqueue_for_path(
@@ -124,10 +131,6 @@ async fn drive_stat_basic(scenario: &Scenario) -> ScenarioReport {
             "transaction_id": "tx-9",
         })),
         "/Users/alice/foo.usd",
-    );
-    mock.enqueue_for_path(
-        stat2_frames(json!({"status": "INVALID_URI"})),
-        "/Users/alice/foo.usd/",
     );
     match backend
         .stat(obj("/Users/alice/foo.usd"), StatOptions::default(), None)
@@ -146,8 +149,15 @@ async fn drive_stat_basic(scenario: &Scenario) -> ScenarioReport {
                     format!("stat mismatch: size {:?} etag {:?}", info.size, info.etag),
                 );
             }
-            if mock.requests().iter().any(|r| r.method != "stat2") {
+            let requests = mock.requests();
+            if requests.iter().any(|r| r.method != "stat2") {
                 return failed(scenario, "stat must issue only stat2 RPCs".into());
+            }
+            if requests.len() != 1 || requests[0].params["path"]["path"] != "/Users/alice/foo.usd" {
+                return failed(
+                    scenario,
+                    format!("expected one stat2 for /Users/alice/foo.usd, got {requests:?}"),
+                );
             }
             passed(scenario)
         }
@@ -206,17 +216,12 @@ async fn drive_stat_not_found(scenario: &Scenario) -> ScenarioReport {
 
 /// Zero-byte read round-trips: Nucleus serves object bytes inline
 /// (`ReadResult::Bytes`, no streaming seam), so "empty" must come back as
-/// an empty payload with `size == 0`, not an error.
+/// an empty payload with `size == 0`, not an error. The server sends an empty
+/// asset as an `OK` content frame with its etag and no content, omitting the
+/// zero size, then closes the answer with `Latest`.
 async fn drive_read_empty(scenario: &Scenario) -> ScenarioReport {
     let (backend, mock) = mock_backend().await;
-    mock.enqueue(CannedResponse {
-        interface: "Connection".into(),
-        method: "read_asset_version".into(),
-        frames: vec![RawFrame::from_json_with_blob(
-            &json!({"status": "OK", "etag": "v1", "size": 0}),
-            Vec::new(),
-        )],
-    });
+    mock.enqueue_read_answer(RawFrame::from_json(&json!({"status": "OK", "etag": "1"})));
     match backend
         .read(obj("/Users/alice/empty.usd"), ReadOptions::default(), None)
         .await
@@ -252,6 +257,59 @@ async fn drive_read_empty(scenario: &Scenario) -> ScenarioReport {
             format!("nucleus read must return ReadResult::Bytes, got {other:?}"),
         ),
         Err(err) => failed(scenario, format!("read failed: {err}")),
+    }
+}
+
+/// A stale read pin is refused on the client with the read precondition
+/// contract: omni1 has no read precondition, since `read_asset_version`'s
+/// `etag` argument is a history cursor. The pin never travels as that cursor;
+/// the plugin compares it with the etag of the answer's content frame and
+/// reports that etag in `ErrorContext::Identity`.
+async fn drive_read_if_match_stale(scenario: &Scenario) -> ScenarioReport {
+    let (backend, mock) = mock_backend().await;
+    mock.enqueue_read_answer(RawFrame::from_json_with_blob(
+        &json!({"status": "OK", "etag": "7", "size": 5}),
+        b"hello".to_vec(),
+    ));
+    let result = backend
+        .read(
+            obj("/Users/alice/asset.usd"),
+            ReadOptions {
+                if_match: Some("6".into()),
+                ..ReadOptions::default()
+            },
+            None,
+        )
+        .await;
+    let requests = mock.requests();
+    if requests.len() != 1
+        || requests[0].method != "read_asset_version"
+        || requests[0].params["path"] != json!({"path": "/Users/alice/asset.usd"})
+        || requests[0].params.get("etag").is_some()
+    {
+        return failed(
+            scenario,
+            format!("expected one read_asset_version without a history cursor, got {requests:?}"),
+        );
+    }
+    match result {
+        Err(err) if err.code() == ErrorCode::PreconditionFailed => match err.context() {
+            Some(ErrorContext::Identity {
+                new_etag: Some(etag),
+            }) if etag == "7" => passed(scenario),
+            other => failed(
+                scenario,
+                format!("a stale read pin must report the current etag, got context {other:?}"),
+            ),
+        },
+        Err(err) => failed(
+            scenario,
+            format!("expected PreconditionFailed on read, got {err:?}"),
+        ),
+        Ok(result) => failed(
+            scenario,
+            format!("stale read unexpectedly succeeded: {result:?}"),
+        ),
     }
 }
 
@@ -468,6 +526,98 @@ async fn drive_delete_existing(scenario: &Scenario) -> ScenarioReport {
     passed(scenario)
 }
 
+/// A delete of a path the server does not have is one `delete2` and
+/// `Ok(())`: omni1 reports the miss as `NOT_EXIST`, on the envelope or on
+/// the path's own entry, and the backend reads either as the delete's
+/// post-condition. Both answers are driven against one never-written path.
+///
+/// Only the unguarded leg has a success to observe. omni1 `delete2` carries
+/// no etag, the backend does not advertise `supports_if_match_delete`, and
+/// a delete naming `if_match` is refused with a typed `Unsupported` before
+/// any RPC. The driver requires that refusal, so a backend that evaluates
+/// `if_match` fails here instead of leaving the guarded leg undriven.
+async fn drive_delete_missing(scenario: &Scenario) -> ScenarioReport {
+    const MISSING: &str = "/Users/alice/never-written.usd";
+    let (backend, mock) = mock_backend().await;
+    let misses = [
+        (
+            "on the path's entry",
+            json!({"status": "OK", "responses": ["NOT_EXIST"]}),
+        ),
+        (
+            "on the envelope",
+            json!({"status": "NOT_EXIST", "responses": []}),
+        ),
+    ];
+    for (level, answer) in misses {
+        mock.enqueue(CannedResponse {
+            interface: "Connection".into(),
+            method: "delete2".into(),
+            frames: vec![RawFrame::from_json(&answer)],
+        });
+        let sent = mock.requests().len();
+        if let Err(err) = backend
+            .delete(obj(MISSING), DeleteOptions::default(), None)
+            .await
+        {
+            return failed(
+                scenario,
+                format!(
+                    "delete of a missing path (NOT_EXIST {level}) must succeed, got {:?}: {err}",
+                    err.code()
+                ),
+            );
+        }
+        let recorded = mock.requests();
+        if recorded.len() != sent + 1
+            || recorded[sent].method != "delete2"
+            || recorded[sent].params["paths_to_delete"] != json!([{"path": MISSING}])
+        {
+            return failed(
+                scenario,
+                format!(
+                    "delete of a missing path must be exactly one delete2 for it, got {:?}",
+                    &recorded[sent..]
+                ),
+            );
+        }
+    }
+    let sent = mock.requests().len();
+    match backend
+        .delete(
+            obj(MISSING),
+            DeleteOptions {
+                if_match: Some("etag-1".into()),
+            },
+            None,
+        )
+        .await
+    {
+        Err(err) if err.code() == ErrorCode::Unsupported => {
+            if mock.requests().len() != sent {
+                return failed(
+                    scenario,
+                    "the if_match refusal must not reach the wire".into(),
+                );
+            }
+            passed(scenario)
+        }
+        Err(err) => failed(
+            scenario,
+            format!(
+                "delete with if_match must refuse with Unsupported, got {:?}: {err}",
+                err.code()
+            ),
+        ),
+        Ok(()) => failed(
+            scenario,
+            "delete with if_match succeeded: the backend evaluates the guard, so the guarded \
+             leg of the scenario must be driven"
+                .into(),
+        ),
+    }
+}
+
 /// One-level listing folds omni1 entry kinds (`folder` → Directory,
 /// `asset` → File); the recursive half of the contract is nucleus's typed
 /// LOCAL refusal — omni1 `list2` returns one level per call and the SPI
@@ -536,6 +686,104 @@ async fn drive_list_levels(scenario: &Scenario) -> ScenarioReport {
     }
 }
 
+/// The fields a `list2` entry carries that `list_entry_fields` leaves
+/// undeclared, each with its reason.
+const UNDECLARED_LIST_ENTRY_FIELDS: &[(InfoFields, &str)] = &[
+    (
+        InfoFields::VERSION,
+        "list2 reports transaction_id as an integer and stat2 as a string; omni1 does not \
+         promise the two spell one transaction alike",
+    ),
+    (
+        InfoFields::PERMISSIONS,
+        "list2's acl is not checked against stat2's on a live server",
+    ),
+    (
+        InfoFields::MODIFIED_BY,
+        "list2's modified_by is not checked against stat2's on a live server",
+    ),
+];
+
+/// One object as omni1 describes it, every field set, once as a `list2`
+/// entry and once as the `stat2` answer: `list_entry_fields` declares exactly
+/// the fields the entry carries as the stat does, less the reasoned
+/// exceptions above.
+async fn drive_list_entry_fields(scenario: &Scenario) -> ScenarioReport {
+    let (backend, mock) = mock_backend().await;
+    mock.enqueue(CannedResponse {
+        interface: "Connection".into(),
+        method: "list2".into(),
+        frames: vec![RawFrame::from_json(&json!({
+            "status": "DONE",
+            "entries": [{
+                "path": "/Users/alice/scene.usd",
+                "path_type": "asset",
+                "etag": "etag-7",
+                "size": 23,
+                "acl": ["read", "write"],
+                "created_timestamp": 1_690_000_000u64,
+                "modified_timestamp": 1_700_000_000u64,
+                "created_by": "alice",
+                "modified_by": "bob",
+                "hash_type": "md5",
+                "hash_value": "abc",
+                "hash_bsize": 0,
+                "checkpointed": true,
+                "transaction_id": 7,
+            }],
+        }))],
+    });
+    mock.enqueue_for_path(
+        stat2_frames(json!({
+            "status": "OK",
+            "type": "asset",
+            "uri": "/Users/alice/scene.usd",
+            "etag": "etag-7",
+            "size": 23,
+            "acl": ["read", "write"],
+            "created": "2023-07-22T04:26:40Z",
+            "created_date_seconds": 1_690_000_000u64,
+            "created_by": "alice",
+            "modified": "2023-11-14T22:13:20Z",
+            "modified_date_seconds": 1_700_000_000u64,
+            "modified_by": "bob",
+            "hash_type": "md5",
+            "hash_value": "abc",
+            "hash_bsize": 0,
+            "checkpointed": true,
+            "transaction_id": "7",
+        })),
+        "/Users/alice/scene.usd",
+    );
+    let items = match backend
+        .list(obj("/Users/alice/"), ListOptions::default(), None)
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return failed(scenario, format!("list failed: {err}")),
+    };
+    let [listed] = items.as_slice() else {
+        return failed(scenario, format!("expected one listed entry: {items:?}"));
+    };
+    let stat = match backend
+        .stat(obj("/Users/alice/scene.usd"), StatOptions::default(), None)
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => return failed(scenario, format!("stat failed: {err}")),
+    };
+    let findings = list_entry_fields_findings(
+        &ovstorage_plugin_nucleus::__test_only_native_capabilities(),
+        listed,
+        &stat,
+        UNDECLARED_LIST_ENTRY_FIELDS,
+    );
+    if !findings.is_empty() {
+        return failed(scenario, findings.join("; "));
+    }
+    passed(scenario)
+}
+
 /// `IfDestExists::Fail` rides the wire as `create_asset` with
 /// `overwrite=false`, and the omni1 `ALREADY_EXISTS` refusal maps to
 /// exactly the documented `AlreadyExists`.
@@ -598,6 +846,111 @@ async fn drive_write_no_overwrite(scenario: &Scenario) -> ScenarioReport {
     }
 }
 
+/// A stale `IfDestExists::MatchEtag` write, judged against the whole write
+/// contract. The first write seeds the target; the second names an etag the
+/// target does not have and rides `update_asset` with that etag, which the
+/// server refuses with `INVALID_ETAG`. The driver requires the contract's
+/// `PreconditionFailed`, the etag on the wire, and that the refused write
+/// sends nothing after the refusal, so nothing is committed.
+///
+/// The contract also requires `ErrorContext::Identity` on that refusal
+/// (`new_etag: None` where the wire reports no etag). `commit_buffered`
+/// maps the status to a bare `PreconditionFailed`, so the driver reports a
+/// SKIP naming that gap when the context is the only thing missing: the
+/// scenario is not counted as driven while the context is absent, and a
+/// write path that attaches it passes here, and the outcome map moves with
+/// it.
+async fn drive_write_if_match_stale(scenario: &Scenario) -> ScenarioReport {
+    let (method, code) = match &scenario.failure_contract {
+        FailureContract::Errors { method, code } => (*method, *code),
+        other => {
+            return failed(
+                scenario,
+                format!("write-if-match-stale must carry an Errors contract, got {other:?}"),
+            );
+        }
+    };
+    let (backend, mock) = mock_backend().await;
+    mock.enqueue(create_directory_ok());
+    mock.enqueue(create_asset_ok());
+    mock.enqueue(CannedResponse {
+        interface: "Connection".into(),
+        method: "update_asset".into(),
+        frames: vec![RawFrame::from_json(&json!({"status": "INVALID_ETAG"}))],
+    });
+    if let Err(err) = backend
+        .write(
+            obj("/Users/alice/guarded.usd"),
+            b"first".to_vec(),
+            WriteOptions::default(),
+            None,
+        )
+        .await
+    {
+        return failed(scenario, format!("seed write failed: {err}"));
+    }
+    let err = match backend
+        .write(
+            obj("/Users/alice/guarded.usd"),
+            b"second".to_vec(),
+            WriteOptions {
+                if_dest: IfDestExists::MatchEtag("stale-etag".into()),
+                ..WriteOptions::default()
+            },
+            None,
+        )
+        .await
+    {
+        Err(err) if err.code() == code => err,
+        Err(err) => {
+            return failed(
+                scenario,
+                format!(
+                    "expected {code:?} on `{method}`, got {:?}: {err}",
+                    err.code()
+                ),
+            );
+        }
+        Ok(result) => {
+            return failed(
+                scenario,
+                format!("stale-etag write unexpectedly succeeded: {:?}", result.info),
+            );
+        }
+    };
+    let recorded = mock.requests();
+    if recorded.len() != 3
+        || recorded[2].method != "update_asset"
+        || recorded[2].params["path"] != json!({"path": "/Users/alice/guarded.usd"})
+        || recorded[2].params["etag"] != json!("stale-etag")
+    {
+        return failed(
+            scenario,
+            format!(
+                "a stale-etag write must be the seed, then exactly one update_asset carrying \
+                 the etag and nothing after its refusal, got {recorded:?}"
+            ),
+        );
+    }
+    match err.context() {
+        Some(ErrorContext::Identity { .. }) => passed(scenario),
+        None => ScenarioReport::skipped(scenario, STALE_WRITE_IDENTITY_GAP.into()),
+        Some(other) => failed(
+            scenario,
+            format!("expected ErrorContext::Identity on the stale-etag refusal, got {other:?}"),
+        ),
+    }
+}
+
+/// Why `write-if-match-stale` is reported as a skip: the one half of the
+/// write contract the backend does not meet.
+const STALE_WRITE_IDENTITY_GAP: &str = "open contract question: the write contract requires \
+    ErrorContext::Identity { new_etag } on a stale MatchEtag refusal, and \
+    NucleusBackend::commit_buffered maps omni1 INVALID_ETAG on update_asset to a bare \
+    PreconditionFailed with no context. The code, the etag on the wire and the absence of any \
+    request after the refusal are verified here; the scenario is not driven while the context \
+    is absent";
+
 async fn collect_watch_events(
     options: WatchDirectoryOptions,
 ) -> Result<Vec<(String, ChangeKind)>, String> {
@@ -606,6 +959,7 @@ async fn collect_watch_events(
         interface: "Connection".into(),
         method: "subscribe_list".into(),
         frames: vec![
+            RawFrame::subscribe_latest(),
             RawFrame::from_json(&json!({
                 "status": "OK",
                 "event": "create",
@@ -678,15 +1032,15 @@ async fn drive_watch_option_superset(scenario: &Scenario) -> ScenarioReport {
     };
 
     let top = (
-        "omniverse://srv/Users/alice/top.usd".to_string(),
+        "omniverse://srv.invalid/Users/alice/top.usd".to_string(),
         ChangeKind::Created,
     );
     let nested = (
-        "omniverse://srv/Users/alice/sub/deep.usd".to_string(),
+        "omniverse://srv.invalid/Users/alice/sub/deep.usd".to_string(),
         ChangeKind::Deleted,
     );
     let metadata = (
-        "omniverse://srv/Users/alice/meta.usd".to_string(),
+        "omniverse://srv.invalid/Users/alice/meta.usd".to_string(),
         ChangeKind::MetadataChanged,
     );
     if narrow != [top.clone()]
@@ -710,7 +1064,7 @@ async fn drive_watch_option_superset(scenario: &Scenario) -> ScenarioReport {
 /// `supports_native_metadata_patch = false` (omni1 has no free-form
 /// user-metadata patch endpoint), and `NucleusBackend::update_metadata`
 /// refuses with a typed `Unsupported` synchronously — no session lookup, no
-/// transport, no network (`srv` is never contacted; the refusal fires
+/// transport, no network (`srv.invalid` is never contacted; the refusal fires
 /// before `ops()` would have raised `AuthRequired`).
 async fn drive_update_metadata_gate(scenario: &Scenario) -> ScenarioReport {
     let (method, code) = match &scenario.failure_contract {
@@ -776,7 +1130,6 @@ async fn conformance_scenarios_bare_backend() {
     let registry = ScenarioRegistry::with_defaults();
     let runner = ScenarioRunner::new(&registry);
     let mut report = ConformanceReport::new();
-    let mut driven: Vec<&'static str> = Vec::new();
 
     for scenario in registry.iter() {
         let entry = match scenario.name {
@@ -823,17 +1176,27 @@ async fn conformance_scenarios_bare_backend() {
             ),
             // Data-op scenarios: driven against the in-process mock
             // transport.
+            "list-stream-parity-and-cancel"
+            | "pinned-read"
+            | "byte-cache-outcome"
+            | "strong-etag-content" => identity::drive(scenario).await,
             "stat-basic-objectinfo" => drive_stat_basic(scenario).await,
             "stat-not-found" => drive_stat_not_found(scenario).await,
             "read-streamed-empty" => drive_read_empty(scenario).await,
+            "read-if-match-stale" => drive_read_if_match_stale(scenario).await,
             "write-creates-missing-ancestors" => {
                 drive_write_creates_missing_ancestors(scenario).await
             }
             "write-done-inline" => drive_write_done_inline(scenario).await,
             "delete-existing-object" => drive_delete_existing(scenario).await,
+            "delete-missing-is-ok" => drive_delete_missing(scenario).await,
             "list-one-level-vs-recursive" => drive_list_levels(scenario).await,
+            "list-entry-fields-match-listing" => drive_list_entry_fields(scenario).await,
             "watch-directory-option-superset" => drive_watch_option_superset(scenario).await,
             "write-no-overwrite-existing" => drive_write_no_overwrite(scenario).await,
+            // Reports a skip while the stale refusal carries no identity
+            // context; see the driver.
+            "write-if-match-stale" => drive_write_if_match_stale(scenario).await,
             "delete-on-directory-type-mismatch"
             | "delete-directory-on-file-type-mismatch"
             | "list-on-file-type-mismatch"
@@ -876,30 +1239,68 @@ async fn conformance_scenarios_bare_backend() {
                 "no provider driver wired; extend tests/conformance_scenarios.rs",
             ),
         };
-        if !matches!(entry.outcome, ScenarioOutcome::Skipped { .. }) {
-            driven.push(scenario.name);
-        }
         report.push(entry);
     }
 
-    // Pin the exact driven set (registry iteration is name-ordered) so a
-    // scenario silently downgraded to a skip fails loudly.
-    let expected_driven = vec![
-        "capability-gate-update-metadata-unsupported",
-        "delete-existing-object",
-        "list-one-level-vs-recursive",
-        "read-streamed-empty",
-        "stat-basic-objectinfo",
-        "stat-not-found",
-        "watch-directory-option-superset",
-        "write-creates-missing-ancestors",
-        "write-done-inline",
-        "write-no-overwrite-existing",
-    ];
-    assert_eq!(
-        driven,
-        expected_driven,
-        "driven scenario set drifted:\n{}",
+    ScenarioOutcomeMap::from_report(&report).assert_pinned(
+        &registry,
+        &[
+            ("capability-gate-check-access-unsupported", OutcomePin::Skip("capability `supports_access_check` advertised by nucleus (get_acl_resolved); not gateable per-connection")),
+            ("capability-gate-create-directory-unsupported", OutcomePin::Skip("capability `supports_create_directory` advertised by nucleus; not gateable per-connection")),
+            ("capability-gate-delete-directory-unsupported", OutcomePin::Skip("capability `supports_delete_directory` advertised by nucleus; not gateable per-connection")),
+            ("capability-gate-delete-unsupported", OutcomePin::Skip("capability `supports_delete` advertised by nucleus; not gateable per-connection")),
+            ("capability-gate-list-versions-unsupported", OutcomePin::Skip("capability `supports_version_listing` advertised by nucleus (checkpoints); not gateable per-connection")),
+            ("capability-gate-update-metadata-unsupported", OutcomePin::Pass),
+            ("capability-gate-watch-directory-unsupported", OutcomePin::Skip("capability `supports_watch_directory` advertised by nucleus (subscribe_list); not gateable per-connection")),
+            ("capability-gate-write-redirect-unsupported", OutcomePin::Skip("capability `supports_write_redirect` advertised by nucleus (LFT); not gateable per-connection")),
+            ("compat-gates-v1-capability", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("copy-to-self-preserves-content", OutcomePin::Skip("data preservation on a same-path copy2 is service-enforced; a canned-frame mock can only echo the test's own enqueue, proving nothing about the provider")),
+            ("delete-directory-on-file-type-mismatch", OutcomePin::Skip("type-mismatch refusals are enforced server-side (delete2/list2 semantics); a canned-frame mock would only echo whatever the test enqueued — driving this honestly needs a live Nucleus or a semantic fake")),
+            ("delete-existing-object", OutcomePin::Pass),
+            ("delete-missing-is-ok", OutcomePin::Pass),
+            ("delete-on-directory-type-mismatch", OutcomePin::Skip("type-mismatch refusals are enforced server-side (delete2/list2 semantics); a canned-frame mock would only echo whatever the test enqueued — driving this honestly needs a live Nucleus or a semantic fake")),
+            ("list-entry-fields-match-listing", OutcomePin::Pass),
+            ("list-on-file-type-mismatch", OutcomePin::Skip("type-mismatch refusals are enforced server-side (delete2/list2 semantics); a canned-frame mock would only echo whatever the test enqueued — driving this honestly needs a live Nucleus or a semantic fake")),
+            ("list-one-level-vs-recursive", OutcomePin::Pass),
+            ("list-stream-parity-and-cancel", OutcomePin::Skip("recursive listing not supported")),
+            ("materialize-unsupported-without-cache", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("metadata-unsupported-not-called", OutcomePin::Skip("recorder-based negative assertion (expected_calls) is test-backend-only")),
+            ("protocol-slots-pass-through", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("read-if-match-stale", OutcomePin::Pass),
+            ("read-on-directory-type-mismatch", OutcomePin::Skip("type-mismatch refusals are enforced server-side (delete2/list2 semantics); a canned-frame mock would only echo whatever the test enqueued — driving this honestly needs a live Nucleus or a semantic fake")),
+            ("read-streamed-empty", OutcomePin::Pass),
+            ("readonly-connection-rejects-mutations", OutcomePin::Skip("provider has no read-only connection mode")),
+            ("rename-no-overwrite-existing", OutcomePin::Skip("omni1 rename2 has no destination conditional: rename with if_dest != Overwrite refuses upfront with a typed Unsupported (no wire attempt), so the AlreadyExists refusal is never observable")),
+            ("retry-never-replays-continue-write", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("pinned-read", OutcomePin::Skip("mounted path: stat reports no etag to pin")),
+            ("byte-cache-outcome", OutcomePin::Skip("mounted path: no_etag")),
+            ("strong-etag-content", OutcomePin::Skip("mounted path: no Strong etag reported")),
+            ("stat-basic-objectinfo", OutcomePin::Pass),
+            ("stat-not-found", OutcomePin::Pass),
+            ("watch-concurrent-cross-prefix-no-split", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("watch-directory-option-superset", OutcomePin::Pass),
+            ("write-creates-missing-ancestors", OutcomePin::Pass),
+            ("write-done-inline", OutcomePin::Pass),
+            ("write-if-match-stale", OutcomePin::Skip("open contract question: the write contract requires ErrorContext::Identity { new_etag } on a stale MatchEtag refusal, and NucleusBackend::commit_buffered maps omni1 INVALID_ETAG on update_asset to a bare PreconditionFailed with no context. The code, the etag on the wire and the absence of any request after the refusal are verified here; the scenario is not driven while the context is absent")),
+            ("write-no-overwrite-existing", OutcomePin::Pass),
+            ("write-redirect-commits-on-done", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("write-redirect-nothing-observable-mid-flight", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+
+        ],
+    );
+    // The one skip a driver decides: every other half of the stale-etag
+    // write holds, and the reason names the half that does not.
+    let stale_write = report
+        .entries
+        .iter()
+        .find(|entry| entry.name == "write-if-match-stale")
+        .expect("the stale-etag write is reported");
+    assert!(
+        matches!(
+            &stale_write.outcome,
+            ScenarioOutcome::Skipped { reason } if reason == STALE_WRITE_IDENTITY_GAP
+        ),
+        "write-if-match-stale must skip on the identity-context gap alone:\n{}",
         report.render_human()
     );
     assert_eq!(

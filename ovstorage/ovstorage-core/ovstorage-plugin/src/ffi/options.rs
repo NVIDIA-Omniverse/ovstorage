@@ -79,17 +79,15 @@ pub struct ByteRange {
 
 unsafe impl Send for ByteRange {}
 
-/// `StatOptions` shadow shape. Every options struct starts with a
-/// `struct_size` prefix; receivers validate `>= size_of::<T>()`
-/// before reading tail fields. The trailing `versioned_address` occupies
-/// padding the struct already carried, so `struct_size` is unchanged across
-/// the ABI bump that added it and the exact-match `abi_version` check is
-/// what keeps a producer from leaving it uninitialized.
+/// ABI v30 places the `fields` mask immediately after `struct_size`,
+/// followed by `versioned_address`. The exact-match `abi_version` check
+/// identifies the layout even on platforms where its total size is unchanged.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct StatOptions {
     pub struct_size: usize,
-    pub full_metadata: bool,
+    /// Requested `InfoFields` bits.
+    pub fields: u32,
     pub versioned_address: bool,
 }
 
@@ -189,32 +187,27 @@ pub struct DeleteOptions {
 
 unsafe impl Send for DeleteOptions {}
 
-/// `ListOptions` shadow shape. The trailing `versioned_address` occupies
-/// padding the struct already carried, so `struct_size` is unchanged across
-/// the ABI bump that added it.
+/// `ListOptions` shadow shape. There is no page window: `list_stream`
+/// yields every entry and a plugin that pages natively follows its own
+/// continuation tokens inside the stream.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct ListOptions {
     pub struct_size: usize,
     pub recursive: bool,
-    pub max_results: Optional<u32>,
-    pub page_token: Optional<Str>,
-    pub full_metadata: bool,
+    /// Requested `InfoFields` bits for each listing entry.
+    pub fields: u32,
     pub versioned_address: bool,
 }
 
-unsafe impl Send for ListOptions {}
-
-/// `ListVersionsOptions` shadow shape.
+/// `ListVersionsOptions` shadow shape. `_reserved` keeps the struct
+/// non-zero-size today; set to `0`.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct ListVersionsOptions {
     pub struct_size: usize,
-    pub max_results: Optional<u32>,
-    pub page_token: Optional<Str>,
+    pub _reserved: u32,
 }
-
-unsafe impl Send for ListVersionsOptions {}
 
 /// `CreateDirectoryOptions` shadow shape. `_reserved` keeps the
 /// struct non-zero-size today; set to `0`.
@@ -272,29 +265,18 @@ pub struct UpdateMetadataOptions {
 
 unsafe impl Send for UpdateMetadataOptions {}
 
-/// Opaque watch-directory cursor. Bytes are plugin-defined; hosts
-/// pass them back via `WatchDirectoryOptions::since` and MUST NOT
-/// inspect, hash, or split them.
+/// `WatchDirectoryOptions` shadow shape. A subscription always starts from
+/// "now"; there is no resume position on this surface. A plugin that needs a
+/// reconnect token to keep one subscription alive holds it privately and
+/// yields `Lapsed` when continuity cannot be maintained.
 #[repr(C)]
-#[derive(Debug)]
-pub struct WatchDirectoryCursor {
-    pub bytes: Bytes,
-}
-
-unsafe impl Send for WatchDirectoryCursor {}
-
-/// `WatchDirectoryOptions` shadow shape.
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct WatchDirectoryOptions {
     pub struct_size: usize,
     pub recursive: bool,
     pub include_metadata_changes: bool,
-    pub since: Optional<WatchDirectoryCursor>,
     pub poll_interval_ms: u64,
 }
-
-unsafe impl Send for WatchDirectoryOptions {}
 
 #[cfg(test)]
 mod tests {

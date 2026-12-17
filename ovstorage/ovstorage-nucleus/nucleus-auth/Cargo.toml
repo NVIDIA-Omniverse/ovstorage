@@ -24,7 +24,7 @@ tokio = { version = "1.52.3", features = [
     "time",
 ] }
 tracing = "0.1.44"
-url = "2.5.8"
+url = "2.5.9"
 
 [package.metadata.cargo-machete]
 # `serde` is referenced from code emitted by the `nucleus-codegen`

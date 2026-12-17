@@ -23,7 +23,7 @@ sequenceDiagram
     participant Be as Backend plugin
     participant Org as Origin storage
 
-    App->>Res: bind context (Runtime.bind / ScopedDefaultContext)
+    App->>Res: bind context (Storage.bind / ScopedDefaultContext)
     App->>Usd: UsdStage::Open("s3://bucket/scene/root.usd")
     Usd->>Res: CreateIdentifier(path) — normalize + scheme gate, no I/O
     Usd->>Res: Resolve(identifier)
@@ -31,6 +31,11 @@ sequenceDiagram
         Res->>Br: stat(identifier)
         Br->>Stk: stat
         Stk-->>Br: Info or NotFound
+    end
+    opt identifier names a layer
+        Res->>Br: stat(identifier) for GetAssetInfo
+        Br->>Stk: stat
+        Stk-->>Br: size and ETag
     end
     Res-->>Usd: ArResolvedPath (same identifier)
     Usd->>Res: OpenAsset(resolved)
@@ -76,9 +81,13 @@ sequenceDiagram
     participant Br as StorageBridge
     Usd->>Res: CreateIdentifier("./props/chair.usd", anchor=root.usd URI)
     Res-->>Usd: s3://bucket/scene/props/chair.usd
-    Usd->>Res: Resolve → OpenAsset
+    Usd->>Res: Resolve
+    Res->>Br: stat (for GetAssetInfo)
+    Usd->>Res: GetAssetInfo
+    Res-->>Usd: version, size (no request)
+    Usd->>Res: OpenAsset
     Res->>Br: materialize (same path as above)
-    Usd->>Res: GetModificationTimestamp / GetAssetInfo
+    Usd->>Res: GetModificationTimestamp
     Res->>Br: stat
     Note over Usd,Res: dropping the ArAsset releases the lease<br/>and ovstorage owns local-file cleanup
 ```

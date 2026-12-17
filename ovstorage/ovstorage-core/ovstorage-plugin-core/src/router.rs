@@ -15,6 +15,10 @@ use url::Url;
 use crate::*;
 use ovstorage_plugin::routing::RouteTable;
 
+mod hold;
+
+use hold::Settling;
+
 pub const ROUTER_KIND: &str = "router";
 
 /// How long any Router-driven fan-out over its children's `list_address_roots`
@@ -42,6 +46,10 @@ pub const ROUTER_KIND: &str = "router";
 /// the first press; the daemons need a process-scoped shutdown token before
 /// they can do the same, which is tracked separately.
 const CHILD_ROOT_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Auth hints are best-effort: cap the entire miss-path query at 25 ms and
+/// return plain NoRoute when connection snapshots are not promptly available.
+const ROUTE_DIAGNOSTIC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(25);
 
 pub struct RouterFactoryImpl;
 
@@ -95,7 +103,7 @@ impl RouterFactory for RouterFactoryImpl {
         .await?;
         for (_, maybe_stream) in subscriptions {
             if let Some(stream) = maybe_stream {
-                spawn_root_watcher(Arc::downgrade(&router), stream, router.cancel.clone());
+                spawn_root_watcher(Arc::downgrade(&router.state), stream, router.cancel.clone());
             }
         }
         // Now that the watchers are subscribed, re-read the children once more
@@ -107,8 +115,13 @@ impl RouterFactory for RouterFactoryImpl {
     }
 }
 
+/// Holds only a `Weak<RouterState>` between stream events. A strong Router must
+/// never be held across an await: `Router::drop` is the only site that cancels
+/// the watcher's token. Racing the rebuild against cancellation drops its future
+/// even when a child ignores the token on the Rust side, firing
+/// `CancelOnDrop(fan_out)` and letting the task release the state and children.
 fn spawn_root_watcher(
-    router: Weak<Router>,
+    state: Weak<RouterState>,
     mut stream: RootInfoUpdateStream,
     cancel: CancellationToken,
 ) {
@@ -135,16 +148,18 @@ fn spawn_root_watcher(
                     // the watcher; treating a resync as fatal would silently
                     // freeze the route table.
                     Some(item) => {
-                        let Some(r) = router.upgrade() else { break };
-                        // The rebuild is now async; awaiting it here (never from
-                        // a sync context) keeps the fan-out off the executor's
-                        // blocking path. Forward the watcher's cancel so a
-                        // dropped Router aborts an in-flight rebuild promptly.
-                        let generation = r.state.next_generation();
-                        let _ = r
-                            .state
-                            .rebuild(generation, Some(cancel.clone()))
-                            .await;
+                        {
+                            // Hold the state only for this rebuild, releasing it
+                            // before backoff. Router drop cancels the wait even
+                            // if a child does not cooperate with cancellation.
+                            let Some(state) = state.upgrade() else { break };
+                            let generation = state.next_generation();
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                _ = state.rebuild(generation, Some(cancel.clone())) => {}
+                            }
+                        }
                         if item.is_err() {
                             // Exponential backoff, capped, so a stream stuck
                             // erroring can't spin: 50ms, 100, 200 … ≤ 5s.
@@ -166,6 +181,70 @@ fn spawn_root_watcher(
             }
         }
     });
+}
+
+/// [`Router::spawn_route_catch_up`]'s body, over the state rather than the
+/// `Router`, so a settling connection observed on a forwarded auth stream can
+/// start one too (see [`RouterState::publish_resumed`]).
+fn spawn_catch_up(
+    state: &Arc<RouterState>,
+    generation: u64,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let slot = Arc::clone(&state.catch_up_slot);
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let Some(state) = state.upgrade() else {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "the router was dropped before its route-table catch-up ran",
+            ));
+        };
+        // Queue behind any catch-up already in flight, and reconcile once
+        // it is this one's turn. The DEADLINE spans both, and lives here on
+        // the task rather than on a caller's wait: a caller may release its
+        // wait or be dropped outright, and neither may leave this task
+        // running unbounded. It fires its own token on expiry, which is
+        // what stops a foreign child — dropping the `rebuild` future
+        // unwinds the Rust side only.
+        let bounded = tokio::time::timeout(CHILD_ROOT_QUERY_TIMEOUT, async {
+            let _permit = slot
+                .acquire_owned()
+                .await
+                .expect("the router's catch-up slot is never closed");
+            state.rebuild(generation, Some(cancel.clone())).await
+        });
+        let result = tokio::select! {
+            biased;
+            bounded = bounded => match bounded {
+                Ok(result) => result,
+                Err(_) => {
+                    cancel.cancel();
+                    Err(Error::new(
+                        ErrorCode::DeadlineExceeded,
+                        format!(
+                            "it did not complete within {CHILD_ROOT_QUERY_TIMEOUT:?} \
+                             and was cancelled"
+                        ),
+                    ))
+                }
+            },
+            _ = cancel.cancelled() => Err(Error::new(
+                ErrorCode::Cancelled,
+                "the route-table catch-up was cancelled: the router was dropped",
+            )),
+        };
+        if let Err(error) = &result {
+            // The waiting mutation surfaces this too, but a catch-up whose
+            // wait was released has no other voice.
+            tracing::warn!(
+                error = %error,
+                "router: route-table catch-up after a connection mutation failed; \
+                 retaining the previous table",
+            );
+        }
+        result
+    })
 }
 
 /// Requires a Tokio runtime: the root watchers and each connection mutation's
@@ -296,6 +375,10 @@ struct RouterState {
     /// attempting the removal so a dropped caller cannot lose it.
     quarantined: Mutex<Vec<Quarantined>>,
     root_change_tx: broadcast::Sender<RootInfoChange>,
+    /// The connections that have not settled, which decide whether an
+    /// operation whose only route is an anonymous scheme fallback is held. See
+    /// [`Router::route_settled`].
+    settling: Settling,
 }
 
 /// One root bound by a committed add, waiting for a rebuild to prove the table
@@ -396,6 +479,65 @@ fn attribute_row_in(
     }
 }
 
+// Apply a child's update with that child's provenance.
+fn apply_connection_watch_change(
+    state: &RouterState,
+    rows: &mut [Vec<Connection>],
+    index: usize,
+    mut change: ConnectionChange,
+) -> Result<ConnectionChange> {
+    let child = &state.children[index];
+    let sole_target = ovstorage_layer::sole_owning_target(&child.owned_targets());
+    match &mut change {
+        ConnectionChange::Added(connection) | ConnectionChange::Updated(connection) => {
+            attribute_row_in(state, child, &sole_target, connection);
+            if let Some(retained) = rows[index].iter_mut().find(|retained| {
+                retained.id == connection.id && retained.owning_target == connection.owning_target
+            }) {
+                *retained = connection.clone();
+            } else {
+                rows[index].push(connection.clone());
+            }
+        }
+        ConnectionChange::Removed { id } => {
+            let mut matches = rows[index]
+                .iter()
+                .enumerate()
+                .filter(|(_, connection)| connection.id == *id);
+            let first = matches.next().map(|(position, _)| position);
+            if first.is_none() || matches.next().is_some() {
+                // A child that merges targets must preserve its own
+                // provenance, too. Re-list instead of attributing its
+                // ambiguous frame to a sibling or guessing a target.
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "connection removal is ambiguous within a router child; re-snapshot",
+                ));
+            }
+            rows[index].remove(first.expect("one matching child row"));
+            if rows.iter().flatten().any(|connection| connection.id == *id) {
+                // The ABI carries no target on Removed. This snapshot
+                // records this exact child commit, not a later re-list;
+                // consumers can diff its attributed rows without
+                // confusing a concurrent remove/re-add on a sibling.
+                return Ok(ConnectionChange::Snapshot(
+                    rows.iter().flatten().cloned().collect(),
+                ));
+            }
+        }
+        ConnectionChange::Snapshot(connections) => {
+            for connection in connections.iter_mut() {
+                attribute_row_in(state, child, &sole_target, connection);
+            }
+            rows[index] = std::mem::take(connections);
+            return Ok(ConnectionChange::Snapshot(
+                rows.iter().flatten().cloned().collect(),
+            ));
+        }
+    }
+    Ok(change)
+}
+
 impl Router {
     async fn new(
         name: &str,
@@ -403,6 +545,7 @@ impl Router {
         cancel: Option<CancellationToken>,
     ) -> Result<Self> {
         let (root_change_tx, _) = broadcast::channel(16);
+        let router_cancel = CancellationToken::new();
         let router = Self {
             name: name.to_string(),
             state: Arc::new(RouterState {
@@ -417,12 +560,176 @@ impl Router {
                 reported_collisions: Mutex::new(Vec::new()),
                 quarantined: Mutex::new(Vec::new()),
                 root_change_tx,
+                settling: Settling::new(router_cancel.clone()),
             }),
-            cancel: CancellationToken::new(),
+            cancel: router_cancel,
         };
         let generation = router.state.next_generation();
         bounded_child_query(None, router.state.rebuild(generation, cancel)).await?;
         Ok(router)
+    }
+
+    /// Acquire the mutation gate without trapping a cancelled caller in its queue.
+    async fn acquire_add_gate(
+        &self,
+        cancel: &Option<CancellationToken>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        Ok(match cancel {
+            Some(token) => {
+                tokio::select! {
+                    // Biased so an already-fired token wins a gate that happens
+                    // to be free: the caller has left, and taking it would be
+                    // work nobody is waiting for.
+                    biased;
+                    () = token.cancelled() => {
+                        return Err(Error::new(
+                            ErrorCode::Cancelled,
+                            "cancelled while waiting for the router's add gate",
+                        ));
+                    }
+                    guard = self.state.add_gate.lock() => guard,
+                }
+            }
+            None => self.state.add_gate.lock().await,
+        })
+    }
+
+    /// Finish a committed add or replacement while the caller holds `add_gate`.
+    ///
+    /// A different-root replacement whose successor conflicts entirely with a
+    /// sibling child rolls the successor back via [`Self::roll_back_conflicting_add`]
+    /// and reconciles the retired incumbent before reporting `CommitAmbiguous`:
+    /// removing the successor cannot restore the incumbent. Same-node replacement
+    /// cannot reach that arm: [`Self::cross_child_conflict`] excludes the owning
+    /// child's routes and claims, including the incumbent's entries.
+    async fn finish_committed_add(
+        &self,
+        child: &LayerHandle,
+        request: Request<&str>,
+        mut connection: Connection,
+        replacing: bool,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let Request {
+            input: target,
+            extensions,
+        } = request;
+        // The child bound this exact `(target, id)`, so any quarantine standing
+        // against it is spent: the id could only be free to bind if the refused
+        // leftover no longer holds it. Lifting here is what keeps a quarantine
+        // from outliving its connection on a multi-target child, where the
+        // listing `retire_confirmed_quarantines` reads cannot tell this key's
+        // row from a sibling target's namesake and so never retires it. Without
+        // this the connection just added would be withheld from the table for
+        // the life of the process while its caller was told `Ok` — registered,
+        // unroutable, and invisible. A refusal below re-records the entry before
+        // it attempts the rollback, so a rolled-back add is not let through by
+        // this.
+        self.state.lift_quarantine(child, target, &connection.id);
+        // **Claimed provisionally before anything can suspend this future.**
+        // The child has COMMITTED, and the exclusivity check below may await
+        // `published_claims` to reach its verdict — the one post-commit
+        // suspension point on the ordinary path. A caller future dropped there
+        // (an RPC client that hangs up on a slow or foreign child) unwinds with
+        // the connection registered, no claim, no quarantine, and the add gate
+        // released by `_adding`; against an `updates: false` child nothing ever
+        // reconciles it, so a sibling add could bind the same node, or removing
+        // the incumbent could let this abandoned connection start serving under
+        // the credential it probed with.
+        //
+        // So the widest set it could bind — what it LISTS — is reserved first
+        // and narrowed afterwards. Over-reserving costs nothing that lasts: a
+        // claim held by this child is skipped by `cross_child_conflict` for
+        // this child's own add, it constrains only siblings, and the first
+        // rebuild that publishes at or above its generation drops it. Under-
+        // reserving is the unroutable duplicate this Layer exists to prevent.
+        let provisional = self.state.next_generation();
+        self.state
+            .claim_roots(child, connection.current_addresses.clone(), provisional);
+        // Graph-wide prefix exclusivity, asked BEFORE the catch-up below so the
+        // table it reads is still the pre-add one — see
+        // [`Router::cross_child_conflict`]. A refusal rolls the newcomer back
+        // off its child. An add needs no catch-up because the table never saw
+        // the newcomer; a replacement still reconciles the retired incumbent.
+        // Checked against what the connection LISTS first, which costs nothing
+        // and is right whenever nothing is contested — the overwhelmingly common
+        // case. Only a verdict that would drop an address is worth paying a
+        // query for: `current_addresses` is not the set of roots a connection
+        // routes (see [`Router::published_claims`]), and the difference only
+        // matters when an entry is about to be treated as a collision.
+        //
+        // Asking unconditionally would put a `list_address_roots` on every add,
+        // which is exactly the call a wedged child never answers — the add path
+        // must not inherit that.
+        let listed = connection.current_addresses.clone();
+        let mut verdict = self.cross_child_conflict(child, &connection, &listed);
+        if verdict
+            .as_ref()
+            .map_or(true, |kept| kept.len() != listed.len())
+        {
+            let claimable = self.published_claims(child, &connection).await;
+            verdict = self.cross_child_conflict(child, &connection, &claimable);
+        }
+        let claimed = match verdict {
+            Ok(claimed) => claimed,
+            Err(conflict) => {
+                // The newcomer is being undone, so its provisional reservation
+                // goes with it — otherwise it outlives the connection and
+                // refuses every sibling on that node forever. Dropped BEFORE
+                // the rollback, not after: it awaits, and the leftover it may fail
+                // to remove is covered by the quarantine
+                // `roll_back_conflicting_add` records first, which withholds
+                // those roots from the table on its own terms.
+                self.state.discard_claims_at(provisional);
+                let conflict = self
+                    .roll_back_conflicting_add(child, target, extensions, &connection, conflict)
+                    .await;
+                if replacing {
+                    // The child has retired the incumbent even though the
+                    // successor is refused. Snapshot-only children need this
+                    // catch-up to release the incumbent's roots, and failure
+                    // must report that the committed mutation is ambiguous.
+                    self.route_catch_up_at(self.state.next_generation(), cancel)
+                        .await?;
+                    if conflict.code() == ErrorCode::RouteConflict {
+                        return Err(Error::new(
+                            ErrorCode::CommitAmbiguous,
+                            format!(
+                                "the replacement committed and retired the incumbent, but the \
+                                 successor was removed because {conflict}; re-read the connection \
+                                 list rather than re-issuing the replacement",
+                            ),
+                        ));
+                    }
+                }
+                return Err(conflict);
+            }
+        };
+        // Stamped and claimed with no await in between, so the roots this child
+        // has COMMITTED are on record before anything can interrupt this future.
+        // The catch-up below is detachable by contract — a fired caller token
+        // releases the wait, a failed fan-out publishes nothing — and the gate
+        // is released on both paths, so without the claim the next add would
+        // read a table that never heard of these roots and bind them again. See
+        // [`RouterState::claimed_roots`].
+        let generation = self.state.next_generation();
+        self.state.claim_roots(child, claimed, generation);
+        // Narrowed, never widened: the exact set is on record above before the
+        // provisional one comes off, so no reader sees a moment where neither
+        // covers a node this connection binds.
+        self.state.discard_claims_at(provisional);
+        self.attribute_one(child, &mut connection);
+        // The mutation has COMMITTED on the child. The route-table catch-up
+        // that follows is this Layer reconciling with that fact, and it is the
+        // only thing that does so for a child publishing no update stream
+        // (`FileBackend`, any `updates: false` plugin) — such a child has no
+        // watcher to self-heal a table this leaves stale. So the `?` is
+        // load-bearing: returning the connection with an unpublished table
+        // would tell the caller an address is bound that does not route. See
+        // `route_catch_up` for what each failure means and why a cancel here
+        // reports `CommitAmbiguous` rather than `Cancelled`.
+        self.route_catch_up_at(generation, cancel).await?;
+        Ok(connection)
     }
 
     /// Run the post-commit route-table catch-up on its own task and wait for
@@ -545,7 +852,7 @@ impl Router {
     /// leave a committed mutation's catch-up running unbounded. Every catch-up
     /// therefore ends on its own schedule, however its waiter left.
     ///
-    /// Holds a `Weak`, like the sibling [`spawn_root_watcher`]: a catch-up
+    /// Holds a `Weak<RouterState>`, like the sibling [`spawn_root_watcher`]: a catch-up
     /// orphaned by a released wait must not be the thing keeping the Router's
     /// children alive.
     ///
@@ -560,60 +867,7 @@ impl Router {
         generation: u64,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<Result<()>> {
-        let state = Arc::downgrade(&self.state);
-        let slot = Arc::clone(&self.state.catch_up_slot);
-        tokio::spawn(async move {
-            let Some(state) = state.upgrade() else {
-                return Err(Error::new(
-                    ErrorCode::Cancelled,
-                    "the router was dropped before its route-table catch-up ran",
-                ));
-            };
-            // Queue behind any catch-up already in flight, and reconcile once
-            // it is this one's turn. The DEADLINE spans both, and lives here on
-            // the task rather than on a caller's wait: a caller may release its
-            // wait or be dropped outright, and neither may leave this task
-            // running unbounded. It fires its own token on expiry, which is
-            // what stops a foreign child — dropping the `rebuild` future
-            // unwinds the Rust side only.
-            let bounded = tokio::time::timeout(CHILD_ROOT_QUERY_TIMEOUT, async {
-                let _permit = slot
-                    .acquire_owned()
-                    .await
-                    .expect("the router's catch-up slot is never closed");
-                state.rebuild(generation, Some(cancel.clone())).await
-            });
-            let result = tokio::select! {
-                biased;
-                bounded = bounded => match bounded {
-                    Ok(result) => result,
-                    Err(_) => {
-                        cancel.cancel();
-                        Err(Error::new(
-                            ErrorCode::DeadlineExceeded,
-                            format!(
-                                "it did not complete within {CHILD_ROOT_QUERY_TIMEOUT:?} \
-                                 and was cancelled"
-                            ),
-                        ))
-                    }
-                },
-                _ = cancel.cancelled() => Err(Error::new(
-                    ErrorCode::Cancelled,
-                    "the route-table catch-up was cancelled: the router was dropped",
-                )),
-            };
-            if let Err(error) = &result {
-                // The waiting mutation surfaces this too, but a catch-up whose
-                // wait was released has no other voice.
-                tracing::warn!(
-                    error = %error,
-                    "router: route-table catch-up after a connection mutation failed; \
-                     retaining the previous table",
-                );
-            }
-            result
-        })
+        spawn_catch_up(&self.state, generation, cancel)
     }
 
     /// The child serving `url`, by the shared [`RouteTable`]'s two tiers: the
@@ -631,6 +885,85 @@ impl Router {
             .lookup(url)
             .map(|(_, child)| child.clone())
             .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
+    }
+
+    /// Looks up both routing tiers of the table as published, when it is
+    /// immediately readable, without the hold.
+    ///
+    /// The data path emits the fallback diagnostic in `route()`. The owned
+    /// child handle lets the read guard drop before child code runs.
+    fn route_if_ready(&self, url: &Url) -> Option<LayerHandle> {
+        let routes = self.state.routes.try_read()?;
+        routes.lookup_quiet(url).map(|(_, child)| child.clone())
+    }
+
+    /// The child serving an operation on `url`, holding it while its only route
+    /// is an anonymous scheme fallback and a connection is settling (see
+    /// [`Router::route_settled`]).
+    ///
+    /// On a miss, retain only fixed auth-state labels from rootless connections.
+    /// Authorizing wrappers control whether these hints can reach their callers.
+    /// Connection identities and backend errors do not belong in the diagnostic.
+    async fn route_with_auth_state(
+        &self,
+        url: &Url,
+        cx: &Extensions,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<LayerHandle> {
+        // Release the route-table guard before calling into any child.
+        match self.route_settled(url, cancel).await? {
+            Some(child) => Ok(child),
+            None => Err(self.no_route(cx, cancel).await),
+        }
+    }
+
+    /// The `NoRoute` error for an address nothing routes, naming the auth
+    /// states of rootless connections; see [`Router::route_with_auth_state`].
+    async fn no_route(&self, cx: &Extensions, cancel: Option<&CancellationToken>) -> Error {
+        let miss = Error::new(ErrorCode::NoRoute, "no route matches address");
+        let parent = cancel.unwrap_or(&self.cancel);
+        let query = futures::future::join_all(self.state.children.iter().map(|child| {
+            bounded_child_call(parent, |token| child.list_connections(cx, Some(token)))
+        }));
+        let snapshots = tokio::select! {
+            biased;
+            _ = parent.cancelled() => return Error::new(
+                ErrorCode::Cancelled,
+                "the routing diagnostic was cancelled",
+            ),
+            snapshots = tokio::time::timeout(ROUTE_DIAGNOSTIC_TIMEOUT, query) => {
+                match snapshots {
+                    Ok(snapshots) => snapshots,
+                    Err(_) => return miss,
+                }
+            },
+        };
+        let mut clauses = Vec::new();
+        for snapshot in snapshots {
+            // Diagnostics are best-effort: an unsupported, failed, or timed
+            // out listing does not change the operation's NoRoute code.
+            let Ok(Ok((snapshot, _updates))) = snapshot else {
+                continue;
+            };
+            for connection in snapshot.connections {
+                if !connection.current_addresses.is_empty() {
+                    continue;
+                }
+                if let Some(clause) = parked_auth_clause(&connection.auth_state) {
+                    clauses.push(clause);
+                }
+            }
+        }
+        clauses.sort_unstable();
+        clauses.dedup();
+        if clauses.is_empty() {
+            miss
+        } else {
+            Error::new(
+                ErrorCode::NoRoute,
+                format!("no route matches address; {}", clauses.join("; ")),
+            )
+        }
     }
 
     /// Attribute one row a `child` produced, by the rule the fan-out applies.
@@ -933,14 +1266,12 @@ impl Router {
     /// The addresses this connection actually publishes a ROUTE for.
     ///
     /// **`current_addresses` is not that set.** It is what a connection lists,
-    /// and a Layer may list an address it does not serve: the in-tree
-    /// `AliasWrapper` gives a visibility-override connection the arbitrary
-    /// address its rule governs, while `project_advertised_roots` publishes a
-    /// root only for a `Visible` one — so a `Hidden` or `Suppressed` override
-    /// lists a scope and routes nothing at all. Read as route claims, those
-    /// entries made a valid visibility rule collide with whatever sibling
-    /// happens to serve the address it governs, and the add was refused and
-    /// rolled back for a conflict that did not exist.
+    /// and a Layer may list an address it does not serve. The in-tree
+    /// `AliasWrapper` once gave a credentialless visibility-override
+    /// connection the arbitrary address its rule governed while publishing no
+    /// root for it; read as route claims, such entries collided with whatever
+    /// sibling served the address, and the add was refused and rolled back
+    /// for a conflict that did not exist.
     ///
     /// So the child is asked. An address counts only when the child publishes a
     /// root at that node AND that root is this connection's — or carries no
@@ -1202,7 +1533,8 @@ impl Router {
             }
             return conflict;
         };
-        tracing::error!(
+        // Warning: the same failure is returned below as `CommitAmbiguous`.
+        tracing::warn!(
             target: "ovstorage.router",
             router = %self.name,
             layer = %target,
@@ -1228,6 +1560,46 @@ impl Router {
         // the other kind — a reconcile that failed over a connection that IS
         // wanted — must not. See [`ovstorage_layer::NEXT_ACTION_REFUSED_LEFTOVER`].
         .with_next_action(ovstorage_layer::NEXT_ACTION_REFUSED_LEFTOVER)
+    }
+}
+
+/// Fixed labels only: `Unknown` details and last-attempt messages may contain
+/// endpoints, credentials, or information about another connection.
+fn parked_auth_clause(state: &ConnectionAuthState) -> Option<String> {
+    match state {
+        ConnectionAuthState::AwaitingAuth {
+            reason,
+            last_attempt,
+        } => {
+            if last_attempt
+                .as_ref()
+                .and_then(|attempt| attempt.error.as_ref())
+                .is_some_and(|error| error.code() == ErrorCode::PermissionDenied)
+            {
+                return Some("a connection with no roots has permission denied".to_string());
+            }
+            let reason = match reason {
+                AuthReason::NeverAuthenticated => "never authenticated",
+                AuthReason::RefreshTokenExpired => "refresh token expired",
+                AuthReason::RefreshTokenRevoked => "refresh token revoked",
+                AuthReason::CredentialsRotated => "credentials rotated",
+                AuthReason::ManuallyRequested => "manually requested",
+                AuthReason::BackendUnreachable => "backend unreachable",
+                AuthReason::Unknown { .. } => "unknown",
+            };
+            Some(format!(
+                "a connection with no roots is awaiting authentication ({reason})"
+            ))
+        }
+        ConnectionAuthState::AuthFailed { error, .. }
+            if error.code() == ErrorCode::PermissionDenied =>
+        {
+            Some("a connection with no roots has permission denied".to_string())
+        }
+        ConnectionAuthState::AuthFailed { .. } => {
+            Some("a connection with no roots failed authentication".to_string())
+        }
+        ConnectionAuthState::Authenticated { .. } | ConnectionAuthState::Anonymous => None,
     }
 }
 
@@ -1703,7 +2075,8 @@ impl RouterState {
             // `error!`, not the table's `warn!`: an overlap between siblings is
             // a routing decision, but two layers on ONE node is a configuration
             // that cannot be satisfied — whatever the table does, one of those
-            // layers serves nothing.
+            // layers serves nothing. No operation returns this, so the log is
+            // the only place a caller learns of it.
             tracing::error!(
                 target: "ovstorage.router",
                 address = %ovstorage_layer::origin_only(&collision.node),
@@ -1820,6 +2193,9 @@ impl RouterState {
         self.release_claims_through(generation);
         let roots = self.routes.read().roots().cloned().collect();
         let _ = self.root_change_tx.send(RootInfoChange::Snapshot(roots));
+        // An operation held for a settling connection re-routes against every
+        // table this publishes.
+        self.settling.notify();
         Ok(())
     }
 
@@ -2027,13 +2403,164 @@ impl Layer for Router {
             .collect()
     }
 
+    fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+        // The table as published, never held: while a connection settles, an
+        // address whose only route is the anonymous fallback answers with the
+        // fallback here even though the held `root_info_for` would wait and
+        // may answer with the settling connection's root. A miss can require
+        // querying rootless connections for auth diagnostics, and the
+        // synchronous slot cannot wait for a route-table writer, so both stay
+        // on the async path.
+        self.route_if_ready(url)?.root_info_for_cached(url, cx)
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<RootInfo> {
-        self.route(url)?.root_info_for(url, cx, cancel).await
+        // Held exactly like dispatch, so a caller that decides from the
+        // description (the auth layer's case rule, the alias layer's
+        // precedence probe) sees the same settled table the operation it
+        // guards is routed by. A caller that must not wait reads the table
+        // as published through `root_info_for_cached`.
+        let child = self.route_with_auth_state(url, cx, cancel.as_ref()).await?;
+        child.root_info_for(url, cx, cancel).await
+    }
+
+    fn invalidate_cached_metadata_subtree(&self, prefix: &Url) {
+        // Userinfo goes first, wholesale: the credential gate below reads only
+        // query keys and `is_ancestor_or_self` reads no userinfo, so a
+        // `scheme://user:pw@h/...` prefix would otherwise fan out — userinfo
+        // intact — to shadowed ancestors and the scheme fallback, children
+        // longest-prefix routing never selects for it. `wire_address`'s rule
+        // covers this delivery too (a credential the caller spelled must not
+        // leave this process), and the metadata cache matches addresses with
+        // userinfo stripped, so the bare prefix still clears rows cached under
+        // every userinfo spelling.
+        let prefix = &address::wire_address(prefix);
+        // The guard is scoped to the COLLECTION. `targets` is a fully owned
+        // `Vec<LayerHandle>`, so nothing in the fan-out below needs the table,
+        // and holding a `parking_lot` read guard across arbitrary child code —
+        // foreign-plugin vtable thunks, nested wrappers — would block every
+        // concurrent route-table rebuild (`*self.routes.write() = table`) for
+        // the duration of the whole sweep. Worse, `parking_lot` prefers
+        // writers: a child that re-entered `route()` on this router while a
+        // rebuild waited would deadlock against a guard this frame still held.
+        // `route()` releases the guard before returning its handle for the same
+        // reason.
+        let targets: Vec<LayerHandle> = {
+            let routes = self.state.routes.read();
+            // A credential-free prefix reaches every child whose root
+            // intersects it, shadowed ancestors included: an ancestor child may
+            // still hold entries cached before a nested root was published
+            // beside it, and over-delivery costs only a refill.
+            //
+            // A credential-bearing prefix reaches only the ACTIVE bindings: the
+            // child the first tier answers for the prefix itself, plus the child
+            // that wins each root beneath it. An ancestor root that a nested
+            // root on another child shadows (`x://h/a/` beside `x://h/a/b/`,
+            // legal across children) is never selected for any address in
+            // this subtree, so delivering the signed address to it is the same
+            // disclosure the fallback gate below withholds.
+            let credential_free = ovstorage_layer::generated_rule_may_answer(prefix);
+            // An unpinned root serves descendants with any query. A pinned
+            // root intersects a queried subtree only when their pins match.
+            let mut unpinned = prefix.clone();
+            unpinned.set_query(None);
+            let nested_root = |root: &RootInfo| {
+                let selector = if root.root.query().is_none() {
+                    &unpinned
+                } else {
+                    prefix
+                };
+                address::is_ancestor_or_self_with(
+                    selector,
+                    &root.root,
+                    address::CaseRule::for_root(root),
+                )
+            };
+            let first_tier: Vec<LayerHandle> = if credential_free {
+                routes
+                    .entries()
+                    .filter(|(root, _child)| {
+                        nested_root(root) || address::root_covers(root, prefix)
+                    })
+                    .map(|(_root, child)| child.clone())
+                    .collect()
+            } else {
+                // A shadowed binding for a compatible root must not receive
+                // credentials. Select the active binding for each such root.
+                routes
+                    .lookup_prefix(prefix)
+                    .into_iter()
+                    .chain(
+                        routes
+                            .entries()
+                            .filter(|(root, _child)| nested_root(root))
+                            .filter_map(|(root, _child)| routes.lookup_prefix(&root.root)),
+                    )
+                    .map(|(_root, child)| child.clone())
+                    .collect()
+            };
+            let mut matched: Vec<LayerHandle> = first_tier
+                .into_iter()
+                .chain(
+                    // The prefix scan can find nested roots while addresses
+                    // elsewhere in the subtree still route to the fallback.
+                    // lookup_scheme_fallback applies the root's query gate.
+                    // Credential-free prefixes and selectors admitted on
+                    // other schemes (including signed-in Nucleus checkpoints)
+                    // reach the fallback even when a prefix root covers them.
+                    //
+                    // A credential-bearing HTTP(S) prefix reaches only active
+                    // bindings. Its descendants carry the identical query, so
+                    // a root covering the prefix covers the whole subtree.
+                    // The fallback serves the prefix exactly when that lookup misses.
+                    routes
+                        .lookup_scheme_fallback(prefix)
+                        .filter(|(root, _)| {
+                            credential_free
+                                || !matches!(root.root.scheme(), "http" | "https")
+                                || routes.lookup_prefix(prefix).is_none()
+                        })
+                        .map(|(_root, child)| child.clone()),
+                )
+                .collect();
+            let mut unique: Vec<LayerHandle> = Vec::new();
+            for child in matched.drain(..) {
+                if !unique.iter().any(|seen| Arc::ptr_eq(seen, &child)) {
+                    unique.push(child);
+                }
+            }
+            unique
+        };
+        if targets.is_empty() {
+            // `debug`, not `warn`: invalidation is an advisory sweep whose
+            // callers deliberately over-deliver. `AliasWrapper` forwards every
+            // address its chain could dispatch to (see
+            // `alias::invalidation_candidates`), so in the ordinary
+            // alias-over-router composition each successful sweep hands this
+            // router at least one candidate in alias space that no child route
+            // covers. Warning per candidate would make the normal path noisy
+            // and the message would stop meaning "look at your routes".
+            //
+            // Empty now means BOTH tiers missed, so this no longer fires for a
+            // prefix `route` would happily serve through the scheme fallback.
+            //
+            // The origin only, as `RouteTable::lookup` logs an unrouted
+            // address: the shared redaction pass recognises only some of the
+            // secrets a path or query can carry.
+            tracing::debug!(
+                scheme = prefix.scheme(),
+                prefix = %ovstorage_layer::origin_only(prefix),
+                "router cache invalidation prefix matched no child route"
+            );
+        }
+        for child in targets {
+            child.invalidate_cached_metadata_subtree(prefix);
+        }
     }
 
     /// Route by `url` first (the Router has no single inner), then delegate to
@@ -2049,6 +2576,15 @@ impl Layer for Router {
             .ok()?
             .owning_target_for(url, cx, cancel)
             .await
+    }
+
+    fn byte_cache_failure(&self, target: &str) -> Result<Option<Error>> {
+        for child in &self.state.children {
+            if let Some(reason) = child.byte_cache_failure(target)? {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
     }
 
     fn list_kinds(&self, cx: &Extensions) -> Result<Vec<LayerKindDescriptor>> {
@@ -2096,7 +2632,8 @@ impl Layer for Router {
         request: Request<StatRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .stat(request, cancel)
             .await
     }
@@ -2106,7 +2643,8 @@ impl Layer for Router {
         request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ReadResult> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .read(request, cancel)
             .await
     }
@@ -2116,7 +2654,8 @@ impl Layer for Router {
         request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<LocalDelegate> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .materialize(request, cancel)
             .await
     }
@@ -2126,7 +2665,8 @@ impl Layer for Router {
         request: Request<WriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .write(request, cancel)
             .await
     }
@@ -2136,7 +2676,8 @@ impl Layer for Router {
         request: Request<WriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .write_stream(request, cancel)
             .await
     }
@@ -2146,7 +2687,8 @@ impl Layer for Router {
         request: Request<WriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteRedirectBatch> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .write_redirect(request, cancel)
             .await
     }
@@ -2156,7 +2698,8 @@ impl Layer for Router {
         request: Request<ContinueWriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteStep> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .continue_write(request, cancel)
             .await
     }
@@ -2166,18 +2709,9 @@ impl Layer for Router {
         request: Request<DeleteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .delete(request, cancel)
-            .await
-    }
-
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        self.route(&request.input.prefix)?
-            .list(request, cancel)
             .await
     }
 
@@ -2186,25 +2720,51 @@ impl Layer for Router {
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        self.route(&request.input.prefix)?
+        self.route_with_auth_state(&request.input.prefix, &request.extensions, cancel.as_ref())
+            .await?
             .list_stream(request, cancel)
             .await
+    }
+
+    async fn update_layer_config(
+        &self,
+        request: Request<LayerConfigUpdateRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        if request.input.target == self.name {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "router configuration is not mutable at runtime",
+            ));
+        }
+        // A C backend built on the default unsupported vtable, or an older
+        // plugin that leaves the slot NULL, answers Unsupported for every
+        // target, so Unsupported cannot stop the search for a later owner.
+        let mut unsupported = None;
+        for child in &self.state.children {
+            match child
+                .update_layer_config(request.clone(), cancel.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code() == ErrorCode::NotFound => continue,
+                Err(error) if error.code() == ErrorCode::Unsupported => {
+                    unsupported.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(unsupported
+            .unwrap_or_else(|| Error::new(ErrorCode::NotFound, "target layer not found")))
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
-        self.route(&request.input.address)?
+    ) -> Result<ListStream> {
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .list_versions(request, cancel)
             .await
     }
@@ -2214,7 +2774,8 @@ impl Layer for Router {
         request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .get_latest_version(request, cancel)
             .await
     }
@@ -2224,7 +2785,9 @@ impl Layer for Router {
         request: Request<WatchDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ChangeStream> {
-        self.route(&request.input.prefix)?
+        // Forward the selected child's stream with its Pull or Push form intact.
+        self.route_with_auth_state(&request.input.prefix, &request.extensions, cancel.as_ref())
+            .await?
             .watch_directory(request, cancel)
             .await
     }
@@ -2234,7 +2797,8 @@ impl Layer for Router {
         request: Request<CreateDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .create_directory(request, cancel)
             .await
     }
@@ -2244,7 +2808,8 @@ impl Layer for Router {
         request: Request<DeleteDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .delete_directory(request, cancel)
             .await
     }
@@ -2254,8 +2819,16 @@ impl Layer for Router {
         request: Request<CopyRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteStep> {
-        let src = self.route(&request.input.source)?;
-        let dst = self.route(&request.input.destination)?;
+        let src = self
+            .route_with_auth_state(&request.input.source, &request.extensions, cancel.as_ref())
+            .await?;
+        let dst = self
+            .route_with_auth_state(
+                &request.input.destination,
+                &request.extensions,
+                cancel.as_ref(),
+            )
+            .await?;
         if !Arc::ptr_eq(&src, &dst) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -2270,8 +2843,16 @@ impl Layer for Router {
         request: Request<RenameRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        let src = self.route(&request.input.source)?;
-        let dst = self.route(&request.input.destination)?;
+        let src = self
+            .route_with_auth_state(&request.input.source, &request.extensions, cancel.as_ref())
+            .await?;
+        let dst = self
+            .route_with_auth_state(
+                &request.input.destination,
+                &request.extensions,
+                cancel.as_ref(),
+            )
+            .await?;
         if !Arc::ptr_eq(&src, &dst) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -2286,7 +2867,8 @@ impl Layer for Router {
         request: Request<UpdateMetadataRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .update_metadata(request, cancel)
             .await
     }
@@ -2296,7 +2878,8 @@ impl Layer for Router {
         request: Request<CheckAccessRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<AccessDecision> {
-        self.route(&request.input.address)?
+        self.route_with_auth_state(&request.input.address, &request.extensions, cancel.as_ref())
+            .await?
             .check_access(request, cancel)
             .await
     }
@@ -2318,6 +2901,11 @@ impl Layer for Router {
         cancel: Option<CancellationToken>,
     ) -> Result<Connection> {
         let child = self.route_target(&request.input.target)?;
+        // From here until this add returns, an operation whose only route is
+        // an anonymous scheme fallback is held: the connection may be about
+        // to publish a root that serves it. Counted before the add gate, so an
+        // add queued behind another one is pending too.
+        let _settling = self.state.settling.begin_add();
         // Taken AFTER the target lookup, so naming a layer that does not exist
         // is answered immediately rather than queued behind a slow add, and
         // released by this guard's drop on every exit — including a caller whose
@@ -2334,24 +2922,7 @@ impl Layer for Router {
         // whoever held the gate wedged. Nothing has committed at this point, so
         // `Cancelled` is the truthful answer here, unlike after the child has
         // been called.
-        let _adding = match &cancel {
-            Some(token) => {
-                tokio::select! {
-                    // Biased so an already-fired token wins a gate that happens
-                    // to be free: the caller has left, and taking it would be
-                    // work nobody is waiting for.
-                    biased;
-                    () = token.cancelled() => {
-                        return Err(Error::new(
-                            ErrorCode::Cancelled,
-                            "cancelled while waiting for the router's add gate",
-                        ));
-                    }
-                    guard = self.state.add_gate.lock() => guard,
-                }
-            }
-            None => self.state.add_gate.lock().await,
-        };
+        let _adding = self.acquire_add_gate(&cancel).await?;
         // And once more with the gate in hand: the token can fire in the window
         // between the wait ending and the child being called, which is the one
         // moment a cancelled add would still commit.
@@ -2362,7 +2933,7 @@ impl Layer for Router {
         // mutation it is undoing.
         let target = request.input.target.clone();
         let extensions = request.extensions.clone();
-        let mut connection = match child.add_connection(request, cancel.clone()).await {
+        let connection = match child.add_connection(request, cancel.clone()).await {
             Ok(connection) => connection,
             // The child says the add COMMITTED and it could not confirm the rest
             // — the code its own contract reserves for exactly that, and what a
@@ -2380,104 +2951,61 @@ impl Layer for Router {
             // committed to reserve.
             Err(err) => return Err(err),
         };
-        // The child bound this exact `(target, id)`, so any quarantine standing
-        // against it is spent: the id could only be free to bind if the refused
-        // leftover no longer holds it. Lifting here is what keeps a quarantine
-        // from outliving its connection on a multi-target child, where the
-        // listing `retire_confirmed_quarantines` reads cannot tell this key's
-        // row from a sibling target's namesake and so never retires it. Without
-        // this the connection just added would be withheld from the table for
-        // the life of the process while its caller was told `Ok` — registered,
-        // unroutable, and invisible. A refusal below re-records the entry before
-        // it attempts the rollback, so a rolled-back add is not let through by
-        // this.
-        self.state.lift_quarantine(&child, &target, &connection.id);
-        // **Claimed provisionally before anything can suspend this future.**
-        // The child has COMMITTED, and the exclusivity check below may await
-        // `published_claims` to reach its verdict — the one post-commit
-        // suspension point on the ordinary path. A caller future dropped there
-        // (an RPC client that hangs up on a slow or foreign child) unwinds with
-        // the connection registered, no claim, no quarantine, and the add gate
-        // released by `_adding`; against an `updates: false` child nothing ever
-        // reconciles it, so a sibling add could bind the same node, or removing
-        // the incumbent could let this abandoned connection start serving under
-        // the credential it probed with.
-        //
-        // So the widest set it could bind — what it LISTS — is reserved first
-        // and narrowed afterwards. Over-reserving costs nothing that lasts: a
-        // claim held by this child is skipped by `cross_child_conflict` for
-        // this child's own add, it constrains only siblings, and the first
-        // rebuild that publishes at or above its generation drops it. Under-
-        // reserving is the unroutable duplicate this Layer exists to prevent.
-        let provisional = self.state.next_generation();
-        self.state
-            .claim_roots(&child, connection.current_addresses.clone(), provisional);
-        // Graph-wide prefix exclusivity, asked BEFORE the catch-up below so the
-        // table it reads is still the pre-add one — see
-        // [`Router::cross_child_conflict`]. A refusal rolls the newcomer back
-        // off its child and skips the catch-up entirely: the table never saw
-        // the newcomer, so there is nothing to reconcile, and no claim was
-        // recorded for it either.
-        // Checked against what the connection LISTS first, which costs nothing
-        // and is right whenever nothing is contested — the overwhelmingly common
-        // case. Only a verdict that would drop an address is worth paying a
-        // query for: `current_addresses` is not the set of roots a connection
-        // routes (see [`Router::published_claims`]), and the difference only
-        // matters when an entry is about to be treated as a collision.
-        //
-        // Asking unconditionally would put a `list_address_roots` on every add,
-        // which is exactly the call a wedged child never answers — the add path
-        // must not inherit that.
-        let listed = connection.current_addresses.clone();
-        let mut verdict = self.cross_child_conflict(&child, &connection, &listed);
-        if verdict
-            .as_ref()
-            .map_or(true, |kept| kept.len() != listed.len())
-        {
-            let claimable = self.published_claims(&child, &connection).await;
-            verdict = self.cross_child_conflict(&child, &connection, &claimable);
-        }
-        let claimed = match verdict {
-            Ok(claimed) => claimed,
-            Err(conflict) => {
-                // The add is being undone and no catch-up will run, so the
-                // provisional reservation goes with it — otherwise it outlives
-                // the connection it was standing in for and refuses every
-                // sibling on that node forever. Dropped BEFORE the rollback,
-                // not after: the rollback awaits, and the leftover it may fail
-                // to remove is covered by the quarantine
-                // `roll_back_conflicting_add` records first, which withholds
-                // those roots from the table on its own terms.
-                self.state.discard_claims_at(provisional);
-                return Err(self
-                    .roll_back_conflicting_add(&child, &target, extensions, &connection, conflict)
-                    .await);
+        let connection = self
+            .finish_committed_add(
+                &child,
+                Request {
+                    input: &target,
+                    extensions,
+                },
+                connection,
+                false,
+                cancel,
+            )
+            .await?;
+        // Before `_settling` drops: a connection that came back parked keeps
+        // holding those operations with no moment in between where it does not.
+        self.state.observe_connection(&child, &connection);
+        Ok(connection)
+    }
+
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let child = self.route_target(&request.input.key.target)?;
+        let _settling = self.state.settling.begin_add();
+        let _adding = self.acquire_add_gate(&cancel).await?;
+        ovstorage_layer::bail_if_cancelled(&cancel)?;
+        let target = request.input.key.target.clone();
+        let extensions = request.extensions.clone();
+        let incumbent_id = request.input.key.id.clone();
+        let connection = match child.replace_connection(request, cancel.clone()).await {
+            Ok(connection) => connection,
+            Err(err) if err.code() == ErrorCode::CommitAmbiguous => {
+                self.reserve_after_ambiguous_commit(&child).await;
+                return Err(err);
             }
+            Err(err) => return Err(err),
         };
-        // Stamped and claimed with no await in between, so the roots this child
-        // has COMMITTED are on record before anything can interrupt this future.
-        // The catch-up below is detachable by contract — a fired caller token
-        // releases the wait, a failed fan-out publishes nothing — and the gate
-        // is released on both paths, so without the claim the next add would
-        // read a table that never heard of these roots and bind them again. See
-        // [`RouterState::claimed_roots`].
-        let generation = self.state.next_generation();
-        self.state.claim_roots(&child, claimed, generation);
-        // Narrowed, never widened: the exact set is on record above before the
-        // provisional one comes off, so no reader sees a moment where neither
-        // covers a node this connection binds.
-        self.state.discard_claims_at(provisional);
-        self.attribute_one(&child, &mut connection);
-        // The mutation has COMMITTED on the child. The route-table catch-up
-        // that follows is this Layer reconciling with that fact, and it is the
-        // only thing that does so for a child publishing no update stream
-        // (`FileBackend`, any `updates: false` plugin) — such a child has no
-        // watcher to self-heal a table this leaves stale. So the `?` is
-        // load-bearing: returning the connection with an unpublished table
-        // would tell the caller an address is bound that does not route. See
-        // `route_catch_up` for what each failure means and why a cancel here
-        // reports `CommitAmbiguous` rather than `Cancelled`.
-        self.route_catch_up_at(generation, cancel).await?;
+        // The child confirms that the incumbent has retired, even when the
+        // successor uses a different id or publishes different roots.
+        self.state.lift_quarantine(&child, &target, &incumbent_id);
+        self.state.settling.forget(&child, &target, &incumbent_id);
+        let connection = self
+            .finish_committed_add(
+                &child,
+                Request {
+                    input: &target,
+                    extensions,
+                },
+                connection,
+                true,
+                cancel,
+            )
+            .await?;
+        self.state.observe_connection(&child, &connection);
         Ok(connection)
     }
 
@@ -2487,8 +3015,9 @@ impl Layer for Router {
         cancel: Option<CancellationToken>,
     ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
         // Fan out over the children sequentially, forwarding cancel to each so
-        // a slow child keeps the aggregation cancellable; the Router exposes no
-        // live connection-update stream of its own.
+        // a slow child keeps the aggregation cancellable. Retain each child's
+        // snapshot beside its stream: an id-only removal is attributable at
+        // this boundary even when another child holds the same id.
         //
         // **The child that answered is recorded, not discarded.** Flattening is
         // the one point where a row and the child that produced it are still
@@ -2521,26 +3050,93 @@ impl Layer for Router {
         // `owned_targets` on `supports_runtime_add` while still answering ops
         // keyed on their own name — and that name reaches the child that
         // reported it, which is the property this is protecting.
-        let mut connections = Vec::new();
-        for child in &self.state.children {
+        // One pass, and nothing here polls a child's update stream. A plugin
+        // child's stream is drained by a bridge thread that starts on the
+        // stream's first poll (`consume_v2::bridge_update_stream`). Polling it
+        // here, for a caller that may want only the rows, started a thread per
+        // child per listing, and hosts list on hot paths: the C host's
+        // `root_info_for` validates service realms with a listing, and so does
+        // the credential authority. Left unpolled, a stream the caller drops
+        // starts nothing, and a caller that follows it pays only for the
+        // subscriptions it asked for.
+        //
+        // A change a child makes after it was listed, including one while a
+        // later sibling is still being listed, reaches a watch as the stream's
+        // first frames rather than being folded into this snapshot.
+        // Independent child streams provide no global commit barrier either
+        // way. A child that subscribes and then lists in two steps can also
+        // repeat a change its snapshot already reflects. An Added or Updated
+        // overwrites the row; a Removed for a row this Router does not hold
+        // becomes a re-snapshot error, which a C watch answers by re-listing
+        // while its retry budget lasts and which other consumers may treat as
+        // the end of the watch.
+        //
+        // Cancel the streams' private token if listing fails or the returned
+        // stream is discarded, including by a snapshot-only caller that never
+        // polls it.
+        let stream_cancel = cancel
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let cancel_on_drop = stream_cancel.clone().drop_guard();
+        let mut rows = Vec::new();
+        let mut streams = futures::stream::SelectAll::new();
+        // What every child reports here also adds to the hold's records, and
+        // each later frame marks them stale (see `router::hold`).
+        let observed = self.state.begin_router_listing();
+        for (index, child) in self.state.children.iter().enumerate() {
+            ovstorage_layer::bail_if_cancelled(&cancel)?;
             let sole_target = ovstorage_layer::sole_owning_target(&child.owned_targets());
-            let rows = child
-                .list_connections(cx, cancel.clone())
-                .await?
-                .0
-                .connections;
-            connections.extend(rows.into_iter().map(|mut connection| {
+            let (snapshot, updates) = child
+                .list_connections(cx, Some(stream_cancel.clone()))
+                .await?;
+            let connections = snapshot.connections.into_iter().map(|mut connection| {
                 self.attribute_row(child, &sole_target, &mut connection);
                 connection
-            }));
+            });
+            let connections = connections.collect::<Vec<_>>();
+            self.state
+                .observe_caller_snapshot(child, connections.clone(), observed.since);
+            rows.push(connections);
+            if let Some(updates) = updates {
+                // Keep clean EOF distinct from a failed update: live consumers
+                // need a re-snapshot signal when any child stops supplying
+                // updates, including the last child.
+                let ended = futures::stream::once(futures::future::ready(None));
+                streams.push(
+                    updates
+                        .map(Some)
+                        .chain(ended)
+                        .map(move |change| (index, change)),
+                );
+            }
         }
-        Ok((
-            ConnectionSnapshot {
-                connections,
-                updates: false,
-            },
-            None,
-        ))
+        ovstorage_layer::bail_if_cancelled(&cancel)?;
+        self.state.end_router_listing(observed);
+        let snapshot = ConnectionSnapshot {
+            connections: rows.iter().flatten().cloned().collect(),
+            updates: !streams.is_empty(),
+        };
+        if !snapshot.updates {
+            return Ok((snapshot, None));
+        }
+        let state = Arc::clone(&self.state);
+        let merged = streams.map(move |(index, change)| {
+            // A change the hold's records have not seen.
+            state.settling.notify();
+            let change = change.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "router child connection update stream ended; re-snapshot",
+                )
+            })??;
+            apply_connection_watch_change(&state, &mut rows, index, change)
+        });
+        let updates = merged.take_until(async move {
+            let _cancel_on_drop = cancel_on_drop;
+            stream_cancel.cancelled().await;
+        });
+        Ok((snapshot, Some(Box::pin(updates))))
     }
 
     async fn remove_connection(
@@ -2551,7 +3147,15 @@ impl Layer for Router {
         let child = self.route_target(&key.input.target)?;
         let target = key.input.target.clone();
         let id = key.input.id.clone();
-        child.remove_connection(key, cancel.clone()).await?;
+        if let Err(error) = child.remove_connection(key, cancel.clone()).await {
+            // The child may have removed it and still answered an error (a
+            // nested Router whose catch-up failed reports `CommitAmbiguous`):
+            // a held decision lists the children again.
+            self.state.settling.notify();
+            return Err(error);
+        }
+        // A removed connection publishes nothing, so it settles here.
+        self.state.settling.forget(&child, &target, &id);
         // The child confirmed this exact `(target, id)` is gone, which is the
         // one thing a quarantine on it was waiting to hear — and the one thing
         // `retire_confirmed_quarantines` cannot establish from a flattened
@@ -2571,9 +3175,28 @@ impl Layer for Router {
         cancel: Option<CancellationToken>,
     ) -> Result<Connection> {
         let child = self.route_target(&request.input.key.target)?;
+        // Held operations wait while it is in flight; it ends only after the
+        // answer is recorded, so no reader sees neither the update nor its
+        // outcome.
+        let _updating = self.state.settling.begin_update(
+            &child,
+            &request.input.key.target,
+            &request.input.key.id,
+        );
         let mut connection = child.update_connection_credentials(request, cancel).await?;
         self.attribute_one(&child, &mut connection);
+        self.state.observe_connection(&child, &connection);
         Ok(connection)
+    }
+
+    /// Routed by `key.target`, like every connection op.
+    async fn current_access_token(
+        &self,
+        key: Request<ConnectionKey>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        let child = self.route_target(&key.input.target)?;
+        child.current_access_token(key, cancel).await
     }
 
     async fn update_connection_attributes(
@@ -2586,6 +3209,7 @@ impl Layer for Router {
             .update_connection_attributes(request, cancel.clone())
             .await?;
         self.attribute_one(&child, &mut connection);
+        self.state.observe_connection(&child, &connection);
         // Under the same `Ok` invariant as `add_connection`/`remove_connection`:
         // an attribute patch changes what a root advertises (display name,
         // visibility — an alias flipped to `Suppressed` must stop being
@@ -2651,10 +3275,19 @@ impl Layer for Router {
                 credentials,
             }) => {
                 attribute_row_in(&state, &child, &candidate, &mut connection);
+                // A sign-in that completes is a parked connection resuming;
+                // an operation held for it is released once its roots route.
+                state.observe_connection(&child, &connection);
                 Ok(AuthEvent::Succeeded {
                     connection,
                     credentials,
                 })
+            }
+            event @ (Ok(AuthEvent::Failed { .. }) | Ok(AuthEvent::Cancelled) | Err(_)) => {
+                // The flow ended with no connection to record; a held
+                // decision lists the children again.
+                state.settling.notify();
+                event
             }
             other => other,
         })))
@@ -2688,11 +3321,258 @@ pub(crate) fn descriptor(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::sync::Semaphore;
 
     use super::*;
+
+    struct DiagnosticChild {
+        name: &'static str,
+        connections: Vec<Connection>,
+        stall: bool,
+        entered: Semaphore,
+        query_cancel: Mutex<Option<CancellationToken>>,
+    }
+
+    impl DiagnosticChild {
+        fn connection(state: ConnectionAuthState) -> Connection {
+            Connection {
+                id: ConnectionId("private-connection-id".to_string()),
+                backend_kind: "private-backend-kind".to_string(),
+                display_name: "http://private-endpoint.example/services".to_string(),
+                source: ConnectionSource::Runtime { persisted: false },
+                capabilities: Capabilities::empty(),
+                current_addresses: Vec::new(),
+                auth_state: state,
+                last_probed: None,
+                user_metadata: UserMetadata::new(),
+                owning_target: Some("private-target".to_string()),
+                access_mode: None,
+                visible: None,
+                realm: None,
+            }
+        }
+
+        fn new(name: &'static str, connections: Vec<Connection>, stall: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                connections,
+                stall,
+                entered: Semaphore::new(0),
+                query_cancel: Mutex::new(None),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Layer for DiagnosticChild {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("private-kind", LayerType::Backend, true)
+        }
+
+        async fn list_address_roots(
+            &self,
+            _cx: &Extensions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+            Ok((
+                RootInfoSnapshot {
+                    roots: Vec::new(),
+                    updates: false,
+                },
+                None,
+            ))
+        }
+
+        async fn list_connections(
+            &self,
+            _cx: &Extensions,
+            cancel: Option<CancellationToken>,
+        ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
+            *self.query_cancel.lock() = cancel;
+            self.entered.add_permits(1);
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            Ok((
+                ConnectionSnapshot {
+                    connections: self.connections.clone(),
+                    updates: false,
+                },
+                None,
+            ))
+        }
+    }
+
+    fn diagnostic_stat() -> Request<StatRequest> {
+        Request::new(StatRequest {
+            address: Url::parse("omni://unrelated/root/file.usd").unwrap(),
+            options: StatOptions::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn sync_root_info_declines_when_route_table_is_contended() {
+        let child = GatedChild::new();
+        let router = Router::new("r", vec![child], None).await.unwrap();
+        let address = Url::parse(GatedChild::STATIC_ROOT).unwrap();
+        let writer = router.state.routes.write();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let probe = scope.spawn(|| {
+                tx.send(
+                    router
+                        .root_info_for_cached(&address, &Extensions::new())
+                        .is_none(),
+                )
+                .unwrap();
+            });
+            let declined = rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(writer);
+            probe.join().unwrap();
+            assert!(declined.expect("sync probe must finish while the route writer is held"));
+        });
+    }
+
+    #[tokio::test]
+    async fn sync_root_info_releases_route_table_before_child_call() {
+        let child = GatedChild::new();
+        let router = Router::new("r", vec![child.clone()], None).await.unwrap();
+        *child.router_state.lock() = Some(Arc::downgrade(&router.state));
+        let address = Url::parse(GatedChild::STATIC_ROOT).unwrap();
+
+        // The child checks from inside its sync introspection method. This
+        // would fail if Router forwarded the route guard into child code.
+        assert!(
+            router
+                .root_info_for_cached(&address, &Extensions::new())
+                .unwrap()
+                .is_ok()
+        );
+        assert!(router.state.routes.try_write().is_some());
+    }
+
+    #[tokio::test]
+    async fn route_miss_names_only_fixed_auth_states() {
+        let private_error = Error::new(
+            ErrorCode::AuthRequired,
+            "private failure at http://private-endpoint.example/services with private-token",
+        );
+        let awaiting = DiagnosticChild::connection(ConnectionAuthState::AwaitingAuth {
+            reason: AuthReason::Unknown {
+                details: "private-reason-details".to_string(),
+            },
+            last_attempt: Some(AuthAttempt {
+                at: std::time::SystemTime::now(),
+                error: Some(private_error.clone()),
+            }),
+        });
+        let failed = DiagnosticChild::connection(ConnectionAuthState::AuthFailed {
+            error: private_error,
+            attempts: 42,
+        });
+        let denied = DiagnosticChild::connection(ConnectionAuthState::AwaitingAuth {
+            reason: AuthReason::NeverAuthenticated,
+            last_attempt: Some(AuthAttempt {
+                at: std::time::SystemTime::now(),
+                error: Some(Error::new(ErrorCode::PermissionDenied, "private-denial")),
+            }),
+        });
+        let child = DiagnosticChild::new(
+            "private-child",
+            vec![awaiting.clone(), awaiting, failed, denied],
+            false,
+        );
+        let router = Router::new("router", vec![child], None).await.unwrap();
+        let error = router.stat(diagnostic_stat(), None).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NoRoute);
+        assert_eq!(
+            error.message(),
+            "no route matches address; a connection with no roots failed authentication; \
+             a connection with no roots has permission denied; \
+             a connection with no roots is awaiting authentication (unknown)"
+        );
+        assert!(!error.to_string().contains("private"));
+    }
+
+    #[tokio::test]
+    async fn route_miss_without_rootless_parked_connections_stays_plain() {
+        let mut rooted = DiagnosticChild::connection(ConnectionAuthState::AwaitingAuth {
+            reason: AuthReason::NeverAuthenticated,
+            last_attempt: None,
+        });
+        rooted.current_addresses = vec![Url::parse("omni://known/root/").unwrap()];
+        let child = DiagnosticChild::new(
+            "private-child",
+            vec![
+                rooted,
+                DiagnosticChild::connection(ConnectionAuthState::Anonymous),
+                DiagnosticChild::connection(ConnectionAuthState::Authenticated {
+                    last_authenticated_at: std::time::SystemTime::now(),
+                    expires_at: None,
+                }),
+            ],
+            false,
+        );
+        let router = Router::new("router", vec![child], None).await.unwrap();
+        let error = router.stat(diagnostic_stat(), None).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NoRoute);
+        assert_eq!(error.message(), "no route matches address");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_miss_auth_query_is_cancellable() {
+        let child = DiagnosticChild::new("private-child", Vec::new(), true);
+        let router = Arc::new(
+            Router::new("router", vec![child.clone()], None)
+                .await
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let request_cancel = cancel.clone();
+        let call =
+            tokio::spawn(async move { router.stat(diagnostic_stat(), Some(request_cancel)).await });
+        child.entered.acquire().await.unwrap().forget();
+        cancel.cancel();
+        assert_eq!(
+            call.await.unwrap().unwrap_err().code(),
+            ErrorCode::Cancelled
+        );
+        assert!(child.query_cancel.lock().as_ref().unwrap().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_miss_auth_query_times_out_to_plain_noroute() {
+        let children = [
+            DiagnosticChild::new("private-child-a", Vec::new(), true),
+            DiagnosticChild::new("private-child-b", Vec::new(), true),
+        ];
+        let router = Router::new(
+            "router",
+            children
+                .iter()
+                .cloned()
+                .map(|child| child as LayerHandle)
+                .collect(),
+            None,
+        )
+        .await
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let error = router.stat(diagnostic_stat(), None).await.unwrap_err();
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(25));
+        assert_eq!(error.code(), ErrorCode::NoRoute);
+        assert_eq!(error.message(), "no route matches address");
+        for child in children {
+            assert!(child.entered.try_acquire().is_ok());
+            assert!(child.query_cancel.lock().as_ref().unwrap().is_cancelled());
+        }
+    }
 
     /// A router child whose `list_address_roots` can be pinned open on a gate or
     /// made to fail, standing in for a child that commits a connection mutation
@@ -2723,6 +3603,9 @@ mod tests {
         /// routed here" from a refusal the Router produced on its own.
         stats: std::sync::atomic::AtomicUsize,
         copies: std::sync::atomic::AtomicUsize,
+        /// Optional assertion hook proving route introspection calls this child
+        /// only after releasing the Router's route-table read guard.
+        router_state: Mutex<Option<Weak<RouterState>>>,
     }
 
     /// Counts a fan-out for as long as it is parked in the child, updating the
@@ -2779,6 +3662,7 @@ mod tests {
                 adds: std::sync::atomic::AtomicUsize::new(0),
                 stats: std::sync::atomic::AtomicUsize::new(0),
                 copies: std::sync::atomic::AtomicUsize::new(0),
+                router_state: Mutex::new(None),
             })
         }
 
@@ -2813,6 +3697,10 @@ mod tests {
 
         fn root_info(root: &str) -> RootInfo {
             RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: Url::parse(root).unwrap(),
                 display_name: None,
                 layer_kind: "gated".to_string(),
@@ -2879,12 +3767,10 @@ mod tests {
         /// Answers from this child's own published roots through the shared
         /// table, as a backend layer does: the Router routes to the child, and
         /// the child's table — with the same second tier — names the root.
-        async fn root_info_for(
-            &self,
-            url: &Url,
-            _cx: &Extensions,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<RootInfo> {
+        fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+            if let Some(state) = self.router_state.lock().as_ref().and_then(Weak::upgrade) {
+                assert!(state.routes.try_write().is_some());
+            }
             let table = RouteTable::build(
                 self.roots
                     .read()
@@ -2893,10 +3779,21 @@ mod tests {
                     .map(|root| (root, ()))
                     .collect(),
             );
-            table
-                .lookup(url)
-                .map(|(root, ())| root.clone())
-                .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
+            Some(
+                table
+                    .lookup(url)
+                    .map(|(root, ())| root.clone())
+                    .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address")),
+            )
+        }
+
+        async fn root_info_for(
+            &self,
+            url: &Url,
+            cx: &Extensions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<RootInfo> {
+            self.root_info_for_cached(url, cx).unwrap()
         }
 
         async fn stat(
@@ -2950,6 +3847,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             })
         }
 
@@ -2992,6 +3892,381 @@ mod tests {
             target: "gated".to_string(),
             id: ConnectionId("gated".to_string()),
         })
+    }
+
+    /// A connection-owning child that swaps rows under one guard and publishes
+    /// no update stream, so only the Router's catch-up can update its routes.
+    struct ReplacingChild(Arc<TenantChild>);
+
+    #[async_trait]
+    impl Layer for ReplacingChild {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            self.0.descriptor()
+        }
+
+        fn owned_targets(&self) -> Vec<String> {
+            self.0.owned_targets()
+        }
+
+        async fn list_address_roots(
+            &self,
+            cx: &Extensions,
+            cancel: Option<CancellationToken>,
+        ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+            self.0.list_address_roots(cx, cancel).await
+        }
+
+        async fn replace_connection(
+            &self,
+            request: Request<ReplaceConnectionRequest>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<Connection> {
+            ovstorage_layer::bail_if_cancelled(&cancel)?;
+            let Some(ConfigValue::String(root)) = request.input.connection.config.get("root_url")
+            else {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "root_url is required",
+                ));
+            };
+            let root = Url::parse(root)
+                .map_err(|_| Error::new(ErrorCode::InvalidArgument, "root_url is not a URL"))?;
+            let mut connections = self.0.connections.lock();
+            let incumbent = connections
+                .iter_mut()
+                .find(|connection| connection.id == request.input.key.id)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "no such connection"))?;
+            let mut successor = incumbent.clone();
+            successor.id = ConnectionId(format!("{}-successor", incumbent.id.0));
+            successor.current_addresses = vec![root];
+            *incumbent = successor.clone();
+            if self.0.ambiguous_adds.load(Ordering::SeqCst) {
+                return Err(Error::new(
+                    ErrorCode::CommitAmbiguous,
+                    "replacement committed",
+                ));
+            }
+            Ok(successor)
+        }
+
+        async fn remove_connection(
+            &self,
+            request: Request<ConnectionKey>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<()> {
+            self.0.remove_connection(request, cancel).await
+        }
+    }
+
+    fn replacement_request(
+        target: &str,
+        id: &ConnectionId,
+        root: &str,
+    ) -> Request<ReplaceConnectionRequest> {
+        Request::new(ReplaceConnectionRequest {
+            key: ConnectionKey {
+                target: target.to_string(),
+                id: id.clone(),
+            },
+            connection: tenant_request(target, root).input.connection,
+        })
+    }
+
+    #[tokio::test]
+    async fn replacement_claims_successor_lifts_incumbent_quarantine_and_catches_up() {
+        let old = "http://origin.example/old/";
+        for new in ["http://origin.example/new/", old] {
+            let tenant = TenantChild::new("tenant").seed(old);
+            let incumbent = tenant.connections.lock()[0].clone();
+            let child: LayerHandle = Arc::new(ReplacingChild(tenant.clone()));
+            let router = Arc::new(Router::new("r", vec![child.clone()], None).await.unwrap());
+            router.state.quarantine(
+                &child,
+                "tenant",
+                &incumbent,
+                incumbent.current_addresses.clone(),
+            );
+            tenant.park_root_query.store(true, Ordering::SeqCst);
+            let replacing = tokio::spawn({
+                let router = router.clone();
+                let request = replacement_request("tenant", &incumbent.id, new);
+                async move { router.replace_connection(request, None).await }
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tenant.wait_until_querying_roots(),
+            )
+            .await
+            .expect("replacement reaches catch-up");
+            assert!(router.state.quarantined.lock().is_empty());
+            {
+                let claims = router.state.claimed_roots.lock();
+                assert_eq!(claims.len(), 1);
+                assert_eq!(claims[0].node.as_str(), new);
+                assert!(Arc::ptr_eq(&claims[0].child, &child));
+            }
+            tenant.park_root_query.store(false, Ordering::SeqCst);
+            tenant.release_root_query();
+            let successor = replacing.await.unwrap().unwrap();
+            assert_ne!(successor.id, incumbent.id);
+            assert_eq!(successor.id, tenant.connections.lock()[0].id);
+            assert_eq!(successor.current_addresses, vec![Url::parse(new).unwrap()]);
+            assert_eq!(successor.owning_target.as_deref(), Some("tenant"));
+            assert_eq!(tenant.connection_count(), 1);
+            assert!(router.state.claimed_roots.lock().is_empty());
+            assert!(Arc::ptr_eq(
+                &router.route(&Url::parse(new).unwrap()).unwrap(),
+                &child
+            ));
+            if new != old {
+                assert_eq!(
+                    router
+                        .route(&Url::parse(old).unwrap())
+                        .err()
+                        .unwrap()
+                        .code(),
+                    ErrorCode::NoRoute
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_default_unsupported_leaves_claims_quarantine_and_table_untouched() {
+        let old = "http://origin.example/old/";
+        let new = "http://origin.example/new/";
+        let tenant = TenantChild::new("tenant").seed(old);
+        let incumbent = tenant.connections.lock()[0].clone();
+        let child: LayerHandle = tenant.clone();
+        let router = Router::new("r", vec![child.clone()], None).await.unwrap();
+        router.state.quarantine(
+            &child,
+            "tenant",
+            &incumbent,
+            incumbent.current_addresses.clone(),
+        );
+        let generation = router.state.next_generation.load(AtomicOrdering::Relaxed);
+        tenant.park_root_query.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.replace_connection(replacement_request("tenant", &incumbent.id, new), None),
+        )
+        .await
+        .expect("unsupported replacement does not query roots")
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        assert_eq!(tenant.connections.lock()[0], incumbent);
+        assert!(router.state.claimed_roots.lock().is_empty());
+        assert_eq!(router.state.quarantined.lock().len(), 1);
+        assert_eq!(
+            router.state.next_generation.load(AtomicOrdering::Relaxed),
+            generation
+        );
+        assert_eq!(tenant.entered_root_query.available_permits(), 0);
+        assert!(router.route(&Url::parse(old).unwrap()).is_ok());
+        assert_eq!(
+            router
+                .route(&Url::parse(new).unwrap())
+                .err()
+                .unwrap()
+                .code(),
+            ErrorCode::NoRoute
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_unknown_target_does_not_wait_for_add_gate() {
+        let router = Router::new("r", vec![TenantChild::new("tenant")], None)
+            .await
+            .unwrap();
+        let _held = router.state.add_gate.lock().await;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.replace_connection(
+                replacement_request(
+                    "unknown",
+                    &ConnectionId("missing".into()),
+                    "http://origin.example/",
+                ),
+                None,
+            ),
+        )
+        .await
+        .expect("unknown target is resolved before taking the gate")
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound);
+        assert!(router.state.claimed_roots.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_cancelled_at_add_gate_preserves_incumbent() {
+        let tenant = TenantChild::new("tenant").seed("http://origin.example/old/");
+        let incumbent = tenant.connections.lock()[0].clone();
+        let child: LayerHandle = Arc::new(ReplacingChild(tenant.clone()));
+        let router = Router::new("r", vec![child], None).await.unwrap();
+        let _held = router.state.add_gate.lock().await;
+        let cancel = CancellationToken::new();
+        let replacing = router.replace_connection(
+            replacement_request("tenant", &incumbent.id, "http://origin.example/new/"),
+            Some(cancel.clone()),
+        );
+        tokio::pin!(replacing);
+        assert!(futures::poll!(&mut replacing).is_pending());
+        cancel.cancel();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), replacing)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Cancelled);
+        assert_eq!(tenant.connections.lock()[0], incumbent);
+        assert!(router.state.claimed_roots.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_sibling_conflict_rolls_back_successor_after_incumbent_retires() {
+        let old = "http://origin.example/old/";
+        let contested = "http://origin.example/contested/";
+        let tenant = TenantChild::new("tenant").seed(old);
+        let incumbent = tenant.connections.lock()[0].clone();
+        let sibling = TenantChild::new("sibling").seed(contested);
+        let child: LayerHandle = Arc::new(ReplacingChild(tenant.clone()));
+        let router = Router::new("r", vec![child, sibling.clone()], None)
+            .await
+            .unwrap();
+        let error = router
+            .replace_connection(
+                replacement_request("tenant", &incumbent.id, contested),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+        assert!(error.message().contains("retired the incumbent"));
+        assert!(error.message().contains("successor was removed"));
+        assert!(error.message().contains("another layer in this graph"));
+        assert!(error.message().contains("re-read the connection list"));
+        assert_eq!(tenant.connection_count(), 0);
+        assert_eq!(tenant.removals.load(Ordering::SeqCst), 1);
+        assert!(router.state.claimed_roots.lock().is_empty());
+        assert_eq!(sibling.connection_count(), 1);
+        assert!(Arc::ptr_eq(
+            &router.route(&Url::parse(contested).unwrap()).unwrap(),
+            &(sibling.clone() as LayerHandle)
+        ));
+        assert_eq!(
+            router
+                .route(&Url::parse(old).unwrap())
+                .err()
+                .unwrap()
+                .code(),
+            ErrorCode::NoRoute
+        );
+        router
+            .add_connection(tenant_request("sibling", old), None)
+            .await
+            .expect("replacement rollback releases the incumbent's root");
+        assert_eq!(sibling.connection_count(), 2);
+        assert!(Arc::ptr_eq(
+            &router.route(&Url::parse(old).unwrap()).unwrap(),
+            &(sibling as LayerHandle)
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacement_conflict_with_failed_catch_up_reports_ambiguous_commit() {
+        let old = "http://origin.example/old/";
+        let contested = "http://origin.example/contested/";
+        let tenant = TenantChild::new("tenant").seed(old);
+        let incumbent = tenant.connections.lock()[0].clone();
+        let sibling = TenantChild::new("sibling").seed(contested);
+        let child: LayerHandle = Arc::new(ReplacingChild(tenant.clone()));
+        let router = Router::new("r", vec![child, sibling.clone()], None)
+            .await
+            .unwrap();
+        sibling.fail_root_query.store(true, Ordering::SeqCst);
+        let error = router
+            .replace_connection(
+                replacement_request("tenant", &incumbent.id, contested),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+        assert!(error.message().contains("root re-query failed"));
+        assert_eq!(tenant.connection_count(), 0);
+        assert_eq!(tenant.removals.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling.connection_count(), 1);
+        assert!(router.state.claimed_roots.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_conflict_with_failed_rollback_preserves_cleanup_hint() {
+        let old = "http://origin.example/old/";
+        let contested = "http://origin.example/contested/";
+        let tenant = TenantChild::new("tenant").seed(old);
+        let incumbent = tenant.connections.lock()[0].clone();
+        let sibling = TenantChild::new("sibling").seed(contested);
+        let child: LayerHandle = Arc::new(ReplacingChild(tenant.clone()));
+        let router = Router::new("r", vec![child, sibling.clone()], None)
+            .await
+            .unwrap();
+        tenant.fail_removals.store(true, Ordering::SeqCst);
+        let error = router
+            .replace_connection(
+                replacement_request("tenant", &incumbent.id, contested),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+        assert_eq!(
+            error.next_action(),
+            Some(ovstorage_layer::NEXT_ACTION_REFUSED_LEFTOVER)
+        );
+        assert!(error.message().contains("removal failed"));
+        assert_eq!(tenant.connection_count(), 1);
+        assert_ne!(tenant.connections.lock()[0].id, incumbent.id);
+        assert_eq!(tenant.removals.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling.connection_count(), 1);
+        assert!(router.state.claimed_roots.lock().is_empty());
+        assert_eq!(router.state.quarantined.lock().len(), 1);
+        assert_eq!(
+            router
+                .route(&Url::parse(old).unwrap())
+                .err()
+                .unwrap()
+                .code(),
+            ErrorCode::NoRoute
+        );
+        assert!(Arc::ptr_eq(
+            &router.route(&Url::parse(contested).unwrap()).unwrap(),
+            &(sibling as LayerHandle)
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacement_ambiguous_commit_reserves_successor_roots() {
+        let tenant = TenantChild::new("tenant").seed("http://origin.example/old/");
+        let incumbent = tenant.connections.lock()[0].clone();
+        let child: LayerHandle = Arc::new(ReplacingChild(tenant.clone()));
+        let router = Router::new("r", vec![child.clone()], None).await.unwrap();
+        tenant.ambiguous_adds.store(true, Ordering::SeqCst);
+        let new = "http://origin.example/new/";
+        let error = router
+            .replace_connection(replacement_request("tenant", &incumbent.id, new), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+        assert_eq!(error.message(), "replacement committed");
+        assert_ne!(tenant.connections.lock()[0].id, incumbent.id);
+        let claims = router.state.claimed_roots.lock();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].node.as_str(), new);
+        assert!(Arc::ptr_eq(&claims[0].child, &child));
     }
 
     // ---- The route table's second tier, seen from the Router -------------
@@ -3052,12 +4327,17 @@ mod tests {
         assert_eq!(granted.stats.load(Ordering::SeqCst), 1);
         let serving = router.route(&elsewhere).expect("the address routes");
         assert!(Arc::ptr_eq(&serving, &(granted.clone() as LayerHandle)));
+        let sync_root = router
+            .root_info_for_cached(&elsewhere, &Extensions::new())
+            .expect("scheme fallback answers synchronously")
+            .expect("the child serves the fallback root");
 
         let root = router
             .root_info_for(&elsewhere, &Extensions::new(), None)
             .await
             .expect("introspection follows the same route");
         assert_eq!(root, GatedChild::marked_scheme_root());
+        assert_eq!(sync_root, root);
         assert_eq!(root.connection_id, None);
         assert_eq!(root.root.as_str(), "gated:///");
     }
@@ -3318,6 +4598,10 @@ mod tests {
                 return Ok((
                     RootInfoSnapshot {
                         roots: vec![RootInfo {
+                            services: Vec::new(),
+                            services_refreshed_at_unix_nanos: 0,
+                            reads_in_place: false,
+                            case_insensitive: false,
                             root: self.root.clone(),
                             display_name: None,
                             layer_kind: "subscribe-foreignish".to_string(),
@@ -3354,6 +4638,647 @@ mod tests {
             }
             std::future::pending().await
         }
+    }
+
+    /// Answers construction, then parks every watcher rebuild until cancellation
+    /// or forever, depending on whether the child cooperates with its token.
+    struct WatchedChild {
+        calls: AtomicUsize,
+        cooperative: bool,
+        entered: Arc<Semaphore>,
+        cancelled: Arc<Semaphore>,
+        root: Url,
+    }
+
+    impl WatchedChild {
+        fn new(cooperative: bool) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                cooperative,
+                entered: Arc::new(Semaphore::new(0)),
+                cancelled: Arc::new(Semaphore::new(0)),
+                root: Url::parse("watched:///static/").unwrap(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Layer for WatchedChild {
+        fn name(&self) -> &str {
+            "watched"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("watched", LayerType::Backend, true)
+        }
+
+        fn owned_targets(&self) -> Vec<String> {
+            vec![format!("watched-{:p}", self)]
+        }
+
+        async fn list_address_roots(
+            &self,
+            _cx: &Extensions,
+            cancel: Option<CancellationToken>,
+        ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok((
+                    RootInfoSnapshot {
+                        roots: vec![RootInfo {
+                            services: Vec::new(),
+                            services_refreshed_at_unix_nanos: 0,
+                            reads_in_place: false,
+                            case_insensitive: false,
+                            root: self.root.clone(),
+                            display_name: None,
+                            layer_kind: "watched".to_string(),
+                            connection_id: None,
+                            owning_target: None,
+                            capabilities: Capabilities::empty(),
+                            range_read_strategy: RangeReadStrategy::default(),
+                            source: RouteSource::Static {
+                                layer: ConfigLayer::Programmatic,
+                            },
+                            visible: true,
+                            visibility: AddressVisibility::Visible,
+                            alias_state: None,
+                            icon: None,
+                            user_metadata: UserMetadata::new(),
+                        }],
+                        updates: false,
+                    },
+                    None,
+                ));
+            }
+            self.entered.add_permits(1);
+            let cancel = cancel.expect("the watcher rebuild must pass a cancellation token");
+            let observed_cancel = cancel.clone();
+            let cancelled = Arc::clone(&self.cancelled);
+            // Observe from a separate task: the watcher's biased select! may
+            // drop this child's future before it can observe cancellation.
+            tokio::spawn(async move {
+                observed_cancel.cancelled().await;
+                cancelled.add_permits(1);
+            });
+            if self.cooperative {
+                cancel.cancelled().await;
+                Err(Error::new(ErrorCode::Cancelled, "watched child cancelled"))
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    struct InvalidationChild {
+        name: &'static str,
+        roots: Vec<RootInfo>,
+        invalidated: std::sync::Mutex<Vec<Url>>,
+    }
+
+    impl InvalidationChild {
+        fn new(name: &'static str, roots: Vec<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                roots: roots.into_iter().map(GatedChild::root_info).collect(),
+                invalidated: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// The same child, built from roots the string constructor cannot
+        /// spell — the marked scheme-fallback root above all, whose marker
+        /// lives in `user_metadata`.
+        fn with_roots(name: &'static str, roots: Vec<RootInfo>) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                roots,
+                invalidated: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn invalidated(&self) -> Vec<Url> {
+            self.invalidated.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Layer for InvalidationChild {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("invalidate-child", LayerType::Backend, true)
+        }
+
+        fn invalidate_cached_metadata_subtree(&self, prefix: &Url) {
+            self.invalidated.lock().unwrap().push(prefix.clone());
+        }
+
+        async fn list_address_roots(
+            &self,
+            _cx: &Extensions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+            Ok((
+                RootInfoSnapshot {
+                    roots: self.roots.clone(),
+                    updates: false,
+                },
+                None,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_fans_out_to_routes_below_the_prefix() {
+        let left = InvalidationChild::new("left", vec!["omniverse://server/project-a/"]);
+        let right = InvalidationChild::new("right", vec!["omniverse://server/project-b/"]);
+        let router = RouterFactoryImpl
+            .create_router(
+                "router",
+                &LayerConfig::new(),
+                vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let broad = Url::parse("omniverse://server/").unwrap();
+        router.invalidate_cached_metadata_subtree(&broad);
+
+        assert_eq!(left.invalidated(), vec![broad.clone()]);
+        assert_eq!(right.invalidated(), vec![broad]);
+    }
+
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_uses_the_roots_case_rule_in_both_directions() {
+        for case_insensitive in [false, true] {
+            let mut root = GatedChild::root_info("file:///C:/Data/");
+            root.case_insensitive = case_insensitive;
+            let child = InvalidationChild::with_roots("file", vec![root]);
+            let router = Router::new("r", vec![child.clone() as LayerHandle], None)
+                .await
+                .unwrap();
+
+            let prefixes: Vec<Url> = ["file:///c:/data/", "file:///c:/data/x", "file:///c:/"]
+                .into_iter()
+                .map(|prefix| address::parse(prefix).unwrap())
+                .collect();
+            assert_eq!(router.route(&prefixes[1]).is_ok(), case_insensitive);
+            for prefix in &prefixes {
+                router.invalidate_cached_metadata_subtree(prefix);
+            }
+
+            assert_eq!(
+                child.invalidated(),
+                if case_insensitive {
+                    prefixes
+                } else {
+                    Vec::new()
+                },
+                "each root uses its own case rule for equal, descendant and ancestor sweeps",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_reaches_nested_folded_roots_under_a_credential_prefix()
+     {
+        let mut outer_root = GatedChild::root_info("gated://host/Root/");
+        outer_root.case_insensitive = true;
+        let outer = InvalidationChild::with_roots("outer", vec![outer_root]);
+        let mut nested_root = GatedChild::root_info("gated://host/Root/Nested/");
+        nested_root.case_insensitive = true;
+        let nested = InvalidationChild::with_roots("nested", vec![nested_root]);
+        let exact = InvalidationChild::new("exact", vec!["gated://host/Root/Exact/"]);
+        let fallback =
+            InvalidationChild::with_roots("fallback", vec![GatedChild::marked_scheme_root()]);
+        let router = Router::new(
+            "r",
+            vec![
+                outer.clone() as LayerHandle,
+                nested.clone() as LayerHandle,
+                exact.clone() as LayerHandle,
+                fallback.clone() as LayerHandle,
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let signed = address::parse("gated://host/root/?X-Amz-Signature=deadbeef").unwrap();
+        let descendant =
+            address::parse("gated://host/root/nested/key?X-Amz-Signature=deadbeef").unwrap();
+        let serving = router.route(&descendant).unwrap();
+        assert!(Arc::ptr_eq(&serving, &(nested.clone() as LayerHandle)));
+
+        router.invalidate_cached_metadata_subtree(&signed);
+
+        assert_eq!(outer.invalidated(), vec![signed.clone()]);
+        assert_eq!(nested.invalidated(), vec![signed]);
+        assert!(exact.invalidated().is_empty());
+        assert!(fallback.invalidated().is_empty());
+    }
+
+    /// The sweep must reach every child `route` can reach, including the one
+    /// `RouteTable::lookup`'s SECOND tier answers with. A child publishing only
+    /// the marked scheme root serves every unclaimed address on its scheme, yet
+    /// the hostless root (`gated:///`) is an ancestor-or-self of no
+    /// host-qualified prefix in either direction, so the prefix scan alone
+    /// skipped it — leaving its cache stale after a caller's sweep and making
+    /// the no-match debug line claim a prefix that `route` in fact serves.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_reaches_the_scheme_fallback_child() {
+        let fallback =
+            InvalidationChild::with_roots("fallback", vec![GatedChild::marked_scheme_root()]);
+        let router = Router::new("r", vec![fallback.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+
+        let prefix = Url::parse("gated://bucket/dir/").unwrap();
+        let serving = router
+            .route(&prefix)
+            .expect("dispatch routes the prefix by the second tier");
+        assert!(
+            Arc::ptr_eq(&serving, &(fallback.clone() as LayerHandle)),
+            "the premise: this child serves the prefix for DATA",
+        );
+        assert!(
+            !address::is_ancestor_or_self(&prefix, &GatedChild::marked_scheme_root().root)
+                && !address::is_ancestor_or_self(&GatedChild::marked_scheme_root().root, &prefix),
+            "and the prefix scan alone would not have found it",
+        );
+
+        router.invalidate_cached_metadata_subtree(&prefix);
+
+        assert_eq!(fallback.invalidated(), vec![prefix]);
+    }
+
+    /// A prefix carrying a version selector is still routed by the second
+    /// tier (`CARRIED_QUERY_KEYS` names a version of the same object), so the
+    /// sweep must still reach the fallback child for it. The credential gate
+    /// below must not be read as "any query stands the fallback down".
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_reaches_the_fallback_for_a_carried_selector() {
+        let fallback =
+            InvalidationChild::with_roots("fallback", vec![GatedChild::marked_scheme_root()]);
+        let router = Router::new("r", vec![fallback.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+
+        let prefix = Url::parse("gated://bucket/key?versionId=7").unwrap();
+        let serving = router
+            .route(&prefix)
+            .expect("dispatch routes a carried selector by the second tier");
+        assert!(
+            Arc::ptr_eq(&serving, &(fallback.clone() as LayerHandle)),
+            "the premise: this child serves the pinned address for DATA",
+        );
+
+        router.invalidate_cached_metadata_subtree(&prefix);
+
+        assert_eq!(fallback.invalidated(), vec![prefix]);
+    }
+
+    /// A credential-bearing prefix is one `RouteTable::lookup` deliberately
+    /// keeps from the fallback: the signature in the query is the authority the
+    /// caller presented, and an anonymous fallback would discard it. The sweep
+    /// must respect that rather than handing the address — signature and all —
+    /// to a child routing excludes. `is_ancestor_or_self` matches a pinned
+    /// query only by exact equality, so the subtree this prefix stands for
+    /// carries that same credential throughout; there are no query-free
+    /// descendants whose staleness this delivery could excuse.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_withholds_a_credential_prefix_from_the_fallback() {
+        let fallback =
+            InvalidationChild::with_roots("fallback", vec![GatedChild::marked_scheme_root()]);
+        let router = Router::new("r", vec![fallback.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+
+        let prefix = Url::parse("gated://bucket/key?X-Amz-Signature=deadbeef").unwrap();
+        assert!(
+            router.route(&prefix).is_err(),
+            "the premise: dispatch refuses the fallback for a signed address",
+        );
+
+        router.invalidate_cached_metadata_subtree(&prefix);
+
+        assert_eq!(
+            fallback.invalidated(),
+            Vec::<Url>::new(),
+            "the sweep must not reach a child routing excludes",
+        );
+    }
+
+    fn https_invalidation_fallback() -> Arc<InvalidationChild> {
+        let root =
+            ovstorage_layer::scheme_fallback_root("https", "http", Capabilities::empty(), None)
+                .unwrap();
+        InvalidationChild::with_roots("fallback", vec![root])
+    }
+
+    #[tokio::test]
+    async fn signed_https_sweep_reaches_the_serving_fallback() {
+        let fallback = https_invalidation_fallback();
+        let router = Router::new("r", vec![fallback.clone()], None)
+            .await
+            .unwrap();
+        let signed = Url::parse("https://host.example/a/?sig=abc").unwrap();
+
+        assert_eq!(router.route(&signed).unwrap().name(), "fallback");
+        router.invalidate_cached_metadata_subtree(&signed);
+        assert_eq!(fallback.invalidated(), vec![signed]);
+    }
+
+    #[tokio::test]
+    async fn signed_https_sweep_withholds_the_prefix_from_a_shadowed_fallback() {
+        let fallback = https_invalidation_fallback();
+        let covering = InvalidationChild::new("covering", vec!["https://host.example/a/"]);
+        let router = Router::new("r", vec![fallback.clone(), covering.clone()], None)
+            .await
+            .unwrap();
+        let signed = Url::parse("https://host.example/a/b/?sig=abc").unwrap();
+
+        assert_eq!(router.route(&signed).unwrap().name(), "covering");
+        router.invalidate_cached_metadata_subtree(&signed);
+        assert_eq!(covering.invalidated(), vec![signed]);
+        assert!(fallback.invalidated().is_empty());
+
+        let plain = Url::parse("https://host.example/a/b/").unwrap();
+        router.invalidate_cached_metadata_subtree(&plain);
+        assert_eq!(fallback.invalidated(), vec![plain]);
+    }
+
+    #[tokio::test]
+    async fn signed_https_sweep_reaches_both_a_nested_root_and_the_fallback() {
+        let fallback = https_invalidation_fallback();
+        let nested = InvalidationChild::new("nested", vec!["https://host.example/a/b/"]);
+        let router = Router::new("r", vec![fallback.clone(), nested.clone()], None)
+            .await
+            .unwrap();
+        let signed = Url::parse("https://host.example/a/?sig=abc").unwrap();
+        let descendant = Url::parse("https://host.example/a/b/key?sig=abc").unwrap();
+
+        assert_eq!(router.route(&signed).unwrap().name(), "fallback");
+        assert_eq!(router.route(&descendant).unwrap().name(), "nested");
+        router.invalidate_cached_metadata_subtree(&signed);
+        assert_eq!(nested.invalidated(), vec![signed.clone()]);
+        assert_eq!(fallback.invalidated(), vec![signed]);
+    }
+
+    #[tokio::test]
+    async fn signed_https_sweep_respects_nested_query_pins() {
+        let at_a = InvalidationChild::new("pin-a", vec!["https://host.example/a/b/?sig=A"]);
+        let at_b = InvalidationChild::new("pin-b", vec!["https://host.example/a/b/?sig=B"]);
+        let unpinned = InvalidationChild::new("unpinned", vec!["https://host.example/a/c/"]);
+        let router = Router::new(
+            "r",
+            vec![at_a.clone(), at_b.clone(), unpinned.clone()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let signed = Url::parse("https://host.example/a/?sig=A").unwrap();
+        let descendant = Url::parse("https://host.example/a/b/key?sig=A").unwrap();
+        assert_eq!(router.route(&descendant).unwrap().name(), "pin-a");
+        router.invalidate_cached_metadata_subtree(&signed);
+        assert_eq!(at_a.invalidated(), vec![signed.clone()]);
+        assert!(at_b.invalidated().is_empty());
+        assert_eq!(unpinned.invalidated(), vec![signed.clone()]);
+
+        let version = Url::parse("https://host.example/a/?versionId=7").unwrap();
+        router.invalidate_cached_metadata_subtree(&version);
+        assert_eq!(at_a.invalidated().len(), 1);
+        assert!(at_b.invalidated().is_empty());
+        assert_eq!(unpinned.invalidated().last(), Some(&version));
+
+        // Without a query, the subtree includes descendants under every pin.
+        let plain = Url::parse("https://host.example/a/").unwrap();
+        router.invalidate_cached_metadata_subtree(&plain);
+        assert_eq!(at_a.invalidated().last(), Some(&plain));
+        assert_eq!(at_b.invalidated(), vec![plain.clone()]);
+        assert_eq!(unpinned.invalidated(), vec![signed, version, plain]);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_sweep_reaches_both_a_covering_root_and_the_signed_in_fallback() {
+        let root = ovstorage_layer::signed_in_scheme_fallback_root(
+            "omniverse",
+            "nucleus",
+            Capabilities::empty(),
+            None,
+        )
+        .unwrap();
+        let fallback = InvalidationChild::with_roots("fallback", vec![root]);
+        let covering = InvalidationChild::new("covering", vec!["omniverse://server.example/a/"]);
+        let router = Router::new("r", vec![fallback.clone(), covering.clone()], None)
+            .await
+            .unwrap();
+        let checkpoint = Url::parse("omniverse://server.example/a/?&7").unwrap();
+
+        assert_eq!(router.route(&checkpoint).unwrap().name(), "covering");
+        router.invalidate_cached_metadata_subtree(&checkpoint);
+        assert_eq!(covering.invalidated(), vec![checkpoint.clone()]);
+        assert_eq!(fallback.invalidated(), vec![checkpoint]);
+    }
+
+    /// Nested roots across children are legal (`containment_across_children_is_not_a_collision`),
+    /// and longest-prefix dispatch never selects the ancestor child for an
+    /// address under the nested root. A credential-free prefix still reaches
+    /// that ancestor — it may hold entries cached before the nested root was
+    /// published — but a signed prefix must reach only the child routing
+    /// selects, or the sweep discloses the signature to one routing excludes.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_withholds_a_credential_prefix_from_a_shadowed_ancestor()
+     {
+        let outer = InvalidationChild::new("outer", vec!["gated://host/a/"]);
+        let inner = InvalidationChild::new("inner", vec!["gated://host/a/b/"]);
+        let router = Router::new(
+            "r",
+            vec![outer.clone() as LayerHandle, inner.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let signed = Url::parse("gated://host/a/b/key?X-Amz-Signature=deadbeef").unwrap();
+        let serving = router.route(&signed).expect("the nested root routes it");
+        assert!(
+            Arc::ptr_eq(&serving, &(inner.clone() as LayerHandle)),
+            "the premise: longest prefix selects the nested child",
+        );
+
+        router.invalidate_cached_metadata_subtree(&signed);
+
+        assert_eq!(inner.invalidated(), vec![signed]);
+        assert_eq!(
+            outer.invalidated(),
+            Vec::<Url>::new(),
+            "the sweep must not reach an ancestor child routing shadows",
+        );
+
+        let plain = Url::parse("gated://host/a/b/key").unwrap();
+        router.invalidate_cached_metadata_subtree(&plain);
+
+        assert_eq!(outer.invalidated(), vec![plain.clone()]);
+        assert_eq!(inner.invalidated().last(), Some(&plain));
+    }
+
+    /// A signed DIRECTORY prefix stands for descendants that longest-prefix
+    /// dispatch routes to a nested root's child (`gated://host/a/b/k?sig`
+    /// carries the pinned query, so `is_ancestor_or_self` keeps it in the
+    /// subtree). These roots are query-free, so selecting nested
+    /// roots against the signed prefix itself would match none of them and
+    /// the sweep would stop at the `lookup_prefix` hit; the roots are
+    /// selected with the query stripped instead. The credential gate holds:
+    /// each recipient is the child dispatch selects for the root's own
+    /// signed descendants, never the fallback.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_reaches_a_nested_root_under_a_credential_prefix() {
+        let outer = InvalidationChild::new("outer", vec!["gated://host/a/"]);
+        let inner = InvalidationChild::new("inner", vec!["gated://host/a/b/"]);
+        let router = Router::new(
+            "r",
+            vec![outer.clone() as LayerHandle, inner.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let signed = Url::parse("gated://host/a/?X-Amz-Signature=deadbeef").unwrap();
+        let descendant = Url::parse("gated://host/a/b/key?X-Amz-Signature=deadbeef").unwrap();
+        assert!(
+            address::is_ancestor_or_self(&signed, &descendant),
+            "the premise: the signed descendant is in the swept subtree",
+        );
+        let serving = router
+            .route(&descendant)
+            .expect("the nested root routes it");
+        assert!(
+            Arc::ptr_eq(&serving, &(inner.clone() as LayerHandle)),
+            "and dispatch sends it to the nested child",
+        );
+
+        router.invalidate_cached_metadata_subtree(&signed);
+
+        assert_eq!(outer.invalidated(), vec![signed.clone()]);
+        assert_eq!(
+            inner.invalidated(),
+            vec![signed],
+            "the sweep must reach the child serving the subtree's descendants",
+        );
+    }
+
+    /// A carried selector takes the credential-FREE branch
+    /// (`generated_rule_may_answer` admits `versionId`), and that branch's
+    /// two-direction scan hits the same shape the credential branch had to
+    /// solve: `gated://host/a/?versionId=7` pins its query, these roots
+    /// are query-free, so neither direction of `is_ancestor_or_self`
+    /// selects the nested root `gated://host/a/b/` — whose child is exactly
+    /// where `lookup_prefix` routes the prefix's pinned descendants. Root
+    /// selection must strip the query here too; the delivered address keeps
+    /// the selector.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_reaches_a_nested_root_under_a_carried_selector() {
+        let outer = InvalidationChild::new("outer", vec!["gated://host/a/"]);
+        let inner = InvalidationChild::new("inner", vec!["gated://host/a/b/"]);
+        let router = Router::new(
+            "r",
+            vec![outer.clone() as LayerHandle, inner.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let pinned = Url::parse("gated://host/a/?versionId=7").unwrap();
+        let descendant = Url::parse("gated://host/a/b/key?versionId=7").unwrap();
+        assert!(
+            address::is_ancestor_or_self(&pinned, &descendant),
+            "the premise: the pinned descendant is in the swept subtree",
+        );
+        let serving = router
+            .route(&descendant)
+            .expect("the nested root routes it");
+        assert!(
+            Arc::ptr_eq(&serving, &(inner.clone() as LayerHandle)),
+            "and dispatch sends it to the nested child",
+        );
+
+        router.invalidate_cached_metadata_subtree(&pinned);
+
+        assert_eq!(outer.invalidated(), vec![pinned.clone()]);
+        assert_eq!(
+            inner.invalidated(),
+            vec![pinned],
+            "the sweep must reach the child serving the subtree's descendants",
+        );
+    }
+
+    /// URL userinfo is a caller-spelled credential (`address::wire_address`),
+    /// but the query gate never reads it and `is_ancestor_or_self` compares
+    /// scheme, host, port and path only, so a userinfo-bearing prefix takes
+    /// the credential-free fan-out — which reaches a shadowed ancestor and the
+    /// scheme fallback, children routing never selects for the prefix. The
+    /// sweep strips the userinfo up front instead of withholding: every
+    /// recipient is still swept, and each receives the bare prefix, which the
+    /// metadata cache matches against rows cached under any userinfo spelling.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_strips_userinfo_before_the_fan_out() {
+        let outer = InvalidationChild::new("outer", vec!["gated://host/a/"]);
+        let inner = InvalidationChild::new("inner", vec!["gated://host/a/b/"]);
+        let fallback =
+            InvalidationChild::with_roots("fallback", vec![GatedChild::marked_scheme_root()]);
+        let router = Router::new(
+            "r",
+            vec![
+                outer.clone() as LayerHandle,
+                inner.clone() as LayerHandle,
+                fallback.clone() as LayerHandle,
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let credentialed = Url::parse("gated://reader:secret@host/a/b/key").unwrap();
+        let bare = Url::parse("gated://host/a/b/key").unwrap();
+        router.invalidate_cached_metadata_subtree(&credentialed);
+
+        assert_eq!(inner.invalidated(), vec![bare.clone()]);
+        assert_eq!(
+            outer.invalidated(),
+            vec![bare.clone()],
+            "the shadowed ancestor is swept, but never sees the caller's userinfo",
+        );
+        assert_eq!(
+            fallback.invalidated(),
+            vec![bare],
+            "and so is the scheme fallback",
+        );
+    }
+
+    /// A child reachable by BOTH tiers is swept once. The prefix scan and the
+    /// fallback tier name the same handle here, and an invalidation is not
+    /// idempotent for a counting cache.
+    #[tokio::test]
+    async fn invalidate_cached_metadata_subtree_sweeps_a_dual_tier_child_once() {
+        let both = InvalidationChild::with_roots(
+            "both",
+            vec![
+                GatedChild::root_info("gated://bucket/dir/"),
+                GatedChild::marked_scheme_root(),
+            ],
+        );
+        let router = Router::new("r", vec![both.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+
+        let prefix = Url::parse("gated://bucket/dir/").unwrap();
+        router.invalidate_cached_metadata_subtree(&prefix);
+
+        assert_eq!(both.invalidated(), vec![prefix]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3431,6 +5356,10 @@ mod tests {
 
         fn root_info(root: &Url, index: usize) -> RootInfo {
             RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: root.clone(),
                 display_name: None,
                 layer_kind: "slow".to_string(),
@@ -3486,6 +5415,7 @@ mod tests {
         ) -> Result<Connection> {
             let added = self.added_root();
             self.roots.write().push(RootInfo {
+                case_insensitive: false,
                 root: added.clone(),
                 ..Self::root_info(&self.root, 0)
             });
@@ -3500,6 +5430,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             })
         }
     }
@@ -3923,6 +5856,8 @@ mod tests {
         let child = GatedChild::new();
         let router = Router::new("r", vec![child.clone()], None).await.unwrap();
         let added = Url::parse(GatedChild::ROOT).unwrap();
+        let cx = Extensions::new();
+        assert!(router.root_info_for_cached(&added, &cx).is_none());
 
         // Subscribed before anything publishes, so the broadcast can be asserted
         // on as well as the table: a stream consumer has no route table of its
@@ -3947,7 +5882,15 @@ mod tests {
             .add_connection(gated_connection_request(), None)
             .await
             .expect("add_connection");
-        assert!(router.route(&added).is_ok());
+        assert_eq!(
+            router
+                .root_info_for_cached(&added, &cx)
+                .unwrap()
+                .unwrap()
+                .root,
+            added,
+            "the next inline query sees the newly published route",
+        );
 
         // Now let the straggler finish. Its older snapshot must be discarded.
         child.gate.add_permits(1);
@@ -4013,7 +5956,7 @@ mod tests {
             Err(Error::new(ErrorCode::Internal, "lagged")),
             Ok(RootInfoChange::Snapshot(Vec::new())),
         ]));
-        spawn_root_watcher(Arc::downgrade(&router), stream, router.cancel.clone());
+        spawn_root_watcher(Arc::downgrade(&router.state), stream, router.cancel.clone());
 
         let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut count = 0;
@@ -4054,7 +5997,7 @@ mod tests {
             Ok(RootInfoChange::Snapshot(Vec::new())),
         ]));
         let start = tokio::time::Instant::now();
-        spawn_root_watcher(Arc::downgrade(&router), stream, router.cancel.clone());
+        spawn_root_watcher(Arc::downgrade(&router.state), stream, router.cancel.clone());
 
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut count = 0;
@@ -4077,6 +6020,55 @@ mod tests {
             "consecutive errors must incur backoff, not hot-loop (elapsed {:?})",
             start.elapsed()
         );
+    }
+
+    async fn last_router_handle_drop_during_pending_rebuild(cooperative: bool) {
+        let child = WatchedChild::new(cooperative);
+        let router = Arc::new(
+            Router::new("r", vec![child.clone() as LayerHandle], None)
+                .await
+                .unwrap(),
+        );
+        let weak_router = Arc::downgrade(&router);
+        let weak_state = Arc::downgrade(&router.state);
+        let stream: RootInfoUpdateStream = Box::pin(
+            futures::stream::iter(vec![Ok(RootInfoChange::Snapshot(Vec::new()))])
+                .chain(futures::stream::pending()),
+        );
+        spawn_root_watcher(Arc::downgrade(&router.state), stream, router.cancel.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.entered.acquire())
+            .await
+            .expect("the watcher must enter the pending child root query")
+            .expect("the entered semaphore must remain open")
+            .forget();
+
+        drop(router);
+        assert!(
+            weak_router.upgrade().is_none(),
+            "the watcher must not hold the Router across its rebuild",
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.cancelled.acquire())
+            .await
+            .expect("Router drop must cancel the pending child root query")
+            .expect("the cancelled semaphore must remain open")
+            .forget();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while weak_state.upgrade().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the watcher must release RouterState without the child answering the query");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_router_handle_cancels_a_cooperative_pending_rebuild() {
+        last_router_handle_drop_during_pending_rebuild(true).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_router_handle_releases_a_watcher_parked_on_a_blackholing_child() {
+        last_router_handle_drop_during_pending_rebuild(false).await;
     }
 
     /// A connection-owning child in the shape of plugin-http: every connection
@@ -4216,6 +6208,10 @@ mod tests {
 
         fn root_info(&self, connection: &Connection, root: &Url) -> RootInfo {
             RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: root.clone(),
                 display_name: None,
                 layer_kind: "tenant".to_string(),
@@ -4264,6 +6260,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             };
             self.connections.lock().push(connection);
             Arc::clone(self)
@@ -4360,6 +6359,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: self.authenticated_as.lock().clone(),
+                access_mode: None,
+                visible: None,
+                realm: None,
             };
             // A bundle rides along so a test can prove the Router's
             // reconstruction of this event does not drop it.
@@ -4393,6 +6395,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             })
         }
 
@@ -4476,6 +6481,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             };
             connections.push(connection.clone());
             if self.ambiguous_adds.load(Ordering::SeqCst) {
@@ -4596,6 +6604,9 @@ mod tests {
                     last_probed: None,
                     user_metadata: UserMetadata::new(),
                     owning_target: None,
+                    access_mode: None,
+                    visible: None,
+                    realm: None,
                 },
             ));
             Arc::clone(self)
@@ -4724,6 +6735,9 @@ mod tests {
                 last_probed: None,
                 user_metadata: UserMetadata::new(),
                 owning_target: None,
+                access_mode: None,
+                visible: None,
+                realm: None,
             };
             self.connections
                 .lock()
@@ -4766,6 +6780,1145 @@ mod tests {
                 display_name: None,
             },
         })
+    }
+
+    struct ConnectionWatchChild {
+        name: &'static str,
+        rows: Mutex<Vec<Connection>>,
+        changes: broadcast::Sender<ConnectionChange>,
+        block_listing: AtomicBool,
+        listing_entered: Semaphore,
+        listing_release: Semaphore,
+        listing_cancel: Mutex<Option<CancellationToken>>,
+        always_ready: AtomicBool,
+        listing_calls: AtomicUsize,
+        stream_end: Mutex<CancellationToken>,
+        finite_updates: Mutex<Option<Vec<ConnectionChange>>>,
+    }
+
+    impl ConnectionWatchChild {
+        fn new(name: &'static str, id: &str) -> Arc<Self> {
+            Self::with_capacity(name, id, 4)
+        }
+
+        fn with_capacity(name: &'static str, id: &str, capacity: usize) -> Arc<Self> {
+            let (changes, _) = broadcast::channel(capacity);
+            Arc::new(Self {
+                name,
+                rows: Mutex::new(vec![Self::row(id)]),
+                changes,
+                block_listing: AtomicBool::new(false),
+                listing_entered: Semaphore::new(0),
+                listing_release: Semaphore::new(0),
+                listing_cancel: Mutex::new(None),
+                always_ready: AtomicBool::new(false),
+                listing_calls: AtomicUsize::new(0),
+                stream_end: Mutex::new(CancellationToken::new()),
+                finite_updates: Mutex::new(None),
+            })
+        }
+
+        fn row(id: &str) -> Connection {
+            let mut row = DiagnosticChild::connection(ConnectionAuthState::Anonymous);
+            row.id = ConnectionId(id.to_string());
+            row.owning_target = None;
+            row
+        }
+
+        fn push(&self, change: ConnectionChange) {
+            let mut rows = self.rows.lock();
+            match &change {
+                ConnectionChange::Added(connection) | ConnectionChange::Updated(connection) => {
+                    if let Some(retained) = rows.iter_mut().find(|row| row.id == connection.id) {
+                        *retained = connection.clone();
+                    } else {
+                        rows.push(connection.clone());
+                    }
+                }
+                ConnectionChange::Removed { id } => rows.retain(|row| row.id != *id),
+                ConnectionChange::Snapshot(connections) => *rows = connections.clone(),
+            }
+            let _ = self.changes.send(change);
+        }
+
+        fn end_updates(&self) {
+            let mut stream_end = self.stream_end.lock();
+            stream_end.cancel();
+            *stream_end = CancellationToken::new();
+        }
+
+        async fn wait_for_listing(&self) {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.listing_entered.acquire(),
+            )
+            .await
+            .expect("the child listing starts")
+            .expect("the listing gate stays open")
+            .forget();
+        }
+    }
+
+    #[async_trait]
+    impl Layer for ConnectionWatchChild {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("connection-watch", LayerType::Backend, true)
+        }
+
+        fn owned_targets(&self) -> Vec<String> {
+            vec![self.name.to_string()]
+        }
+
+        async fn list_address_roots(
+            &self,
+            _cx: &Extensions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+            Ok((
+                RootInfoSnapshot {
+                    roots: Vec::new(),
+                    updates: false,
+                },
+                None,
+            ))
+        }
+
+        async fn list_connections(
+            &self,
+            _cx: &Extensions,
+            cancel: Option<CancellationToken>,
+        ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
+            self.listing_calls.fetch_add(1, Ordering::SeqCst);
+            *self.listing_cancel.lock() = cancel;
+            if self.block_listing.load(Ordering::SeqCst) {
+                self.listing_entered.add_permits(1);
+                self.listing_release
+                    .acquire()
+                    .await
+                    .expect("the listing gate stays open")
+                    .forget();
+            }
+            let rows = self.rows.lock();
+            let updates: ConnectionUpdateStream = if let Some(changes) =
+                &*self.finite_updates.lock()
+            {
+                Box::pin(futures::stream::iter(changes.clone().into_iter().map(Ok)))
+            } else if self.always_ready.load(Ordering::SeqCst) {
+                let row = rows[0].clone();
+                Box::pin(futures::stream::repeat_with(move || {
+                    Ok(ConnectionChange::Updated(row.clone()))
+                }))
+            } else {
+                Box::pin(
+                    BroadcastStream::new(self.changes.subscribe()).map(|change| {
+                        change.map_err(|e| Error::new(ErrorCode::ResourceExhausted, e.to_string()))
+                    }),
+                )
+            };
+            Ok((
+                ConnectionSnapshot {
+                    connections: rows.clone(),
+                    updates: true,
+                },
+                Some(Box::pin(updates.take_until(
+                    self.stream_end.lock().clone().cancelled_owned(),
+                ))),
+            ))
+        }
+    }
+
+    async fn next_connection_change(
+        stream: &mut ConnectionUpdateStream,
+    ) -> Result<ConnectionChange> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("the connection update arrives")
+            .expect("the connection stream stays open")
+    }
+
+    /// Applies a Router's frames to `rows` the way a watch does, until `done`.
+    async fn follow_connection_updates(
+        updates: &mut ConnectionUpdateStream,
+        mut rows: Vec<Connection>,
+        done: impl Fn(&[Connection]) -> bool,
+    ) -> Result<Vec<Connection>> {
+        while !done(&rows) {
+            match next_connection_change(updates).await? {
+                ConnectionChange::Added(row) | ConnectionChange::Updated(row) => {
+                    match rows.iter_mut().find(|retained| {
+                        retained.id == row.id && retained.owning_target == row.owning_target
+                    }) {
+                        Some(retained) => *retained = row,
+                        None => rows.push(row),
+                    }
+                }
+                ConnectionChange::Removed { id } => rows.retain(|row| row.id != id),
+                ConnectionChange::Snapshot(all) => rows = all,
+            }
+        }
+        Ok(rows)
+    }
+
+    fn connection_row_keys(rows: &[Connection]) -> Vec<(Option<&str>, &str)> {
+        rows.iter()
+            .map(|row| (row.owning_target.as_deref(), row.id.0.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn connection_watch_fanout_changes_reach_the_watch() {
+        let left = ConnectionWatchChild::with_capacity("left", "shared", 256);
+        left.push(ConnectionChange::Added(ConnectionWatchChild::row(
+            "tracked",
+        )));
+        let right = ConnectionWatchChild::new("right", "shared");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        right.block_listing.store(true, Ordering::SeqCst);
+        let cx = Extensions::new();
+        let during_fanout = async {
+            right.wait_for_listing().await;
+            assert_eq!(left.changes.receiver_count(), 1);
+            for index in 0..200 {
+                let mut row = ConnectionWatchChild::row("tracked");
+                row.display_name = format!("left during fan-out {index}");
+                left.push(ConnectionChange::Updated(row));
+            }
+            left.push(ConnectionChange::Removed {
+                id: ConnectionId("shared".into()),
+            });
+            let mut row = ConnectionWatchChild::row("shared");
+            row.display_name = "right during fan-out".into();
+            right.push(ConnectionChange::Updated(row));
+            right.listing_release.add_permits(1);
+        };
+        let (listed, ()) = tokio::join!(router.list_connections(&cx, None), during_fanout);
+        let (snapshot, updates) = listed.unwrap();
+        assert!(snapshot.updates);
+        // Each child's rows are as of its own listing: left's from before the
+        // changes it made while right was still being listed, right's from
+        // after its own.
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![
+                (Some("left"), "shared"),
+                (Some("left"), "tracked"),
+                (Some("right"), "shared")
+            ]
+        );
+        assert_eq!(snapshot.connections[2].display_name, "right during fan-out");
+        // Left's stream started at its snapshot, so a watch receives those
+        // changes as its first frames and converges on the children's state.
+        let mut updates = updates.unwrap();
+        let rows = follow_connection_updates(&mut updates, snapshot.connections, |rows| {
+            rows.iter()
+                .any(|row| row.display_name == "left during fan-out 199")
+                && !rows
+                    .iter()
+                    .any(|row| row.owning_target.as_deref() == Some("left") && row.id.0 == "shared")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            connection_row_keys(&rows),
+            vec![(Some("left"), "tracked"), (Some("right"), "shared")]
+        );
+        let mut row = ConnectionWatchChild::row("tracked");
+        row.display_name = "after the fan-out".into();
+        left.push(ConnectionChange::Updated(row));
+        let ConnectionChange::Updated(row) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("later changes keep arriving");
+        };
+        assert_eq!(row.display_name, "after the fan-out");
+        assert_eq!(row.owning_target.as_deref(), Some("left"));
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_fanout_burst_reaches_the_watch_in_order() {
+        let left = ConnectionWatchChild::with_capacity("left", "shared", 4096);
+        left.push(ConnectionChange::Added(ConnectionWatchChild::row(
+            "obsolete",
+        )));
+        let right = ConnectionWatchChild::new("right", "shared");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        right.block_listing.store(true, Ordering::SeqCst);
+        let cx = Extensions::new();
+        let during_fanout = async {
+            right.wait_for_listing().await;
+            for index in 0..2300 {
+                let mut row = ConnectionWatchChild::row("shared");
+                row.display_name = format!("buffered {index}");
+                left.push(ConnectionChange::Updated(row));
+            }
+            left.push(ConnectionChange::Added(ConnectionWatchChild::row("new")));
+            left.push(ConnectionChange::Removed {
+                id: ConnectionId("obsolete".into()),
+            });
+            right.block_listing.store(false, Ordering::SeqCst);
+            right.listing_release.add_permits(1);
+        };
+        let (listed, ()) = tokio::join!(router.list_connections(&cx, None), during_fanout);
+        // A burst during the fan-out neither holds the listing open nor costs
+        // a re-listing: each child is listed once.
+        let (snapshot, updates) = listed.unwrap();
+        for child in [&left, &right] {
+            assert_eq!(child.listing_calls.load(Ordering::SeqCst), 1);
+        }
+        // Left was listed before the burst, so the watch receives every frame
+        // of it, in the order left produced them.
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![
+                (Some("left"), "shared"),
+                (Some("left"), "obsolete"),
+                (Some("right"), "shared"),
+            ]
+        );
+        let mut updates = updates.unwrap();
+        for index in 0..2300 {
+            let ConnectionChange::Updated(row) =
+                next_connection_change(&mut updates).await.unwrap()
+            else {
+                panic!("frame {index} is the next buffered update");
+            };
+            assert_eq!(row.display_name, format!("buffered {index}"));
+            assert_eq!(row.owning_target.as_deref(), Some("left"));
+        }
+        let ConnectionChange::Added(row) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("the addition follows the updates");
+        };
+        assert_eq!(row.id.0, "new");
+        assert_eq!(
+            next_connection_change(&mut updates).await.unwrap(),
+            ConnectionChange::Removed {
+                id: ConnectionId("obsolete".into())
+            }
+        );
+        drop(updates);
+        for child in [&left, &right] {
+            assert_eq!(child.changes.receiver_count(), 0);
+            assert!(child.listing_cancel.lock().as_ref().unwrap().is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_watch_fanout_lag_requests_a_fresh_snapshot() {
+        let left = ConnectionWatchChild::new("left", "id");
+        let right = ConnectionWatchChild::new("right", "id");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        right.block_listing.store(true, Ordering::SeqCst);
+        let cx = Extensions::new();
+        let during_fanout = async {
+            right.wait_for_listing().await;
+            for index in 0..8 {
+                left.push(ConnectionChange::Added(ConnectionWatchChild::row(
+                    &format!("during-fanout-{index}"),
+                )));
+            }
+            right.listing_release.add_permits(1);
+        };
+        let (listed, ()) = tokio::join!(router.list_connections(&cx, None), during_fanout);
+        let (snapshot, updates) = listed.unwrap();
+        // Left's rows are as of its listing, before the additions.
+        assert_eq!(snapshot.connections.len(), 2);
+        // Its stream lagged behind them, so a watch is told to re-snapshot
+        // rather than being handed a partial history.
+        let mut updates = updates.unwrap();
+        let error = next_connection_change(&mut updates).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ResourceExhausted);
+        drop(updates);
+        right.block_listing.store(false, Ordering::SeqCst);
+        let (snapshot, updates) = router.list_connections(&cx, None).await.unwrap();
+        assert_eq!(snapshot.connections.len(), 10);
+        for index in 0..8 {
+            assert!(snapshot.connections.iter().any(|row| {
+                row.owning_target.as_deref() == Some("left")
+                    && row.id.0 == format!("during-fanout-{index}")
+            }));
+        }
+        drop(updates);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_initial_snapshot_reports_ended_child_through_updates() {
+        let left = ConnectionWatchChild::new("left", "id");
+        let right = ConnectionWatchChild::new("right", "id");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        right.block_listing.store(true, Ordering::SeqCst);
+        let cx = Extensions::new();
+        let during_fanout = async {
+            right.wait_for_listing().await;
+            left.rows.lock().clear();
+            left.end_updates();
+            right.listing_release.add_permits(1);
+        };
+        let (listed, ()) = tokio::join!(router.list_connections(&cx, None), during_fanout);
+        let (snapshot, updates) = listed.expect("clean EOF keeps the child snapshots usable");
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![(Some("left"), "id"), (Some("right"), "id")]
+        );
+        assert!(snapshot.updates);
+        let mut updates = updates.unwrap();
+        let error = next_connection_change(&mut updates).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ResourceExhausted);
+        assert!(error.to_string().contains("stream ended; re-snapshot"));
+        assert_eq!(right.changes.receiver_count(), 1);
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+        for child in [&left, &right] {
+            assert!(
+                child
+                    .listing_cancel
+                    .lock()
+                    .as_ref()
+                    .expect("the listing supplies a private cancellation token")
+                    .is_cancelled()
+            );
+        }
+        right.block_listing.store(false, Ordering::SeqCst);
+        let (snapshot, updates) = router.list_connections(&cx, None).await.unwrap();
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![(Some("right"), "id")]
+        );
+        drop(updates);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_finite_child_updates_reach_the_watch() {
+        for with_sibling in [false, true] {
+            for with_changes in [false, true] {
+                let child = ConnectionWatchChild::new("finite", "initial");
+                let sibling = ConnectionWatchChild::new("sibling", "initial");
+                let mut added = ConnectionWatchChild::row("added");
+                added.display_name = "final name".to_string();
+                *child.finite_updates.lock() = Some(if with_changes {
+                    vec![
+                        ConnectionChange::Added(ConnectionWatchChild::row("added")),
+                        ConnectionChange::Updated(added),
+                        ConnectionChange::Removed {
+                            id: ConnectionId("initial".to_string()),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                });
+                let mut children = vec![child.clone() as LayerHandle];
+                if with_sibling {
+                    children.push(sibling.clone() as LayerHandle);
+                }
+                let router = Router::new("router", children, None).await.unwrap();
+                let cancel = CancellationToken::new();
+                let (snapshot, updates) = router
+                    .list_connections(&Extensions::new(), Some(cancel.clone()))
+                    .await
+                    .expect("a finite child stream leaves the listing usable");
+                let mut expected = vec![(Some("finite"), "initial")];
+                if with_sibling {
+                    expected.push((Some("sibling"), "initial"));
+                }
+                assert_eq!(connection_row_keys(&snapshot.connections), expected);
+                assert!(snapshot.updates);
+                let mut updates = updates.unwrap();
+                let mut rows = snapshot.connections.clone();
+                if with_changes {
+                    rows = follow_connection_updates(&mut updates, rows, |rows| {
+                        rows.iter().any(|row| row.display_name == "final name")
+                            && !rows.iter().any(|row| {
+                                row.owning_target.as_deref() == Some("finite")
+                                    && row.id.0 == "initial"
+                            })
+                    })
+                    .await
+                    .unwrap();
+                    assert!(rows.iter().any(|row| {
+                        row.owning_target.as_deref() == Some("finite") && row.id.0 == "added"
+                    }));
+                }
+                // The end of the finite stream is a re-snapshot signal.
+                let error = next_connection_change(&mut updates).await.unwrap_err();
+                assert_eq!(error.code(), ErrorCode::ResourceExhausted);
+                assert!(error.to_string().contains("stream ended; re-snapshot"));
+                if with_sibling {
+                    let mut row = ConnectionWatchChild::row("initial");
+                    row.display_name = "live update".to_string();
+                    sibling.push(ConnectionChange::Updated(row));
+                    let ConnectionChange::Updated(row) =
+                        next_connection_change(&mut updates).await.unwrap()
+                    else {
+                        panic!("the sibling keeps delivering after the EOF signal");
+                    };
+                    assert_eq!(row.owning_target.as_deref(), Some("sibling"));
+                    assert_eq!(row.display_name, "live update");
+                }
+                cancel.cancel();
+                assert!(updates.next().await.is_none());
+                drop(updates);
+                assert!(child.listing_cancel.lock().as_ref().unwrap().is_cancelled());
+                assert_eq!(sibling.changes.receiver_count(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_watch_continuously_ready_child_does_not_hold_the_listing() {
+        let child = ConnectionWatchChild::new("child", "id");
+        child.always_ready.store(true, Ordering::SeqCst);
+        let router = Router::new("router", vec![child.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        // Nothing drains the child's stream during the listing, so a child
+        // that is always ready is listed once and the snapshot comes back.
+        let (snapshot, updates) = router
+            .list_connections(&Extensions::new(), Some(cancel.clone()))
+            .await
+            .unwrap();
+        assert_eq!(child.listing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![(Some("child"), "id")]
+        );
+        let mut updates = updates.unwrap();
+        let ConnectionChange::Updated(row) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("the watch receives the child's updates");
+        };
+        assert_eq!(row.owning_target.as_deref(), Some("child"));
+        drop(updates);
+        assert!(child.listing_cancel.lock().as_ref().unwrap().is_cancelled());
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn connection_watch_resyncs_a_removal_of_a_row_it_does_not_hold() {
+        let child = ConnectionWatchChild::new("child", "id");
+        let router = Router::new("router", vec![child.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+        let (_, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let mut updates = updates.unwrap();
+        // A child that subscribes before it lists can repeat a removal its
+        // snapshot already reflects, but an id-only removal of an unknown
+        // row can also follow an earlier one that took the wrong row. The
+        // watch cannot tell which, so it re-snapshots.
+        let _ = child.changes.send(ConnectionChange::Removed {
+            id: ConnectionId("not-held".into()),
+        });
+        let error = next_connection_change(&mut updates).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ResourceExhausted);
+        drop(updates);
+    }
+
+    #[tokio::test]
+    async fn connection_listing_with_a_cancelled_token_is_cancelled() {
+        let child = ConnectionWatchChild::new("child", "id");
+        let router = Router::new("router", vec![child.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = router
+            .list_connections(&Extensions::new(), Some(cancel))
+            .await
+            .err()
+            .expect("a cancelled caller gets no snapshot");
+        assert_eq!(error.code(), ErrorCode::Cancelled);
+        assert_eq!(child.listing_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_ambiguous_child_removal_requests_a_fresh_snapshot() {
+        let left = ConnectionWatchChild::new("left", "shared");
+        let mut another_target = ConnectionWatchChild::row("shared");
+        another_target.owning_target = Some("legacy".into());
+        left.rows.lock().push(another_target);
+        let right = ConnectionWatchChild::new("right", "other");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        right.block_listing.store(true, Ordering::SeqCst);
+        let cx = Extensions::new();
+        let during_fanout = async {
+            right.wait_for_listing().await;
+            left.push(ConnectionChange::Removed {
+                id: ConnectionId("shared".into()),
+            });
+            right.listing_release.add_permits(1);
+        };
+        let (listed, ()) = tokio::join!(router.list_connections(&cx, None), during_fanout);
+        let (snapshot, updates) = listed.unwrap();
+        assert_eq!(snapshot.connections.len(), 3);
+        // The removal names no target, and left holds the id under two, so
+        // the watch is told to re-snapshot rather than guess which row went.
+        let mut updates = updates.unwrap();
+        let error = next_connection_change(&mut updates).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ResourceExhausted);
+        drop(updates);
+        for child in [&left, &right] {
+            assert_eq!(child.changes.receiver_count(), 0);
+        }
+        right.block_listing.store(false, Ordering::SeqCst);
+        let (snapshot, updates) = router.list_connections(&cx, None).await.unwrap();
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![(Some("right"), "other")]
+        );
+        drop(updates);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_drop_unpolled_updates_cancels_children() {
+        let child = ConnectionWatchChild::new("child", "id");
+        let router = Router::new("router", vec![child.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let (_, updates) = router
+            .list_connections(&Extensions::new(), Some(cancel.clone()))
+            .await
+            .unwrap();
+        let child_cancel = child
+            .listing_cancel
+            .lock()
+            .clone()
+            .expect("the listing supplies a private cancellation token");
+        assert!(!child_cancel.is_cancelled());
+        drop(updates);
+        assert!(child_cancel.is_cancelled());
+        assert!(!cancel.is_cancelled());
+        assert_eq!(child.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_merge_preserves_duplicate_id_removal_provenance() {
+        let left = ConnectionWatchChild::new("left", "shared");
+        let right = ConnectionWatchChild::new("right", "shared");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        let (snapshot, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert!(snapshot.updates);
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![(Some("left"), "shared"), (Some("right"), "shared")]
+        );
+        let mut updates = updates.unwrap();
+
+        // Queue both commits before reading. A re-list would already include
+        // the re-added row and lose the first removal's provenance.
+        left.push(ConnectionChange::Removed {
+            id: ConnectionId("shared".into()),
+        });
+        let mut replacement = ConnectionWatchChild::row("shared");
+        replacement.owning_target = Some("right".into());
+        left.push(ConnectionChange::Added(replacement));
+        let ConnectionChange::Snapshot(rows) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("a colliding removal carries an attributed snapshot");
+        };
+        assert_eq!(connection_row_keys(&rows), vec![(Some("right"), "shared")]);
+        let ConnectionChange::Added(row) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("the re-add follows the removal");
+        };
+        assert_eq!(row.owning_target.as_deref(), Some("left"));
+
+        right.push(ConnectionChange::Removed {
+            id: ConnectionId("shared".into()),
+        });
+        let ConnectionChange::Snapshot(rows) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("the other child's removal retains the first child");
+        };
+        assert_eq!(connection_row_keys(&rows), vec![(Some("left"), "shared")]);
+        left.push(ConnectionChange::Removed {
+            id: ConnectionId("shared".into()),
+        });
+        assert_eq!(
+            next_connection_change(&mut updates).await.unwrap(),
+            ConnectionChange::Removed {
+                id: ConnectionId("shared".into())
+            }
+        );
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_nested_snapshots_keep_sibling_rows() {
+        let left = ConnectionWatchChild::new("left", "shared");
+        let right = ConnectionWatchChild::new("right", "shared");
+        let inner = Arc::new(
+            Router::new(
+                "inner",
+                vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let static_child = TenantChild::new("static").seed("http://static.example/");
+        let outer = Router::new(
+            "outer",
+            vec![inner as LayerHandle, static_child as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let (snapshot, updates) = outer
+            .list_connections(&Extensions::new(), Some(cancel.clone()))
+            .await
+            .unwrap();
+        assert_eq!(snapshot.connections.len(), 3);
+        let mut updates = updates.unwrap();
+        left.push(ConnectionChange::Removed {
+            id: ConnectionId("shared".into()),
+        });
+        let ConnectionChange::Snapshot(rows) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("a nested removal remains an attributed snapshot");
+        };
+        assert_eq!(
+            connection_row_keys(&rows),
+            vec![(Some("right"), "shared"), (Some("static"), "static-seed")]
+        );
+
+        let mut authenticated = ConnectionWatchChild::row("shared");
+        authenticated.auth_state = ConnectionAuthState::Authenticated {
+            last_authenticated_at: std::time::SystemTime::UNIX_EPOCH,
+            expires_at: None,
+        };
+        right.push(ConnectionChange::Updated(authenticated));
+        let ConnectionChange::Updated(row) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("incremental auth updates pass through both routers");
+        };
+        assert_eq!(row.owning_target.as_deref(), Some("right"));
+        assert!(matches!(
+            row.auth_state,
+            ConnectionAuthState::Authenticated { .. }
+        ));
+        right.push(ConnectionChange::Snapshot(Vec::new()));
+        let ConnectionChange::Snapshot(rows) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("a child snapshot preserves the outer sibling");
+        };
+        assert_eq!(
+            connection_row_keys(&rows),
+            vec![(Some("static"), "static-seed")]
+        );
+        cancel.cancel();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), updates.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+    }
+
+    async fn connection_watch_alias_router(
+        left: &Arc<ConnectionWatchChild>,
+        right: &Arc<ConnectionWatchChild>,
+    ) -> LayerHandle {
+        let router = Arc::new(
+            Router::new(
+                "router",
+                vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        AliasWrapperFactory::with_rules(AliasRules {
+            aliases: vec![(
+                Url::parse("alias:///public/").unwrap(),
+                Url::parse("http://objects.example/").unwrap(),
+            )],
+        })
+        .create_wrapper("alias", &LayerConfig::new(), router, None)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn connection_watch_alias_preserves_local_rows_in_router_snapshot() {
+        let left = ConnectionWatchChild::new("left", "shared");
+        let right = ConnectionWatchChild::new("right", "shared");
+        let alias = connection_watch_alias_router(&left, &right).await;
+        let (initial, updates) = alias
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert!(initial.updates);
+        let local = initial.connections[0].clone();
+        assert_eq!(local.owning_target.as_deref(), Some("alias"));
+        assert_eq!(
+            connection_row_keys(&initial.connections),
+            vec![
+                (Some("alias"), local.id.0.as_str()),
+                (Some("left"), "shared"),
+                (Some("right"), "shared")
+            ]
+        );
+        let mut updates = updates.unwrap();
+
+        left.push(ConnectionChange::Removed {
+            id: ConnectionId("shared".into()),
+        });
+        let ConnectionChange::Snapshot(rows) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("a colliding child removal carries a replacement snapshot");
+        };
+        assert_eq!(
+            connection_row_keys(&rows),
+            vec![
+                (Some("alias"), local.id.0.as_str()),
+                (Some("right"), "shared")
+            ]
+        );
+        assert_eq!(rows[0], local);
+        let (current, current_updates) = alias
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(rows, current.connections);
+        drop(current_updates);
+
+        // An inner connection can share the alias's id. Its incremental
+        // lifecycle must not change the alias state retained for snapshots.
+        let mut colliding = ConnectionWatchChild::row(&local.id.0);
+        right.push(ConnectionChange::Added(colliding.clone()));
+        colliding.owning_target = Some("right".into());
+        assert_eq!(
+            next_connection_change(&mut updates).await.unwrap(),
+            ConnectionChange::Added(colliding.clone())
+        );
+        colliding.display_name = "inner update".into();
+        right.push(ConnectionChange::Updated(colliding.clone()));
+        assert_eq!(
+            next_connection_change(&mut updates).await.unwrap(),
+            ConnectionChange::Updated(colliding)
+        );
+        right.push(ConnectionChange::Removed {
+            id: local.id.clone(),
+        });
+        assert_eq!(
+            next_connection_change(&mut updates).await.unwrap(),
+            ConnectionChange::Removed {
+                id: local.id.clone()
+            }
+        );
+        right.push(ConnectionChange::Snapshot(Vec::new()));
+        let ConnectionChange::Snapshot(rows) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("an empty child snapshot still retains the alias row");
+        };
+        assert_eq!(rows, vec![local]);
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_alias_snapshots_follow_delivered_local_changes() {
+        let left = ConnectionWatchChild::new("left", "shared");
+        let right = ConnectionWatchChild::new("right", "shared");
+        let alias = connection_watch_alias_router(&left, &right).await;
+        let (initial, updates) = alias
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let mut local_rows = vec![initial.connections[0].clone()];
+        let mut updates = updates.unwrap();
+
+        // All mutations commit before polling. Replacement snapshots must
+        // reflect delivered local events, including rows removed by a later
+        // event that is still queued on the local stream.
+        let added = alias
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "alias".into(),
+                    connection: ConnectionRequest {
+                        backend_kind: ALIAS_KIND.into(),
+                        config: HashMap::from([
+                            ("id".into(), ConfigValue::String("runtime".into())),
+                            (
+                                "from".into(),
+                                ConfigValue::String("alias:///runtime/".into()),
+                            ),
+                            (
+                                "to".into(),
+                                ConfigValue::String("http://runtime.example/".into()),
+                            ),
+                        ]),
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: Some("added".into()),
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let key = ConnectionKey {
+            target: "alias".into(),
+            id: added.id.clone(),
+        };
+        let updated = alias
+            .update_connection_attributes(
+                Request::new(UpdateConnectionAttributesRequest {
+                    key: key.clone(),
+                    patch: AttributePatch {
+                        display_name: Some("updated".into()),
+                        ..AttributePatch::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        alias
+            .remove_connection(Request::new(key), None)
+            .await
+            .unwrap();
+        left.push(ConnectionChange::Removed {
+            id: ConnectionId("shared".into()),
+        });
+        // One child supplies all snapshots so their order is independent of
+        // polling between the router's child streams.
+        left.push(ConnectionChange::Snapshot(Vec::new()));
+        left.push(ConnectionChange::Snapshot(Vec::new()));
+
+        let mut local_events = Vec::new();
+        let mut snapshot_local_states = Vec::new();
+        let mut last_snapshot = Vec::new();
+        for _ in 0..6 {
+            match next_connection_change(&mut updates).await.unwrap() {
+                ConnectionChange::Added(row) => {
+                    assert_eq!(row, added);
+                    local_rows.push(row);
+                    local_events.push("added");
+                }
+                ConnectionChange::Updated(row) => {
+                    assert_eq!(row, updated);
+                    let retained = local_rows
+                        .iter_mut()
+                        .find(|local| local.id == row.id)
+                        .unwrap();
+                    *retained = row;
+                    local_events.push("updated");
+                }
+                ConnectionChange::Removed { id } => {
+                    assert_eq!(id, added.id);
+                    local_rows.retain(|row| row.id != id);
+                    local_events.push("removed");
+                }
+                ConnectionChange::Snapshot(rows) => {
+                    assert_eq!(&rows[..local_rows.len()], local_rows.as_slice());
+                    assert_eq!(
+                        connection_row_keys(&rows[local_rows.len()..]),
+                        vec![(Some("right"), "shared")]
+                    );
+                    snapshot_local_states.push(local_rows.clone());
+                    last_snapshot = rows;
+                }
+            }
+        }
+        assert_eq!(local_events, vec!["added", "updated", "removed"]);
+        assert_eq!(snapshot_local_states.len(), 3);
+        assert!(
+            snapshot_local_states
+                .iter()
+                .any(|rows| rows.contains(&added))
+        );
+        assert!(
+            snapshot_local_states
+                .iter()
+                .any(|rows| rows.contains(&updated))
+        );
+        let (current, current_updates) = alias
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(last_snapshot, current.connections);
+        drop(current_updates);
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_child_lag_requests_a_fresh_snapshot() {
+        let child = ConnectionWatchChild::new("child", "id");
+        let router = Router::new("router", vec![child.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+        let (_, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let mut updates = updates.unwrap();
+        for index in 0..8 {
+            let mut row = ConnectionWatchChild::row("id");
+            row.display_name = index.to_string();
+            child.push(ConnectionChange::Updated(row));
+        }
+        assert_eq!(
+            next_connection_change(&mut updates)
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceExhausted
+        );
+        drop(updates);
+        let (snapshot, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.connections[0].display_name, "7");
+        assert_eq!(
+            snapshot.connections[0].owning_target.as_deref(),
+            Some("child")
+        );
+        drop(updates);
+        assert_eq!(child.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_child_end_requests_a_fresh_snapshot() {
+        let left = ConnectionWatchChild::new("left", "shared");
+        let right = ConnectionWatchChild::new("right", "shared");
+        let router = Router::new(
+            "router",
+            vec![left.clone() as LayerHandle, right.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+        let (snapshot, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.connections.len(), 2);
+        let mut updates = updates.unwrap();
+
+        // A child closes without a final frame while its sibling stays live.
+        // Its old row must not silently survive in subsequent merged state.
+        left.rows.lock().clear();
+        left.end_updates();
+        assert_eq!(
+            next_connection_change(&mut updates)
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceExhausted
+        );
+        assert_eq!(right.changes.receiver_count(), 1);
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+        for child in [&left, &right] {
+            assert!(
+                child
+                    .listing_cancel
+                    .lock()
+                    .as_ref()
+                    .expect("the listing supplies a private cancellation token")
+                    .is_cancelled()
+            );
+        }
+
+        let (snapshot, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert!(snapshot.updates);
+        assert_eq!(
+            connection_row_keys(&snapshot.connections),
+            vec![(Some("right"), "shared")]
+        );
+        let mut updates = updates.unwrap();
+        let mut row = ConnectionWatchChild::row("shared");
+        row.display_name = "after recovery".into();
+        right.push(ConnectionChange::Updated(row));
+        let ConnectionChange::Updated(row) = next_connection_change(&mut updates).await.unwrap()
+        else {
+            panic!("the sibling keeps delivering after recovery");
+        };
+        assert_eq!(row.owning_target.as_deref(), Some("right"));
+        assert_eq!(row.display_name, "after recovery");
+        drop(updates);
+        assert_eq!(left.changes.receiver_count(), 0);
+        assert_eq!(right.changes.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_watch_without_child_updates_is_snapshot_only() {
+        let child = TenantChild::new("static").seed("http://static.example/");
+        let router = Router::new("router", vec![child as LayerHandle], None)
+            .await
+            .unwrap();
+        let (snapshot, updates) = router
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.connections.len(), 1);
+        assert!(!snapshot.updates);
+        assert!(updates.is_none());
     }
 
     #[tokio::test]
@@ -5846,6 +8999,10 @@ mod tests {
     /// collision scan, which reads only the node and the publishing child.
     fn root_for(address: &str) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: Url::parse(address).unwrap(),
             display_name: None,
             layer_kind: "tenant".to_string(),
@@ -6066,11 +9223,11 @@ mod tests {
     #[tokio::test]
     async fn an_address_a_connection_lists_but_does_not_serve_is_not_a_claim() {
         // `current_addresses` is what a connection LISTS, not what it routes.
-        // The in-tree `AliasWrapper` gives a visibility-override connection the
-        // arbitrary address its rule governs, and a `Hidden` or `Suppressed`
-        // override publishes no root for it — so reading those entries as route
-        // claims refused a valid visibility rule, and rolled it back, merely
-        // because a sibling served the address it governs.
+        // The in-tree `AliasWrapper` once gave a credentialless
+        // visibility-override connection the arbitrary address its rule
+        // governed while publishing no root for it — so reading that entry
+        // as a route claim refused the add and rolled it back merely
+        // because a sibling served the address it governed.
         let (router, prod, stage) = two_tenant_router().await;
         let governed = "http://origin.example/governed/";
         router
@@ -7014,6 +10171,109 @@ mod tests {
             assert_eq!(ovstorage_plugin::redact::origin_only(&url), origin);
         }
     }
+
+    /// A router child for `update_layer_config`. A blanket child answers
+    /// Unsupported for every target, as a C backend on the default unsupported
+    /// vtable or an older plugin with a NULL slot does; any other child owns
+    /// only its own name and records the updates it applies.
+    struct ConfigChild {
+        name: String,
+        blanket_unsupported: bool,
+        applied: Mutex<Vec<LayerConfigUpdateRequest>>,
+    }
+
+    impl ConfigChild {
+        fn new(name: &str, blanket_unsupported: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                blanket_unsupported,
+                applied: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Layer for ConfigChild {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("config-child", LayerType::Backend, true)
+        }
+
+        fn owned_targets(&self) -> Vec<String> {
+            vec![self.name.clone()]
+        }
+
+        async fn update_layer_config(
+            &self,
+            request: Request<LayerConfigUpdateRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<()> {
+            if self.blanket_unsupported {
+                return Err(Error::new(ErrorCode::Unsupported, "no runtime config"));
+            }
+            if request.input.target != self.name {
+                return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
+            }
+            self.applied.lock().push(request.input);
+            Ok(())
+        }
+    }
+
+    fn config_update(target: &str) -> Request<LayerConfigUpdateRequest> {
+        Request::new(LayerConfigUpdateRequest {
+            target: target.to_string(),
+            key: "max_attempts".to_string(),
+            value: ConfigValue::Int(1),
+        })
+    }
+
+    #[tokio::test]
+    async fn update_layer_config_searches_past_a_blanket_unsupported_child() {
+        let blanket = ConfigChild::new("c-backend", true);
+        let owner = ConfigChild::new("retry", false);
+        let router = Router::new(
+            "r",
+            vec![blanket.clone() as LayerHandle, owner.clone() as LayerHandle],
+            None,
+        )
+        .await
+        .unwrap();
+
+        router
+            .update_layer_config(config_update("retry"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.applied.lock().as_slice(),
+            [config_update("retry").input]
+        );
+
+        // No child owns the name, so the blanket child's answer is what is
+        // left; a router over owning children alone answers NotFound.
+        let unknown = router
+            .update_layer_config(config_update("missing"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code(), ErrorCode::Unsupported);
+        let owning_only = Router::new("r", vec![owner.clone() as LayerHandle], None)
+            .await
+            .unwrap();
+        let unknown = owning_only
+            .update_layer_config(config_update("missing"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code(), ErrorCode::NotFound);
+
+        let own = router
+            .update_layer_config(config_update("r"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(own.code(), ErrorCode::Unsupported);
+        assert_eq!(owner.applied.lock().len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -7051,17 +10311,6 @@ mod list_stream_tests {
             ))
         }
 
-        async fn list(
-            &self,
-            _request: Request<ListRequest>,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            Ok(ListPage {
-                items: self.items.clone(),
-                next_page_token: None,
-            })
-        }
-
         async fn list_stream(
             &self,
             _request: Request<ListRequest>,
@@ -7085,6 +10334,10 @@ mod list_stream_tests {
 
     fn root_info(root: &str) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: Url::parse(root).unwrap(),
             display_name: None,
             layer_kind: "listing-child".to_string(),
@@ -7111,7 +10364,7 @@ mod list_stream_tests {
     }
 
     #[tokio::test]
-    async fn streaming_uses_the_buffered_route_and_preserves_child_order() {
+    async fn streaming_routes_by_prefix_and_preserves_child_order() {
         let expected = vec![item("route://host/root/z"), item("route://host/root/a")];
         let child = Arc::new(ListingChild {
             root: root_info("route://host/root/"),
@@ -7119,11 +10372,6 @@ mod list_stream_tests {
         });
         let router = Router::new("router", vec![child], None).await.unwrap();
 
-        let buffered = router
-            .list(request("route://host/root/", ListOptions::default()), None)
-            .await
-            .unwrap()
-            .items;
         let streamed = router
             .list_stream(request("route://host/root/", ListOptions::default()), None)
             .await
@@ -7134,7 +10382,6 @@ mod list_stream_tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
 
-        assert_eq!(streamed, buffered);
         assert_eq!(streamed, expected);
 
         let error = match router
@@ -7148,30 +10395,5 @@ mod list_stream_tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), ErrorCode::NoRoute);
-    }
-
-    #[tokio::test]
-    async fn rejects_page_windows_before_route_selection() {
-        let router = Router::new("router", Vec::new(), None).await.unwrap();
-
-        for options in [
-            ListOptions {
-                max_results: Some(1),
-                ..ListOptions::default()
-            },
-            ListOptions {
-                page_token: Some("next".to_string()),
-                ..ListOptions::default()
-            },
-        ] {
-            let error = match router
-                .list_stream(request("route://host/missing/", options), None)
-                .await
-            {
-                Ok(_) => panic!("a page window must be rejected"),
-                Err(error) => error,
-            };
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
-        }
     }
 }

@@ -10,7 +10,6 @@
 
 use std::time::SystemTime;
 
-use base64::Engine as _;
 use ovstorage_plugin::{Error, ErrorCode, Result};
 use sha2::{Digest, Sha256};
 use tracing::trace;
@@ -33,13 +32,16 @@ pub struct V4Request<'a> {
     pub bucket: &'a str,
     pub object: &'a str,
     pub query: &'a [(String, String)],
+    /// Additional request headers to sign. Names are lower-cased and values
+    /// trimmed; `host` is always signed and cannot be overridden here.
+    pub signed_headers: &'a [(String, String)],
     pub now: SystemTime,
     pub expires_in_seconds: u64,
     pub endpoint: Option<&'a str>,
 }
 
-/// A signed URL plus the `host:` header it must be issued against (the
-/// signature only signs `host`, so the request must hit that exact host).
+/// A signed URL plus the `host:` header it must be issued against. The request
+/// must also carry the additional headers supplied in `V4Request::signed_headers`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedUrl {
     pub url: String,
@@ -61,6 +63,29 @@ pub fn sign_url(sa: &ServiceAccountKey, request: V4Request<'_>) -> Result<Signed
     let credential_scope = format!("{date}/auto/{SERVICE}/{REQUEST_TYPE}");
     let credential = format!("{}/{}", sa.client_email, credential_scope);
 
+    let (scheme, host) = resolve_endpoint(request.endpoint)?;
+    let mut headers = vec![("host".to_string(), host.clone())];
+    for (name, value) in request.signed_headers {
+        let name = name.to_ascii_lowercase();
+        if name.is_empty() || name == "host" {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "V4 signed header names must be non-empty and cannot override host",
+            ));
+        }
+        headers.push((name, value.trim().to_string()));
+    }
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    let canonical_headers = headers
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect::<String>();
+    let signed_headers = headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+
     let mut signed_query: Vec<(String, String)> = vec![
         ("X-Goog-Algorithm".to_string(), ALGORITHM.to_string()),
         ("X-Goog-Credential".to_string(), credential),
@@ -69,7 +94,7 @@ pub fn sign_url(sa: &ServiceAccountKey, request: V4Request<'_>) -> Result<Signed
             "X-Goog-Expires".to_string(),
             request.expires_in_seconds.to_string(),
         ),
-        ("X-Goog-SignedHeaders".to_string(), "host".to_string()),
+        ("X-Goog-SignedHeaders".to_string(), signed_headers.clone()),
     ];
     for (k, v) in request.query {
         signed_query.push((k.clone(), v.clone()));
@@ -85,9 +110,6 @@ pub fn sign_url(sa: &ServiceAccountKey, request: V4Request<'_>) -> Result<Signed
         .join("&");
 
     let canonical_uri = canonical_uri(request.bucket, request.object);
-    let (scheme, host) = resolve_endpoint(request.endpoint)?;
-    let canonical_headers = format!("host:{host}\n");
-    let signed_headers = "host";
     let payload = "UNSIGNED-PAYLOAD";
     let canonical_request = format!(
         "{method}\n{uri}\n{query}\n{headers}\n{signed_headers}\n{payload}",
@@ -159,30 +181,9 @@ fn resolve_endpoint(endpoint: Option<&str>) -> Result<(String, String)> {
     Ok((scheme, host_with_port))
 }
 
-// Shares the JWT issuer's encoding key path so PEM errors report identically.
+// Constant-time RS256 over the service-account private key. See `signing`.
 fn rsa_sign(sa: &ServiceAccountKey, input: &[u8]) -> Result<Vec<u8>> {
-    use jsonwebtoken::crypto::sign;
-    let key =
-        jsonwebtoken::EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|err| {
-            Error::new(
-                ErrorCode::CredentialUnavailable,
-                format!("GCS service-account private key is not RSA PEM: {err}"),
-            )
-        })?;
-    let signature_b64 = sign(input, &key, jsonwebtoken::Algorithm::RS256).map_err(|err| {
-        Error::new(
-            ErrorCode::CredentialUnavailable,
-            format!("V4 RSA-SHA256 signing failed: {err}"),
-        )
-    })?;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(signature_b64)
-        .map_err(|err| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("V4 signature was not valid base64: {err}"),
-            )
-        })
+    crate::signing::rs256_sign(sa, input)
 }
 
 // Each segment percent-encoded; `/` between segments preserved. GCS rejects
@@ -291,6 +292,7 @@ mod tests {
             bucket: "asset-bucket",
             object: "dir/file.txt",
             query: &[],
+            signed_headers: &[],
             now: fixed,
             expires_in_seconds: DEFAULT_EXPIRY_SECONDS,
             endpoint: None,
@@ -321,6 +323,90 @@ mod tests {
     }
 
     #[test]
+    fn signed_url_signature_covers_normalized_sorted_headers() {
+        let cases = [
+            (vec![], "host:storage.googleapis.com\n", "host"),
+            (
+                vec![("X-Goog-If-Generation-Match".into(), " \t42\t ".into())],
+                "host:storage.googleapis.com\nx-goog-if-generation-match:42\n",
+                "host;x-goog-if-generation-match",
+            ),
+            (
+                vec![
+                    ("X-Goog-If-Generation-Match".into(), "42".into()),
+                    ("Content-Type".into(), " text/plain ".into()),
+                ],
+                "content-type:text/plain\nhost:storage.googleapis.com\nx-goog-if-generation-match:42\n",
+                "content-type;host;x-goog-if-generation-match",
+            ),
+        ];
+        for (headers, canonical_headers, signed_headers) in cases {
+            let sa = fixture_sa();
+            let signed = sign_url(
+                &sa,
+                V4Request {
+                    method: "GET",
+                    bucket: "asset-bucket",
+                    object: "dir/file.txt",
+                    query: &[],
+                    signed_headers: &headers,
+                    now: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                    expires_in_seconds: 300,
+                    endpoint: None,
+                },
+            )
+            .expect("sign");
+            let query = format!(
+                "X-Goog-Algorithm=GOOG4-RSA-SHA256\
+                 &X-Goog-Credential=tester%40example.iam.gserviceaccount.com%2F20231114%2Fauto%2Fstorage%2Fgoog4_request\
+                 &X-Goog-Date=20231114T221320Z\
+                 &X-Goog-Expires=300\
+                 &X-Goog-SignedHeaders={}",
+                signed_headers.replace(';', "%3B"),
+            );
+            // The signature binds these exact header lines and the signed-name
+            // list. The empty case pins the complete host-only URL as well.
+            let canonical_request = format!(
+                "GET\n/asset-bucket/dir/file.txt\n{query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
+            );
+            let string_to_sign = format!(
+                "GOOG4-RSA-SHA256\n20231114T221320Z\n20231114/auto/storage/goog4_request\n{}",
+                hex_sha256(canonical_request.as_bytes()),
+            );
+            let signature =
+                hex::encode(rsa_sign(&sa, string_to_sign.as_bytes()).expect("sign fixture"));
+            assert_eq!(
+                signed.url,
+                format!(
+                    "https://storage.googleapis.com/asset-bucket/dir/file.txt?{query}&X-Goog-Signature={signature}"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn signed_url_rejects_empty_header_names_and_host_overrides() {
+        for name in ["", "host", "Host", "HOST"] {
+            let headers = [(name.to_string(), "example.com".to_string())];
+            let error = sign_url(
+                &fixture_sa(),
+                V4Request {
+                    method: "GET",
+                    bucket: "asset-bucket",
+                    object: "dir/file.txt",
+                    query: &[],
+                    signed_headers: &headers,
+                    now: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                    expires_in_seconds: DEFAULT_EXPIRY_SECONDS,
+                    endpoint: None,
+                },
+            )
+            .expect_err("invalid signed header");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "header: {name:?}");
+        }
+    }
+
+    #[test]
     fn signed_url_includes_caller_query_in_canonical_form() {
         let fixed = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let extra = vec![("generation".to_string(), "42".to_string())];
@@ -329,6 +415,7 @@ mod tests {
             bucket: "asset-bucket",
             object: "dir/file.txt",
             query: &extra,
+            signed_headers: &[],
             now: fixed,
             expires_in_seconds: 60,
             endpoint: None,
@@ -346,6 +433,7 @@ mod tests {
             bucket: "asset-bucket",
             object: "dir/file.txt",
             query: &[],
+            signed_headers: &[],
             now: fixed,
             expires_in_seconds: DEFAULT_EXPIRY_SECONDS,
             endpoint: Some("http://localhost:9000"),

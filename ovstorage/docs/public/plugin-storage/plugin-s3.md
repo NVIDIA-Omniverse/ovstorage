@@ -14,9 +14,11 @@ uploads use the native `CreateMultipartUpload` / `UploadPart` /
 `CompleteMultipartUpload` flow.
 
 > The SDK is configured with a rustls + ring HTTP client (the SDK's
-> default `aws-lc` crypto is not pulled), static credentials only (no
-> `aws-config` provider chain), SDK retries disabled (the host owns
-> retry), and default request/response checksums off for
+> default `aws-lc` crypto is not pulled), credentials taken only from the
+> connection's credential bundle (no `aws-config` provider chain; see
+> [Auth](#auth)), SDK retries disabled (the host owns
+> retries on both direct and cache routes), and default
+> request/response checksums off for
 > S3-compatible-store compatibility. The shared S3/SQS connector reads the
 > process-wide `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`
 > environment when its connection pool is built; see
@@ -43,8 +45,10 @@ uploads use the native `CreateMultipartUpload` / `UploadPart` /
     `b2`, `custom`; default `aws` unless `endpoint` is set — then
     `custom`). Picks the default addressing style and signing region
     per the matrix below.
-  - `profile` (optional; named profile in the AWS shared credentials
-    file).
+  - `profile` (optional). Part of the connection's identity only: it
+    does not select credentials. The section of a shared credentials
+    file is chosen by the `profile` **credential** field; see
+    [Auth](#auth).
   - `force_path_style` (optional bool, default `false`).
   - `force_request_payer` (optional bool, default `false`; threads
     `x-amz-request-payer: requester` through the SigV4 signed-headers
@@ -59,8 +63,11 @@ uploads use the native `CreateMultipartUpload` / `UploadPart` /
   - `sqs_max_messages`, `sqs_wait_seconds`,
     `sqs_visibility_timeout` (SQS poll-loop tuning).
 - **Credential keys**: `aws_access_key_id`, `aws_secret_access_key`,
-  `aws_session_token`. All optional — absent fields fall through to
-  the credential chain (env vars, shared credentials file).
+  `aws_session_token`, `file_path`, `profile`. All optional; any other
+  key is refused with `InvalidArgument`. The plugin reads these fields
+  and nothing else — no `AWS_*` environment variable and no
+  `~/.aws/credentials` it was not pointed at. A connection with none of
+  them is anonymous. See [Auth](#auth).
 - **Anonymous-fallback layer keys** (set on `[ovstorage.layers.<name>]`,
   never on a connection; see [Anonymous fallback](#anonymous-fallback)).
   None of them appears in the kind descriptor's `config_schema`, so
@@ -95,13 +102,36 @@ uploads use the native `CreateMultipartUpload` / `UploadPart` /
 
 ### Compatibility profiles
 
-| Profile  | Addressing style       | Signing region        | Endpoint required |
-| -------- | ---------------------- | --------------------- | ----------------- |
-| `aws`    | virtual-hosted         | configured `region`   | no                |
-| `minio`  | path                   | configured `region`   | yes               |
-| `r2`     | virtual-hosted         | `auto`                | no                |
-| `b2`     | path                   | `auto`                | yes               |
-| `custom` | path (when configured) | configured `region`   | yes               |
+<!-- Named support labels below are checked against CopyDestinationConditionals
+     in config.rs. Keep the markers with their labels when rearranging the docs. -->
+
+| Profile  | Addressing style       | Signing region        | Endpoint required | CopyObject destination conditionals |
+| -------- | ---------------------- | --------------------- | ----------------- | ----------------------------------- |
+| `aws`    | virtual-hosted         | configured `region`   | no                | <!-- s3-copy-conditionals:aws -->Honoured natively<!-- /s3-copy-conditionals --> (documented)       |
+| `minio`  | path                   | configured `region`   | yes               | <!-- s3-copy-conditionals:minio -->Dropped<!-- /s3-copy-conditionals --> — `If-None-Match: *` overwrite observed in a live prototype; `If-Match` inferred from server source |
+| `r2`     | virtual-hosted         | `auto`                | no                | <!-- s3-copy-conditionals:r2 -->Unverified<!-- /s3-copy-conditionals -->                          |
+| `b2`     | path                   | `auto`                | yes               | <!-- s3-copy-conditionals:b2 -->Unverified<!-- /s3-copy-conditionals -->                          |
+| `custom` | path (when configured) | configured `region`   | yes               | <!-- s3-copy-conditionals:custom -->Unverified<!-- /s3-copy-conditionals -->                          |
+
+The MinIO `If-Match` entry is inferred from
+[`CopyObjectHandler` in RELEASE.2025-10-15T17-29-55Z](https://github.com/minio/minio/blob/RELEASE.2025-10-15T17-29-55Z/cmd/object-handlers.go#L1262-L1284),
+which evaluates copy-source conditionals without a destination precondition
+check. This header has no recorded live verification.
+
+`CompatibilityProfile::copy_honours_destination_conditionals` is the
+per-family enforcement record. For every profile not marked honoured,
+`copy` and `rename` with `IfDestExists::Fail` or `IfDestExists::MatchEtag`
+pre-flight a direct destination `HeadObject`, bypassing the content cache.
+An unsatisfied condition returns its refusal immediately; a satisfied condition
+proceeds with native `CopyObject`, preserving native copy metadata and checksums.
+The destination conditional headers remain attached, so stores that honour them
+still enforce the condition atomically. Stores that drop them have a
+check-then-copy window: a concurrent destination change after HEAD can still
+be overwritten.
+Unverified families are treated conservatively; verification of a family's
+native enforcement belongs in this record. `aws` relies on native enforcement
+without a pre-flight; `Overwrite` uses `CopyObject` without a pre-flight on
+every profile.
 
 `force_path_style = true` switches any profile to path style.
 
@@ -183,31 +213,72 @@ any bucket.
 ## Auth
 
 The plugin signs requests with the AWS SDK (SigV4 header signing for
-direct calls, query/presign signing for redirect URLs). Credentials
-are static keys only, resolved in order:
+direct calls, query/presign signing for redirect URLs). It takes
+credentials from the connection's credential bundle and from nowhere
+else:
 
-1. Explicit `SecretBundle` fields (`aws_access_key_id` +
-   `aws_secret_access_key`, optional `aws_session_token`). The pair
-   is required together; surfacing only the access key ID returns
-   `AuthRequired`.
-2. Environment variables: `AWS_ACCESS_KEY_ID`,
-   `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`. The
-   connection's own `region` config wins inside the signer regardless
-   of `AWS_REGION`. `AWS_PROFILE` and `AWS_SHARED_CREDENTIALS_FILE`
-   set defaults for the file step.
-3. Shared credentials file. Default `~/.aws/credentials` (OS home
-   variants), overridable via `AWS_SHARED_CREDENTIALS_FILE`. Profile
-   resolution: connection's `profile` config field, then
-   `AWS_PROFILE`, then `default`. Both `[profile name]` and `[name]`
-   section headers are tolerated.
+1. If the bundle has a `file_path`, the plugin reads that AWS shared
+   credentials INI file (a leading `~/` expands to the home directory)
+   and takes `aws_access_key_id`, `aws_secret_access_key` and optional
+   `aws_session_token` from the section named by the bundle's `profile`
+   field, `default` when it is absent. The section header must be the
+   bare name, `[prod]`; the `[profile prod]` spelling of the AWS config
+   file is not matched. A missing file, section or key answers
+   `NotConfigured`.
+2. Otherwise the plugin uses the bundle's `aws_access_key_id` +
+   `aws_secret_access_key`, with optional `aws_session_token`. The pair
+   is required together; supplying only one answers `AuthRequired`.
+3. Otherwise the connection is **anonymous**: see below.
 
-Resolution failures surface as `ErrorCode::AuthRequired`. There is no
-interactive flow to drive, so `authenticate_connection` answers
-`ErrorCode::Unsupported` rather than an auth-event stream: credentials
-arrive with the connection or through `update_connection_credentials`.
-Secret bytes are never logged.
-IMDS, AWS SSO, web-identity tokens, and STS role assumption are
-**not** implemented in-process — operators run `aws sso login` (or
+There is no fallback to the process environment or the user's home
+directory. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE` and
+`~/.aws/credentials` have no effect unless the configuration names
+them: a credential value written as `${AWS_ACCESS_KEY_ID}` in a
+declared `[[ovstorage.connections]]` entry is substituted from the
+environment when the connection is built (an unset variable fails the
+connection rather than leaving it anonymous), and a host that builds
+the request in code maps the values into the bundle itself. A
+programmatic bundle is not expanded, and the descriptor's suggested
+`${AWS_*}` defaults are a hint for a host's form, not values the host
+applies. `AWS_REGION` is not read either: the connection's `region`
+config is the signing and endpoint region.
+
+Explicit keys from the environment:
+
+```toml
+[[ovstorage.connections]]
+backend_kind = "s3"
+config = { bucket = "corp-assets", region = "us-west-2" }
+credentials = { aws_access_key_id = "${AWS_ACCESS_KEY_ID}", aws_secret_access_key = "${AWS_SECRET_ACCESS_KEY}" }
+```
+
+A profile from a shared credentials file:
+
+```toml
+[[ovstorage.connections]]
+backend_kind = "s3"
+config = { bucket = "corp-assets", region = "us-west-2" }
+credentials = { file_path = "~/.aws/credentials", profile = "prod" }
+```
+
+Anonymous access to a public bucket:
+
+```toml
+[[ovstorage.connections]]
+backend_kind = "s3"
+config = { bucket = "public-datasets", region = "us-east-1" }
+```
+
+There is no interactive flow to drive, so `authenticate_connection`
+answers `ErrorCode::Unsupported` rather than an auth-event stream:
+credentials arrive with the connection or through
+`update_connection_credentials`. An anonymous connection cannot gain
+credentials that way, and a credentialed one cannot shed them; both
+answer `Unsupported` naming remove-and-re-add as the remedy. Secret
+bytes are never logged. IMDS, AWS SSO, web-identity tokens, and STS
+role assumption are **not** implemented in-process — a host resolves
+them into the three key fields, or operators run `aws sso login` (or
 their session helper) to materialise a static-key profile.
 
 The cross-plugin
@@ -216,125 +287,61 @@ distinguishes direct shared-credentials-file support from ambient chains that
 a host resolves into the temporary access-key / secret / session-token bundle
 this plugin accepts.
 
-With no credentials resolved from any source, the connection is
-**anonymous** (public-bucket access). S3 evaluates an unsigned request as
-the anonymous principal, and this plugin issues these read-side
-operations that way:
+With no credentials in the bundle, the connection is **anonymous**
+(public-bucket access), whatever `AWS_*` variables or credentials files
+the process can see. S3 evaluates an unsigned request as the anonymous
+principal, and this plugin issues these read-side operations that way:
 
 - `read` emits a plain, unsigned redirect URL;
 - `list`, `stat`, `list_versions`, `get_latest_version` and `check_access`
   go to the store unsigned and succeed exactly as far as the bucket's
   public-access controls allow — typically `s3:GetObject` and `s3:ListBucket` granted
-  to `*`. `list_versions`, and `list` with `ListOptions::versioned_address`
-  set, need `s3:ListBucketVersions`, which is a separate grant and rarely
-  public; a flagged `list` on such a connection answers the wire's denial
-  rather than a listing.
+  to `*`. An ordinary listing needs `s3:ListBucket`. A listing that names `VERSION` or requests a version pin needs `s3:ListBucketVersions`, as does `list_versions`.
 
 A bucket reached through the [anonymous fallback](#anonymous-fallback)
 is served exactly as an anonymous connection is, and its anonymity is
-structural rather than circumstantial. The three resolution steps above
-run for a connection — an `[[ovstorage.connections]]` entry, `ovstorage
-connect`, or a layer table that seeds one — and the fallback never runs
-them: its client is built from a literal empty bundle with no
-credentials provider registered, so the environment variables, the
-shared credentials file, IMDS, and any `${ENV}` placeholder a host
-expands into a connection's credential fields are unreachable by
-construction, however the process is configured. `read` emits the same
-unsigned redirect declared `none`; `list`, `stat`, `list_versions`,
+structural rather than circumstantial. A connection — an
+`[[ovstorage.connections]]` entry, `ovstorage connect`, or a layer table
+that seeds one — carries a bundle, and the fallback has none: its client
+is built from a literal empty bundle with no credentials provider
+registered, so a `file_path`, explicit keys, and any `${ENV}`
+placeholder a host expands into a connection's credential fields are
+unreachable by construction, however the process is configured. `read` emits the same
+unsigned redirect declared `none`; `list_stream`, `stat`, `list_versions`,
 `get_latest_version` and `check_access` go to the store unsigned; a
 store that refuses answers `PermissionDenied` naming the unsigned
 request; and the remedy is a connection for that bucket with
 credentials, which takes the bucket over from the fallback as soon as
 it installs.
 
-`list` follows `NextContinuationToken` to the end of the prefix, so a
-listing is the whole prefix rather than its first 1000 keys. A direct
-`S3Backend` caller that supplies `max_results` gets exactly one request
-instead — a bound, not a cursor: `list` returns no continuation token, so
-there is no way to ask it for the next page. Through the Layer nobody
-takes that branch, because `S3Layer::list` asks the backend for the full
-set and paginates host-side over its own token space.
+`list_stream` follows `NextContinuationToken` to the end of the prefix, so
+a listing is the whole prefix rather than its first 1000 keys, and it does so
+one native page at a time: the next `ListObjectsV2` request is issued only
+when the consumer has pulled every entry of the current page. Nothing is
+assembled in memory ahead of the consumer, and no continuation token crosses
+the Layer — a caller that wants a bound stops pulling (or cancels the
+open-time token), and the host's collection helpers report that stop as
+`truncated` rather than presenting the prefix as the whole directory.
 
-**An unbounded listing is capped at 100,000 entries and 1000 responses.** The whole listing is
-assembled in memory before the first entry is returned — budget roughly
-half a kilobyte per entry and one sequential round trip per up to 1000
-entries (the service page size, which counts `CommonPrefixes` too) — so
-`list` with `recursive: true` on a bucket root asks for every object
-beneath it. Past either budget — 100,000 entries is roughly 50 MB — the call answers
-`Internal` naming the one that was hit.
+**A walk has no cumulative entry or response budget.** The consumer controls
+progress and cancellation bounds an abandoned or runaway walk, so a bucket
+root listed with `recursive: true` and default fields costs one request per native page of up to 1000 keys. What the walk
+does refuse is a store it cannot trust to complete: a response that reissues
+a continuation token it already handed back (no progress, or a cycle within
+the recent-token window), or one that declares the listing truncated while
+offering no token, ends the stream with `Transient`. Refusing is what keeps a
+short listing from reading as complete — a present object turned into a
+missing one through the metadata cache is the failure the refusal prevents.
 
-The budgets are checked on the edge that would fetch **another** page, so a
-listing the store has already declared complete is returned rather than
-discarded for finishing one page over. What that does not do is make a
-large prefix listable: a store with more to send is still offering a
-continuation token when the check runs. And completeness is not unlimited
-licence — a single response that carries the total past 101,000 entries
-(the budget plus one full page) is refused whatever it claims, because a
-store ignoring the requested `max-keys` is exactly the store the budgets
-exist for and the Layer would re-allocate that set twice more. That
-ceiling applies to a direct `S3Backend` call with `max_results` as well:
-the bound is on the request, and only the store decides how large a
-response actually is.
+A single directory level is folded page by page as well: markers and common
+prefixes are deduplicated within the page that produced them, so a level
+holding far more direct children than one response carries lists without a
+whole-level materialization.
 
-It never truncates. A short listing that reads as complete is what turns a
-present object into a missing one through the metadata cache, so the cap
-refuses rather than shortens.
-
-**The code is `Internal`, and the deciding fact is the retry.**
-`ResourceExhausted` is the accurate name — a resource this backend bounds
-was exhausted — but retryability here is exactly bucket membership, that
-bucket is retryable, and the shipped broker graph composes the retry Layer
-above the router at five attempts. A budget is a fixed local bound: the
-same request reaches it every time, so retrying re-walks the whole prefix
-to fail identically, and a ~150,000-object bucket would cost roughly 500
-`ListObjectsV2` requests and ~250 MB rather than ~100 and ~50 MB. There is
-no code that both names exhaustion and stays out of the retryable buckets,
-so this reports the backend giving up: `Internal`, which the error-code
-table in [CONFORMANCE](CONFORMANCE.md) names for a plugin's own hard bound
-as well as for a plugin bug, and which the CLI's and MCP's identical
-100,000-entry caps also use. Over HTTP that is `500` and the `ovstorage`
-CLI exits `1`.
-
-There is no parameter for the caller to correct either: `S3Layer::list`
-hard-sets `max_results` to `None`, so a caller's own `max_results` slices
-the answer without bounding the walk; what a caller has is the remedy
-below rather than an argument.
-
-**Doing the work and discarding it is the defect underneath this**, and the
-cap is a stopgap rather than the answer: 100 requests and 50 MB are spent
-before the refusal, and the caller gets nothing. `list` returning what it
-has with a continuation token, or streaming, is what removes that — both
-change the Layer/backend pagination contract, so neither is
-implemented.
-
-The default `ListOptions` is
-non-recursive, which bounds a listing by one directory's fan-out and stays
-far below the cap; a caller that hits it should narrow the prefix or walk
-directories, or use a direct `S3Backend` call with `max_results` when a
-bound matters more than a single answer.
-
-**The case with no remedy is a single directory level holding more than
-101,000 direct children** — the budget plus the one page of overshoot a
-completed walk is allowed, so a level of exactly 101,000 still lists.
-Narrowing is not available above that, since there is nothing narrower
-than one level, `S3Layer::list` sends no `max_results`, and the budget is
-a constant rather than a config key, so an operator cannot raise it
-either. Serving the shape properly needs two things: `S3Backend::list`
-returning a native continuation cursor — which `S3Layer::list`'s own
-comment records as a deferred behaviour change — and the Layer not
-folding directory markers over the whole set before it paginates, which
-is the reason it asks for the whole set. Neither is implemented.
-
-The 1000-response budget is the second half of the same guard: a store
-that answers empty pages with a fresh continuation token grows no entries,
-so an entry budget alone would never end the walk. Ten times the ~100
-responses a full entry budget needs, so genuinely sparse pages are not
-refused for being sparse.
-
-`list_versions` reads one native page, and above the Layer a caller
-cannot page it at all: `S3Layer::list_versions` always returns
-`next_page_token: None`. Neither behaviour is a property of anonymity —
-both are identical on a credentialed connection.
+`list_versions` streams the history, following S3's `key-marker` /
+`version-id-marker` pair internally from one native page to the next.
+Neither behaviour is a property of anonymity — both are identical on a
+credentialed connection.
 
 Every mutation — `write`, `write_stream`, `write_redirect`,
 `continue_write`, `delete`, `copy`, `rename`, `create_directory`,
@@ -359,7 +366,7 @@ into a public one is refused before the source is read. The `s3:///`
 root advertises the refusal honestly: its capabilities are the
 anonymous set lowered to its read side — every write, delete, copy,
 rename, directory-mutation, metadata-patch and watch bit false;
-`supports_list`, `supports_list_stream`, `supports_recursive_list`,
+`supports_list`, `supports_recursive_list`,
 `supports_version_listing` and `supports_access_check` true. An
 anonymous connection you configured keeps the bits described in this
 section; the fallback is the one shape that withholds them, because it
@@ -403,7 +410,7 @@ identical on the wire.
 | Mode | Declares | What the party executing the redirect holds |
 |---|---|---|
 | Anonymous read (public bucket) | `none` | A plain, unsigned object URL. It carries no credential, so handing it over discloses nothing the holder of the address did not already have. |
-| Credentialed read | `request` | A SigV4 query presign over this bucket, this key, `GET`, and whatever the caller pinned (`versionId`, `If-Match`, request-payer). It carries the access-key id and never the secret, and it stops working when the 5-minute presign window (`DEFAULT_PRESIGN_TTL_SECS`) closes. |
+| Credentialed read | `request` | A SigV4 query presign over this bucket, this key, `GET`, and whatever the caller pinned (`versionId`, `If-Match`, request-payer). It carries the access-key id and never the secret, and it stops working when the presign window closes: 5 minutes (`DEFAULT_PRESIGN_TTL_SECS`), or an epoch-aligned window of 5 to 10 minutes when a content cache is configured (see [Content cache routing](#content-cache-routing)). |
 | `write_redirect`, single presigned `PutObject` | `request` | A SigV4 query presign over this key and `PUT`, expiring on the same 5-minute window. |
 | `write_redirect`, presigned `UploadPart` per part | `request` | One presign per part, each naming this key, this upload id and one part number, expiring on the same window. |
 
@@ -555,8 +562,8 @@ emit".
 `get_latest_version` and `check_access` honour it on the wire so the
 request reaches the pinned historical version. `list_versions` does
 **not**: it enumerates versions of a prefix, and the only pin-bearing
-input it reads is its own `page_token`, which it splits into S3's
-`key-marker` / `version-id-marker` pair. Mutating ops whose wire format cannot
+input it reads is the `key-marker` / `version-id-marker` pair it carries
+between its own native pages. Mutating ops whose wire format cannot
 carry a version pin — `write`, `write_stream`, `write_redirect`,
 `continue_write`, `copy(destination)`, `rename(both endpoints)`,
 `update_metadata(destination)` — reject any pinned `?versionId=` with
@@ -565,10 +572,20 @@ carry a version pin — `write`, `write_stream`, `write_redirect`,
 `ObjectInfo.versioned_address` is this pin as the plugin spells it:
 `s3://<bucket>/<key>?versionId=<id>` whenever S3 reports an
 `x-amz-version-id`. `stat` reports it for free from the `HeadObject`
-response, echoing a caller's own `?versionId=` pin; `list` reports it only
-under `ListOptions::versioned_address`. The literal `null` id of an
-unversioned or suspended bucket is not a pin, and directory kinds carry
-`None`. Writing through a returned pin is refused exactly as above.
+response, echoing a caller's own `?versionId=` pin. A listing can obtain the pin from the version listing or from a properties lookup for other requested fields. `write`, `write_stream`,
+`continue_write` and `copy` results report it from the `x-amz-version-id`
+of the response that commits the object: `PutObject`, the presigned
+`PutObject` a single-PUT redirect's follower sends (the redirect captures
+the header), `CompleteMultipartUpload` and `CopyObject`. The result's pin
+is the address `stat` reports for that version, and no request is added
+to obtain it. The literal `null` id of an unversioned or suspended bucket
+is not a pin, and directory kinds carry `None`, as do a write to a key
+ending in `/` and `update_metadata` and `create_directory` results.
+`None` on a write or copy result means that the result supplies no known
+pin. It does not establish that the bucket keeps no versions, and a later
+`stat` reports the version that is current at that time, which does not
+establish which version the operation created. Writing through a
+returned pin is refused exactly as above.
 
 ## Region discovery for fallback buckets
 
@@ -659,23 +676,34 @@ clears on its own.
 
 | Layer method | S3 API |
 |---|---|
+| `add_connection` | Parses and validates the config, then refuses a runtime add with `RouteConflict` — nothing registered, no credential used — when the bucket root it would publish is already served by one of this layer's own live or in-flight connections, the same code `nucleus` and `http` answer for a duplicate root. A bucket the anonymous fallback has been serving is not an incumbent, so adding its first real connection is not a conflict (see [Anonymous fallback](#anonymous-fallback)). The build-time seed path does not take this check. |
 | `instantiate` | (no remote call; AWS SDK client setup) |
-| `stat` | `HeadObject` (forwards `?versionId=…` pin; parses `ETag`, `Content-Length`, `Last-Modified`, `x-amz-version-id`, `x-amz-checksum-*`, `x-amz-meta-*`, system `x-amz-*` headers). A present `x-amz-version-id` other than the literal `null` is also spelled into `versioned_address` as `?versionId=…`, whatever `StatOptions::versioned_address` says; a caller's own pin is echoed; directory kinds carry `None`. |
-| `read` | Presigned `GetObject` (SigV4 query auth, 5-min TTL). `ReadOptions.if_match` (etag) is folded into the SigV4 signed-headers set, so a holder of the URL cannot drop or alter it without invalidating the URL. `ReadOptions.range` is deliberately **not** signed: the plugin validates the requested range and then discards it, because the host injects `Range:` itself before following and a signed duplicate would break the SigV4 header set (403 `SignatureDoesNotMatch`). An unsigned `Range` on a presigned GET is honored by S3, so the "cannot drop or alter" guarantee covers `if_match` and does not cover `Range` — a holder of the URL chooses its own slice. Returns `ReadResult::Redirect` with `ResponseParsing` for ETag, version, size, mtime, and S3 system metadata. |
+| `stat` | `HeadObject` forwards a caller's `?versionId=…` pin and parses `ETag`, `Content-Length`, `Content-Type`, `Last-Modified`, `x-amz-version-id`, `x-amz-checksum-*`, user metadata and S3 system headers. A version ID other than the literal `null` supplies a pin even when `versioned_address` is clear. The caller's own pin takes precedence. Directory kinds carry `None`. See [Requested metadata fields](#requested-metadata-fields) for checksum mode and its permissions. |
+| `read` | Presigned `GetObject` (SigV4 query auth, 5-min TTL; an epoch-aligned 5-to-10-minute window when a content cache is configured). `ReadOptions.if_match` (etag) is folded into the SigV4 signed-headers set, so a holder of the URL cannot drop or alter it without invalidating the URL. `ReadOptions.range` is deliberately **not** signed: the plugin validates the requested range and then discards it, because the host injects `Range:` itself before following and a signed duplicate would break the SigV4 header set (403 `SignatureDoesNotMatch`). An unsigned `Range` on a presigned GET is honored by S3, so the "cannot drop or alter" guarantee covers `if_match` and does not cover `Range` — a holder of the URL chooses its own slice. Returns `ReadResult::Redirect` with `ResponseParsing` for ETag, version, size, mtime, and S3 system metadata. |
 | `write` (Body::Bytes) | Direct `PutObject` through the plugin's signed client. `WriteOptions::if_dest` maps to `If-Match: <etag>` (for `MatchEtag`) or `If-None-Match: *` (for `Fail`); `Overwrite` sends neither. |
 | `write_redirect` | Known-size `size_hint >= 100 MiB` → `CreateMultipartUpload` + one presigned `UploadPart` redirect per part. Planning targets 32 MiB parts, then clamps to S3's 10 000 parts / 5 GiB-per-part / 5 TiB-per-object limits; otherwise a single presigned `PutObject` redirect. `If-Match: <etag>` (from `IfDestExists::MatchEtag`), `If-None-Match: *` (from `IfDestExists::Fail`), and `x-amz-meta-*` are signed into the request. |
 | `continue_write` | `CompleteMultipartUpload` (or no-op for the single-PUT path). On any failure (terminal CMU failure, missing per-part ETag) the plugin issues a best-effort `AbortMultipartUpload` so failed commits don't leak staged parts. |
 | `write_stream` | Chunk-by-chunk direct signed `UploadPart` calls (8 MiB parts, no `Vec<u8>` materialisation). Used for unknown-size `Body::Stream` writes. |
 | `delete` | `DeleteObject`; `DeleteOptions.if_match` (etag) → `If-Match`; `?versionId=…` propagated as a query parameter. |
-| `list` | `ListObjectsV2` with `prefix`, optional `delimiter=/`, `max-keys`, `continuation-token`, repeated until `NextContinuationToken` is absent (a `max_results` request is a single page instead). Real objects return `ObjectInfo` with `ObjectKind::File`; zero-byte keys ending in `/` return `ObjectInfo` with `ObjectKind::DirectoryMarker`; `CommonPrefixes` become `ObjectInfo` values with `ObjectKind::DirectoryInferred`. If S3 reports the same address as both a marker object and a common prefix, the marker wins and only one item is emitted. With `ListOptions::versioned_address` set, the walk uses `ListObjectVersions` with the same `prefix` / `delimiter`, keeps only `IsLatest` versions (a key whose newest entry is a delete marker has none and is omitted, exactly as `ListObjectsV2` omits it) and pins every `File` item with `?versionId=…`; `CommonPrefixes` and markers stay `None`. Each `CommonPrefixes` entry is verified with one `ListObjectsV2` probe (`max-keys=1`, no delimiter) and dropped when no current object lives under it, so the flagged and unflagged listings agree on which directories exist. `MaxKeys` counts every version and delete marker, so a page can carry fewer items than requested and the 1000-response budget is reached sooner on heavily versioned prefixes; a delimited page costs one request plus one probe per common prefix. The grants are `s3:ListBucketVersions` for the walk and `s3:ListBucket` for the probes, and a connection without them answers the wire's denial rather than falling back. With the flag clear, `versioned_address` is `None`. |
-| `list_versions` | One `ListObjectVersions` request, resuming from `key-marker` / `version-id-marker` when the backend is handed a page token. It does **not** walk to the end on its own, so a call returns one native page. The Layer above it always answers `next_page_token: None`, so a caller cannot obtain a token to resume with; the `<key-marker>\|<version-id-marker>` encoding is the backend-level form. Each version returns an `ObjectInfo` whose address carries `?versionId=…`, and `versioned_address` equal to that address; the literal `null` version of an unversioned bucket selects mutable content, so its entry carries `None`. Newest-first order; delete markers are not surfaced as version items. |
+| `list_stream` | `ListObjectsV2` or `ListObjectVersions` fetches one native page at a time with the requested prefix and optional `delimiter=/`. Files are `ObjectKind::File`, zero-byte keys ending in `/` are `DirectoryMarker`, and common prefixes are `DirectoryInferred`. When a marker and a common prefix share an address, the marker wins. The version walk keeps only `IsLatest` versions, omits keys whose latest entry is a delete marker, and pins files with a non-null version ID. Each common prefix costs one undelimited `ListObjectsV2` probe with `max-keys=1` to verify it contains a current object. `MaxKeys` counts every version and delete marker, so a page can contain fewer current entries than requested. See [Requested metadata fields](#requested-metadata-fields) for the choice of walk and per-file HEAD requests. |
+| `list_versions` | `ListObjectVersions` requests, one native page per pull of demand, following `key-marker` / `version-id-marker` internally until the history is exhausted; no token crosses the Layer. Each version returns an `ObjectInfo` whose address carries `?versionId=…`, and `versioned_address` equal to that address; the literal `null` version of an unversioned bucket selects mutable content, so its entry carries `None`. Newest-first order; delete markers are not surfaced as version items. |
 | `get_latest_version` | `HeadObject` (returns `ObjectInfo` for the head with its current `?versionId=…` address, or for the pinned `?versionId=…` address; `versioned_address` equals that address, or `None` when the id is the literal `null`). Unversioned buckets return `Unsupported`. |
-| `create_directory` / `delete_directory` | Zero-byte marker object at `<key>/`; `delete_directory` removes only the marker (recursive directory delete is host-side composition). |
-| `copy` | `CopyObject` with `x-amz-copy-source: /<bucket>/<percent-encoded-key>[?versionId=…]`. `CopyOptions::if_source` (etag) maps to `x-amz-copy-source-if-match`; `CopyOptions::if_dest` maps to `If-Match: <etag>` (for `MatchEtag`) or `If-None-Match: *` (for `Fail`). |
-| `rename` | Copy-then-delete. **No rollback** of the destination on delete failure; surfaces `CommitAmbiguous` reporting that the destination committed but the source delete failed. |
+| `create_directory` / `delete_directory` | Zero-byte marker object at `<key>/`; `delete_directory` removes only the marker (recursive directory delete is host-side composition). It does not yet refuse a non-empty prefix with `DirectoryNotEmpty`, which [CONFORMANCE.md](CONFORMANCE.md) requires of flat-marker backends. |
+| `copy` | `CopyObject` with `x-amz-copy-source: /<bucket>/<percent-encoded-key>[?versionId=…]`. `CopyOptions::if_source` (etag) maps to `x-amz-copy-source-if-match`; `CopyOptions::if_dest` maps to `If-Match: <etag>` (for `MatchEtag`) or `If-None-Match: *` (for `Fail`). On profiles not marked honoured in the compatibility table, a direct destination `HeadObject` first refuses `Fail` against an existing destination with `AlreadyExists`; `MatchEtag` against a missing destination with `NotFound`; and a mismatched or absent destination etag with `PreconditionFailed` (including the observed normalized etag in `Identity.new_etag`, when available). Refusal sends no `CopyObject`. A satisfied pre-flight proceeds with native `CopyObject`, retaining the conditional headers and preserving native copy metadata and checksums. Stores that honour the headers enforce the condition atomically; stores that drop them have a check-then-copy window in which a concurrent destination change after HEAD can still be overwritten. |
+| `rename` | Copy-then-delete through `copy`, inheriting its destination pre-flight, `AlreadyExists` / `NotFound` / `PreconditionFailed` refusals, retained conditional headers, and check-then-copy window on stores that drop those headers. A source and destination that resolve to the same key are refused with `InvalidArgument` before any request, since copy-then-delete cannot be performed in place. A satisfied condition permits the native copy, preserving native copy metadata and checksums. A copy refusal sends no source delete. **No rollback** of the destination on delete failure; surfaces `CommitAmbiguous` reporting that the destination committed but the source delete failed. |
 | `update_metadata` | Self-copy with `x-amz-metadata-directive: REPLACE`. The plugin HEADs first (honouring `?versionId=…`), merges existing `user_metadata` with `user_metadata_remove` / `user_metadata_set`, and emits the merged set. Gated on `UpdateMetadataOptions.allow_rewrite_emulation = true`. |
 | `check_access` | `HeadObject` for an object target. For a bucket target: `GET ?policyStatus=` on a credentialed connection, a bounded `ListObjectsV2` on an anonymous one (essentially no anonymous caller holds `s3:GetBucketPolicyStatus`, so probing with it would report a fully public bucket unreadable). `200` → `allowed: true`, except that an anonymous connection reports any requested `write` / `delete` / `update_metadata` in `denied_ops` — and `allowed` is then `false`, since not everything asked for is permitted — because those are refused before the wire. `401`/`403` → `allowed: false` with every requested op denied, returned as a successful decision rather than an error. `404` → `NotFound`. The object probe resolves the address's own shape first: a `?versionId=` address pins the `HeadObject` to that version, and a `key/` address whose marker object is absent falls back to the same bounded prefix probe `stat` uses, so a `DirectoryInferred` address this backend's own `list` returned is not reported missing (a refused fallback answers `allowed: false` rather than `NotFound`). The decision comes from one probe rather than from each requested permission separately. |
-| `watch_directory` | `ReceiveMessage` / `DeleteMessageBatch` via `aws-sdk-sqs` against `sqs_queue_url`. Resumable cursor is intentionally empty. |
+| `watch_directory` | `ReceiveMessage` / `DeleteMessageBatch` via `aws-sdk-sqs` against `sqs_queue_url`. The subscription is live-only; reconnects remain backend-owned and a continuity gap emits `Lapsed`. |
+
+### Requested metadata fields
+
+An ordinary S3 listing covers `SIZE`, `MTIME` and `ETAG` with one `ListObjectsV2` request per page. Asking for `VERSION` or setting `versioned_address=true` selects `ListObjectVersions`, which requires `s3:ListBucketVersions`. Probing common prefixes in that walk also requires `s3:ListBucket`. The CLI's `--full-metadata` and MCP or REST's `full_metadata=true` request `SIZE`, `MTIME`, `ETAG`, `PERMISSIONS` and `MODIFIED_BY`, so on a direct S3 route they use the ordinary listing unless a pin is requested.
+
+Naming `CONTENT_TYPE`, `SYSTEM_METADATA`, `USER_METADATA` or `CHECKSUMS` adds one `HeadObject` per file as the consumer pulls it, after the layer folds directory markers and common prefixes. The HEAD uses the listed version ID when available. It requires `s3:GetObject` for the current object or `s3:GetObjectVersion` for a specific version. A bounded collector can pull one extra entry to determine truncation. A 404 for a vanished unversioned key skips the entry when no pin was requested. A 404 on a requested pin or specific version fails the listing, as does a denied HEAD. An explicit `InfoFields::all()` listing performs both the version walk and the per-file HEAD.
+
+A direct stat covers the ordinary listing fields plus `VERSION`, `USER_METADATA` and `CONTENT_TYPE`. Naming `CHECKSUMS`, including in `InfoFields::all()`, enables checksum mode on HEAD. On an SSE-KMS object with a stored checksum this can require `kms:Decrypt`. A denied checksum lookup fails the request.
+
+Stat, HEAD-enriched listing entries, redirected reads and `PutObject` results report S3 whole-object checksums as raw digest bytes. They omit composite multipart checksums, which describe how the part digests combine. For HEAD and `PutObject`, the plugin validates the decoded digest length for each algorithm and supports MD5, SHA-1, SHA-256, SHA-512, CRC32, CRC32C, CRC64NVME, XXHash64, XXHash3 and XXHash128.
 
 ### Metadata keys
 
@@ -695,6 +723,78 @@ break for instance, is dropped and the call proceeds without it. `copy`
 and `rename` go through `CopyObject` with the source's
 metadata copied verbatim, annotation included, and do not record the
 message they carry.
+
+### Content cache routing
+
+`stat`, `list`, `list_versions`, `get_latest_version`, the metadata probes used
+by `check_access`, and the source HEADs used by `update_metadata` route through
+the content cache as metadata (`Cache-Control: no-cache, no-store`). Object
+bodies never travel through an SDK client: `read` creates its presigned HTTPS
+URL on the direct client, without the cache, and the `redirect_follower`
+transmits the completed GET through the cache as payload data with no
+`Cache-Control`, so the follower owns the Data class — its route and its unset
+`Cache-Control` alike. The S3 SDK clients carry only Metadata (cache-routed) and
+Write (direct) requests: put, delete, copy, rename, directory-marker,
+multipart, metadata mutation, write-presign, credential-provider, and SQS watch
+calls stay direct.
+
+A plain-`http://` `endpoint` (MinIO, say) never uses the cache: the metadata
+SDK client is the direct one, and the follower sends the `http://` presigned
+GETs direct, because no cache can tell a cleartext origin from a rewritten
+`https://` one (see
+[Content cache](../configuration.md#content-cache-usd-content-cache)).
+
+With the cache configured, the read presign uses an epoch-aligned window:
+`X-Amz-Date` is the start of the current 300 s epoch and `X-Amz-Expires` is
+600 s, so every reader of one object within an epoch mints the identical URL,
+which a cache that keys on the signature needs to serve repeat reads.
+usd-content-cache strips the SigV4 fields from its key. Write presigns keep a
+per-request `X-Amz-Date` and 300 s lifetime. An unpinned read is fetched fresh:
+the cache's default policy stores only a `GET` carrying `If-Match`. A read
+pinned with `if_match` carries it as a signed `If-Match` header the follower
+sends, so it is the read the cache stores, keyed with that etag, and a repeat
+is served from the cache; a stored answer can only be the bytes the etag names
+(see [Content cache](../configuration.md#content-cache-usd-content-cache)).
+
+The SDK makes one attempt per call on both cache and direct routes. The host
+`retry` layer owns retries of transport drops and retryable responses, with its
+own budget: configuring the content cache does not change it, so set
+`max_attempts` and `max_delay_ms` on that layer to give cache-routed metadata
+more attempts. Without that layer a dropped cache connection or gateway 5xx
+fails on its first attempt.
+Metadata operations retain the direct client's 60 s budget, including the body
+of slow list pages. Cache connection establishment uses the shared
+proxy connect bound. Caller cancellation or a deadline can bound the complete
+operation across host attempts.
+
+A response the content cache served itself — `X-Cache-Status` `HIT`, `STALE`,
+or `UPDATING`, an unrecognised status value, or any `Age` header — never counts
+as acceptance evidence for promoting a parked connection: a replayed entry
+carries the origin's `x-amz-request-id` from a request possibly signed with
+another credential, and one acceptance promotes for good. `MISS`, `BYPASS`,
+`EXPIRED`, `REVALIDATED`, or no cache header do count. Refusals (`400`, `401`,
+`403`) still advance the refusal epoch even when replayed, because withholding
+is the recoverable direction; Azure and GCS lean the other way and record a
+replayed refusal as no evidence at all. Since metadata requests carry
+`Cache-Control: no-cache, no-store`, they are `BYPASS` at the reference proxy,
+so promotion through a usd-content-cache keeps working — and because the SDK
+clients route nothing but metadata through the cache, the replay rules above
+are exercised only behind a cache that ignores `Cache-Control`. Every
+cache-routed SDK response also emits the `s3: content-cache response` debug
+event with `content_cache.status`, `content_cache.via`, `content_cache.age`,
+`http.method`, and the redacted origin `url`; it is the one route without
+`http.version`, because the SDK's response type does not expose the negotiated
+version.
+
+An HTTPS content-cache endpoint with `tls_verify = false` switches the
+cache-routed metadata client to a dedicated connector: the Smithy connector
+verifies every TLS peer and cannot relax one hop, so the backend instead runs a
+hyper client that connects only to the cache authority, marks the connection
+as proxied (absolute-form request targets, `h2` or `http/1.1` by ALPN), and
+accepts any certificate chain there while still checking handshake signatures.
+The direct client, presigning, and SQS keep Smithy's verified connector, so the
+relaxation cannot reach an origin. This is the storage-core proxy job shape
+(`https://nginx:8443` with verification off).
 
 ## Streaming guarantees
 
@@ -734,8 +834,7 @@ false — there is no S3-side rename primitive),
 `version_list_order = Some(Newest)`),
 `supports_metadata_rewrite_emulation`, `supports_access_check`,
 `supports_watch_directory` (only when `sqs_queue_url` is configured;
-`watch_directory_resumable = false`, all four change kinds advertised,
-`watch_directory_max_lag = 60s`).
+all four change kinds advertised, `watch_directory_max_lag = 60s`).
 
 Not advertised (false):
 `supports_atomic_rename`, `has_real_directories`,
@@ -747,7 +846,30 @@ Per-bucket capability downgrades (versioning disabled, conditional
 writes denied by IAM, etc.) are not probed; operators who need that
 fidelity split mixed buckets into separate connections.
 
+`supports_no_overwrite_write` / `supports_if_match_write` also cover
+copy/rename destination preconditions: natively on `aws`, and via the
+HEAD pre-flight on every other profile, with the check-then-copy window
+described above. These bits do not distinguish native atomic enforcement
+from pre-flight enforcement. A dedicated copy/rename-precondition capability
+is the planned class fix; it is not part of the current capability surface.
+
 **Enforcement**
+
+- Conditional copy/rename uses the per-family record in
+  [Compatibility profiles](#compatibility-profiles). The signed-client gate
+  rejects anonymous mutations before the pre-flight. HEAD errors propagate
+  without sending `CopyObject`; a satisfied pre-flight proceeds with native
+  `CopyObject` and retains the destination conditional headers. This avoids
+  host fallback and preserves native copy metadata and checksums. On stores
+  that drop the headers, the HEAD-to-copy window remains non-atomic.
+  The HEAD check for `MatchEtag` compares normalized etag tokens, stripping
+  quotes and the `W/` prefix from both values.
+  On `minio`, `r2`, `b2`, and `custom`, `Fail` and `MatchEtag` require
+  destination read permission for `HeadObject` (`s3:GetObject`, or the
+  store's equivalent), in addition to copy/rename permissions. Destination
+  write permission alone is insufficient. A denied HEAD returns
+  `PermissionDenied` before any `CopyObject`, even if the destination is
+  absent; a refused rename leaves the source intact.
 
 - `if_match` (read / delete / update_metadata), `if_source` (copy /
   rename), and `IfDestExists::MatchEtag` (write / copy / rename) all
@@ -804,9 +926,9 @@ notifications (a competing-consumer queue delivers each message to one
 reader). The coalescer is principal-blind: it keys solely on the queue
 resource, never on the caller.
 
-A `since` request coalesces like any other watch: the stream is prefixed
-with one `Lapsed` (S3 keeps no resume history) and then delivers live
-events off the shared consumer — no dedicated reader.
+Every watch coalesces onto the shared consumer and starts from "now": S3
+keeps no resume history, so a reconnect the plugin performs itself is
+reported as `Lapsed` and the caller relists.
 
 **Operational rule — one notification resource per consumer.**
 Coalescing is in-process, per connection. It cannot stop two backend
@@ -824,7 +946,9 @@ credentials and the library sees only short-lived presigned redirects.
 The presigned-URL TTL is a private const
 (`DEFAULT_PRESIGN_TTL_SECS = 300`) — there is no runtime config knob;
 operators that need a different TTL change the const and
-rebuild.
+rebuild. Configuring `[ovstorage.content_cache]` does change the
+effective validity of read presigns: they are aligned to 300 s epochs
+and valid for two of them, so between 300 s and 600 s.
 
 The factory's per-process backend instance map is keyed by a SHA-256
 fingerprint over every security-relevant config value
@@ -906,8 +1030,9 @@ per-entry diagnostic SQS returns.
 
 ## Deferred / out of scope
 
-- IMDS, AWS SSO, web-identity tokens, STS role assumption. The
-  credential chain stops at the shared credentials file.
+- IMDS, AWS SSO, web-identity tokens, STS role assumption, and any
+  ambient credential source. The plugin reads only the bundle's keys
+  or the shared credentials file its `file_path` names.
 - Automatic EventBridge, bucket-notification, queue, or IAM
   provisioning for `watch_directory`.
 - Persistent `SecretStore`-backed credential storage when

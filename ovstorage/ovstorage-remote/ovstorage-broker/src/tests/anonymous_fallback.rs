@@ -117,9 +117,9 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-        root.to_string_lossy()
+        ovstorage::toml_path_literal(&root).unwrap()
     );
 
     let error = match build_broker_from_config_str(&contents).await {

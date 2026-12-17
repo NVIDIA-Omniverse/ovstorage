@@ -51,6 +51,10 @@ fn conformance_auth_config(
 
 static TEMP_DIR_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn next_temp_dir_serial() -> u64 {
     TEMP_DIR_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
@@ -62,7 +66,7 @@ fn next_temp_dir_serial() -> u64 {
 /// not guard the serial.
 fn temp_dir_named(prefix: &str, stamp: u128, serial: u64) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "ovstorage-rest-conformance-{prefix}-{}-{stamp}-{serial}",
+        "ovstorage-rest-conformance-{prefix}-{}-{stamp}-{serial}-",
         std::process::id()
     ))
 }
@@ -74,12 +78,44 @@ fn temp_dir_named(prefix: &str, stamp: u128, serial: u64) -> PathBuf {
 /// collision silently merges two roots a test meant to keep apart. Same
 /// helper, same reasoning, as the broker's `unique_temp_dir`, which carries
 /// the note on why three copies exist.
+///
+/// `tempfile::Builder::tempdir()` also appends a random suffix and creates the
+/// directory with `O_EXCL`, so the returned path is unique on disk on its own.
+/// The same-tick and concurrency guards therefore exercise `temp_dir_named`
+/// directly: routed through this helper they would pass on `tempfile`'s
+/// randomness even with the serial removed.
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    temp_dir_named(prefix, stamp, next_temp_dir_serial())
+    let name = temp_dir_named(prefix, stamp, next_temp_dir_serial());
+    let dir = tempfile::Builder::new()
+        .prefix(name.file_name().unwrap())
+        .tempdir()
+        .expect("create REST conformance directory");
+    let path = dir.path().to_path_buf();
+    TEST_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+    path
+}
+
+#[test]
+fn test_root_is_removed_after_unwind() {
+    // The broker helper's doc says the three copies are kept identical in
+    // mechanism and in coverage; this is the REST conformance copy of that
+    // regression guard.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("expected-panic-temp-root-cleanup".into())
+        .spawn(move || {
+            let root = unique_temp_dir("unwind");
+            std::fs::write(root.join("payload"), b"test").unwrap();
+            sender.send(root).unwrap();
+            panic!("exercise test-thread cleanup");
+        })
+        .expect("spawn cleanup-exercise thread");
+    assert!(worker.join().is_err());
+    assert!(!receiver.recv().unwrap().exists());
 }
 
 #[test]
@@ -96,6 +132,13 @@ fn same_tick_temp_dirs_differ() {
 
 #[test]
 fn concurrent_temp_dirs_are_all_distinct() {
+    // Freeze the clock so the serial is the only thing that can keep these
+    // names apart: with a shared stamp a collision can only mean
+    // `next_temp_dir_serial()` handed the same value to two threads. Names are
+    // formatted directly rather than through `unique_temp_dir()`, whose
+    // `tempfile` suffix would make the paths distinct even with the serial
+    // removed -- and minting 1024 real directories just to compare strings.
+    const FROZEN_TICK: u128 = 1_700_000_000_000_000_000;
     const THREADS: usize = 16;
     const PER_THREAD: usize = 64;
 
@@ -106,7 +149,7 @@ fn concurrent_temp_dirs_are_all_distinct() {
         for _ in 0..THREADS {
             handles.push(scope.spawn(|| {
                 (0..PER_THREAD)
-                    .map(|_| unique_temp_dir("concurrent"))
+                    .map(|_| temp_dir_named("concurrent", FROZEN_TICK, next_temp_dir_serial()))
                     .collect::<Vec<_>>()
             }));
         }
@@ -201,7 +244,7 @@ impl TestStackExt for Stack {
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
     ) -> ovstorage::Result<Vec<ObjectInfo>> {
-        let page = Layer::list_versions(
+        let stream = Layer::list_versions(
             self,
             SpiRequest::new(ListVersionsRequest {
                 address: addr,
@@ -210,7 +253,7 @@ impl TestStackExt for Stack {
             cancel,
         )
         .await?;
-        Ok(page.items)
+        ovstorage::collect_complete_list_stream(stream, usize::MAX).await
     }
 
     async fn seed_read_bytes(
@@ -1036,16 +1079,14 @@ async fn check_access_intersects_with_authz_decision() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-// REST `list_address_roots` must filter
-// per-root by Read/List authz, mirroring the broker's
-// `filter_address_roots`. Otherwise REST leaks routes the same policy
-// hides from gRPC clients.
+// REST `list_address_roots` filters roots according to per-root authz,
+// mirroring the broker. Data-operation grants below a root publish it as
+// Hidden, while a fully denied root remains absent.
 #[tokio::test]
 async fn list_address_roots_filters_per_root_by_authz() {
     // Two test roots on the immutable gateway Stack — `demo` stays visible,
-    // `secret` is what the policy hides. The in-stack authz Layer denies both
-    // Read and List on the secret root, so its `is_root_visible` (Read OR List)
-    // predicate drops it from `list_address_roots`.
+    // while `secret` has a broad data allow with targeted Read/List denies, so
+    // discovery publishes it as a Hidden route.
     let mut demo_config = HashMap::new();
     demo_config.insert(
         "test_root".into(),
@@ -1111,13 +1152,22 @@ async fn list_address_roots_filters_per_root_by_authz() {
         "demo root must remain visible: {addresses:?}"
     );
     assert!(
-        !addresses.iter().any(|a| a.contains("test://secret")),
-        "secret root must be filtered out by per-root authz: {addresses:?}"
+        addresses.iter().any(|a| a.contains("test://secret")),
+        "the broad data allow publishes a hidden route; targeted denies still gate its data: {addresses:?}"
+    );
+    assert_eq!(
+        items
+            .iter()
+            .find(|item| item["address"]
+                .as_str()
+                .is_some_and(|a| a.contains("test://secret")))
+            .unwrap()["visibility"],
+        "hidden"
     );
 }
 
 #[tokio::test]
-async fn list_address_roots_carries_visibility_and_omits_suppressed_roots() {
+async fn list_address_roots_carries_hidden_and_omits_policy_denied_roots() {
     fn connection(root: &str) -> ovstorage::ConnectionConfig {
         ovstorage::ConnectionConfig::from_request(ConnectionRequest {
             backend_kind: "test".into(),
@@ -1128,11 +1178,11 @@ async fn list_address_roots_carries_visibility_and_omits_suppressed_roots() {
         })
     }
 
-    fn visibility_rule(address: &str, visibility: &str) -> toml::Value {
-        toml::Value::Table(toml::Table::from_iter([
-            ("address".into(), toml::Value::String(address.into())),
-            ("visibility".into(), toml::Value::String(visibility.into())),
-        ]))
+    fn hide_rule(address: &str) -> toml::Value {
+        toml::Value::Table(toml::Table::from_iter([(
+            "address".into(),
+            toml::Value::String(address.into()),
+        )]))
     }
 
     let mut stack_config = rest_stack_config(
@@ -1143,25 +1193,33 @@ async fn list_address_roots_carries_visibility_and_omits_suppressed_roots() {
         ],
         &ovstorage_authz::UserMetadataKinds::from_factories(&[]),
     );
-    stack_config
-        .layers
-        .get_mut("alias")
-        .expect("REST stack has an alias layer")
-        .config
-        .insert(
-            "visibility".into(),
-            toml::Value::Array(vec![
-                visibility_rule("test://hidden/", "hidden"),
-                visibility_rule("test://suppressed/", "suppressed"),
-            ]),
-        );
+    let mut hide = ovstorage::host::wrapper_layer("hide", "alias");
+    hide.config.insert(
+        "rules".into(),
+        toml::Value::Array(vec![hide_rule("test://hidden/")]),
+    );
+    stack_config.layers.insert("hide".into(), hide);
+    stack_config.root = Some("hide".into());
+    let policy_toml = deny_policy_toml(&[
+        ("read", "test://suppressed/"),
+        ("list", "test://suppressed/"),
+        ("list_versions", "test://suppressed/"),
+        ("watch_directory", "test://suppressed/"),
+        ("stat", "test://suppressed/"),
+        ("write", "test://suppressed/"),
+        ("delete", "test://suppressed/"),
+        ("create_directory", "test://suppressed/"),
+        ("delete_directory", "test://suppressed/"),
+        ("update_metadata", "test://suppressed/"),
+        ("check_access", "test://suppressed/"),
+    ]);
 
     // SAFETY: dlopen of build-script-populated fixture only.
     let gateway = unsafe {
         GatewayStackBuilder::new()
             .plugin_dir(plugin_dir())
             .allow_test_plugins(true)
-            .auth_config(conformance_auth_config(None, None))
+            .auth_config(conformance_auth_config(Some(&policy_toml), None))
             .stack_config(stack_config)
             .build()
             .await
@@ -1194,7 +1252,7 @@ async fn list_address_roots_carries_visibility_and_omits_suppressed_roots() {
         !items
             .iter()
             .any(|item| item["address"].as_str() == Some("test://suppressed/")),
-        "suppressed root must be omitted: {items:?}"
+        "policy-denied root must be omitted: {items:?}"
     );
 }
 
@@ -1238,7 +1296,7 @@ mod oidc {
                 exp,
                 nbf,
             },
-            &jsonwebtoken::EncodingKey::from_secret(secret),
+            &jsonwebtoken::EncodingKey::from_secret(secret).unwrap(),
         )
         .unwrap()
     }
@@ -1267,6 +1325,10 @@ mod oidc {
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+        )]
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();

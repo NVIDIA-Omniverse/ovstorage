@@ -44,3 +44,50 @@ def _validate_at(public: Path) -> None:
             + "\n".join(errors)
         )
     print(f"validated {len(files)} public doc(s)")
+
+
+def published_pages(public: Path) -> list[Path]:
+    """The ``docs/public/`` files the documentation site publishes as pages.
+
+    Every Markdown file except ``AGENTS.md`` routing notes and anything under a
+    dot-directory, which matches the site's exclusions.
+    """
+    return sorted(
+        path
+        for path in public.rglob("*.md")
+        if path.is_file()
+        and path.name != "AGENTS.md"
+        and not any(part.startswith(".") for part in path.relative_to(public).parts)
+    )
+
+
+def validate_descriptions() -> None:
+    _validate_descriptions_at(repo_root() / "docs" / "public")
+
+
+def _validate_descriptions_at(public: Path) -> None:
+    """Fail when a published page has no usable description.
+
+    The site's page metadata, ``sitemap.xml`` and ``llms.txt`` take each page's
+    description from :func:`_page_description.describe`, so a page this check
+    accepts has one there too.
+    """
+    from _page_description import describe
+
+    if not public.exists():
+        print(f"{public}: not present, nothing to validate")
+        return
+
+    pages = published_pages(public)
+    errors: list[str] = []
+    for path in pages:
+        page = describe(path.read_text(encoding="utf-8"))
+        errors.extend(f"{path}: {problem}" for problem in page.problems)
+
+    if errors:
+        raise TaskError(
+            "docs/public/ pages without a usable description. The site uses "
+            "the first paragraph after the H1, or a front-matter "
+            "`description:` where one is present:\n" + "\n".join(errors)
+        )
+    print(f"{len(pages)} public page(s) have a usable description")

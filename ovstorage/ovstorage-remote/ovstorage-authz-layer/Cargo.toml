@@ -9,6 +9,7 @@ description = "Built-in PermissionCheckLayer: authorization as a storage Layer f
 license = "Apache-2.0"
 
 [dependencies]
+ovstorage-http = { workspace = true }
 ovstorage = { workspace = true }
 ovstorage-authz-policy = { workspace = true }
 ovstorage-authz-context = { workspace = true }
@@ -16,9 +17,9 @@ arc-swap = "1.9.1"
 async-trait = "0.1.89"
 base64 = "0.22.1"
 futures = "0.3.32"
-jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 metrics = "0.24.6"
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { workspace = true, features = ["http2", "json"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.10.9"
@@ -27,7 +28,13 @@ toml = "0.8.23"
 tracing = "0.1.44"
 
 [dev-dependencies]
+ovstorage-plugin-core = { workspace = true }
+# Reusable TLS test fixtures (in-test CA, TLS server, PEM writer) for the
+# outbound trust-root integration test under `tests/`.
+ovstorage-plugin-test = { workspace = true }
+tempfile = "3"
 futures = "0.3.32"
+ovstorage-test-log = { workspace = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tokio = { version = "1.52.3", features = [
     "io-util",

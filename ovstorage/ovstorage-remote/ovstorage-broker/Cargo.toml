@@ -9,6 +9,9 @@ description = "Broker daemon for ovstorage brokered mode."
 license = "Apache-2.0"
 build = "build.rs"
 
+[features]
+test-fixtures = []
+
 [dependencies]
 arc-swap = "1.9.1"
 async-channel = "2.5.0"
@@ -48,19 +51,15 @@ opentelemetry_sdk = { version = "0.32.1", features = ["trace", "metrics"] }
 # rustls into it without adding a second crypto provider, and the exporter
 # builders install `ring` (the provider behind every other TLS client here)
 # as the process default before the exporter is built. Nothing in `src/`
-# names this dependency directly.
+# names this dependency directly; the exporter uses ovstorage's shared
+# combined-root HTTP client builder.
 reqwest-otlp = { package = "reqwest", version = "0.13.5", default-features = false, features = [
     "rustls-no-provider",
 ] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
 futures-core = "0.3.32"
-jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
-reqwest = { version = "0.12.28", default-features = false, features = [
-    "rustls-tls",
-    "json",
-    "stream",
-    "blocking",
-] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+reqwest = { workspace = true, features = ["http2", "json", "stream", "blocking"] }
 rand = "0.8.6"
 rustls-pki-types = { version = "1.14.1", features = ["std"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -81,7 +80,7 @@ tokio-util = { version = "0.7.18", features = ["io", "rt"] }
 toml = "0.8.23"
 tonic = { version = "0.12.3", features = ["tls"] }
 tracing = "0.1.44"
-url = "2.5.8"
+url = "2.5.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -92,10 +91,15 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+# Cargo enables fixture staging for unit, binary and integration test builds.
+ovstorage-broker = { version = "0.5.0", path = ".", features = ["test-fixtures"] }
 http-body-util = "0.1.3"
+# The network-filesystem stand-in drives the broker's cache open through the
+# refusal and its override on a local temp dir.
+ovstorage-cache = { workspace = true, features = ["test-seams"] }
 tempfile = "3.27.0"
 tower = "0.5.3"
-tracing-subscriber = { version = "0.3.23", features = ["registry"] }
+ovstorage-test-log = { workspace = true }
 # Pin broker tests to single-threaded execution: see `tests/mod.rs`.
 ctor = "0.4.3"
 # Opt into ovstorage's test-only `auth::flow::test_support` module so
@@ -109,6 +113,7 @@ ovstorage = { workspace = true, features = ["test-support"] }
 # threshold.
 ovstorage-plugin-test = { workspace = true }
 ovstorage-plugin-http = { workspace = true }
+ovstorage-plugin-azure = { workspace = true }
 # All backend access — production and tests — goes through the
 # dlopen path via `with_test_plugins()`. The broker plugin is
 # intentionally absent here: the broker reaches its

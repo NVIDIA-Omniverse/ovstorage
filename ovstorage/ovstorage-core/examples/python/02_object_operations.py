@@ -29,10 +29,10 @@ async def main() -> None:
         stated = await storage.stat(address)
         print(f"stat: kind={stated.kind}, etag={stated.etag}")
 
-        # list accepts a directory-like prefix and returns one page. Production
-        # callers continue with page.next_page_token when it is not None.
-        page = await storage.list(root.as_uri() + "/")
-        for item in page.items:
+        # list_stream yields directory entries as the backend produces them.
+        # Awaiting the call establishes the stream; the async iterator then
+        # delivers entries one at a time.
+        async for item in await storage.list_stream(root.as_uri() + "/"):
             print(f"list: {item.kind:4} {item.address}")
 
         # Bound in-memory reads even when the expected object is small. The

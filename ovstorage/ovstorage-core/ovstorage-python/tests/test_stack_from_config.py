@@ -167,6 +167,22 @@ config = {{ root = {json.dumps(str(tmp_path))} }}
         await ovstorage.Stack.from_config(toml=toml).build()
 
 
+async def test_config_build_validates_host_content_cache_table() -> None:
+    toml = """\
+[ovstorage]
+root = "file"
+
+[ovstorage.content_cache]
+url = "file:///not-a-forward-proxy"
+
+[ovstorage.layers.file]
+kind = "file"
+"""
+
+    with pytest.raises(ovstorage.InvalidArgumentError, match="content-cache URL scheme"):
+        await ovstorage.Stack.from_config(toml=toml).build()
+
+
 async def test_unset_connection_credential_env_ref_is_not_configured(
     tmp_path: pathlib.Path,
 ) -> None:

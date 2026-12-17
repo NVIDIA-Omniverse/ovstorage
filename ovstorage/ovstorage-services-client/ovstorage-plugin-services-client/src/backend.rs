@@ -5,20 +5,21 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt as _, Stream, StreamExt};
 use ovstorage_plugin::{
     AccessDecision, AccessOps, AddressRoot, AddressRootsChange, AddressVisibility,
-    BackendAddressRootsStream, BackendChangeEvent, BackendChangeStream, BackendItemInfo, Body,
-    BodyStream, Capabilities, ChangeKind, ChecksumSet, ConnectionId, CopyOptions,
-    CreateDirectoryOptions, DeleteDirectoryOptions, DeleteOptions, Error, ErrorCode, ErrorContext,
-    HttpRequest, IfDestExists, ListOptions, ListStream, ListVersionsOptions, MESSAGE_METADATA_KEY,
-    ObjectInfo, ObjectKind, PartialStage, ReadOptions, ReadRedirect, ReadResult,
-    RedirectBodySource, RedirectCredential, RedirectResultBatch, RedirectScope, RenameOptions,
-    ResolvedTarget, ResponseParsing, Result, ResultCapture, RollbackEffect, RouteSource,
-    StageOutcome, StatOptions, SystemMetadata, UpdateMetadataOptions, UserMetadata,
-    WatchDirectoryCursor, WatchDirectoryOptions, WriteOptions, WriteRedirect, WriteRedirectBatch,
+    BackendAddressRootsStream, BackendChangeEvent, BackendItemInfo, Body, BodyStream, Capabilities,
+    ChangeKind, ChecksumSet, ConnectionId, CopyOptions, CreateDirectoryOptions,
+    DeleteDirectoryOptions, DeleteOptions, Error, ErrorCode, ErrorContext, EtagStrength,
+    HttpRequest, IfDestExists, InfoFields, ListOptions, ListStream, ListVersionsOptions,
+    MESSAGE_METADATA_KEY, ObjectInfo, ObjectKind, PartialStage, ReadOptions, ReadRedirect,
+    ReadResult, RedactedUrl, RedirectBodySource, RedirectCredential, RedirectResultBatch,
+    RedirectScope, RenameOptions, ResolvedTarget, ResponseParsing, Result, ResultCapture,
+    RollbackEffect, RouteSource, StageOutcome, StatOptions, SystemMetadata, UpdateMetadataOptions,
+    UserMetadata, WatchDirectoryOptions, WriteOptions, WriteRedirect, WriteRedirectBatch,
     WriteResult, WriteStep, race_cancel, validate_redirect_results,
 };
 use ovstorage_services_protos::nvidia::omniverse::notifications::consumer::v1beta as notif;
@@ -31,12 +32,14 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::auth::BearerIdentity;
 use crate::convert::{
-    etag_strength, fields_from_metadata, map_status, object_info_from, require_etag_only_if_match,
-    require_field, resource_identity_from,
+    committed_metadata_uri, etag_strength, fields_from_metadata, map_status, non_empty_identity,
+    object_info_from, require_etag_only_if_match, require_field, resource_identity_from,
 };
 use crate::multipart::{Continuation, ContinuationKind};
-use crate::trace::RedactedUrl;
+use crate::overload::{propagate_pushback, read_message, with_pushback_scope};
+use crate::setup::{PhaseTimer, ROOT_PROBE_CONCURRENCY, with_setup_deadline};
 use crate::transport::OmniverseStorageTransport;
 
 /// Default chunk size for streaming writes. Each chunk maps 1:1 to a gRPC
@@ -185,20 +188,27 @@ impl Remedy {
         match self {
             Remedy::ApplyWithUpdateMetadata => {
                 "Apply the metadata with update_metadata once the service is \
-                 reachable. Do not re-issue the write, which would change the \
-                 etag."
+                 reachable, only if the supplied address's metadata scope is \
+                 acceptable. At a bare address this stores versionless keys \
+                 that can remain visible after later overwrites; external \
+                 serialization does not make this version-exact. Version-exact \
+                 repair requires the committed version's metadata URI, which \
+                 this error does not carry. Do not re-issue the write, which \
+                 would change the etag."
             }
             Remedy::StatThenApplyMissing => {
-                "Read the keys back with a full-metadata stat, then apply the \
-                 missing ones with update_metadata. This repair is only safe \
-                 under external serialization against concurrent replacement: \
-                 update_metadata carries no identity condition, so a concurrent \
-                 writer replacing the object between the stat and the patch \
-                 would attach these keys to the replacement. If the service \
-                 refused them for a permanent reason — permission, an invalid \
-                 key — that refusal will repeat and the metadata cannot be \
-                 stored as asked. Do not re-issue the write, which would change \
-                 the etag."
+                "Read the keys back with a stat requesting user metadata to see which \
+                 landed for the version it reports, then apply the missing \
+                 ones with update_metadata only if the supplied address's \
+                 metadata scope is acceptable. At a bare address this stores \
+                 versionless keys that can remain visible after later \
+                 overwrites; external serialization does not make this \
+                 version-exact. Version-exact repair requires the committed \
+                 version's metadata URI, which this error does not carry. If \
+                 the service refused them for a permanent reason — permission, \
+                 an invalid key — that refusal will repeat and the metadata \
+                 cannot be stored as asked. Do not re-issue the write, which \
+                 would change the etag."
             }
             Remedy::NoneAvailableHere => {
                 "Retrying update_metadata issues the same call and fails the \
@@ -358,15 +368,18 @@ const STANDARD_METADATA_KEYS: &[&str] = &[
     STD_KEY_MODIFIED_TIMESTAMP,
 ];
 
-/// Output of a `full_metadata` fetch. The plugin merges these into
-/// `ObjectInfo` / `BackendItemInfo` so the host's stat / list paths see
-/// who-touched-what and when, paying the extra round-trip only when the
-/// caller asked for it.
+/// Fields merged into a stat or listing entry from a separate `GetMetadata` read.
 #[derive(Debug, Default)]
 struct StandardMetadata {
     modified_by: Option<String>,
     system_metadata: SystemMetadata,
     user_metadata: UserMetadata,
+}
+
+fn wants_standard_metadata(fields: InfoFields) -> bool {
+    // GetMetadata promotes service-stamped keys into system_metadata, but supplies no content-type.
+    fields.intersects(InfoFields::USER_METADATA | InfoFields::MODIFIED_BY)
+        || fields.contains(InfoFields::SYSTEM_METADATA)
 }
 
 fn config_kind() -> &'static str {
@@ -438,6 +451,59 @@ fn format_timestamp_seconds(seconds: f64) -> String {
     seconds.to_string()
 }
 
+/// Layer the metadata read at a committed identity over the metadata read at
+/// the caller's address. The metadata service keys metadata by the URI it is
+/// given, so the address carries the versionless keys and the identity the
+/// keys bound to that version; on a duplicate key the identity's value wins.
+/// Either side may be absent (no identity, or a service that refuses the URI).
+fn layer_standard_metadata(
+    address: Option<StandardMetadata>,
+    identity: Option<StandardMetadata>,
+) -> Option<StandardMetadata> {
+    match (address, identity) {
+        (None, None) => None,
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (Some(mut base), Some(overlay)) => {
+            if overlay.modified_by.is_some() {
+                base.modified_by = overlay.modified_by;
+            }
+            base.system_metadata.extend(overlay.system_metadata);
+            base.user_metadata.extend(overlay.user_metadata);
+            Some(base)
+        }
+    }
+}
+
+/// The identity read that layers over an address read, skipped when the
+/// server issued no identity or one equal to the address itself.
+async fn fetch_identity_metadata_with_transport(
+    transport: &OmniverseStorageTransport,
+    address: &str,
+    identity: Option<&str>,
+) -> Result<Option<StandardMetadata>> {
+    match identity {
+        Some(identity) if identity != address => {
+            fetch_standard_metadata_with_transport(transport, identity, true).await
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The standard metadata read for a file whose identity is already known (a
+/// list entry): the address read and the identity read run concurrently and
+/// are layered with [`layer_standard_metadata`].
+async fn fetch_layered_metadata_with_transport(
+    transport: &OmniverseStorageTransport,
+    address: &str,
+    identity: Option<&str>,
+) -> Result<Option<StandardMetadata>> {
+    let (at_address, at_identity) = futures::try_join!(
+        fetch_standard_metadata_with_transport(transport, address, true),
+        fetch_identity_metadata_with_transport(transport, address, identity),
+    )?;
+    Ok(layer_standard_metadata(at_address, at_identity))
+}
+
 fn merge_standard_metadata_into_object(info: &mut ObjectInfo, extra: StandardMetadata) {
     if extra.modified_by.is_some() {
         info.modified_by = extra.modified_by;
@@ -462,6 +528,9 @@ fn merge_standard_metadata_into_object(info: &mut ObjectInfo, extra: StandardMet
 struct PendingListEntry {
     info: ObjectInfo,
     metadata_address: Option<String>,
+    /// The entry's server-issued identity, read alongside `metadata_address`
+    /// and layered over it. `None` when the entry carries no identity.
+    metadata_identity: Option<String>,
     /// The caller asked for the pin and this is a file entry, the only kind
     /// that carries one.
     pin_version: bool,
@@ -472,7 +541,7 @@ struct PendingListEntry {
 /// hide valid siblings in the same frame.
 fn decode_list_stat_frame(
     frame: ff::ListStatResponse,
-    full_metadata: bool,
+    fetch_metadata: bool,
     versioned_address: bool,
 ) -> VecDeque<PendingListEntry> {
     let mut pending =
@@ -482,6 +551,7 @@ fn decode_list_stat_frame(
             Ok(address) => pending.push_back(PendingListEntry {
                 info: default_object_info(address, ObjectKind::Directory),
                 metadata_address: None,
+                metadata_identity: None,
                 pin_version: false,
             }),
             Err(error) => tracing::warn!(
@@ -512,21 +582,89 @@ fn decode_list_stat_frame(
             .as_ref()
             .map(|info| object_info_from(address.clone(), info))
             .unwrap_or_else(|| default_object_info(address, ObjectKind::File));
+        let metadata_identity = fetch_metadata
+            .then(|| {
+                non_empty_identity(
+                    entry
+                        .resource_info
+                        .as_ref()
+                        .and_then(|info| info.resource_identity.as_ref()),
+                )
+                .map(str::to_owned)
+            })
+            .flatten();
         pending.push_back(PendingListEntry {
             info,
-            metadata_address: full_metadata.then_some(entry.resource_address),
+            metadata_address: fetch_metadata.then_some(entry.resource_address),
+            metadata_identity,
             pin_version: versioned_address,
         });
     }
     pending
 }
 
+struct EnumerateVersionsStreamState {
+    server_stream: tonic::Response<tonic::Streaming<ver::EnumerateVersionsResponse>>,
+    pending: VecDeque<ObjectInfo>,
+    cancel: Option<CancellationToken>,
+    finished: bool,
+}
+
+async fn next_version_entry(
+    mut state: EnumerateVersionsStreamState,
+) -> Option<(Result<ObjectInfo>, EnumerateVersionsStreamState)> {
+    if state.finished {
+        return None;
+    }
+    loop {
+        if state
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            state.finished = true;
+            return Some((
+                Err(Error::new(ErrorCode::Cancelled, "cancelled by host")),
+                state,
+            ));
+        }
+        if let Some(item) = state.pending.pop_front() {
+            return Some((Ok(item), state));
+        }
+        let next_frame = race_cancel(state.cancel.as_ref(), async {
+            read_message(&mut state.server_stream)
+                .await
+                .map_err(map_status)
+        })
+        .await;
+        match next_frame {
+            Ok(Some(frame)) => {
+                for v in frame.items {
+                    match object_info_from_version_proto(v) {
+                        Ok(Some(item)) => state.pending.push_back(item),
+                        Ok(None) => {}
+                        Err(error) => {
+                            state.finished = true;
+                            return Some((Err(error), state));
+                        }
+                    }
+                }
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                state.finished = true;
+                return Some((Err(error), state));
+            }
+        }
+    }
+}
+
 struct ListStatStreamState {
-    server_stream: tonic::Streaming<ff::ListStatResponse>,
+    server_stream: tonic::Response<tonic::Streaming<ff::ListStatResponse>>,
     pending: VecDeque<PendingListEntry>,
     transport: OmniverseStorageTransport,
     cancel: Option<CancellationToken>,
-    full_metadata: bool,
+    fetch_metadata: bool,
     versioned_address: bool,
     finished: bool,
 }
@@ -559,7 +697,11 @@ async fn next_list_stat_entry(
             if entry.pin_version {
                 let pinned = race_cancel(
                     state.cancel.as_ref(),
-                    pin_latest_version_with_transport(&state.transport, &mut entry.info),
+                    pin_version_with_transport(
+                        &state.transport,
+                        &mut entry.info,
+                        state.fetch_metadata,
+                    ),
                 )
                 .await;
                 if let Err(error) = pinned {
@@ -570,7 +712,11 @@ async fn next_list_stat_entry(
             if let Some(address) = entry.metadata_address.take() {
                 let metadata = race_cancel(
                     state.cancel.as_ref(),
-                    fetch_standard_metadata_with_transport(&state.transport, &address),
+                    fetch_layered_metadata_with_transport(
+                        &state.transport,
+                        &address,
+                        entry.metadata_identity.as_deref(),
+                    ),
                 )
                 .await;
                 match metadata {
@@ -586,13 +732,15 @@ async fn next_list_stat_entry(
         }
 
         let next_frame = race_cancel(state.cancel.as_ref(), async {
-            state.server_stream.message().await.map_err(map_status)
+            read_message(&mut state.server_stream)
+                .await
+                .map_err(map_status)
         })
         .await;
         match next_frame {
             Ok(Some(frame)) => {
                 state.pending =
-                    decode_list_stat_frame(frame, state.full_metadata, state.versioned_address);
+                    decode_list_stat_frame(frame, state.fetch_metadata, state.versioned_address);
             }
             Ok(None) => return None,
             Err(error) => {
@@ -603,9 +751,32 @@ async fn next_list_stat_entry(
     }
 }
 
+/// Probe folder existence through ListStat. The wire has no limit, so the bound
+/// is the first frame only; the stream is then dropped. NOT_FOUND can arrive on
+/// the open call or the first message, and both are mapped. An existing empty
+/// folder lists OK and empty (storage-core keeps its `x/` marker); a missing
+/// folder returns NOT_FOUND.
+async fn probe_folder_with_transport(
+    transport: &OmniverseStorageTransport,
+    folder: &Url,
+) -> Result<()> {
+    let mut client = transport.filefolder_client().await?;
+    let mut stream = client
+        .list_stat(ff::ListStatRequest {
+            folder: Some(ff::FolderAddress {
+                uri: folder.to_string(),
+            }),
+        })
+        .await
+        .map_err(map_status)?;
+    let _ = read_message(&mut stream).await.map_err(map_status)?;
+    Ok(())
+}
+
 async fn fetch_standard_metadata_with_transport(
     transport: &OmniverseStorageTransport,
     address: &str,
+    ignore_invalid_argument: bool,
 ) -> Result<Option<StandardMetadata>> {
     let mut client = transport.metadata_client().await?;
     let response = match client
@@ -619,9 +790,19 @@ async fn fetch_standard_metadata_with_transport(
         .await
     {
         Ok(resp) => resp,
-        Err(status) if status.code() == tonic::Code::Unimplemented => {
-            // Server has no metadata service: silent no-op so stat/list
-            // don't fail just because the deployment skips notifications.
+        Err(status)
+            if status.code() == tonic::Code::Unimplemented
+                || (ignore_invalid_argument && status.code() == tonic::Code::InvalidArgument) =>
+        {
+            // The storage service returns InvalidArgument ("resource uri is
+            // not supported") for endpoints with no metadata backend.
+            // Stat/List already established that the address is valid, so
+            // this follow-up refusal means no additional metadata here.
+            tracing::debug!(
+                code = %status.code(),
+                message = %status.message(),
+                "omniverse-storage-service: standard metadata is unavailable"
+            );
             return Ok(None);
         }
         Err(status) => return Err(map_status(status)),
@@ -629,18 +810,18 @@ async fn fetch_standard_metadata_with_transport(
     Ok(Some(parse_standard_metadata(response.into_inner())))
 }
 
-/// What `EnumerateVersions` reports as the newest version at one address.
-enum LatestVersion {
-    /// The newest version, at the service's own address for it.
+/// The version selected from `EnumerateVersions` for an object pin.
+enum VersionLookup {
+    /// The selected version, at the service's own address for it.
     Selected { pin: Url, item: ver::VersionInfo },
     /// The service refuses to enumerate the address, its answer when the
     /// address already names one version; the address is its own pin.
     AddressIsVersion,
-    /// The object has no versions.
-    Unversioned,
+    /// No versions, or no version matching the observed identity.
+    NoMatch,
 }
 
-/// The newest version the service reports at `address`.
+/// Select the observed `identity`, or the newest version when none is given.
 ///
 /// The Omniverse Storage Service spells version addresses opaquely, so the pin
 /// is the `resource_address` `EnumerateVersions` returns, verbatim; nothing is
@@ -648,10 +829,11 @@ enum LatestVersion {
 /// asked to enumerate a version address, the same reading `get_latest_version`
 /// applies to that refusal. Any other failure propagates: a caller who paid
 /// for the pin is told when it could not be produced.
-async fn latest_version_with_transport(
+async fn version_with_transport(
     transport: &OmniverseStorageTransport,
     address: &Url,
-) -> Result<LatestVersion> {
+    identity: Option<&str>,
+) -> Result<VersionLookup> {
     let mut client = transport.versioning_client().await?;
     let enumerate = client
         .enumerate_versions(ver::EnumerateVersionsRequest {
@@ -660,43 +842,52 @@ async fn latest_version_with_transport(
         .await
         .map_err(map_status);
     let mut stream = match enumerate {
-        Ok(response) => response.into_inner(),
+        Ok(response) => response,
         Err(err) if err.code() == ErrorCode::InvalidArgument => {
-            return Ok(LatestVersion::AddressIsVersion);
+            return Ok(VersionLookup::AddressIsVersion);
         }
         Err(err) => return Err(err),
     };
     let mut picker = LatestVersionPicker::new();
-    while let Some(frame) = stream.message().await.map_err(map_status)? {
+    while let Some(mut frame) = read_message(&mut stream).await.map_err(map_status)? {
+        if let Some(identity) = identity {
+            frame.items.retain(|item| {
+                non_empty_identity(
+                    item.resource_info
+                        .as_ref()
+                        .and_then(|info| info.resource_identity.as_ref()),
+                ) == Some(identity)
+            });
+        }
         if picker.observe_frame(frame)? {
             break;
         }
     }
     match picker.into_selected() {
-        Ok((pin, item)) => Ok(LatestVersion::Selected { pin, item }),
+        Ok((pin, item)) => Ok(VersionLookup::Selected { pin, item }),
         // `parse_server_address` never answers `NotFound`, so this is the
-        // picker's own "no versions" rather than a refused address.
-        Err(err) if err.code() == ErrorCode::NotFound => Ok(LatestVersion::Unversioned),
+        // picker's own "no matching versions" rather than a refused address.
+        Err(err) if err.code() == ErrorCode::NotFound => Ok(VersionLookup::NoMatch),
         Err(err) => Err(err),
     }
 }
 
-/// Pin `info` to the newest version at its address.
-///
-/// `info` comes from `Stat` or `ListStat`, and a write can land between that
-/// call and the `EnumerateVersions` here; its etag, size and mtime would then
-/// describe an older head than the pin names. The selected entry carries its
-/// own `resource_info`, so the identity fields are rebuilt from it and the pin
-/// and the facts beside it describe one version. The refusal case has no entry
-/// to describe, so the facts `info` arrived with stand.
-async fn pin_latest_version_with_transport(
+/// Pin `info` to its observed identity when metadata is bound to it, or to
+/// the newest version otherwise. A write can land between Stat/ListStat and
+/// EnumerateVersions: selecting a different identity would pair its facts and
+/// pin with the observed identity's metadata. If that identity is not in the
+/// version stream, keep the observed facts without a pin. With no identity,
+/// metadata is address-only and the latest version's facts can be used.
+async fn pin_version_with_transport(
     transport: &OmniverseStorageTransport,
     info: &mut ObjectInfo,
+    preserve_identity: bool,
 ) -> Result<()> {
-    match latest_version_with_transport(transport, &info.address).await? {
-        LatestVersion::Selected { pin, item } => describe_pinned_version(info, pin, &item),
-        LatestVersion::AddressIsVersion => info.versioned_address = Some(info.address.clone()),
-        LatestVersion::Unversioned => info.versioned_address = None,
+    let identity = preserve_identity.then_some(info.etag.as_deref()).flatten();
+    match version_with_transport(transport, &info.address, identity).await? {
+        VersionLookup::Selected { pin, item } => describe_pinned_version(info, pin, &item),
+        VersionLookup::AddressIsVersion => info.versioned_address = Some(info.address.clone()),
+        VersionLookup::NoMatch => info.versioned_address = None,
     }
     Ok(())
 }
@@ -744,6 +935,9 @@ pub struct OmniverseStorageBackend {
     service_locator: String,
     capabilities: Capabilities,
     transport: OmniverseStorageTransport,
+    /// This connection's live folder watches, so every `watch_directory` on one
+    /// folder shares one server stream.
+    watch_hub: WatchHub,
 }
 
 impl OmniverseStorageBackend {
@@ -756,32 +950,180 @@ impl OmniverseStorageBackend {
             service_locator,
             capabilities,
             transport,
+            watch_hub: WatchHub::default(),
         }
     }
 
-    pub async fn capabilities_for_root(&self, address: &Url) -> Capabilities {
+    /// The capabilities of one root: the connection's own, refined by the
+    /// root's folder mode and optimistic-locking support. The two probes run
+    /// together, each under its own setup deadline. A probe the service
+    /// refuses or does not answer in time leaves that part of the defaults.
+    pub async fn capabilities_for_root(
+        &self,
+        address: &Url,
+        visibility: AddressVisibility,
+    ) -> Capabilities {
+        self.capabilities_for_roots(&[(address.clone(), visibility)])
+            .await
+            .pop()
+            .unwrap_or_else(|| self.capabilities.clone())
+    }
+
+    /// [`Self::capabilities_for_root`] for every root, in the order given.
+    ///
+    /// Each probe kind is scheduled on its own, at most
+    /// [`ROOT_PROBE_CONCURRENCY`] roots at a time on the connection (a limit
+    /// every discovery on it shares), and a root's slot is freed
+    /// as soon as its probe finishes, whatever the listing order. So the time
+    /// this takes does not grow with the root count until there are more roots
+    /// than that, a root whose probe stalls holds up no other root, and the
+    /// two probe kinds' stalls overlap rather than add up. Every root is
+    /// probed: one root's stall says nothing about another root's answer.
+    pub async fn capabilities_for_roots(
+        &self,
+        roots: &[(Url, AddressVisibility)],
+    ) -> Vec<Capabilities> {
+        // Owned items: a closure over borrowed items is not general enough
+        // for the `Send` futures the layer's async trait methods return.
+        let folder_modes = futures::stream::iter(roots.iter().cloned().enumerate())
+            .map(|(index, (address, visibility))| async move {
+                let mode = self.probe_folder_mode(&address, visibility).await;
+                (index, mode)
+            })
+            .buffer_unordered(ROOT_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>();
+        let optimistic_locking = futures::stream::iter(roots.iter().cloned().enumerate())
+            .map(|(index, (address, _))| async move {
+                let support = self.probe_optimistic_locking(&address).await;
+                (index, support)
+            })
+            .buffer_unordered(ROOT_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>();
+        let (folder_modes, optimistic_locking) = tokio::join!(folder_modes, optimistic_locking);
+        let mut folder_mode_by_root = vec![None; roots.len()];
+        for (index, mode) in folder_modes {
+            folder_mode_by_root[index] = mode;
+        }
+        let mut optimistic_locking_by_root = vec![None; roots.len()];
+        for (index, support) in optimistic_locking {
+            optimistic_locking_by_root[index] = support;
+        }
+        folder_mode_by_root
+            .into_iter()
+            .zip(optimistic_locking_by_root)
+            .map(|(folder_mode, optimistic_locking)| {
+                self.refined_capabilities(folder_mode, optimistic_locking)
+            })
+            .collect()
+    }
+
+    /// The connection's capabilities refined by one root's probe answers.
+    fn refined_capabilities(
+        &self,
+        folder_mode: Option<ff::FolderMode>,
+        optimistic_locking: Option<fo::GetOptimisticLockingSupportResponse>,
+    ) -> Capabilities {
         let mut capabilities = self.capabilities.clone();
-        self.apply_folder_mode_capabilities(address, &mut capabilities)
-            .await;
-        self.apply_optimistic_locking_capabilities(address, &mut capabilities)
-            .await;
+        match folder_mode {
+            Some(ff::FolderMode::Native) => {
+                capabilities.has_real_directories = true;
+                capabilities.supports_create_directory = true;
+                capabilities.supports_delete_directory = true;
+            }
+            Some(ff::FolderMode::Hybrid) => {
+                capabilities.has_real_directories = false;
+                capabilities.supports_create_directory = true;
+                capabilities.supports_delete_directory = true;
+            }
+            Some(ff::FolderMode::NoEmpty) => {
+                capabilities.has_real_directories = false;
+                capabilities.supports_create_directory = false;
+                capabilities.supports_delete_directory = false;
+            }
+            Some(ff::FolderMode::Unspecified) | None => {}
+        }
+        if let Some(support) = optimistic_locking {
+            capabilities.supports_if_match_write = support.supports_write;
+            capabilities.supports_if_match_delete = support.supports_delete;
+        }
         capabilities
     }
 
-    async fn apply_folder_mode_capabilities(&self, address: &Url, capabilities: &mut Capabilities) {
-        let Ok(mut client) = self.transport.filefolder_client().await else {
-            return;
+    /// List the connection's roots and probe each one's capabilities: the
+    /// shared discovery of connection bring-up, rediscovery after an
+    /// authenticated transition, and the address-roots watcher. Each phase
+    /// reports its duration and outcome at debug level ([`PhaseTimer`]).
+    ///
+    /// `listed` is the address space when the caller already holds one listed
+    /// with the bearer the connection presents: a connection add passes the
+    /// listing its credential validation made
+    /// ([`crate::transport::OmniverseStorageTransport::take_seeded_discovery`]).
+    /// With `None` the service is asked.
+    pub(crate) async fn discover_root_capabilities(
+        &self,
+        listed: Option<Vec<(Url, AddressVisibility)>>,
+    ) -> Result<Vec<(Url, AddressVisibility, Capabilities)>> {
+        let scope = redacted_address(&self.service_locator).to_string();
+        let mut listing = PhaseTimer::start("listing", scope.clone());
+        listing.reused(listed.is_some());
+        let roots = match listed {
+            Some(roots) => Ok(roots),
+            None => crate::factory::discover_address_space(&self.transport).await,
         };
-        let response = match client
-            .get_folder_mode(ff::GetFolderModeRequest {
-                folder: Some(ff::FolderAddress {
-                    uri: address.to_string(),
-                }),
-            })
-            .await
-        {
+        if let Ok(roots) = &roots {
+            listing.roots(roots.len());
+        }
+        let roots = listing.finish(roots)?;
+        let mut probing = PhaseTimer::start("probes", scope);
+        probing.roots(roots.len());
+        let capabilities = probing.finish(Ok(self.capabilities_for_roots(&roots).await))?;
+        Ok(roots
+            .into_iter()
+            .zip(capabilities)
+            .map(|((address, visibility), capabilities)| (address, visibility, capabilities))
+            .collect())
+    }
+
+    /// The root's folder mode, or `None` when the service does not report one.
+    async fn probe_folder_mode(
+        &self,
+        address: &Url,
+        visibility: AddressVisibility,
+    ) -> Option<ff::FolderMode> {
+        let request = ff::GetFolderModeRequest {
+            folder: Some(ff::FolderAddress {
+                uri: address.to_string(),
+            }),
+        };
+        // The connection's slot is held for the whole call, retry included;
+        // waiting for it is not part of the call's deadline.
+        let _slot = self.transport.probe_slots().folder_mode.acquire().await;
+        let answer = with_setup_deadline("GetFolderMode", || {
+            let request = request.clone();
+            async move {
+                let mut client = self.transport.filefolder_client().await.ok()?;
+                Some(client.get_folder_mode(request).await)
+            }
+        })
+        .await
+        .unwrap_or_else(|expired| Some(Err(tonic::Status::deadline_exceeded(expired.message()))))?;
+        let response = match answer {
             Ok(response) => response.into_inner(),
-            Err(status) if status.code() == tonic::Code::Unimplemented => return,
+            Err(status) if status.code() == tonic::Code::Unimplemented => return None,
+            Err(status)
+                if status.code() == tonic::Code::PermissionDenied
+                    && visibility == AddressVisibility::Hidden =>
+            {
+                // A hidden routing root need not be browsable by this account.
+                tracing::debug!(
+                    target: "ovstorage.omniverse_storage_service.backend",
+                    plugin = "omniverse-storage-service",
+                    address = %RedactedUrl(address),
+                    error = %status,
+                    "omniverse-storage-service: GetFolderMode denied; using default directory capabilities",
+                );
+                return None;
+            }
             Err(status) => {
                 tracing::warn!(
                     target: "ovstorage.omniverse_storage_service.backend",
@@ -790,46 +1132,39 @@ impl OmniverseStorageBackend {
                     error = %status,
                     "omniverse-storage-service: GetFolderMode failed; using default directory capabilities",
                 );
-                return;
+                return None;
             }
         };
-        match ff::FolderMode::try_from(response.folder_mode).unwrap_or(ff::FolderMode::Unspecified)
-        {
-            ff::FolderMode::Native => {
-                capabilities.has_real_directories = true;
-                capabilities.supports_create_directory = true;
-                capabilities.supports_delete_directory = true;
-            }
-            ff::FolderMode::Hybrid => {
-                capabilities.has_real_directories = false;
-                capabilities.supports_create_directory = true;
-                capabilities.supports_delete_directory = true;
-            }
-            ff::FolderMode::NoEmpty => {
-                capabilities.has_real_directories = false;
-                capabilities.supports_create_directory = false;
-                capabilities.supports_delete_directory = false;
-            }
-            ff::FolderMode::Unspecified => {}
-        }
+        Some(ff::FolderMode::try_from(response.folder_mode).unwrap_or(ff::FolderMode::Unspecified))
     }
 
-    async fn apply_optimistic_locking_capabilities(
+    /// The root's optimistic-locking support, or `None` when the service does
+    /// not report it.
+    async fn probe_optimistic_locking(
         &self,
         address: &Url,
-        capabilities: &mut Capabilities,
-    ) {
-        let Ok(mut client) = self.transport.fileobject_client().await else {
-            return;
+    ) -> Option<fo::GetOptimisticLockingSupportResponse> {
+        let request = fo::GetOptimisticLockingSupportRequest {
+            resource_address: address.to_string(),
         };
-        let response = match client
-            .get_optimistic_locking_support(fo::GetOptimisticLockingSupportRequest {
-                resource_address: address.to_string(),
-            })
-            .await
-        {
-            Ok(response) => response.into_inner(),
-            Err(status) if status.code() == tonic::Code::Unimplemented => return,
+        let _slot = self
+            .transport
+            .probe_slots()
+            .optimistic_locking
+            .acquire()
+            .await;
+        let answer = with_setup_deadline("GetOptimisticLockingSupport", || {
+            let request = request.clone();
+            async move {
+                let mut client = self.transport.fileobject_client().await.ok()?;
+                Some(client.get_optimistic_locking_support(request).await)
+            }
+        })
+        .await
+        .unwrap_or_else(|expired| Some(Err(tonic::Status::deadline_exceeded(expired.message()))))?;
+        match answer {
+            Ok(response) => Some(response.into_inner()),
+            Err(status) if status.code() == tonic::Code::Unimplemented => None,
             Err(status) => {
                 tracing::warn!(
                     target: "ovstorage.omniverse_storage_service.backend",
@@ -838,10 +1173,9 @@ impl OmniverseStorageBackend {
                     error = %status,
                     "omniverse-storage-service: GetOptimisticLockingSupport failed; using default precondition capabilities",
                 );
-                return;
+                None
             }
-        };
-        capabilities.supports_if_match_write = response.supports_write;
+        }
     }
 
     pub fn transport(&self) -> &OmniverseStorageTransport {
@@ -851,6 +1185,10 @@ impl OmniverseStorageBackend {
 
 // Backend operations called directly by the crate's Layer in `layer.rs`.
 impl OmniverseStorageBackend {
+    /// Probe trailing-slash addresses as folders directly; otherwise try Stat
+    /// first and probe the folder only on NOT_FOUND. A NotFound, Unsupported,
+    /// or InvalidArgument probe preserves the original Stat NotFound; other
+    /// probe errors, including denied or unavailable, propagate.
     pub async fn stat(
         &self,
         target: ResolvedTarget,
@@ -866,13 +1204,52 @@ impl OmniverseStorageBackend {
         );
         let _guard = span.enter();
         let result = race_cancel(cancel.as_ref(), async move {
-            let mut client = self.transport.fileobject_client().await?;
-            let response = client
-                .stat(fo::StatRequest {
-                    resource_address: target.resolved_address.to_string(),
-                })
-                .await
-                .map_err(map_status)?;
+            if ovstorage_plugin::address::is_directory(&target.resolved_address) {
+                return self.stat_folder(&target, &opts).await;
+            }
+            // Fetch requested metadata alongside Stat, then read the identity Stat returns.
+            let fetch_metadata = wants_standard_metadata(opts.fields);
+            let address_metadata = async {
+                if fetch_metadata {
+                    self.fetch_standard_metadata_by_address(target.resolved_address.as_str(), true)
+                        .await
+                } else {
+                    Ok(None)
+                }
+            };
+            let stat_call = async {
+                let mut client = self.transport.fileobject_client().await?;
+                Ok::<_, Error>(
+                    client
+                        .stat(fo::StatRequest {
+                            resource_address: target.resolved_address.to_string(),
+                        })
+                        .await,
+                )
+            };
+            let (stat_response, address_metadata) =
+                futures::join!(stat_call, with_pushback_scope(address_metadata));
+            let response = match stat_response? {
+                Ok(response) => response,
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    let not_found = map_status(status);
+                    return match self.stat_folder(&target, &opts).await {
+                        Ok(info) => Ok(info),
+                        Err(error)
+                            if matches!(
+                                error.code(),
+                                ErrorCode::NotFound
+                                    | ErrorCode::Unsupported
+                                    | ErrorCode::InvalidArgument
+                            ) =>
+                        {
+                            Err(not_found)
+                        }
+                        Err(error) => Err(error),
+                    };
+                }
+                Err(status) => return Err(map_status(status)),
+            };
             let info = require_field(response.into_inner().resource_info, "stat.resource_info")?;
             let mut object_info = object_info_from(target.resolved_address.clone(), &info);
             // `Stat` carries no version id, so the pin costs one
@@ -880,12 +1257,19 @@ impl OmniverseStorageBackend {
             // It rebuilds the identity fields, so it lands before the metadata
             // merge that layers onto them.
             if opts.versioned_address {
-                self.pin_latest_version(&mut object_info).await?;
+                self.pin_version(&mut object_info, fetch_metadata).await?;
             }
-            if opts.full_metadata
-                && let Some(extra) = self.fetch_standard_metadata(&target).await?
-            {
-                merge_standard_metadata_into_object(&mut object_info, extra);
+            if fetch_metadata {
+                let address_metadata = propagate_pushback(address_metadata)?;
+                let identity_metadata = fetch_identity_metadata_with_transport(
+                    &self.transport,
+                    target.resolved_address.as_str(),
+                    non_empty_identity(info.resource_identity.as_ref()),
+                )
+                .await?;
+                if let Some(extra) = layer_standard_metadata(address_metadata, identity_metadata) {
+                    merge_standard_metadata_into_object(&mut object_info, extra);
+                }
             }
             Ok(object_info)
         })
@@ -911,14 +1295,46 @@ impl OmniverseStorageBackend {
         let _guard = span.enter();
         let result = race_cancel(cancel.as_ref(), async move {
             let mut client = self.transport.fileobject_client().await?;
-            let (object_info, body) = if let Some(expected) = opts.if_match.as_ref() {
-                // ResourceIdentity.encoded_identity is the SPI etag
-                // token. A caller-supplied if_match is therefore already the
-                // server-side precondition identity; resolving the address
-                // first would only add latency and can race the read.
-                fetch_read_by_identity(&mut client, &target, expected).await?
+            // Read(identity) selects retained bytes; ReadFromAddress observes the current version.
+            // The pin is compared as soon as the first frame names that version.
+            let (mut info, body) =
+                fetch_read_from_address(&mut client, &target, opts.if_match.as_deref())
+                    .await
+                    .map_err(|error| {
+                        // A refusal that already carries the current identity stays as it is.
+                        if opts.if_match.is_some()
+                            && error.context().is_none()
+                            && matches!(
+                                error.code(),
+                                ErrorCode::NotFound | ErrorCode::PreconditionFailed
+                            )
+                        {
+                            Error::new(
+                                ErrorCode::PreconditionFailed,
+                                "read precondition target is unavailable",
+                            )
+                            .with_context(ErrorContext::Identity { new_etag: None })
+                        } else {
+                            error
+                        }
+                    })?;
+            let (object_info, body) = if matches!(body, ReadBody::Redirect(_))
+                && let Some(identity) = info.etag.as_deref()
+            {
+                // An identity-bound redirect preserves the version observed before an overwrite.
+                match fetch_read_by_identity(&mut client, &target, identity).await {
+                    Ok(pinned) => pinned,
+                    Err(error) if opts.if_match.is_none()
+                        && error.code() == ErrorCode::PreconditionFailed => {
+                        // An address fallback cannot declare the discarded version's validator.
+                        info.etag = None;
+                        info.etag_strength = EtagStrength::Unspecified;
+                        (info, body)
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
-                fetch_read_from_address(&mut client, &target).await?
+                (info, body)
             };
             // Apply opts.range on the body. For Chunks we slice the
             // bytes the plugin is producing (servers only inline-stream
@@ -1003,7 +1419,11 @@ impl OmniverseStorageBackend {
                     }
                 }
                 ReadBody::Redirect(redirect) => {
-                    Ok(ReadResult::Redirect(build_read_redirect(redirect)))
+                    Ok(ReadResult::Redirect(build_read_redirect(
+                        redirect,
+                        object_info.etag.clone(),
+                        self.transport.product_token(),
+                    )))
                 }
             }
         })
@@ -1187,7 +1607,8 @@ impl OmniverseStorageBackend {
                 .map_err(map_status)?
                 .into_inner();
             let mut items = Vec::new();
-            let mut metadata_targets: Vec<(usize, String)> = Vec::new();
+            let fetch_metadata = wants_standard_metadata(opts.fields);
+            let mut metadata_targets: Vec<(usize, String, Option<String>)> = Vec::new();
             let mut version_targets: Vec<usize> = Vec::new();
             while let Some(frame) = stream.message().await.map_err(map_status)? {
                 // An entry whose address does not survive canonicalization is
@@ -1235,8 +1656,19 @@ impl OmniverseStorageBackend {
                         .unwrap_or_else(|| default_object_info(address.clone(), ObjectKind::File));
                     // Indexed against the item this pushes, so a dropped entry
                     // cannot shift a later entry's metadata onto its neighbour.
-                    if opts.full_metadata {
-                        metadata_targets.push((items.len(), entry.resource_address.clone()));
+                    if fetch_metadata {
+                        let identity = non_empty_identity(
+                            entry
+                                .resource_info
+                                .as_ref()
+                                .and_then(|info| info.resource_identity.as_ref()),
+                        )
+                        .map(str::to_owned);
+                        metadata_targets.push((
+                            items.len(),
+                            entry.resource_address.clone(),
+                            identity,
+                        ));
                     }
                     if opts.versioned_address {
                         version_targets.push(items.len());
@@ -1251,18 +1683,17 @@ impl OmniverseStorageBackend {
             // an entry's identity fields, so it lands before the metadata merge
             // that layers onto them.
             for idx in version_targets {
-                self.pin_latest_version(&mut items[idx]).await?;
+                self.pin_version(&mut items[idx], fetch_metadata).await?;
             }
-            // Per-entry metadata fetch on `full_metadata`. Mirrors the C++
-            // provider, which calls `_getMetadata` for each list entry
-            // (`StorageProvider.cpp:_listStat` callback). N round-trips by
-            // design — the host pays a clear cost when it asks for it, and
-            // a cheap stat / list never pays.
-            if opts.full_metadata {
-                for (idx, address) in metadata_targets {
-                    if let Some(extra) = self.fetch_standard_metadata_by_address(&address).await? {
-                        merge_standard_metadata_into_object(&mut items[idx], extra);
-                    }
+            for (idx, address, identity) in metadata_targets {
+                if let Some(extra) = fetch_layered_metadata_with_transport(
+                    &self.transport,
+                    &address,
+                    identity.as_deref(),
+                )
+                .await?
+                {
+                    merge_standard_metadata_into_object(&mut items[idx], extra);
                 }
             }
             Ok(items)
@@ -1296,13 +1727,6 @@ impl OmniverseStorageBackend {
                  (Capabilities.supports_recursive_list = false)",
             ));
         }
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
         let transport = self.transport.clone();
         let stream_transport = transport.clone();
         let stream_cancel = cancel.clone();
@@ -1315,14 +1739,13 @@ impl OmniverseStorageBackend {
                     }),
                 })
                 .await
-                .map_err(map_status)?
-                .into_inner();
+                .map_err(map_status)?;
             let state = ListStatStreamState {
                 server_stream,
                 pending: VecDeque::new(),
                 transport: stream_transport,
                 cancel: stream_cancel,
-                full_metadata: opts.full_metadata,
+                fetch_metadata: wants_standard_metadata(opts.fields),
                 versioned_address: opts.versioned_address,
                 finished: false,
             };
@@ -1333,12 +1756,17 @@ impl OmniverseStorageBackend {
         result
     }
 
+    /// Open the Storage API `EnumerateVersions` server stream and decode one
+    /// response frame at a time. Pulling an entry drains only the current
+    /// frame; another frame is requested only after its entries have been
+    /// yielded. The wire has no paging knobs, so none cross this surface.
     pub async fn list_versions(
         &self,
         target: ResolvedTarget,
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<Vec<ObjectInfo>> {
+    ) -> Result<ListStream> {
+        let ListVersionsOptions {} = opts;
         let span = tracing::debug_span!(
             "omniverse_storage_service.list_versions",
             op = "list_versions",
@@ -1347,22 +1775,10 @@ impl OmniverseStorageBackend {
             outcome = tracing::field::Empty,
         );
         let _guard = span.enter();
-        // EnumerateVersions has no max_results / page_token on the
-        // wire, and the host does NOT paginate list_versions for the
-        // plugin (unlike list). Silently dropping these knobs would
-        // hand the caller every version from the start when they
-        // asked for a bounded page. Refuse instead — the test plugin
-        // does the same.
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "omniverse-storage-service: list_versions does not support max_results / page_token \
-                 (EnumerateVersions returns every version in one stream)",
-            ));
-        }
+        let stream_cancel = cancel.clone();
         let result = race_cancel(cancel.as_ref(), async move {
             let mut client = self.transport.versioning_client().await?;
-            let mut stream = client
+            let server_stream = client
                 .enumerate_versions(ver::EnumerateVersionsRequest {
                     resource_address: target.resolved_address.to_string(),
                 })
@@ -1378,17 +1794,14 @@ impl OmniverseStorageBackend {
                     } else {
                         map_status(status)
                     }
-                })?
-                .into_inner();
-            let mut items = Vec::new();
-            while let Some(frame) = stream.message().await.map_err(map_status)? {
-                for v in frame.items {
-                    if let Some(item) = object_info_from_version_proto(v)? {
-                        items.push(item);
-                    }
-                }
-            }
-            Ok(items)
+                })?;
+            let state = EnumerateVersionsStreamState {
+                server_stream,
+                pending: VecDeque::new(),
+                cancel: stream_cancel,
+                finished: false,
+            };
+            Ok(Box::pin(futures::stream::unfold(state, next_version_entry)) as ListStream)
         })
         .await;
         span.record("outcome", if result.is_ok() { "ok" } else { "err" });
@@ -1417,7 +1830,7 @@ impl OmniverseStorageBackend {
                 .await
                 .map_err(map_status);
             let mut stream = match enumerate {
-                Ok(response) => response.into_inner(),
+                Ok(response) => response,
                 Err(err) if err.code() == ErrorCode::InvalidArgument => {
                     // Omniverse Storage Service resource addresses are opaque. A version address
                     // returned by EnumerateVersions is valid for Stat/Read,
@@ -1440,7 +1853,7 @@ impl OmniverseStorageBackend {
                 Err(err) => return Err(err),
             };
             let mut picker = LatestVersionPicker::new();
-            while let Some(frame) = stream.message().await.map_err(map_status)? {
+            while let Some(frame) = read_message(&mut stream).await.map_err(map_status)? {
                 if picker.observe_frame(frame)? {
                     break;
                 }
@@ -1596,6 +2009,7 @@ impl OmniverseStorageBackend {
                 })
                 .await
                 .map_err(|status| {
+                    // A refused caller-supplied source identity is a precondition failure.
                     if opts.if_source.is_some() {
                         map_identity_precondition_status(status, &src.resolved_address, "copy")
                     } else {
@@ -1603,13 +2017,12 @@ impl OmniverseStorageBackend {
                     }
                 })?;
             let resource_identity = response.into_inner().resource_identity;
-            let etag = resource_identity
-                .map(|id| id.encoded_identity)
-                .filter(|s| !s.is_empty());
-            let etag_strength = etag_strength(etag.as_deref());
-            let dest_address = dest.resolved_address.clone();
-            self.stash_message(dest_address.as_str(), opts.message.as_deref())
+            let dest_address = dest.resolved_address;
+            let metadata_uri = committed_metadata_uri(&dest_address, resource_identity.as_ref());
+            self.stash_message(metadata_uri, opts.message.as_deref())
                 .await;
+            let etag = non_empty_identity(resource_identity.as_ref()).map(str::to_owned);
+            let etag_strength = etag_strength(etag.as_deref());
             Ok(WriteStep::Done(WriteResult {
                 info: ObjectInfo {
                     etag_strength,
@@ -1673,7 +2086,7 @@ impl OmniverseStorageBackend {
                 IfDestExists::MatchEtag(etag) => resource_identity_from(&Some(etag.clone())),
                 IfDestExists::Overwrite | IfDestExists::Fail => None,
             };
-            client
+            let response = client
                 .r#move(fo::MoveRequest {
                     source_resource_address: src.resolved_address.to_string(),
                     source_previous_version,
@@ -1682,7 +2095,10 @@ impl OmniverseStorageBackend {
                 })
                 .await
                 .map_err(map_status)?;
-            self.stash_message(dest.resolved_address.as_str(), opts.message.as_deref())
+            let resource_identity = response.into_inner().resource_identity;
+            let metadata_uri =
+                committed_metadata_uri(&dest.resolved_address, resource_identity.as_ref());
+            self.stash_message(metadata_uri, opts.message.as_deref())
                 .await;
             Ok(())
         })
@@ -1761,12 +2177,24 @@ impl OmniverseStorageBackend {
         result
     }
 
+    /// Watch one folder. Every watch of a folder on this connection whose
+    /// bearer has the same [`BearerIdentity`] shares one server stream: the
+    /// first opens it, later ones attach to it, and the last to drop closes
+    /// it. A watch under another identity shares or opens that identity's
+    /// stream, so the service authorizes every bearer that watches a folder.
+    ///
+    /// A watch is live from the moment it attaches: it receives every event the
+    /// folder's stream delivers after that. One of those can be a change the
+    /// service emitted just before the attach, as a stream of its own can begin
+    /// just after its call; a watch never misses an event delivered while it is
+    /// attached. A reconnect, a `Lapsed` or the watch's end reaches every
+    /// subscriber of the folder once.
     pub async fn watch_directory(
         &self,
         prefix: ResolvedTarget,
         opts: WatchDirectoryOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<BackendChangeStream> {
+    ) -> Result<WatchSubscription> {
         let span = tracing::debug_span!(
             "omniverse_storage_service.watch_directory",
             op = "watch_directory",
@@ -1775,30 +2203,52 @@ impl OmniverseStorageBackend {
             outcome = tracing::field::Empty,
         );
         let _guard = span.enter();
+        // The storage service refuses the deep-prefix filter a recursive
+        // subscription needs, and only after a round trip, as an
+        // `InvalidArgument` that reads as a caller bug. Refuse before any
+        // request instead, as `list` does for a recursive listing.
+        if opts.recursive {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "omniverse-storage-service: recursive watch_directory is not supported by this \
+                 plugin; watch each directory non-recursively",
+            ));
+        }
         let result = race_cancel(cancel.as_ref(), async move {
-            let mut client = self.transport.event_consumer_client().await?;
-            let prefix_address = prefix.resolved_address.to_string();
-            let request_msg = notif::ConsumeNonDurableEventsRequest {
-                filter_groups: build_watch_filter_groups(&prefix_address, opts.recursive),
-                reconnect_token: opts
-                    .since
-                    .as_ref()
-                    .and_then(|c| std::str::from_utf8(&c.0).ok())
-                    .map(|s| s.to_string()),
-                // Single-shot filter request: we never refilter mid-stream, so
-                // there are no previous filter groups to invalidate.
-                previous_filter_groups: Vec::new(),
+            // The bearer and its identity are read as one pair: the folder this
+            // watch shares was opened under that identity.
+            let auth = self.transport.auth_state();
+            let opened_generation = auth.generation();
+            let (bearer, identity) = auth.bearer_with_identity();
+            let transport = self.transport.clone();
+            let address = prefix.resolved_address;
+            let key = address.to_string();
+            let open = move || {
+                let (transport, address, bearer) =
+                    (transport.clone(), address.clone(), bearer.clone());
+                async move {
+                    let filter_groups = build_watch_filter_groups(address.as_str());
+                    // A subscription always starts live. The service's
+                    // reconnect token is held by the bridge and used only to
+                    // keep this one subscription alive across a transport loss
+                    // or a new bearer.
+                    let server_stream = open_watch_stream(
+                        &transport,
+                        filter_groups.clone(),
+                        None,
+                        bearer.as_deref(),
+                    )
+                    .await?;
+                    Ok(FolderStream {
+                        prefix: address,
+                        transport,
+                        filter_groups,
+                        server_stream,
+                        opened_generation,
+                    })
+                }
             };
-            // Bidi streaming: single-shot filter request, then read events.
-            // Storage-core supports refilter mid-stream by sending more
-            // ConsumeNonDurableEventsRequest frames; we don't refilter here.
-            let request_stream = futures::stream::once(async move { request_msg });
-            let response = client
-                .consume_non_durable_events(request_stream)
-                .await
-                .map_err(map_status)?;
-            let server_stream = response.into_inner();
-            Ok(spawn_watch_bridge(prefix.resolved_address, server_stream))
+            self.watch_hub.watch(key, identity, open).await
         })
         .await;
         span.record("outcome", if result.is_ok() { "ok" } else { "err" });
@@ -1809,6 +2259,21 @@ impl OmniverseStorageBackend {
         &self,
         cancel: Option<CancellationToken>,
     ) -> Result<BackendAddressRootsStream> {
+        self.watch_address_roots_with_identity(cancel)
+            .await
+            .map(|(_, stream)| stream)
+    }
+
+    /// Capture the address-space generation before listing and capability
+    /// probes. Same-identity refreshes on discovery connections keep the
+    /// snapshot valid; direct endpoints also fence opaque bearer replacements.
+    pub(crate) async fn watch_address_roots_with_identity(
+        &self,
+        cancel: Option<CancellationToken>,
+    ) -> Result<(
+        crate::transport::AddressSpaceGeneration,
+        BackendAddressRootsStream,
+    )> {
         race_cancel(cancel.as_ref(), async move {
             // Block until interactive sign-in installs a bearer; without it
             // services discovery (and hence ListTopLevelAddresses) 401s
@@ -1822,30 +2287,35 @@ impl OmniverseStorageBackend {
             if self.transport.requires_bearer() {
                 self.transport.auth_state().wait_for_token().await;
             }
-            // Storage-core today exposes ListTopLevelAddresses but no delta
-            // feed. Emit a single Snapshot so the host's per-connection
+            // Discovery exposes browse roots and routes but no delta feed.
+            // Emit a single Snapshot so the host's per-connection
             // watcher gets the current view, then end the stream. When the
             // upstream service publishes Added/Removed events, replace this
             // with a real bridge.
-            let urls = self.list_top_level_addresses().await?;
+            let generation = self.transport.address_space_generation();
+            let discovered = self.discover_root_capabilities(None).await?;
             tracing::debug!(
                 target: "ovstorage.omniverse_storage_service.backend",
                 plugin = "omniverse-storage-service",
                 // The locator is operator-configured and may carry userinfo,
                 // so it is rendered like every server-supplied address here.
                 service_url = %redacted_address(&self.service_locator),
-                count = urls.len(),
-                "omniverse-storage-service: list_top_level_addresses returned",
+                count = discovered.len(),
+                "omniverse-storage-service: address space discovered",
             );
             let backend_kind = config_kind();
             let connection_id = ConnectionId(format!(
                 "omniverse-storage-service:{}",
                 self.service_locator
             ));
-            let mut roots = Vec::with_capacity(urls.len());
-            for address in urls {
-                let capabilities = self.capabilities_for_root(&address).await;
+            // Listing the roots ran services discovery, so the services are known.
+            let services = self.transport.root_services();
+            let mut roots = Vec::with_capacity(discovered.len());
+            for (address, visibility, capabilities) in discovered {
                 roots.push(AddressRoot {
+                    services: services.entries.clone(),
+                    services_refreshed_at_unix_nanos: services.refreshed_at_unix_nanos,
+                    case_insensitive: false,
                     address,
                     display_name: None,
                     backend_kind: backend_kind.to_string(),
@@ -1854,14 +2324,14 @@ impl OmniverseStorageBackend {
                     source: RouteSource::ConnectionContributed {
                         connection_id: connection_id.clone(),
                     },
-                    visibility: AddressVisibility::Visible,
+                    visibility,
                     user_metadata: UserMetadata::new(),
                 });
             }
             let snapshot = Ok(AddressRootsChange::Snapshot(roots));
             let stream: BackendAddressRootsStream =
                 Box::pin(futures::stream::once(async move { snapshot }));
-            Ok(stream)
+            Ok((generation, stream))
         })
         .await
     }
@@ -1874,13 +2344,19 @@ impl OmniverseStorageBackend {
     ) -> Result<AccessDecision> {
         race_cancel(cancel.as_ref(), async move {
             let mut file_client = self.transport.fileobject_client().await?;
-            file_client
+            let response = file_client
                 .stat(fo::StatRequest {
                     resource_address: target.resolved_address.to_string(),
                 })
                 .await
                 .map_err(map_status)?;
-            let granted = self.fetch_acl_grants(&target).await?;
+            let identity = response
+                .into_inner()
+                .resource_info
+                .and_then(|info| info.resource_identity);
+            let granted = self
+                .fetch_acl_grants(&target, non_empty_identity(identity.as_ref()))
+                .await?;
             let denied_ops = AccessOps {
                 read: ops.read && !granted.read,
                 write: ops.write && !granted.write,
@@ -1959,13 +2435,13 @@ enum ReadBody {
 /// from a prior operation on the same address. The Storage API names that token
 /// `ResourceIdentity`, so a successful identity read is the server-side
 /// precondition check. If the server has discarded or rejects the identity,
-/// map that miss to `ObjectModified`.
+/// map that refusal to `PreconditionFailed` with identity context.
 async fn fetch_read_by_identity(
     client: &mut crate::transport::FileObject,
     target: &ResolvedTarget,
     etag: &str,
 ) -> Result<(ObjectInfo, ReadBody)> {
-    let response = client
+    let mut response = client
         .read(fo::ReadRequest {
             resource_identity: Some(fo::ResourceIdentity {
                 encoded_identity: etag.to_string(),
@@ -1976,10 +2452,8 @@ async fn fetch_read_by_identity(
         .map_err(|status| {
             map_identity_precondition_status(status, &target.resolved_address, "read")
         })?;
-    let mut server_stream = response.into_inner();
     use fo::read_response::ReplyType;
-    let first = server_stream
-        .message()
+    let first = read_message(&mut response)
         .await
         .map_err(|status| {
             map_identity_precondition_status(status, &target.resolved_address, "read")
@@ -2013,14 +2487,15 @@ async fn fetch_read_by_identity(
             ));
         }
     };
-    let second = server_stream.message().await.map_err(|status| {
+    let second = read_message(&mut response).await.map_err(|status| {
         map_identity_precondition_status(status, &target.resolved_address, "read")
     })?;
     let body = match second.and_then(|frame| frame.reply_type) {
         Some(ReplyType::Chunk(chunk)) => {
             let first_chunk = futures::stream::once(async move { Ok(chunk.chunk) });
-            let rest =
-                server_stream.map(|frame| frame.map_err(map_status).and_then(extract_read_chunk));
+            let rest = response
+                .into_inner()
+                .map(|frame| frame.map_err(map_status).and_then(extract_read_chunk));
             let stream: Pin<Box<dyn Stream<Item = ovstorage_plugin::Result<Bytes>> + Send>> =
                 Box::pin(first_chunk.chain(rest));
             ReadBody::Chunks(stream)
@@ -2187,7 +2662,7 @@ fn map_identity_precondition_status(
 ) -> Error {
     match status.code() {
         tonic::Code::NotFound | tonic::Code::FailedPrecondition => Error::new(
-            ErrorCode::ObjectModified,
+            ErrorCode::PreconditionFailed,
             format!(
                 "omniverse-storage-service {op}: supplied identity does not name readable bytes for {}",
                 RedactedUrl(address),
@@ -2405,21 +2880,25 @@ impl LatestVersionPicker {
 }
 
 /// Read the latest version at the address via `ReadFromAddress`.
+///
+/// `expected` is the caller's `if_match` pin. It is compared with the identity
+/// the first frame names, before the stream is polled again, so a body that
+/// stalls or fails after the metadata cannot hide a refusal already known. A
+/// first frame that names no identity leaves the pin unenforced.
 async fn fetch_read_from_address(
     client: &mut crate::transport::FileObject,
     target: &ResolvedTarget,
+    expected: Option<&str>,
 ) -> Result<(ObjectInfo, ReadBody)> {
-    let response = client
+    let mut response = client
         .read_from_address(fo::ReadFromAddressRequest {
             resource_address: target.resolved_address.to_string(),
             download_preference: None,
         })
         .await
         .map_err(map_status)?;
-    let mut server_stream = response.into_inner();
     use fo::read_from_address_response::ReplyType;
-    let first = server_stream
-        .message()
+    let first = read_message(&mut response)
         .await
         .map_err(map_status)?
         .ok_or_else(|| {
@@ -2451,11 +2930,25 @@ async fn fetch_read_from_address(
             ));
         }
     };
-    let second = server_stream.message().await.map_err(map_status)?;
+    if let Some(expected) = expected
+        && let Some(current) = object_info.etag.as_deref()
+        && expected != current
+    {
+        return Err(Error::new(
+            ErrorCode::PreconditionFailed,
+            "omniverse-storage-service read: if_match does not match current identity",
+        )
+        .with_context(ErrorContext::Identity {
+            new_etag: object_info.etag,
+        }));
+    }
+    let second = read_message(&mut response).await.map_err(map_status)?;
     let body = match second.and_then(|frame| frame.reply_type) {
         Some(ReplyType::Chunk(chunk)) => {
             let first_chunk = futures::stream::once(async move { Ok(chunk.chunk) });
-            let rest = server_stream.map(|frame| frame.map_err(map_status).and_then(extract_chunk));
+            let rest = response
+                .into_inner()
+                .map(|frame| frame.map_err(map_status).and_then(extract_chunk));
             let stream: Pin<Box<dyn Stream<Item = ovstorage_plugin::Result<Bytes>> + Send>> =
                 Box::pin(first_chunk.chain(rest));
             ReadBody::Chunks(stream)
@@ -2478,7 +2971,15 @@ async fn fetch_read_from_address(
 /// unless the server explicitly sets it. Headers round-trip verbatim so
 /// the host's redirect follower replays signed-URL parameters
 /// (`x-amz-*`, `Authorization`, etc.) the server stamped on.
-fn build_read_redirect(redirect: fo::Redirect) -> ReadRedirect {
+///
+/// The stack product token, when the host declared one, leads the redirect's
+/// `User-Agent`, so the storage the server federates to sees the same product
+/// that the service itself does.
+fn build_read_redirect(
+    redirect: fo::Redirect,
+    identity: Option<String>,
+    product_token: Option<&str>,
+) -> ReadRedirect {
     #[allow(deprecated)]
     let method = if redirect.method.trim().is_empty() {
         "GET".to_string()
@@ -2490,21 +2991,22 @@ fn build_read_redirect(redirect: fo::Redirect) -> ReadRedirect {
         .iter()
         .map(|h| (h.name.clone(), h.value.clone()))
         .collect();
+    let headers = ovstorage_plugin::product_identity::redirect_headers(product_token, headers);
     let url = redirect.redirect_target_url;
     // Server doesn't publish a redirect TTL today; one hour matches the
     // signed-URL window storage backends typically grant.
     let expires_at = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-    // The non-redirect read path returns the Storage API wire's
-    // `ResourceIdentity.encoded_identity` as the etag. The redirect path
-    // lands on whichever underlying cloud the server federates to
-    // (S3, Azure, GCS, …), whose HTTP-level `ETag` header has its own
-    // shape — sending that value back through a future `if_match` would
-    // be rejected at the Storage API wire. Clear `etag_header` so the redirect
-    // path advertises "no usable etag" instead of returning an
-    // incompatible token. (`Stat` remains the supported way to obtain
-    // an `if_match` token before a redirect-fetched read.)
+    // The cloud's HTTP ETag is not the Storage API ResourceIdentity, so
+    // etag_header stays None. A declared identity comes from an identity-based
+    // Read, whose redirect serves that resource version. Address-based reads
+    // obtain this pinned redirect before declaring the observed identity;
+    // their original redirect can follow the address across replacements.
+    // ResourceIdentity is a cache key by contract (see convert::etag_strength),
+    // so the declared identity is Strong. A missing identity declares nothing.
     let response_parsing = ResponseParsing {
         etag_header: None,
+        etag_strength: EtagStrength::Strong,
+        declared_etag: identity,
         ..ResponseParsing::default()
     };
     ReadRedirect {
@@ -2539,44 +3041,6 @@ fn md_value_string(value: String) -> ovstorage_services_protos::google::protobuf
 }
 
 impl OmniverseStorageBackend {
-    async fn list_top_level_addresses(&self) -> Result<Vec<url::Url>> {
-        use ovstorage_services_protos::nvidia::omniverse::storage::capabilities::v1alpha as cap;
-        let mut client = self.transport.capabilities_client().await?;
-        let response = client
-            .list_top_level_addresses(cap::ListTopLevelAddressesRequest {})
-            .await
-            .map_err(map_status)?;
-        let raw: Vec<String> = response
-            .into_inner()
-            .items
-            .into_iter()
-            .map(|entry| entry.top_level_address)
-            .collect();
-        // One pass: the rejection is classified where it happens rather than
-        // re-derived inside the `warn!`, which used to parse every entry a
-        // second time purely to build the log field.
-        let mut parsed: Vec<url::Url> = Vec::with_capacity(raw.len());
-        let mut rejected: Vec<String> = Vec::new();
-        for entry in &raw {
-            match parse_server_address(entry, "top-level address") {
-                Ok(url) => parsed.push(url),
-                Err(_) => rejected.push(redacted_address(entry)),
-            }
-        }
-        if !rejected.is_empty() {
-            tracing::warn!(
-                target: "ovstorage.omniverse_storage_service.backend",
-                plugin = "omniverse-storage-service",
-                raw_count = raw.len(),
-                parsed_count = parsed.len(),
-                rejected_count = rejected.len(),
-                rejected = ?rejected,
-                "omniverse-storage-service: ListTopLevelAddresses returned entries that failed address validation",
-            );
-        }
-        Ok(parsed)
-    }
-
     async fn send_inline_write(
         &self,
         target: ResolvedTarget,
@@ -2675,10 +3139,10 @@ impl OmniverseStorageBackend {
                 "omniverse-storage-service: write stream closed without ResourceInfo",
             )
         })?;
-        let address = target.resolved_address.clone();
-        let address_str = address.as_str().to_string();
+        let address = target.resolved_address;
+        let metadata_uri = committed_metadata_uri(&address, info.resource_identity.as_ref());
         self.stash_write_annotations(
-            &address_str,
+            metadata_uri,
             opts.user_metadata.as_ref(),
             opts.message.as_deref(),
         )
@@ -2770,6 +3234,7 @@ impl OmniverseStorageBackend {
                 opts.message.clone(),
                 opts.user_metadata.clone(),
                 props,
+                self.transport.product_token(),
             )),
             Some(WriteResponseType::MultipartUpload(mp)) => {
                 multipart_redirect_batch(
@@ -2804,16 +3269,16 @@ impl OmniverseStorageBackend {
     /// a caller key fails; a caller-key failure is what propagates.
     async fn stash_write_annotations(
         &self,
-        address: &str,
+        uri: &str,
         user_metadata: Option<&ovstorage_plugin::UserMetadata>,
         message: Option<&str>,
     ) -> Result<()> {
         let caller_carries_key =
             user_metadata.is_some_and(|map| map.contains_key(MESSAGE_METADATA_KEY));
         if !caller_carries_key {
-            self.stash_message(address, message).await;
+            self.stash_message(uri, message).await;
         }
-        self.stash_user_metadata(address, user_metadata).await
+        self.stash_user_metadata(uri, user_metadata).await
     }
 
     // Stash opts.message under user_metadata key `x_ov_message` after a
@@ -2829,7 +3294,7 @@ impl OmniverseStorageBackend {
     // annotation a backend may drop, while `user_metadata` must be surfaced
     // when it cannot be stored, so failing a committed write over a dropped
     // annotation would be wrong.
-    async fn stash_message(&self, address: &str, message: Option<&str>) {
+    async fn stash_message(&self, uri: &str, message: Option<&str>) {
         let Some(value) = message.filter(|m| !m.is_empty()) else {
             return;
         };
@@ -2838,7 +3303,7 @@ impl OmniverseStorageBackend {
         };
         let _ = client
             .update_metadata(md::UpdateMetadataRequest {
-                uri: address.to_string(),
+                uri: uri.to_string(),
                 user_metadata_key: MESSAGE_METADATA_KEY.to_string(),
                 user_metadata: Some(md_value_string(value.to_string())),
                 expected_etag: None,
@@ -2929,7 +3394,7 @@ impl OmniverseStorageBackend {
     /// operation.
     async fn stash_user_metadata(
         &self,
-        address: &str,
+        uri: &str,
         user_metadata: Option<&ovstorage_plugin::UserMetadata>,
     ) -> Result<()> {
         let Some(map) = user_metadata.filter(|m| !m.is_empty()) else {
@@ -2997,7 +3462,7 @@ impl OmniverseStorageBackend {
         for (key, value) in map {
             if let Err(status) = client
                 .update_metadata(md::UpdateMetadataRequest {
-                    uri: address.to_string(),
+                    uri: uri.to_string(),
                     user_metadata_key: key.clone(),
                     user_metadata: Some(md_value_string(value.clone())),
                     expected_etag: None,
@@ -3070,19 +3535,42 @@ impl OmniverseStorageBackend {
         &self,
         target: &ResolvedTarget,
     ) -> Result<Option<StandardMetadata>> {
-        self.fetch_standard_metadata_by_address(target.resolved_address.as_str())
+        self.fetch_standard_metadata_by_address(target.resolved_address.as_str(), false)
             .await
+    }
+
+    async fn stat_folder(&self, target: &ResolvedTarget, opts: &StatOptions) -> Result<ObjectInfo> {
+        let folder = ovstorage_plugin::address::to_directory(&target.resolved_address)?;
+        let extra = if wants_standard_metadata(opts.fields) {
+            let (probe, metadata) = futures::join!(
+                probe_folder_with_transport(&self.transport, &folder),
+                with_pushback_scope(self.fetch_standard_metadata_by_address(folder.as_str(), true)),
+            );
+            // Probe errors win, preserving the slash-less stat fallback's NotFound handling.
+            probe?;
+            propagate_pushback(metadata)?
+        } else {
+            probe_folder_with_transport(&self.transport, &folder).await?;
+            None
+        };
+        let mut info = default_object_info(target.resolved_address.clone(), ObjectKind::Directory);
+        if let Some(extra) = extra {
+            merge_standard_metadata_into_object(&mut info, extra);
+        }
+        Ok(info)
     }
 
     async fn fetch_standard_metadata_by_address(
         &self,
         address: &str,
+        ignore_invalid_argument: bool,
     ) -> Result<Option<StandardMetadata>> {
-        fetch_standard_metadata_with_transport(&self.transport, address).await
+        fetch_standard_metadata_with_transport(&self.transport, address, ignore_invalid_argument)
+            .await
     }
 
-    async fn pin_latest_version(&self, info: &mut ObjectInfo) -> Result<()> {
-        pin_latest_version_with_transport(&self.transport, info).await
+    async fn pin_version(&self, info: &mut ObjectInfo, preserve_identity: bool) -> Result<()> {
+        pin_version_with_transport(&self.transport, info, preserve_identity).await
     }
 
     /// Fetch the per-object `acl` user metadata key and translate it to the
@@ -3095,33 +3583,68 @@ impl OmniverseStorageBackend {
     /// - `"admin"` → `AccessOps::delete` (the elevated permission the C++
     ///   client uses to gate destructive ops)
     ///
-    /// Absent `acl` key or missing `metadata` user-metadata altogether →
-    /// grant all ops. An `acl` value that is not a list grants nothing;
+    /// The key is read at the caller's address and, concurrently, at the
+    /// identity `Stat` returned; the identity's value wins, as in a
+    /// standard metadata read. Absent `acl` key at both, or missing `metadata`
+    /// user-metadata altogether → grant all ops. An `acl` value that is not a list grants nothing;
     /// unknown or non-string entries inside a list are ignored. The server
     /// is still the authoritative gate; `check_access` is a hint, and the
     /// actual RPC may return `PermissionDenied` even after an allowed
     /// decision.
-    async fn fetch_acl_grants(&self, target: &ResolvedTarget) -> Result<AccessOps> {
+    async fn fetch_acl_grants(
+        &self,
+        target: &ResolvedTarget,
+        identity: Option<&str>,
+    ) -> Result<AccessOps> {
+        let address = target.resolved_address.as_str();
+        let at_identity = async {
+            match identity {
+                Some(identity) if identity != address => self.fetch_acl_value(identity, true).await,
+                _ => Ok(None),
+            }
+        };
+        let (at_address, at_identity) =
+            futures::try_join!(self.fetch_acl_value(address, false), at_identity)?;
+        // As with standard metadata, the `acl` stored at the
+        // identity `Stat` returned (where post-commit annotations land) wins
+        // over the one stored at the caller's address.
+        match at_identity.or(at_address) {
+            Some(value) => Ok(parse_acl_grants(&value)),
+            None => Ok(grant_all()),
+        }
+    }
+
+    /// Read the `acl` key at one metadata URI. `Unimplemented` (no metadata
+    /// service) counts as no key everywhere; `InvalidArgument` counts as no
+    /// key only when `ignore_invalid_argument` is set (the identity read,
+    /// where a service may refuse an identity as a metadata URI).
+    async fn fetch_acl_value(
+        &self,
+        uri: &str,
+        ignore_invalid_argument: bool,
+    ) -> Result<Option<md::UserMetadataValue>> {
         let mut client = self.transport.metadata_client().await?;
         let response = match client
             .get_metadata(md::GetMetadataRequest {
-                uri: target.resolved_address.to_string(),
+                uri: uri.to_string(),
                 user_metadata_keys: vec![ACL_METADATA_KEY.to_string()],
             })
             .await
         {
             Ok(resp) => resp,
-            Err(status) if status.code() == tonic::Code::Unimplemented => {
-                // Server has no metadata service; fall back to "grant all".
-                return Ok(grant_all());
+            Err(status)
+                if status.code() == tonic::Code::Unimplemented
+                    || (ignore_invalid_argument
+                        && status.code() == tonic::Code::InvalidArgument) =>
+            {
+                // Server has no metadata service (or refuses this URI); no
+                // `acl` here, which falls back to "grant all" when neither
+                // read finds one.
+                return Ok(None);
             }
             Err(status) => return Err(map_status(status)),
         };
-        let map = response.into_inner().user_metadata;
-        match map.get(ACL_METADATA_KEY) {
-            Some(value) => Ok(parse_acl_grants(value)),
-            None => Ok(grant_all()),
-        }
+        Ok(response.into_inner().user_metadata.remove(ACL_METADATA_KEY))
     }
 
     async fn finalize_write_redirect(
@@ -3147,8 +3670,10 @@ impl OmniverseStorageBackend {
         // than reading it back out of the blob. The broker's client-driven RPC
         // authenticates the blob and address binding, but direct SPI callers,
         // follower routes, and unsealed hosts have no equivalent Layer
-        // guarantee. The metadata stash below already keys off the derived
-        // value, so the commit, the abort and the stash all name one object.
+        // guarantee. The commit and the abort take that derived destination,
+        // and the metadata stash targets the identity the commit returns
+        // (falling back to the derived destination when the response carries
+        // no identity).
         let destination = target.resolved_address.to_string();
         let pending_message = continuation.message.clone();
         let pending_user_metadata = continuation.user_metadata.clone();
@@ -3179,9 +3704,12 @@ impl OmniverseStorageBackend {
                     response.into_inner().resource_info,
                     "complete_redirect_upload.resource_info",
                 )?;
-                let address_str = target.resolved_address.as_str().to_string();
+                let metadata_uri = committed_metadata_uri(
+                    &target.resolved_address,
+                    info.resource_identity.as_ref(),
+                );
                 self.stash_write_annotations(
-                    &address_str,
+                    metadata_uri,
                     pending_user_metadata.as_ref(),
                     pending_message.as_deref(),
                 )
@@ -3244,9 +3772,12 @@ impl OmniverseStorageBackend {
                     response.into_inner().resource_info,
                     "complete_multipart_upload.resource_info",
                 )?;
-                let address_str = target.resolved_address.as_str().to_string();
+                let metadata_uri = committed_metadata_uri(
+                    &target.resolved_address,
+                    info.resource_identity.as_ref(),
+                );
                 self.stash_write_annotations(
-                    &address_str,
+                    metadata_uri,
                     pending_user_metadata.as_ref(),
                     pending_message.as_deref(),
                 )
@@ -3297,6 +3828,7 @@ fn single_redirect_batch(
     message: Option<String>,
     user_metadata: Option<ovstorage_plugin::UserMetadata>,
     props: fo::WriteRedirectProperties,
+    product_token: Option<&str>,
 ) -> WriteRedirectBatch {
     let mut continuation = Continuation::single_redirect(
         target.resolved_address.to_string(),
@@ -3304,7 +3836,7 @@ fn single_redirect_batch(
     );
     continuation.message = message;
     continuation.user_metadata = user_metadata.filter(|m| !m.is_empty());
-    let redirect = redirect_from_props(target, size, &props);
+    let redirect = redirect_from_props(target, size, &props, product_token);
     WriteRedirectBatch {
         continuation: continuation.encode(),
         redirects: vec![redirect],
@@ -3334,8 +3866,16 @@ async fn multipart_redirect_batch(
             mp.maximum_size_per_part,
             mp.maximum_parts_number,
         )?;
+        let product_token = backend.transport.product_token();
         let mut redirects = Vec::with_capacity(total_parts as usize);
-        redirects.push(part_redirect(target, size, &first_part, 0, total_parts));
+        redirects.push(part_redirect(
+            target,
+            size,
+            &first_part,
+            0,
+            total_parts,
+            product_token,
+        ));
         if total_parts > 1 {
             let mut client = backend.transport.fileobject_client().await?;
             let response = client
@@ -3354,7 +3894,14 @@ async fn multipart_redirect_batch(
                 .enumerate()
             {
                 let part_index = (offset + 1) as u32;
-                redirects.push(part_redirect(target, size, &props, part_index, total_parts));
+                redirects.push(part_redirect(
+                    target,
+                    size,
+                    &props,
+                    part_index,
+                    total_parts,
+                    product_token,
+                ));
             }
         }
         if redirects.len() as u32 != total_parts {
@@ -3385,10 +3932,14 @@ async fn multipart_redirect_batch(
     }
 }
 
+/// Build the write redirect the host follows from the server's upload
+/// properties. The stack product token, when the host declared one, leads its
+/// `User-Agent`.
 fn redirect_from_props(
     _target: &ResolvedTarget,
     size: u64,
     props: &fo::WriteRedirectProperties,
+    product_token: Option<&str>,
 ) -> WriteRedirect {
     let method =
         match fo::UploadMethod::try_from(props.method).unwrap_or(fo::UploadMethod::Unspecified) {
@@ -3399,11 +3950,14 @@ fn redirect_from_props(
         request: HttpRequest {
             method: method.into(),
             url: props.redirect_target_url.clone(),
-            headers: props
-                .additional_headers
-                .iter()
-                .map(|h| (h.name.clone(), h.value.clone()))
-                .collect(),
+            headers: ovstorage_plugin::product_identity::redirect_headers(
+                product_token,
+                props
+                    .additional_headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+            ),
         },
         body_source: RedirectBodySource::UserBytes {
             offset: 0,
@@ -3532,6 +4086,7 @@ fn part_redirect(
     props: &fo::WriteRedirectProperties,
     part_index: u32,
     total_parts: u32,
+    product_token: Option<&str>,
 ) -> WriteRedirect {
     let total = total_parts as u64;
     let base = size / total;
@@ -3550,7 +4105,7 @@ fn part_redirect(
     } else {
         ((base + 1) * remainder + base * (idx - remainder), base)
     };
-    let mut redirect = redirect_from_props(target, size, props);
+    let mut redirect = redirect_from_props(target, size, props, product_token);
     redirect.body_source = RedirectBodySource::UserBytes { offset, len };
     redirect
 }
@@ -3682,6 +4237,7 @@ fn body_stream_to_request_stream(
     std::thread::Builder::new()
         .name("ovs-oms-body".into())
         .spawn(move || {
+            ovstorage_plugin::runtime_thread::mark_runtime_thread();
             let mut iter = body;
             while let Some(item) = iter.next_chunk() {
                 let msg = match item {
@@ -3915,9 +4471,8 @@ mod latest_version_tests {
     /// arm by byte identity and `omni:team-share` is its own serialization, the
     /// second returns `true` unconditionally for it. Only the
     /// `cannot_be_a_base()` clause in this function does, which is why
-    /// `factory::list_top_level_addresses` calls THIS function rather than the
-    /// two predicates: a root it admitted and the watcher's copy refused would
-    /// be installed at bring-up and vanish on the first `Snapshot`.
+    /// `factory::discover_address_space` calls this function rather than the
+    /// two predicates, for both bring-up and watcher snapshots.
     ///
     /// Load-bearing line: the `url.cannot_be_a_base()` in the refusal. Deleting
     /// it turns this test red and leaves the sibling rows green.
@@ -4104,12 +4659,10 @@ const WATCH_EVENT_TYPES: &[&str] = &[
     "omni.storage.dir_deleted",
 ];
 
-fn build_watch_filter_groups(prefix: &str, recursive: bool) -> Vec<notif::FilterGroup> {
-    let filter_type = if recursive {
-        notif::resource_filter::FilterType::StartsWithGreedy
-    } else {
-        notif::resource_filter::FilterType::StartsWithLazy
-    } as i32;
+/// One-level prefix filters: `watch_directory` refuses a recursive watch
+/// before it gets here.
+fn build_watch_filter_groups(prefix: &str) -> Vec<notif::FilterGroup> {
+    let filter_type = notif::resource_filter::FilterType::StartsWithLazy as i32;
     WATCH_EVENT_TYPES
         .iter()
         .map(|event_type| notif::FilterGroup {
@@ -4122,64 +4675,1400 @@ fn build_watch_filter_groups(prefix: &str, recursive: bool) -> Vec<notif::Filter
         .collect()
 }
 
-/// Bridge the async ConsumeNonDurableEvents stream into the SPI's sync
-/// iterator-shaped `BackendChangeStream`. Mirrors the broker plugin's
-/// `auth.rs::drive_upstream_auth` pattern: dedicated thread + per-bridge
-/// tokio runtime + std::sync::mpsc, no buffering.
-fn spawn_watch_bridge(
-    prefix: Url,
-    mut server_stream: tonic::Streaming<notif::ConsumeNonDurableEventsResponse>,
-) -> BackendChangeStream {
-    let (sender, receiver) = std::sync::mpsc::channel::<Result<BackendChangeEvent>>();
-    std::thread::Builder::new()
-        .name("ovs-oms-watch".into())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = sender.send(Err(Error::new(
-                        ErrorCode::Internal,
-                        format!("omniverse-storage-service: watch_directory runtime: {err}"),
-                    )));
-                    return;
+/// Open one `ConsumeNonDurableEvents` bidi stream with a single-shot filter
+/// request. `reconnect_token` is the service's own continuity token from the
+/// previous stream, or `None` for a fresh subscription.
+///
+/// The request carries `bearer`, captured by the caller with the principal it
+/// was installed for (`DiscoveryState::bearer_with_principal`), rather than
+/// whatever the live cell holds when the request leaves. A token is therefore
+/// only ever presented with the bearer the caller checked it against.
+async fn open_watch_stream(
+    transport: &OmniverseStorageTransport,
+    filter_groups: Vec<notif::FilterGroup>,
+    reconnect_token: Option<String>,
+    bearer: Option<&str>,
+) -> Result<tonic::Streaming<notif::ConsumeNonDurableEventsResponse>> {
+    let pinned = crate::auth::DiscoveryState::new(transport.auth_state().client_name());
+    if let Some(bearer) = bearer {
+        pinned.install_tokens(bearer.to_owned(), None, None).await;
+    }
+    let mut client = transport
+        .probe_with_state(pinned)
+        .event_consumer_client()
+        .await?;
+    let request_msg = notif::ConsumeNonDurableEventsRequest {
+        filter_groups,
+        reconnect_token,
+        // Single-shot filter request: we never refilter mid-stream, so there
+        // are no previous filter groups to invalidate.
+        previous_filter_groups: Vec::new(),
+    };
+    // Bidi streaming: single-shot filter request, then read events.
+    // Storage-core supports refilter mid-stream by sending more
+    // ConsumeNonDurableEventsRequest frames; we don't refilter here.
+    let request_stream = futures::stream::once(async move { request_msg });
+    let response = client
+        .consume_non_durable_events(request_stream)
+        .await
+        .map_err(map_status)?;
+    Ok(response.into_inner())
+}
+
+/// How many times the bridge re-opens the subscription after a loss before
+/// it gives up and surfaces the failure.
+const WATCH_RECONNECT_ATTEMPTS: u32 = 5;
+
+/// The longest a watch spends backing off before it gives up: the sum of its
+/// `250 ms × n` reconnect delays. A stream that stayed open longer than this
+/// was not part of a failing streak.
+const WATCH_RECONNECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(
+    250 * (WATCH_RECONNECT_ATTEMPTS as u64) * (WATCH_RECONNECT_ATTEMPTS as u64 + 1) / 2,
+);
+
+/// How long a watch waits for a replacement stream on a new bearer before it
+/// stays on the stream it has. The old stream keeps delivering meanwhile, so
+/// the bound only limits how long a hung open delays the move.
+const WATCH_REPLACEMENT_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The text the broker's own consumer cancel carries. The service reports that
+/// cancel as `Internal`, a code it also uses for faults no reconnect fixes.
+const BROKER_CANCEL_PHRASE: &str = "The broker cancelled this stream's consumer";
+
+/// Whether a loss is the broker cancelling the stream's consumer and asking
+/// for a reconnect. Only an `Internal` carrying the broker's phrase matches.
+fn watch_loss_is_broker_cancel(error: &Error) -> bool {
+    error.code() == ErrorCode::Internal && error.message().contains(BROKER_CANCEL_PHRASE)
+}
+
+/// Whether a stream loss is worth re-subscribing over. Transient and
+/// capacity faults and a broker cancel are; anything else (denied, invalid,
+/// cancelled, any other internal fault) ends the watch with that error.
+fn watch_loss_is_recoverable(error: &Error) -> bool {
+    error.code().retryable() || watch_loss_is_broker_cancel(error)
+}
+
+/// End the folder's watch: log the end once, then deliver `error` to every
+/// subscriber as its stream's last item, so no later watch attaches to it. The
+/// log comes first, so a caller that reads its stream to the end and then the
+/// log finds the WARN. When every subscriber already dropped its stream they
+/// ended the watch themselves, so nothing is logged.
+fn end_watch(subscribers: &WatchSubscribers, prefix: &Url, error: Error) {
+    let code = error.code();
+    subscribers.end(error, || {
+        tracing::warn!(
+            target: "ovstorage::services_client",
+            prefix = %RedactedUrl(prefix),
+            code = ?code,
+            "omniverse-storage-service: directory watch ended; re-open it and re-list",
+        );
+    });
+}
+
+/// Whether a re-subscribe failure means the service refused the reconnect
+/// token itself, so continuity is lost but a fresh subscription may succeed.
+fn reconnect_token_was_refused(error: &Error) -> bool {
+    matches!(
+        error.code(),
+        ErrorCode::InvalidArgument | ErrorCode::NotFound | ErrorCode::PreconditionFailed
+    )
+}
+
+/// Whether a loss on a stream opened at bearer generation `opened_generation`
+/// is worth re-subscribing over. A refused bearer is worth it once a newer one
+/// has been installed, because the stream carried the one it was opened with.
+fn watch_stream_loss_is_recoverable(
+    error: &Error,
+    auth: &crate::auth::DiscoveryState,
+    opened_generation: u64,
+) -> bool {
+    watch_loss_is_recoverable(error)
+        || (error.code() == ErrorCode::AuthRequired && auth.generation() != opened_generation)
+}
+
+/// Open the stream that continues a watch on `bearer`, presenting
+/// `reconnect_token` first. Returns the stream and whether it resumed; `false`
+/// means the stream is a fresh subscription, because no token was given or the
+/// service refused it. Each open is bounded by `open_timeout` when one is given.
+async fn open_watch_stream_resuming(
+    transport: &OmniverseStorageTransport,
+    filter_groups: &[notif::FilterGroup],
+    reconnect_token: Option<String>,
+    bearer: Option<&str>,
+    open_timeout: Option<std::time::Duration>,
+) -> Result<(
+    tonic::Streaming<notif::ConsumeNonDurableEventsResponse>,
+    bool,
+)> {
+    let open = |token| {
+        open_watch_stream_within(
+            transport,
+            filter_groups.to_vec(),
+            token,
+            bearer,
+            open_timeout,
+        )
+    };
+    let Some(reconnect_token) = reconnect_token else {
+        return open(None).await.map(|stream| (stream, false));
+    };
+    match open(Some(reconnect_token)).await {
+        Ok(stream) => Ok((stream, true)),
+        Err(error) if reconnect_token_was_refused(&error) => {
+            open(None).await.map(|stream| (stream, false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// [`open_watch_stream`], bounded by `open_timeout` when one is given.
+async fn open_watch_stream_within(
+    transport: &OmniverseStorageTransport,
+    filter_groups: Vec<notif::FilterGroup>,
+    reconnect_token: Option<String>,
+    bearer: Option<&str>,
+    open_timeout: Option<std::time::Duration>,
+) -> Result<tonic::Streaming<notif::ConsumeNonDurableEventsResponse>> {
+    let opening = open_watch_stream(transport, filter_groups, reconnect_token, bearer);
+    match open_timeout {
+        None => opening.await,
+        Some(limit) => tokio::time::timeout(limit, opening)
+            .await
+            .unwrap_or_else(|_| Err(replacement_timeout())),
+    }
+}
+
+fn replacement_timeout() -> Error {
+    Error::new(
+        ErrorCode::Transient,
+        "omniverse-storage-service: the replacement event stream did not open in time",
+    )
+}
+
+/// Deliver one frame's events to the consumer and keep its reconnect token.
+/// `false` means the bridge must stop: the folder's watch has ended, or an
+/// event could not be mapped and the watch has been ended with it.
+fn deliver_watch_frame(
+    subscribers: &WatchSubscribers,
+    prefix: &Url,
+    frame: notif::ConsumeNonDurableEventsResponse,
+    reconnect_token: &mut Option<String>,
+) -> bool {
+    if !frame.reconnect_token.is_empty() {
+        *reconnect_token = Some(frame.reconnect_token);
+    }
+    for event in frame.events {
+        match convert_notification_event(prefix, event) {
+            Ok(Some(change)) => {
+                if !subscribers.send(&Ok(change)) {
+                    return false;
                 }
-            };
-            runtime.block_on(async move {
-                loop {
-                    let frame = match server_stream.message().await {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => return, // Stream closed cleanly.
-                        Err(status) => {
-                            let _ = sender.send(Err(map_status(status)));
-                            return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                end_watch(subscribers, prefix, err);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Drive one folder's ConsumeNonDurableEvents stream and fan its events out
+/// to every watch of that folder. It runs as a task on the runtime that opened
+/// the watch, so a folder costs no thread of its own, however many watches it
+/// has.
+///
+/// The bridge owns the service's `reconnect_token`. When the transport drops
+/// the stream with a recoverable fault it re-subscribes with the last token it
+/// saw, so the subscription continues without a gap the consumer can see.
+/// When no token is available or the token is refused, the bridge yields one
+/// `Lapsed` and re-subscribes fresh, because changes may have gone unobserved
+/// in between. A transient failure opening a replacement keeps the private
+/// token for the next attempt. Repeated failures end the stream with the last
+/// error rather than spinning. A broker cancel that asks for a reconnect takes
+/// the same path as a transient fault.
+///
+/// A stream keeps the bearer it was opened with, so the bridge records the
+/// auth state's generation for each stream it opens. When a new bearer is
+/// installed it moves make-before-break: it opens a replacement on the new
+/// bearer with its latest token, which names the service-side queue both
+/// streams consume from. Until the replacement is open it keeps reading and
+/// delivering the old stream, then takes what the old stream already holds and
+/// drops it. A refused token makes the replacement a fresh subscription and
+/// yields one `Lapsed`. A token issued to one principal's subscription is never
+/// offered on another principal's bearer. When the new bearer has another
+/// [`BearerIdentity`] than the one the folder is registered under, the bridge
+/// either resumes its own subscription, which then serves only the watches it
+/// already has, or moves its watches onto the folder's stream for the new
+/// identity, joined through the hub, and stops (see `reopen_folder` and
+/// `move_watches`). While no token is held the move waits for the next
+/// frame. When no replacement opens,
+/// the old stream stays, and its later `AuthRequired` end is re-subscribed like
+/// a transient fault; `AuthRequired` on a stream whose bearer is still current
+/// ends the watch.
+///
+/// A failure streak is broken by a frame, or by a stream that stayed open
+/// longer than the whole reconnect budget, from its open to the moment it
+/// reported its end. The service cancels a quiet
+/// folder's stream every few tens of seconds without ever sending it a frame,
+/// and that must not add up to the end of the watch. A server that cancels a
+/// stream as soon as it opens still ends the watch after
+/// `WATCH_RECONNECT_ATTEMPTS`.
+///
+/// Every end the bridge chooses delivers one `Err` to every subscriber as its
+/// last item and logs one WARN naming the redacted prefix and the error code.
+/// Dropping the folder's last subscription stops the bridge and closes its
+/// server stream.
+async fn folder_bridge(stream: FolderStream, sender: Arc<WatchSubscribers>, link: HubLink) {
+    let FolderStream {
+        prefix,
+        transport,
+        filter_groups,
+        server_stream,
+        opened_generation,
+    } = stream;
+    {
+        let auth = transport.auth_state().clone();
+        let mut server_stream = server_stream;
+        let mut opened_generation = opened_generation;
+        // The principal the subscription behind `reconnect_token` was opened
+        // for: the slot's, until a fresh subscription opens under another.
+        let mut token_principal = link.identity.principal;
+        // The newest generation a move has been attempted for, so a
+        // failed replacement is not retried until the next install.
+        let mut moved_generation = opened_generation;
+        let mut reconnect_token: Option<String> = None;
+        let mut consecutive_failures: u32 = 0;
+        let mut stream_opened_at = Some(tokio::time::Instant::now());
+        loop {
+            let next = tokio::select! {
+                biased;
+                // Without a token a replacement could not resume where
+                // this stream is, so the move waits for the next frame.
+                generation = auth.generation_changed(moved_generation),
+                    if reconnect_token.is_some() =>
+                {
+                    moved_generation = generation;
+                    let (bearer, identity) = auth.bearer_with_identity();
+                    let replacement = reopen_folder(
+                        &link,
+                        &prefix,
+                        &transport,
+                        &filter_groups,
+                        reconnect_token.clone(),
+                        token_principal,
+                        (bearer, identity, generation),
+                        Some(WATCH_REPLACEMENT_OPEN_TIMEOUT),
+                    );
+                    tokio::pin!(replacement);
+                    // The old stream still receives its share of the
+                    // queue until the replacement is open.
+                    let mut old_end = None;
+                    let opened = loop {
+                        tokio::select! {
+                            biased;
+                            opened = &mut replacement => break opened,
+                            message = server_stream.message(), if old_end.is_none() => {
+                                match message {
+                                    Ok(Some(frame)) => {
+                                        consecutive_failures = 0;
+                                        if !deliver_watch_frame(
+                                            &sender,
+                                            &prefix,
+                                            frame,
+                                            &mut reconnect_token,
+                                        ) {
+                                            return;
+                                        }
+                                    }
+                                    ended => {
+                                        old_end = Some((ended, tokio::time::Instant::now()));
+                                    }
+                                }
+                            }
                         }
                     };
-                    let cursor = WatchDirectoryCursor(frame.reconnect_token.into_bytes());
-                    for event in frame.events {
-                        match convert_notification_event(&prefix, event, &cursor) {
-                            Ok(Some(change)) => {
-                                if sender.send(Ok(change)).is_err() {
+                    match opened {
+                        Ok(Reopened::Joined(subscription)) => {
+                            drain_ready_frames(
+                                &mut server_stream,
+                                &sender,
+                                &prefix,
+                                &mut reconnect_token,
+                            );
+                            match move_watches(&sender, subscription) {
+                                Moved::Out => return,
+                                // The watches could not move, so this stream
+                                // stays.
+                                Moved::Stayed => old_end,
+                            }
+                        }
+                        Ok(Reopened::Own(stream, resumed)) => {
+                            // Take what already reached the old stream.
+                            while old_end.is_none() {
+                                match server_stream.message().now_or_never() {
+                                    Some(Ok(Some(frame))) => {
+                                        consecutive_failures = 0;
+                                        if !deliver_watch_frame(
+                                            &sender,
+                                            &prefix,
+                                            frame,
+                                            &mut reconnect_token,
+                                        ) {
+                                            return;
+                                        }
+                                    }
+                                    Some(ended) => {
+                                        old_end = Some((ended, tokio::time::Instant::now()));
+                                    }
+                                    None => break,
+                                }
+                            }
+                            server_stream = *stream;
+                            stream_opened_at = Some(tokio::time::Instant::now());
+                            opened_generation = generation;
+                            if !resumed {
+                                token_principal = identity.principal;
+                                reconnect_token = None;
+                                if !sender
+                                    .send(&Ok(BackendChangeEvent::Lapsed { since: None }))
+                                {
                                     return;
                                 }
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                let _ = sender.send(Err(err));
-                                return;
-                            }
+                            None
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "ovstorage::services_client",
+                                prefix = %RedactedUrl(&prefix),
+                                code = ?error.code(),
+                                "omniverse-storage-service: directory watch stays on its \
+                                 previous bearer; no replacement stream opened",
+                            );
+                            // An old stream that ended meanwhile is a loss.
+                            old_end
                         }
                     }
                 }
+                message = server_stream.message() => {
+                    Some((message, tokio::time::Instant::now()))
+                }
+            };
+            // `ended_at` is when the stream reported its end, which a bearer
+            // move can learn of long before it gives up on the replacement.
+            let Some((next, ended_at)) = next else {
+                continue;
+            };
+            let loss = match next {
+                Ok(Some(frame)) => {
+                    consecutive_failures = 0;
+                    if !deliver_watch_frame(&sender, &prefix, frame, &mut reconnect_token) {
+                        return;
+                    }
+                    continue;
+                }
+                // A clean close is a continuity loss the service chose;
+                // nothing says the subscription may not be reopened.
+                Ok(None) => None,
+                Err(status) => Some(map_status(status)),
+            };
+            // A stream that outlived the whole reconnect budget was healthy,
+            // so its end starts a new streak. Measured once per stream: failed
+            // re-opens after it still count.
+            if stream_opened_at
+                .take()
+                .is_some_and(|opened| ended_at.duration_since(opened) > WATCH_RECONNECT_BUDGET)
+            {
+                consecutive_failures = 0;
+            }
+            if let Some(error) = loss.as_ref()
+                && !watch_stream_loss_is_recoverable(error, &auth, opened_generation)
+            {
+                end_watch(&sender, &prefix, error.clone());
+                return;
+            }
+            consecutive_failures += 1;
+            if consecutive_failures > WATCH_RECONNECT_ATTEMPTS {
+                end_watch(
+                    &sender,
+                    &prefix,
+                    loss.unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::Transient,
+                            "omniverse-storage-service: the event stream kept closing \
+                             before delivering a frame",
+                        )
+                    }),
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                250 * u64::from(consecutive_failures),
+            ))
+            .await;
+            // A reconnect token is owned by this bridge, not exposed
+            // to callers. It can preserve continuity after either a
+            // transport fault or a clean service close.
+            let generation = auth.generation();
+            let (bearer, identity) = auth.bearer_with_identity();
+            let offered = reconnect_token.take();
+            match reopen_folder(
+                &link,
+                &prefix,
+                &transport,
+                &filter_groups,
+                offered.clone(),
+                token_principal,
+                (bearer, identity, generation),
+                None,
+            )
+            .await
+            {
+                Ok(Reopened::Joined(subscription)) => match move_watches(&sender, subscription) {
+                    Moved::Out => return,
+                    // The watches could not move: a loss like any other,
+                    // so the next attempt reopens.
+                    Moved::Stayed => continue,
+                },
+                Ok(Reopened::Own(stream, resumed)) => {
+                    server_stream = *stream;
+                    stream_opened_at = Some(tokio::time::Instant::now());
+                    opened_generation = generation;
+                    moved_generation = moved_generation.max(generation);
+                    if resumed {
+                        // The resumed stream has delivered nothing past
+                        // the token yet, so it still names this watch.
+                        reconnect_token = offered;
+                    } else {
+                        token_principal = identity.principal;
+                        // A fresh subscription is a gap the consumer
+                        // must hear about.
+                        if !sender.send(&Ok(BackendChangeEvent::Lapsed { since: None })) {
+                            return;
+                        }
+                    }
+                }
+                Err(error) if watch_stream_loss_is_recoverable(&error, &auth, generation) => {
+                    // A transient failure did not establish whether the
+                    // token is stale, so it is offered again next time.
+                    reconnect_token = offered;
+                    continue;
+                }
+                Err(error) => {
+                    end_watch(&sender, &prefix, error);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// How a bridge continues its folder's watches on a new stream.
+enum Reopened {
+    /// A stream of the bridge's own, and whether it resumed the subscription.
+    Own(
+        Box<tonic::Streaming<notif::ConsumeNonDurableEventsResponse>>,
+        bool,
+    ),
+    /// A subscription to the folder's stream for the bearer's new identity,
+    /// joined through the hub. The bridge moves its watches onto that stream
+    /// with `move_watches` and stops.
+    Joined(WatchSubscription),
+}
+
+/// Continue a folder's watches on `bearer`, whose identity is `identity`.
+///
+/// Under the identity the folder is registered under, the bridge reopens its
+/// own stream, resuming with `reconnect_token` when it can. Under another
+/// identity it only resumes: a token is offered when the bearer's principal is
+/// `token_principal`, the one the token's subscription was opened for, and a resumed stream keeps serving the watches it already
+/// has but is never registered for the new identity, so no new watch joins a
+/// subscription the service did not open for its bearer. When it cannot
+/// resume, the watches join the folder's stream for the new identity through
+/// the hub, exactly as a new watch under that bearer would: the service
+/// authorizes that open, and the folder keeps one shared stream per identity.
+/// That stream is never the bridge's own, because the bridge's folder is
+/// registered under another identity.
+#[allow(clippy::too_many_arguments)]
+async fn reopen_folder(
+    link: &HubLink,
+    prefix: &Url,
+    transport: &OmniverseStorageTransport,
+    filter_groups: &[notif::FilterGroup],
+    reconnect_token: Option<String>,
+    token_principal: u64,
+    (bearer, identity, generation): (Option<String>, BearerIdentity, u64),
+    open_timeout: Option<std::time::Duration>,
+) -> Result<Reopened> {
+    if identity == link.identity {
+        return open_watch_stream_resuming(
+            transport,
+            filter_groups,
+            reconnect_token,
+            bearer.as_deref(),
+            open_timeout,
+        )
+        .await
+        .map(|(stream, resumed)| Reopened::Own(Box::new(stream), resumed));
+    }
+    if let Some(token) = reconnect_token.filter(|_| identity.principal == token_principal) {
+        match open_watch_stream_within(
+            transport,
+            filter_groups.to_vec(),
+            Some(token),
+            bearer.as_deref(),
+            open_timeout,
+        )
+        .await
+        {
+            Ok(stream) => return Ok(Reopened::Own(Box::new(stream), true)),
+            Err(error) if reconnect_token_was_refused(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // With the connection's hub gone there is nothing to share with or
+    // register in, so the bridge opens a fresh stream of its own.
+    let Some(state) = link.hub.upgrade() else {
+        return open_watch_stream_within(
+            transport,
+            filter_groups.to_vec(),
+            None,
+            bearer.as_deref(),
+            open_timeout,
+        )
+        .await
+        .map(|stream| Reopened::Own(Box::new(stream), false));
+    };
+    let open = {
+        let prefix = prefix.clone();
+        let transport = transport.clone();
+        let filter_groups = filter_groups.to_vec();
+        move || {
+            let (prefix, transport, filter_groups, bearer) = (
+                prefix.clone(),
+                transport.clone(),
+                filter_groups.clone(),
+                bearer.clone(),
+            );
+            async move {
+                let server_stream =
+                    open_watch_stream(&transport, filter_groups.clone(), None, bearer.as_deref())
+                        .await?;
+                Ok(FolderStream {
+                    prefix,
+                    transport,
+                    filter_groups,
+                    server_stream,
+                    opened_generation: generation,
+                })
+            }
+        }
+    };
+    let joining = hub_watch(&state, link.folder.clone(), identity, open);
+    let subscription = match open_timeout {
+        None => joining.await,
+        Some(limit) => tokio::time::timeout(limit, joining)
+            .await
+            .unwrap_or_else(|_| Err(replacement_timeout())),
+    }?;
+    Ok(Reopened::Joined(subscription))
+}
+
+/// Deliver what already reached `server_stream` without waiting for more.
+fn drain_ready_frames(
+    server_stream: &mut tonic::Streaming<notif::ConsumeNonDurableEventsResponse>,
+    sender: &WatchSubscribers,
+    prefix: &Url,
+    reconnect_token: &mut Option<String>,
+) {
+    while let Some(Ok(Some(frame))) = server_stream.message().now_or_never() {
+        if !deliver_watch_frame(sender, prefix, frame, reconnect_token) {
+            return;
+        }
+    }
+}
+
+/// Where `move_watches` left a bridge's watches.
+enum Moved {
+    /// On the joined folder's stream. The bridge's folder is retired, and the
+    /// bridge stops.
+    Out,
+    /// Nowhere new: the joined folder had itself moved its watches into the
+    /// bridge's folder, or retired without them, so the bridge keeps serving
+    /// them.
+    Stayed,
+}
+
+/// Move every watch of the bridge's folder `from` onto the folder `joined` is
+/// attached to, and retire `from`.
+///
+/// Each moved watch receives one `Lapsed`, then what reached `joined` since
+/// it attached, then everything the joined folder delivers. Its ownership
+/// moves with it, so it owns the folder it now hears from and nothing else:
+/// no task forwards between the two folders, and `from`, which no watch owns
+/// any more, is dropped and leaves the hub. A retired folder refuses new
+/// watches, so a watch arriving for its slot opens a fresh stream, and a
+/// watch it held never comes back to it. When the joined folder has ended, the
+/// moved watches end with it.
+fn move_watches(from: &WatchSubscribers, joined: WatchSubscription) -> Moved {
+    let WatchSubscription {
+        mut receiver,
+        owner,
+    } = joined;
+    // Dropped only after every subscriber lock is released: dropping a folder
+    // takes the hub lock.
+    let mut released: Vec<Arc<FolderWatch>> = Vec::new();
+    let moved = loop {
+        // Where the joined subscription is attached now: a folder that retired
+        // since it attached moved it, with its other watches, to its target.
+        let target = Arc::clone(&lock_owner(&owner));
+        if std::ptr::eq(Arc::as_ptr(&target.subscribers), from) {
+            released.push(target);
+            break Moved::Stayed;
+        }
+        let Some((mut source, mut destination)) = lock_pair(from, &target.subscribers) else {
+            // `target` retired after the read above. A retiring folder hands
+            // every watch it holds to its target before it releases its lock,
+            // so the subscription now names that target; one that still names
+            // `target` was never among its watches, and there is nothing to
+            // join.
+            let moved_on = !Arc::ptr_eq(&lock_owner(&owner), &target);
+            released.push(target);
+            if moved_on {
+                continue;
+            }
+            break Moved::Stayed;
+        };
+        source.retired = true;
+        let watches = std::mem::take(&mut source.senders);
+        let lapsed = Ok(BackendChangeEvent::Lapsed { since: None });
+        // What the joined folder delivered since the subscription attached,
+        // the folder's end included, in order. Nothing more can arrive while
+        // its lock is held.
+        let mut caught_up = vec![lapsed];
+        while let Ok(item) = receiver.try_recv() {
+            caught_up.push(item);
+        }
+        if let Some(error) = destination.ended.clone()
+            && !caught_up.iter().any(Result::is_err)
+        {
+            caught_up.push(Err(error));
+        }
+        let ended = destination.ended.is_some();
+        let joined_owner = Arc::downgrade(&owner);
+        destination
+            .senders
+            .retain(|watch| !watch.owner.ptr_eq(&joined_owner));
+        for watch in watches {
+            if !caught_up
+                .iter()
+                .all(|item| watch.sender.send(item.clone()).is_ok())
+            {
+                continue;
+            }
+            if let Some(watch_owner) = watch.owner.upgrade() {
+                released.push(std::mem::replace(
+                    &mut *lock_owner(&watch_owner),
+                    Arc::clone(&target),
+                ));
+            }
+            if !ended {
+                destination.senders.push(watch);
+            }
+        }
+        drop((source, destination));
+        released.push(target);
+        break Moved::Out;
+    };
+    drop(receiver);
+    drop(owner);
+    drop(released);
+    moved
+}
+
+/// Lock two folders' subscriber states in address order, so two folders
+/// moving into each other at once cannot deadlock. `None` when `to` has
+/// retired: its watches moved on, and the caller reads where.
+fn lock_pair<'a>(
+    from: &'a WatchSubscribers,
+    to: &'a WatchSubscribers,
+) -> Option<(
+    std::sync::MutexGuard<'a, SubscriberState>,
+    std::sync::MutexGuard<'a, SubscriberState>,
+)> {
+    let (source, destination) = if std::ptr::from_ref(from) < std::ptr::from_ref(to) {
+        let source = from.lock();
+        (source, to.lock())
+    } else {
+        let destination = to.lock();
+        (from.lock(), destination)
+    };
+    (!destination.retired).then_some((source, destination))
+}
+
+/// A folder's server stream as its open left it, before a bridge drives it.
+struct FolderStream {
+    prefix: Url,
+    transport: OmniverseStorageTransport,
+    filter_groups: Vec<notif::FilterGroup>,
+    server_stream: tonic::Streaming<notif::ConsumeNonDurableEventsResponse>,
+    opened_generation: u64,
+}
+
+/// An open of a folder's stream that every watch arriving while it runs
+/// shares, success or failure.
+type FolderOpen =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<Arc<FolderWatch>>>>;
+
+/// A folder and the bearer identity its stream is authorized for.
+type SlotKey = (String, BearerIdentity);
+
+/// One connection's folder watches, one shared stream per folder and bearer
+/// identity.
+///
+/// A folder's stream was authorized for the bearer that opened it, so a watch
+/// joins it only when its own bearer has the same [`BearerIdentity`]: one
+/// installed for the same principal, from a credential of the same origin, as
+/// far as the auth state can prove. A watch under any other identity shares
+/// or opens that identity's stream, which the service authorizes. A folder
+/// stays registered under the identity it was opened for. When its bearer
+/// changes identity it either resumes its own subscription, which then serves
+/// only the watches it already has, or moves those watches onto the stream for
+/// the new identity and retires (see `folder_bridge`); a retired folder takes
+/// no new watch and leaves the hub once its watches have moved.
+///
+/// A slot exists while its folder is opening or has a subscriber: an open that
+/// fails or is abandoned removes it, and so does the folder's last
+/// subscription, so the registry holds only live folders and every lookup is
+/// one map access. An open is a task on the runtime of the watch that started
+/// it, which owns the request and hands waiters only its result. It is
+/// cancelled when its last waiter leaves before it finishes and when the hub
+/// is dropped, so a stalled open never outlives the watches waiting on it or
+/// the connection, and a later watch never resumes one. The lock is never held
+/// across an `.await`, and an open that hangs delays only the watches of its
+/// own folder. Nothing is spawned and no folder, open task or waiter is
+/// dropped while the lock is held, because each of those can take it: a task
+/// a shutting-down runtime refuses is dropped on the spawning thread.
+#[derive(Default)]
+struct WatchHub {
+    state: Arc<std::sync::Mutex<HubState>>,
+}
+
+impl Drop for WatchHub {
+    fn drop(&mut self) {
+        lock_hub(&self.state).closed.cancel();
+    }
+}
+
+#[derive(Default)]
+struct HubState {
+    /// Names each open, so the open's completion updates only its own slot.
+    next_open: u64,
+    folders: std::collections::HashMap<SlotKey, FolderSlot>,
+    /// Cancelled when the hub is dropped, which cancels every open in flight.
+    closed: CancellationToken,
+}
+
+struct FolderSlot {
+    /// The folder's live watch. Held weakly: its subscriptions own it.
+    live: std::sync::Weak<FolderWatch>,
+    /// The open in flight, which watches arriving meanwhile share.
+    opening: Option<FolderOpening>,
+}
+
+struct FolderOpening {
+    id: u64,
+    shared: FolderOpen,
+    cancel: CancellationToken,
+    /// The watches awaiting `shared`. The last to leave before it finishes
+    /// cancels it.
+    waiters: usize,
+}
+
+fn lock_hub(state: &std::sync::Mutex<HubState>) -> std::sync::MutexGuard<'_, HubState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl WatchHub {
+    /// Attach a watch to the folder `key` under `identity`; see [`hub_watch`].
+    async fn watch<F>(
+        &self,
+        key: String,
+        identity: BearerIdentity,
+        open: impl FnMut() -> F,
+    ) -> Result<WatchSubscription>
+    where
+        F: std::future::Future<Output = Result<FolderStream>> + Send + 'static,
+    {
+        hub_watch(&self.state, key, identity, open).await
+    }
+}
+
+/// Attach a watch to the folder `key` under `identity`, sharing that
+/// identity's live stream or open in flight, or start an open made by `open`.
+///
+/// A folder is attachable until it ends or retires. An ended folder hands a
+/// watch that shared its open its end; a retired one moved its watches to
+/// another identity's stream, which this watch's bearer did not open, so the
+/// watch looks the slot up again, which then opens a fresh stream.
+async fn hub_watch<F>(
+    state: &Arc<std::sync::Mutex<HubState>>,
+    key: String,
+    identity: BearerIdentity,
+    mut open: impl FnMut() -> F,
+) -> Result<WatchSubscription>
+where
+    F: std::future::Future<Output = Result<FolderStream>> + Send + 'static,
+{
+    let key = (key, identity);
+    loop {
+        if let Some(subscription) = hub_attach(state, &key, &mut open).await? {
+            return Ok(subscription);
+        }
+    }
+}
+
+/// One lookup of `key` for [`hub_watch`]: `None` when the folder its open
+/// produced retired before this watch could attach.
+async fn hub_attach<F>(
+    state: &Arc<std::sync::Mutex<HubState>>,
+    key: &SlotKey,
+    open: &mut impl FnMut() -> F,
+) -> Result<Option<WatchSubscription>>
+where
+    F: std::future::Future<Output = Result<FolderStream>> + Send + 'static,
+{
+    let key = key.clone();
+    // Released only after the lock: dropping a folder takes the lock.
+    let joined;
+    // Spawned only after the lock: a refused task is dropped on this thread,
+    // and dropping it takes the lock.
+    let mut launch = None;
+    let waiting = {
+        let mut hub = lock_hub(state);
+        let id = hub.next_open;
+        hub.next_open += 1;
+        let closed = hub.closed.clone();
+        let slot = hub
+            .folders
+            .entry(key.clone())
+            .or_insert_with(|| FolderSlot {
+                live: std::sync::Weak::new(),
+                opening: None,
             });
+        joined = slot.live.upgrade();
+        match joined.as_ref().and_then(FolderWatch::attach) {
+            Some(subscription) => Err(subscription),
+            None => {
+                let opening = slot.opening.get_or_insert_with(|| {
+                    let cancel = closed.child_token();
+                    let (shared, task) =
+                        open_folder(state, key.clone(), id, cancel.clone(), open());
+                    launch = Some(task);
+                    FolderOpening {
+                        id,
+                        shared,
+                        cancel,
+                        waiters: 0,
+                    }
+                });
+                opening.waiters += 1;
+                Ok((
+                    opening.shared.clone(),
+                    OpenWaiter {
+                        hub: Arc::downgrade(state),
+                        key,
+                        id: opening.id,
+                    },
+                ))
+            }
+        }
+    };
+    if let Some(task) = launch {
+        task.spawn();
+    }
+    let (shared, waiter) = match waiting {
+        Err(subscription) => {
+            if let Some(folder) = &joined {
+                folder.start();
+            }
+            return Ok(Some(subscription));
+        }
+        Ok(waiting) => waiting,
+    };
+    drop(joined);
+    let folder = shared.await;
+    drop(waiter);
+    let folder = folder?;
+    let subscription = folder.attach_opened();
+    folder.start();
+    Ok(subscription)
+}
+
+/// One watch waiting on a folder's open. Leaving it, by finishing or by being
+/// cancelled, counts the watch out; the last one out of an open that has not
+/// finished cancels it and frees the slot for a fresh open.
+struct OpenWaiter {
+    hub: std::sync::Weak<std::sync::Mutex<HubState>>,
+    key: SlotKey,
+    id: u64,
+}
+
+impl Drop for OpenWaiter {
+    fn drop(&mut self) {
+        let Some(state) = self.hub.upgrade() else {
+            return;
+        };
+        let mut hub = lock_hub(&state);
+        let Some(slot) = hub.folders.get_mut(&self.key) else {
+            return;
+        };
+        let Some(opening) = slot
+            .opening
+            .as_mut()
+            .filter(|opening| opening.id == self.id)
+        else {
+            return;
+        };
+        opening.waiters -= 1;
+        if opening.waiters == 0 {
+            opening.cancel.cancel();
+            slot.opening = None;
+            if slot.live.strong_count() == 0 {
+                hub.folders.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The open of a folder's stream, made but not yet spawned: the hub spawns it
+/// once its lock is released.
+struct OpenTask {
+    runtime: tokio::runtime::Handle,
+    task: futures::future::BoxFuture<'static, ()>,
+}
+
+impl OpenTask {
+    fn spawn(self) {
+        // A runtime that is shutting down drops the task here, which frees
+        // the slot and tells the waiters the open was cancelled.
+        drop(self.runtime.spawn(self.task));
+    }
+}
+
+/// The open of folder `key`, as a task on the current runtime that owns the
+/// request and publishes only its result. On completion it records its folder
+/// in its slot, or on failure drops the slot, before any waiter resumes, so a
+/// watch arriving after a failure starts a fresh open. A task that stops
+/// without finishing, because `cancel` fired, its runtime shut down or the
+/// runtime refused it, frees the slot the same way, and its waiters get
+/// `Cancelled`. The caller spawns the returned task after releasing the hub
+/// lock.
+fn open_folder(
+    state: &Arc<std::sync::Mutex<HubState>>,
+    key: SlotKey,
+    id: u64,
+    cancel: CancellationToken,
+    open: impl std::future::Future<Output = Result<FolderStream>> + Send + 'static,
+) -> (FolderOpen, OpenTask) {
+    let hub = Arc::downgrade(state);
+    let runtime = tokio::runtime::Handle::current();
+    let bridge_runtime = runtime.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let unfinished = UnfinishedOpen {
+        hub: hub.clone(),
+        key: key.clone(),
+        id,
+    };
+    let task = async move {
+        let _unfinished = unfinished;
+        let opened = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::new(
+                ErrorCode::Cancelled,
+                "omniverse-storage-service: the directory watch's open was abandoned",
+            )),
+            opened = open => opened.map(|stream| {
+                FolderWatch::new(stream, hub.clone(), key.clone(), bridge_runtime)
+            }),
+        };
+        if let Some(state) = hub.upgrade() {
+            let mut hub = lock_hub(&state);
+            if let Some(slot) = hub.folders.get_mut(&key)
+                && slot
+                    .opening
+                    .as_ref()
+                    .is_some_and(|opening| opening.id == id)
+            {
+                slot.opening = None;
+                match &opened {
+                    Ok(folder) => slot.live = Arc::downgrade(folder),
+                    Err(_) if slot.live.strong_count() == 0 => {
+                        hub.folders.remove(&key);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        // A folder nobody waits on any more is dropped here, closing its stream.
+        let _ = sender.send(opened);
+    }
+    .boxed();
+    let shared = async move {
+        receiver.await.unwrap_or_else(|_| {
+            Err(Error::new(
+                ErrorCode::Cancelled,
+                "omniverse-storage-service: the runtime opening the directory watch shut down",
+            ))
         })
-        .expect("failed to spawn thread");
-    Box::new(receiver.into_iter())
+    }
+    .boxed()
+    .shared();
+    (shared, OpenTask { runtime, task })
+}
+
+/// Held by an open's task: a task dropped before it finishes frees its slot.
+struct UnfinishedOpen {
+    hub: std::sync::Weak<std::sync::Mutex<HubState>>,
+    key: SlotKey,
+    id: u64,
+}
+
+impl Drop for UnfinishedOpen {
+    fn drop(&mut self) {
+        let Some(state) = self.hub.upgrade() else {
+            return;
+        };
+        let mut hub = lock_hub(&state);
+        let Some(slot) = hub.folders.get_mut(&self.key) else {
+            return;
+        };
+        if slot
+            .opening
+            .as_ref()
+            .is_some_and(|opening| opening.id == self.id)
+        {
+            slot.opening = None;
+            if slot.live.strong_count() == 0 {
+                hub.folders.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The hub a folder is registered in, and the slot it is registered under,
+/// which its bridge consults when its bearer changes identity.
+struct HubLink {
+    hub: std::sync::Weak<std::sync::Mutex<HubState>>,
+    folder: String,
+    /// The identity of the folder's slot, which the bridge keeps whatever
+    /// bearer its stream later resumes on.
+    identity: BearerIdentity,
+}
+
+/// A folder's shared server stream, owned by the watches attached to it.
+/// Dropping the last owner cancels the bridge, which closes the server stream,
+/// and removes the folder's slot from the hub.
+struct FolderWatch {
+    subscribers: Arc<WatchSubscribers>,
+    /// The bridge until the first subscription starts it, so the first frame
+    /// has a subscriber.
+    bridge: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    /// The runtime of the watch that opened the folder, which runs the bridge.
+    runtime: tokio::runtime::Handle,
+    hub: std::sync::Weak<std::sync::Mutex<HubState>>,
+    key: SlotKey,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+impl FolderWatch {
+    fn new(
+        stream: FolderStream,
+        hub: std::sync::Weak<std::sync::Mutex<HubState>>,
+        key: SlotKey,
+        runtime: tokio::runtime::Handle,
+    ) -> Arc<Self> {
+        let subscribers = Arc::new(WatchSubscribers::default());
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        // Ends the folder however the bridge stops: a panic, or the runtime
+        // that runs it shutting down, closes every subscriber's stream, so no
+        // watch waits on a bridge that is gone and none attaches to it.
+        let ender = EndOnStop {
+            subscribers: Arc::clone(&subscribers),
+            prefix: stream.prefix.clone(),
+        };
+        let link = HubLink {
+            hub: hub.clone(),
+            folder: key.0.clone(),
+            identity: key.1,
+        };
+        let bridge = folder_bridge(stream, Arc::clone(&subscribers), link);
+        let bridge = async move {
+            let _ender = ender;
+            tokio::select! {
+                () = stopped.cancelled() => {}
+                () = bridge => {}
+            }
+        }
+        .boxed();
+        Arc::new(Self {
+            subscribers,
+            bridge: std::sync::Mutex::new(Some(bridge)),
+            runtime,
+            hub,
+            key,
+            _stop: stop.drop_guard(),
+        })
+    }
+
+    /// Attach a new watch, or `None` once the folder's watch has ended or the
+    /// folder has retired, so the caller opens a fresh stream rather than
+    /// joining one that delivers nothing more. The caller [`Self::start`]s the
+    /// folder once it holds no lock.
+    fn attach(self: &Arc<Self>) -> Option<WatchSubscription> {
+        let owner = Arc::new(WatchOwner {
+            folder: std::sync::Mutex::new(Arc::clone(self)),
+        });
+        let receiver = self.subscribers.attach(Arc::downgrade(&owner))?;
+        Some(WatchSubscription { receiver, owner })
+    }
+
+    /// Attach a watch that shared this folder's open. A folder that ended
+    /// before it attached hands it that end, as its own stream would have.
+    /// `None` when the folder retired instead: it delivers nothing more, and
+    /// its end, if any, is not this watch's.
+    fn attach_opened(self: &Arc<Self>) -> Option<WatchSubscription> {
+        if let Some(subscription) = self.attach() {
+            return Some(subscription);
+        }
+        let error = {
+            let state = self.subscribers.lock();
+            if state.retired {
+                return None;
+            }
+            state.ended.clone()?
+        };
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _ = sender.send(Err(error));
+        Some(WatchSubscription {
+            receiver,
+            owner: Arc::new(WatchOwner {
+                folder: std::sync::Mutex::new(Arc::clone(self)),
+            }),
+        })
+    }
+
+    /// Start the bridge if no watch has yet. It runs on the runtime of the
+    /// watch that opened the folder, whichever watch attaches first: a folder
+    /// costs no thread of its own, however many watches it has.
+    fn start(&self) {
+        let bridge = self
+            .bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(bridge) = bridge {
+            drop(self.runtime.spawn(bridge));
+        }
+    }
+}
+
+impl Drop for FolderWatch {
+    fn drop(&mut self) {
+        let Some(state) = self.hub.upgrade() else {
+            return;
+        };
+        let mut hub = lock_hub(&state);
+        // The slot may already hold a newer open of the same folder and identity.
+        let gone = hub.folders.get(&self.key).is_some_and(|slot| {
+            slot.opening.is_none() && std::ptr::eq(slot.live.as_ptr(), std::ptr::from_ref(self))
+        });
+        if gone {
+            hub.folders.remove(&self.key);
+        }
+    }
+}
+
+/// Held by a folder's bridge task: when the task stops without ending the
+/// watch, dropping this ends it.
+struct EndOnStop {
+    subscribers: Arc<WatchSubscribers>,
+    prefix: Url,
+}
+
+impl Drop for EndOnStop {
+    fn drop(&mut self) {
+        if self.subscribers.is_finished() {
+            return;
+        }
+        let error = if std::thread::panicking() {
+            Error::new(
+                ErrorCode::Internal,
+                "omniverse-storage-service: the directory watch's task failed",
+            )
+        } else {
+            Error::new(
+                ErrorCode::Cancelled,
+                "omniverse-storage-service: the runtime running the directory watch shut down",
+            )
+        };
+        end_watch(&self.subscribers, &self.prefix, error);
+    }
+}
+
+/// The folder a watch is attached to, which the watch owns. Moving the watch
+/// to another folder moves its ownership with it.
+struct WatchOwner {
+    folder: std::sync::Mutex<Arc<FolderWatch>>,
+}
+
+fn lock_owner(owner: &WatchOwner) -> std::sync::MutexGuard<'_, Arc<FolderWatch>> {
+    owner
+        .folder
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One live watch of a folder: its sender, and its owner, which names this
+/// folder for as long as the sender is in this folder's list.
+struct Subscriber {
+    sender: tokio::sync::mpsc::UnboundedSender<Result<BackendChangeEvent>>,
+    owner: std::sync::Weak<WatchOwner>,
+}
+
+/// The senders of a folder's live watches.
+#[derive(Default)]
+struct WatchSubscribers {
+    state: std::sync::Mutex<SubscriberState>,
+}
+
+#[derive(Default)]
+struct SubscriberState {
+    senders: Vec<Subscriber>,
+    /// The error the folder's watch ended with. A watch never joins it after
+    /// this.
+    ended: Option<Error>,
+    /// The folder's watches moved to another folder's stream. A watch never
+    /// joins it after this, and nothing is sent through it.
+    retired: bool,
+}
+
+impl WatchSubscribers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SubscriberState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the folder will deliver nothing more: it ended or retired.
+    fn is_finished(&self) -> bool {
+        let state = self.lock();
+        state.ended.is_some() || state.retired
+    }
+
+    fn attach(
+        &self,
+        owner: std::sync::Weak<WatchOwner>,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<Result<BackendChangeEvent>>> {
+        let mut state = self.lock();
+        if state.ended.is_some() || state.retired {
+            return None;
+        }
+        // A dropped watch leaves its sender until something is sent; a quiet
+        // folder sheds them here instead.
+        state.senders.retain(|watch| !watch.sender.is_closed());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.senders.push(Subscriber { sender, owner });
+        Some(receiver)
+    }
+
+    /// Deliver `item` to every live watch. `false` means the folder will
+    /// deliver nothing more, and the bridge stops.
+    fn send(&self, item: &Result<BackendChangeEvent>) -> bool {
+        let mut state = self.lock();
+        if state.ended.is_some() || state.retired {
+            return false;
+        }
+        state
+            .senders
+            .retain(|watch| watch.sender.send(item.clone()).is_ok());
+        true
+    }
+
+    /// Deliver `error` to every live watch as its last item and refuse later
+    /// attaches. `announce` runs first, under the same lock, when any watch is
+    /// still live to receive it, so no watch sees the end before it is
+    /// announced. A watch dropped between that check and its delivery misses
+    /// the end it was announced to.
+    fn end(&self, error: Error, announce: impl FnOnce()) {
+        let mut state = self.lock();
+        if state.senders.iter().any(|watch| !watch.sender.is_closed()) {
+            announce();
+        }
+        for watch in state.senders.drain(..) {
+            if watch.sender.send(Err(error.clone())).is_err() {
+                // A dropped watch whose sender was still listed.
+                continue;
+            }
+            #[cfg(test)]
+            watch_end_delivered();
+        }
+        state.ended.get_or_insert(error);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run on this thread each time a folder's end reaches one of its live
+    /// watches: what a test observes at the moment that watch could see it.
+    static WATCH_END_DELIVERED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn watch_end_delivered() {
+    WATCH_END_DELIVERED.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+/// One watch of a folder. As an iterator it blocks for the next event; as a
+/// stream (`into_stream`) it is driven by the runtime with no thread of its
+/// own. Dropping it detaches the watch; dropping the folder's last one closes
+/// the folder's server stream.
+pub struct WatchSubscription {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Result<BackendChangeEvent>>,
+    owner: Arc<WatchOwner>,
+}
+
+impl WatchSubscription {
+    pub fn into_stream(self) -> impl Stream<Item = Result<BackendChangeEvent>> + Send + 'static {
+        let Self { receiver, owner } = self;
+        tokio_stream::wrappers::UnboundedReceiverStream::new(receiver).map(move |item| {
+            let _owner = &owner;
+            item
+        })
+    }
+}
+
+impl Iterator for WatchSubscription {
+    type Item = Result<BackendChangeEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.receiver.blocking_recv()
+    }
 }
 
 fn convert_notification_event(
     prefix: &Url,
     event: notif::Event,
-    cursor: &WatchDirectoryCursor,
 ) -> Result<Option<BackendChangeEvent>> {
     let kind = match event.event_type.as_str() {
         "omni.storage.created" | "omni.storage.dir_created" => ChangeKind::Created,
@@ -4247,7 +6136,6 @@ fn convert_notification_event(
         size: None,
         mtime: None,
         at,
-        cursor: cursor.clone(),
     }))
 }
 
@@ -4262,8 +6150,237 @@ fn event_resource_address(event: &notif::Event) -> Option<String> {
 }
 
 #[cfg(test)]
-mod watch_tests {
+mod folder_probe_tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tonic::{Request, Response, Status};
+
+    #[derive(Clone, Default)]
+    struct FolderService {
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[tonic::async_trait]
+    impl ff::file_folder_service_server::FileFolderService for FolderService {
+        type ListStream =
+            Pin<Box<dyn Stream<Item = std::result::Result<ff::ListResponse, Status>> + Send>>;
+        type ListStatStream =
+            Pin<Box<dyn Stream<Item = std::result::Result<ff::ListStatResponse, Status>> + Send>>;
+
+        async fn list_stat(
+            &self,
+            request: Request<ff::ListStatRequest>,
+        ) -> std::result::Result<Response<Self::ListStatStream>, Status> {
+            let uri = request.into_inner().folder.unwrap().uri;
+            self.requests.lock().unwrap().push(uri.clone());
+            let stream: Self::ListStatStream = match Url::parse(&uri).unwrap().path() {
+                "/missing-open/" => return Err(Status::not_found("missing folder")),
+                "/missing-frame/" => Box::pin(futures::stream::iter([Err(Status::not_found(
+                    "missing folder",
+                ))])),
+                "/denied/" => return Err(Status::permission_denied("denied folder")),
+                "/unsupported/" => return Err(Status::unimplemented("folders unavailable")),
+                "/first-frame/" => Box::pin(
+                    futures::stream::iter([Ok(ff::ListStatResponse::default())])
+                        .chain(futures::stream::pending()),
+                ),
+                _ => Box::pin(futures::stream::empty()),
+            };
+            Ok(Response::new(stream))
+        }
+
+        async fn list(
+            &self,
+            _request: Request<ff::ListRequest>,
+        ) -> std::result::Result<Response<Self::ListStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn create_folder(
+            &self,
+            _request: Request<ff::CreateFolderRequest>,
+        ) -> std::result::Result<Response<ff::CreateFolderResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn delete_folder(
+            &self,
+            _request: Request<ff::DeleteFolderRequest>,
+        ) -> std::result::Result<Response<ff::DeleteFolderResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_folder_mode(
+            &self,
+            _request: Request<ff::GetFolderModeRequest>,
+        ) -> std::result::Result<Response<ff::GetFolderModeResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    async fn backend(
+        service: FolderService,
+    ) -> (OmniverseStorageBackend, tokio::task::JoinHandle<()>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ff::file_folder_service_server::FileFolderServiceServer::new(service))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
+                .await
+                .unwrap();
+        });
+        (backend_on(client).await, server_task)
+    }
+
+    async fn backend_on(client: tokio::io::DuplexStream) -> OmniverseStorageBackend {
+        let mut client_io = Some(client);
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+            .unwrap()
+            .connect_with_connector(tower::service_fn(move |_| {
+                let io = client_io.take().expect("connector called once");
+                async move { Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io)) }
+            }))
+            .await
+            .unwrap();
+        let transport = OmniverseStorageTransport::with_channels(
+            channel.clone(),
+            channel,
+            crate::auth::DiscoveryState::new("folder-test"),
+        );
+        OmniverseStorageBackend::new("http://duplex".into(), Capabilities::empty(), transport)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compound_stat_keeps_only_the_returned_errors_pushback() {
+        use crate::overload::Pushback;
+        use tonic::body::Body;
+        use tonic::codegen::http;
+
+        for (path, method, primary_hint, metadata_hint, expected) in [
+            ("file", "Stat", None, -1_i64, None),
+            (
+                "folder/",
+                "ListStat",
+                Some(-1),
+                0,
+                Some(Pushback::DoNotRetry),
+            ),
+        ] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let replies = Arc::new(Mutex::new(Vec::new()));
+            let rpc_replies = replies.clone();
+            let service = tower::service_fn(move |request: http::Request<Body>| {
+                let rpc_replies = rpc_replies.clone();
+                async move {
+                    let rpc = request.uri().path().rsplit('/').next().unwrap();
+                    let hint = if rpc == "GetMetadata" {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        Some(metadata_hint)
+                    } else {
+                        assert_eq!(rpc, method);
+                        primary_hint
+                    };
+                    let mut status = Status::unavailable(rpc);
+                    if let Some(ms) = hint {
+                        status
+                            .metadata_mut()
+                            .insert("grpc-retry-pushback-ms", ms.into());
+                    }
+                    rpc_replies.lock().unwrap().push(rpc.to_owned());
+                    Ok::<_, std::convert::Infallible>(status.into_http::<Body>())
+                }
+            });
+            let server_task =
+                tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+                    service,
+                    tokio_stream::once(Ok::<_, std::io::Error>(server)),
+                ));
+            let backend = backend_on(client).await;
+            let target = ResolvedTarget {
+                backend_id: ovstorage_plugin::BackendId("folder-test".into()),
+                resolved_address: Url::parse(&format!("omni://server/{path}")).unwrap(),
+            };
+            let opts = StatOptions {
+                fields: InfoFields::USER_METADATA,
+                ..Default::default()
+            };
+            let (result, hint) = with_pushback_scope(backend.stat(target, opts, None)).await;
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Transient);
+            assert!(error.message().ends_with(method), "{error}");
+            assert_eq!(*replies.lock().unwrap(), [method, "GetMetadata"]);
+            assert_eq!(hint, expected, "{path}");
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_stat_accepts_empty_or_first_frame_without_file_or_version_service() {
+        let service = FolderService::default();
+        let requests = service.requests.clone();
+        let (backend, server) = backend(service).await;
+        for path in ["empty/", "first-frame/", "empty?key=value"] {
+            let address = Url::parse(&format!("omni://server/{path}")).unwrap();
+            let target = ResolvedTarget {
+                backend_id: ovstorage_plugin::BackendId("folder-test".into()),
+                resolved_address: address.clone(),
+            };
+            let opts = StatOptions {
+                fields: InfoFields::all(),
+                versioned_address: true,
+            };
+            let info = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                if ovstorage_plugin::address::is_directory(&address) {
+                    backend.stat(target, opts, None).await
+                } else {
+                    backend.stat_folder(&target, &opts).await
+                }
+            })
+            .await
+            .expect("folder probe must not wait for a second frame")
+            .unwrap();
+            assert_eq!(info.kind, ObjectKind::Directory);
+            assert_eq!(info.address, address);
+            assert!(info.versioned_address.is_none());
+            assert!(info.user_metadata.is_none());
+        }
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "omni://server/empty/",
+                "omni://server/first-frame/",
+                "omni://server/empty/?key=value",
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn folder_probe_maps_open_and_first_message_errors() {
+        let (backend, server) = backend(FolderService::default()).await;
+        for (path, code) in [
+            ("missing-open", ErrorCode::NotFound),
+            ("missing-frame", ErrorCode::NotFound),
+            ("denied", ErrorCode::PermissionDenied),
+            ("unsupported", ErrorCode::Unsupported),
+        ] {
+            let folder = Url::parse(&format!("omni://server/{path}/")).unwrap();
+            let error = probe_folder_with_transport(&backend.transport, &folder)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), code, "{path}");
+        }
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use super::*;
+    use futures::Stream;
     use ovstorage_services_protos::google::protobuf::{Struct, Value, value::Kind};
 
     fn make_event(event_type: &str, resource_address: &str) -> notif::Event {
@@ -4287,24 +6404,16 @@ mod watch_tests {
 
     #[test]
     fn maps_created_event_and_strips_prefix() {
-        let cursor = WatchDirectoryCursor(b"tok".to_vec());
         let evt = convert_notification_event(
             &Url::parse("omni://server/folder/").unwrap(),
             make_event("omni.storage.created", "omni://server/folder/file.usd"),
-            &cursor,
         )
         .unwrap()
         .expect("event present");
         match evt {
-            BackendChangeEvent::Object {
-                address,
-                kind,
-                cursor: c,
-                ..
-            } => {
+            BackendChangeEvent::Object { address, kind, .. } => {
                 assert_eq!(address.as_str(), "omni://server/folder/file.usd");
                 assert!(matches!(kind, ChangeKind::Created));
-                assert_eq!(c.0, b"tok");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -4312,11 +6421,9 @@ mod watch_tests {
 
     #[test]
     fn maps_dir_deleted_event() {
-        let cursor = WatchDirectoryCursor(Vec::new());
         let evt = convert_notification_event(
             &Url::parse("omni://server/folder/").unwrap(),
             make_event("omni.storage.dir_deleted", "omni://server/folder/sub"),
-            &cursor,
         )
         .unwrap()
         .expect("event present");
@@ -4330,11 +6437,9 @@ mod watch_tests {
 
     #[test]
     fn ignores_unknown_event_type() {
-        let cursor = WatchDirectoryCursor(Vec::new());
         let evt = convert_notification_event(
             &Url::parse("omni://server/folder/").unwrap(),
             make_event("omni.other.event", "omni://server/folder/x"),
-            &cursor,
         )
         .unwrap();
         assert!(evt.is_none());
@@ -4342,7 +6447,6 @@ mod watch_tests {
 
     #[test]
     fn errors_on_event_without_resource_address() {
-        let cursor = WatchDirectoryCursor(Vec::new());
         let event = notif::Event {
             event_type: "omni.storage.created".into(),
             principal_identity: String::new(),
@@ -4351,21 +6455,2191 @@ mod watch_tests {
             message: None,
         };
         let err =
-            convert_notification_event(&Url::parse("omni://server/").unwrap(), event, &cursor)
-                .unwrap_err();
+            convert_notification_event(&Url::parse("omni://server/").unwrap(), event).unwrap_err();
         assert_eq!(err.code(), ErrorCode::Internal);
     }
 
     #[test]
     fn errors_on_event_outside_watched_prefix() {
-        let cursor = WatchDirectoryCursor(Vec::new());
         let err = convert_notification_event(
             &Url::parse("omni://server/folder/").unwrap(),
             make_event("omni.storage.created", "omni://server/other/file.usd"),
-            &cursor,
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Internal);
+    }
+
+    #[derive(Clone, Default)]
+    struct ReconnectProbe {
+        requests: Arc<Mutex<Vec<Option<String>>>>,
+        bearers: Arc<Mutex<Vec<Option<String>>>>,
+        /// One answer per subscription, in order; empty keeps the probe's
+        /// token-then-event default.
+        script: Arc<Vec<ProbeAnswer>>,
+    }
+
+    #[derive(Clone)]
+    enum ProbeAnswer {
+        Refuse(tonic::Status),
+        /// Answer nothing for the duration, then refuse with the status.
+        RefuseAfter(std::time::Duration, tonic::Status),
+        Serve {
+            frames: Vec<notif::ConsumeNonDurableEventsResponse>,
+            end: ProbeEnd,
+        },
+    }
+
+    #[derive(Clone)]
+    enum ProbeEnd {
+        Fail(tonic::Status),
+        /// Send nothing more for `after`, then fail with the status.
+        FailAfter(std::time::Duration, tonic::Status),
+        Hold,
+        /// Send nothing more until the stream is dropped, which sets the flag.
+        HoldUntilDropped(Arc<std::sync::atomic::AtomicBool>),
+        /// Keep sending one event for `address` until the stream is dropped,
+        /// which sets `closed`.
+        Trickle {
+            address: &'static str,
+            closed: Arc<std::sync::atomic::AtomicBool>,
+        },
+    }
+
+    impl ReconnectProbe {
+        fn scripted(script: Vec<ProbeAnswer>) -> Self {
+            Self {
+                script: Arc::new(script),
+                ..Self::default()
+            }
+        }
+
+        fn answer(&self, index: usize) -> std::result::Result<NotificationStream, tonic::Status> {
+            use futures::StreamExt as _;
+
+            struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for SetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
+            let (frames, end) = match self.script.get(index).cloned() {
+                None => {
+                    return Err(tonic::Status::permission_denied("probe script exhausted"));
+                }
+                Some(ProbeAnswer::Refuse(status) | ProbeAnswer::RefuseAfter(_, status)) => {
+                    return Err(status);
+                }
+                Some(ProbeAnswer::Serve { frames, end }) => (frames, end),
+            };
+            let frames = futures::stream::iter(frames.into_iter().map(Ok));
+            Ok(match end {
+                ProbeEnd::Fail(status) => {
+                    Box::pin(frames.chain(futures::stream::once(async move { Err(status) })))
+                }
+                ProbeEnd::FailAfter(after, status) => {
+                    Box::pin(frames.chain(futures::stream::once(async move {
+                        tokio::time::sleep(after).await;
+                        Err(status)
+                    })))
+                }
+                ProbeEnd::Hold => Box::pin(frames.chain(futures::stream::pending())),
+                ProbeEnd::HoldUntilDropped(closed) => Box::pin(frames.chain(
+                    futures::stream::unfold(SetOnDrop(closed), |guard| async move {
+                        let _guard = guard;
+                        futures::future::pending::<
+                            Option<(
+                                std::result::Result<
+                                    notif::ConsumeNonDurableEventsResponse,
+                                    tonic::Status,
+                                >,
+                                SetOnDrop,
+                            )>,
+                        >()
+                        .await
+                    }),
+                )),
+                ProbeEnd::Trickle { address, closed } => Box::pin(frames.chain(
+                    futures::stream::unfold(SetOnDrop(closed), move |guard| async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Some((Ok(event_frame(address)), guard))
+                    }),
+                )),
+            })
+        }
+    }
+
+    fn token_frame(token: &str) -> notif::ConsumeNonDurableEventsResponse {
+        notif::ConsumeNonDurableEventsResponse {
+            events: Vec::new(),
+            reconnect_token: token.into(),
+        }
+    }
+
+    fn event_frame(address: &str) -> notif::ConsumeNonDurableEventsResponse {
+        notif::ConsumeNonDurableEventsResponse {
+            events: vec![make_event("omni.storage.created", address)],
+            reconnect_token: String::new(),
+        }
+    }
+
+    type DurableNotificationStream = Pin<
+        Box<
+            dyn Stream<
+                    Item = std::result::Result<notif::ConsumeDurableEventsResponse, tonic::Status>,
+                > + Send,
+        >,
+    >;
+
+    type NotificationStream = Pin<
+        Box<
+            dyn Stream<
+                    Item = std::result::Result<
+                        notif::ConsumeNonDurableEventsResponse,
+                        tonic::Status,
+                    >,
+                > + Send,
+        >,
+    >;
+
+    #[tonic::async_trait]
+    impl notif::event_consumer_service_server::EventConsumerService for ReconnectProbe {
+        type ConsumeDurableEventsStream = DurableNotificationStream;
+        type ConsumeNonDurableEventsStream = NotificationStream;
+
+        async fn consume_durable_events(
+            &self,
+            _request: tonic::Request<notif::ConsumeDurableEventsRequest>,
+        ) -> std::result::Result<tonic::Response<Self::ConsumeDurableEventsStream>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("durable events are not used"))
+        }
+
+        async fn consume_non_durable_events(
+            &self,
+            request: tonic::Request<tonic::Streaming<notif::ConsumeNonDurableEventsRequest>>,
+        ) -> std::result::Result<tonic::Response<Self::ConsumeNonDurableEventsStream>, tonic::Status>
+        {
+            let bearer = request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            self.bearers.lock().unwrap().push(bearer);
+            let mut requests = request.into_inner();
+            let request = requests
+                .message()
+                .await?
+                .ok_or_else(|| tonic::Status::invalid_argument("missing watch request"))?;
+            let reconnect_token = request.reconnect_token.filter(|token| !token.is_empty());
+            let index = {
+                let mut seen = self.requests.lock().unwrap();
+                seen.push(reconnect_token);
+                seen.len() - 1
+            };
+            if !self.script.is_empty() {
+                let delay = match self.script.get(index) {
+                    Some(ProbeAnswer::RefuseAfter(after, _)) => Some(*after),
+                    _ => None,
+                };
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                return self.answer(index).map(tonic::Response::new);
+            }
+            let response = if index == 0 {
+                notif::ConsumeNonDurableEventsResponse {
+                    events: Vec::new(),
+                    reconnect_token: "service-owned-token".into(),
+                }
+            } else {
+                notif::ConsumeNonDurableEventsResponse {
+                    events: vec![make_event(
+                        "omni.storage.created",
+                        "omni://server/folder/resumed.usd",
+                    )],
+                    reconnect_token: "next-service-owned-token".into(),
+                }
+            };
+
+            Ok(tonic::Response::new(Box::pin(futures::stream::iter([Ok(
+                response,
+            )]))))
+        }
+
+        async fn create_durable_queue(
+            &self,
+            _request: tonic::Request<notif::CreateDurableQueueRequest>,
+        ) -> std::result::Result<tonic::Response<notif::CreateDurableQueueResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("durable queues are not used"))
+        }
+
+        async fn delete_durable_queue(
+            &self,
+            _request: tonic::Request<notif::DeleteDurableQueueRequest>,
+        ) -> std::result::Result<tonic::Response<notif::DeleteDurableQueueResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("durable queues are not used"))
+        }
+
+        async fn update_durable_queue(
+            &self,
+            _request: tonic::Request<notif::UpdateDurableQueueRequest>,
+        ) -> std::result::Result<tonic::Response<notif::UpdateDurableQueueResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("durable queues are not used"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_reconnect_uses_the_backend_owned_token() {
+        let probe = ReconnectProbe::default();
+        let requests = probe.requests.clone();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    notif::event_consumer_service_server::EventConsumerServiceServer::new(probe),
+                )
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
+                .await
+                .ok();
+        });
+        let mut client_io = Some(client);
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+            .unwrap()
+            .connect_with_connector(tower::service_fn(move |_| {
+                let io = client_io.take().expect("connector called once");
+                async move { Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io)) }
+            }))
+            .await
+            .expect("duplex connect");
+        let transport = crate::transport::OmniverseStorageTransport::with_channels(
+            channel.clone(),
+            channel,
+            crate::auth::DiscoveryState::new("watch-test"),
+        );
+        let mut capabilities = Capabilities::empty();
+        capabilities.supports_watch_directory = true;
+        let backend = OmniverseStorageBackend::new("http://duplex".into(), capabilities, transport);
+        let stream = backend
+            .watch_directory(
+                ResolvedTarget {
+                    backend_id: ovstorage_plugin::BackendId("watch-test".into()),
+                    resolved_address: Url::parse("omni://server/folder/").unwrap(),
+                },
+                WatchDirectoryOptions::default(),
+                None,
+            )
+            .await
+            .expect("watch should open");
+
+        let event = tokio::task::spawn_blocking(move || stream.into_iter().next())
+            .await
+            .expect("watch pull task");
+        assert!(matches!(event, Some(Ok(BackendChangeEvent::Object { .. }))));
+        let seen = requests.lock().unwrap().clone();
+        assert!(
+            seen.len() >= 2,
+            "bridge should reopen after the clean close"
+        );
+        assert_eq!(
+            seen[0], None,
+            "a new caller subscription must not supply a reconnect token"
+        );
+        assert_eq!(
+            seen[1].as_deref(),
+            Some("service-owned-token"),
+            "the bridge must keep the service reconnect token private and use it after a clean close"
+        );
+        server_task.abort();
+    }
+
+    /// The service's text for its own consumer cancel, as observed on RC.
+    const RC_BROKER_CANCEL: &str =
+        "The broker cancelled this stream's consumer. Reconnect to resume consuming.";
+    const TEST_BEARER: &str = "watch-bridge-test-bearer";
+    const PREFIX_SECRET: &str = "watch-prefix-secret";
+
+    fn broker_cancel() -> tonic::Status {
+        tonic::Status::internal(RC_BROKER_CANCEL)
+    }
+
+    /// Every event the process emits from the first call on. The bridge logs
+    /// from its own thread, so only a process-wide capture sees it;
+    /// concurrently running tests share it and filter by their prefix.
+    fn captured_events() -> &'static ovstorage_test_log::ProcessLogs {
+        static EVENTS: OnceLock<ovstorage_test_log::ProcessLogs> = OnceLock::new();
+        EVENTS.get_or_init(ovstorage_test_log::ProcessLogs::start)
+    }
+
+    fn watch_end_warnings(prefix: &str) -> Vec<String> {
+        let redacted = RedactedUrl(&Url::parse(prefix).unwrap()).to_string();
+        captured_events()
+            .lines()
+            .iter()
+            .filter(|line| {
+                line.starts_with("WARN ovstorage::services_client ")
+                    && line.contains(&format!("prefix={redacted}"))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Open a watch on `prefix` against `probe` over an in-memory channel that
+    /// carries `TEST_BEARER`.
+    async fn watch_with_probe(
+        probe: ReconnectProbe,
+        prefix: &str,
+    ) -> (WatchSubscription, tokio::task::JoinHandle<()>) {
+        let (stream, server_task, _) = watch_with_probe_on_transport(probe, prefix).await;
+        (stream, server_task)
+    }
+
+    /// [`watch_with_probe`], also returning the transport the watch runs on.
+    async fn watch_with_probe_on_transport(
+        probe: ReconnectProbe,
+        prefix: &str,
+    ) -> (
+        WatchSubscription,
+        tokio::task::JoinHandle<()>,
+        crate::transport::OmniverseStorageTransport,
+    ) {
+        let (backend, server_task, transport) = probe_backend(probe).await;
+        let stream = open_probe_watch(&backend, prefix).await;
+        (stream, server_task, transport)
+    }
+
+    /// A backend whose event-consumer service is `probe`, with the transport it
+    /// runs on.
+    async fn probe_backend(
+        probe: ReconnectProbe,
+    ) -> (
+        OmniverseStorageBackend,
+        tokio::task::JoinHandle<()>,
+        crate::transport::OmniverseStorageTransport,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    notif::event_consumer_service_server::EventConsumerServiceServer::new(probe),
+                )
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
+                .await
+                .ok();
+        });
+        let mut client_io = Some(client);
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+            .unwrap()
+            .connect_with_connector(tower::service_fn(move |_| {
+                let io = client_io.take().expect("connector called once");
+                async move { Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io)) }
+            }))
+            .await
+            .expect("duplex connect");
+        let state = crate::auth::DiscoveryState::new("watch-test");
+        state.install_tokens(TEST_BEARER.into(), None, None).await;
+        let transport = crate::transport::OmniverseStorageTransport::with_channels(
+            channel.clone(),
+            channel,
+            state,
+        );
+        let mut capabilities = Capabilities::empty();
+        capabilities.supports_watch_directory = true;
+        let backend =
+            OmniverseStorageBackend::new("http://duplex".into(), capabilities, transport.clone());
+        (backend, server_task, transport)
+    }
+
+    async fn open_probe_watch(
+        backend: &OmniverseStorageBackend,
+        prefix: &str,
+    ) -> WatchSubscription {
+        try_open_probe_watch(backend, prefix)
+            .await
+            .expect("watch should open")
+    }
+
+    async fn try_open_probe_watch(
+        backend: &OmniverseStorageBackend,
+        prefix: &str,
+    ) -> Result<WatchSubscription> {
+        backend
+            .watch_directory(
+                ResolvedTarget {
+                    backend_id: ovstorage_plugin::BackendId("watch-test".into()),
+                    resolved_address: Url::parse(prefix).unwrap(),
+                },
+                WatchDirectoryOptions::default(),
+                None,
+            )
+            .await
+    }
+
+    /// The first `count` items, read on a blocking worker.
+    async fn take_items(
+        mut stream: WatchSubscription,
+        count: usize,
+    ) -> (WatchSubscription, Vec<Result<BackendChangeEvent>>) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                let items = stream.by_ref().take(count).collect();
+                (stream, items)
+            }),
+        )
+        .await
+        .expect("watch delivers within ten seconds")
+        .expect("watch reader completes")
+    }
+
+    /// Every item up to the end of the stream. The stream ends only once the
+    /// bridge has returned, so any log line it emits is already captured.
+    async fn drain(stream: WatchSubscription) -> Vec<Result<BackendChangeEvent>> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || stream.collect()),
+        )
+        .await
+        .expect("watch ends within twenty seconds")
+        .expect("watch reader completes")
+    }
+
+    fn assert_created(item: &Result<BackendChangeEvent>, expected: &str) {
+        match item {
+            Ok(BackendChangeEvent::Object { address, kind, .. }) => {
+                assert_eq!(address.as_str(), expected);
+                assert!(matches!(kind, ChangeKind::Created));
+            }
+            other => panic!("expected a created object, got {other:?}"),
+        }
+    }
+
+    fn assert_ends_with(items: &[Result<BackendChangeEvent>], code: ErrorCode) {
+        let (last, earlier) = items.split_last().expect("the watch yields its end");
+        match last {
+            Err(error) => assert_eq!(error.code(), code, "unexpected end: {error:?}"),
+            Ok(event) => panic!("expected the watch to end with {code:?}, got {event:?}"),
+        }
+        assert!(
+            earlier.iter().all(Result::is_ok),
+            "an Err must be the stream's last item: {items:?}"
+        );
+    }
+
+    #[test]
+    fn broker_cancel_matcher_is_narrow() {
+        let mapped = map_status(broker_cancel());
+        assert!(
+            mapped
+                .message()
+                .starts_with("omniverse-storage-service: The broker cancelled")
+        );
+        assert!(watch_loss_is_broker_cancel(&mapped));
+        assert!(watch_loss_is_broker_cancel(&map_status(
+            tonic::Status::internal(format!("consumer stream ended: {RC_BROKER_CANCEL}"))
+        )));
+        for other in ["something else", "", "Reconnect to resume consuming."] {
+            assert!(
+                !watch_loss_is_broker_cancel(&map_status(tonic::Status::internal(other))),
+                "{other:?} must not match"
+            );
+        }
+        for &code in ErrorCode::KNOWN {
+            if code == ErrorCode::Internal {
+                continue;
+            }
+            let error = Error::new(
+                code,
+                format!("omniverse-storage-service: {RC_BROKER_CANCEL}"),
+            );
+            assert!(
+                !watch_loss_is_broker_cancel(&error),
+                "the phrase under {code:?} must not match"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broker_cancel_resubscribes_with_reconnect_token() {
+        let prefix = "omni://server/broker-cancel/";
+        let resumed = "omni://server/broker-cancel/resumed.usd";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("cancel-token")],
+                end: ProbeEnd::Fail(broker_cancel()),
+            },
+            ProbeAnswer::Serve {
+                frames: vec![event_frame(resumed)],
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let (stream, server_task) = watch_with_probe(probe, prefix).await;
+
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], resumed);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, Some("cancel-token".to_owned())],
+            "the cancel must be resubscribed with the token the stream issued"
+        );
+        drop(stream);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_moves_on_any_bearer_install() {
+        let events = captured_events();
+        let prefix = "omni://server/any-install/";
+        let first = "omni://server/any-install/first.usd";
+        let resumed = "omni://server/any-install/resumed.usd";
+        let refreshed = "watch-bridge-refreshed-bearer";
+        let first_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("install-token"), event_frame(first)],
+                end: ProbeEnd::HoldUntilDropped(first_closed.clone()),
+            },
+            ProbeAnswer::Serve {
+                frames: vec![event_frame(resumed)],
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (stream, server_task, transport) = watch_with_probe_on_transport(probe, prefix).await;
+
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], first);
+        // A bearer the plugin installs itself, as a background refresh does.
+        transport
+            .auth_state()
+            .install_tokens(refreshed.into(), None, None)
+            .await;
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], resumed);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, Some("install-token".to_owned())],
+            "the replacement resumes after the token the first stream issued"
+        );
+        assert_eq!(
+            *bearers.lock().unwrap(),
+            vec![
+                Some(format!("Bearer {TEST_BEARER}")),
+                Some(format!("Bearer {refreshed}")),
+            ]
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !first_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first stream is dropped once the replacement is open");
+        drop(stream);
+        server_task.abort();
+        for line in events.lines() {
+            assert!(
+                !line.contains(TEST_BEARER) && !line.contains(refreshed),
+                "bearer leaked: {line}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identity_change_moves_without_the_old_reconnect_token() {
+        let events = captured_events();
+        let prefix = "omni://server/identity-change/";
+        let first = "omni://server/identity-change/first.usd";
+        let fresh = "omni://server/identity-change/fresh.usd";
+        let other = "watch-bridge-other-principal-bearer";
+        let first_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("first-principal-token"), event_frame(first)],
+                end: ProbeEnd::HoldUntilDropped(first_closed.clone()),
+            },
+            ProbeAnswer::Serve {
+                frames: vec![event_frame(fresh)],
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (stream, server_task, transport) = watch_with_probe_on_transport(probe, prefix).await;
+
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], first);
+        // An interactive sign-in installs another principal's bearer.
+        transport
+            .auth_state()
+            .replace_tokens(other.into(), None, None)
+            .await;
+        let (stream, items) = take_items(stream, 2).await;
+        assert!(
+            matches!(items[0], Ok(BackendChangeEvent::Lapsed { since: None })),
+            "a fresh subscription for the new principal is a gap, got {:?}",
+            items[0]
+        );
+        assert_created(&items[1], fresh);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, None],
+            "the first principal's token must not ride the second principal's bearer"
+        );
+        assert_eq!(
+            *bearers.lock().unwrap(),
+            vec![
+                Some(format!("Bearer {TEST_BEARER}")),
+                Some(format!("Bearer {other}")),
+            ]
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !first_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first principal's stream is dropped once the replacement is open");
+        drop(stream);
+        server_task.abort();
+        for line in events.lines() {
+            assert!(
+                !line.contains(TEST_BEARER) && !line.contains(other),
+                "bearer leaked: {line}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_open_sends_the_bearer_it_checked_not_the_live_one() {
+        let prefix = "omni://server/pinned-bearer/";
+        let captured = "watch-bridge-captured-bearer";
+        let live = "watch-bridge-live-other-principal-bearer";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (stream, server_task, transport) = watch_with_probe_on_transport(probe, prefix).await;
+        // Another principal's bearer lands after the caller captured its own:
+        // the open must still carry the captured one with the checked token.
+        transport
+            .auth_state()
+            .replace_tokens(live.into(), None, None)
+            .await;
+        let opened = open_watch_stream(
+            &transport,
+            build_watch_filter_groups(prefix),
+            Some("checked-token".into()),
+            Some(captured),
+        )
+        .await
+        .expect("the pinned open succeeds");
+        assert_eq!(
+            bearers.lock().unwrap()[1],
+            Some(format!("Bearer {captured}"))
+        );
+        assert_eq!(
+            requests.lock().unwrap()[1].as_deref(),
+            Some("checked-token")
+        );
+        drop(opened);
+        drop(stream);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broker_cancel_with_refused_token_lapses_and_continues() {
+        let prefix = "omni://server/broker-cancel-refused/";
+        let fresh = "omni://server/broker-cancel-refused/fresh.usd";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("refused-token")],
+                end: ProbeEnd::Fail(broker_cancel()),
+            },
+            ProbeAnswer::Refuse(tonic::Status::invalid_argument("reconnect token expired")),
+            ProbeAnswer::Serve {
+                frames: vec![event_frame(fresh)],
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let (stream, server_task) = watch_with_probe(probe, prefix).await;
+
+        let (stream, items) = take_items(stream, 2).await;
+        assert!(
+            matches!(items[0], Ok(BackendChangeEvent::Lapsed { since: None })),
+            "a refused token must yield one Lapsed first, got {:?}",
+            items[0]
+        );
+        assert_created(&items[1], fresh);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, Some("refused-token".to_owned()), None]
+        );
+        drop(stream);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_broker_cancels_end_after_reconnect_attempts() {
+        let prefix = "omni://server/broker-cancel-repeated/";
+        let mut script = vec![ProbeAnswer::Serve {
+            frames: vec![token_frame("repeated-token")],
+            end: ProbeEnd::Fail(broker_cancel()),
+        }];
+        for _ in 0..WATCH_RECONNECT_ATTEMPTS {
+            script.push(ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Fail(broker_cancel()),
+            });
+        }
+        let probe = ReconnectProbe::scripted(script);
+        let requests = probe.requests.clone();
+        let (stream, server_task) = watch_with_probe(probe, prefix).await;
+
+        let items = drain(stream).await;
+        assert_ends_with(&items, ErrorCode::Internal);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            WATCH_RECONNECT_ATTEMPTS as usize + 1
+        );
+        server_task.abort();
+    }
+
+    /// The next item of a pushed watch stream, bounded so a missing event
+    /// fails the test rather than hanging it.
+    async fn next_pushed(
+        stream: &mut (impl Stream<Item = Result<BackendChangeEvent>> + Unpin),
+    ) -> Option<Result<BackendChangeEvent>> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("watch delivers within ten seconds")
+    }
+
+    fn trickle(address: &'static str) -> (ProbeAnswer, Arc<std::sync::atomic::AtomicBool>) {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answer = ProbeAnswer::Serve {
+            frames: Vec::new(),
+            end: ProbeEnd::Trickle {
+                address,
+                closed: closed.clone(),
+            },
+        };
+        (answer, closed)
+    }
+
+    async fn until_closed(closed: &std::sync::atomic::AtomicBool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !closed.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server stream closes within ten seconds");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watches_of_one_folder_share_one_server_stream() {
+        let prefix = "omni://server/shared/";
+        let (answer, closed) = trickle("omni://server/shared/a.usd");
+        let probe = ReconnectProbe::scripted(vec![answer]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let mut watches = Vec::new();
+        for _ in 0..3 {
+            watches.push(
+                open_probe_watch(&backend, prefix)
+                    .await
+                    .into_stream()
+                    .boxed(),
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1, "one server stream");
+        for watch in &mut watches {
+            assert_created(
+                &next_pushed(watch)
+                    .await
+                    .expect("each watch hears the folder"),
+                "omni://server/shared/a.usd",
+            );
+        }
+
+        // The stream stays open while any watch does, and closes with the last.
+        let last = watches.pop().unwrap();
+        drop(watches);
+        let mut last = last;
+        // Past what was queued before the others dropped: the next event left
+        // the server after they did.
+        while let Some(Some(_)) = last.next().now_or_never() {}
+        assert_created(
+            &next_pushed(&mut last)
+                .await
+                .expect("the remaining watch still hears the folder"),
+            "omni://server/shared/a.usd",
+        );
+        drop(last);
+        until_closed(&closed).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_watches_of_one_folder_open_one_stream() {
+        let prefix = "omni://server/concurrent/";
+        let (answer, _closed) = trickle("omni://server/concurrent/a.usd");
+        let probe = ReconnectProbe::scripted(vec![answer]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let watches =
+            futures::future::join_all((0..4).map(|_| open_probe_watch(&backend, prefix))).await;
+        assert_eq!(requests.lock().unwrap().len(), 1, "one server stream");
+        for watch in watches {
+            let mut watch = watch.into_stream().boxed();
+            assert!(matches!(next_pushed(&mut watch).await, Some(Ok(_))));
+        }
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watches_of_different_folders_open_their_own_streams() {
+        let (first, _a) = trickle("omni://server/a/x.usd");
+        let (second, _b) = trickle("omni://server/b/x.usd");
+        let probe = ReconnectProbe::scripted(vec![first, second]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let a = open_probe_watch(&backend, "omni://server/a/").await;
+        let b = open_probe_watch(&backend, "omni://server/b/").await;
+        let again = open_probe_watch(&backend, "omni://server/a/").await;
+        assert_eq!(requests.lock().unwrap().len(), 2, "one stream per folder");
+        drop((a, b, again));
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_after_its_folder_watch_ended_opens_a_fresh_stream() {
+        let prefix = "omni://server/ended/";
+        let (answer, _closed) = trickle("omni://server/ended/a.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Fail(tonic::Status::permission_denied("gone")),
+            },
+            answer,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let ended = drain(open_probe_watch(&backend, prefix).await).await;
+        assert_ends_with(&ended, ErrorCode::PermissionDenied);
+        let mut fresh = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        assert_created(
+            &next_pushed(&mut fresh)
+                .await
+                .expect("the fresh watch delivers"),
+            "omni://server/ended/a.usd",
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        server_task.abort();
+    }
+
+    /// On a paused clock, so the second watch attaches before the first
+    /// stream's cancel whatever the machine's load.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_token_lapses_each_subscriber_once_from_one_reopen() {
+        let prefix = "omni://server/refused-shared/";
+        let (fresh, _closed) = trickle("omni://server/refused-shared/a.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("shared-token")],
+                end: ProbeEnd::FailAfter(std::time::Duration::from_millis(300), broker_cancel()),
+            },
+            ProbeAnswer::Refuse(tonic::Status::invalid_argument("stale reconnect token")),
+            fresh,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let mut first = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        let mut second = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        for watch in [&mut first, &mut second] {
+            assert!(
+                matches!(
+                    next_pushed(watch).await,
+                    Some(Ok(BackendChangeEvent::Lapsed { .. }))
+                ),
+                "each subscriber hears the gap"
+            );
+            assert_created(
+                &next_pushed(watch).await.expect("and then the fresh stream"),
+                "omni://server/refused-shared/a.usd",
+            );
+        }
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, Some("shared-token".to_owned()), None],
+            "one re-open for the folder, not one per subscriber"
+        );
+        server_task.abort();
+    }
+
+    /// The service cancels a quiet folder's stream every few tens of seconds
+    /// and sends it no frame. Each resumed stream outlives the reconnect
+    /// budget, so the cancels never add up to the end of the watch.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_folder_outlives_repeated_broker_cancels() {
+        let prefix = "omni://server/quiet/";
+        let quiet = WATCH_RECONNECT_BUDGET + std::time::Duration::from_secs(1);
+        let mut script = vec![ProbeAnswer::Serve {
+            frames: vec![token_frame("quiet-token")],
+            end: ProbeEnd::FailAfter(quiet, broker_cancel()),
+        }];
+        for _ in 0..WATCH_RECONNECT_ATTEMPTS * 2 {
+            script.push(ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::FailAfter(quiet, broker_cancel()),
+            });
+        }
+        let (live, _closed) = trickle("omni://server/quiet/a.usd");
+        script.push(live);
+        let probe = ReconnectProbe::scripted(script);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let mut watch = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(3600), watch.next())
+            .await
+            .expect("the watch delivers");
+        assert_created(
+            &item.expect("the watch is still open"),
+            "omni://server/quiet/a.usd",
+        );
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), WATCH_RECONNECT_ATTEMPTS as usize * 2 + 2);
+        assert!(
+            seen[1..]
+                .iter()
+                .all(|token| token.as_deref() == Some("quiet-token")),
+            "every reconnect resumes: {seen:?}"
+        );
+        server_task.abort();
+    }
+
+    /// A folder's stream was authorized for the principal that opened it. A
+    /// watch under another principal opens its own stream, so the service
+    /// decides for that principal, even while the first stream stays live on
+    /// the earlier bearer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_under_another_principal_is_authorized_by_its_own_open() {
+        let prefix = "omni://server/principal/";
+        let other = "watch-bridge-other-principal-bearer";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Refuse(tonic::Status::permission_denied(
+                "not this principal's folder",
+            )),
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let first = open_probe_watch(&backend, prefix).await;
+        // An interactive sign-in installs another principal's bearer.
+        transport
+            .auth_state()
+            .replace_tokens(other.into(), None, None)
+            .await;
+        let error = try_open_probe_watch(&backend, prefix)
+            .await
+            .err()
+            .expect("the service refuses the second principal");
+        assert_eq!(error.code(), ErrorCode::PermissionDenied, "{error:?}");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            *bearers.lock().unwrap(),
+            vec![
+                Some(format!("Bearer {TEST_BEARER}")),
+                Some(format!("Bearer {other}")),
+            ]
+        );
+        drop(first);
+        server_task.abort();
+    }
+
+    /// Install `bearer` the way a credential bundle the host supplies is
+    /// installed: merged into the current identity, with no grant run.
+    fn install_supplied_bearer(
+        transport: &crate::transport::OmniverseStorageTransport,
+        bearer: &str,
+    ) {
+        let state = transport.auth_state();
+        state
+            .install_tokens_with_guarded_commit_if_identity_unchanged(
+                bearer.into(),
+                None,
+                None,
+                None,
+                state.identity_generation(),
+                None,
+                false,
+                crate::auth::BearerSource::Supplied,
+                || {},
+                |publish| publish(),
+            )
+            .unwrap()
+            .expect("the merge commits");
+    }
+
+    /// A bearer the host supplies names whoever it was issued to, so a watch
+    /// under it opens its own stream, and the service decides, even though no
+    /// principal-replacing write came between the two bearers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_under_a_supplied_bearer_is_authorized_by_its_own_open() {
+        let prefix = "omni://server/supplied/";
+        let other = "watch-bridge-supplied-bearer";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Refuse(tonic::Status::permission_denied("not this bearer's folder")),
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let first = open_probe_watch(&backend, prefix).await;
+        let principal = transport.auth_state().bearer_with_principal().1;
+        install_supplied_bearer(&transport, other);
+        assert_eq!(
+            transport.auth_state().bearer_with_principal().1,
+            principal,
+            "a merged bundle leaves the principal epoch where it was"
+        );
+        let error = try_open_probe_watch(&backend, prefix)
+            .await
+            .err()
+            .expect("the service refuses the supplied bearer");
+        assert_eq!(error.code(), ErrorCode::PermissionDenied, "{error:?}");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            *bearers.lock().unwrap(),
+            vec![
+                Some(format!("Bearer {TEST_BEARER}")),
+                Some(format!("Bearer {other}")),
+            ]
+        );
+        drop(first);
+        server_task.abort();
+    }
+
+    /// A bridge that resumes its subscription on a supplied bearer keeps that
+    /// stream for the watches it already has. The service did not open it for
+    /// the new bearer, so a new watch under that bearer opens its own stream,
+    /// which the service authorizes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_resumed_onto_a_supplied_bearer_is_not_shared() {
+        let prefix = "omni://server/moved/";
+        let first = "omni://server/moved/first.usd";
+        let resumed = "omni://server/moved/resumed.usd";
+        let other = "watch-bridge-moved-bearer";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("move-token"), event_frame(first)],
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Serve {
+                frames: vec![event_frame(resumed)],
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let stream = open_probe_watch(&backend, prefix).await;
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], first);
+        install_supplied_bearer(&transport, other);
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], resumed);
+
+        let own = open_probe_watch(&backend, prefix).await;
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, Some("move-token".to_string()), None],
+            "the new watch opens a fresh stream of its own"
+        );
+        assert_eq!(
+            bearers.lock().unwrap().last().cloned().flatten(),
+            Some(format!("Bearer {other}"))
+        );
+        drop((stream, own));
+        server_task.abort();
+    }
+
+    /// A folder whose bearer changed identity and that has no subscription to
+    /// resume joins the folder's stream for the new identity rather than
+    /// opening a second one, and its watches hear a `Lapsed` first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_that_cannot_resume_joins_the_new_identitys_stream() {
+        let prefix = "omni://server/join/";
+        let shared = "omni://server/join/shared.usd";
+        let (answer, _closed) = trickle(shared);
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::FailAfter(
+                    std::time::Duration::from_millis(300),
+                    tonic::Status::unavailable("the quiet stream drops"),
+                ),
+            },
+            answer,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        // A quiet watch holds no reconnect token, so it stays on its bearer.
+        let quiet = open_probe_watch(&backend, prefix).await;
+        install_supplied_bearer(&transport, "watch-bridge-joined-bearer");
+        let newer = open_probe_watch(&backend, prefix).await;
+        let (newer, items) = take_items(newer, 1).await;
+        assert_created(&items[0], shared);
+
+        let (quiet, items) = take_items(quiet, 2).await;
+        assert!(
+            matches!(items[0], Ok(BackendChangeEvent::Lapsed { since: None })),
+            "joining another stream is a gap, got {:?}",
+            items[0]
+        );
+        assert_created(&items[1], shared);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "the quiet folder joined the newer stream instead of opening its own"
+        );
+        drop((quiet, newer));
+        server_task.abort();
+    }
+
+    /// An open whose every waiter leaves is cancelled, even while the service
+    /// withholds its answer, so a later watch sends a fresh request rather than
+    /// joining a stalled one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_every_waiter_abandoned_is_cancelled_and_not_reused() {
+        let prefix = "omni://server/abandoned/";
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::RefuseAfter(
+                std::time::Duration::from_secs(60),
+                tonic::Status::unavailable("never answers in time"),
+            ),
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let cancel = CancellationToken::new();
+        let cancelled = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                cancel.cancel();
+            })
+        };
+        let error = backend
+            .watch_directory(
+                ResolvedTarget {
+                    backend_id: ovstorage_plugin::BackendId("watch-test".into()),
+                    resolved_address: Url::parse(prefix).unwrap(),
+                },
+                WatchDirectoryOptions::default(),
+                Some(cancel),
+            )
+            .await
+            .err()
+            .expect("the caller cancelled");
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error:?}");
+        cancelled.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !lock_hub(&backend.watch_hub.state).folders.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the abandoned open is cancelled and clears its slot");
+
+        let fresh = try_open_probe_watch(&backend, prefix).await;
+        assert!(fresh.is_ok(), "{:?}", fresh.err());
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "a fresh open, not a resumed one"
+        );
+        drop(fresh);
+        server_task.abort();
+    }
+
+    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// An open factory that makes `open` once.
+    fn open_once<F>(open: F) -> impl FnMut() -> F {
+        let mut open = Some(open);
+        move || open.take().expect("the hub makes this open once")
+    }
+
+    /// An open that never finishes. It sets `armed` once it has started, so a
+    /// test can wait until dropping it will set `dropped`.
+    async fn stalled_open(
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<FolderStream> {
+        let _dropped = SetOnDrop(dropped);
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        futures::future::pending::<Result<FolderStream>>().await
+    }
+
+    async fn until_set(flag: &std::sync::atomic::AtomicBool) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("set within five seconds");
+    }
+
+    async fn until_opening(state: &std::sync::Mutex<HubState>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock_hub(state)
+                .folders
+                .values()
+                .all(|slot| slot.opening.is_none())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an open starts within five seconds");
+    }
+
+    /// Until the folder's open in flight has `count` waiters.
+    async fn until_waiters(state: &std::sync::Mutex<HubState>, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !lock_hub(state).folders.values().any(|slot| {
+                slot.opening
+                    .as_ref()
+                    .is_some_and(|opening| opening.waiters == count)
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the waiters join within five seconds");
+    }
+
+    /// Dropping the hub cancels an open in flight: its request is dropped and
+    /// its waiter is told the watch was cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_hub_cancels_an_open_in_flight() {
+        let hub = WatchHub::default();
+        let state = Arc::clone(&hub.state);
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            let open = open_once(stalled_open(dropped.clone(), armed.clone()));
+            async move {
+                hub_watch(
+                    &state,
+                    "omni://server/hub/".into(),
+                    BearerIdentity::default(),
+                    open,
+                )
+                .await
+                .map(drop)
+            }
+        });
+        until_set(&armed).await;
+        drop(hub);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter is released")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error:?}");
+        until_set(&dropped).await;
+        assert!(lock_hub(&state).folders.is_empty());
+    }
+
+    /// The last waiter to leave an unfinished open cancels it and frees the
+    /// slot; one waiter leaving while another remains does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_waiter_to_leave_cancels_the_open() {
+        let hub = WatchHub::default();
+        let state = Arc::clone(&hub.state);
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawn_waiter = |open| {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                hub_watch(
+                    &state,
+                    "omni://server/hub/".into(),
+                    BearerIdentity::default(),
+                    open,
+                )
+                .await
+                .map(drop)
+            })
+        };
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first = spawn_waiter(open_once(stalled_open(dropped.clone(), armed.clone())));
+        until_opening(&state).await;
+        let second = spawn_waiter(open_once(stalled_open(Arc::default(), Arc::default())));
+        until_waiters(&state, 2).await;
+        until_set(&armed).await;
+        first.abort();
+        let _ = first.await;
+        until_waiters(&state, 1).await;
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "a waiter remains, so the open goes on"
+        );
+        second.abort();
+        let _ = second.await;
+        until_set(&dropped).await;
+        assert!(lock_hub(&state).folders.is_empty());
+    }
+
+    /// An open whose runtime shuts down frees its slot, and a watch waiting on
+    /// it from another runtime is told the watch was cancelled rather than
+    /// inheriting a folder no runtime drives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_whose_runtime_shuts_down_frees_its_slot() {
+        let hub = WatchHub::default();
+        let state = Arc::clone(&hub.state);
+        let opener = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        opener.spawn({
+            let state = Arc::clone(&state);
+            let open = open_once(stalled_open(dropped.clone(), armed.clone()));
+            async move {
+                let _ = hub_watch(
+                    &state,
+                    "omni://server/hub/".into(),
+                    BearerIdentity::default(),
+                    open,
+                )
+                .await;
+            }
+        });
+        until_opening(&state).await;
+        let waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            let open = open_once(stalled_open(Arc::default(), Arc::default()));
+            async move {
+                hub_watch(
+                    &state,
+                    "omni://server/hub/".into(),
+                    BearerIdentity::default(),
+                    open,
+                )
+                .await
+                .map(drop)
+            }
+        });
+        until_waiters(&state, 2).await;
+        until_set(&armed).await;
+        opener.shutdown_background();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter is released")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error:?}");
+        until_set(&dropped).await;
+        assert!(lock_hub(&state).folders.is_empty());
+        drop(hub);
+    }
+
+    /// An open started from a runtime that is already shutting down returns
+    /// `Cancelled` and leaves the hub usable: the runtime drops the refused
+    /// task on the spawning thread, which must not hold the hub's lock then.
+    #[test]
+    fn an_open_from_a_shut_down_runtime_leaves_the_hub_usable() {
+        // The hub's state alone: a `WatchHub` would lock it again when the
+        // test unwinds, and a deadlock would hang the test instead of failing
+        // it.
+        let state = Arc::new(std::sync::Mutex::new(HubState::default()));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let state = Arc::clone(&state);
+            move || {
+                let _entered = handle.enter();
+                let opened = futures::executor::block_on(hub_watch(
+                    &state,
+                    "omni://server/hub/".into(),
+                    BearerIdentity::default(),
+                    open_once(stalled_open(Arc::default(), Arc::default())),
+                ));
+                let _ = done.send(opened.map(drop));
+            }
+        });
+        let error = outcome
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open returns rather than deadlocking the hub")
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error:?}");
+        let hub_state = state.try_lock().expect("no thread holds the hub's lock");
+        assert!(hub_state.folders.is_empty());
+    }
+
+    /// Install `bearer` as a grant from a credential of `origin` would, such
+    /// as a refresh token kept from the bundle that first brought that origin.
+    fn install_minted_bearer(
+        transport: &crate::transport::OmniverseStorageTransport,
+        bearer: &str,
+        origin: u64,
+    ) {
+        let state = transport.auth_state();
+        assert!(
+            state.install_minted_tokens_with_commit_if_identity_unchanged(
+                bearer.into(),
+                None,
+                None,
+                None,
+                state.identity_generation(),
+                origin,
+                || {},
+            )
+        );
+    }
+
+    /// Until the hub holds exactly one slot, for `prefix` under `identity`.
+    async fn until_only_slot(
+        backend: &OmniverseStorageBackend,
+        prefix: &str,
+        identity: BearerIdentity,
+    ) {
+        let key = (prefix.to_owned(), identity);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                {
+                    let hub = lock_hub(&backend.watch_hub.state);
+                    if hub.folders.len() == 1 && hub.folders.contains_key(&key) {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the folder's only slot is the current identity's");
+    }
+
+    async fn until_hub_empty(backend: &OmniverseStorageBackend) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !lock_hub(&backend.watch_hub.state).folders.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the hub empties after the last watch drops");
+    }
+
+    /// A watch that shared a folder's open but resumes only after the folder
+    /// has moved its watches to another identity's stream and retired looks
+    /// its slot up again and opens a fresh stream, rather than ending at once
+    /// with no error or joining a stream its bearer did not open.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_that_resumes_after_its_folder_retired_opens_afresh() {
+        let prefix = "omni://server/retired-open/";
+        let (moved, _moved_closed) = trickle("omni://server/retired-open/moved.usd");
+        let (fresh, _fresh_closed) = trickle("omni://server/retired-open/fresh.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::FailAfter(std::time::Duration::from_millis(300), broker_cancel()),
+            },
+            moved,
+            fresh,
+        ]);
+        let requests = probe.requests.clone();
+        let bearers = probe.bearers.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let first = try_open_probe_watch(&backend, prefix);
+        let late = try_open_probe_watch(&backend, prefix);
+        tokio::pin!(first, late);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(
+            futures::poll!(&mut late).is_pending(),
+            "both share one open"
+        );
+        let mut first = first
+            .await
+            .expect("the first watch opens")
+            .into_stream()
+            .boxed();
+        install_supplied_bearer(&transport, "retired-open-other");
+        let moved_to = transport.auth_state().bearer_with_identity().1;
+        // The folder moves its watch to the new identity's stream and retires.
+        assert!(matches!(
+            next_pushed(&mut first).await,
+            Some(Ok(BackendChangeEvent::Lapsed { since: None }))
+        ));
+        assert_created(
+            &next_pushed(&mut first)
+                .await
+                .expect("the moved watch delivers"),
+            "omni://server/retired-open/moved.usd",
+        );
+        assert!(
+            lock_hub(&backend.watch_hub.state)
+                .folders
+                .contains_key(&(prefix.to_owned(), moved_to))
+        );
+
+        let mut late = late
+            .await
+            .expect("the late watch opens")
+            .into_stream()
+            .boxed();
+        assert_created(
+            &next_pushed(&mut late)
+                .await
+                .expect("the late watch delivers"),
+            "omni://server/retired-open/fresh.usd",
+        );
+        assert_eq!(*requests.lock().unwrap(), vec![None, None, None]);
+        assert_eq!(
+            *bearers.lock().unwrap(),
+            vec![
+                Some(format!("Bearer {TEST_BEARER}")),
+                Some("Bearer retired-open-other".to_owned()),
+                Some(format!("Bearer {TEST_BEARER}")),
+            ],
+            "the late watch's fresh stream carries its own bearer"
+        );
+        drop((first, late));
+        until_hub_empty(&backend).await;
+        server_task.abort();
+    }
+
+    /// A watch that outlives its connection's hub and opens a fresh stream for
+    /// another principal resumes that stream with the token it issues: the
+    /// token belongs to the principal its subscription was opened for, not
+    /// to the slot the folder was first registered under.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_past_its_hub_resumes_the_stream_it_opened_for_a_new_principal() {
+        let prefix = "omni://server/hubless/";
+        let cancelled_after = |frames| ProbeAnswer::Serve {
+            frames,
+            end: ProbeEnd::FailAfter(std::time::Duration::from_millis(300), broker_cancel()),
+        };
+        let (live, _closed) = trickle("omni://server/hubless/a.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            cancelled_after(Vec::new()),
+            cancelled_after(vec![token_frame("principal-b-token")]),
+            live,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let mut watch = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        drop(backend);
+        // An interactive sign-in installs another principal's bearer.
+        transport
+            .auth_state()
+            .replace_tokens("hubless-principal-b".into(), None, None)
+            .await;
+        assert!(
+            matches!(
+                next_pushed(&mut watch).await,
+                Some(Ok(BackendChangeEvent::Lapsed { since: None }))
+            ),
+            "the fresh stream for the new principal is one gap"
+        );
+        assert_created(
+            &next_pushed(&mut watch)
+                .await
+                .expect("the resumed stream delivers"),
+            "omni://server/hubless/a.usd",
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![None, None, Some("principal-b-token".to_owned())],
+            "the new principal's stream resumes with its own token"
+        );
+        server_task.abort();
+    }
+
+    /// A quiet folder (no reconnect token) whose bearer changes identity at
+    /// every broker cancel, and comes back to an earlier identity, keeps one
+    /// stream and one slot, under the current identity. Each move hands the
+    /// watch to the new stream directly, so no relay chain or cycle builds up,
+    /// the retired folders leave the hub, and the watch hears one `Lapsed`
+    /// per move and then the live stream's events.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_folder_through_identity_changes_keeps_one_stream_and_slot() {
+        let prefix = "omni://server/rotating/";
+        let cancelled = || ProbeAnswer::Serve {
+            frames: Vec::new(),
+            end: ProbeEnd::FailAfter(std::time::Duration::from_millis(300), broker_cancel()),
+        };
+        let (live, _closed) = trickle("omni://server/rotating/a.usd");
+        let probe = ReconnectProbe::scripted(vec![cancelled(), cancelled(), cancelled(), live]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+        let auth = transport.auth_state().clone();
+
+        let mut watch = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        let x = auth.bearer_with_identity().1;
+        install_supplied_bearer(&transport, "rotating-z");
+        let z = auth.bearer_with_identity().1;
+        until_only_slot(&backend, prefix, z).await;
+        // A refresh token kept from the first bundle brings its identity back.
+        install_minted_bearer(&transport, "rotating-x", x.supplied);
+        assert_eq!(auth.bearer_with_identity().1, x);
+        until_only_slot(&backend, prefix, x).await;
+        install_supplied_bearer(&transport, "rotating-w");
+        let w = auth.bearer_with_identity().1;
+        until_only_slot(&backend, prefix, w).await;
+
+        for _ in 0..3 {
+            assert!(
+                matches!(
+                    next_pushed(&mut watch).await,
+                    Some(Ok(BackendChangeEvent::Lapsed { since: None }))
+                ),
+                "each move is one gap"
+            );
+        }
+        assert_created(
+            &next_pushed(&mut watch)
+                .await
+                .expect("the live stream delivers"),
+            "omni://server/rotating/a.usd",
+        );
+        assert_eq!(*requests.lock().unwrap(), vec![None, None, None, None]);
+        drop(watch);
+        until_hub_empty(&backend).await;
+        server_task.abort();
+    }
+
+    /// A folder resumed onto another identity's bearer, whose bearer then
+    /// returns to the identity it is registered under and whose token is
+    /// refused, opens a fresh stream of its own: one `Lapsed`, then live
+    /// events, never a subscription to itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_back_on_its_registered_identity_reopens_its_own_stream() {
+        let prefix = "omni://server/returning/";
+        let first = "omni://server/returning/first.usd";
+        let resumed = "omni://server/returning/resumed.usd";
+        let (live, _closed) = trickle("omni://server/returning/a.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("token-1"), event_frame(first)],
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("token-2"), event_frame(resumed)],
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Refuse(tonic::Status::invalid_argument("stale reconnect token")),
+            live,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+        let auth = transport.auth_state().clone();
+
+        let mut watch = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        let registered = auth.bearer_with_identity().1;
+        assert_created(&next_pushed(&mut watch).await.expect("open"), first);
+        install_supplied_bearer(&transport, "returning-other");
+        assert_created(&next_pushed(&mut watch).await.expect("resumed"), resumed);
+        install_minted_bearer(&transport, "returning-again", registered.supplied);
+        assert!(
+            matches!(
+                next_pushed(&mut watch).await,
+                Some(Ok(BackendChangeEvent::Lapsed { since: None }))
+            ),
+            "the refused token is one gap"
+        );
+        assert_created(
+            &next_pushed(&mut watch)
+                .await
+                .expect("the fresh stream delivers"),
+            "omni://server/returning/a.usd",
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                None,
+                Some("token-1".to_owned()),
+                Some("token-2".to_owned()),
+                None
+            ]
+        );
+        until_only_slot(&backend, prefix, registered).await;
+        drop(watch);
+        until_hub_empty(&backend).await;
+        server_task.abort();
+    }
+
+    /// A folder resumed onto another identity's bearer that later loses its
+    /// stream and has its token refused joins that identity's shared stream,
+    /// rather than opening a second fresh subscription beside it.
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_folder_that_cannot_resume_again_joins_the_shared_stream() {
+        let prefix = "omni://server/migrated/";
+        let first = "omni://server/migrated/first.usd";
+        let resumed = "omni://server/migrated/resumed.usd";
+        let (shared, _closed) = trickle("omni://server/migrated/shared.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("move-token"), event_frame(first)],
+                end: ProbeEnd::Hold,
+            },
+            ProbeAnswer::Serve {
+                frames: vec![event_frame(resumed)],
+                end: ProbeEnd::FailAfter(std::time::Duration::from_millis(300), broker_cancel()),
+            },
+            shared,
+            ProbeAnswer::Refuse(tonic::Status::invalid_argument("stale reconnect token")),
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let mut migrated = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        assert_created(&next_pushed(&mut migrated).await.expect("open"), first);
+        install_supplied_bearer(&transport, "migrated-bearer");
+        assert_created(&next_pushed(&mut migrated).await.expect("resumed"), resumed);
+        let own = open_probe_watch(&backend, prefix).await;
+
+        assert!(
+            matches!(
+                next_pushed(&mut migrated).await,
+                Some(Ok(BackendChangeEvent::Lapsed { since: None }))
+            ),
+            "joining the shared stream is one gap"
+        );
+        assert_created(
+            &next_pushed(&mut migrated)
+                .await
+                .expect("the shared stream delivers"),
+            "omni://server/migrated/shared.usd",
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                None,
+                Some("move-token".to_owned()),
+                None,
+                Some("move-token".to_owned())
+            ],
+            "one fresh stream for the identity, shared"
+        );
+        until_only_slot(
+            &backend,
+            prefix,
+            transport.auth_state().bearer_with_identity().1,
+        )
+        .await;
+        drop((migrated, own));
+        until_hub_empty(&backend).await;
+        server_task.abort();
+    }
+
+    /// Watches waiting on a folder's open share its failure; a watch after the
+    /// failure starts a fresh open, and the failed folder leaves no slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_watches_share_a_refused_open() {
+        let prefix = "omni://server/refused-open/";
+        let (answer, _closed) = trickle("omni://server/refused-open/a.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::RefuseAfter(
+                std::time::Duration::from_millis(200),
+                tonic::Status::permission_denied("not yet"),
+            ),
+            answer,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+
+        let opened =
+            futures::future::join_all((0..4).map(|_| try_open_probe_watch(&backend, prefix))).await;
+        for result in &opened {
+            assert_eq!(
+                result.as_ref().err().map(Error::code),
+                Some(ErrorCode::PermissionDenied)
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1, "one open for all four");
+        assert!(lock_hub(&backend.watch_hub.state).folders.is_empty());
+
+        let mut fresh = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        assert_created(
+            &next_pushed(&mut fresh)
+                .await
+                .expect("the fresh open delivers"),
+            "omni://server/refused-open/a.usd",
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(lock_hub(&backend.watch_hub.state).folders.len(), 1);
+        drop(fresh);
+        assert!(
+            lock_hub(&backend.watch_hub.state).folders.is_empty(),
+            "the last watch takes its folder's slot with it"
+        );
+        server_task.abort();
+    }
+
+    /// A bridge task that stops without ending the watch, here because the
+    /// runtime running it shut down, still ends every subscriber's stream, and
+    /// a later watch opens a fresh stream rather than joining the dead one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_whose_runtime_shut_down_ends_and_the_next_opens_afresh() {
+        let prefix = "omni://server/runtime-gone/";
+        let (answer, _closed) = trickle("omni://server/runtime-gone/a.usd");
+        let probe = ReconnectProbe::scripted(vec![
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Hold,
+            },
+            answer,
+        ]);
+        let requests = probe.requests.clone();
+        let (backend, server_task, _) = probe_backend(probe).await;
+        let backend = Arc::new(backend);
+
+        let opener = Arc::clone(&backend);
+        let orphan = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let watch = runtime.block_on(open_probe_watch(&opener, prefix));
+            drop(runtime);
+            watch
+        })
+        .await
+        .unwrap();
+        // Read as a pushed stream, so a watch that never ends fails the test
+        // instead of holding a blocking worker the runtime waits for.
+        let mut orphan = orphan.into_stream().boxed();
+        let mut items = Vec::new();
+        while let Some(item) = next_pushed(&mut orphan).await {
+            items.push(item);
+        }
+        assert_ends_with(&items, ErrorCode::Cancelled);
+
+        let mut fresh = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        assert_created(
+            &next_pushed(&mut fresh)
+                .await
+                .expect("the fresh watch delivers"),
+            "omni://server/runtime-gone/a.usd",
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        server_task.abort();
+    }
+
+    /// A stream that died at once during a bearer move still counts toward
+    /// the failure streak, though the move then waits out the replacement's
+    /// open: the streak is measured to the end the stream reported.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_lost_during_a_bearer_move_counts_toward_the_streak() {
+        let prefix = "omni://server/moved-loss/";
+        let mut script = vec![
+            ProbeAnswer::Serve {
+                frames: vec![token_frame("moved-token")],
+                end: ProbeEnd::Fail(broker_cancel()),
+            },
+            ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::FailAfter(std::time::Duration::from_secs(1), broker_cancel()),
+            },
+            // The replacement on the new bearer outlasts its open timeout.
+            ProbeAnswer::RefuseAfter(
+                WATCH_REPLACEMENT_OPEN_TIMEOUT * 2,
+                tonic::Status::unavailable("slow"),
+            ),
+        ];
+        for _ in 0..WATCH_RECONNECT_ATTEMPTS * 2 {
+            script.push(ProbeAnswer::Serve {
+                frames: Vec::new(),
+                end: ProbeEnd::Fail(broker_cancel()),
+            });
+        }
+        let probe = ReconnectProbe::scripted(script);
+        let requests = probe.requests.clone();
+        let (backend, server_task, transport) = probe_backend(probe).await;
+
+        let mut watch = open_probe_watch(&backend, prefix)
+            .await
+            .into_stream()
+            .boxed();
+        while requests.lock().unwrap().len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // A refresh for the same principal moves the resumed stream.
+        transport
+            .auth_state()
+            .install_tokens("watch-bridge-refreshed-bearer".into(), None, None)
+            .await;
+        let mut items = Vec::new();
+        while let Some(item) =
+            tokio::time::timeout(std::time::Duration::from_secs(3600), watch.next())
+                .await
+                .expect("the watch ends")
+        {
+            items.push(item);
+        }
+        assert_ends_with(&items, ErrorCode::Internal);
+        // The first stream's loss, the moved stream's, then four more: the
+        // sixth consecutive loss ends the watch.
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            WATCH_RECONNECT_ATTEMPTS as usize + 2,
+            "{seen:?}"
+        );
+        server_task.abort();
+    }
+
+    #[test]
+    fn a_quiet_folder_sheds_the_senders_of_dropped_watches() {
+        let subscribers = WatchSubscribers::default();
+        let _kept = subscribers.attach(std::sync::Weak::new()).unwrap();
+        for _ in 0..8 {
+            drop(subscribers.attach(std::sync::Weak::new()).unwrap());
+        }
+        // The kept watch and the one dropped since the last attach.
+        assert_eq!(subscribers.lock().senders.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_internal_end_stays_terminal() {
+        let prefix = "omni://server/other-internal/";
+        let probe = ReconnectProbe::scripted(vec![ProbeAnswer::Serve {
+            frames: vec![token_frame("other-token")],
+            end: ProbeEnd::Fail(tonic::Status::internal("something else")),
+        }]);
+        let requests = probe.requests.clone();
+        let (stream, server_task) = watch_with_probe(probe, prefix).await;
+
+        let items = drain(stream).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_ends_with(&items, ErrorCode::Internal);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        server_task.abort();
+    }
+
+    /// A watch's end is logged before any watch can see it: a caller that
+    /// drains its stream to the terminal item and then reads the log finds the
+    /// WARN. The seam runs at the moment each watch is handed the end.
+    #[test]
+    fn a_watch_end_is_logged_before_a_watch_receives_it() {
+        captured_events();
+        let prefix = Url::parse("omni://server/log-before-delivery/").unwrap();
+        let subscribers = WatchSubscribers::default();
+        let mut receiver = subscribers.attach(std::sync::Weak::new()).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed = std::rc::Rc::clone(&seen);
+        let observed_prefix = prefix.to_string();
+        WATCH_END_DELIVERED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                observed
+                    .borrow_mut()
+                    .push(watch_end_warnings(&observed_prefix).len());
+            }));
+        });
+        end_watch(
+            &subscribers,
+            &prefix,
+            Error::new(ErrorCode::Transient, "the watch gave up"),
+        );
+        WATCH_END_DELIVERED.with(|hook| hook.borrow_mut().take());
+        assert_eq!(
+            *seen.borrow(),
+            [1],
+            "the WARN for the end must already be logged when the watch is handed it"
+        );
+        match receiver.try_recv() {
+            Ok(Err(error)) => assert_eq!(error.code(), ErrorCode::Transient),
+            other => panic!("expected the end as the watch's last item, got {other:?}"),
+        }
+        assert_eq!(watch_end_warnings(prefix.as_str()).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_watch_end_logs_warn_with_prefix_and_code() {
+        let events = captured_events();
+        let still_down = || ProbeAnswer::Serve {
+            frames: Vec::new(),
+            end: ProbeEnd::Fail(tonic::Status::unavailable("still down")),
+        };
+        let first_then_unavailable = || ProbeAnswer::Serve {
+            frames: vec![token_frame("log-token")],
+            end: ProbeEnd::Fail(tonic::Status::unavailable("connection reset")),
+        };
+        let exhausted = std::iter::once(first_then_unavailable())
+            .chain((0..WATCH_RECONNECT_ATTEMPTS).map(|_| still_down()))
+            .collect();
+        let cases = [
+            (
+                "omni://reader:watch-prefix-secret@server/log-terminal/",
+                vec![ProbeAnswer::Serve {
+                    frames: vec![token_frame("log-token")],
+                    end: ProbeEnd::Fail(tonic::Status::permission_denied("denied")),
+                }],
+                ErrorCode::PermissionDenied,
+            ),
+            (
+                "omni://reader:watch-prefix-secret@server/log-exhausted/",
+                exhausted,
+                ErrorCode::Transient,
+            ),
+            (
+                "omni://reader:watch-prefix-secret@server/log-reopen-refused/",
+                vec![
+                    first_then_unavailable(),
+                    ProbeAnswer::Refuse(tonic::Status::permission_denied("revoked")),
+                ],
+                ErrorCode::PermissionDenied,
+            ),
+        ];
+        for (prefix, script, code) in cases {
+            let probe = ReconnectProbe::scripted(script);
+            let bearers = probe.bearers.clone();
+            let (stream, server_task) = watch_with_probe(probe, prefix).await;
+            let items = drain(stream).await;
+            assert_ends_with(&items, code);
+            assert!(
+                bearers
+                    .lock()
+                    .unwrap()
+                    .contains(&Some(format!("Bearer {TEST_BEARER}"))),
+                "the subscription must carry the test bearer for the leak check to mean anything"
+            );
+            let warnings = watch_end_warnings(prefix);
+            assert_eq!(warnings.len(), 1, "{prefix}: {warnings:?}");
+            assert!(
+                warnings[0].contains(&format!("code={code:?}")),
+                "{prefix}: {warnings:?}"
+            );
+            server_task.abort();
+        }
+        for line in events.lines() {
+            assert!(!line.contains(TEST_BEARER), "bearer leaked: {line}");
+            assert!(
+                !line.contains(PREFIX_SECRET),
+                "prefix userinfo leaked: {line}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_watch_logs_no_warn() {
+        captured_events();
+        let prefix = "omni://server/log-drop/";
+        let address = "omni://server/log-drop/tick.usd";
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = ReconnectProbe::scripted(vec![ProbeAnswer::Serve {
+            frames: vec![token_frame("drop-token")],
+            end: ProbeEnd::Trickle {
+                address,
+                closed: closed.clone(),
+            },
+        }]);
+        let (stream, server_task) = watch_with_probe(probe, prefix).await;
+
+        let (stream, items) = take_items(stream, 1).await;
+        assert_created(&items[0], address);
+        drop(stream);
+        // Dropping the consumer stops the bridge, which closes the stream.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !closed.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping the consumer closes its server stream within five seconds");
+        assert_eq!(watch_end_warnings(prefix), Vec::<String>::new());
+        server_task.abort();
     }
 }
 
@@ -4759,6 +9033,25 @@ mod metadata_stash_failure_tests {
         }
     }
 
+    #[test]
+    fn address_based_remedies_warn_about_versionless_repair() {
+        for cause in [
+            MetadataStashFailure::ClientUnavailable,
+            MetadataStashFailure::KeysRefused,
+        ] {
+            let err = partial_metadata_error(1, 1, cause, "boom");
+            let hint = err.next_action().expect("a hint is attached");
+            assert!(hint.contains("only if the supplied address's metadata scope is acceptable"));
+            assert!(hint.contains(
+                "At a bare address this stores versionless keys that can remain visible after later overwrites"
+            ));
+            assert!(hint.contains("external serialization does not make this version-exact"));
+            assert!(hint.contains(
+                "Version-exact repair requires the committed version's metadata URI, which this error does not carry"
+            ));
+        }
+    }
+
     /// Every remedy must steer away from the destructive action, whichever
     /// cause it is attached to.
     #[test]
@@ -4824,5 +9117,163 @@ mod metadata_stash_failure_tests {
                 "{cause:?} hint lost its remedy instruction",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod redirect_product_identity_tests {
+    use super::*;
+
+    #[test]
+    fn read_redirect_declares_resource_identity_as_strong() {
+        let redirect = fo::Redirect {
+            redirect_target_url: "https://signed.example/blob?sig=abc".into(),
+            ..Default::default()
+        };
+        let identity = "identity:omni://server/path".to_string();
+        let read = build_read_redirect(redirect.clone(), Some(identity.clone()), None);
+        assert_eq!(read.response_parsing.declared_etag, Some(identity));
+        assert_eq!(read.response_parsing.etag_strength, EtagStrength::Strong);
+        assert_eq!(read.response_parsing.etag_header, None);
+
+        let read = build_read_redirect(redirect, None, None);
+        assert_eq!(read.response_parsing.declared_etag, None);
+        assert_eq!(read.response_parsing.etag_header, None);
+    }
+
+    fn header(name: &str, value: &str) -> fo::Header {
+        fo::Header {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    fn target() -> ResolvedTarget {
+        ResolvedTarget {
+            backend_id: ovstorage_plugin::BackendId("test".into()),
+            resolved_address: Url::parse("omni://server/path").unwrap(),
+        }
+    }
+
+    /// The token leads the `User-Agent` of every redirect the host follows.
+    /// Server-stamped headers are kept, and a `User-Agent` the server chose is
+    /// prefixed rather than replaced. Without a declaration nothing is added.
+    #[test]
+    fn the_product_token_leads_read_and_write_redirects() {
+        #[allow(deprecated)]
+        let redirect = fo::Redirect {
+            redirect_target_url: "https://signed.example/blob?sig=abc".into(),
+            method: String::new(),
+            additional_headers: vec![header("x-amz-server-side-encryption", "AES256")],
+        };
+        let read = build_read_redirect(redirect.clone(), None, Some("Kit/107.1"));
+        assert_eq!(
+            read.request.headers,
+            vec![
+                (
+                    "x-amz-server-side-encryption".to_string(),
+                    "AES256".to_string()
+                ),
+                ("User-Agent".to_string(), "Kit/107.1".to_string()),
+            ]
+        );
+        let plain = build_read_redirect(redirect, None, None);
+        assert_eq!(
+            plain.request.headers,
+            vec![(
+                "x-amz-server-side-encryption".to_string(),
+                "AES256".to_string()
+            )]
+        );
+
+        let props = fo::WriteRedirectProperties {
+            redirect_target_url: "https://signed.example/upload".into(),
+            method: fo::UploadMethod::Put as i32,
+            additional_headers: vec![header("user-agent", "server-chosen/1")],
+            completion_header_names: vec!["ETag".into()],
+        };
+        let write = redirect_from_props(&target(), 16, &props, Some("Kit/107.1"));
+        assert_eq!(
+            write.request.headers,
+            vec![(
+                "user-agent".to_string(),
+                "Kit/107.1 server-chosen/1".to_string()
+            )]
+        );
+        let part = part_redirect(&target(), 16, &props, 1, 3, Some("Kit/107.1"));
+        assert_eq!(part.request.headers, write.request.headers);
+        let plain = redirect_from_props(&target(), 16, &props, None);
+        assert_eq!(
+            plain.request.headers,
+            vec![("user-agent".to_string(), "server-chosen/1".to_string())]
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_backed_stat_tests {
+    //! The route advertises `wants_list_backed_stat`, so a metadata cache may
+    //! answer a plain object `stat` from the parent folder's listing. That is
+    //! metadata-correct only while a listing entry carries the same identity
+    //! fields a `stat` of the object reports (plugin-storage CONFORMANCE.md).
+    use super::*;
+    use ovstorage_services_protos::google::protobuf::Timestamp;
+
+    const ADDRESS: &str = "omniverse://server/dir/scene.usd";
+
+    fn resource(identity: &str, size: u64, seconds: i64, nanos: i32) -> fo::ResourceInfo {
+        fo::ResourceInfo {
+            resource_identity: Some(fo::ResourceIdentity {
+                encoded_identity: identity.into(),
+            }),
+            metadata: Some(fo::Metadata {
+                data_object_size: Some(size),
+                last_modified_timestamp: Some(Timestamp { seconds, nanos }),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_route_offers_list_backed_stat() {
+        let capabilities = crate::factory::descriptor_capabilities();
+        assert!(capabilities.supports_list);
+        assert!(capabilities.wants_list_backed_stat);
+    }
+
+    #[test]
+    fn a_listing_entry_reports_what_a_stat_of_the_object_does() {
+        let info = resource("identity-1", 17, 1_700_000_000, 250_000_000);
+        let from_stat = object_info_from(Url::parse(ADDRESS).unwrap(), &info);
+        let mut pending = decode_list_stat_frame(
+            ff::ListStatResponse {
+                subfolder_addresses: Vec::new(),
+                entries: vec![ff::ListItem {
+                    resource_address: ADDRESS.into(),
+                    resource_info: Some(info),
+                }],
+            },
+            false,
+            false,
+        );
+        assert_eq!(pending.len(), 1);
+        let entry = pending.pop_front().unwrap();
+        assert!(
+            entry.metadata_address.is_none(),
+            "a plain listing fetches no metadata"
+        );
+        let from_list = entry.info;
+        assert_eq!(from_list.address, from_stat.address);
+        assert_eq!(from_list.kind, from_stat.kind);
+        assert_eq!(from_list.etag, from_stat.etag);
+        assert_eq!(from_list.etag_strength, from_stat.etag_strength);
+        assert_eq!(from_list.size, from_stat.size);
+        assert_eq!(from_list.mtime, from_stat.mtime);
+        assert_eq!(from_list.version, from_stat.version);
+        assert_eq!(from_list.versioned_address, from_stat.versioned_address);
+        assert!(
+            from_list.mtime.is_some(),
+            "the listing carries the modification time"
+        );
+        assert_eq!(from_list.etag.as_deref(), Some("identity-1"));
     }
 }

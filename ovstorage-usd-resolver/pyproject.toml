@@ -11,7 +11,7 @@ description = "ovstorage resolver for the NVIDIA Kit OpenUSD 25.11 monolithic AB
 readme = "README.md"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
-dependencies = ["ovstorage>=0.3.0,<0.4.0"]
+dependencies = ["ovstorage>=0.5.0,<0.6.0"]
 
 [project.urls]
 Repository = "https://github.com/NVIDIA-Omniverse/ovstorage"
@@ -19,7 +19,7 @@ Documentation = "https://github.com/NVIDIA-Omniverse/ovstorage/tree/main/ovstora
 
 [tool.scikit-build]
 minimum-version = "0.10"
-cmake.version = ">=3.22"
+cmake.version = ">=3.24"
 cmake.args = [
     "-DOVS_USD_RESOLVER_BUILD_OPENUSD_PLUGIN=ON",
     "-DOVS_USD_RESOLVER_BUILD_TESTS=OFF",
@@ -30,8 +30,8 @@ metadata.version.provider = "scikit_build_core.metadata.regex"
 metadata.version.input = "VERSION"
 metadata.version.regex = "^(?P<value>[0-9]+\\.[0-9]+\\.[0-9]+)$"
 wheel.py-api = "py3"
-wheel.packages = ["python/ovstorage_usd_resolver"]
-wheel.install-dir = "ovstorage_usd_resolver"
+wheel.packages = ["python/ovstorage_usd_resolver_kit_25_11"]
+wheel.install-dir = "ovstorage_usd_resolver_kit_25_11"
 wheel.exclude = ["**/*.a", "**/*.lib", "**/*.la"]
 wheel.license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 install.components = ["wheel"]

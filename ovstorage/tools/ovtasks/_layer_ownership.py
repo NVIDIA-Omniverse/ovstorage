@@ -29,6 +29,7 @@ _BACKEND_SCOPES = (
     Path("ovstorage-cloud/ovstorage-plugin-gcs/src"),
     Path("ovstorage-cloud/ovstorage-plugin-azure/src"),
     Path("ovstorage-cloud/ovstorage-plugin-opendal/src"),
+    Path("ovstorage-cloud/ovstorage-plugin-huggingface/src"),
     Path("ovstorage-nucleus/ovstorage-plugin-nucleus/src"),
     Path("ovstorage-services-client/ovstorage-plugin-services-client/src"),
     Path("ovstorage-remote/ovstorage-plugin-broker/src"),
@@ -45,14 +46,17 @@ _CAPABILITIES = Path("ovstorage-core/ovstorage-layer/src/types.rs")
 _TRAITS = Path("ovstorage-core/ovstorage-layer/src/traits.rs")
 _TRAIT_LAYER = re.compile(r"\bpub\s+trait\s+Layer\b")
 _KIND = re.compile(r'\bpub\s+const\s+(\w+_KIND)\s*:\s*&str\s*=\s*"[^"]*"\s*;')
-_BOOL = re.compile(r"\bpub\s+(\w+)\s*:\s*bool\s*,")
+_CAPABILITY_FIELD = re.compile(r"\bpub\s+(\w+)\s*:\s*(?:bool|InfoFields)\s*,")
 # `impl Layer for X`, `impl<T> Layer for X<T>`, and `impl plugin::Layer for X`
 # all name a Layer implementation. `_LAYER_FOR` finds every `Layer for` in the
 # scanned trees so a header this pattern cannot read is reported rather than
 # skipped: an unreadable impl is the shape that would slip a denied slot past.
 _IMPL = re.compile(r"\bimpl(?:\s*<.*?>)?\s+(?:[\w:]+::)?Layer\s+for\s+([A-Za-z_]\w*)")
 _LAYER_FOR = re.compile(r"\bLayer\s+for\s+")
-_ASYNC = re.compile(r"\basync\s+fn\s+(\w+)\s*\(")
+# Sync as well as async: `invalidate_cached_metadata_subtree` is a sync slot,
+# and only names in the registry's denied column are acted on, so the extra
+# sync methods this collects (`name`, `descriptor`, ...) are inert.
+_FN = re.compile(r"\b(?:async\s+)?fn\s+(\w+)\s*\(")
 # A Layer declares its own role in the descriptor it returns. `Wrapper` and
 # `Router` roles sit above a backend and may hold host-owned slots; the role is
 # read through one level of same-file helper because the harness crates build
@@ -175,7 +179,7 @@ def _slot_doc(raw: str, code: str, slot: str) -> str:
     if trait is None:
         raise TaskError(f"{_TRAITS} does not declare pub trait Layer")
     begin, end = _body_range(code, trait.end())
-    decl = re.search(r"\basync\s+fn\s+" + re.escape(slot) + r"\s*\(", code[begin:end])
+    decl = re.search(r"\b(?:async\s+)?fn\s+" + re.escape(slot) + r"\s*\(", code[begin:end])
     if decl is None:
         raise TaskError(f"the Layer trait declares no {slot} slot, but the ownership registry names one")
     doc = []
@@ -201,6 +205,14 @@ def _slot_error(slot: str) -> str:
             "above that. A " + chr(96) + "byte_cache" + chr(96) + " alone serves only what it already holds: on a miss it\n"
             "delegates " + chr(96) + "materialize" + chr(96) + " downward and propagates the refusal. There is\n"
             "deliberately no " + chr(96) + "supports_materialize" + chr(96) + " capability bit.\n"
+            "See docs/public/plugin-storage/OWNERSHIP.md."
+        )
+    if slot == "invalidate_cached_metadata_subtree":
+        return (
+            chr(96) + "invalidate_cached_metadata_subtree" + chr(96) + " is a host-owned slot whose default\n"
+            "forwards to the layer below and succeeds. Cache wrappers and routing layers\n"
+            "override it; a backend holds no host cache rows to clear and leaves the\n"
+            "successful no-op default in place.\n"
             "See docs/public/plugin-storage/OWNERSHIP.md."
         )
     return f"{slot} is a host-owned slot. See docs/public/plugin-storage/OWNERSHIP.md."
@@ -239,7 +251,7 @@ def validate() -> None:
                 implementor = impl.group(1)
                 if roles.get(implementor) in _ABOVE_BACKEND_ROLES:
                     continue
-                slots = set(_ASYNC.findall(_impl_body(code, impl.end())))
+                slots = set(_FN.findall(_impl_body(code, impl.end())))
                 for slot in sorted(slots & denied - allowed.get(implementor, set())):
                     raise TaskError(_slot_error(slot))
     path = root / _TRAITS
@@ -260,10 +272,10 @@ def validate() -> None:
     struct = _CAPABILITIES_STRUCT.search(code)
     if struct is None:
         raise TaskError(f"{_CAPABILITIES} does not define Capabilities")
-    fields = set(_BOOL.findall(_impl_body(code, struct.end())))
+    fields = set(_CAPABILITY_FIELD.findall(_impl_body(code, struct.end())))
     missing, stale = sorted(fields - registry_bits), sorted(registry_bits - fields)
     if missing or stale:
-        parts = ["the Capability bits registry must exactly match bool fields on Capabilities."]
+        parts = ["the Capability bits registry must exactly match bool and InfoFields fields on Capabilities."]
         if missing:
             parts.append("Missing registry rows: " + ", ".join(missing) + ".")
         if stale:

@@ -41,8 +41,8 @@ ctest --test-dir build-openusd-ovstorage --output-on-failure
   does not enable those tests.
 - `OVS_OVSTORAGE_REQUIRED=ON` turns a missing or too-old ovstorage into a configure error instead of a silent build without the bridge. `cmake/DetectOvstorageSdk.cmake` accepts a source tree (`ovstorage-c-source/`) or a release archive (`c-source/`) and checks the compiler and API floor.
 - The package identity is `PACKAGE_VERSION` in `tools/dependencies/acquire_openusd_sdk.py` (`0.25.11.kit.4-gl.21081`), which the helper prints as `Package:`. `OPENUSD_SDK` is only a directory label; like the resolver docs, it drops the leading `0.`. Change it with the pin. The [combined build guide](../../../../docs/building.md) is the canonical recipe from the repository root.
-- The SDK helper downloads by pinned SHA-256 and writes `.ovs-openusd-sdk.json`; `cmake/NvidiaKitUsd.cmake` rejects any SDK without the Kit 25.11 monolithic layout. To use another SDK, see [openusd-version.md](openusd-version.md).
-- Other build options — install surfaces, wheel, Python bootstrap, `plugInfo.json` paths, and the advertised scheme list — are declared at the top of [CMakeLists.txt](../../../../ovstorage-usd-resolver/CMakeLists.txt); scheme selection is in [configure.md](configure.md).
+- The SDK helper downloads by pinned SHA-256 and writes `.ovs-openusd-sdk.json`; `cmake/DetectUsdSdk.cmake` derives the SDK's layout, library names, namespace and `PXR_VERSION` from its files, and `cmake/NvidiaKitUsd.cmake` rejects any layout/version pair without release evidence (qualified: monolithic and split at 2511). To use another SDK, see [openusd-version.md](openusd-version.md).
+- Build options for install surfaces, the wheel, Python bootstrap, and `plugInfo.json` paths are declared in [CMakeLists.txt](../../../../ovstorage-usd-resolver/CMakeLists.txt). For primary selection and runtime storage routes, see [configure.md](configure.md).
 
 ## Platform notes
 

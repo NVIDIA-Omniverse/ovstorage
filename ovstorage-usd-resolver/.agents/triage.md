@@ -8,6 +8,11 @@ Start with:
 
 Classify failures by owner:
 
+- CLI exit 4 `scheme_not_owned` (category `configuration`) means the scheme
+  is outside the CLI's fixed remote schemes (`s3`, `http`, `https`, `hf`).
+  For an additional scheme, check that the host selects
+  `OvStorageUsdPrimaryResolver` and its stack routes the identifier. A CLI
+  probe of a fixed remote scheme with no matching route reports category `route`;
 - OpenUSD: plugin discovery, resolver selection, package resolver behavior,
   composition errors;
 - resolver: identifier normalization, relative joins, package identifier
@@ -25,5 +30,6 @@ Always capture:
 - base asset/context if relevant;
 - operation type;
 - ovstorage status;
-- whether the failure occurs for local file, HTTPS, native `s3://`, or package
-  paths.
+- the CLI's fixed scheme list (`doctor --json` field `supported_remote_schemes`);
+- whether the failure occurs for a local file, a fixed remote scheme, a
+  provider-specific route, or a package path.

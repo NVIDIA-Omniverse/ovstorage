@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The timeout-minutes of cloud-live.yml's jobs, for the ci_budget tests.
+jobs:
+  live:
+    timeout-minutes: 45

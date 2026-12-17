@@ -23,6 +23,7 @@ pub(crate) fn validate_metadata_patch(
 
 pub(crate) fn to_change_event(event: &ChangeEvent) -> schema::ChangeEventResponse {
     match event {
+        ChangeEvent::Opened => schema::ChangeEventResponse::Opened,
         ChangeEvent::Object {
             address,
             kind,
@@ -30,7 +31,6 @@ pub(crate) fn to_change_event(event: &ChangeEvent) -> schema::ChangeEventRespons
             version,
             size,
             mtime,
-            cursor,
             ..
         } => schema::ChangeEventResponse::Object {
             address: address.to_string(),
@@ -44,10 +44,9 @@ pub(crate) fn to_change_event(event: &ChangeEvent) -> schema::ChangeEventRespons
             version: version.clone(),
             size: *size,
             mtime_unix_nanos: mtime.and_then(system_time_to_unix_nanos),
-            cursor: String::from_utf8_lossy(&cursor.0).into(),
         },
-        ChangeEvent::Lapsed { cursor, .. } => schema::ChangeEventResponse::Lapsed {
-            cursor: String::from_utf8_lossy(&cursor.0).into(),
+        ChangeEvent::Lapsed { since } => schema::ChangeEventResponse::Lapsed {
+            since_unix_nanos: since.and_then(system_time_to_unix_nanos),
         },
     }
 }
@@ -75,6 +74,12 @@ pub(crate) fn bool_param(params: &HashMap<String, String>, key: &str) -> ovstora
             "'{key}' must be 'true', 'false', '1', or '0' (got {other:?})"
         ))),
     }
+}
+
+pub(crate) fn requested_info_fields(
+    params: &HashMap<String, String>,
+) -> ovstorage::Result<ovstorage::InfoFields> {
+    bool_param(params, "full_metadata").map(ovstorage::InfoFields::from_legacy_full_metadata)
 }
 
 pub(crate) fn u64_param_with_floor(
@@ -394,11 +399,11 @@ pub(crate) fn to_capabilities(c: &ovstorage::Capabilities) -> schema::Capabiliti
         populates_effective_permissions_on_stat: c.populates_effective_permissions_on_stat,
         supports_access_check: c.supports_access_check,
         supports_watch_directory: c.supports_watch_directory,
-        watch_directory_resumable: c.watch_directory_resumable,
         supports_write: c.supports_write,
         supports_write_stream: c.supports_write_stream,
         supports_write_redirect: c.supports_write_redirect,
         supports_delete: c.supports_delete,
+        supports_if_match_delete: c.supports_if_match_delete,
         supports_create_directory: c.supports_create_directory,
         supports_delete_directory: c.supports_delete_directory,
     }
@@ -411,6 +416,7 @@ pub(crate) fn to_capabilities(c: &ovstorage::Capabilities) -> schema::Capabiliti
 pub(crate) fn root_info_to_address_root(root: RootInfo) -> AddressRoot {
     AddressRoot {
         address: root.root,
+        case_insensitive: root.case_insensitive,
         display_name: root.display_name,
         backend_kind: root.layer_kind,
         connection_id: root.connection_id,
@@ -418,6 +424,9 @@ pub(crate) fn root_info_to_address_root(root: RootInfo) -> AddressRoot {
         source: root.source,
         visibility: root.visibility,
         user_metadata: root.user_metadata,
+        // The gateway exposes no per-root services.
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
     }
 }
 
@@ -509,7 +518,9 @@ pub(crate) fn status_for_error(code: ErrorCode) -> StatusCode {
         | ErrorCode::CredentialExpired
         | ErrorCode::CredentialUnavailable
         | ErrorCode::AuthorizationLeaseExpired => StatusCode::UNAUTHORIZED,
-        ErrorCode::InvalidArgument | ErrorCode::AliasChainTooLong => StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidArgument | ErrorCode::AliasChainTooLong | ErrorCode::ReadCapExceeded => {
+            StatusCode::BAD_REQUEST
+        }
         ErrorCode::AlreadyExists
         | ErrorCode::Conflict
         | ErrorCode::DirectoryNotEmpty
@@ -601,6 +612,14 @@ mod error_status_tests {
         }
     }
 
+    #[test]
+    fn read_cap_exceeded_is_bad_request() {
+        assert_eq!(
+            status_for_error(ErrorCode::ReadCapExceeded),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
     /// 409 stops generic retry middleware from replaying the PUT (which
     /// would re-commit already-durable bytes). The body is what carries the
     /// distinction from `AlreadyExists`, so assert the code name is in it
@@ -668,6 +687,38 @@ mod error_status_tests {
         assert_eq!(error["next_action"], "Re-apply the user metadata.");
     }
 
+    /// Doc-drift guard: the JSON example under "Error envelopes" in the
+    /// public REST guide must be exactly what `error_response` serializes for
+    /// the same error, so the documented shape cannot drift from the wire.
+    #[test]
+    fn readme_error_envelope_example_matches_the_wire_shape() {
+        let readme = include_str!("../../../docs/public/library-web/README.md");
+        let section = readme
+            .split("## Error envelopes")
+            .nth(1)
+            .expect("README has an `## Error envelopes` section");
+        let snippet = section
+            .split("```json")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("the section carries a ```json example");
+        let documented: serde_json::Value =
+            serde_json::from_str(snippet).expect("the README example is valid JSON");
+
+        let message = documented["error"]["message"]
+            .as_str()
+            .expect("the example has a string error.message");
+        let response = error_response(Error::new(ErrorCode::NotFound, message));
+        let body =
+            futures::executor::block_on(axum::body::to_bytes(response.into_body(), 64 * 1024))
+                .expect("body");
+        let wire: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            documented, wire,
+            "README error envelope drifted from the wire"
+        );
+    }
+
     /// The new fields must not appear on ordinary errors, or every existing
     /// client parsing this envelope sees two nulls it did not have before.
     #[test]
@@ -681,5 +732,45 @@ mod error_status_tests {
         assert_eq!(error["code"], "NotFound");
         assert!(error.get("partial").is_none(), "got {error}");
         assert!(error.get("next_action").is_none(), "got {error}");
+    }
+}
+
+#[cfg(test)]
+mod root_projection_tests {
+    use super::*;
+
+    /// The gateway exposes no per-root services, so its projection drops a
+    /// root's services and their refresh time.
+    #[test]
+    fn address_root_projection_strips_services() {
+        let info = RootInfo {
+            services: vec![ovstorage::ServiceEntry {
+                kind: "nvidia.omniverse.live.v1alpha.LiveService".into(),
+                endpoint: "grpcs://live.example:443".into(),
+                transport: "grpc".into(),
+                ..Default::default()
+            }],
+            services_refreshed_at_unix_nanos: 42,
+            reads_in_place: false,
+            case_insensitive: false,
+            root: ovstorage::Url::parse("s3://bucket/").unwrap(),
+            display_name: None,
+            layer_kind: "s3".into(),
+            connection_id: None,
+            owning_target: None,
+            capabilities: ovstorage::Capabilities::empty(),
+            range_read_strategy: ovstorage::RangeReadStrategy::default(),
+            source: ovstorage::RouteSource::Static {
+                layer: ovstorage::ConfigLayer::Programmatic,
+            },
+            visible: true,
+            visibility: ovstorage::AddressVisibility::Visible,
+            alias_state: None,
+            icon: None,
+            user_metadata: ovstorage::UserMetadata::default(),
+        };
+        let root = root_info_to_address_root(info);
+        assert!(root.services.is_empty());
+        assert_eq!(root.services_refreshed_at_unix_nanos, 0);
     }
 }

@@ -4,21 +4,23 @@ This example is the native source-embedding consumer path for 0.1. It shows the 
 integration boundary:
 
 1. load provider plugins from a trusted directory into an ovstorage registry;
-2. build an ovstorage stack from `ovstorage.toml` and receive its
-   `LayerHandle`;
-3. move that handle into `OvStorageBridgeOptions::layerHandle`;
-4. create a resolver runtime and bind it to the OpenUSD context; and
-5. call `UsdStage::Open` normally.
+2. build an `ovstorage_cxx17::Stack` from `ovstorage.toml`;
+3. call `Stack::share()` and check the result, then release the exported
+   `OvStoragePlugin_LayerHandle` to the plugin's `createStorageForSharedStack`;
+4. register the resolver plugin, select `OvStorageUsdPrimaryResolver` with
+   `ArSetPreferredResolver`, and check the selection with `verifyResolverDispatch()`;
+5. bind the returned resolver storage to the OpenUSD context and call
+   `UsdStage::Open`.
+
+If `createStorageForSharedStack` returns `InvalidArgument`, the host takes
+ownership back with `SharedStack::from_raw` so the wrapper drops the handle.
+Every other result consumes the export.
 
 The program is provider-agnostic. The included [`ovstorage.toml`](ovstorage.toml)
 selects an identity route for NVIDIA's public S3-backed HTTPS sample origin, so
-it is runnable without credentials. Changing providers within a scheme already
-advertised by the resolver build requires only a matching TOML route. A new URI
-scheme, such as `az`, must also be advertised when configuring the build, for
-example with `-DOVS_USD_RESOLVER_URI_SCHEMES="s3;http;https;hf;az"`. The stage
-URI's scheme must therefore be present in both the build-advertised resolver
-list and the runtime ovstorage graph. No C++ source change is required, but a
-different build-time scheme list requires rebuilding the resolver.
+it is runnable without credentials. Once selected, the chained primary serves
+any scheme the bound storage's stack routes. To use another provider, load its
+plugin and configure the matching route in `ovstorage.toml`.
 
 Provider-agnostic wiring does not imply that every provider has the same
 release evidence: resolver 0.1 qualifies native-S3 read/composition against
@@ -27,9 +29,10 @@ AWS S3, as recorded in the
 
 ## Build
 
-Use the release-target OpenUSD SDK and ovstorage 0.3.x as specified in the
-[compatibility matrix](../../docs/compatibility-matrix.md). Each resolver
-candidate records the exact ovstorage 0.3.x tag used for verification. The
+Use the release-target OpenUSD SDK and the ovstorage library specified in the
+[compatibility matrix](../../docs/compatibility-matrix.md): floor 0.4.0, and
+this revision is built and qualified against the 0.5 line. Each resolver
+candidate records the exact ovstorage revision used for verification. The
 ovstorage SDK path must contain its C source or C API library; its provider
 plugins may be supplied from a separate directory at run time.
 
@@ -74,5 +77,4 @@ through some other resolver path while the example appears to succeed.
 
 Loading a shared library executes code. Point the provider-plugin argument only
 at a directory whose contents the host trusts. Applications requiring an exact
-allowlist can replace the directory scan with explicit `Plugin::load` calls;
-the `LayerHandle` handoff remains unchanged.
+allowlist can replace the directory scan with explicit plugin loads.

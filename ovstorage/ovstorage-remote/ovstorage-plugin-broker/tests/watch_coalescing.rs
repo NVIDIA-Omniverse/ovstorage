@@ -92,20 +92,22 @@ struct CountingTransport {
 }
 
 impl CountingTransport {
-    fn new(root: &str, resumable: bool) -> Self {
-        Self::build(root, resumable, None)
+    fn new(root: &str) -> Self {
+        Self::build(root, None)
     }
 
-    fn deny_rotated_identity(root: &str, resumable: bool, auth_state: DiscoveryState) -> Self {
-        Self::build(root, resumable, Some(auth_state))
+    fn deny_rotated_identity(root: &str, auth_state: DiscoveryState) -> Self {
+        Self::build(root, Some(auth_state))
     }
 
-    fn build(root: &str, resumable: bool, auth_state: Option<DiscoveryState>) -> Self {
+    fn build(root: &str, auth_state: Option<DiscoveryState>) -> Self {
         let mut capabilities = Capabilities::empty();
         capabilities.supports_watch_directory = true;
-        capabilities.watch_directory_resumable = resumable;
         Self {
             roots: vec![AddressRoot {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                case_insensitive: false,
                 address: Url::parse(root).expect("test root parses"),
                 display_name: None,
                 backend_kind: "test".into(),
@@ -195,7 +197,7 @@ impl BrokerClientTransport for CountingTransport {
         unreachable!("watch tests do not delete")
     }
 
-    async fn list(&self, _prefix: Url, _options: ListOptions) -> Result<ListPage> {
+    async fn list(&self, _prefix: Url, _options: ListOptions) -> Result<ListStream> {
         unreachable!("watch tests do not list")
     }
 
@@ -203,7 +205,7 @@ impl BrokerClientTransport for CountingTransport {
         &self,
         _address: Url,
         _options: ListVersionsOptions,
-    ) -> Result<Vec<ObjectInfo>> {
+    ) -> Result<ListStream> {
         unreachable!("watch tests do not list versions")
     }
 
@@ -291,8 +293,8 @@ impl BrokerClientTransport for CountingTransport {
     }
 }
 
-async fn layer_with(root: &str, resumable: bool) -> (LayerHandle, Arc<CountingTransport>) {
-    let transport = Arc::new(CountingTransport::new(root, resumable));
+async fn layer_with(root: &str) -> (LayerHandle, Arc<CountingTransport>) {
+    let transport = Arc::new(CountingTransport::new(root));
     let layer = new_layer_for_tests(transport.clone())
         .await
         .expect("test layer builds from fake roots");
@@ -315,7 +317,6 @@ fn object_event(address: Url, kind: ChangeKind, cursor: u8) -> ChangeEvent {
         size: Some(u64::from(cursor)),
         mtime: Some(SystemTime::UNIX_EPOCH),
         at: SystemTime::UNIX_EPOCH,
-        cursor: WatchDirectoryCursor(vec![cursor]),
     }
 }
 
@@ -350,9 +351,66 @@ async fn connection_key(layer: &LayerHandle, address: &Url) -> ConnectionKey {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn same_prefix_non_resumable_watches_share_and_fan_out() {
+async fn watch_directory_refuses_unsupported_routed_root_before_opening() {
+    for parent_supports_watch in [false, true] {
+        let mut transport = CountingTransport::new("s3://bucket/");
+        transport.roots[0].capabilities.supports_watch_directory = parent_supports_watch;
+        let mut nested_root = transport.roots[0].clone();
+        nested_root.address = Url::parse("s3://bucket/nested/").unwrap();
+        nested_root.capabilities.supports_watch_directory = !parent_supports_watch;
+        transport.roots.push(nested_root);
+        let transport = Arc::new(transport);
+        let layer = new_layer_for_tests(transport.clone())
+            .await
+            .expect("test layer builds from mixed-capability roots");
+
+        let parent_prefix = Url::parse("s3://bucket/team/").unwrap();
+        let nested_prefix = Url::parse("s3://bucket/nested/team/").unwrap();
+        let (supported, unsupported) = if parent_supports_watch {
+            (parent_prefix, nested_prefix)
+        } else {
+            (nested_prefix, parent_prefix)
+        };
+        for recursive in [false, true] {
+            let error = layer
+                .watch_directory(
+                    watch_request(
+                        &unsupported,
+                        WatchDirectoryOptions {
+                            recursive,
+                            ..WatchDirectoryOptions::default()
+                        },
+                    ),
+                    None,
+                )
+                .await
+                .expect_err("a root without watch support refuses the call itself");
+            assert_eq!(error.code(), ErrorCode::Unsupported);
+            assert!(
+                transport.calls().is_empty(),
+                "an unsupported watch never opens an upstream stream"
+            );
+        }
+
+        let mut stream = layer
+            .watch_directory(
+                watch_request(&supported, WatchDirectoryOptions::default()),
+                None,
+            )
+            .await
+            .expect("the watch-enabled root in the same connection still opens");
+        assert_eq!(transport.calls().len(), 1);
+        assert_eq!(transport.calls()[0].prefix, supported);
+        let event = object_event(supported.join("asset.usd").unwrap(), ChangeKind::Created, 1);
+        transport.publish(event.clone());
+        assert_eq!(next_event(&mut stream), event);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_prefix_watches_share_and_fan_out() {
     let prefix = Url::parse("s3://bucket/team/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", false).await;
+    let (layer, transport) = layer_with("s3://bucket/").await;
 
     let (first, second) = tokio::join!(
         layer.watch_directory(
@@ -378,7 +436,7 @@ async fn same_prefix_non_resumable_watches_share_and_fan_out() {
 async fn distinct_prefixes_open_distinct_upstream_watches() {
     let first_prefix = Url::parse("s3://bucket/team-a/").unwrap();
     let second_prefix = Url::parse("s3://bucket/team-b/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", false).await;
+    let (layer, transport) = layer_with("s3://bucket/").await;
 
     let (first, second) = tokio::join!(
         layer.watch_directory(
@@ -400,74 +458,12 @@ async fn distinct_prefixes_open_distinct_upstream_watches() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resumable_watches_bypass_coalescing_and_forward_since() {
-    let prefix = Url::parse("s3://bucket/team/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", true).await;
-    let first_options = WatchDirectoryOptions {
-        recursive: false,
-        include_metadata_changes: false,
-        since: Some(WatchDirectoryCursor(vec![1, 2, 3])),
-        poll_interval: Duration::from_millis(250),
-    };
-    let second_options = WatchDirectoryOptions {
-        recursive: true,
-        include_metadata_changes: true,
-        since: Some(WatchDirectoryCursor(vec![4, 5, 6])),
-        poll_interval: Duration::from_secs(2),
-    };
-
-    let (first, second) = tokio::join!(
-        layer.watch_directory(watch_request(&prefix, first_options.clone()), None),
-        layer.watch_directory(watch_request(&prefix, second_options.clone()), None)
-    );
-    let first = first.expect("first resumable watch opens");
-    let second = second.expect("second resumable watch opens");
-    let calls = transport.calls();
-    assert_eq!(calls.len(), 2, "resumable watches stay 1:1");
-    assert!(calls.contains(&WatchCall {
-        prefix: prefix.clone(),
-        options: first_options,
-    }));
-    assert!(calls.contains(&WatchCall {
-        prefix,
-        options: second_options,
-    }));
-    drop((first, second));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn non_resumable_since_emits_lapsed_before_live_events() {
-    let prefix = Url::parse("s3://bucket/team/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", false).await;
-    let options = WatchDirectoryOptions {
-        since: Some(WatchDirectoryCursor(vec![9, 8, 7])),
-        ..Default::default()
-    };
-    let mut stream = layer
-        .watch_directory(watch_request(&prefix, options), None)
-        .await
-        .expect("watch opens");
-    let live = object_event(prefix.join("live.usd").unwrap(), ChangeKind::Modified, 2);
-    transport.publish(live.clone());
-
-    assert_eq!(
-        next_event(&mut stream),
-        ChangeEvent::Lapsed {
-            since: None,
-            cursor: WatchDirectoryCursor::default(),
-        }
-    );
-    assert_eq!(next_event(&mut stream), live);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn coalesced_upstream_uses_superset_and_subscriber_filters_it() {
     let prefix = Url::parse("s3://bucket/team/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", false).await;
+    let (layer, transport) = layer_with("s3://bucket/").await;
     let options = WatchDirectoryOptions {
         recursive: false,
         include_metadata_changes: false,
-        since: None,
         poll_interval: Duration::from_millis(700),
     };
     let mut stream = layer
@@ -482,7 +478,6 @@ async fn coalesced_upstream_uses_superset_and_subscriber_filters_it() {
             options: WatchDirectoryOptions {
                 recursive: true,
                 include_metadata_changes: true,
-                since: None,
                 poll_interval: options.poll_interval,
             },
         }]
@@ -510,7 +505,7 @@ async fn coalesced_upstream_uses_superset_and_subscriber_filters_it() {
 #[tokio::test]
 async fn coalesced_cadence_floors_zero_before_cohort_minimum() {
     let prefix = Url::parse("s3://bucket/team/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", false).await;
+    let (layer, transport) = layer_with("s3://bucket/").await;
     let zero_options = WatchDirectoryOptions {
         poll_interval: Duration::ZERO,
         ..WatchDirectoryOptions::default()
@@ -534,7 +529,6 @@ async fn coalesced_cadence_floors_zero_before_cohort_minimum() {
             options: WatchDirectoryOptions {
                 recursive: true,
                 include_metadata_changes: true,
-                since: None,
                 poll_interval: Duration::from_millis(1),
             },
         }],
@@ -546,7 +540,7 @@ async fn coalesced_cadence_floors_zero_before_cohort_minimum() {
 #[tokio::test(flavor = "multi_thread")]
 async fn subscriber_and_remove_connection_teardown_drop_upstreams_without_hanging() {
     let prefix = Url::parse("s3://bucket/team/").unwrap();
-    let (layer, transport) = layer_with("s3://bucket/", false).await;
+    let (layer, transport) = layer_with("s3://bucket/").await;
     let (first, second) = tokio::join!(
         layer.watch_directory(
             watch_request(&prefix, WatchDirectoryOptions::default()),
@@ -605,7 +599,6 @@ async fn credential_rotation_cancels_old_stream_and_reauthorizes_same_prefix() {
     let token_file = TempTokenFile::new("principal-a");
     let transport = Arc::new(CountingTransport::deny_rotated_identity(
         "s3://bucket/",
-        false,
         auth_state.clone(),
     ));
     let layer = new_layer_for_tests_with_token_file(
@@ -657,8 +650,7 @@ async fn credential_rotation_cancels_old_stream_and_reauthorizes_same_prefix() {
             None,
         )
         .await
-        .err()
-        .expect("principal B must open and authorize a new physical stream");
+        .expect_err("principal B must open and authorize a new physical stream");
     assert_eq!(denied.code(), ErrorCode::PermissionDenied);
     assert_eq!(
         transport.calls().len(),

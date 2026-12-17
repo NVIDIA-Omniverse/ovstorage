@@ -25,6 +25,16 @@ pub const RETRY_EXHAUSTED_TOTAL: &str = "ovstorage_retry_exhausted_total";
 pub const HUB_CACHE_REQUESTS_TOTAL: &str = "ovstorage_hub_cache_requests_total";
 pub const HUB_CACHE_LOOKUP_DURATION_SECONDS: &str = "ovstorage_hub_cache_lookup_duration_seconds";
 pub const HUB_CACHE_FILLS_TOTAL: &str = "ovstorage_hub_cache_fills_total";
+pub const HUB_CACHE_LEASE_LOST_TOTAL: &str = "ovstorage_hub_cache_lease_lost_total";
+
+// --- Plugin update-stream bridges ---
+
+pub const PLUGIN_BRIDGE_THREADS_STARTED_TOTAL: &str =
+    ovstorage_plugin::consume_v2::BRIDGE_THREADS_STARTED_TOTAL;
+
+// --- Content cache ---
+
+pub const CONTENT_CACHE_RESPONSES_TOTAL: &str = "ovstorage_content_cache_responses_total";
 
 /// Register human-readable descriptions for all ovstorage library
 /// metrics. Safe to call before or after a recorder is installed.
@@ -58,6 +68,18 @@ pub fn describe_metrics() {
     describe_counter!(
         HUB_CACHE_FILLS_TOTAL,
         "hub_cache fill attempts by op, outcome (committed/aborted/skipped), and reason."
+    );
+    describe_counter!(
+        HUB_CACHE_LEASE_LOST_TOTAL,
+        "Held hub_cache delegates whose lease a hub reconnect dropped and could not re-acquire; their files are no longer pinned."
+    );
+    describe_counter!(
+        PLUGIN_BRIDGE_THREADS_STARTED_TOTAL,
+        "Threads started to drain a plugin's blocking update stream, by thread name."
+    );
+    describe_counter!(
+        CONTENT_CACHE_RESPONSES_TOTAL,
+        "Responses received through the content cache, by cache status."
     );
 }
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A loopback fake MinIO that performs **real** presigned SigV4 verification.
+//! A loopback fake MinIO that performs **real** SigV4 verification.
 //!
 //! The point is not to mock S3 — `ScriptedHttpServer` already does that. It is
 //! to recompute the signature the way a strict origin does, so a redirect
@@ -12,10 +12,9 @@
 //! Faithful to MinIO's `doesPresignedSignatureMatch` / `extractSignedHeaders`:
 //!
 //! - A request carrying `X-Amz-Signature` in the query takes the presigned
-//!   path. A request carrying `Authorization: AWS4-HMAC-SHA256` is an ordinary
-//!   SDK call (the `add_connection` verify, multipart init/complete) and gets a
-//!   canned XML answer without signature checks — those are the SDK's own
-//!   requests, not the thing under test.
+//!   path. Strict instances also verify ordinary SDK requests carrying
+//!   `Authorization: AWS4-HMAC-SHA256`; default instances leave those requests
+//!   unverified for control-flow fixtures.
 //! - Every name in `X-Amz-SignedHeaders` is resolved off the wire, with `host`
 //!   taken from the literal `Host:` header. A signed header that is absent is
 //!   `ErrUnsignedHeaders` — a 403, not a silent pass.
@@ -104,16 +103,29 @@ pub struct FakeMinio {
 impl FakeMinio {
     /// Bind an ephemeral loopback port and start serving.
     pub fn spawn() -> Self {
-        Self::spawn_configured(false)
+        Self::spawn_configured(false, false, false)
+    }
+
+    /// Start a strict fake that verifies ordinary SDK signatures and closes
+    /// each connection after one response.
+    ///
+    /// This mode supports forward-proxy fixtures that relay a response by
+    /// reading the upstream connection to EOF.
+    pub fn spawn_strict_closing_connections() -> Self {
+        Self::spawn_configured(false, true, true)
     }
 
     /// Start a fake that closes every verified UploadPart error response before
     /// its declared body length is satisfied.
     pub fn spawn_truncating_upload_part_error() -> Self {
-        Self::spawn_configured(true)
+        Self::spawn_configured(true, false, false)
     }
 
-    fn spawn_configured(truncate_upload_part_error: bool) -> Self {
+    fn spawn_configured(
+        truncate_upload_part_error: bool,
+        close_connections: bool,
+        verify_authorization: bool,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local_addr");
         let state = Arc::new(Mutex::new(FakeState::default()));
@@ -134,7 +146,15 @@ impl FakeMinio {
                     let state = Arc::clone(&state_for_thread);
                     let spawned = thread::Builder::new()
                         .name("ovs-fake-minio-conn".into())
-                        .spawn(move || serve_connection(stream, state, truncate_upload_part_error));
+                        .spawn(move || {
+                            serve_connection(
+                                stream,
+                                state,
+                                truncate_upload_part_error,
+                                close_connections,
+                                verify_authorization,
+                            )
+                        });
                     if spawned.is_err() {
                         return;
                     }
@@ -163,6 +183,15 @@ impl FakeMinio {
     /// Bytes stored under `key` by a successful PUT, if any.
     pub fn object(&self, key: &str) -> Option<Vec<u8>> {
         self.state.lock().unwrap().objects.get(key).cloned()
+    }
+
+    /// Seed one object without making a wire request.
+    pub fn seed_object(&self, key: impl Into<String>, body: impl Into<Vec<u8>>) {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .insert(key.into(), body.into());
     }
 
     /// The reason each 403 fired, in order. Empty on a clean run.
@@ -200,6 +229,8 @@ fn serve_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<FakeState>>,
     truncate_upload_part_error: bool,
+    close_connections: bool,
+    verify_authorization: bool,
 ) {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -209,15 +240,20 @@ fn serve_connection(
         let Some(request) = read_request(&mut stream, &mut pending) else {
             return;
         };
-        let close = request.close;
-        let (response, force_close) = handle_request(request, &state, truncate_upload_part_error);
+        let (response, close) = handle_request(
+            request,
+            &state,
+            truncate_upload_part_error,
+            verify_authorization,
+            close_connections,
+        );
         if stream.write_all(&response).is_err() || stream.flush().is_err() {
             return;
         }
         // Honor `Connection: close`. A client that asks for it may block on
         // read-to-EOF rather than on the response framing, so holding the
         // socket open would hang it instead of answering it.
-        if close || force_close {
+        if close {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return;
         }
@@ -287,6 +323,8 @@ fn handle_request(
     request: WireRequest,
     state: &Arc<Mutex<FakeState>>,
     truncate_upload_part_error: bool,
+    verify_authorization: bool,
+    close_connections: bool,
 ) -> (Vec<u8>, bool) {
     let (path, query) = match request.target.split_once('?') {
         Some((path, query)) => (path.to_string(), query.to_string()),
@@ -298,7 +336,7 @@ fn handle_request(
     let is_upload_part = request.method == "PUT"
         && pairs.iter().any(|(name, _)| name == "uploadId")
         && pairs.iter().any(|(name, _)| name == "partNumber");
-    let (status, body, extra_headers, declared_body_len, force_close) = if presigned {
+    let (status, body, mut extra_headers, declared_body_len, force_close) = if presigned {
         match verify_presigned(&request, &path, &pairs) {
             Ok(()) if truncate_upload_part_error && is_upload_part => {
                 let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error>\
@@ -326,14 +364,34 @@ fn handle_request(
                 )
             }
         }
+    } else if verify_authorization {
+        match verify_authorization_header(&request, &path, &pairs) {
+            Ok(()) => {
+                let (status, body, extra_headers) = dispatch(&request, &path, &pairs, state);
+                (status, body, extra_headers, None, false)
+            }
+            Err(reason) => {
+                state.lock().unwrap().rejections.push(reason.clone());
+                (
+                    403,
+                    error_xml("SignatureDoesNotMatch", &reason).into_bytes(),
+                    Vec::new(),
+                    None,
+                    false,
+                )
+            }
+        }
     } else {
-        // An ordinary SDK call (SigV4 in the `Authorization` header): the
-        // verify probe and the multipart control-plane. Answered canned; the
-        // redirect replay is what this fixture exists to check.
         let (status, body, extra_headers) = dispatch(&request, &path, &pairs, state);
         (status, body, extra_headers, None, false)
     };
 
+    // Announce a server-initiated close before the SDK can pool this socket
+    // and race its next request against the connection shutdown.
+    let close = close_connections || request.close || force_close;
+    if close && header_of(&extra_headers, "connection").is_none() {
+        extra_headers.push(("Connection".into(), "close".into()));
+    }
     state.lock().unwrap().requests.push(RecordedRequest {
         method: request.method,
         path,
@@ -345,7 +403,7 @@ fn handle_request(
     });
     (
         http_response(status, &body, &extra_headers, declared_body_len),
-        force_close,
+        close,
     )
 }
 
@@ -358,15 +416,15 @@ fn dispatch(
 ) -> (u16, Vec<u8>, Vec<(String, String)>) {
     let key = object_key(path);
     let has = |name: &str| pairs.iter().any(|(found, _)| found == name);
-    let etag = format!(
-        "\"{}\"",
-        &hex(&Sha256::digest(request.body.as_slice()))[..32]
-    );
+    let etag = content_etag(&request.body);
 
     match request.method.as_str() {
         "GET" if has("list-type") => (200, list_bucket_xml().into_bytes(), Vec::new()),
         "GET" => match state.lock().unwrap().objects.get(&key).cloned() {
-            Some(bytes) => (200, bytes, vec![("ETag".into(), etag)]),
+            Some(bytes) => {
+                let etag = content_etag(&bytes);
+                (200, bytes, vec![("ETag".into(), etag)])
+            }
             None => (
                 404,
                 error_xml("NoSuchKey", "not stored by the fake").into_bytes(),
@@ -378,7 +436,7 @@ fn dispatch(
                 200,
                 Vec::new(),
                 vec![
-                    ("ETag".into(), etag),
+                    ("ETag".into(), content_etag(bytes)),
                     ("x-amz-content-length".into(), bytes.len().to_string()),
                 ],
             ),
@@ -410,6 +468,11 @@ fn dispatch(
     }
 }
 
+/// PUT, GET and HEAD report the same validator for the same object bytes.
+fn content_etag(bytes: &[u8]) -> String {
+    format!("\"{}\"", &hex(&Sha256::digest(bytes))[..32])
+}
+
 /// The S3 object key: the request path minus the leading `/bucket/`. The layer
 /// is configured path-style, so the first segment is always the bucket.
 fn object_key(path: &str) -> String {
@@ -421,8 +484,209 @@ fn object_key(path: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Presigned SigV4 verification
+// SigV4 verification
 // ---------------------------------------------------------------------------
+
+struct CredentialScope {
+    scope: String,
+    date: String,
+    region: String,
+    service: String,
+}
+
+fn parse_credential_scope(credential: &str) -> Result<CredentialScope, String> {
+    // `<access-key>/<date>/<region>/<service>/aws4_request`. The access key may
+    // itself contain slashes in principle, so split from the right.
+    let segments: Vec<&str> = credential.split('/').collect();
+    if segments.len() < 5 {
+        return Err(format!("credential is malformed: '{credential}'"));
+    }
+    let scope_parts = &segments[segments.len() - 4..];
+    let access_key = segments[..segments.len() - 4].join("/");
+    if access_key != ACCESS_KEY {
+        return Err(format!("unknown access key '{access_key}'"));
+    }
+    if scope_parts[3] != "aws4_request" {
+        return Err(format!(
+            "credential has an invalid terminator: '{}'",
+            scope_parts[3]
+        ));
+    }
+    Ok(CredentialScope {
+        scope: scope_parts.join("/"),
+        date: scope_parts[0].to_string(),
+        region: scope_parts[1].to_string(),
+        service: scope_parts[2].to_string(),
+    })
+}
+
+fn normalized_header_value(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_was_space = false;
+    for character in value.trim_matches(' ').chars() {
+        if character == ' ' && previous_was_space {
+            continue;
+        }
+        normalized.push(character);
+        previous_was_space = character == ' ';
+    }
+    normalized
+}
+
+fn canonical_header_block(
+    request: &WireRequest,
+    signed_headers: &str,
+) -> Result<(String, String), String> {
+    let mut names: Vec<&str> = signed_headers
+        .split(';')
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("signed-header list is empty".to_string());
+    }
+    names.sort_unstable();
+    names.dedup();
+
+    let mut canonical_headers = String::new();
+    for name in &names {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err(format!("signed header '{name}' is not lowercase"));
+        }
+        let values: Vec<String> = request
+            .headers
+            .iter()
+            .filter(|(found, _)| found.eq_ignore_ascii_case(name))
+            .map(|(_, value)| normalized_header_value(value))
+            .collect();
+        if values.is_empty() {
+            return Err(format!(
+                "signed header '{name}' is absent from the request (ErrUnsignedHeaders)"
+            ));
+        }
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&values.join(","));
+        canonical_headers.push('\n');
+    }
+    Ok((canonical_headers, names.join(";")))
+}
+
+fn canonical_query(pairs: &[(String, String)], excluded_name: Option<&str>) -> String {
+    let mut canonical_pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .filter(|(name, _)| excluded_name != Some(name.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    canonical_pairs.sort_unstable();
+    canonical_pairs
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+struct CanonicalRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: &'a str,
+    headers: &'a str,
+    signed_headers: &'a str,
+    payload_hash: &'a str,
+}
+
+fn verify_signature(
+    request: CanonicalRequest<'_>,
+    credential: &str,
+    amz_date: &str,
+    provided: &str,
+) -> Result<(), String> {
+    let credential = parse_credential_scope(credential)?;
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        request.method,
+        request.path,
+        request.query,
+        request.headers,
+        request.signed_headers,
+        request.payload_hash,
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        credential.scope,
+        hex(&Sha256::digest(canonical_request.as_bytes())),
+    );
+    let expected = hex(&hmac_sha256(
+        &signing_key(
+            SECRET_KEY,
+            &credential.date,
+            &credential.region,
+            &credential.service,
+        ),
+        string_to_sign.as_bytes(),
+    ));
+    if expected == provided {
+        return Ok(());
+    }
+    Err(format!(
+        "SignatureDoesNotMatch: signed headers [{}] resolved to [{}]; canonical request was {:?}",
+        request.signed_headers,
+        request.headers.trim_end().replace('\n', ", "),
+        canonical_request,
+    ))
+}
+
+/// Recompute an ordinary SDK request's Authorization-header signature.
+fn verify_authorization_header(
+    request: &WireRequest,
+    path: &str,
+    pairs: &[(String, String)],
+) -> Result<(), String> {
+    let authorization =
+        header_of(&request.headers, "authorization").ok_or("Authorization header is missing")?;
+    let parameters = authorization
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .ok_or_else(|| format!("unsupported Authorization value '{authorization}'"))?;
+
+    let mut credential = None;
+    let mut signed_headers = None;
+    let mut provided = None;
+    for parameter in parameters.split(',') {
+        let (name, value) = parameter
+            .trim()
+            .split_once('=')
+            .ok_or_else(|| format!("malformed Authorization parameter '{parameter}'"))?;
+        match name {
+            "Credential" => credential = Some(value),
+            "SignedHeaders" => signed_headers = Some(value),
+            "Signature" => provided = Some(value),
+            _ => {}
+        }
+    }
+    let credential = credential.ok_or("Authorization Credential is missing")?;
+    let signed_headers = signed_headers.ok_or("Authorization SignedHeaders is missing")?;
+    let provided = provided.ok_or("Authorization Signature is missing")?;
+    let amz_date = header_of(&request.headers, "x-amz-date").ok_or("x-amz-date is missing")?;
+    let (canonical_headers, signed_header_list) = canonical_header_block(request, signed_headers)?;
+    let canonical_query = canonical_query(pairs, None);
+    let payload_hash = header_of(&request.headers, "x-amz-content-sha256")
+        .map(str::to_string)
+        .unwrap_or_else(|| hex(&Sha256::digest(request.body.as_slice())));
+
+    verify_signature(
+        CanonicalRequest {
+            method: &request.method,
+            path,
+            query: &canonical_query,
+            headers: &canonical_headers,
+            signed_headers: &signed_header_list,
+            payload_hash: &payload_hash,
+        },
+        credential,
+        amz_date,
+        provided,
+    )
+}
 
 /// Recompute the presigned signature and compare. `Err(reason)` is a 403; the
 /// reason names what diverged, so a failing test is self-diagnosing.
@@ -449,61 +713,8 @@ fn verify_presigned(
         decode(query("X-Amz-SignedHeaders").ok_or("X-Amz-SignedHeaders is missing")?);
     let provided = query("X-Amz-Signature").ok_or("X-Amz-Signature is missing")?;
 
-    // `<access-key>/<date>/<region>/<service>/aws4_request`. The access key may
-    // itself contain slashes in principle, so split from the right.
-    let segments: Vec<&str> = credential.split('/').collect();
-    if segments.len() < 5 {
-        return Err(format!("X-Amz-Credential is malformed: '{credential}'"));
-    }
-    let scope_parts = &segments[segments.len() - 4..];
-    let access_key = segments[..segments.len() - 4].join("/");
-    if access_key != ACCESS_KEY {
-        return Err(format!("unknown access key '{access_key}'"));
-    }
-    let scope = scope_parts.join("/");
-    let (date, region, service) = (scope_parts[0], scope_parts[1], scope_parts[2]);
-
-    // Resolve every signed header off the wire. MinIO answers `ErrUnsignedHeaders`
-    // when one is missing rather than signing around it — which is exactly how a
-    // replay that drops or renames a signed header surfaces as a 403.
-    let mut canonical_headers = String::new();
-    let mut names: Vec<&str> = signed_headers
-        .split(';')
-        .filter(|s| !s.is_empty())
-        .collect();
-    names.sort_unstable();
-    for name in &names {
-        let value = if *name == "host" {
-            // MinIO reads `r.Host`, i.e. the literal Host header, so the
-            // canonical value is the authority including any non-default port.
-            header_of(&request.headers, "host")
-                .ok_or_else(|| "signed header 'host' is absent from the request".to_string())?
-        } else {
-            header_of(&request.headers, name).ok_or_else(|| {
-                format!("signed header '{name}' is absent from the request (ErrUnsignedHeaders)")
-            })?
-        };
-        canonical_headers.push_str(name);
-        canonical_headers.push(':');
-        canonical_headers.push_str(value.trim());
-        canonical_headers.push('\n');
-    }
-    let signed_header_list = names.join(";");
-
-    // Canonical query: the raw wire pairs minus the signature, sorted by
-    // encoded name then encoded value. Sorting the pairs (not the joined
-    // `k=v` strings) is what keeps prefix-related names in AWS's order.
-    let mut canonical_pairs: Vec<(&str, &str)> = pairs
-        .iter()
-        .filter(|(name, _)| name != "X-Amz-Signature")
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    canonical_pairs.sort_unstable();
-    let canonical_query = canonical_pairs
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("&");
+    let (canonical_headers, signed_header_list) = canonical_header_block(request, &signed_headers)?;
+    let canonical_query = canonical_query(pairs, Some("X-Amz-Signature"));
 
     // MinIO's `getContentSha256Cksum` for a presigned request: the query value,
     // then the header, else UNSIGNED-PAYLOAD.
@@ -514,29 +725,19 @@ fn verify_presigned(
 
     // The path arrives percent-encoded exactly as the signer encoded it, so it
     // is used verbatim as the canonical URI.
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        request.method, path, canonical_query, canonical_headers, signed_header_list, payload_hash,
-    );
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date,
-        scope,
-        hex(&Sha256::digest(canonical_request.as_bytes())),
-    );
-    let expected = hex(&hmac_sha256(
-        &signing_key(SECRET_KEY, date, region, service),
-        string_to_sign.as_bytes(),
-    ));
-    if expected == provided {
-        return Ok(());
-    }
-    Err(format!(
-        "SignatureDoesNotMatch: signed headers [{signed_header_list}] resolved to \
-         [{}]; canonical request was {:?}",
-        canonical_headers.trim_end().replace('\n', ", "),
-        canonical_request,
-    ))
+    verify_signature(
+        CanonicalRequest {
+            method: &request.method,
+            path,
+            query: &canonical_query,
+            headers: &canonical_headers,
+            signed_headers: &signed_header_list,
+            payload_hash: &payload_hash,
+        },
+        &credential,
+        &amz_date,
+        provided,
+    )
 }
 
 /// The SigV4 signing key: `HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request")`.
@@ -691,8 +892,8 @@ fn complete_multipart_xml(key: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Send a request to `endpoint` byte-for-byte as given and return
-/// `(status, body)`. Used to replay a captured presigned request with one
-/// header deliberately tampered, proving the verifier is not vacuous.
+/// `(status, body)`. Used to replay a captured signed request with one header
+/// deliberately tampered, proving the verifier is not vacuous.
 pub fn send_raw(
     endpoint: &str,
     method: &str,
@@ -709,8 +910,13 @@ pub fn send_raw(
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    head.push_str("Connection: close\r\n\r\n");
+    if header_of(headers, "content-length").is_none() {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if header_of(headers, "connection").is_none() {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes()).expect("write head");
     stream.write_all(body).expect("write body");
     stream.flush().expect("flush");

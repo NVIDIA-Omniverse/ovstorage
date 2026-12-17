@@ -61,7 +61,20 @@ use ovstorage::{
 };
 use ovstorage_plugin::Url;
 
-const PLUGIN_PATH: &str = env!("OVSTORAGE_PLUGIN_TEST_ALLOC_SO");
+// Cargo can reuse build-script output after target/ moves to another checkout.
+// Use only the platform filename from build.rs and resolve the profile directory
+// beside this running test binary, which Cargo places in <profile>/deps/.
+fn plugin_path() -> std::path::PathBuf {
+    let executable = std::env::current_exe().expect("test executable path");
+    let profile_dir = executable
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("test executable is under <profile>/deps");
+    let filename = std::path::Path::new(env!("OVSTORAGE_PLUGIN_TEST_ALLOC_SO"))
+        .file_name()
+        .expect("test plugin filename");
+    profile_dir.join(filename)
+}
 
 /// Round-trip counts for the two samples. The gap is what the assertion
 /// measures; both samples run after warm-up.
@@ -84,7 +97,7 @@ fn counter(symbol: &[u8]) -> i64 {
     // SAFETY: the library is already loaded by the Stack under test; this
     // only takes another reference to it and reads a plain counter export.
     unsafe {
-        let lib = libloading::Library::new(PLUGIN_PATH).expect("reopen instrumented plugin");
+        let lib = libloading::Library::new(plugin_path()).expect("reopen instrumented plugin");
         let read: libloading::Symbol<extern "C" fn() -> i64> =
             lib.get(symbol).expect("counter export");
         read()
@@ -189,10 +202,12 @@ async fn open_stack() -> Fixture {
     std::mem::forget(temp);
 
     // SAFETY: the test harness intentionally opts into this test-only plugin.
-    let factories = unsafe { ovstorage::load_layer_plugin(PLUGIN_PATH, true) }
+    let factories = unsafe { ovstorage::load_layer_plugin(plugin_path(), true) }
         .expect("load instrumented test layer plugin");
     let stack = ovstorage::host::build_stack(
         &StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("test".into()),
             layers: HashMap::from([(
                 "test".into(),
@@ -202,6 +217,7 @@ async fn open_stack() -> Fixture {
                 },
             )]),
             connections: Vec::new(),
+            ..Default::default()
         },
         factories,
     )

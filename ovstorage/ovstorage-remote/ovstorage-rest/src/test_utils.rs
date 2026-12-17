@@ -16,6 +16,41 @@ use ovstorage_authz::UserMetadataKinds;
 use crate::stack::rest_stack_config;
 use crate::{GatewayStack, GatewayStackBuilder, RestJwtParams};
 
+/// Holds the one auth `TempDir` for the whole test process so the `dtor` below
+/// has a `'static` handle to it. The substrate opened against this root is
+/// parked in a never-dropped `static`, so `TempDir::drop` never runs on it; the
+/// exit hook removes the directory explicitly instead.
+static TEST_AUTH_ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+/// Exit cleanup of the per-process auth root.
+///
+/// The SQLite store and lock opened here are held by a never-dropped `static`
+/// in the loader, so their handles are still open when this atexit dtor runs.
+/// On Linux/macOS unlinking open files succeeds even so; on Windows SQLite opens
+/// its db/-wal/-shm without `FILE_SHARE_DELETE`, so an open handle blocks
+/// removal. Releasing the substrate's handles first drops those files, after
+/// which the root removes cleanly on every platform. The `let _ =` still
+/// swallows a residual error rather than failing the test binary at exit.
+#[ctor::dtor]
+fn remove_test_auth_root() {
+    if let Some(root) = TEST_AUTH_ROOT.get() {
+        ovstorage::close_auth_substrate_handles_for_test();
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+}
+
+pub(crate) fn test_auth_root() -> PathBuf {
+    TEST_AUTH_ROOT
+        .get_or_init(|| {
+            tempfile::Builder::new()
+                .prefix("ovstorage-rest-test-auth-")
+                .tempdir()
+                .expect("create REST test auth directory")
+        })
+        .path()
+        .to_path_buf()
+}
+
 /// Assemble the built-in auth layer's [`LayerConfig`] for tests: an unset policy
 /// is the explicit anonymous allow-all (the single allow-all home in the auth
 /// crate), a set policy gates, and JWT params configure `Tcp` bearer authn.
@@ -124,14 +159,11 @@ async fn build_test_gateway(
     jwt: Option<RestJwtParams>,
     disclose_redirect_credentials: bool,
 ) -> GatewayStack {
-    // Deliberately ONE directory per process, with no uniquifying suffix.
+    // Deliberately ONE directory per process.
     // `ovstorage::init_auth_substrate` keeps a process-global substrate and
     // rejects a second call naming a different `auth_dir`, so a per-fixture
-    // auth root makes every gateway after the first fail to build. The pid
-    // is all the isolation this name needs, and all it may have.
-    let auth_root =
-        std::env::temp_dir().join(format!("ovstorage-rest-test-auth-{}", std::process::id()));
-    std::fs::create_dir_all(&auth_root).unwrap();
+    // auth root makes every gateway after the first fail to build.
+    let auth_root = test_auth_root();
     let auth_config = test_auth_config(policy_toml, jwt.as_ref());
     let builder = GatewayStackBuilder::new()
         .plugin_dir(workspace_plugin_dir())
@@ -197,7 +229,7 @@ pub(crate) fn signed_test_jwt_with_nbf(
             exp: jwt_timestamp(expiry_offset_seconds),
             nbf: jwt_timestamp(nbf_offset_seconds),
         },
-        &jsonwebtoken::EncodingKey::from_secret(secret),
+        &jsonwebtoken::EncodingKey::from_secret(secret).unwrap(),
     )
     .unwrap()
 }
@@ -244,6 +276,10 @@ pub(crate) fn spawn_test_jwks_server(
         }),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+    )]
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();

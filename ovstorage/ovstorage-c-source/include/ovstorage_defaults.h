@@ -14,12 +14,13 @@ extern "C" {
 #endif
 
 /**
- * A complete wrapper vtable whose operational slots delegate to the wrapped
+ * A complete wrapper vtable whose ordinary slots delegate to the wrapped
  * Layer. Copy this table, then replace the slots the wrapper decorates.
  * `_reserved` slots are NULL, meaning "not implemented"; leave them NULL.
- * Each default slot passes the caller's `on_complete` and `user_data`
+ * Each delegating slot passes the caller's `on_complete` and `user_data`
  * straight to the inner Layer, so the completion fires for the original
  * receiver unchanged.
+ * `watch_directory_push` uses the bridge documented below.
  *
  * State-layout contract (mandatory): every slot left at its default locates
  * the wrapped Layer by casting `state` to `OvStoragePlugin_LayerHandle *`,
@@ -74,7 +75,8 @@ extern "C" {
 extern const OvStoragePlugin_LayerVTableV1 OVSTORAGE_PASSTHROUGH_VTABLE;
 
 /**
- * A complete backend vtable whose operational slots report Unsupported.
+ * A complete backend vtable with Unsupported operation defaults. The
+ * `watch_directory_push` slot uses the bridge documented below.
  *
  * Backend implementations should start from a copy of this table and patch
  * in every slot they support. For example:
@@ -87,8 +89,63 @@ extern const OvStoragePlugin_LayerVTableV1 OVSTORAGE_PASSTHROUGH_VTABLE;
  *         my_vtable.stat = my_stat;
  *         my_vtable.read = my_read;
  *     }
+ *
+ * The default `update_layer_config` slot answers Unsupported for every
+ * target. A router keeps searching past Unsupported, so a later child that
+ * owns the target is still reached, but a request naming no layer then
+ * reports Unsupported. A backend patches that slot to answer NotFound for any
+ * target other than its own instance name to keep that answer NotFound.
  */
 extern const OvStoragePlugin_LayerVTableV1 OVSTORAGE_UNSUPPORTED_VTABLE;
+
+/**
+ * Adapt the specified Layer's own pull watch to owner-driven push delivery.
+ * Both default tables install `ovstorage_plugin_watch_directory_push_bridge`.
+ * The push slot receives a borrowed Layer handle and bridges that handle's
+ * own, possibly decorated, pull slot. This works across independently linked
+ * images and when the Layer is imported by either a C or Rust host.
+ *
+ * The helper copies the sink during the call. An unsuccessful open completes
+ * once without touching the sink. On success, completion returns before any
+ * sink delivery, then a detached bridge thread pulls events in order. Each
+ * event transfers ownership by value; the sink returns promptly without
+ * calling into the producer. Exactly one terminal callback follows: Ended
+ * (also after cancellation), or Failed with an owned heap Error. The sink
+ * frees that Error with ovstorage_plugin_error_free. Keep the sink context,
+ * callbacks and Layer alive until terminal delivery returns. The bridge
+ * retains cancellation until the pull stream is reclaimed.
+ */
+void ovstorage_plugin_watch_directory_push_bridge_over(
+    const OvStoragePlugin_LayerVTableV1 *vtable,
+    void *state,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data);
+
+/** Bridge the borrowed owner's own pull slot. The handle pointer is borrowed
+ * for the synchronous prologue; the caller keeps the Layer alive through
+ * terminal delivery. A NULL owner is rejected with an InvalidArgument
+ * completion after releasing the owned request, without invoking the sink. */
+void ovstorage_plugin_watch_directory_push_bridge(
+    const OvStoragePlugin_LayerHandle *owner,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data);
+
+/** Forward directly to the inner push slot using the wrapper state-layout
+ * contract above. Pure passthrough wrappers may install this to avoid a
+ * bridge thread; wrappers decorating the pull watch keep the default bridge. */
+void ovstorage_passthrough_watch_directory_push(
+    const OvStoragePlugin_LayerHandle *owner,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data);
 
 /**
  * Release a request an operation slot declined.
@@ -203,6 +260,9 @@ void ovstorage_plugin_create_directory_request_release(
 void ovstorage_plugin_delete_directory_request_release(
     const OvStoragePlugin_DeleteDirectoryRequest *request);
 
+void ovstorage_plugin_update_layer_config_request_release(
+    const OvStoragePlugin_UpdateLayerConfigRequest *request);
+
 void ovstorage_plugin_root_info_for_request_release(
     const OvStoragePlugin_RootInfoForRequest *request);
 
@@ -218,6 +278,9 @@ void ovstorage_plugin_remove_connection_request_release(
 void ovstorage_plugin_update_connection_credentials_request_release(
     const OvStoragePlugin_UpdateConnectionCredentialsRequest *request);
 
+void ovstorage_plugin_replace_connection_request_release(
+    const OvStoragePlugin_ReplaceConnectionRequest *request);
+
 void ovstorage_plugin_update_connection_attributes_request_release(
     const OvStoragePlugin_UpdateConnectionAttributesRequest *request);
 
@@ -229,6 +292,19 @@ void ovstorage_plugin_list_address_roots_request_release(
 
 void ovstorage_plugin_list_connections_request_release(
     const OvStoragePlugin_ListConnectionsRequest *request);
+
+void ovstorage_plugin_current_access_token_request_release(
+    const OvStoragePlugin_CurrentAccessTokenRequest *request);
+
+/** Forward `current_access_token` to the inner Layer using the wrapper
+ * state-layout contract above. `OVSTORAGE_PASSTHROUGH_VTABLE` installs it;
+ * a wrapper that patches other slots into a copy of that table keeps it. */
+void ovstorage_passthrough_current_access_token(
+    void *state,
+    const OvStoragePlugin_CurrentAccessTokenRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -7,12 +7,63 @@ build-backend = "maturin"
 
 [project]
 name = "ovstorage"
-version = "0.3.0"
+version = "0.5.0"
 requires-python = ">=3.10"
-description = "Python bindings for ovstorage"
+description = "One async Python API for local files, HTTP, S3, Azure Blob, Google Cloud Storage, the Hugging Face Hub (hf://) and NVIDIA Omniverse storage (omniverse://)"
 readme = { file = "PYPI_README.md", content-type = "text/markdown" }
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+keywords = [
+    "storage",
+    "object-storage",
+    "cloud-storage",
+    "s3",
+    "azure-blob",
+    "gcs",
+    "huggingface",
+    "hf",
+    "omniverse",
+    "nucleus",
+    "openusd",
+    "usd",
+    "asset-resolver",
+    "digital-twin",
+    "robotics",
+    "mcp",
+    "async",
+]
+# The published wheels are cp310-abi3 for Linux (glibc 2.34) and Windows, and
+# CI runs them on Python 3.10 to 3.14; add a macOS classifier when a macOS
+# wheel ships. No licence classifier: the SPDX `license` field supersedes it
+# (PEP 639).
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Filesystems",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/NVIDIA-Omniverse/ovstorage"
+Documentation = "https://nvidia-omniverse.github.io/ovstorage/"
+Repository = "https://github.com/NVIDIA-Omniverse/ovstorage"
+"Release notes" = "https://github.com/NVIDIA-Omniverse/ovstorage/releases"
 
 [dependency-groups]
 dev = ["mypy>=1.10", "pytest>=8", "pytest-asyncio>=0.23"]
@@ -33,3 +84,13 @@ include = [
     # the sdist, which must stay a source distribution.
     { path = "ovstorage/plugins/*", format = "wheel" },
 ]
+
+# The wheel ships no SBOM. maturin 1.12 and later write one into
+# `.dist-info/sboms/` by default: `rust` is the extension crate's CycloneDX SBOM
+# (which omits the crates in the bundled plugins) and `auditwheel` the one for
+# libraries grafted during wheel repair. Release compliance generates its own
+# SBOMs at release time, and `_release_platforms.verify_wheel` refuses a wheel
+# that carries one. Earlier maturin versions ignore this table and write no SBOM.
+[tool.maturin.sbom]
+rust = false
+auditwheel = false

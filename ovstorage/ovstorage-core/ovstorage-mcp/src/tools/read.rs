@@ -5,7 +5,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ovstorage::ext::LayerExt;
 use ovstorage::{
-    ByteRange, Error, ErrorCode, EtagStrength, ListOptions, ObjectInfo, ReadOptions, StatOptions,
+    ByteRange, Error, ErrorCode, EtagStrength, InfoFields, ListOptions, ObjectInfo, ReadOptions,
+    StatOptions,
 };
 use rmcp::ErrorData;
 use rmcp::handler::server::wrapper::Parameters;
@@ -45,7 +46,7 @@ pub struct CapabilitiesResult {
     pub populates_effective_permissions_on_stat: bool,
     pub supports_access_check: bool,
     pub supports_watch_directory: bool,
-    pub watch_directory_resumable: bool,
+    pub supports_if_match_delete: bool,
     pub watch_directory_max_lag_ms: Option<u128>,
     pub redirect_size_threshold: Option<u64>,
 }
@@ -54,6 +55,7 @@ pub struct CapabilitiesResult {
 #[serde(deny_unknown_fields)]
 pub struct StatParams {
     pub address: String,
+    /// Request size, modification time, etag, permissions and last writer.
     #[serde(default)]
     pub full_metadata: bool,
     /// Pay for the version lookup so `versioned_address` is populated where
@@ -75,8 +77,13 @@ pub struct StatResult {
     pub etag_strength: Option<String>,
     pub version: Option<String>,
     /// Address that names this version of the object (a pin, not an
-    /// identity); `null` when the backend does not version it or the caller
-    /// did not ask.
+    /// identity). On a `stat` answer, `null` means the backend does not
+    /// version it, or the caller did not ask and the answer was not free. A
+    /// write or copy result may carry the pin of the version that operation
+    /// created; `null` there means only that the result supplies no known
+    /// pin. It does not establish that the object is unversioned, and a
+    /// later `stat` reports the version current at that time, which another
+    /// writer may have created.
     pub versioned_address: Option<String>,
     pub user_metadata: serde_json::Map<String, serde_json::Value>,
     pub system_metadata: serde_json::Map<String, serde_json::Value>,
@@ -89,8 +96,12 @@ pub struct ListParams {
     pub prefix: String,
     #[serde(default)]
     pub recursive: bool,
+    /// Upper bound on the entries collected into one result. Defaults to
+    /// 1000. When the directory holds more, the result carries `truncated:
+    /// true`; there is no continuation token, so narrow the prefix or turn
+    /// off `recursive` to see the rest.
     pub max_results: Option<u32>,
-    pub page_token: Option<String>,
+    /// Request size, modification time, etag, permissions and last writer.
     #[serde(default)]
     pub full_metadata: bool,
     /// Pay for the version lookup so every item carries `versioned_address`
@@ -116,8 +127,13 @@ pub struct ListEntry {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListResult {
     pub items: Vec<ListEntry>,
-    pub next_page_token: Option<String>,
+    /// `true` when the directory holds more entries than `max_results`
+    /// allowed into `items`. A truncated listing is not the whole directory.
+    pub truncated: bool,
 }
+
+/// Entries collected by `ovstorage_list` when the caller sets no bound.
+pub const DEFAULT_LIST_MAX_RESULTS: u32 = 1000;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -197,7 +213,7 @@ impl OvstorageServer {
                     .populates_effective_permissions_on_stat,
                 supports_access_check: caps.supports_access_check,
                 supports_watch_directory: caps.supports_watch_directory,
-                watch_directory_resumable: caps.watch_directory_resumable,
+                supports_if_match_delete: caps.supports_if_match_delete,
                 watch_directory_max_lag_ms: caps.watch_directory_max_lag.map(|d| d.as_millis()),
                 redirect_size_threshold: caps.redirect_size_threshold,
             })
@@ -218,7 +234,7 @@ impl OvstorageServer {
                 .stat(
                     addr,
                     StatOptions {
-                        full_metadata: params.full_metadata,
+                        fields: InfoFields::from_legacy_full_metadata(params.full_metadata),
                         versioned_address: params.versioned_address,
                     },
                     None,
@@ -230,30 +246,32 @@ impl OvstorageServer {
         library_result_to_tool_result("ovstorage_stat", outcome)
     }
 
-    #[tool(description = "List one page of entries under `prefix`.")]
+    #[tool(
+        description = "List up to `max_results` entries under `prefix` (default 1000); `truncated` reports when the directory holds more."
+    )]
     pub async fn ovstorage_list(
         &self,
         Parameters(params): Parameters<ListParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let outcome = async {
             let prefix = ovstorage::address::parse(&params.prefix)?;
-            let page = self
+            let max_entries = params.max_results.unwrap_or(DEFAULT_LIST_MAX_RESULTS) as usize;
+            let listing = self
                 .stack()
-                .list_page(
+                .list_collect(
                     prefix,
                     ListOptions {
                         recursive: params.recursive,
-                        max_results: params.max_results,
-                        page_token: params.page_token,
-                        full_metadata: params.full_metadata,
+                        fields: InfoFields::from_legacy_full_metadata(params.full_metadata),
                         versioned_address: params.versioned_address,
                     },
+                    max_entries,
                     None,
                 )
                 .await?;
             Ok(ListResult {
-                items: page.items.into_iter().map(info_to_list_entry).collect(),
-                next_page_token: page.next_page_token,
+                items: listing.items.into_iter().map(info_to_list_entry).collect(),
+                truncated: listing.truncated,
             })
         }
         .await;
@@ -363,6 +381,37 @@ fn system_time_to_unix_nanos(value: std::time::SystemTime) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_and_list_decode_the_legacy_metadata_flag() {
+        let legacy_fields = InfoFields::SIZE
+            | InfoFields::MTIME
+            | InfoFields::ETAG
+            | InfoFields::PERMISSIONS
+            | InfoFields::MODIFIED_BY;
+        for (value, expected) in [
+            (None, InfoFields::empty()),
+            (Some(false), InfoFields::empty()),
+            (Some(true), legacy_fields),
+        ] {
+            let mut stat = serde_json::json!({"address": "file:///tmp/x"});
+            let mut list = serde_json::json!({"prefix": "file:///tmp"});
+            if let Some(value) = value {
+                stat["full_metadata"] = value.into();
+                list["full_metadata"] = value.into();
+            }
+            let stat: StatParams = serde_json::from_value(stat).unwrap();
+            let list: ListParams = serde_json::from_value(list).unwrap();
+            assert_eq!(
+                InfoFields::from_legacy_full_metadata(stat.full_metadata),
+                expected
+            );
+            assert_eq!(
+                InfoFields::from_legacy_full_metadata(list.full_metadata),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn etag_strength_projects_to_mcp_values() {

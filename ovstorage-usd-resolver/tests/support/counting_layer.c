@@ -25,6 +25,10 @@ enum
 static uint64_t g_counts[OVS_COUNT_N];
 static OvStoragePlugin_LayerVTableV1 g_counting_vtable;
 static pthread_once_t g_counting_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_message_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_last_message_present;
+static char g_last_message[1024];
+static size_t g_last_message_length;
 
 static void bump(int which)
 {
@@ -70,6 +74,24 @@ static void counting_write(void *state,
                            void *user_data)
 {
     bump(OVS_COUNT_WRITE);
+    pthread_mutex_lock(&g_message_mutex);
+    g_last_message_present = 0;
+    g_last_message_length = 0;
+    /* Check the outer size first, before inspecting even options.struct_size. */
+    if (request->struct_size >= offsetof(OvStoragePlugin_WriteRequest, options)
+            + offsetof(OvStoragePlugin_WriteOptions, message)
+            + sizeof(OvStoragePlugin_Optional_Str)
+        && request->options.struct_size >= offsetof(OvStoragePlugin_WriteOptions, message)
+            + sizeof(OvStoragePlugin_Optional_Str)
+        && request->options.message.present && request->options.message.value.ptr != NULL) {
+        g_last_message_present = 1;
+        g_last_message_length = request->options.message.value.len;
+        if (g_last_message_length > sizeof(g_last_message)) {
+            g_last_message_length = sizeof(g_last_message);
+        }
+        memcpy(g_last_message, request->options.message.value.ptr, g_last_message_length);
+    }
+    pthread_mutex_unlock(&g_message_mutex);
     OVSTORAGE_PASSTHROUGH_VTABLE.write(state, request, cancel, on_complete, user_data);
 }
 
@@ -113,7 +135,7 @@ static void init_counting_vtable(void)
     g_counting_vtable.drop = counting_drop;
 }
 
-OvStorage_Status ovs_counting_wrap_exported(OvStoragePlugin_LayerHandle inner,
+ovstorage_status_t ovs_counting_wrap_exported(OvStoragePlugin_LayerHandle inner,
                                             OvStoragePlugin_LayerHandle *out)
 {
     OvStoragePlugin_LayerHandle *state;
@@ -122,41 +144,41 @@ OvStorage_Status ovs_counting_wrap_exported(OvStoragePlugin_LayerHandle inner,
     state = (OvStoragePlugin_LayerHandle *)malloc(sizeof(*state));
     if (state == NULL) {
         inner.vtable->drop(inner.state);
-        return OvStorage_Status_Internal;
+        return OVSTORAGE_STATUS_INTERNAL;
     }
     *state = inner;
     pthread_once(&g_counting_once, init_counting_vtable);
     out->state = state;
     out->vtable = &g_counting_vtable;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-OvStorage_Status ovs_counting_wrap_handle(OvStorage_LayerHandle **handle,
-                                          OvStorage_Error *out_error)
+ovstorage_status_t ovs_counting_wrap_handle(ovstorage_layer_handle_t **handle,
+                                          ovstorage_error_t *out_error)
 {
     OvStoragePlugin_LayerHandle exported;
     OvStoragePlugin_LayerHandle wrapped;
-    OvStorage_LayerHandle *imported = NULL;
-    OvStorage_Status status;
+    ovstorage_layer_handle_t *imported = NULL;
+    ovstorage_status_t status;
 
     if (handle == NULL || *handle == NULL) {
-        return OvStorage_Status_InvalidArgument;
+        return OVSTORAGE_STATUS_INVALID_ARGUMENT;
     }
     status = ovstorage_export_handle(*handle, &exported, out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     status = ovs_counting_wrap_exported(exported, &wrapped);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     status = ovstorage_import_handle(wrapped, &imported, out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
-    ovstorage_layer_handle_destroy(*handle);
+    ovstorage_destroy_layer_handle(*handle);
     *handle = imported;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 void ovs_counting_snapshot(OvsCountingStats *out)
@@ -171,10 +193,31 @@ void ovs_counting_snapshot(OvsCountingStats *out)
     out->drops = __atomic_load_n(&g_counts[OVS_COUNT_DROPS], __ATOMIC_RELAXED);
 }
 
+void ovs_counting_last_write_message(int *present, char *out, size_t capacity)
+{
+    size_t length;
+    pthread_mutex_lock(&g_message_mutex);
+    *present = g_last_message_present;
+    if (capacity > 0) {
+        length = g_last_message_length;
+        if (length >= capacity) {
+            length = capacity - 1;
+        }
+        memcpy(out, g_last_message, length);
+        out[length] = '\0';
+    }
+    pthread_mutex_unlock(&g_message_mutex);
+}
+
 void ovs_counting_reset(void)
 {
     int i;
     for (i = 0; i < OVS_COUNT_N; ++i) {
         __atomic_store_n(&g_counts[i], 0, __ATOMIC_RELAXED);
     }
+    pthread_mutex_lock(&g_message_mutex);
+    g_last_message_present = 0;
+    g_last_message_length = 0;
+    memset(g_last_message, 0, sizeof(g_last_message));
+    pthread_mutex_unlock(&g_message_mutex);
 }

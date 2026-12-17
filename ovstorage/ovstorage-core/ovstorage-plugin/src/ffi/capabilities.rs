@@ -16,6 +16,8 @@ pub enum ChangeKind {
     MetadataChanged = 3,
 }
 
+abi_discriminant!(ChangeKind: u32 { Created, Modified, Deleted, MetadataChanged });
+
 /// `ChangeKindSet` bitset-style flag struct.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub enum VersionListOrder {
     Oldest = 1,
     Unordered = 2,
 }
+
+abi_discriminant!(VersionListOrder: u32 { Newest, Oldest, Unordered });
 
 /// Capability bitset reported by the plugin per backend instance.
 #[repr(C)]
@@ -58,21 +62,26 @@ pub struct Capabilities {
     pub supports_write_redirect: bool,
     pub supports_delete: bool,
     pub supports_list: bool,
-    pub supports_list_stream: bool,
     pub wants_list_backed_stat: bool,
     pub supports_recursive_list: bool,
     pub populates_subdirectory_metadata: bool,
     pub supports_create_directory: bool,
     pub supports_delete_directory: bool,
     pub supports_version_listing: bool,
-    pub version_list_order: Optional<VersionListOrder>,
+    /// A [`VersionListOrder`] discriminant.
+    pub version_list_order: Optional<u32>,
     pub populates_effective_permissions_on_stat: bool,
     pub supports_access_check: bool,
     pub supports_watch_directory: bool,
     pub watch_directory_kinds: ChangeKindSet,
-    pub watch_directory_resumable: bool,
     pub watch_directory_max_lag_ms: Optional<u64>,
     pub redirect_size_threshold: Optional<u64>,
+    /// Tail-appended in ABI v22.
+    pub supports_if_match_delete: bool,
+    /// `InfoFields` bits carried by listing entries. Tail-appended in ABI v30.
+    pub list_entry_fields: u32,
+    /// `InfoFields` bits carried by direct stat results. Tail-appended in ABI v30.
+    pub stat_fields: u32,
 }
 
 unsafe impl Send for Capabilities {}

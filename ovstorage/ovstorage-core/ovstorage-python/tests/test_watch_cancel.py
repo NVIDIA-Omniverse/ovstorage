@@ -21,19 +21,13 @@ class _NativeWatchWrapper(ovstorage.LayerBase):
 
     def __init__(self, inner: ovstorage.LayerBase) -> None:
         self.inner = inner
-        self.watch_opened = asyncio.Event()
 
     async def watch_directory(
         self, prefix: str, *, poll_interval_seconds: float
     ) -> ovstorage.AsyncChangeEventStream:
-        stream = await self.inner.watch_directory(
+        return await self.inner.watch_directory(
             prefix, poll_interval_seconds=poll_interval_seconds
         )
-        # Returning from the native open means FileChangeStream has completed
-        # its initial snapshot, so filesystem mutation may begin without a
-        # guessed readiness delay.
-        self.watch_opened.set()
-        return stream
 
 
 async def test_native_file_watch_event_then_cancel(tmp_path) -> None:
@@ -57,7 +51,12 @@ async def test_native_file_watch_event_then_cancel(tmp_path) -> None:
     stream = await wrapper.watch_directory(
         tmp_path.as_uri(), poll_interval_seconds=0.0
     )
-    await wrapper.watch_opened.wait()
+    # Readiness is an explicit event: the backend watch is established once
+    # `opened` arrives, so filesystem mutation may begin without a guessed
+    # readiness delay.
+    opened = await anext(stream)
+    assert opened.event_type == "opened"
+    assert opened.address is None
 
     pull_started = asyncio.Event()
     events: asyncio.Queue[ovstorage.ChangeEvent] = asyncio.Queue()

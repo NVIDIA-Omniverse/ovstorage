@@ -48,15 +48,13 @@ int main(int argc, char** argv)
             stack.set_inner("content", "metadata"))) return 1;
 
     // Cache policy is Layer configuration, not an option on each operation.
-    // Cached content and SQLite state use separate application-owned paths.
+    // One application-owned directory holds the cached content and, under
+    // `ovcache-1/state/`, the SQLite index that tracks it.
     if (!tutorial::ok("metadata ttl", stack.add_layer_config(
             "metadata", "ttl_seconds", ovstorage::ConfigValue::int_(60))) ||
         !tutorial::ok("content cache_root", stack.add_layer_config(
             "content", "cache_root",
             ovstorage::ConfigValue::string_((work / "content").string()))) ||
-        !tutorial::ok("content state_root", stack.add_layer_config(
-            "content", "state_root",
-            ovstorage::ConfigValue::string_((work / "state").string()))) ||
         !tutorial::ok("Stack::set_root", stack.set_root("content"))) return 1;
 
     auto built = ovstorage::sync_wait(stack.build());

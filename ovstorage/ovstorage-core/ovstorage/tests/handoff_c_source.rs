@@ -287,21 +287,22 @@ fn pure_c_producer_exports_a_layer_rust_imports_and_drives_ops() {
         assert_eq!(read_result_bytes(read_back), written_payload);
 
         // list: both the seeded and written objects are visible.
-        let page = imported
-            .list(
-                Request::new(ListRequest {
-                    prefix: Url::parse(&prefix).unwrap(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .expect("list across the pure-C -> Rust bridge");
-        assert_eq!(
-            page.items.len(),
-            2,
-            "both the seeded and written objects list"
-        );
+        let listed = ovstorage::collect_complete_list_stream(
+            imported
+                .list_stream(
+                    Request::new(ListRequest {
+                        prefix: Url::parse(&prefix).unwrap(),
+                        options: ListOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .expect("list across the pure-C -> Rust bridge"),
+            usize::MAX,
+        )
+        .await
+        .expect("every streamed entry decodes");
+        assert_eq!(listed.len(), 2, "both the seeded and written objects list");
 
         // **The C backend attributes its own connection rows, and the value
         // crosses the ABI.** The C reference backend is a producer like any

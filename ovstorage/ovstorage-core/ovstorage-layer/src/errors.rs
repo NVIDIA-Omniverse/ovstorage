@@ -84,6 +84,9 @@ impl Error {
 /// - `ObjectModified` and `PreconditionFailed` →
 ///   [`ErrorContext::Identity`]. Both carry the etag the backend observed,
 ///   which is what a caller retries a conditional operation with.
+///   `PreconditionFailed` reports a refused caller precondition on reads or
+///   writes; `ObjectModified` reports a change detected after an operation
+///   started.
 /// - `AuthRequired` / `AuthCancelled` / `AuthExpired` →
 ///   [`ErrorContext::Auth`].
 /// - `PartialCompletion` → [`ErrorContext::Partial`].
@@ -96,9 +99,9 @@ impl Error {
 pub enum ErrorContext {
     /// Companion to `ErrorCode::ObjectModified` and
     /// `ErrorCode::PreconditionFailed`. `new_etag` is the etag the backend
-    /// reported, distinct from the caller's `if_match` / `if_dest`
+    /// reported, distinct from the caller's `if_match` / `if_source` / `if_dest`
     /// precondition — every in-tree producer of the `PreconditionFailed`
-    /// pairing is a destination precondition.
+    /// pairing is a refused caller precondition, on a read or a write.
     Identity { new_etag: Option<String> },
     /// Companion to `ErrorCode::AuthRequired` / `AuthCancelled` /
     /// `AuthExpired`. `expired_at` is set only on `AuthExpired`.
@@ -276,6 +279,19 @@ fn redact_error_text(raw: String) -> String {
     }
 }
 
+/// Classify an HTTP status for callers without a protocol-specific mapping.
+///
+/// Refusals in the 4xx range are not made retryable simply because a caller
+/// does not recognize their particular status. Server failures remain
+/// transient; informational and redirect statuses are also transient unless a
+/// caller handles a redirect (notably HTTP 307) specially.
+pub fn http_status_error_code(status: u16) -> ErrorCode {
+    match status {
+        400..=499 => ErrorCode::InvalidArgument,
+        _ => ErrorCode::Transient,
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrorCode {
@@ -333,6 +349,11 @@ pub enum ErrorCode {
     /// completed, what failed, and what a rollback would do are carried by
     /// [`ErrorContext::Partial`], which is where a caller reads its remedy.
     PartialCompletion,
+    /// The caller's [`ReadOptions::max_bytes`](crate::ReadOptions::max_bytes)
+    /// limit was exceeded. This deterministic failure is never retryable.
+    /// [`ErrorCode::ResourceExhausted`] covers quota or throttling failures
+    /// such as HTTP 429 instead.
+    ReadCapExceeded,
 }
 
 /// Coarse, stable classification over the full [`ErrorCode`] set.
@@ -465,6 +486,7 @@ impl ErrorCode {
         Self::ContentChecksumMismatch,
         Self::PluginRejected,
         Self::PartialCompletion,
+        Self::ReadCapExceeded,
     ];
 
     /// Stable string name of the variant for agent-facing JSON errors.
@@ -511,6 +533,7 @@ impl ErrorCode {
             ErrorCode::ContentChecksumMismatch => "ContentChecksumMismatch",
             ErrorCode::PluginRejected => "PluginRejected",
             ErrorCode::PartialCompletion => "PartialCompletion",
+            ErrorCode::ReadCapExceeded => "ReadCapExceeded",
         }
     }
 
@@ -555,7 +578,10 @@ impl ErrorCode {
             | ErrorCode::ContentMismatch
             | ErrorCode::ContentChecksumMismatch => ErrorBucket::Precondition,
             // Malformed / semantically invalid request.
-            ErrorCode::InvalidArgument | ErrorCode::AliasChainTooLong => ErrorBucket::Invalid,
+            // A caller's read cap is deterministic and cannot clear on retry.
+            ErrorCode::InvalidArgument
+            | ErrorCode::AliasChainTooLong
+            | ErrorCode::ReadCapExceeded => ErrorBucket::Invalid,
             // Not implemented / not supported here.
             ErrorCode::Unsupported => ErrorBucket::Unsupported,
             // Retryable transient failures (see method doc).
@@ -606,6 +632,17 @@ impl ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_status_error_code_classifies_unhandled_status_ranges() {
+        assert_eq!(http_status_error_code(400), ErrorCode::InvalidArgument);
+        assert_eq!(http_status_error_code(499), ErrorCode::InvalidArgument);
+        assert_eq!(http_status_error_code(500), ErrorCode::Transient);
+        assert_eq!(http_status_error_code(599), ErrorCode::Transient);
+        assert_eq!(http_status_error_code(199), ErrorCode::Transient);
+        assert_eq!(http_status_error_code(302), ErrorCode::Transient);
+        assert_eq!(http_status_error_code(600), ErrorCode::Transient);
+    }
 
     #[test]
     fn error_new_redacts_signed_url_in_message() {
@@ -677,6 +714,17 @@ mod tests {
     }
 
     #[test]
+    fn auth_code_names_are_stable() {
+        // `ovstorage_error_code_name` in `ovstorage.h` promises these exact
+        // spellings as stable C ABI identifiers, and hosts match them to tell
+        // a sign-in gap from a real permission refusal. The C host's table is
+        // pinned by `ovstorage-c-source-cc-test`; this pins the reference one.
+        assert_eq!(ErrorCode::AuthRequired.as_str(), "AuthRequired");
+        assert_eq!(ErrorCode::AuthExpired.as_str(), "AuthExpired");
+        assert_eq!(ErrorCode::AuthCancelled.as_str(), "AuthCancelled");
+    }
+
+    #[test]
     fn error_code_retryable_classification() {
         use ErrorCode::*;
         assert!(Transient.retryable());
@@ -689,10 +737,21 @@ mod tests {
         assert!(!NotFound.retryable());
         assert!(!PermissionDenied.retryable());
         assert!(!InvalidArgument.retryable());
+        assert!(!ReadCapExceeded.retryable());
         assert!(!Cancelled.retryable());
         assert!(!ObjectModified.retryable());
         assert!(!CredentialUnavailable.retryable());
         assert!(!AuthRequired.retryable());
+    }
+
+    #[test]
+    fn read_cap_exceeded_is_invalid_and_never_retryable() {
+        use ErrorCode::*;
+        assert_eq!(ReadCapExceeded.bucket(), ErrorBucket::Invalid);
+        assert!(!ReadCapExceeded.retryable());
+        assert_eq!(ReadCapExceeded.as_str(), "ReadCapExceeded");
+        assert_ne!(ReadCapExceeded, ResourceExhausted);
+        assert!(ResourceExhausted.retryable());
     }
 
     #[test]
@@ -926,7 +985,7 @@ mod tests {
                 "duplicate ErrorCode::KNOWN entry: {code:?}"
             );
         }
-        assert_eq!(seen.len(), 41);
+        assert_eq!(seen.len(), 42);
     }
 
     fn known_error_code_index(code: ErrorCode) -> usize {
@@ -972,6 +1031,7 @@ mod tests {
             ErrorCode::ContentChecksumMismatch => 38,
             ErrorCode::PluginRejected => 39,
             ErrorCode::PartialCompletion => 40,
+            ErrorCode::ReadCapExceeded => 41,
         }
     }
 }

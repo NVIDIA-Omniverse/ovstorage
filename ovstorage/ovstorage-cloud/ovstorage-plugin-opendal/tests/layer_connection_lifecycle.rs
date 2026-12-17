@@ -7,7 +7,7 @@
 //! and deterministically; the verify-time `Operator::check()` PARKS on failure
 //! instead of erroring, so an unreachable endpoint remains recoverable),
 //! the frozen-credentials update rejection, routing, decoded-key traversal
-//! containment, and the `Layer::list` fold contract across the fs (real
+//! containment, and the `Layer::list_stream` fold contract across the fs (real
 //! directories) and s3 (flat, marker-folding) profiles. fs tests run against
 //! a `TempDir`; the credentialed s3-profile and webdav tests run against
 //! loopback scripted mocks (no real network).
@@ -961,16 +961,13 @@ async fn anonymous_s3_profile_connection_runs_unsigned() {
         connection.auth_state,
         ConnectionAuthState::Anonymous
     ));
-    layer
-        .list(
-            Request::new(ListRequest {
-                prefix: address::parse("opendal://s3-bkt/").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    layer_list(
+        &layer,
+        address::parse("opendal://s3-bkt/").unwrap(),
+        ListOptions::default(),
+    )
+    .await
+    .unwrap();
     let heads = requests.lock().unwrap();
     assert!(!heads.is_empty(), "the list reached the mock");
     for head in heads.iter() {
@@ -1122,18 +1119,14 @@ async fn fs_round_trip_through_layer_slots() {
 
     // fs has REAL directories: the fold must pass the concrete Directory
     // through, not downgrade it to DirectoryInferred.
-    let page = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: address::parse("opendal://fs/").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let page = layer_list(
+        &layer,
+        address::parse("opendal://fs/").unwrap(),
+        ListOptions::default(),
+    )
+    .await
+    .unwrap();
     let dir = page
-        .items
         .iter()
         .find(|item| item.address.as_str() == "opendal://fs/team/")
         .expect("directory listed");
@@ -1206,11 +1199,8 @@ async fn fs_large_read_streams_in_multiple_chunks() {
 /// passes it as one opaque segment and only becomes a real `../..` after
 /// decoding. The layer must reject the decoded escape; nothing outside the
 /// configured root may be read or written.
-/// The encoded traversal cannot reach outside the root. Canonicalization
-/// decodes `%2F` to a real separator and then resolves the dot segments it
-/// exposes, clamped at the root, so the address arrives naming an ordinary
-/// in-root object — the escape is neutralized rather than refused, and the
-/// untouched file outside the root is what carries the claim.
+/// Canonicalization refuses the climb above the root in every spelling, and
+/// the layer refuses the uncanonicalized one too.
 #[tokio::test]
 async fn fs_percent_encoded_traversal_cannot_reach_outside_the_root() {
     let outside = TempDir::new().unwrap();
@@ -1220,42 +1210,50 @@ async fn fs_percent_encoded_traversal_cannot_reach_outside_the_root() {
 
     let layer = empty_layer().await;
     add(&layer, fs_request(&root)).await;
-    let escape = address::parse("opendal://fs/a%2F..%2F..%2Fsecret.txt").unwrap();
     assert_eq!(
-        escape.as_str(),
-        "opendal://fs/secret.txt",
-        "the traversal must clamp to an in-root address"
+        address::parse("opendal://fs/a%2F..%2F..%2Fsecret.txt")
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    let uncanonicalized =
+        ovstorage_plugin::Url::parse("opendal://fs/a%2F..%2F..%2Fsecret.txt").unwrap();
+    assert_eq!(
+        layer
+            .read(
+                Request::new(ReadRequest {
+                    address: uncanonicalized.clone(),
+                    options: ovstorage_plugin::ReadOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        layer
+            .write(
+                Request::new(WriteRequest {
+                    address: uncanonicalized,
+                    body: Body::Bytes(b"clobber".to_vec()),
+                    options: WriteOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
     );
 
-    let err = layer
-        .read(
-            Request::new(ReadRequest {
-                address: escape.clone(),
-                options: ovstorage_plugin::ReadOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::NotFound, "in-root, and absent");
-
-    // The write lands inside the root, under the name the clamped address
-    // spells — never on the file outside it.
-    layer
-        .write(
-            Request::new(WriteRequest {
-                address: escape,
-                body: Body::Bytes(b"clobber".to_vec()),
-                options: WriteOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect("an in-root write must succeed");
     assert_eq!(
-        std::fs::read(root.path().join("secret.txt")).unwrap(),
-        b"clobber",
-        "the write landed inside the root"
+        address::parse("opendal://fs/a/../../secret.txt")
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument,
+        "the plain spelling of the climb is refused like the encoded one"
     );
     assert_eq!(
         std::fs::read(&secret).unwrap(),
@@ -1393,4 +1391,234 @@ async fn routes_across_two_services() {
         .await
         .unwrap();
     assert_eq!(snapshot.connections.len(), 2);
+}
+
+/// A runtime add whose published prefix another live connection already
+/// serves is refused with `RouteConflict` and registers nothing, whatever the
+/// rest of its config says: two fs connections over different directories
+/// both default to `opendal://fs/`. A prefix nested under the served one is
+/// independently routable and is admitted, and removing the incumbent frees
+/// its prefix for a new add.
+#[tokio::test]
+async fn duplicate_runtime_prefix_is_rejected_without_registration() {
+    let first_root = TempDir::new().unwrap();
+    let second_root = TempDir::new().unwrap();
+    let layer = empty_layer().await;
+    let first = add(&layer, fs_request(&first_root)).await;
+    let err = layer
+        .add_connection(
+            Request::new(LayerConnectionRequest {
+                target: "opendal".into(),
+                connection: fs_request(&second_root),
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RouteConflict);
+    let (snapshot, _) = layer
+        .list_connections(&ovstorage_plugin::Extensions::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.connections.len(), 1);
+    assert_eq!(snapshot.connections[0].id, first.id);
+    let (roots, _) = layer
+        .list_address_roots(&ovstorage_plugin::Extensions::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(roots.roots.len(), 1);
+    assert_eq!(roots.roots[0].connection_id.as_ref(), Some(&first.id));
+
+    let mut nested = fs_request(&second_root);
+    nested.config.insert(
+        "prefix".into(),
+        ConfigValue::String("opendal://fs/nested/".into()),
+    );
+    add(&layer, nested).await;
+
+    layer
+        .remove_connection(
+            Request::new(ConnectionKey {
+                target: "opendal".into(),
+                id: first.id,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    add(&layer, fs_request(&second_root)).await;
+}
+
+/// Open the listing stream through `layer` and drain it, so a refusal at open
+/// and a refusal on the first entry surface the same way.
+async fn layer_list(
+    layer: &LayerHandle,
+    prefix: ovstorage_plugin::Url,
+    options: ListOptions,
+) -> ovstorage_plugin::Result<Vec<ovstorage_plugin::ObjectInfo>> {
+    let stream = layer
+        .list_stream(Request::new(ListRequest { prefix, options }), None)
+        .await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
+}
+
+// === product identity ===
+
+/// The `User-Agent` a request head carries, or `None` when it has none.
+fn user_agent_of(head: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("user-agent")
+            .then(|| value.trim().to_string())
+    })
+}
+
+fn product_identity_config() -> LayerConfig {
+    let mut config = LayerConfig::new();
+    config.insert(
+        ovstorage_plugin::product_identity::PRODUCT_NAME_KEY.into(),
+        ConfigValue::String("AcmeApp".into()),
+    );
+    config.insert(
+        ovstorage_plugin::product_identity::PRODUCT_VERSION_KEY.into(),
+        ConfigValue::String("4.2".into()),
+    );
+    config
+}
+
+/// Every head observed on the wire leads its `User-Agent` with the product
+/// token, followed by this plugin's own identification.
+fn assert_product_led_user_agents(requests: &Mutex<Vec<String>>) {
+    let heads = requests.lock().unwrap();
+    assert!(!heads.is_empty(), "the request reached the mock");
+    for head in heads.iter() {
+        let agent = user_agent_of(head).unwrap_or_else(|| panic!("no User-Agent on: {head}"));
+        let mut tokens = agent.split_whitespace();
+        assert_eq!(tokens.next(), Some("AcmeApp/4.2"), "{head}");
+        assert!(
+            tokens
+                .next()
+                .is_some_and(|library| library.starts_with("ovstorage-plugin-opendal/")),
+            "the library token follows the product: {agent}"
+        );
+    }
+}
+
+/// A host declares the product identity once on the layer config; the s3
+/// connection that same config seeds leads the `User-Agent` of every request
+/// with it (the config-as-Stack path).
+#[tokio::test]
+async fn seeded_s3_connection_leads_the_user_agent_with_the_product_identity() {
+    let (endpoint, _hits, requests) = spawn_scripted_server("200 OK", EMPTY_S3_LIST);
+    let mut config = product_identity_config();
+    config.extend(s3_profile_request(&endpoint, SecretBundle::default()).config);
+    let layer = OpenDalLayerFactory::default()
+        .create_backend("opendal", &config, None)
+        .await
+        .unwrap();
+    layer_list(
+        &layer,
+        address::parse("opendal://s3-bkt/").unwrap(),
+        ListOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_product_led_user_agents(&requests);
+}
+
+/// The identity is retained past the seed check and applied to runtime
+/// connections and probes: the credentialed webdav add (whose verify-time
+/// PROPFIND is the first request), the probe, and the data path all carry it.
+#[tokio::test]
+async fn runtime_webdav_connection_and_probe_lead_the_user_agent_with_the_product_identity() {
+    let mock = spawn_webdav_mock();
+    let layer = OpenDalLayerFactory::default()
+        .create_backend("opendal", &product_identity_config(), None)
+        .await
+        .unwrap();
+    let (snapshot, _) = layer
+        .list_connections(&ovstorage_plugin::Extensions::new(), None)
+        .await
+        .unwrap();
+    assert!(
+        snapshot.connections.is_empty(),
+        "the reserved keys alone seed no connection"
+    );
+    let probed = layer
+        .probe(
+            Request::new(LayerConnectionRequest {
+                target: "opendal".into(),
+                connection: webdav_request(&mock.endpoint),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        probed.auth_state,
+        ConnectionAuthState::Authenticated { .. }
+    ));
+    assert_product_led_user_agents(&mock.requests);
+
+    let connection = add(&layer, webdav_request(&mock.endpoint)).await;
+    assert!(matches!(
+        connection.auth_state,
+        ConnectionAuthState::Authenticated { .. }
+    ));
+    let object = address::parse("opendal://webdav/identified.txt").unwrap();
+    layer
+        .write(
+            Request::new(WriteRequest {
+                address: object.clone(),
+                body: Body::Bytes(b"identified".to_vec()),
+                options: WriteOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let (bytes, _) = read_all(&layer, object.as_str()).await;
+    assert_eq!(bytes, b"identified");
+    let heads = mock.requests.lock().unwrap();
+    assert!(
+        heads.iter().any(|head| head.starts_with("PUT ")),
+        "the write reached the mock"
+    );
+    assert!(
+        heads.iter().any(|head| head.starts_with("GET ")),
+        "the read reached the mock"
+    );
+    drop(heads);
+    assert_product_led_user_agents(&mock.requests);
+}
+
+/// Without a declared identity the library still identifies itself: OpenDAL's
+/// own client sends no `User-Agent`, so the s3 request would otherwise arrive
+/// anonymous on that axis too.
+#[tokio::test]
+async fn without_a_product_identity_the_library_token_identifies_requests() {
+    let (endpoint, _hits, requests) = spawn_scripted_server("200 OK", EMPTY_S3_LIST);
+    let layer = empty_layer().await;
+    add(
+        &layer,
+        s3_profile_request(&endpoint, SecretBundle::default()),
+    )
+    .await;
+    layer_list(
+        &layer,
+        address::parse("opendal://s3-bkt/").unwrap(),
+        ListOptions::default(),
+    )
+    .await
+    .unwrap();
+    let heads = requests.lock().unwrap();
+    assert!(!heads.is_empty(), "the list reached the mock");
+    for head in heads.iter() {
+        let agent = user_agent_of(head).unwrap_or_else(|| panic!("no User-Agent on: {head}"));
+        assert!(
+            agent.starts_with("ovstorage-plugin-opendal/") && !agent.contains(' '),
+            "only the library token without a declaration: {agent}"
+        );
+    }
 }

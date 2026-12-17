@@ -19,6 +19,9 @@ execute_process(
 if(_ovs_expect_failure_result EQUAL 0)
     message(FATAL_ERROR "expected command to fail, but it exited 0")
 endif()
+if(DEFINED OVS_EXPECT_FAILURE_EXIT_CODE AND NOT "${_ovs_expect_failure_result}" STREQUAL "${OVS_EXPECT_FAILURE_EXIT_CODE}")
+    message(FATAL_ERROR "expected exit ${OVS_EXPECT_FAILURE_EXIT_CODE}, got ${_ovs_expect_failure_result}")
+endif()
 
 set(_ovs_expect_failure_output "${_ovs_expect_failure_stdout}${_ovs_expect_failure_stderr}")
 if(NOT _ovs_expect_failure_output MATCHES "${OVS_EXPECT_FAILURE_REGEX}")

@@ -270,14 +270,33 @@ fn newest_source_selects_shipped_code_only() {
     let (found, base) = newest_source(&root).expect("a src/*.rs file is an input");
     assert_eq!(found, core.join("lib.rs"));
 
-    // Build output and test sources are newer, and neither may win.
+    // Every file written from here on gets an mtime one second after
+    // `lib.rs`, set explicitly rather than left to the write: on a fast
+    // filesystem a write lands in the same clock tick as `lib.rs`, the two
+    // share an mtime, and the strict `>` in `newest_source` keeps whichever
+    // the directory walk saw first. The gate asks "is anything newer", so the
+    // test says so unambiguously -- for the files that must not count as much
+    // as for the one that must, or `mtime == base` below would prove nothing.
+    let newer = base + std::time::Duration::from_secs(1);
+    let write_newer = |path: &Path, contents: &str| {
+        std::fs::create_dir_all(path.parent().expect("path has a parent")).expect("create dir");
+        std::fs::write(path, contents).expect("write file");
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for mtime")
+            .set_modified(newer)
+            .expect("set mtime");
+    };
+
+    // Build output, test sources and non-Rust files are newer, and none may
+    // win.
     for decoy in [
         root.join("ovstorage-core/ovstorage/target/debug/build.rs"),
         root.join("ovstorage-core/ovstorage/tests/some_test.rs"),
         root.join("ovstorage-core/ovstorage/src/notes.md"),
     ] {
-        std::fs::create_dir_all(decoy.parent().expect("decoy has a parent")).expect("create dir");
-        std::fs::write(&decoy, "// newer").expect("write decoy");
+        write_newer(&decoy, "// newer");
         let (found, mtime) = newest_source(&root).expect("still an input");
         assert_eq!(
             found,
@@ -285,15 +304,15 @@ fn newest_source_selects_shipped_code_only() {
             "{} must not count",
             decoy.display()
         );
-        assert_eq!(mtime, base);
+        assert_eq!(mtime, base, "{} must not count", decoy.display());
     }
 
     // A manifest anywhere in the crate does count.
     let manifest = root.join("ovstorage-core/ovstorage/Cargo.toml");
-    std::fs::write(&manifest, "[package]").expect("write manifest");
+    write_newer(&manifest, "[package]");
     let (found, mtime) = newest_source(&root).expect("manifest is an input");
     assert_eq!(found, manifest);
-    assert!(mtime >= base);
+    assert!(mtime > base);
 
     let _ = std::fs::remove_dir_all(&root);
 }

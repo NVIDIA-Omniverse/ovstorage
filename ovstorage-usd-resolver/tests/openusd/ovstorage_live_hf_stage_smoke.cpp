@@ -9,7 +9,7 @@
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/huggingface_fixture.hpp"
 #include "support/stage_acceptance.hpp"
 
@@ -86,18 +86,18 @@ int main(int argc, char** argv)
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
     resolverOptions.traceSink = trace.sink();
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(
+    auto storage = ovstorage::usd_resolver::createResolverStorage(
         std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    if (!storage.ok() || !storage.storage)
     {
-        std::cerr << "failed to create resolver runtime: "
-                  << runtime.status.message << '\n';
+        std::cerr << "failed to create resolver storage: "
+                  << storage.status.message << '\n';
         return EXIT_FAILURE;
     }
 
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
     auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(
-        runtime.runtime, "live-huggingface-stage-smoke");
+        storage.storage, "live-huggingface-stage-smoke");
 
     auto stage = UsdStage::Open(
         std::string(fixture::kHuggingFaceStageUrl), context,
@@ -129,7 +129,7 @@ int main(int argc, char** argv)
     const bool expectedOpensPresent = std::all_of(
         expectedOpens.begin(), expectedOpens.end(),
         [&observation](const std::string& identifier) {
-            return observation.successfulOpenIdentifiers.contains(identifier);
+            return observation.successfulOpenIdentifiers.count(identifier) != 0;
         });
     if (!expectedOpensPresent)
     {

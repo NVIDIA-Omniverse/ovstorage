@@ -51,8 +51,13 @@ pub(crate) struct ObjectInfoResponse {
     #[schema(value_type = Option<Object>)]
     pub user_metadata: Option<HashMap<String, String>>,
     /// Address that names this version of the object (a pin, not an
-    /// identity). Omitted when the backend does not version it or the
-    /// caller did not ask.
+    /// identity). Omitted from a `stat` or `list` answer when the backend
+    /// does not version it, or the caller did not ask and the answer was
+    /// not free. A write or copy result may carry the pin of the version
+    /// that operation created; its omission there means only that the
+    /// result supplies no known pin. It does not establish that the object
+    /// is unversioned, and a later `stat` reports the version current at
+    /// that time, which another writer may have created.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub versioned_address: Option<String>,
 }
@@ -117,8 +122,6 @@ pub(crate) struct CapabilitiesResponse {
     pub supports_access_check: bool,
     /// `GET /v1/objects:watch-directory` produces non-empty streams.
     pub supports_watch_directory: bool,
-    /// Watch streams support resume-from-cursor.
-    pub watch_directory_resumable: bool,
     /// Backend implements the buffered single-shot write path.
     pub supports_write: bool,
     /// Backend implements the streaming-write path.
@@ -127,6 +130,8 @@ pub(crate) struct CapabilitiesResponse {
     pub supports_write_redirect: bool,
     /// Backend implements object delete.
     pub supports_delete: bool,
+    /// Backend honors delete preconditions.
+    pub supports_if_match_delete: bool,
     /// Backend implements explicit directory creation.
     pub supports_create_directory: bool,
     /// Backend implements explicit directory delete.
@@ -146,7 +151,8 @@ pub(crate) struct AddressRootResponse {
     pub connection_id: Option<String>,
     /// Capabilities of the backing backend.
     pub capabilities: CapabilitiesResponse,
-    /// Advertised visibility. Suppressed roots are omitted from the response.
+    /// Advertised visibility. Suppressed is a carried marker; omission of
+    /// suppressed roots is the authorization layer's responsibility.
     pub visibility: AddressVisibilityResponse,
 }
 
@@ -218,6 +224,9 @@ pub(crate) struct CheckAccessBody {
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ObjectInfoList {
     pub items: Vec<ObjectInfoResponse>,
+    /// `true` when the listing continued past `max_results`; `items` is then
+    /// a prefix of the full listing, not the whole of it.
+    pub truncated: bool,
 }
 
 /// Returned by `GET /v1/address-roots`.
@@ -236,6 +245,8 @@ pub(crate) struct BackendKindList {
 #[derive(Serialize, ToSchema)]
 pub(crate) struct VersionList {
     pub items: Vec<ObjectInfoResponse>,
+    /// `true` when the history continued past `max_results`.
+    pub truncated: bool,
 }
 
 /// Returned by `GET /v1/objects:latest-version`.
@@ -303,6 +314,9 @@ pub(crate) struct PartialBody {
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ChangeEventResponse {
+    /// The backend watch is established; clients can start their initial
+    /// listing after receiving this event.
+    Opened,
     /// An object changed under the watched prefix.
     Object {
         address: String,
@@ -322,10 +336,9 @@ pub(crate) enum ChangeEventResponse {
         /// nanoseconds, when the backend surfaces it on the
         /// notification.
         mtime_unix_nanos: Option<i128>,
-        /// Resume cursor (pass as `since` on reconnect).
-        cursor: String,
     },
-    /// Events were missed from the previous cursor; client should
-    /// re-list and resume from the new cursor.
-    Lapsed { cursor: String },
+    /// Continuity was lost: events may have been missed since
+    /// `since_unix_nanos` (or an unknown point when absent). The client
+    /// should re-list before trusting later events.
+    Lapsed { since_unix_nanos: Option<i128> },
 }

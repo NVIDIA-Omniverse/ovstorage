@@ -180,7 +180,7 @@ async fn park_until_released_or_cancelled(cancel: &Option<CancellationToken>) ->
 const PARK_KIND: &str = "test-park";
 /// Root the parked fixture owns.
 const PARK_ROOT: &str = "park://data/";
-/// The single object [`ParkBackend::stat`] serves and [`ParkBackend::list`]
+/// The single object [`ParkBackend::stat`] serves and [`ParkBackend::list_stream`]
 /// lists, so a host can prove a sibling op progresses while an introspection
 /// is parked.
 const PARK_OBJECT: &str = "park://data/a.bin";
@@ -253,6 +253,10 @@ impl ParkBackend {
 
     fn root_info(&self) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: self.root.clone(),
             display_name: Some("Parked fixture".to_string()),
             layer_kind: PARK_KIND.to_string(),
@@ -377,25 +381,17 @@ impl Layer for ParkBackend {
         }
     }
 
-    /// Immediate (never parks), like `stat`: one page holding the single
-    /// object when `prefix` contains it, else an empty page. `recursive`
+    /// Immediate (never parks), like `stat`: a stream holding the single
+    /// object when `prefix` contains it, else an empty stream. `recursive`
     /// changes nothing because the object sits directly under the only
-    /// prefix that contains it, and a one-item page fits any `max_results`
-    /// window. The fixture pages nothing, so a page token is refused rather
-    /// than answered with a silently restarted listing. The version pin
-    /// travels only when the options ask for it.
-    async fn list(
+    /// prefix that contains it. The version pin travels only when the
+    /// options ask for it.
+    async fn list_stream(
         &self,
         request: Request<ListRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
+    ) -> Result<ListStream> {
         let ListRequest { prefix, options } = request.input;
-        if options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "test-plugin: parked fixture serves one page and takes no page token",
-            ));
-        }
         let object = Url::parse(PARK_OBJECT).expect("park object parses");
         let items = if address::is_ancestor_or_self(&prefix, &object) {
             vec![park_object_info(
@@ -406,10 +402,7 @@ impl Layer for ParkBackend {
         } else {
             Vec::new()
         };
-        Ok(ListPage {
-            items,
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter(items.into_iter().map(Ok))))
     }
 }
 
@@ -560,15 +553,23 @@ mod tests {
         .versioned_address
     }
 
-    fn list_root(options: ListOptions) -> Result<ListPage> {
+    fn list_root(options: ListOptions) -> Result<Vec<ObjectInfo>> {
         let backend = ParkBackend::seeded();
-        futures::executor::block_on(backend.list(
-            Request::new(ListRequest {
-                prefix: Url::parse(PARK_ROOT).unwrap(),
-                options,
-            }),
-            None,
-        ))
+        futures::executor::block_on(async {
+            let stream = backend
+                .list_stream(
+                    Request::new(ListRequest {
+                        prefix: Url::parse(PARK_ROOT).unwrap(),
+                        options,
+                    }),
+                    None,
+                )
+                .await?;
+            futures::StreamExt::collect::<Vec<_>>(stream)
+                .await
+                .into_iter()
+                .collect()
+        })
     }
 
     /// The pin is the fixture's answer to the flag and nothing else, so a
@@ -584,32 +585,21 @@ mod tests {
         );
 
         let unasked = list_root(ListOptions::default()).unwrap();
-        assert_eq!(unasked.items.len(), 1);
-        assert_eq!(unasked.items[0].address.as_str(), PARK_OBJECT);
-        assert_eq!(unasked.items[0].versioned_address, None);
-        assert_eq!(unasked.next_page_token, None);
+        assert_eq!(unasked.len(), 1);
+        assert_eq!(unasked[0].address.as_str(), PARK_OBJECT);
+        assert_eq!(unasked[0].versioned_address, None);
 
         let asked = list_root(ListOptions {
             versioned_address: true,
             ..ListOptions::default()
         })
         .unwrap();
-        assert_eq!(asked.items.len(), 1);
-        assert_eq!(asked.items[0].address.as_str(), PARK_OBJECT);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].address.as_str(), PARK_OBJECT);
         assert_eq!(
-            asked.items[0].versioned_address.as_ref().map(Url::as_str),
+            asked[0].versioned_address.as_ref().map(Url::as_str),
             Some(PARK_OBJECT_PIN)
         );
-    }
-
-    #[test]
-    fn parked_fixture_list_refuses_a_page_token() {
-        let error = list_root(ListOptions {
-            page_token: Some("stale".to_string()),
-            ..ListOptions::default()
-        })
-        .unwrap_err();
-        assert_eq!(error.code(), ErrorCode::InvalidArgument);
     }
 
     /// Every wait here is bounded. `ovstorage_test_park_wait_arrived` blocks

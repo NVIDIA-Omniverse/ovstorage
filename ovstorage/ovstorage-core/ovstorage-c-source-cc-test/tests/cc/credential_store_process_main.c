@@ -7,11 +7,16 @@
 #include "ovstorage_plugin.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+
+#include "../../../../ovstorage-c-source/src/win32_file_primitives.h"
+#else
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
@@ -243,41 +248,33 @@ static int driver_contend(const OvStoragePlugin_HostCallbacks *callbacks,
     return 0;
 }
 
-#if !defined(_WIN32)
-static int driver_hold_lock(const char *auth_dir,
-                            const char *credential_namespace,
-                            const char *seconds_text)
+/* The namespace lock file the store serializes on, built from the same
+ * encoding the store uses. The caller frees the result. */
+static char *driver_lock_path(const char *auth_dir,
+                              const char *credential_namespace)
 {
     char *credential_dir;
     char *lock_name;
     char *path;
-    struct flock request;
-    struct timespec duration;
     size_t stem_len;
-    unsigned long seconds;
-    int file;
     char *stem;
 
-    if (!driver_parse_count(seconds_text, &seconds) || seconds == 0) {
-        (void)fputs("invalid lock hold duration\n", stderr);
-        return 1;
-    }
     stem = ovc_cred_namespace_file_stem(credential_namespace);
     if (stem == NULL) {
         (void)fputs("failed to encode credential namespace\n", stderr);
-        return 1;
+        return NULL;
     }
     stem_len = strlen(stem);
     if (stem_len > (size_t)-1 - sizeof(".lock")) {
         free(stem);
         (void)fputs("credential namespace encoding is too long\n", stderr);
-        return 1;
+        return NULL;
     }
     lock_name = (char *)malloc(stem_len + sizeof(".lock"));
     if (lock_name == NULL) {
         free(stem);
         (void)fputs("failed to allocate credential lock path\n", stderr);
-        return 1;
+        return NULL;
     }
     memcpy(lock_name, stem, stem_len);
     memcpy(lock_name + stem_len, ".lock", sizeof(".lock"));
@@ -289,6 +286,110 @@ static int driver_hold_lock(const char *auth_dir,
     free(lock_name);
     if (path == NULL) {
         (void)fputs("failed to allocate credential lock path\n", stderr);
+    }
+    return path;
+}
+
+#if defined(_WIN32)
+/* How long the driver waits for a scanner to let go of the lock file before
+ * reporting the open as failed; the deadline is the caller's to choose. */
+#define DRIVER_HELD_LOCK_WAIT_NS UINT64_C(10000000000)
+
+/* Open the lock file the way a foreign holder would. The test's scratch paths
+ * are ASCII, so widening each byte names the same file as the store's UTF-8
+ * open. */
+static HANDLE driver_open_lock(const char *auth_dir,
+                               const char *credential_namespace)
+{
+    char *path;
+    wchar_t *wide;
+    size_t length;
+    size_t index;
+    HANDLE file;
+
+    path = driver_lock_path(auth_dir, credential_namespace);
+    if (path == NULL) {
+        return INVALID_HANDLE_VALUE;
+    }
+    length = strlen(path);
+    wide = (wchar_t *)malloc((length + 1) * sizeof(*wide));
+    if (wide == NULL) {
+        free(path);
+        return INVALID_HANDLE_VALUE;
+    }
+    for (index = 0; index <= length; ++index) {
+        wide[index] = (wchar_t)(unsigned char)path[index];
+    }
+    free(path);
+    file = ovc_win32_create_file(
+        wide,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        ovc_win32_transient_deadline_after(DRIVER_HELD_LOCK_WAIT_NS));
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) {
+        (void)fprintf(stderr,
+                      "failed to open credential lock: error %lu\n",
+                      (unsigned long)GetLastError());
+    }
+    return file;
+}
+
+static int driver_hold_lock(const char *auth_dir,
+                            const char *credential_namespace,
+                            const char *seconds_text)
+{
+    OVERLAPPED overlapped;
+    unsigned long seconds;
+    HANDLE file;
+
+    if (!driver_parse_count(seconds_text, &seconds) || seconds == 0) {
+        (void)fputs("invalid lock hold duration\n", stderr);
+        return 1;
+    }
+    file = driver_open_lock(auth_dir, credential_namespace);
+    if (file == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    memset(&overlapped, 0, sizeof(overlapped));
+    if (!LockFileEx(file,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    MAXDWORD,
+                    MAXDWORD,
+                    &overlapped)) {
+        (void)fprintf(stderr,
+                      "failed to hold credential lock: error %lu\n",
+                      (unsigned long)GetLastError());
+        (void)CloseHandle(file);
+        return 1;
+    }
+    (void)fputs("locked\n", stdout);
+    (void)fflush(stdout);
+    Sleep((DWORD)seconds * 1000u);
+    (void)CloseHandle(file);
+    return 0;
+}
+#else
+static int driver_hold_lock(const char *auth_dir,
+                            const char *credential_namespace,
+                            const char *seconds_text)
+{
+    char *path;
+    struct flock request;
+    struct timespec duration;
+    unsigned long seconds;
+    int file;
+
+    if (!driver_parse_count(seconds_text, &seconds) || seconds == 0) {
+        (void)fputs("invalid lock hold duration\n", stderr);
+        return 1;
+    }
+    path = driver_lock_path(auth_dir, credential_namespace);
+    if (path == NULL) {
         return 1;
     }
     file = open(path, O_RDWR | O_CLOEXEC);
@@ -336,12 +437,10 @@ int main(int argc, char **argv)
         return driver_usage();
     }
     phase = argv[3];
-#if !defined(_WIN32)
     if (strcmp(phase, "hold-lock") == 0) {
         return argc == 5 ? driver_hold_lock(argv[1], argv[2], argv[4])
                          : driver_usage();
     }
-#endif
 
     memset(&init_error, 0, sizeof(init_error));
     options.auth_dir = argv[1];

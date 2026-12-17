@@ -8,7 +8,81 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::Stream;
 
-use crate::{CancellationToken, Error, ErrorCode, EtagStrength, ListStream};
+use futures::StreamExt as _;
+
+use crate::{
+    AliasState, CancellationToken, Error, ErrorCode, EtagStrength, ListStream, ObjectInfo,
+    RootInfo, RouteSource,
+};
+
+/// A collected listing: the entries buffered so far and whether the stream
+/// was still producing when the collection bound was reached.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CollectedListing {
+    pub items: Vec<ObjectInfo>,
+    /// `true` when the stream still had at least one more entry after
+    /// `items.len()` reached the bound. The listing is then incomplete and
+    /// must not be presented as the whole directory.
+    pub truncated: bool,
+}
+
+/// Drain a listing stream into memory, stopping after `max_entries`.
+///
+/// This is the one buffered convenience the listing contract offers. It
+/// exposes no continuation token: when the bound is reached with entries
+/// still pending, it reports `truncated: true` so a caller can refuse,
+/// warn, or narrow the prefix, but never silently present the partial
+/// buffer as the whole listing. The stream is dropped as soon as the
+/// verdict is known, so a backend following its own pagination fetches at
+/// most one page past the bound.
+///
+/// # Errors
+///
+/// Any `Err` item the stream yields is returned as-is, discarding the
+/// entries buffered before it.
+pub async fn collect_list_stream(
+    mut stream: ListStream,
+    max_entries: usize,
+) -> crate::Result<CollectedListing> {
+    let mut items = Vec::new();
+    while let Some(entry) = stream.next().await {
+        let entry = entry?;
+        if items.len() == max_entries {
+            drop(entry);
+            return Ok(CollectedListing {
+                items,
+                truncated: true,
+            });
+        }
+        items.push(entry);
+    }
+    Ok(CollectedListing {
+        items,
+        truncated: false,
+    })
+}
+
+/// [`collect_list_stream`] for callers that require a complete listing.
+///
+/// # Errors
+///
+/// [`ErrorCode::ResourceExhausted`] when the listing holds more than
+/// `max_entries` entries; a stream error is returned unchanged.
+pub async fn collect_complete_list_stream(
+    stream: ListStream,
+    max_entries: usize,
+) -> crate::Result<Vec<ObjectInfo>> {
+    let collected = collect_list_stream(stream, max_entries).await?;
+    if collected.truncated {
+        return Err(Error::new(
+            ErrorCode::ResourceExhausted,
+            format!(
+                "listing exceeds the {max_entries}-entry collection bound; consume the stream incrementally or narrow the prefix"
+            ),
+        ));
+    }
+    Ok(collected.items)
+}
 
 struct CancelListStream {
     inner: Option<ListStream>,
@@ -75,13 +149,13 @@ pub fn cancel_list_stream(stream: ListStream, cancel: Option<CancellationToken>)
 /// Layers.
 pub fn read_bytes_max_bytes_error(cap: u64) -> Error {
     Error::new(
-        ErrorCode::ResourceExhausted,
+        ErrorCode::ReadCapExceeded,
         format!("read exceeded max_bytes cap of {cap} bytes"),
     )
     .with_next_action(
         "Increase ReadOptions::max_bytes, narrow the read range \
-         via ReadOptions::range, or use read_stream to consume \
-         the object incrementally.",
+         via ReadOptions::range, or use read_stream with a larger or unset \
+         cap to consume the object incrementally.",
     )
 }
 
@@ -157,6 +231,51 @@ pub fn normalize_optional_wire_etag(raw: Option<&str>) -> (Option<String>, EtagS
         .map_or((None, EtagStrength::Unspecified), |(etag, strength)| {
             (Some(etag), strength)
         })
+}
+
+/// Reserved `RootInfo.user_metadata` key marking the synthetic scheme root of
+/// an unscoped file backend. Its value distinguishes a root whose lexical case
+/// rule is known (Windows or an explicit `case_insensitive` setting) from a
+/// non-Windows unscoped root whose underlying mount case rule is unknown.
+pub const UNSCOPED_FILE_ROOT_METADATA_KEY: &str = "org.omniverse.ovstorage/unscoped-file-root";
+
+/// Value of [`UNSCOPED_FILE_ROOT_METADATA_KEY`] when `case_insensitive` was
+/// neither implied by the platform nor configured explicitly.
+pub const UNSCOPED_FILE_ROOT_UNKNOWN_CASE: &str = "unknown-case";
+
+/// Value of [`UNSCOPED_FILE_ROOT_METADATA_KEY`] when `case_insensitive` comes
+/// from Windows or an explicit backend setting.
+pub const UNSCOPED_FILE_ROOT_CONFIGURED_CASE: &str = "configured-case";
+
+/// Whether `root` is the synthetic `file:///` root of an unscoped file backend
+/// (directly or projected through a live alias), whose scope narrows when the
+/// first connection is added.
+#[must_use]
+pub fn is_unscoped_file_root(root: &RootInfo) -> bool {
+    let direct_file_root =
+        root.root.scheme() == "file" && root.root.host_str().is_none() && root.root.path() == "/";
+    let live_alias_projection = matches!(root.source, RouteSource::Alias { .. })
+        && matches!(root.alias_state, None | Some(AliasState::Live));
+    (direct_file_root || live_alias_projection)
+        && matches!(
+            root.user_metadata
+                .get(UNSCOPED_FILE_ROOT_METADATA_KEY)
+                .map(String::as_str),
+            Some(UNSCOPED_FILE_ROOT_UNKNOWN_CASE | UNSCOPED_FILE_ROOT_CONFIGURED_CASE)
+        )
+}
+
+/// Whether `root` is an unscoped file root whose underlying mount case rule is
+/// unknown, so consumers that depend on lexical case sensitivity must fail
+/// closed rather than assume `case_insensitive: false`.
+#[must_use]
+pub fn has_unknown_case_rule(root: &RootInfo) -> bool {
+    is_unscoped_file_root(root)
+        && root
+            .user_metadata
+            .get(UNSCOPED_FILE_ROOT_METADATA_KEY)
+            .map(String::as_str)
+            == Some(UNSCOPED_FILE_ROOT_UNKNOWN_CASE)
 }
 
 #[cfg(test)]

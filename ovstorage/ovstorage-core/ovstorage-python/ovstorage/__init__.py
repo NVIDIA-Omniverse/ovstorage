@@ -55,7 +55,8 @@ class OwnedLoop:
         _asyncio.set_event_loop(self._loop)
         self._loop.call_soon(self._ready.set)
         try:
-            self._loop.run_forever()
+            # Marked while it runs: the bound Python Layers' results need it.
+            _native._run_owned_loop(self._loop)
         finally:
             self._loop.close()
 

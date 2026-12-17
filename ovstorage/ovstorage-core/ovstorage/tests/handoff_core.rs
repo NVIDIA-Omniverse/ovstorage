@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use ovstorage::{
     CancellationToken, ChecksumSet, Error, ErrorCode, EtagStrength, Layer, LayerConfig,
-    LayerKindDescriptor, LayerType, ListOptions, ListPage, ListRequest, ObjectInfo, ObjectKind,
+    LayerKindDescriptor, LayerType, ListOptions, ListRequest, ListStream, ObjectInfo, ObjectKind,
     ReadOptions, ReadRequest, ReadResult, Request, Result, StatOptions, StatRequest, Url,
     WrapperFactory, export_handle, import_handle,
 };
@@ -125,11 +125,11 @@ impl Layer for MemLayer {
         }
     }
 
-    async fn list(
+    async fn list_stream(
         &self,
         request: Request<ListRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
+    ) -> Result<ListStream> {
         let prefix = request.input.prefix;
         let mut items: Vec<ObjectInfo> = self
             .store
@@ -138,10 +138,7 @@ impl Layer for MemLayer {
             .map(|(key, bytes)| object_info(Url::parse(key).unwrap(), bytes.len() as u64))
             .collect();
         items.sort_by(|a, b| a.address.as_str().cmp(b.address.as_str()));
-        Ok(ListPage {
-            items,
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter(items.into_iter().map(Ok))))
     }
 }
 
@@ -230,18 +227,23 @@ async fn forced_foreign_import_round_trips_stat_read_list() {
         other => panic!("expected buffered bytes, got {other:?}"),
     }
 
-    let page = imported
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse(ROOT).unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .expect("list across the bridge");
-    assert_eq!(page.items.len(), 2, "both seeded objects list");
-    assert!(page.items[0].address.as_str().ends_with("a.bin"));
+    let listed = ovstorage::collect_complete_list_stream(
+        imported
+            .list_stream(
+                Request::new(ListRequest {
+                    prefix: Url::parse(ROOT).unwrap(),
+                    options: ListOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .expect("list across the bridge"),
+        usize::MAX,
+    )
+    .await
+    .expect("every streamed entry decodes");
+    assert_eq!(listed.len(), 2, "both seeded objects list");
+    assert!(listed[0].address.as_str().ends_with("a.bin"));
 }
 
 /// Dropping the last import releases the producer-side Arc across the bridge

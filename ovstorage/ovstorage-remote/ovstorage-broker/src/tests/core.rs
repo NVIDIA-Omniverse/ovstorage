@@ -11,6 +11,72 @@ async fn broker_lists_registered_backend_kinds() {
     assert!(kinds.iter().any(|kind| kind.kind == "file"));
 }
 
+/// A request context carrying a TCP peer, as the gRPC front end builds it.
+fn tcp_peer_context(peer_addr: &str) -> RequestContext {
+    RequestContext {
+        credential: Some(ovstorage_authz_context::AuthCredential::new(
+            None,
+            ovstorage_authz_context::Transport::Tcp {
+                peer_addr: peer_addr.to_string(),
+                tls_client_cert: None,
+            },
+        )),
+        audit_id: None,
+    }
+}
+
+/// The operator's `trusted_peers` reaches the in-stack auth layer through the
+/// host path, so the layer itself refuses an unlisted peer in anonymous mode —
+/// independently of the gRPC front end's own gate, which a caller embedding the
+/// `Broker` directly does not have.
+#[tokio::test]
+async fn broker_auth_layer_enforces_trusted_peers_in_anonymous_mode() {
+    let broker_for = |trusted_peers: &str| {
+        let listener = parse_broker_config(&format!(
+            "[listener]\nbind = \"127.0.0.1:0\"\nauth = \"anonymous\"\n{trusted_peers}\n"
+        ))
+        .unwrap()
+        .listener
+        .unwrap();
+        let auth_config = broker_listener_auth_preflight(Some(&listener))
+            .unwrap()
+            .into_builtin_config()
+            .unwrap();
+        BrokerStackFixture::new()
+            .auth_config(auth_config)
+            .build_broker()
+    };
+
+    let restricted = broker_for("trusted_peers = [\"10.0.0.0/8\"]").await;
+    let error = restricted
+        .list_address_roots(&tcp_peer_context("192.0.2.9:5000"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AuthRequired);
+    assert!(
+        error
+            .message()
+            .contains("is not in this listener's trusted_peers allowlist"),
+        "{error}"
+    );
+    restricted
+        .list_address_roots(&tcp_peer_context("10.1.2.3:5000"))
+        .await
+        .expect("a listed peer is served");
+
+    // A local-socket caller has no peer address and is never gated by the list.
+    restricted
+        .list_address_roots(&default_context())
+        .await
+        .expect("a context without a TCP credential is not subject to trusted_peers");
+
+    let unrestricted = broker_for("").await;
+    unrestricted
+        .list_address_roots(&tcp_peer_context("192.0.2.9:5000"))
+        .await
+        .expect("an empty list restricts nobody");
+}
+
 #[tokio::test]
 async fn broker_authorizer_blocks_backend_call_before_dispatch() {
     // The in-stack auth Layer (deny-all policy) rejects before the Stack routes —
@@ -65,12 +131,21 @@ async fn broker_list_filters_denied_entries() {
         .await
         .unwrap();
 
-    let page = broker
-        .list(&context, prefix.clone(), ovstorage::ListOptions::default())
-        .await
-        .unwrap();
+    let page = ovstorage::collect_complete_list_stream(
+        broker
+            .list(
+                &context,
+                prefix.clone(),
+                ovstorage::ListOptions::default(),
+                None,
+            )
+            .await
+            .unwrap(),
+        usize::MAX,
+    )
+    .await
+    .unwrap();
     let addresses = page
-        .items
         .iter()
         .map(|item| item.address.clone())
         .collect::<Vec<_>>();
@@ -122,20 +197,104 @@ async fn broker_list_of_a_slashless_directory_returns_exactly_its_children() {
     // The subdirectory in OBJECT form (no trailing slash).
     let sub_object_form = address::join_relative(&prefix, "sub").unwrap();
     assert!(!address::is_directory(&sub_object_form));
-    let page = broker
-        .list(&context, sub_object_form, ovstorage::ListOptions::default())
-        .await
-        .unwrap();
-    let listed: Vec<&str> = page
-        .items
-        .iter()
-        .map(|item| item.address.as_str())
-        .collect();
+    let page = ovstorage::collect_complete_list_stream(
+        broker
+            .list(
+                &context,
+                sub_object_form,
+                ovstorage::ListOptions::default(),
+                None,
+            )
+            .await
+            .unwrap(),
+        usize::MAX,
+    )
+    .await
+    .unwrap();
+    let listed: Vec<&str> = page.iter().map(|item| item.address.as_str()).collect();
     assert_eq!(
         listed,
         vec![format!("{prefix}sub/child.txt").as_str()],
         "a slashless directory must list exactly its own children"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn broker_client_connects_with_hidden_root_for_subtree_only_grant() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(root.join("alice")).unwrap();
+    std::fs::write(root.join("alice/file.txt"), b"alice data").unwrap();
+    let prefix = address_for_path(&root);
+    let rules = format!(
+        r#"
+[[policy]]
+id = "discover"
+effect = "allow"
+principal = "*"
+operations = ["list_address_roots"]
+prefix = "*"
+
+[[policy]]
+id = "alice-stat"
+effect = "allow"
+principal = "*"
+operations = ["stat"]
+prefix = "{}"
+"#,
+        address::join_relative(&prefix, "alice/").unwrap()
+    );
+    let broker = Arc::new(
+        BrokerStackFixture::new()
+            .file(&root)
+            .authz(rules)
+            .build_broker()
+            .await,
+    );
+    let server =
+        spawn_broker_grpc_tcp_listener(broker.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = broker_client_stack(&server.endpoint_url()).await;
+
+    let stat = ovstorage::ext::LayerExt::stat(
+        &*client,
+        address::join_relative(&prefix, "alice/file.txt").unwrap(),
+        StatOptions::default(),
+        None,
+    )
+    .await
+    .expect("the broker-client route is usable for the allowed subtree");
+    assert_eq!(stat.size, Some(10));
+    let root_list = ovstorage::ext::LayerExt::list_collect(
+        &*client,
+        prefix.clone(),
+        Default::default(),
+        usize::MAX,
+        None,
+    )
+    .await;
+    assert!(matches!(root_list, Err(ref error) if error.code() == ErrorCode::PermissionDenied));
+    let roots = broker.list_address_roots(&default_context()).await.unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(
+        roots[0].visibility,
+        ovstorage_plugin::AddressVisibility::Hidden
+    );
+    let root_info = ovstorage::Layer::root_info_for(
+        &*broker.stack,
+        &roots[0].address,
+        &ovstorage::Extensions::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        root_info.visibility,
+        ovstorage_plugin::AddressVisibility::Hidden
+    );
+
+    shutdown_test_server(server).await;
+    drop(client);
+    drop(broker);
     std::fs::remove_dir_all(root).unwrap();
 }
 

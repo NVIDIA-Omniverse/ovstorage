@@ -4,47 +4,49 @@
 #pragma once
 
 #include "ovstorage_usd_resolver/storage_bridge.hpp"
-#include "ovstorage.hpp"
+#include "ovstorage_cxx17.hpp"
 
 namespace ovstorage::usd_resolver::detail
 {
 
-inline StorageErrorCode mapOvstorageError(const ::ovstorage::Error& error)
+inline StorageErrorCode mapOvstorageError(const ovstorage_cxx17::Status& status)
 {
-    switch (error.code())
+    switch (status.code)
     {
-        case OvStorage_Status_NotFound:
+        case OVSTORAGE_STATUS_NOT_FOUND:
         {
             // The coarse status also includes configuration failures. Missing
-            // identity is not evidence of object absence, including for errors
-            // constructed locally by a host with the two-argument constructor.
-            const auto name = error.code_name();
+            // identity is not evidence of object absence. code_name is empty
+            // when the C error carried no name or a host omitted it.
+            const auto& name = status.code_name;
             if (name == "NotFound")
                 return StorageErrorCode::NotFound;
             if (name == "NotConfigured" || name == "NoRoute")
                 return StorageErrorCode::Unsupported;
             return StorageErrorCode::BackendError;
         }
-        case OvStorage_Status_PermissionDenied:
+        case OVSTORAGE_STATUS_PERMISSION_DENIED:
             return StorageErrorCode::PermissionDenied;
-        case OvStorage_Status_Unsupported:
-        case OvStorage_Status_NoRoute:
-        case OvStorage_Status_PluginRejected:
+        case OVSTORAGE_STATUS_UNSUPPORTED:
+        case OVSTORAGE_STATUS_NO_ROUTE:
+        case OVSTORAGE_STATUS_PLUGIN_REJECTED:
             return StorageErrorCode::Unsupported;
-        case OvStorage_Status_InvalidArgument:
+        case OVSTORAGE_STATUS_INVALID_ARGUMENT:
             return StorageErrorCode::InvalidArgument;
-        case OvStorage_Status_Transient:
-        case OvStorage_Status_ResourceExhausted:
+        case OVSTORAGE_STATUS_TRANSIENT:
+        case OVSTORAGE_STATUS_RESOURCE_EXHAUSTED:
             return StorageErrorCode::Timeout;
-        case OvStorage_Status_IncompatibleType:
+        case OVSTORAGE_STATUS_INCOMPATIBLE_TYPE:
             return StorageErrorCode::AbiMismatch;
-        case OvStorage_Status_AlreadyExists:
-        case OvStorage_Status_PreconditionFailed:
-        case OvStorage_Status_Conflict:
-        case OvStorage_Status_ObjectModified:
+        case OVSTORAGE_STATUS_ALREADY_EXISTS:
+        case OVSTORAGE_STATUS_PRECONDITION_FAILED:
+        case OVSTORAGE_STATUS_CONFLICT:
+        case OVSTORAGE_STATUS_OBJECT_MODIFIED:
             return StorageErrorCode::Conflict;
-        // Partial completion, cancellation, internal and future errors are not
-        // absence or safely retryable failures. Even an Error carrying Ok must
+        case OVSTORAGE_STATUS_CANCELLED:
+            return StorageErrorCode::Cancelled;
+        // Partial completion, internal and future errors are not
+        // absence or safely retryable failures. Even a Status carrying Ok must
         // not manufacture a successful result without its expected value.
         default:
             return StorageErrorCode::BackendError;

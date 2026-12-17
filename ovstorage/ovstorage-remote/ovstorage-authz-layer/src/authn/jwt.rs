@@ -9,12 +9,15 @@
 //! validation is offline against the [`JwkSet`] held in [`JwtConfig`], snapshot
 //! from an [`ArcSwap`]. A background refresher re-fetches the JWKS on a TTL
 //! ([`JWKS_REFRESH_INTERVAL`]) so routine IdP signing-key rotation is picked up
-//! without an operator reload; an unknown-`kid` bearer additionally nudges the
-//! refresher out-of-band (the immediate request still fails, but a retry after
-//! the refetch lands succeeds).
+//! without an operator reload. An unknown-`kid` bearer additionally triggers an
+//! out-of-band refetch and waits (bounded by [`JWKS_UNKNOWN_KID_WAIT`]) for it,
+//! then retries verification once, so the first request signed with a rotated
+//! key succeeds. Concurrent unknown-`kid` requests share refetches, and every
+//! waiter re-checks the snapshot after each completed fetch.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -25,7 +28,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use ovstorage::{Error, ErrorCode, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::ResolvedPrincipal;
@@ -37,6 +40,57 @@ const JWT_CLOCK_SKEW_LEEWAY: u64 = 60;
 /// this cadence so rotated signing keys are picked up during the IdP's overlap
 /// window (normally longer than this interval) without an operator reload.
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Upper bound on how long a request carrying an unknown `kid` waits for the
+/// out-of-band JWKS refetch before it is refused. A request that arrives while
+/// a fetch is already running may need the rest of that fetch plus one full
+/// fetch of its own, each bounded by [`JWKS_FETCH_TIMEOUT`], so the wait covers
+/// two fetches.
+const JWKS_UNKNOWN_KID_WAIT: Duration = JWKS_FETCH_TIMEOUT.saturating_mul(2);
+
+/// Coordination between unknown-`kid` requests and the background refresher.
+///
+/// Each request takes a ticket from `requested` and wakes the refresher. Before
+/// a fetch begins, the refresher reads `requested`; after the fetch finishes
+/// (successfully or not) it publishes that value through `completed`, waking
+/// every waiter after every fetch. A request whose ticket is at most the
+/// published value knows a fetch that started after its own request has
+/// finished. Waiters also re-check the snapshot on each wake, so a request that
+/// arrived while a fetch was running finishes as soon as that fetch publishes
+/// its key instead of waiting for the next one. Concurrent callers are
+/// deduplicated into at most one fetch in flight plus one queued.
+struct RefreshSignal {
+    wake: Notify,
+    requested: AtomicU64,
+    completed: watch::Sender<u64>,
+}
+
+impl RefreshSignal {
+    fn new() -> Self {
+        Self {
+            wake: Notify::new(),
+            requested: AtomicU64::new(0),
+            completed: watch::Sender::new(0),
+        }
+    }
+
+    /// Request a refetch that starts after this call and wait, at most
+    /// `limit`, until either that refetch has finished or `resolved` reports
+    /// (re-checked after every completed fetch) that the snapshot now holds
+    /// what the caller needs. Returns whether either happened in time; the
+    /// caller re-reads the JWKS snapshot either way.
+    async fn refetch_and_wait(&self, limit: Duration, resolved: impl Fn() -> bool) -> bool {
+        let ticket = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut completed = self.completed.subscribe();
+        self.wake.notify_one();
+        tokio::time::timeout(
+            limit,
+            completed.wait_for(|done| *done >= ticket || resolved()),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+    }
+}
 
 /// Owns the background JWKS refresher's [`JoinHandle`] and aborts it on drop, so
 /// a SIGHUP-rebuilt layer (which drops the old [`JwtConfig`]) does not leak the
@@ -60,9 +114,10 @@ pub(crate) struct JwtConfig {
     issuer: String,
     audience: String,
     jwks: Arc<ArcSwap<JwkSet>>,
-    /// Signalled by [`resolve_jwt`] on an unknown `kid` to force an out-of-band
-    /// refetch (the rotation backstop).
-    refresh: Arc<Notify>,
+    /// Used by [`resolve_jwt`] on an unknown `kid` to force an out-of-band
+    /// refetch and wait for it (the rotation backstop). `None` for test
+    /// configs with no refresher, which refuse an unknown `kid` immediately.
+    refresh: Option<Arc<RefreshSignal>>,
     /// Abort-on-drop guard for the background refresher task.
     _refresher: RefreshTask,
 }
@@ -104,7 +159,8 @@ impl JwtConfig {
     /// than admitting unauthenticated callers; once the layer is up a background
     /// task keeps the JWKS fresh (TTL + unknown-`kid` backstop).
     pub(crate) async fn fetch(issuer: String, audience: String, jwks_url: &str) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = ovstorage_http::client_builder()
+            .http1_only()
             .connect_timeout(JWKS_FETCH_TIMEOUT)
             .timeout(JWKS_FETCH_TIMEOUT)
             .build()
@@ -116,7 +172,7 @@ impl JwtConfig {
             })?;
         let initial = fetch_jwks(&http, jwks_url).await?;
         let jwks = Arc::new(ArcSwap::from_pointee(initial));
-        let refresh = Arc::new(Notify::new());
+        let refresh = Arc::new(RefreshSignal::new());
         let handle = tokio::spawn(refresher_loop(
             http,
             jwks_url.to_string(),
@@ -127,7 +183,7 @@ impl JwtConfig {
             issuer,
             audience,
             jwks,
-            refresh,
+            refresh: Some(refresh),
             _refresher: RefreshTask(Some(handle)),
         })
     }
@@ -140,40 +196,86 @@ impl JwtConfig {
             issuer,
             audience,
             jwks: Arc::new(ArcSwap::from_pointee(jwks)),
-            refresh: Arc::new(Notify::new()),
+            refresh: None,
             _refresher: RefreshTask(None),
         }
     }
 }
 
 /// Background JWKS refresher: wakes on the [`JWKS_REFRESH_INTERVAL`] TTL or an
-/// out-of-band `refresh` notification, re-fetches, and swaps the new set in. A
+/// out-of-band `refresh` request, re-fetches, and swaps the new set in. A
 /// failed refetch keeps the previous set and the loop continues — a transient
-/// IdP outage must not blank the JWKS. Runs until aborted by [`RefreshTask`] on
-/// [`JwtConfig`] drop.
+/// IdP outage must not blank the JWKS. Every finished attempt is published to
+/// the waiting requests ([`RefreshSignal`]). Runs until aborted by
+/// [`RefreshTask`] on [`JwtConfig`] drop.
 async fn refresher_loop(
     http: reqwest::Client,
     jwks_url: String,
     jwks: Arc<ArcSwap<JwkSet>>,
-    refresh: Arc<Notify>,
+    refresh: Arc<RefreshSignal>,
 ) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(JWKS_REFRESH_INTERVAL) => {}
-            _ = refresh.notified() => {}
+            _ = refresh.wake.notified() => {}
         }
+        // Every request ticketed so far was issued before this fetch starts.
+        let covers = refresh.requested.load(Ordering::SeqCst);
         if let Ok(new) = fetch_jwks(&http, &jwks_url).await {
             jwks.store(Arc::new(new));
         }
+        // Always notify, even when `covers` does not advance the published
+        // value: a waiter whose ticket this fetch does not cover may still find
+        // its key in the snapshot just stored.
+        refresh
+            .completed
+            .send_modify(|done| *done = (*done).max(covers));
     }
 }
 
 /// Validate an OIDC bearer JWT against `cfg` and resolve the principal. Ported
-/// from REST `JwtAuthenticator::authenticate` minus the async JWKS fetch/cache:
-/// validation is offline against `cfg.jwks`. Every failure maps to
-/// [`ErrorCode::AuthRequired`] — the caller presented bearer material that
-/// failed authentication.
-pub(crate) fn resolve_jwt(token: &[u8], cfg: &JwtConfig) -> Result<ResolvedPrincipal> {
+/// from REST `JwtAuthenticator::authenticate`: validation is offline against
+/// the `cfg.jwks` snapshot. A `kid` absent from the snapshot triggers one
+/// out-of-band JWKS refetch; the request waits for it (bounded by
+/// [`JWKS_UNKNOWN_KID_WAIT`]) and verification is retried once against the
+/// refreshed snapshot. Every failure maps to [`ErrorCode::AuthRequired`] — the
+/// caller presented bearer material that failed authentication.
+pub(crate) async fn resolve_jwt(token: &[u8], cfg: &JwtConfig) -> Result<ResolvedPrincipal> {
+    if let Some(principal) = verify_against_snapshot(token, cfg)? {
+        return Ok(principal);
+    }
+    // Rotation backstop: the `kid` is absent from the current snapshot, most
+    // likely because the IdP rotated its signing keys. Wait for a refetch that
+    // starts after this request (or for any earlier-finishing fetch to publish
+    // the `kid`), then retry verification once.
+    if let Some(refresh) = &cfg.refresh {
+        // The first pass decoded the header successfully, so `kid` is present.
+        let kid = std::str::from_utf8(token)
+            .ok()
+            .and_then(|token| decode_header(token).ok())
+            .and_then(|header| header.kid);
+        refresh
+            .refetch_and_wait(JWKS_UNKNOWN_KID_WAIT, || {
+                !matches!(
+                    resolve_key(&cfg.jwks.load(), kid.as_deref()),
+                    KeyResolution::UnknownKid
+                )
+            })
+            .await;
+        if let Some(principal) = verify_against_snapshot(token, cfg)? {
+            return Ok(principal);
+        }
+    }
+    Err(Error::new(
+        ErrorCode::AuthRequired,
+        "bearer JWT key id is not present in JWKS, including after a JWKS refetch",
+    ))
+}
+
+/// One verification pass against the current JWKS snapshot. `Ok(None)` means
+/// only that the token's `kid` is absent from the snapshot, so the caller may
+/// refetch and retry; every other failure is an `Err`.
+fn verify_against_snapshot(token: &[u8], cfg: &JwtConfig) -> Result<Option<ResolvedPrincipal>> {
     let token = std::str::from_utf8(token).map_err(|error| {
         Error::new(
             ErrorCode::AuthRequired,
@@ -189,18 +291,7 @@ pub(crate) fn resolve_jwt(token: &[u8], cfg: &JwtConfig) -> Result<ResolvedPrinc
     let jwks = cfg.jwks.load();
     let jwk = match resolve_key(&jwks, header.kid.as_deref()) {
         KeyResolution::Found(jwk) => jwk,
-        KeyResolution::UnknownKid => {
-            // Rotation backstop: the `kid` is absent from the current snapshot,
-            // most likely because the IdP rotated its signing keys. Nudge the
-            // background refresher to refetch out-of-band; this request still
-            // fails, but the client's retry after the new set lands succeeds.
-            cfg.refresh.notify_one();
-            return Err(Error::new(
-                ErrorCode::AuthRequired,
-                "bearer JWT key id is not present in JWKS; a JWKS refresh was \
-                 triggered — retry shortly",
-            ));
-        }
+        KeyResolution::UnknownKid => return Ok(None),
         KeyResolution::AmbiguousMissingKid => {
             return Err(Error::new(
                 ErrorCode::AuthRequired,
@@ -240,7 +331,7 @@ pub(crate) fn resolve_jwt(token: &[u8], cfg: &JwtConfig) -> Result<ResolvedPrinc
             )
         })?
         .claims;
-    principal_from_claims(claims)
+    principal_from_claims(claims).map(Some)
 }
 
 /// Claim-value checks applied to a proxy-supplied unsigned JWT, sourced from the
@@ -378,6 +469,10 @@ fn validate_unsigned_times(claims: &JwtClaims) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::new(ErrorCode::Internal, "system clock is before Unix epoch"))?
         .as_secs();
+    validate_unsigned_times_at(claims, now)
+}
+
+fn validate_unsigned_times_at(claims: &JwtClaims, now: u64) -> Result<()> {
     if claims
         .exp
         .is_some_and(|exp| exp < now.saturating_sub(JWT_CLOCK_SKEW_LEEWAY))
@@ -546,6 +641,32 @@ fn jwt_value_to_string(value: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    /// Completion notifications do not extend the caller's overall deadline.
+    #[tokio::test]
+    async fn stalled_refresh_signal_expires_even_with_unrelated_completions() {
+        let refresh = RefreshSignal::new();
+        let limit = Duration::from_millis(50);
+        let start = tokio::time::Instant::now();
+        let (finished, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(refresh.refetch_and_wait(limit, || false), async {
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    refresh.completed.send_modify(|_| {});
+                }
+            })
+        })
+        .await
+        .expect("the request deadline must expire without a completed fetch");
+        assert!(!finished);
+        assert!(start.elapsed() >= limit);
+        assert_eq!(*refresh.completed.borrow(), 0);
+    }
+}
+
+#[cfg(test)]
 mod unsigned_tests {
     use super::*;
 
@@ -553,13 +674,6 @@ mod unsigned_tests {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
         format!("{header}.{claims}.proxy-verified").into_bytes()
-    }
-
-    fn now() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
     }
 
     /// Claim checks with neither `iss` nor `aud` configured.
@@ -744,50 +858,59 @@ mod unsigned_tests {
     }
 
     #[test]
+    fn trusted_unsigned_jwt_rejects_out_of_window_times() {
+        for (claims, message) in [
+            (serde_json::json!({"sub": "alice", "exp": 1}), "expired"),
+            (
+                serde_json::json!({"sub": "alice", "nbf": u64::MAX}),
+                "not valid yet",
+            ),
+        ] {
+            let error = resolve_unsigned_jwt(&token(claims), &unchecked()).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::AuthRequired);
+            assert!(error.message().contains(message), "{error}");
+        }
+    }
+
+    #[test]
     fn trusted_unsigned_jwt_expiry_uses_signed_jwt_leeway() {
-        let current = now();
-        assert!(
-            resolve_unsigned_jwt(
-                &token(serde_json::json!({
-                    "sub": "alice",
-                    "exp": current - JWT_CLOCK_SKEW_LEEWAY + 1
-                })),
-                &unchecked(),
-            )
-            .is_ok()
-        );
-        let error = resolve_unsigned_jwt(
-            &token(serde_json::json!({
-                "sub": "alice",
-                "exp": current - JWT_CLOCK_SKEW_LEEWAY - 1
-            })),
-            &unchecked(),
-        )
-        .unwrap_err();
-        assert!(error.message().contains("expired"));
+        let current = 1_800_000_000;
+        for (expiry, accepted) in [
+            (current - JWT_CLOCK_SKEW_LEEWAY + 1, true),
+            (current - JWT_CLOCK_SKEW_LEEWAY, true),
+            (current - JWT_CLOCK_SKEW_LEEWAY - 1, false),
+        ] {
+            let claims = serde_json::from_value(serde_json::json!({
+                "sub": "alice", "exp": expiry
+            }))
+            .unwrap();
+            let result = validate_unsigned_times_at(&claims, current);
+            if accepted {
+                result.expect("expiry inside the clock skew allowance");
+            } else {
+                assert!(result.unwrap_err().message().contains("expired"));
+            }
+        }
     }
 
     #[test]
     fn trusted_unsigned_jwt_not_before_uses_signed_jwt_leeway() {
-        let current = now();
-        assert!(
-            resolve_unsigned_jwt(
-                &token(serde_json::json!({
-                    "sub": "alice",
-                    "nbf": current + JWT_CLOCK_SKEW_LEEWAY - 1
-                })),
-                &unchecked(),
-            )
-            .is_ok()
-        );
-        let error = resolve_unsigned_jwt(
-            &token(serde_json::json!({
-                "sub": "alice",
-                "nbf": current + JWT_CLOCK_SKEW_LEEWAY + 1
-            })),
-            &unchecked(),
-        )
-        .unwrap_err();
-        assert!(error.message().contains("not valid yet"));
+        let current = 1_800_000_000;
+        for (not_before, accepted) in [
+            (current + JWT_CLOCK_SKEW_LEEWAY - 1, true),
+            (current + JWT_CLOCK_SKEW_LEEWAY, true),
+            (current + JWT_CLOCK_SKEW_LEEWAY + 1, false),
+        ] {
+            let claims = serde_json::from_value(serde_json::json!({
+                "sub": "alice", "nbf": not_before
+            }))
+            .unwrap();
+            let result = validate_unsigned_times_at(&claims, current);
+            if accepted {
+                result.expect("not-before inside the clock skew allowance");
+            } else {
+                assert!(result.unwrap_err().message().contains("not valid yet"));
+            }
+        }
     }
 }

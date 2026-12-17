@@ -10,6 +10,11 @@
  * visible before any libc header is included.
  */
 #if !defined(_WIN32)
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+/* Darwin extensions supply flock, O_NOFOLLOW, _SC_NPROCESSORS_ONLN and
+ * pthread_cond_timedwait_relative_np alongside the POSIX interfaces. */
+#define _DARWIN_C_SOURCE 1
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -32,6 +37,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "ovstorage.h"
 #include "ovstorage_plugin.h"
@@ -50,6 +57,8 @@
 #endif
 
 #include <windows.h>
+
+#include "win32_file_primitives.h"
 
 typedef struct ovc_thread {
     HANDLE handle;
@@ -108,15 +117,48 @@ typedef ssize_t ovc_ssize_t;
 /*
  * Private value representations.
  *
- * OvStorage_Error and OvStorage_Bytes are complete public structs in
+ * ovstorage_error_t and ovstorage_bytes_t are complete public structs in
  * ovstorage.h, so they cannot be defined again here.  These aliases record
  * that their public layouts are also the pure-C implementation layouts.
- * Error messages and non-NULL Bytes::free_ctx values always point at
- * allocations that may be released with free().  Bytes::data borrows from
- * the free_ctx allocation and is never released separately.
+ * Error messages are plain C allocations released with free().
+ * Bytes::free_ctx names either a plain C allocation released with free(),
+ * a plugin-ABI allocation released with ovc_abi_free(), marked by the
+ * low address bit, or a read-only file mapping record (mapped_bytes.c),
+ * marked by bit 1. Both allocators return pointers aligned to at least 8,
+ * leaving both bits available for the tags; that includes the malloc
+ * pointers a caller's write-stream chunk hands ovstorage_destroy_bytes.
+ * Bytes::data borrows from the allocation or mapping free_ctx names and is
+ * never released separately.
  */
-typedef OvStorage_Error ovc_error;
-typedef OvStorage_Bytes ovc_bytes;
+typedef ovstorage_error_t ovc_error;
+typedef ovstorage_bytes_t ovc_bytes;
+
+#define OVC_BYTES_OWNER_MAPPING_TAG ((uintptr_t)2)
+#define OVC_BYTES_OWNER_TAG_MASK ((uintptr_t)3)
+
+void ovc_bytes_adopt_abi(ovstorage_bytes_t *out,
+                         uint8_t *abi_allocation,
+                         size_t len);
+bool ovc_bytes_owner_is_abi(const ovstorage_bytes_t *bytes);
+
+/* Whether a whole-object read of `size` bytes should be delivered as a
+ * mapping: mapping is supported here, OVSTORAGE_C_MMAP is not "0", and
+ * `size` is above OVSTORAGE_C_MMAP_MIN_BYTES (default 64 KiB). Both
+ * variables are read once per process. */
+bool ovc_mapped_bytes_wanted(uint64_t size);
+/* Open `path` read-only for mapping, or NULL. On Win32 the handle shares
+ * the file for reading and deletion only. */
+FILE *ovc_mapped_bytes_open(const char *path);
+/* Map the first `len` bytes of `file` read-only into `out`, moving `*lease`
+ * (when non-NULL) into the mapping record and clearing it. -1 leaves `out`
+ * and `*lease` untouched. `file` may be closed once this returns. */
+int ovc_mapped_bytes_map(FILE *file,
+                         size_t len,
+                         OvStoragePlugin_LeaseHandle *lease,
+                         ovstorage_bytes_t *out);
+bool ovc_bytes_owner_is_mapping(const ovstorage_bytes_t *bytes);
+/* Unmap, then release the lease, then free the record `free_ctx` names. */
+void ovc_mapped_bytes_release(void *free_ctx);
 
 /* GCC/Clang __sync builtins and Win32 Interlocked operations use this field. */
 typedef struct ovc_ref_count {
@@ -125,7 +167,7 @@ typedef struct ovc_ref_count {
 
 #define OVC_REF_COUNT_INITIALIZER { 1L }
 
-typedef OvStorage_MetadataEntry ovc_metadata_entry;
+typedef ovstorage_metadata_entry_t ovc_metadata_entry;
 
 /* An owned byte slice.  ptr is not required to be NUL-terminated. */
 typedef struct ovc_string_slice {
@@ -140,7 +182,7 @@ typedef union ovc_config_value_payload {
 } ovc_config_value_payload;
 
 struct OvStorage_ConfigValue {
-    OvStorage_ConfigValueKind kind;
+    ovstorage_config_value_kind_t kind;
     ovc_config_value_payload payload;
 };
 
@@ -157,7 +199,7 @@ typedef void (*ovc_local_delegate_release_fn)(void *context);
 
 struct OvStorage_LocalDelegate {
     char *path;
-    OvStorage_Info *info;
+    ovstorage_info_t *info;
     ovc_local_delegate_release_fn release;
     void *release_context;
 };
@@ -204,6 +246,32 @@ typedef struct ovc_layer_factory {
     ovc_string_slice display_name;
 } ovc_layer_factory;
 
+static inline bool ovc_factory_declares_config_key(
+    const ovc_layer_factory *factory,
+    const char *key)
+{
+    size_t index;
+    size_t key_len;
+
+    /* The registry does not vet a plugin's schema list, so a descriptor that
+     * claims fields without supplying any declares nothing. */
+    if (factory == NULL || factory->descriptor == NULL || key == NULL ||
+        factory->descriptor->config_schema.ptr == NULL) {
+        return false;
+    }
+    key_len = strlen(key);
+    for (index = 0; index < factory->descriptor->config_schema.len; ++index) {
+        const OvStoragePlugin_Str *field_key;
+
+        field_key = &factory->descriptor->config_schema.ptr[index].key;
+        if (field_key->len == key_len && field_key->ptr != NULL &&
+            memcmp(field_key->ptr, key, key_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct OvStorage_Plugin {
     ovc_plugin_registration *registration;
     ovc_layer_factory **factories;
@@ -218,8 +286,14 @@ struct OvStorage_Registry {
 
 typedef struct ovc_config_entry {
     char *key;
-    OvStorage_ConfigValue *value;
+    ovstorage_config_value_t *value;
 } ovc_config_entry;
+
+/* Owned eligibility metadata; no plugin registration or state is retained. */
+typedef struct ovc_connection_schema {
+    ovc_string_slice kind;
+    bool declares_persistence_id;
+} ovc_connection_schema;
 
 /*
  * Mutable Stack-builder recording.
@@ -227,11 +301,14 @@ typedef struct ovc_config_entry {
  * The first declaration of each kind pins its registry-resolved factory, and
  * later declarations of that kind retain the same factory (matching the frozen
  * first-factory-wins builder).  Each declaration still snapshots layer_type
- * from the descriptor resolved by its own add_layer call.  Callers may destroy
- * the Registry (and original Plugin handle) before building or destroying the
- * Stack.  Edges are recorded by instance name rather than by declaration
- * position.  This recording phase validates that named endpoints already
- * exist and that set_inner/set_children target the right layer type.
+ * from the descriptor resolved by its own add_layer call.  Successful add_layer
+ * calls also copy registered backend schema metadata for connection-config
+ * eligibility, including kinds with no declared layer.  The latest supplied
+ * Registry updates these snapshots; a layer's pinned factory takes precedence.
+ * Callers may destroy the Registry (and original Plugin handle) before building
+ * or destroying the Stack.  Edges are recorded by instance name rather than
+ * by declaration position.  This recording phase validates that named endpoints
+ * already exist and that set_inner/set_children target the right layer type.
  *
  * Whole-graph shape rules remain build-time concerns: build chooses the graph
  * reachable from root (leaving orphan declarations uninstantiated), rejects
@@ -253,18 +330,33 @@ typedef struct ovc_stack_layer {
 
 typedef struct ovc_stack_connection {
     char *target;
-    OvStorage_ConnectionRequest *request;
+    ovstorage_connection_request_t *request;
 } ovc_stack_connection;
 
 struct OvStorage_Stack {
+    char *persistence_id;
+    char *product_name;
+    char *product_version;
     char *root_id;
     ovc_stack_layer *layers;
     size_t layer_count;
     size_t layer_capacity;
+    ovc_connection_schema *connection_schemas;
+    size_t connection_schema_count;
     ovc_stack_connection *connections;
     size_t connection_count;
     size_t connection_capacity;
 };
+
+/* The reserved connection-config keys that carry the stack product identity.
+ * stack.c (seed-time precedence and the reserved-only refusal diagnostic) and
+ * dispatch.c (runtime and probe request precedence) share this one predicate
+ * so the two precedence rules cannot silently disagree. */
+static inline bool ovc_config_key_is_product_identity(const char *key)
+{
+    return strcmp(key, "ovstorage_product_name") == 0 ||
+           strcmp(key, "ovstorage_product_version") == 0;
+}
 
 /* Connection/auth values are copied out of plugin-ABI values before use. */
 typedef struct ovc_secret_bytes {
@@ -306,7 +398,7 @@ struct OvStorage_SecretValue {
 
 typedef struct ovc_secret_entry {
     char *key;
-    OvStorage_SecretValue *value;
+    ovstorage_secret_value_t *value;
 } ovc_secret_entry;
 
 struct OvStorage_SecretBundle {
@@ -321,7 +413,7 @@ struct OvStorage_ConnectionRequest {
     ovc_config_entry *config;
     size_t config_len;
     size_t config_capacity;
-    OvStorage_SecretBundle credentials;
+    ovstorage_secret_bundle_t credentials;
     bool persist;
     char *display_name;
     bool consumed;
@@ -337,10 +429,15 @@ typedef void (*ovc_thread_fn)(void *argument);
 /* Thread functions return zero on success and a nonzero platform error. */
 int ovc_thread_create(ovc_thread *thread, ovc_thread_fn function, void *argument);
 int ovc_thread_join(ovc_thread *thread);
+/* Threads ovc_thread_create started whose function has not returned, joined
+ * or detached alike: every thread this copy of the C runtime owns, and no
+ * thread the host or the operating system adds to the process. */
+size_t ovc_thread_live_count(void);
 
 int ovc_mutex_init(ovc_mutex *mutex);
 int ovc_mutex_destroy(ovc_mutex *mutex);
 int ovc_mutex_lock(ovc_mutex *mutex);
+int ovc_mutex_trylock(ovc_mutex *mutex);
 int ovc_mutex_unlock(ovc_mutex *mutex);
 
 int ovc_cond_init(ovc_cond *condition);
@@ -401,10 +498,53 @@ uint32_t ovc_runtime_worker_count(void);
 /**
  * Queue one task on the initialized process-global runtime.
  *
+ * A ready submission bypasses the init and pool mutexes. If it claims a
+ * sleeping worker, it takes that worker's private mutex to signal it.
+ * Platforms without native atomics serialize inbox and counter accesses.
  * A nonzero return guarantees that the function was not queued.  After a
  * successful return, argument must remain valid until function returns.
  */
 int ovc_runtime_submit(ovc_runtime_task_fn function, void *argument);
+
+/**
+ * Queue one task to run once the monotonic clock (ovc_monotonic_ns) reaches
+ * `due_ns`. Until then it occupies no worker: a task that must wait for an
+ * outside condition to change (a file another process holds) submits its
+ * next attempt this way instead of sleeping on a worker the other queued
+ * tasks need. A due time already passed queues it at once. The same
+ * guarantees as ovc_runtime_submit otherwise.
+ */
+int ovc_runtime_submit_after(uint64_t due_ns,
+                             ovc_runtime_task_fn function,
+                             void *argument);
+
+/* Intrusive task storage for allocation-free notification paths. The runtime
+ * unlinks the task and copies the callback fields before invoking function.
+ * The function may immediately reuse or free the storage. A task must not
+ * be queued twice concurrently. Ordinary submissions own their heap storage. */
+typedef struct ovc_runtime_task {
+    ovc_runtime_task_fn function;
+    void *argument;
+    struct ovc_runtime_task *next;
+    bool heap_owned;
+    /* Monotonic time a task from ovc_runtime_submit_after becomes ready; 0
+     * for a task that is ready when queued. */
+    uint64_t due_ns;
+} ovc_runtime_task;
+
+int ovc_runtime_submit_reserved(ovc_runtime_task *task,
+                                ovc_runtime_task_fn function,
+                                void *argument);
+
+/**
+ * Mark the calling thread as running work for this copy until the matching
+ * ovc_runtime_thread_leave, which ovstorage_is_runtime_thread reports.
+ *
+ * Calls nest. A thread this copy starts enters once and never leaves; a call
+ * a plugin makes into this copy enters on arrival and leaves on return.
+ */
+void ovc_runtime_thread_enter(void);
+void ovc_runtime_thread_leave(void);
 
 #if defined(OVC_RUNTIME_TEST_MAIN) || \
     defined(OVC_RUNTIME_TEST_QUIESCENCE)
@@ -427,6 +567,13 @@ int ovc_completion_latch_complete(ovc_completion_latch *latch);
 int ovc_completion_latch_wait(ovc_completion_latch *latch);
 int ovc_completion_latch_destroy(ovc_completion_latch *latch);
 
+/* Deliberately private test twins: count shared file-watch scans (excluding
+ * opening baselines), or pause scans of one native path until release fires.
+ * Clear the hook with (NULL, NULL) after all blocked scans have returned. */
+size_t ovc_file_watch_scan_count(void);
+void ovc_file_watch_test_block_scans(const char *native_path,
+                                    ovc_completion_latch *release);
+
 /*
  * Successfully initialized dynamic-library mappings are deliberately
  * process-lifetime: plugins may retain host callbacks, and inspect_plugin's
@@ -447,12 +594,18 @@ const char *ovc_dlerror(void);
  * these functions never free the struct itself; each public `_destroy`
  * function is clear-then-free over an independently allocated snapshot.
  */
-void ovc_info_clear(OvStorage_Info *info);
+void ovc_info_clear(ovstorage_info_t *info);
 
-void ovc_checksums_destroy(const OvStorage_ChecksumEntry *entries,
+void ovc_checksums_destroy(const ovstorage_checksum_entry_t *entries,
                           size_t length);
-void ovc_connection_clear(OvStorage_Connection *connection);
-void ovc_root_info_clear(OvStorage_RootInfo *info);
+void ovc_connection_clear(ovstorage_connection_t *connection);
+void ovc_root_info_clear(ovstorage_root_info_t *info);
+/* Frees a plugin-side service list's entries, their ABI strings and the list
+ * buffer, and leaves the list empty. */
+void ovc_plugin_services_clear(OvStoragePlugin_List_ServiceEntry *services);
+/* Frees `len` public service entries and every string they own. */
+void ovc_service_entries_destroy(const ovstorage_service_entry_t *entries,
+                                 size_t len);
 
 /*
  * Zeroize a secret's buffer in place, leaving it allocated and owned.  The
@@ -503,16 +656,16 @@ bool ovc_utf8_is_valid(const void *value, size_t length);
 /*
  * Status/error taxonomy shared by dispatch.c, stack.c, and the public
  * error accessors.  The tables live in values.c, in the declaration
- * order of `OvStorage_Status` and `OvStoragePlugin_ErrorCode`; keep them
+ * order of `ovstorage_status_t` and `OvStoragePlugin_ErrorCode`; keep them
  * that way so a code added to either enum is an obvious gap in review.
  */
 
 /**
  * Public status for a plugin ABI error code.  A code minted by a newer
- * plugin ABI reports OvStorage_Status_Internal, per the unknown-code
+ * plugin ABI reports OVSTORAGE_STATUS_INTERNAL, per the unknown-code
  * forward-compat rule.
  */
-OvStorage_Status ovc_status_from_plugin_code(OvStoragePlugin_ErrorCode code);
+ovstorage_status_t ovc_status_from_plugin_code(OvStoragePlugin_ErrorCode code);
 
 /**
  * Stable ErrorCode variant name for a plugin ABI error code (matches the
@@ -526,7 +679,51 @@ const char *ovc_plugin_error_code_name(OvStoragePlugin_ErrorCode code);
  * mints directly (every non-Ok status has one), or NULL for Ok and
  * unknown values.  The result is a static string; it is never freed.
  */
-const char *ovc_status_code_name(OvStorage_Status status);
+const char *ovc_status_code_name(ovstorage_status_t status);
+
+/* Normalize a credential realm (`discovery:<url>/`, `nucleus:<host[:port]>/`,
+ * `oidc:<url>/`) to the spelling every producer and consumer compares: the
+ * kind and host lower-cased, a default port, user info, query and fragment
+ * dropped, and the path ending in `/`. Returns a malloc'd string, or NULL when
+ * `realm` is malformed or allocation fails. Mirrors the Rust host's
+ * `normalize_realm`. */
+char *ovc_realm_normalize(const char *realm);
+
+/* Whether `authority` is the credential authority this copy minted. */
+bool ovc_credential_authority_is_valid(
+    const ovstorage_credential_authority_t *authority);
+
+/* The sink plugin token-change reports go to. The dispatcher installs its
+ * watcher registry with `ovc_host_set_token_publisher` when the first watch
+ * opens; until then reports have no watcher to reach and are dropped. Kept
+ * behind this hook so host_callbacks.c links without the dispatcher. */
+typedef struct ovc_token_publisher {
+    void (*publish)(const char *target,
+                    size_t target_len,
+                    const char *id,
+                    size_t id_len,
+                    const char *realm,
+                    size_t realm_len,
+                    uint64_t generation,
+                    uint64_t expires_at_unix_nanos,
+                    uint32_t reason);
+} ovc_token_publisher;
+
+/* Install `publisher` (static storage) as the token-change sink. */
+void ovc_host_set_token_publisher(const ovc_token_publisher *publisher);
+
+/* Queue one plugin token-change report for every token watcher. Copies the
+ * key and the realm of the reporting connection instance (`realm` NULL: it
+ * names none); never runs a watcher callback on the calling thread. */
+void ovc_token_watchers_publish(const char *target,
+                                size_t target_len,
+                                const char *id,
+                                size_t id_len,
+                                const char *realm,
+                                size_t realm_len,
+                                uint64_t generation,
+                                uint64_t expires_at_unix_nanos,
+                                uint32_t reason);
 
 /** ABI-v2 entry point exported as `ovstorage_plugin_init_v1`. */
 typedef OvStoragePlugin_PluginInitResultV1 (*ovc_plugin_init_v1_fn)(
@@ -547,7 +744,7 @@ void ovc_layer_factory_release(ovc_layer_factory *factory);
  * the caller retains it with `ovc_layer_factory_retain`.
  */
 const ovc_layer_factory *ovc_registry_find_factory(
-    const OvStorage_Registry *registry,
+    const ovstorage_registry_t *registry,
     const char *kind);
 
 /**
@@ -558,24 +755,24 @@ const ovc_layer_factory *ovc_registry_find_factory(
  * plugin, their state is not dropped when the factory is released.  The
  * matching create_* slot is validated from descriptor->layer_type.
  */
-OvStorage_Status ovc_registry_register_builtin_kind(
-    OvStorage_Registry *registry,
+ovstorage_status_t ovc_registry_register_builtin_kind(
+    ovstorage_registry_t *registry,
     const OvStoragePlugin_LayerKindDescriptor *descriptor,
     void *plugin_state,
     const OvStoragePlugin_PluginVTableV1 *plugin_vtable,
-    OvStorage_Error *out_error);
+    ovstorage_error_t *out_error);
 
 /**
  * Distribution-owned built-in enumeration hook.
  *
  * file_backend.c is the source of truth for the pure-C built-in set and calls
  * `ovc_registry_register_builtin_kind` for each kind it ships.  Returning an
- * error makes `ovstorage_registry_create` fail rather than expose an
+ * error makes `ovstorage_create_registry` fail rather than expose an
  * accidentally unseeded Registry.
  */
-OvStorage_Status ovstorage_c_register_builtin_kinds(
-    OvStorage_Registry *registry,
-    OvStorage_Error *out_error);
+ovstorage_status_t ovstorage_c_register_builtin_kinds(
+    ovstorage_registry_t *registry,
+    ovstorage_error_t *out_error);
 
 /*
  * Positioned I/O returns a byte count, or -1 with errno set.  On Win32,
@@ -613,6 +810,24 @@ ovc_file ovc_private_file_open(const char *path,
 /** Close a file without retrying an interrupted POSIX close. */
 int ovc_file_close(ovc_file file);
 
+/**
+ * Open an existing file to read as a binary `FILE *`, or return NULL with
+ * errno set. Every stream the C source reads a file through comes from here.
+ *
+ * The handle is never inherited: a child process that any thread of the host
+ * starts while the file is open does not get it (O_CLOEXEC, and on Win32 a
+ * handle created without SECURITY_ATTRIBUTES). An inherited handle lives as
+ * long as the child, so it would keep the file open, and on Win32 refuse
+ * every delete or rename of the name, long after this process closed it.
+ *
+ * On Win32 the open shares read and delete, and refuses writers until it
+ * closes: the name can be deleted or renamed while it is read (the reader
+ * keeps reading what it opened), and the bytes cannot change under it. The
+ * CRT's own `fopen` / `_wfopen_s` share neither delete nor, by default,
+ * refuse inheritance, so they are not used for this.
+ */
+FILE *ovc_file_open_read_stream(const char *path);
+
 /** Flush file contents and metadata to stable storage. */
 int ovc_file_sync(ovc_file file);
 
@@ -642,37 +857,111 @@ int ovc_file_rename_replace(const char *source, const char *destination);
 /** Remove one file path. */
 int ovc_file_unlink(const char *path);
 
+/** Remove one empty directory. */
+int ovc_dir_remove(const char *path);
+
 /**
- * Bound the Win32 transient-sharing retries of every file primitive this
- * thread calls, until ovc_transient_retry_end(), to one deadline `budget_ns`
- * from now instead of one budget per primitive. A no-op on POSIX, where an
- * open handle in another process does not refuse rename or unlink. Ending a
- * scope that was never begun is harmless.
+ * Bound the Win32 transient-hold retries of every file primitive this thread
+ * calls, until ovc_transient_retry_end(), to one monotonic `deadline`
+ * (ovc_monotonic_ns) that the caller computes for its operation. A no-op on
+ * POSIX, where an open handle in another process does not refuse rename or
+ * unlink. Ending a scope that was never begun is harmless. Outside a scope
+ * every primitive makes a single attempt.
+ *
+ * A deadline of 0 makes every primitive in the scope a single attempt, for
+ * code that holds a lock other requests wait on: it must not sleep through
+ * a hold inside the lock. ovc_transient_retry_end() then returns 1 when a
+ * primitive in the scope failed on a transient hold (always 0 on POSIX), and
+ * the caller releases the lock and runs the whole locked step again at the
+ * time ovc_transient_wait_next() names.
  */
-void ovc_transient_retry_begin(uint64_t budget_ns);
-void ovc_transient_retry_end(void);
+void ovc_transient_retry_begin(uint64_t deadline);
+int ovc_transient_retry_end(void);
+
+/**
+ * A scope nested inside whatever scope this thread has open, for a step that
+ * knows its own deadline (a lock acquisition's timeout) but may run inside an
+ * operation's scope or under a lock. ovc_transient_retry_push saves the open
+ * scope in `*saved` and opens one whose deadline is `deadline`, or the outer
+ * scope's deadline when that is earlier (so a step under a lock still makes
+ * single attempts); ovc_transient_retry_pop restores `*saved`, carrying a
+ * hold the inner scope met into an outer scope, and returns whether the
+ * inner scope met one. No-ops returning 0 on POSIX.
+ */
+typedef struct ovc_transient_scope {
+    int scoped;
+    int held;
+    uint64_t deadline;
+} ovc_transient_scope;
+
+void ovc_transient_retry_push(uint64_t deadline, ovc_transient_scope *saved);
+int ovc_transient_retry_pop(const ovc_transient_scope *saved);
+
+/**
+ * The pacing between whole attempts of a locked step that
+ * ovc_transient_retry_end() reported as held: the same backoff as one
+ * retried primitive (win32_file_primitives.h), against the operation's
+ * monotonic `deadline`. ovc_transient_wait_next() never sleeps: while the
+ * deadline lasts it stores the monotonic time of the next attempt in
+ * `*out_due_ns` and returns 1, else it returns 0; on POSIX it always
+ * returns 0.
+ */
+typedef struct ovc_transient_wait {
+    uint64_t deadline;
+    uint64_t backoff_ns;
+} ovc_transient_wait;
+
+void ovc_transient_wait_init(ovc_transient_wait *wait, uint64_t deadline);
+int ovc_transient_wait_next(ovc_transient_wait *wait, uint64_t *out_due_ns);
+
+/**
+ * The embedded *_TEST_MAIN suites' deadline for a cleanup or setup step that
+ * may meet a scanner's hold on a file the suite just wrote: the suite is the
+ * caller, so it chooses. OVC_TEST_WAITING_OUT_HOLDS runs `statement` in a
+ * scope with that deadline, nested in any scope the thread has open.
+ */
+#define OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS UINT64_C(10000000000)
+#define OVC_TEST_WAITING_OUT_HOLDS(statement)                          \
+    do {                                                               \
+        ovc_transient_scope ovc_test_saved_scope_;                     \
+        ovc_transient_retry_push(ovc_monotonic_ns() +                  \
+                                     OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS, \
+                                 &ovc_test_saved_scope_);              \
+        statement;                                                     \
+        (void)ovc_transient_retry_pop(&ovc_test_saved_scope_);         \
+    } while (0)
 
 /** Commit directory-entry changes to stable storage where required. */
 int ovc_dir_sync(const char *dir);
 
 typedef struct ovc_lockfile {
     ovc_file file;
+    int per_open_file_description;
 } ovc_lockfile;
 
 /**
- * Acquire an exclusive cross-process lock, bounded by timeout_ns.
+ * Acquire an exclusive whole-file lock, bounded by timeout_ns.
  *
- * POSIX record locks are per-process and closing ANY descriptor open on the
- * same lock file drops this process's locks.  The caller must therefore
- * serialize its threads with a process mutex before acquiring this lock and
- * must never hold another descriptor to the lock file.  This primitive
- * serializes processes only; it does not serialize threads within a process.
+ * On Windows the request is queued in the kernel (an overlapped LockFileEx
+ * without LOCKFILE_FAIL_IMMEDIATELY) and the wait is bounded by the timeout,
+ * so a waiter waits in the kernel. On POSIX the waiter retries a non-blocking
+ * fcntl open-file-description lock with a sleep between attempts. Independent
+ * opens exclude each other, including opens by separate runtime copies in one
+ * process. Closing an unrelated descriptor does not release the lock.
+ *
+ * Where OFD locks are unavailable, POSIX falls back to process-owned record
+ * locks and sets per_open_file_description to zero. Only this fallback requires
+ * callers to serialize threads with a process mutex and avoid other descriptors
+ * on the lock file: closing ANY such descriptor drops the process's locks.
+ * The fallback does not exclude separate runtime copies in the same process.
+ * The credential store rejects this fallback with an unavailable-store error
+ * before accessing credential records.
  */
 int ovc_lockfile_acquire(const char *path,
                          uint64_t timeout_ns,
                          ovc_lockfile *out);
 
-/** Unlock and close a lock acquired by ovc_lockfile_acquire. */
+/** Unlock using the acquired lock type, then close its descriptor. */
 void ovc_lockfile_release(ovc_lockfile *lock);
 
 /* Durable credential store. */
@@ -714,9 +1003,6 @@ typedef struct ovc_cred_store ovc_cred_store;
 #define OVC_CRED_MAX_FIELD_BYTES (16u << 20)
 #define OVC_CRED_NAMESPACE_MAX 64
 #define OVC_CRED_LOCK_TIMEOUT_NS (UINT64_C(10) * UINT64_C(1000000000))
-/* One store operation's whole budget for Win32 transient sharing retries,
- * shared by every primitive it calls while it holds the namespace lock. */
-#define OVC_CRED_TRANSIENT_RETRY_NS (UINT64_C(2) * UINT64_C(1000000000))
 
 int ovc_cred_namespace_valid(const char *ns);
 char *ovc_cred_namespace_file_stem(const char *ns);
@@ -798,8 +1084,10 @@ void ovc_secure_zero(void *data, size_t byte_count);
 char *ovc_env_dup(const char *name);
 
 #if defined(_WIN32)
-/* UTF-8 <-> UTF-16 for the Win32 path APIs. Owned result, NULL with errno
- * on failure.
+/* UTF-8 <-> UTF-16 for Win32 strings. Owned result, NULL with SetLastError
+ * on failure for ovc_utf8_to_wide, or errno for ovc_wide_to_utf8.
+ * Use ovc_utf8_path_to_wide for filesystem paths; keep ovc_utf8_to_wide for
+ * non-path strings (environment names/values) and LoadLibraryW module paths.
  *
  * One pair, in the portability layer, so a Unicode or error-mapping change
  * is made once rather than in every module that converts a path. Callers must reach for the WIDE Win32 entry points: the ANSI
@@ -808,18 +1096,57 @@ char *ovc_env_dup(const char *name);
 wchar_t *ovc_utf8_to_wide(const char *utf8);
 char *ovc_wide_to_utf8(const wchar_t *wide);
 
-/* Set `errno` from a Win32 error code, for the same reason as the pair above.
- *
- * The single mapping for the whole source set: plat.c, file_backend.c and
- * temp_dir.c all translate through it, so a given Win32 code yields the same
- * errno whichever module reports it. Coverage spans the process-level codes
- * (EBADF, ENOMEM, ECANCELED, EOVERFLOW) and the filesystem ones (EEXIST,
- * EXDEV, ENOTEMPTY, ENAMETOOLONG); an unrecognised code is EIO.
- *
- * Add a case here rather than translating locally at a call site: a local
- * table covers only the codes its author happened to need, and the same
- * failure then reports a specific errno on one path and EIO on another. */
+/* Path-specific sibling of ovc_utf8_to_wide for FILESYSTEM paths handed to
+ * Win32. Absolute inputs (per ovc_path_is_absolute) are normalised with
+ * GetFullPathNameW and returned in extended-length form (\\?\C:\... or
+ * \\?\UNC\server\share\...) so MAX_PATH does not apply. Relative inputs and
+ * inputs already starting with \\?\ or \\.\ are returned exactly as
+ * ovc_utf8_to_wide returns them. Normalised device paths also pass through.
+ * Owned result, NULL with SetLastError on failure, like ovc_utf8_to_wide. */
+wchar_t *ovc_utf8_path_to_wide(const char *utf8_path);
+
+#endif
+
+/* Set `errno` to `value` for a failure that did not come from a Win32 call
+ * (a check of the C source's own). On Windows it also forgets any primitive
+ * failure bound to errno (ovc_win32_errno_failure), so an error built from
+ * this errno is never described by an earlier primitive's stage and code.
+ * plat.c, file_backend.c and credential_store.c set a constant errno only
+ * through this. */
+void ovc_errno_set(int value);
+
+#if defined(_WIN32)
+/* Set `errno` from a Win32 error code, for the same reason as the pair above:
+ * `errno = ovc_win32_errno_for(error)`, the single mapping in
+ * win32_file_primitives.h that plat.c, file_backend.c, temp_dir.c and the
+ * test drivers all translate through. */
 void ovc_win32_set_errno(DWORD error);
+
+/* The deadline a Win32 file primitive called on this thread passes to the
+ * retrying wrappers in win32_file_primitives.h: the scope's deadline inside
+ * ovc_transient_retry_begin()/_end(), else 0 (a single attempt). */
+uint64_t ovc_win32_transient_deadline(void);
+
+/* Record a failed Win32 file primitive for the thread's scope: when a scope
+ * is open and the failure met a transient hold
+ * (ovc_win32_failure_is_transient with the primitive's `denied_kinds`), the
+ * scope's ovc_transient_retry_end() returns 1. `failure` is the primitive's
+ * record (OVC_WIN32_LAST_FAILURE in the calling translation unit); the next
+ * ovc_win32_set_errno of `error_code` binds it to the errno it sets, for
+ * ovc_win32_errno_failure. Leaves `error_code` as the last error. */
+void ovc_win32_transient_note_failure(DWORD error_code,
+                                      const wchar_t *path,
+                                      unsigned denied_kinds,
+                                      const ovc_win32_failure *failure);
+
+/* When the thread's errno is `native_errno` and was last set by
+ * ovc_win32_set_errno from a primitive failure handed to
+ * ovc_win32_transient_note_failure, store that failure's record (stage, raw
+ * Win32 error, fallback, deadline) in `*out` and return 1; otherwise return
+ * 0. Lets an error message name the call that failed, not only its errno.
+ * A record is returned once; ovc_errno_set and any other
+ * ovc_win32_set_errno forget it. */
+int ovc_win32_errno_failure(int native_errno, ovc_win32_failure *out);
 
 /**
  * Build a protected DACL granting FILE_ALL_ACCESS only to the process user.
@@ -860,7 +1187,7 @@ unsigned int ovc_cpu_count(void);
  * call pinned; the environment/temp-directory default is resolved only when
  * this call wins first initialization.
  */
-OvStorage_Status ovc_auth_substrate_auto_init(OvStorage_Error *out_error);
+ovstorage_status_t ovc_auth_substrate_auto_init(ovstorage_error_t *out_error);
 
 /**
  * Return the process-lifetime callback table passed to plugin init functions.
@@ -870,6 +1197,10 @@ OvStorage_Status ovc_auth_substrate_auto_init(OvStorage_Error *out_error);
  * `ovc_auth_substrate_auto_init` first with an error output.
  */
 const OvStoragePlugin_HostCallbacks *ovc_host_callbacks_get(void);
+/* Emits a host diagnostic from non-NULL, NUL-terminated strings. */
+void ovc_host_log_emit(ovstorage_plugin_log_level_t level,
+                       const char *target,
+                       const char *message);
 
 /**
  * Build the plugin-ABI view of a host cancellation token.
@@ -883,7 +1214,7 @@ const OvStoragePlugin_HostCallbacks *ovc_host_callbacks_get(void);
  * the complete CancelTokenFFI contract even for an uncancellable operation.
  */
 OvStoragePlugin_CancelTokenFFI
-ovc_cancel_token_mint(const OvStorage_CancelToken *token);
+ovc_cancel_token_mint(const ovstorage_cancel_token_t *token);
 
 /*
  * Cancellation scope shared by a stream-producing operation and its pump.
@@ -898,7 +1229,7 @@ ovc_cancel_token_mint(const OvStorage_CancelToken *token);
 typedef struct ovc_stream_cancel_scope ovc_stream_cancel_scope;
 
 ovc_stream_cancel_scope *
-ovc_stream_cancel_scope_create(const OvStorage_CancelToken *parent);
+ovc_stream_cancel_scope_create(const ovstorage_cancel_token_t *parent);
 
 /**
  * Mint the producer-facing ABI token.  The returned value owns one reference;
@@ -916,10 +1247,38 @@ bool ovc_stream_cancel_scope_is_canceled(
     const ovc_stream_cancel_scope *scope);
 
 /**
- * Cancel the producer, unregister parent forwarding, and release the scope.
+ * Claim the one readiness publication for this scope.
+ *
+ * Returns true exactly once, and only if no cancellation (parent forwarding,
+ * `ovc_stream_cancel_scope_cancel`, or a pump close) reached the scope
+ * first.  The decision is taken under the scope's lock, so a cancellation
+ * that races the claim either wins and suppresses readiness or loses and is
+ * ordered after it; there is no window in which both are observed as first.
+ * The caller invokes the readiness callback after a true return, outside the
+ * lock.
+ */
+bool ovc_stream_cancel_scope_claim_readiness(ovc_stream_cancel_scope *scope);
+
+/**
+ * Retain a scope while a handle's watch registry can request cancellation.
+ */
+void ovc_stream_cancel_scope_retain(ovc_stream_cancel_scope *scope);
+
+/**
+ * Release the scope. The final reference cancels the producer and unregisters
+ * parent forwarding.
+ * A final release during parent forwarding queues reclamation on the
+ * initialized runtime so unregister does not join its own callback.
  * A scope transferred to a pump is destroyed by `ovc_stream_pump_destroy`.
  */
 void ovc_stream_cancel_scope_destroy(ovc_stream_cancel_scope *scope);
+
+/* Private, unstable support for the shipped C++20 connection-watch wrapper.
+ * The opaque owner retains parent forwarding until terminal delivery. The
+ * token is borrowed from that owner; destroying the owner cancels it. */
+void *ovc_connection_watch_cancel_create(const ovstorage_cancel_token_t *parent);
+const ovstorage_cancel_token_t *ovc_connection_watch_cancel_token(const void *owner);
+void ovc_connection_watch_cancel_destroy(void *owner);
 
 /*
  * Dedicated-thread adapters for the frozen blocking-pull stream ABI.
@@ -942,13 +1301,28 @@ void ovc_stream_cancel_scope_destroy(ovc_stream_cancel_scope *scope);
  *
  * The terminal callback fires exactly once.  `error` is initialized and must
  * be consumed when non-NULL.  It can accompany CANCELED when the producer
- * returned Failed while cancellation was being observed; in that case the
- * callback releases the plugin error but reports cancellation to the host.
+ * returned Failed or TransientError while cancellation was being observed;
+ * in that case the callback releases the plugin error but reports
+ * cancellation to the host.
  * The dispatch adapter maps ENDED to the frozen success final-fire
  * (`event/chunk empty, error NULL, done true`) and every other reason to its
  * terminal-error final-fire (`event/chunk empty, error non-NULL, done true`).
  */
 typedef struct ovc_stream_pump ovc_stream_pump;
+
+/* Live legacy pull pumps, including completed pumps awaiting destruction. */
+size_t ovc_stream_pump_live_count(void);
+
+void ovc_pull_watch_bridge_start(
+    const OvStoragePlugin_LayerVTableV1 *vtable,
+    void *state,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data);
+
+
 
 typedef enum ovc_stream_terminal_reason {
     OVC_STREAM_TERMINAL_ENDED = 0,
@@ -972,6 +1346,52 @@ typedef void (*ovc_byte_stream_item_fn)(
 typedef void (*ovc_backend_change_stream_item_fn)(
     OvStoragePlugin_BackendChangeEvent *event,
     bool deliver,
+    void *user_data);
+
+/* One listing entry from a `ListEntryStream`. The item is the pump's own
+ * storage; the handler owns its contents and clears them before returning. */
+typedef void (*ovc_list_entry_stream_item_fn)(
+    OvStoragePlugin_ObjectInfo *item,
+    bool deliver,
+    void *user_data);
+
+/* The item is the pump's own storage; the handler consumes its contents with
+ * `ovstorage_plugin_connection_change_free` before returning. True requests
+ * a resync before the next pull when a structural item cannot be applied
+ * unambiguously. Updated must return false because its reader may run ahead. */
+typedef bool (*ovc_connection_change_stream_item_fn)(
+    OvStoragePlugin_ConnectionChange *item,
+    bool deliver,
+    void *user_data);
+
+/* Runs once on the callback thread before any incremental delivery. The pull
+ * thread may already collect updates while this callback is blocked. The
+ * handler consumes the snapshot, delivering only when readiness wins cancel. */
+typedef void (*ovc_connection_change_stream_start_fn)(
+    bool deliver,
+    void *user_data);
+
+typedef enum ovc_stream_resync_outcome {
+    OVC_STREAM_RESYNC_CONTINUE,
+    OVC_STREAM_RESYNC_REPLACE,
+    OVC_STREAM_RESYNC_CANCELED,
+    OVC_STREAM_RESYNC_FAILED
+} ovc_stream_resync_outcome;
+
+/* Runs on the pump thread and consumes `transient_error` in every outcome.
+ * The error is NULL when an item callback requests the resync.
+ * Blocking work must honor `scope` so cancellation can join the pump.
+ * CONTINUE keeps the current stream. REPLACE transfers a heap stream through
+ * `out_replacement`, reclaimed with the pump's `reclaim_stream` callback;
+ * NULL means the Layer offers no updates and ends the pump with ENDED.
+ * Only REPLACE transfers a replacement; the hook leaves the current stream
+ * for the pump to reclaim. FAILED initializes `out_terminal_error`, whose
+ * contents are consumed by the terminal callback. */
+typedef ovc_stream_resync_outcome (*ovc_connection_change_stream_resync_fn)(
+    OvStoragePlugin_Error *transient_error,
+    ovc_stream_cancel_scope *scope,
+    OvStoragePlugin_ConnectionChangeStream **out_replacement,
+    OvStoragePlugin_Error *out_terminal_error,
     void *user_data);
 
 typedef void (*ovc_stream_terminal_fn)(
@@ -1009,6 +1429,44 @@ int ovc_backend_change_stream_pump_start(
     ovc_stream_terminal_fn on_terminal,
     void *user_data);
 
+/* Pump for `list_stream` / `list_versions`: one entry per `next_fn` pull,
+ * delivered in producer order; the open-time cancel scope ends the walk
+ * between entries. */
+int ovc_list_entry_stream_pump_start(
+    ovc_stream_pump **out_pump,
+    OvStoragePlugin_ListEntryStream *stream,
+    void *stream_owner,
+    ovc_stream_reclaim_fn reclaim_stream,
+    ovc_stream_cancel_scope *cancel_scope,
+    ovc_list_entry_stream_item_fn on_entry,
+    ovc_stream_terminal_fn on_terminal,
+    void *user_data);
+
+/* `on_start` delivers the initial snapshot on the dedicated callback thread,
+ * including when stream and stream_owner are NULL for a snapshot-only listing.
+ * A separate pull thread coalesces pending Updated frames by (target,id) in a
+ * bounded queue, preserving auth-state transitions and structural barriers.
+ * `on_resync` runs on the callback thread with the reader parked and decides
+ * how TransientError is recovered. */
+int ovc_connection_change_stream_pump_start(
+    ovc_stream_pump **out_pump,
+    OvStoragePlugin_ConnectionChangeStream *stream,
+    void *stream_owner,
+    ovc_stream_reclaim_fn reclaim_stream,
+    ovc_stream_cancel_scope *cancel_scope,
+    ovc_connection_change_stream_start_fn on_start,
+    ovc_connection_change_stream_item_fn on_item,
+    ovc_connection_change_stream_resync_fn on_resync,
+    ovc_stream_terminal_fn on_terminal,
+    void *user_data);
+
+/* Transfer the initial listing's stream into a connection pump reserved with
+ * a NULL stream. Call only before arming or publishing the pump for teardown. */
+void ovc_connection_change_stream_pump_set_stream(
+    ovc_stream_pump *pump,
+    OvStoragePlugin_ConnectionChangeStream *stream,
+    void *stream_owner);
+
 /** Release the start barrier after the owner has recorded the pump handle. */
 void ovc_stream_pump_arm(ovc_stream_pump *pump);
 
@@ -1017,6 +1475,9 @@ void ovc_stream_pump_arm(ovc_stream_pump *pump);
  * This is not a quiescence barrier: use destroy when callbacks must be done.
  */
 void ovc_stream_pump_cancel(ovc_stream_pump *pump);
+
+/* Observe cancellation between callbacks derived from one plugin frame. */
+int ovc_stream_pump_is_canceled(ovc_stream_pump *pump);
 
 /**
  * Cancel, join the dedicated thread, and release the pump handle.
@@ -1043,8 +1504,8 @@ int ovc_connection_updates_discard(
     ovc_stream_reclaim_fn reclaim_stream);
 
 /** Mark a builder handed off, rejecting a repeated handoff. */
-bool ovc_connection_request_mark_consumed(OvStorage_ConnectionRequest *request);
-bool ovc_secret_bundle_mark_consumed(OvStorage_SecretBundle *bundle);
+bool ovc_connection_request_mark_consumed(ovstorage_connection_request_t *request);
+bool ovc_secret_bundle_mark_consumed(ovstorage_secret_bundle_t *bundle);
 
 /** Return nonzero when character is a native path separator. */
 int ovc_path_is_separator(char character);
@@ -1095,5 +1556,13 @@ int ovc_private_dir_ensure(const char *path);
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
+
+/* Only transparent proxies opt in: a wrapper overriding the async slot
+ * must not inherit a synchronous bypass of its policy. */
+bool ovc_passthrough_root_info_for_cached(
+    void *state,
+    const OvStoragePlugin_RootInfoForRequest *request,
+    OvStoragePlugin_RootInfo **out,
+    OvStoragePlugin_Error **out_error);
 
 #endif /* OVSTORAGE_C_SOURCE_INTERNAL_H */

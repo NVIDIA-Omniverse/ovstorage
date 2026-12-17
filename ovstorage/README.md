@@ -1,4 +1,11 @@
-# ovstorage - a generalized, extensible data access library for Omniverse storage clients
+# ovstorage: one storage API for local files, HTTP, S3, Azure, Google Cloud Storage, Hugging Face and Omniverse, with an OpenUSD asset resolver
+
+> **Find your task:** [docs/public/tasks/README.md](docs/public/tasks/README.md)
+> lists the common storage tasks (read S3/Azure/GCS/Hugging Face objects with
+> one API, open a USD stage from remote storage, use `omniverse://` without the
+> Omniverse Client Library, load MDL materials and textures, stream and cache
+> large assets, give an AI agent storage tools through the MCP server) with an
+> example for each.
 
 > **`make dist-wheel && pip install dist/wheels/ovstorage-*.whl`** - build a
 > local Python wheel and first-party plugins so applications can read, write,
@@ -15,6 +22,12 @@ export OVSTORAGE_PLUGIN_DIR="$PWD/dist/plugins"
 pip install dist/wheels/ovstorage-*.whl
 python ovstorage-core/examples/python/hello_storage.py
 ```
+
+Run build commands from the component root: the directory that contains this
+README. In a standalone checkout that is the repository root; when ovstorage
+is nested inside a larger checkout, it is that nested directory. In the nested
+case `git rev-parse --show-toplevel` names the outer repository, so set
+`OVSTORAGE_PLUGIN_DIR` to `<component-root>/dist/plugins` instead.
 
 New to the library? Follow the progressive
 [Python tutorial](ovstorage-core/examples/python/README.md) or
@@ -54,7 +67,7 @@ In practice, ovstorage is consumed as a library that gives an application a sing
 - **Use one object API across backends** - `stat`, `read_bytes`, `read_stream`, `materialize`, `write`, `delete`, `list`, `list_versions`, `copy`, `rename`, directory operations, access checks, and watch streams, where supported by the selected backend and host surface.
 - **Compose storage behavior at runtime** - declare backend, router, cache, retry, redirect, alias, and cross-root layers without baking a backend choice into application code.
 - **Use first-party backend plugins** - source workspaces cover `file://`, HTTP(S), S3, GCS, Azure, OpenDAL, Nucleus, and Omniverse Storage Service.
-- **Choose the host surface that fits** - Rust `ovstorage::Stack`, the stable C ABI, the header-only C++20 `ovstorage.hpp` wrapper, the `abi3-py310` Python wheel, the `ovstorage` CLI, or the MCP server.
+- **Choose the host surface that fits** - Rust `ovstorage::Stack`, the stable C ABI, the header-only C++ wrappers (`ovstorage.hpp` at C++20, `ovstorage_cxx17.hpp` at C++17), the `abi3-py310` Python wheel, the `ovstorage` CLI, or the MCP server.
 - **Preserve backend identity and safety** - `ObjectInfo` carries address, etag, version, size, mtime, and metadata; capability bits gate optional backend features; typed errors surface unsupported operations explicitly.
 - **Ship agent-aware workflows** - MCP tools use the `v=0.1` result envelope, and repo-root skills cover user, operator, and contributor workflows.
 
@@ -80,7 +93,7 @@ In practice, ovstorage is consumed as a library that gives an application a sing
 - **Start here (coding agents):** [AGENTS.md](AGENTS.md) - task routing for source-developer and agent workflows.
 - **Skills for AI coding agents:** [skills/README.md](skills/README.md) - the skill catalog.
 - **Source:** <https://github.com/NVIDIA-Omniverse/ovstorage>
-- **Related API and services documentation:** [Omniverse Storage APIs](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide)
+- **Omniverse Storage Service APIs and deployment:** the [Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html) - the Storage, Notifications, and Permissions API contracts, conformance material, and service deployment guidance.
 
 ---
 
@@ -88,10 +101,11 @@ In practice, ovstorage is consumed as a library that gives an application a sing
 
 - **Rust builds:** Rust `1.96.0` or newer; workspace edition `2024`.
 - **Python binding:** Python `3.10+`; the wheel uses PyO3 `abi3-py310` and builds with `maturin`.
-- **C++ binding:** C++20 with `<coroutine>`, `<span>`, and `<concepts>`; docs name GCC 13+, Clang 17+, and MSVC 19.40+ as the compiler floor.
+- **C++ binding:** `ovstorage.hpp` needs C++20 with `<coroutine>`, `<span>`, and `<concepts>`; docs name GCC 13+, Clang 17+, and MSVC 19.40+ as its compiler floor. `ovstorage_cxx17.hpp` needs C++17, and CI builds it with GCC 11, GCC 13, and MSVC.
 - **Runtime plugins:** storage plugins must be built as `.so`, `.dylib`, or `.dll` artifacts and discoverable through `OVSTORAGE_PLUGIN_DIR` or `<exe-dir>/plugins/`.
 - **Repo verification tools:** `make`, `cargo`, `maturin`, `cbindgen`, `taplo`, `cargo-deny`, and `cargo-machete` are used by the local build and verify gates.
-- **Platform matrix:** Linux x86_64 and ARM64 require glibc 2.34;
+- **Platform matrix:** On Linux x86_64 and ARM64, release archive binaries require
+  glibc 2.35 or newer. The Python wheel requires glibc 2.34 or newer.
   Windows x86_64 ships alongside them. See
   [platform support and release provenance](docs/public/platform-support.md)
   for wheel tags, unsupported platforms, and the embedded archive manifest.
@@ -102,7 +116,7 @@ In practice, ovstorage is consumed as a library that gives an application a sing
 
 - **Source code** - Rust crates, C/C++ headers, the Python binding, the CLI, the MCP server, and all first-party plugins are licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 - **Agent skills under `skills/`** - user, operator, and contributor skill prose is licensed under Creative Commons Attribution 4.0 International (CC BY 4.0). See [skills/LICENSE.txt](skills/LICENSE.txt) and [skills/NOTICE.txt](skills/NOTICE.txt).
-- **Vendored service/API material under `ovstorage-services/`** - not covered by the root Apache-2.0 grant. It includes NVIDIA proprietary material and NVIDIA Software License Agreement / Omniverse product terms. See the in-subtree license files and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Vendored Storage Service contracts under `ovstorage-services-client/ovstorage-services-protos/proto/`** (source repository only; release archives carry no `.proto` sources, but the services-client plugin they ship is compiled from these contracts) - not covered by the root Apache-2.0 grant. They are `LicenseRef-NvidiaProprietary` material, governed by the license files their upstream API bundles ship, which are preserved beside them. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 > **Note:** ovstorage is pre-release software, not enterprise-supported, and is currently not accepting external contributions.
 

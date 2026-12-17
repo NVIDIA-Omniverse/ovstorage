@@ -15,6 +15,7 @@
 //!   makes the token per-object, and what the plugin's refusal of a per-object
 //!   presign is about — a test can therefore show the token working at the path
 //!   it was minted for and failing one path over.
+//! - [`mint_gcs_v4_signed`] signs the same canonical GET with the GCS V4 HMAC profile.
 //! - [`VerifyingOrigin`] is a loopback origin that runs a caller-supplied
 //!   verifier over the request it actually received and answers `403` when the
 //!   check fails, so a byte the plugin drops or re-encodes surfaces as a status
@@ -182,7 +183,7 @@ pub fn verify_container_sas(key: &[u8], container: &str, path: &str, query: &str
     signatures_match(&expected, &provided)
 }
 
-// === Per-object SigV4 presign (AWS shape) ===
+// === Per-object V4 signed GETs ===
 
 /// Access key id embedded in the credential scope.
 pub const SIGV4_ACCESS_KEY: &str = "AKIAOVSTORAGETEST";
@@ -193,90 +194,133 @@ pub const SIGV4_SERVICE: &str = "s3";
 /// the binding this toolkit exists to prove is the *path*, not the authority.
 pub const SIGV4_HOST: &str = "origin.ovstorage.test";
 
-/// `HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request")`.
-fn sigv4_signing_key(secret: &[u8], datestamp: &str) -> Vec<u8> {
-    let mut initial = b"AWS4".to_vec();
-    initial.extend_from_slice(secret);
-    let key = hmac_sha256(&initial, datestamp);
-    let key = hmac_sha256(&key, SIGV4_REGION);
-    let key = hmac_sha256(&key, SIGV4_SERVICE);
-    hmac_sha256(&key, "aws4_request")
+struct V4Profile {
+    key_prefix: &'static [u8],
+    param_prefix: &'static str,
+    algorithm: &'static str,
+    service: &'static str,
+    terminator: &'static str,
 }
 
-/// The canonical query of a presign: every parameter except the signature, in
-/// the wire encoding, sorted by name.
-fn sigv4_canonical_query(pairs: &[(String, String)]) -> String {
-    let mut canonical: Vec<(&str, &str)> = pairs
-        .iter()
-        .filter(|(name, _)| name != "X-Amz-Signature")
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    canonical.sort_unstable();
-    canonical
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("&")
+const AWS: V4Profile = V4Profile {
+    key_prefix: b"AWS4",
+    param_prefix: "X-Amz-",
+    algorithm: "AWS4-HMAC-SHA256",
+    service: SIGV4_SERVICE,
+    terminator: "aws4_request",
+};
+
+const GCS: V4Profile = V4Profile {
+    key_prefix: b"GOOG4",
+    param_prefix: "X-Goog-",
+    algorithm: "GOOG4-HMAC-SHA256",
+    service: "storage",
+    terminator: "goog4_request",
+};
+
+impl V4Profile {
+    fn signing_key(&self, secret: &[u8], datestamp: &str) -> Vec<u8> {
+        let mut initial = self.key_prefix.to_vec();
+        initial.extend_from_slice(secret);
+        let key = hmac_sha256(&initial, datestamp);
+        let key = hmac_sha256(&key, SIGV4_REGION);
+        let key = hmac_sha256(&key, self.service);
+        hmac_sha256(&key, self.terminator)
+    }
+
+    /// Every parameter except the signature, sorted in its wire encoding.
+    fn canonical_query(&self, pairs: &[(String, String)]) -> String {
+        let signature_name = format!("{}Signature", self.param_prefix);
+        let mut canonical: Vec<_> = pairs
+            .iter()
+            .filter(|(name, _)| name != &signature_name)
+            .collect();
+        canonical.sort_unstable();
+        canonical
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    fn string_to_sign(&self, path: &str, date: &str, scope: &str, canonical_query: &str) -> String {
+        let canonical_request =
+            format!("GET\n{path}\n{canonical_query}\nhost:{SIGV4_HOST}\n\nhost\nUNSIGNED-PAYLOAD");
+        format!(
+            "{}\n{date}\n{scope}\n{}",
+            self.algorithm,
+            hex_lower(&Sha256::digest(canonical_request.as_bytes())),
+        )
+    }
+
+    fn mint(&self, key: &[u8], path: &str, date: &str) -> String {
+        let datestamp = date.get(..8).expect("date is YYYYMMDDTHHMMSSZ");
+        let scope = format!(
+            "{datestamp}/{SIGV4_REGION}/{}/{}",
+            self.service, self.terminator
+        );
+        let credential = format!("{SIGV4_ACCESS_KEY}/{scope}");
+        let prefix = self.param_prefix;
+        let unsigned = format!(
+            "{prefix}Algorithm={algorithm}&{prefix}Credential={credential}\
+             &{prefix}Date={date}&{prefix}Expires=900&{prefix}SignedHeaders=host",
+            algorithm = self.algorithm,
+            credential = urlencoding::encode(&credential),
+        );
+        let signature = hex_lower(&hmac_sha256(
+            &self.signing_key(key, datestamp),
+            &self.string_to_sign(path, date, &scope, &unsigned),
+        ));
+        format!("{unsigned}&{prefix}Signature={signature}")
+    }
+
+    fn verify(&self, key: &[u8], path: &str, query: &str) -> bool {
+        let pairs = query_pairs(query);
+        let value = |name: &str| query_value(&pairs, &format!("{}{name}", self.param_prefix));
+        let (Some(algorithm), Some(credential), Some(date), Some(provided)) = (
+            value("Algorithm"),
+            value("Credential"),
+            value("Date"),
+            value("Signature"),
+        ) else {
+            return false;
+        };
+        if algorithm != self.algorithm {
+            return false;
+        }
+        // Read the four scope fields from the right so the access key can contain slashes.
+        let segments: Vec<&str> = credential.split('/').collect();
+        if segments.len() < 5 || segments[..segments.len() - 4].join("/") != SIGV4_ACCESS_KEY {
+            return false;
+        }
+        let scope_parts = &segments[segments.len() - 4..];
+        let scope = scope_parts.join("/");
+        let expected = hex_lower(&hmac_sha256(
+            &self.signing_key(key, scope_parts[0]),
+            &self.string_to_sign(path, &date, &scope, &self.canonical_query(&pairs)),
+        ));
+        signatures_match(&expected, &provided)
+    }
 }
 
-/// The string-to-sign for a `GET` presign over exactly `path`.
-fn sigv4_string_to_sign(path: &str, amz_date: &str, scope: &str, canonical_query: &str) -> String {
-    let canonical_request =
-        format!("GET\n{path}\n{canonical_query}\nhost:{SIGV4_HOST}\n\nhost\nUNSIGNED-PAYLOAD");
-    format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex_lower(&Sha256::digest(canonical_request.as_bytes())),
-    )
-}
-
-/// Mint a presigned SigV4 query string (no leading `?`) bound to `path`.
-///
-/// `path` is signed material: the same token at a different path does not
-/// verify. `date` is an `X-Amz-Date` stamp in `YYYYMMDDTHHMMSSZ` form; its
-/// leading day stamp becomes the credential scope.
+/// Mint an AWS SigV4 presigned GET query bound to `path`.
 pub fn mint_sigv4_presign(key: &[u8], path: &str, date: &str) -> String {
-    let datestamp = date.get(..8).expect("X-Amz-Date is YYYYMMDDTHHMMSSZ");
-    let scope = format!("{datestamp}/{SIGV4_REGION}/{SIGV4_SERVICE}/aws4_request");
-    let credential = format!("{SIGV4_ACCESS_KEY}/{scope}");
-    let unsigned = format!(
-        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={credential}\
-         &X-Amz-Date={date}&X-Amz-Expires=900&X-Amz-SignedHeaders=host",
-        credential = urlencoding::encode(&credential),
-    );
-    let signature = hex_lower(&hmac_sha256(
-        &sigv4_signing_key(key, datestamp),
-        &sigv4_string_to_sign(path, date, &scope, &unsigned),
-    ));
-    format!("{unsigned}&X-Amz-Signature={signature}")
+    AWS.mint(key, path, date)
 }
 
-/// Recompute a presigned SigV4 signature over the path it actually arrived at.
+/// Recompute an AWS SigV4 signature over the path and query received.
 pub fn verify_sigv4_presign(key: &[u8], path: &str, query: &str) -> bool {
-    let pairs = query_pairs(query);
-    let (Some(algorithm), Some(credential), Some(amz_date), Some(provided)) = (
-        query_value(&pairs, "X-Amz-Algorithm"),
-        query_value(&pairs, "X-Amz-Credential"),
-        query_value(&pairs, "X-Amz-Date"),
-        query_value(&pairs, "X-Amz-Signature"),
-    ) else {
-        return false;
-    };
-    if algorithm != "AWS4-HMAC-SHA256" {
-        return false;
-    }
-    // `<access-key>/<date>/<region>/<service>/aws4_request`; an access key may
-    // itself contain slashes, so the scope is taken from the right.
-    let segments: Vec<&str> = credential.split('/').collect();
-    if segments.len() < 5 || segments[..segments.len() - 4].join("/") != SIGV4_ACCESS_KEY {
-        return false;
-    }
-    let scope_parts = &segments[segments.len() - 4..];
-    let scope = scope_parts.join("/");
-    let expected = hex_lower(&hmac_sha256(
-        &sigv4_signing_key(key, scope_parts[0]),
-        &sigv4_string_to_sign(path, &amz_date, &scope, &sigv4_canonical_query(&pairs)),
-    ));
-    signatures_match(&expected, &provided)
+    AWS.verify(key, path, query)
+}
+
+/// Mint a GCS V4 HMAC signed GET query bound to `path`.
+pub fn mint_gcs_v4_signed(key: &[u8], path: &str, date: &str) -> String {
+    GCS.mint(key, path, date)
+}
+
+/// Recompute a GCS V4 HMAC signature over the path and query received.
+pub fn verify_gcs_v4_signed(key: &[u8], path: &str, query: &str) -> bool {
+    GCS.verify(key, path, query)
 }
 
 // === Verifying origin ===
@@ -307,8 +351,8 @@ type Verifier = Arc<dyn Fn(&RecordedRequest) -> bool + Send + Sync>;
 
 /// A loopback origin that authorizes each request with a real check.
 ///
-/// Answers `200` with the configured body when the verifier accepts and `403`
-/// when it does not, and records every request it saw. Dropping it stops the
+/// Serves the configured object when the verifier accepts, answers `403` when
+/// it refuses, and records every request. Dropping it stops the
 /// accept loop and joins the thread, so a fixture leaves no bound port behind.
 pub struct VerifyingOrigin {
     addr: SocketAddr,
@@ -323,6 +367,21 @@ impl VerifyingOrigin {
     /// Bind an ephemeral loopback port and serve `body` to requests `verify`
     /// accepts.
     pub fn spawn<F>(body: impl Into<Vec<u8>>, verify: F) -> Self
+    where
+        F: Fn(&RecordedRequest) -> bool + Send + Sync + 'static,
+    {
+        Self::spawn_with_ranges(body, verify, false)
+    }
+
+    /// Serve closed byte ranges on authorized GETs with a `206` response.
+    pub fn spawn_ranged<F>(body: impl Into<Vec<u8>>, verify: F) -> Self
+    where
+        F: Fn(&RecordedRequest) -> bool + Send + Sync + 'static,
+    {
+        Self::spawn_with_ranges(body, verify, true)
+    }
+
+    fn spawn_with_ranges<F>(body: impl Into<Vec<u8>>, verify: F, ranged: bool) -> Self
     where
         F: Fn(&RecordedRequest) -> bool + Send + Sync + 'static,
     {
@@ -353,7 +412,7 @@ impl VerifyingOrigin {
                     );
                     let spawned = thread::Builder::new()
                         .name("ovs-verifying-origin-conn".into())
-                        .spawn(move || serve_connection(stream, &body, &seen, &verify));
+                        .spawn(move || serve_connection(stream, &body, &seen, &verify, ranged));
                     if spawned.is_err() {
                         return;
                     }
@@ -423,6 +482,7 @@ fn serve_connection(
     body: &[u8],
     seen: &Mutex<Vec<RecordedRequest>>,
     verify: &Verifier,
+    ranged: bool,
 ) {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -439,14 +499,37 @@ fn serve_connection(
     // a spurious transport error.
     let response = if authorized {
         let etag = format!("\"{}\"", &hex_lower(&Sha256::digest(body))[..16]);
+        let range = if ranged && request.method == "GET" {
+            request.header("Range").and_then(|value| {
+                let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+                let start = start.parse::<usize>().ok()?;
+                let end = end.parse::<usize>().ok()?.min(body.len().checked_sub(1)?);
+                (start <= end).then_some(start..=end)
+            })
+        } else {
+            None
+        };
+        let (status, content_range, payload) = match range {
+            Some(range) => (
+                "206 Partial Content",
+                format!(
+                    "Content-Range: bytes {}-{}/{}\r\n",
+                    range.start(),
+                    range.end(),
+                    body.len()
+                ),
+                &body[range],
+            ),
+            None => ("200 OK", String::new(), body),
+        };
         let mut head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\n\
+            "HTTP/1.1 {status}\r\n{content_range}Content-Length: {}\r\nETag: {etag}\r\n\
              Accept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-            body.len()
+            payload.len()
         )
         .into_bytes();
         if request.method != "HEAD" {
-            head.extend_from_slice(body);
+            head.extend_from_slice(payload);
         }
         head
     } else {

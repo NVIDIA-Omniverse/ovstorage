@@ -2,18 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashSet, VecDeque};
-use std::io::IsTerminal;
+use std::io::{self, BufRead, IsTerminal, Write};
 
+use futures::StreamExt;
 use ovstorage::ext::LayerExt;
 use ovstorage::{
     CancellationToken, CreateDirectoryOptions, DeleteDirectoryOptions, DeleteOptions, Error,
-    ErrorCode, ListOptions, ObjectKind, Request, Stack, Url, WatchDirectoryCursor,
-    WatchDirectoryOptions, WatchDirectoryRequest,
+    ErrorCode, InfoFields, ListOptions, ObjectKind, Request, Stack, Url, WatchDirectoryOptions,
+    WatchDirectoryRequest,
 };
 
 use crate::commands::util::{
-    OutputFormat, Step, decode_cursor_b64, ensure_trailing_slash, invalid, next_or_cancel,
-    print_change_event, print_info, print_table, resolve_address,
+    OutputFormat, Step, ensure_listing_complete, ensure_trailing_slash, invalid, io_error,
+    next_or_cancel, print_change_event, print_info, print_table, resolve_address,
 };
 use crate::session::SessionState;
 
@@ -31,17 +32,20 @@ pub(crate) async fn cd(
     let resolved = resolve_address(address, state.pwd.as_ref())?;
     let with_slash = ensure_trailing_slash(resolved)?;
     // Probe the prefix so typos / unreachable backends fail at `cd`
-    // rather than at every subsequent relative-path command.
-    stack
-        .list_page(
+    // rather than at every subsequent relative-path command. Opening the
+    // stream and pulling at most one entry is the whole probe; dropping it
+    // releases the listing without walking the directory.
+    let mut probe = stack
+        .list_stream(
             with_slash.clone(),
-            ListOptions {
-                max_results: Some(1),
-                ..ListOptions::default()
-            },
+            ListOptions::default(),
             Some(cancel.clone()),
         )
         .await?;
+    if let Some(first) = probe.next().await {
+        first?;
+    }
+    drop(probe);
     state.pwd = Some(with_slash);
     Ok(())
 }
@@ -83,7 +87,7 @@ pub(crate) async fn delete_directory(
     let entries = enumerate_recursive(stack, &resolved, cancel).await?;
 
     if dry_run {
-        print_delete_plan(&resolved, &entries);
+        print!("{}", format_delete_plan(&resolved, &entries));
         println!(
             "dry-run: {} entries would be deleted (no mutation)",
             entries.len()
@@ -98,9 +102,13 @@ pub(crate) async fn delete_directory(
                  pass --dry-run first to preview the plan",
             ));
         }
-        print_delete_plan(&resolved, &entries);
-        println!("{} entries will be deleted.", entries.len());
-        if !confirm_prompt("Continue? [y/N]: ")? {
+        // Confirmation output must succeed before a destructive operation can be authorized.
+        if !confirm_delete_plan(
+            &mut io::stdout().lock(),
+            &mut io::stdin().lock(),
+            &resolved,
+            &entries,
+        )? {
             return Err(Error::new(
                 ErrorCode::Cancelled,
                 "user declined recursive delete",
@@ -142,7 +150,7 @@ async fn enumerate_recursive(
     let mut queued = VecDeque::from([root.clone()]);
     let mut scanned = HashSet::new();
     while let Some(dir) = queued.pop_front() {
-        if !scanned.insert(dir.as_str().to_owned()) {
+        if !scanned.insert(ovstorage::address::node_key_owned(&dir)) {
             continue;
         }
         let before = out.len();
@@ -175,22 +183,20 @@ async fn collect_list_page(
     seen: &mut HashSet<String>,
     cancel: &CancellationToken,
 ) -> ovstorage::Result<()> {
-    let mut page_token = None;
-    loop {
-        let page = stack
-            .list_page(
-                root.clone(),
-                ListOptions {
-                    recursive,
-                    max_results: Some(1000),
-                    page_token: page_token.clone(),
-                    ..ListOptions::default()
-                },
-                Some(cancel.clone()),
-            )
-            .await?;
+    let mut stream = stack
+        .list_stream(
+            root.clone(),
+            ListOptions {
+                recursive,
+                ..ListOptions::default()
+            },
+            Some(cancel.clone()),
+        )
+        .await?;
 
-        for item in page.items {
+    {
+        while let Some(item) = stream.next().await {
+            let item = item?;
             if item.kind == ObjectKind::File {
                 if include_objects {
                     push_delete_plan_entry(
@@ -213,11 +219,7 @@ async fn collect_list_page(
                 )?;
             }
         }
-
-        match page.next_page_token {
-            Some(token) => page_token = Some(token),
-            None => return Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -226,7 +228,7 @@ fn push_delete_plan_entry(
     seen: &mut HashSet<String>,
     entry: DeletePlanEntry,
 ) -> ovstorage::Result<()> {
-    if seen.insert(entry.address.as_str().to_owned()) {
+    if seen.insert(ovstorage::address::node_address(&entry.address)) {
         out.push(entry);
     }
     if out.len() >= 100_000 {
@@ -242,6 +244,14 @@ fn push_delete_plan_entry(
     Ok(())
 }
 
+fn sort_deepest_first(addresses: &mut [Url]) {
+    addresses.sort_by(|a, b| {
+        ovstorage::address::node_segment_count(b)
+            .cmp(&ovstorage::address::node_segment_count(a))
+            .then_with(|| b.as_str().cmp(a.as_str()))
+    });
+}
+
 async fn execute_delete_plan(
     stack: &Stack,
     root: Url,
@@ -253,12 +263,7 @@ async fn execute_delete_plan(
         .filter(|entry| entry.kind == DeletePlanEntryKind::Object)
         .map(|entry| entry.address.clone())
         .collect();
-    objects.sort_by(|a, b| {
-        b.as_str()
-            .len()
-            .cmp(&a.as_str().len())
-            .then_with(|| b.as_str().cmp(a.as_str()))
-    });
+    sort_deepest_first(&mut objects);
     for address in objects {
         if cancel.is_cancelled() {
             return Err(Error::new(
@@ -276,12 +281,7 @@ async fn execute_delete_plan(
         .filter(|entry| entry.kind == DeletePlanEntryKind::Directory)
         .map(|entry| entry.address)
         .collect();
-    directories.sort_by(|a, b| {
-        b.as_str()
-            .len()
-            .cmp(&a.as_str().len())
-            .then_with(|| b.as_str().cmp(a.as_str()))
-    });
+    sort_deepest_first(&mut directories);
     for address in directories {
         if cancel.is_cancelled() {
             return Err(Error::new(
@@ -299,26 +299,30 @@ async fn execute_delete_plan(
         .await
 }
 
-fn print_delete_plan(root: &Url, entries: &[DeletePlanEntry]) {
-    println!("Recursive delete plan for {root}:");
+fn format_delete_plan(root: &Url, entries: &[DeletePlanEntry]) -> String {
+    let mut plan = format!("Recursive delete plan for {root}:\n");
     let preview_limit = 20;
     for entry in entries.iter().take(preview_limit) {
-        println!("  - {}", entry.address);
+        plan.push_str(&format!("  - {}\n", entry.address));
     }
     if entries.len() > preview_limit {
-        println!("  ... ({} more)", entries.len() - preview_limit);
+        plan.push_str(&format!("  ... ({} more)\n", entries.len() - preview_limit));
     }
+    plan
 }
 
-fn confirm_prompt(prompt: &str) -> ovstorage::Result<bool> {
-    use std::io::{BufRead, Write};
-    print!("{prompt}");
-    std::io::stdout()
-        .flush()
-        .map_err(|err| Error::new(ErrorCode::Internal, format!("stdout flush: {err}")))?;
+fn confirm_delete_plan(
+    output: &mut impl Write,
+    input: &mut impl BufRead,
+    root: &Url,
+    entries: &[DeletePlanEntry],
+) -> ovstorage::Result<bool> {
+    write!(output, "{}", format_delete_plan(root, entries)).map_err(io_error)?;
+    writeln!(output, "{} entries will be deleted.", entries.len()).map_err(io_error)?;
+    write!(output, "Continue? [y/N]: ").map_err(io_error)?;
+    output.flush().map_err(io_error)?;
     let mut line = String::new();
-    std::io::stdin()
-        .lock()
+    input
         .read_line(&mut line)
         .map_err(|err| Error::new(ErrorCode::Internal, format!("stdin read: {err}")))?;
     let answer = line.trim().to_lowercase();
@@ -330,12 +334,8 @@ pub(crate) async fn watch_directory(
     prefix: &str,
     recursive: bool,
     no_metadata_changes: bool,
-    since: Option<&str>,
     cancel: &CancellationToken,
 ) -> ovstorage::Result<()> {
-    let since = since
-        .map(|cursor| decode_cursor_b64(cursor).map(WatchDirectoryCursor))
-        .transpose()?;
     // `watch_directory` is a `Layer` primitive with no `LayerExt` verb; UFCS
     // avoids a trait-method collision with `LayerExt`'s data-plane verbs.
     let mut stream = ovstorage::Layer::watch_directory(
@@ -345,7 +345,6 @@ pub(crate) async fn watch_directory(
             options: WatchDirectoryOptions {
                 recursive,
                 include_metadata_changes: !no_metadata_changes,
-                since,
                 ..WatchDirectoryOptions::default()
             },
         }),
@@ -372,7 +371,6 @@ pub(crate) struct ListArgs {
     pub full_metadata: bool,
     pub versioned_address: bool,
     pub max_results: Option<u32>,
-    pub page_token: Option<String>,
     pub format: OutputFormat,
 }
 
@@ -391,14 +389,12 @@ pub(crate) async fn list(
             ));
         }
     };
-    let page = stack
-        .list_page(
+    let mut stream = stack
+        .list_stream(
             target,
             ListOptions {
                 recursive: args.recursive,
-                max_results: args.max_results,
-                page_token: args.page_token,
-                full_metadata: args.full_metadata,
+                fields: InfoFields::from_legacy_full_metadata(args.full_metadata),
                 versioned_address: args.versioned_address,
             },
             Some(cancel.clone()),
@@ -416,17 +412,49 @@ pub(crate) async fn list(
     };
     match args.format {
         OutputFormat::Human => {
-            for item in &page.items {
+            let mut emitted = 0_u32;
+            while args.max_results.is_none_or(|limit| emitted < limit) {
+                let Some(item) = stream.next().await else {
+                    break;
+                };
+                let item = item?;
                 if show_pin {
-                    println!("{}\t{}", item.address, pin_cell(item));
+                    println!("{}\t{}", item.address, pin_cell(&item));
                 } else {
                     println!("{}", item.address);
                 }
+                emitted += 1;
+            }
+            if args.max_results.is_some_and(|limit| emitted == limit) {
+                ensure_listing_complete(&mut stream, args.max_results.unwrap()).await?;
             }
         }
         OutputFormat::Table => {
-            let rows: Vec<Vec<String>> = page
-                .items
+            const DEFAULT_TABLE_LIMIT: u32 = 10_000;
+            let limit = args.max_results.unwrap_or(DEFAULT_TABLE_LIMIT);
+            let mut items = Vec::with_capacity(limit.min(1024) as usize);
+            while items.len() < limit as usize {
+                let Some(item) = stream.next().await else {
+                    break;
+                };
+                items.push(item?);
+            }
+            if args.max_results.is_some() && items.len() == limit as usize {
+                ensure_listing_complete(&mut stream, limit).await?;
+            }
+            if args.max_results.is_none()
+                && let Some(next) = stream.next().await
+            {
+                next?;
+                // `Internal`, not `ResourceExhausted`: this is a fixed local bound on
+                // what one command may hold, so it is reached identically on every
+                // attempt and a retry only pays the enumeration again.
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "table output exceeds the default 10000-entry collection limit; use human output for incremental delivery or set --max-results explicitly",
+                ));
+            }
+            let rows: Vec<Vec<String>> = items
                 .iter()
                 .map(|item| {
                     let kind = if item.kind == ObjectKind::File {
@@ -452,8 +480,136 @@ pub(crate) async fn list(
             }
         }
     }
-    if let Some(token) = page.next_page_token {
-        eprintln!("next_page_token={token}");
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn explicit_listing_limits_report_truncation_in_both_formats() {
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = Url::from_directory_path(directory.path())
+            .unwrap()
+            .to_string();
+        let config = crate::commands::init::default_stack_config();
+        let stack = ovstorage::host::build_stack(&config, Vec::new())
+            .await
+            .unwrap();
+        let state = SessionState::build(stack, config).await.unwrap();
+        let cancel = CancellationToken::new();
+
+        for count in 0..=2 {
+            if count > 0 {
+                std::fs::write(directory.path().join(format!("entry-{count}")), b"data").unwrap();
+            }
+            for format in [OutputFormat::Human, OutputFormat::Table] {
+                for limit in [None, Some(0), Some(1), Some(2), Some(3)] {
+                    let result = list(
+                        &state,
+                        ListArgs {
+                            prefix: Some(prefix.clone()),
+                            recursive: false,
+                            full_metadata: false,
+                            versioned_address: false,
+                            max_results: limit,
+                            format,
+                        },
+                        &cancel,
+                    )
+                    .await;
+                    if limit.is_some_and(|limit| count > limit) {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code(), ErrorCode::Internal);
+                        assert!(error.message().contains("listing truncated"));
+                    } else {
+                        result.unwrap();
+                    }
+                    assert!(!cancel.is_cancelled());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_requires_complete_output_before_reading_an_answer() {
+        let root = ovstorage::address::parse("file:///delete-me/").unwrap();
+        let entries = vec![DeletePlanEntry {
+            address: ovstorage::address::parse("file:///delete-me/entry").unwrap(),
+            kind: DeletePlanEntryKind::Object,
+        }];
+        let mut output = Vec::new();
+        for (answer, expected) in [("yes\n", true), ("n\n", false), ("", false)] {
+            output.clear();
+            assert_eq!(
+                confirm_delete_plan(&mut output, &mut io::Cursor::new(answer), &root, &entries)
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            String::from_utf8(output.clone()).unwrap(),
+            "Recursive delete plan for file:///delete-me/:\n  - file:///delete-me/entry\n1 entries will be deleted.\nContinue? [y/N]: "
+        );
+
+        struct FailAfter(usize);
+        impl Write for FailAfter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let written = self.0.min(bytes.len());
+                self.0 -= written;
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        // Every write boundary and the final flush must cancel without consuming input.
+        for remaining in 0..=output.len() {
+            let mut input = io::Cursor::new("yes\n");
+            let error = confirm_delete_plan(&mut FailAfter(remaining), &mut input, &root, &entries)
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Cancelled);
+            assert_eq!(input.position(), 0);
+        }
+    }
+
+    #[test]
+    fn deletion_orders_children_before_longer_parent_spellings() {
+        let mut addresses = [
+            ovstorage::address::parse("s3://long-reader-name@bucket/a/").unwrap(),
+            ovstorage::address::parse("s3://bucket/a/b/").unwrap(),
+        ];
+        sort_deepest_first(&mut addresses);
+        assert_eq!(addresses[0].path(), "/a/b/");
+    }
+
+    #[test]
+    fn delete_plan_deduplicates_credentials_but_preserves_flat_store_keys() {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in [
+            "s3://bucket/docs",
+            "s3://reader@bucket/docs",
+            "s3://bucket/docs/",
+        ] {
+            push_delete_plan_entry(
+                &mut entries,
+                &mut seen,
+                DeletePlanEntry {
+                    address: ovstorage::address::parse(raw).unwrap(),
+                    kind: DeletePlanEntryKind::Object,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].address.path(), "/docs");
+        assert_eq!(entries[1].address.path(), "/docs/");
+    }
 }

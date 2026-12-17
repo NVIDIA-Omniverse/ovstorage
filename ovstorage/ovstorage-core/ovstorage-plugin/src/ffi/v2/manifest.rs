@@ -31,6 +31,8 @@ pub enum LayerType {
     Router = 2,
 }
 
+abi_discriminant!(LayerType: u32 { Backend, Wrapper, Router });
+
 /// Static, kind-level facts about every instance one Layer factory
 /// produces. Mirrors `ovstorage_layer::LayerKindDescriptor`. Carries
 /// KIND-scope info only (never connection- or root-scope, which are
@@ -39,7 +41,8 @@ pub enum LayerType {
 #[repr(C)]
 pub struct LayerKindDescriptor {
     pub struct_size: usize,
-    pub layer_type: LayerType,
+    /// A [`LayerType`] discriminant.
+    pub layer_type: u32,
     /// True for backend layers and connection-owning wrapper layers
     /// (e.g. `alias`); false for pure wrappers and routers. Surfaced
     /// explicitly so a UI knows where `add_connection` is valid.

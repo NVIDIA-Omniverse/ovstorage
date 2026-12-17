@@ -13,10 +13,10 @@ use ovstorage_plugin::{
     Url,
 };
 use ovstorage_services_protos::nvidia::omniverse::storage::fileobject::v1alpha as fo;
-use tonic::Status;
+use tonic::{Code, Status};
 
 pub fn map_status(status: Status) -> Error {
-    use tonic::Code;
+    crate::overload::note_pushback(&status);
     let code = match status.code() {
         Code::Ok => return Error::new(ErrorCode::Internal, "OK status surfaced as Error"),
         Code::Cancelled => ErrorCode::Cancelled,
@@ -90,12 +90,38 @@ pub fn timestamp_to_system_time(
     UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
 }
 
+/// Extract a non-empty `encoded_identity` from a `ResourceIdentity`.
+///
+/// An absent `ResourceIdentity` and one carrying an empty `encoded_identity`
+/// are equivalent: neither names a server-issued identity.
+pub fn non_empty_identity(identity: Option<&fo::ResourceIdentity>) -> Option<&str> {
+    identity
+        .map(|id| id.encoded_identity.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// Select the `MetadataService` target URI for annotations applied right after
+/// a commit (`Write`, `CompleteRedirectUpload`, `CompleteMultipartUpload`,
+/// `Copy`, `Move`).
+///
+/// A commit returns the committed object's `ResourceIdentity` (which on the
+/// current Storage API wire stands in for the committed `ResourceAddress` +
+/// etag pair). Targeting that committed identity binds post-commit user
+/// metadata and the operation message to the version the commit created rather
+/// than the mutable destination address, which resolves to the latest version
+/// and can advance if another writer commits before the second-stage metadata
+/// RPCs land. When the commit response carries no non-empty identity, fall
+/// back to `destination` so the post-commit stage degrades the same way `stat`
+/// and `list` do when `ResourceInfo` carries no identity.
+pub fn committed_metadata_uri<'a>(
+    destination: &'a Url,
+    committed_identity: Option<&'a fo::ResourceIdentity>,
+) -> &'a str {
+    non_empty_identity(committed_identity).unwrap_or_else(|| destination.as_str())
+}
+
 pub fn object_info_from(address: Url, info: &fo::ResourceInfo) -> ObjectInfo {
-    let etag = info
-        .resource_identity
-        .as_ref()
-        .map(|i| i.encoded_identity.clone())
-        .filter(|s| !s.is_empty());
+    let etag = non_empty_identity(info.resource_identity.as_ref()).map(str::to_owned);
     let fields = fields_from_metadata(info.metadata.as_ref(), etag);
     ObjectInfo {
         etag_strength: fields.etag_strength,
@@ -115,11 +141,7 @@ pub fn object_info_from(address: Url, info: &fo::ResourceInfo) -> ObjectInfo {
 }
 
 pub fn item_info_from(info: &fo::ResourceInfo) -> BackendItemInfo {
-    let etag = info
-        .resource_identity
-        .as_ref()
-        .map(|i| i.encoded_identity.clone())
-        .filter(|s| !s.is_empty());
+    let etag = non_empty_identity(info.resource_identity.as_ref()).map(str::to_owned);
     let fields = fields_from_metadata(info.metadata.as_ref(), etag);
     BackendItemInfo {
         etag_strength: fields.etag_strength,
@@ -238,11 +260,25 @@ mod tests {
             resource_identity: Some(fo::ResourceIdentity::default()),
             metadata: None,
         };
-        let info = object_info_from(address, &empty);
+        let info = object_info_from(address.clone(), &empty);
         let item = item_info_from(&empty);
         assert_eq!(info.etag, None);
         assert_eq!(info.etag_strength, EtagStrength::Unspecified);
         assert_eq!(item.etag, None);
         assert_eq!(item.etag_strength, EtagStrength::Unspecified);
+
+        let populated = fo::ResourceIdentity {
+            encoded_identity: "server-token".into(),
+        };
+        assert_eq!(
+            committed_metadata_uri(&address, Some(&populated)),
+            "server-token",
+        );
+        let blank = fo::ResourceIdentity::default();
+        assert_eq!(
+            committed_metadata_uri(&address, Some(&blank)),
+            address.as_str(),
+        );
+        assert_eq!(committed_metadata_uri(&address, None), address.as_str());
     }
 }

@@ -3,22 +3,22 @@
 
 """Acquire the exact OpenUSD SDK used to validate the 0.1 source release."""
 
+# This tool owns the pinned package identities and the .ovs-openusd-sdk.json
+# provenance marker. packman_archive performs the fetch, hash check,
+# extraction, reparse-symlink restoration and marker writing.
+
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
-import os
 import platform
-import shutil
-import struct
-import subprocess
 import sys
-import tempfile
-import time
-import urllib.request
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from dataclasses import dataclass
+
+if __package__:
+    from . import packman_archive
+else:
+    import packman_archive
 
 
 PACKAGE_VERSION = "0.25.11.kit.4-gl.21081"
@@ -28,23 +28,48 @@ PACKAGE_VERSION = "0.25.11.kit.4-gl.21081"
 class Package:
     platform: str
     sha256: str
+    version: str = PACKAGE_VERSION
+    base_url: str = "https://d4i3qtqj3r0z5.cloudfront.net"
+    flavor: str = "nopy"
+    config: str = "release"
+    abi: str = ""
+    # Split-library SDKs specify None and list their libraries in extra_required.
+    monolithic: str | None = "ov_25.11usd_ms"
+    extra_required: tuple[str, ...] = ()
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.abi:
+            object.__setattr__(self, "abi", self.platform)
+        if not self.name:
+            object.__setattr__(self, "name",
+                               f"usd.nopy.{self.abi}.ov-full-monolithic.{self.config}")
+        if not self.extra_required and self.flavor == "nopy" and self.platform.startswith("windows-"):
+            object.__setattr__(self, "extra_required", ("lib/tbb.lib", "bin/tbb12.dll"))
 
     @property
-    def name(self) -> str:
-        return f"usd.nopy.{self.platform}.ov-full-monolithic.release"
+    def identity(self) -> packman_archive.ArchiveIdentity:
+        return packman_archive.ArchiveIdentity(self.name, self.version, self.sha256, self.base_url)
 
     @property
     def archive_name(self) -> str:
-        return f"{self.name}@{PACKAGE_VERSION}.7z"
+        return self.identity.archive_name
 
     @property
     def url(self) -> str:
-        return f"https://d4i3qtqj3r0z5.cloudfront.net/{self.archive_name}"
+        return self.identity.url
 
     @property
     def provenance(self) -> dict[str, str]:
-        return {"package": self.name, "version": PACKAGE_VERSION,
-                "url": self.url, "sha256": self.sha256}
+        result = self.identity.provenance
+        # Keep existing nopy receipts/evidence valid without rewriting SDKs.
+        if self.flavor != "nopy":
+            result.update(flavor=self.flavor, config=self.config, abi=self.abi)
+        return result
+
+    @property
+    def marker(self) -> packman_archive.Marker:
+        return packman_archive.Marker(PROVENANCE_FILE, self.provenance)
 
 
 PACKAGES = {
@@ -57,12 +82,7 @@ PACKAGES = {
 }
 PROVENANCE_FILE = ".ovs-openusd-sdk.json"
 
-_SYMLINK_REPARSE_TAG = 0xA000000C
-_REPARSE_HEADER = struct.Struct("<IHHHHHHI")
-
-
-class AcquisitionError(RuntimeError):
-    """The selected SDK could not be acquired or validated."""
+AcquisitionError = packman_archive.ArchiveError
 
 
 def host_target() -> str:
@@ -77,185 +97,41 @@ def host_target() -> str:
     return target
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _download(archive: Path, package: Package) -> None:
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    partial = archive.with_name(archive.name + ".partial")
-    request = urllib.request.Request(
-        package.url, headers={"User-Agent": "ovstorage-usd-resolver-source-build"}
-    )
-    last_error: Exception | None = None
-    for attempt in range(1, 4):
-        partial.unlink(missing_ok=True)
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                with partial.open("wb") as output:
-                    shutil.copyfileobj(response, output, length=1024 * 1024)
-            break
-        except Exception as exc:
-            last_error = exc
-            partial.unlink(missing_ok=True)
-            if attempt < 3:
-                time.sleep(2 * attempt)
-    else:
-        raise AcquisitionError(f"download failed after 3 attempts: {last_error}")
-
-    actual = _sha256(partial)
-    if actual != package.sha256:
-        partial.unlink(missing_ok=True)
-        raise AcquisitionError(
-            f"downloaded archive SHA-256 is {actual}, expected {package.sha256}"
-        )
-    os.replace(partial, archive)
-
-
-def _checked_archive(path: Path, package: Package) -> None:
-    if not path.is_file():
-        _download(path, package)
-        return
-    actual = _sha256(path)
-    if actual != package.sha256:
-        raise AcquisitionError(
-            f"cached archive SHA-256 is {actual}, expected {package.sha256}: {path}"
-        )
-
-
-def _reparse_symlink_target(data: bytes) -> str | None:
-    if len(data) < _REPARSE_HEADER.size:
-        return None
-    (
-        tag,
-        data_length,
-        _reserved,
-        substitute_offset,
-        substitute_length,
-        print_offset,
-        print_length,
-        _flags,
-    ) = _REPARSE_HEADER.unpack_from(data)
-    if tag != _SYMLINK_REPARSE_TAG:
-        return None
-    if data_length + 8 > len(data):
-        raise AcquisitionError("truncated Windows symlink reparse record")
-
-    path_buffer = data[_REPARSE_HEADER.size : data_length + 8]
-    offset = print_offset if print_length else substitute_offset
-    length = print_length if print_length else substitute_length
-    if offset + length > len(path_buffer) or length % 2:
-        raise AcquisitionError("invalid Windows symlink reparse record")
-    try:
-        target = path_buffer[offset : offset + length].decode("utf-16-le")
-    except UnicodeDecodeError as exc:
-        raise AcquisitionError("invalid Windows symlink target encoding") from exc
-
-    target_path = PurePosixPath(target.replace("\\", "/"))
-    if target_path.is_absolute() or ".." in target_path.parts:
-        raise AcquisitionError(f"unsafe archive symlink target: {target}")
-    if len(target_path.parts) != 1 or not target_path.name:
-        raise AcquisitionError(f"unsupported archive symlink target: {target}")
-    return target_path.name
-
-
-def _repair_reparse_symlinks(root: Path) -> int:
-    repaired = 0
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
-            continue
-        target = _reparse_symlink_target(path.read_bytes())
-        if target is None:
-            continue
-        if not (path.parent / target).exists():
-            raise AcquisitionError(f"archive symlink target does not exist: {path} -> {target}")
-        path.unlink()
-        path.symlink_to(target)
-        repaired += 1
-    return repaired
-
-
 def _validate_sdk(root: Path, package: Package, *, require_provenance: bool) -> None:
     windows = package.platform.startswith("windows-")
     required = (
-        root / "pxrConfig.cmake",
-        root / "cmake" / "pxrTargets.cmake",
-        root / "include" / "pxr" / "usd" / "ar" / "resolver.h",
-        root / "lib" / ("ov_25.11usd_ms.dll" if windows else "libov_25.11usd_ms.so"),
+        "pxrConfig.cmake",
+        "cmake/pxrTargets.cmake",
+        "include/pxr/usd/ar/resolver.h",
     )
-    if windows:
-        required += (root / "lib" / "ov_25.11usd_ms.lib",
-                     root / "lib" / "tbb.lib", root / "bin" / "tbb12.dll")
-    missing = [str(path.relative_to(root)) for path in required if not path.is_file()]
-    if missing:
-        raise AcquisitionError("SDK is missing required files: " + ", ".join(missing))
+    if package.monolithic is not None:
+        library = f"{package.monolithic}.dll" if windows else f"lib{package.monolithic}.so"
+        required += (f"lib/{library}",)
+        if windows:
+            required += (f"lib/{package.monolithic}.lib",)
+    required += package.extra_required
+    packman_archive.require_files(root, required)
     if not windows and not (root / "lib" / "libtbb.so").is_symlink():
         raise AcquisitionError("SDK shared-library links were not restored")
-
-    if not require_provenance:
-        return
-    marker = root / PROVENANCE_FILE
-    try:
-        provenance = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise AcquisitionError(f"SDK provenance is missing or invalid: {marker}") from exc
-    expected = package.provenance
-    if provenance != expected:
-        raise AcquisitionError(f"SDK provenance does not match the 0.1 target: {marker}")
+    if require_provenance:
+        packman_archive.verify_marker(root, package.marker)
 
 
 def acquire(output: Path, archive_cache: Path | None = None,
-            target: str | None = None) -> None:
-    package = PACKAGES[target or host_target()]
+            target: str | None = None, package: Package | None = None) -> None:
+    if package is None:
+        package = PACKAGES[target or host_target()]
 
-    output = output.expanduser().resolve()
-    if output.exists():
-        _validate_sdk(output, package, require_provenance=True)
-        print(f"OpenUSD SDK already present: {output}")
+    result = packman_archive.install(
+        output, package.identity, archive_cache=archive_cache, marker=package.marker,
+        validate=lambda root: _validate_sdk(root, package, require_provenance=False),
+    )
+    if result.reused:
+        print(f"OpenUSD SDK already present: {result.output}")
         return
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    cmake = shutil.which("cmake")
-    if cmake is None:
-        raise AcquisitionError("cmake is required to extract the OpenUSD archive")
-
-    with tempfile.TemporaryDirectory(prefix=".openusd-sdk-", dir=output.parent) as temp:
-        temp_root = Path(temp)
-        archive = (
-            archive_cache.expanduser().resolve()
-            if archive_cache is not None
-            else temp_root / package.archive_name
-        )
-        _checked_archive(archive, package)
-
-        staging = temp_root / "sdk"
-        staging.mkdir()
-        completed = subprocess.run(
-            [cmake, "-E", "tar", "xf", str(archive)],
-            cwd=staging,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if completed.returncode != 0:
-            detail = completed.stderr.strip() or completed.stdout.strip()
-            raise AcquisitionError(f"archive extraction failed: {detail}")
-
-        repaired = _repair_reparse_symlinks(staging)
-        _validate_sdk(staging, package, require_provenance=False)
-        provenance = package.provenance
-        (staging / PROVENANCE_FILE).write_text(
-            json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        os.replace(staging, output)
-
-    print(f"OpenUSD SDK: {output}")
-    print(f"Package:     {package.name}@{PACKAGE_VERSION}")
-    print(f"Links fixed: {repaired}")
+    print(f"OpenUSD SDK: {result.output}")
+    print(f"Package:     {package.name}@{package.version}")
+    print(f"Links fixed: {result.repaired_links}")
 
 
 def _parser() -> argparse.ArgumentParser:

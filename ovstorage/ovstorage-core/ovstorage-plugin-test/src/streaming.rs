@@ -220,11 +220,15 @@ impl BackendFactory for RecordingStreamLayerFactory {
             recorder: self.recorder.clone(),
             connection: Mutex::new(None),
         });
+        // The host's product identity is stack metadata, not a connection to
+        // seed; it comes off the table before the seed check reads it.
+        let mut config = config.clone();
+        ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         if !config.is_empty() {
             layer.install_connection(
                 ConnectionRequest {
                     backend_kind: RECORDING_STREAM_KIND.into(),
-                    config: config.clone(),
+                    config,
                     credentials: SecretBundle::default(),
                     persist: false,
                     display_name: None,
@@ -275,6 +279,9 @@ impl RecordingStreamLayer {
             last_probed: Some(SystemTime::now()),
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         };
         *self.connection.lock().expect("recording connection") = Some(RecordingConnection {
             root,
@@ -291,6 +298,10 @@ impl RecordingStreamLayer {
             },
         };
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: entry.root.clone(),
             display_name: None,
             layer_kind: RECORDING_STREAM_KIND.into(),

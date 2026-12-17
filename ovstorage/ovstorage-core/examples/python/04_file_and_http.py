@@ -59,8 +59,9 @@ async def run(url: str, plugin_dir: str | None) -> None:
         # Backends advertise different capabilities. A filesystem has
         # directory listings; this HTTP backend models individual web objects
         # and reports Unsupported for list rather than emulating a directory.
-        page = await storage.list(root.as_uri() + "/")
-        print("file list:", [item.address for item in page.items])
+        stream = await storage.list_stream(root.as_uri() + "/")
+        entries = [item async for item in stream]
+        print("file list:", [item.address for item in entries])
         try:
             await storage.list(origin_prefix(url))
         except ovstorage.UnsupportedError as error:

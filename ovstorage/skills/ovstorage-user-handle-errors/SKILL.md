@@ -49,11 +49,12 @@ on this, not on `error.message`. Common codes:
 | `AuthRequired` / `CredentialExpired` | Connection needs auth refresh |
 | `NoRoute` / `NotConfigured` | No backend serves this address and no anonymous fallback is granted for its scheme |
 | `Unsupported` | Backend exists but doesn't support this op |
-| `PreconditionFailed` | A write-side `if_match` / `if_dest` precondition failed before anything was committed |
-| `ObjectModified` | The object changed *during* a call already under way, or a read's `if_match` failed |
-| `ResourceExhausted` | Hit a cap (`max_bytes`, quota, rate) |
+| `PreconditionFailed` | A caller precondition is evaluated and refused on any verb |
+| `ObjectModified` | The object changes *during* a call already under way |
+| `ReadCapExceeded` | The read exceeds your `max_bytes` cap; not retryable |
+| `ResourceExhausted` | Quota or rate limit reached |
 | `InvalidArgument` | The arguments you passed are wrong |
-| `Transient` / `BrokerUnavailable` / `ResourceExhausted` / `DeadlineExceeded` | Backend hiccup, cap, or throttling; retry-friendly |
+| `Transient` / `BrokerUnavailable` / `ResourceExhausted` / `DeadlineExceeded` | Backend hiccup, quota, or throttling; retry-friendly |
 | `Cancelled` | The call was cancelled (Ctrl+C, timeout, etc.) |
 
 Full list and meanings: see `ErrorCode` in

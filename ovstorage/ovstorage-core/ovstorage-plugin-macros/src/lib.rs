@@ -77,8 +77,12 @@ pub static ovstorage_plugin_manifest_v1: ::ovstorage_plugin::PluginManifestV1 =
 pub unsafe extern "C" fn ovstorage_plugin_init_v1(
     host: *const ::ovstorage_plugin::ffi::HostCallbacks,
 ) -> ::ovstorage_plugin::ffi::PluginInitResultV1 {{
-    ::ovstorage_plugin::marshal::register_host(host);
+    // SAFETY: the init ABI requires a live callback table for the image's lifetime.
+    if let Some(refused) = unsafe {{ ::ovstorage_plugin::thunks_v2::bind_host_or_refuse(host) }} {{
+        return refused;
+    }}
     ::ovstorage_plugin::log_layer::install();
+    ::ovstorage_plugin::metrics_recorder::install();
     let factories = ::std::vec![{factory_entries}];
     ::ovstorage_plugin::thunks_v2::install_plugin(
         ::ovstorage_plugin::thunks_v2::LayerPlugin::new(factories),

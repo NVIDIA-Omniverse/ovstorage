@@ -100,6 +100,8 @@ pub enum ObjectKindV1 {
     DirectoryInferred = 3,
 }
 
+abi_discriminant!(ObjectKindV1: u8 { File, Directory, DirectoryMarker, DirectoryInferred });
+
 /// Strength declaration for an etag. Numeric values are the ABI contract.
 /// The zero value is deliberately `Unspecified`, so zero-initialized storage
 /// and producers that do not write the field receive the fail-safe,
@@ -113,6 +115,8 @@ pub enum EtagStrengthV1 {
     Weak = 2,
 }
 
+abi_discriminant!(EtagStrengthV1: u8 { Unspecified, Strong, Weak });
+
 /// Object metadata: address, kind, identity, checksums, optional
 /// permissions / metadata. `mtime_unix_ms` is Unix milliseconds; ms
 /// precision is the FFI-boundary clock contract.
@@ -120,7 +124,8 @@ pub enum EtagStrengthV1 {
 #[derive(Debug)]
 pub struct ObjectInfo {
     pub address: Str,
-    pub kind: ObjectKindV1,
+    /// An [`ObjectKindV1`] discriminant.
+    pub kind: u8,
     pub etag: Optional<Str>,
     pub version: Optional<Str>,
     pub size: Optional<u64>,
@@ -130,10 +135,16 @@ pub struct ObjectInfo {
     pub system_metadata: Optional<SystemMetadata>,
     pub user_metadata: Optional<UserMetadata>,
     pub modified_by: Optional<Str>,
-    pub etag_strength: EtagStrengthV1,
-    /// The address that names this version of the object; `present == false`
-    /// when the backend does not version it or was not asked. Tail-appended
-    /// in ABI v19.
+    /// An [`EtagStrengthV1`] discriminant.
+    pub etag_strength: u8,
+    /// The address that names this version of the object. On a `stat` or
+    /// `list` answer, `present == false` means the backend does not version
+    /// it, or the caller did not ask and the answer was not free. A `write`
+    /// or `copy` result may carry the pin of the version that operation
+    /// created; `present == false` there means only that the result supplies
+    /// no known pin, and does not establish that the object is unversioned.
+    /// See `ovstorage_layer::ObjectInfo::versioned_address`. Tail-appended in
+    /// ABI v19.
     pub versioned_address: Optional<Str>,
 }
 

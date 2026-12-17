@@ -69,6 +69,10 @@ const CACHE_FILLS_TOTAL: &str = "ovstorage_cache_fills_total";
 const CACHE_FILL_BYTES_TOTAL: &str = "ovstorage_cache_fill_bytes_total";
 const CACHE_EVICTIONS_TOTAL: &str = "ovstorage_cache_evictions_total";
 const CACHE_EVICTED_BYTES_TOTAL: &str = "ovstorage_cache_evicted_bytes_total";
+/// Emitted by [`crate::MetadataCache::insert_if_current`], not by an
+/// [`Observer`]; named here so every cache metric registers in one place.
+pub(crate) const METADATA_CACHE_FENCE_LOG_OVERFLOWS_TOTAL: &str =
+    "ovstorage_metadata_cache_fence_log_overflows_total";
 
 /// [`Observer`] implementation that emits metrics via the `metrics`
 /// crate API. Install on [`crate::CacheOptions::observer`] to
@@ -86,6 +90,10 @@ impl MetricsObserver {
         metrics::describe_counter!(CACHE_FILL_BYTES_TOTAL, "Bytes written to the cache.");
         metrics::describe_counter!(CACHE_EVICTIONS_TOTAL, "Cache evictions by reason.");
         metrics::describe_counter!(CACHE_EVICTED_BYTES_TOTAL, "Bytes evicted from the cache.");
+        metrics::describe_counter!(
+            METADATA_CACHE_FENCE_LOG_OVERFLOWS_TOTAL,
+            "Metadata-cache fills dropped because the bounded fence log overflowed, not because a covering invalidation was found."
+        );
     }
 }
 

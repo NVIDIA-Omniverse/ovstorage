@@ -19,6 +19,33 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+// cbindgen's type style emits anonymous structs. Tag only the recursive owner,
+// retaining its generated fields and position before records embedding it.
+// Keep this transform aligned with tools/ovtasks/_headers.py.
+fn tag_layer_handle(mut header: String) -> String {
+    const END: &str = "\n} OvStoragePlugin_LayerHandle;";
+    const START: &str = "\ntypedef struct {\n";
+    assert_eq!(
+        header.matches(END).count(),
+        1,
+        "cbindgen must emit exactly one LayerHandle definition"
+    );
+    let end = header.find(END).expect("LayerHandle definition");
+    let start = header[..end]
+        .rfind("\ntypedef struct ")
+        .expect("LayerHandle struct declaration");
+    assert!(
+        header[start..].starts_with(START),
+        "cbindgen must emit LayerHandle as an anonymous typedef"
+    );
+    header.replace_range(end..end + END.len(), "\n};");
+    header.replace_range(
+        start..start + START.len(),
+        "\nstruct OvStoragePlugin_LayerHandle {\n",
+    );
+    header
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=src");
@@ -53,6 +80,8 @@ fn main() {
 
     let mut new_header = Vec::new();
     bindings.write(&mut new_header);
+    let new_header =
+        tag_layer_handle(String::from_utf8(new_header).expect("UTF-8 C header")).into_bytes();
 
     if let Some(parent) = header_path.parent()
         && !parent.exists()

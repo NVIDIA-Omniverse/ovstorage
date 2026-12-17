@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# A test-only stand-in for ovstage-usd 1.0's OpenUSD library query, for
+# ovstage wheels built before the ovstage-usd split. It is installed only in
+# the acceptance test's throwaway environment and never published.
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ovstage-usd"
+version = "1.0.0"
+description = "Test stand-in for ovstage_usd.openusd_library_path(); never published"
+requires-python = ">=3.10"
+dependencies = ["ovstage"]
+
+[tool.setuptools]
+packages = ["ovstage_usd"]

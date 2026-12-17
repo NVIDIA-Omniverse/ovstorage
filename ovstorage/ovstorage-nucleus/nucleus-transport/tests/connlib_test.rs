@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the transport's own tests dial loopback fixtures directly"
+)]
+
 use std::future::Future;
 
 use futures::{SinkExt, StreamExt};

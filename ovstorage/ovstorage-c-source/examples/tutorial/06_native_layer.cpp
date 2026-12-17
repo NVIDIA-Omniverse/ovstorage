@@ -61,7 +61,7 @@ LOGGING_SLOT(log_rename, rename, OvStoragePlugin_RenameRequest)
 LOGGING_SLOT(log_update_metadata, update_metadata, OvStoragePlugin_UpdateMetadataRequest)
 LOGGING_SLOT(log_check_access, check_access, OvStoragePlugin_CheckAccessRequest)
 LOGGING_SLOT(log_materialize, materialize, OvStoragePlugin_ReadRequest)
-LOGGING_SLOT(log_list, list, OvStoragePlugin_ListRequest)
+LOGGING_SLOT(log_list, list_stream, OvStoragePlugin_ListRequest)
 LOGGING_SLOT(log_list_versions, list_versions, OvStoragePlugin_ListVersionsRequest)
 LOGGING_SLOT(log_latest, get_latest_version, OvStoragePlugin_ReadRequest)
 LOGGING_SLOT(log_watch, watch_directory, OvStoragePlugin_WatchDirectoryRequest)
@@ -99,7 +99,7 @@ const OvStoragePlugin_LayerVTableV1* logging_vtable()
         value.update_metadata = log_update_metadata;
         value.check_access = log_check_access;
         value.materialize = log_materialize;
-        value.list = log_list;
+        value.list_stream = log_list;
         value.list_versions = log_list_versions;
         value.get_latest_version = log_latest;
         value.watch_directory = log_watch;
@@ -135,7 +135,7 @@ ovstorage::Result<ovstorage::LayerHandle> add_logging_layer(
         // inner handle here instead of leaking its reference.
         raw_inner.vtable->drop(raw_inner.state);
         return ovstorage::Result<ovstorage::LayerHandle>::failure(
-            ovstorage::Error(OvStorage_Status_Internal, "allocating logging Layer failed"));
+            ovstorage::Error(OVSTORAGE_STATUS_INTERNAL, "allocating logging Layer failed"));
     }
     return ovstorage::LayerHandle::import_handle(
         OvStoragePlugin_LayerHandle{wrapper, logging_vtable()});

@@ -897,6 +897,7 @@ async fn cached_backends_are_bounded() {
         3,
         "a bound of one rebuilds alpha after beta evicted it"
     );
+    drop(logs);
 
     let logs = capture_logs();
     let unbounded = fallback_layer(&fake.endpoint, &[]).await;
@@ -1051,7 +1052,6 @@ async fn the_fallback_root_withholds_write_and_delete() {
     assert!(!caps.supports_native_metadata_patch);
     assert!(!caps.supports_watch_directory);
     assert!(caps.supports_list);
-    assert!(caps.supports_list_stream);
     assert!(caps.supports_recursive_list);
     assert!(caps.supports_version_listing);
     assert!(

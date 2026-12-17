@@ -15,6 +15,25 @@ use ovstorage::{ErrorCode, LayerConfig, LayerType, LoadedLayerFactory};
 const PLUGIN_PATH: &str = env!("OVSTORAGE_EXAMPLE_PLUGIN_RUST_SO");
 
 #[tokio::test]
+async fn dlopen_example_plugin_loads_twice_in_one_process() {
+    if PLUGIN_PATH == "__skip_docs_rs__" {
+        eprintln!("skipping: docs.rs build does not produce a plugin .so");
+        return;
+    }
+    ovstorage::init_auth_substrate(None).expect("init auth substrate");
+
+    // SAFETY: integration test pointing at our own example plugin.
+    let first = unsafe { ovstorage::load_layer_plugin(PLUGIN_PATH, false) }
+        .expect("example plugin must load the first time");
+    assert_eq!(first.len(), 1, "example plugin advertises one kind");
+
+    // SAFETY: integration test loading the same trusted plugin again.
+    let second = unsafe { ovstorage::load_layer_plugin(PLUGIN_PATH, false) }
+        .expect("example plugin must accept the same host on a repeated load");
+    assert_eq!(second.len(), 1, "example plugin advertises one kind");
+}
+
+#[tokio::test]
 async fn dlopen_example_plugin_loads_abi_v2_and_marshals_errors() {
     if PLUGIN_PATH == "__skip_docs_rs__" {
         eprintln!("skipping: docs.rs build does not produce a plugin .so");

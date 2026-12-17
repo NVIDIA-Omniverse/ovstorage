@@ -8,6 +8,9 @@ edition = "2024"
 description = "Metadata and content cache Layers for ovstorage."
 license = "Apache-2.0"
 
+[features]
+test-seams = []
+
 [dependencies]
 ovstorage-cache = { workspace = true }
 ovstorage-layer = { workspace = true }
@@ -15,15 +18,25 @@ ovstorage-plugin = { workspace = true }
 async-trait = "0.1.89"
 bytes = "1.11.1"
 futures = "0.3.32"
+httpdate = "1.0.3"
 rand = "0.8.6"
-tokio = { version = "1.52.3", features = ["fs", "rt", "sync", "time"] }
-tokio-util = { version = "0.7.18", features = ["rt"] }
+sha2 = "0.10.9"
+tokio = { version = "1.52.3", features = ["fs", "io-util", "rt", "sync", "time"] }
+tokio-util = { version = "0.7.18", features = ["io", "rt"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
-rusqlite = { version = "0.39.0", features = ["bundled", "fallible_uint"] }
+ovstorage-test-log = { workspace = true }
+metrics = "0.24.6"
+# The network-filesystem stand-in drives the layer through the refusal and its
+# override on a local temp dir.
+ovstorage-cache = { workspace = true, features = ["test-seams"] }
+# The foreign watch test uses the forced-foreign import and bridge counter hooks.
+ovstorage-plugin = { workspace = true, features = ["test-codec"] }
+rusqlite = { workspace = true, features = ["fallible_uint"] }
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "test-util"] }
+toml = "0.8.23"
 
 [lints]
 workspace = true

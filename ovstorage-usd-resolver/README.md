@@ -5,15 +5,7 @@ consumers compose, materialize, and write remote USD content through
 NVIDIA's ovstorage library while preserving normal local-file USD
 behavior.
 
-Status: preview. Resolver 0.1 is provided as source; no resolver wheels are
-published to PyPI or another destination for this release. Build it against
-ovstorage 0.3.x and the consuming host's compatible USD SDK using the
-[source build guide](docs/building.md). Current plugin integration requires
-NVIDIA Kit OpenUSD 25.11 monolithic; other USD versions and split-library
-layouts require build-system work, not just a different SDK path.
-Public C++ headers remain preview and may change during the pre-1.0 line; the
-versioned CLI JSON contract is stable within `0.1.x`. See
-[`docs/api-stability.md`](docs/api-stability.md) for the precise commitments.
+Status: preview. Resolver 0.2 is provided as source. The final release also publishes the [pure-Python front wheel](docs/python-wheels.md) to PyPI. Build the native resolver against an ovstorage library of at least 0.4.0 (this revision is built and qualified against the 0.5 line) and the consuming host's compatible USD SDK using the [source build guide](docs/building.md). CMake derives the USD SDK's layout, library names, namespace and version from the SDK's own files and accepts the monolithic and split layouts at OpenUSD 25.11 (`PXR_VERSION 2511`); other versions build only as an explicit unqualified source port. Public C++ headers remain preview and may change during the pre-1.0 line; the versioned CLI JSON contract (`schema_version: "1"`) is unchanged from 0.1 and stays stable within the 0.2 line. See [`docs/api-stability.md`](docs/api-stability.md) for the precise commitments.
 
 ## Consumer story
 
@@ -27,55 +19,53 @@ The flow the resolver is designed for:
    Hugging Face repositories, together with their endpoints and credentials.
    This provider graph is an ovstorage choice, not a resolver backend list.
 2. **Application builds or loads the stack.** Either the host builds an
-   `ovstorage::LayerHandle` programmatically, or it points the resolver
+   `ovstorage_cxx17::Stack` programmatically, or it points the resolver
    at the stack-config file so ovstorage owns composition end-to-end. A
    config that uses plugin-provided layer kinds also needs a trusted
    provider-plugin directory; `file` is built into ovstorage.
 3. **Application hands the resolver a bridge.** For programmatic use,
-   the host populates `OvStorageBridgeOptions::layerHandle`; for the
+   the host populates `OvStorageBridgeOptions::layerHandle`
+   (`std::optional<ovstorage_cxx17::Stack>`); for the
    config-file path, it populates `OvStorageBridgeOptions::configPath`
-   and, when needed, `pluginDirectory`.
+   and, when needed, `pluginDirectory`. Both apply to source builds that link
+   the concrete bridge. A host using a package exports its stack and passes it
+   to `createStorageForSharedStack` instead (see
+   [native package](docs/native-package.md#c-hosts)).
    The standalone CLI takes the config-file path via `--stack-config
    <ovstorage.toml>`.
-4. **Application opens a USD stage.** A remote identifier routes through this
-   resolver when its scheme is advertised by the build and owned by the
-   configured ovstorage stack. The 0.1 default advertises `s3`, `http`,
-   `https`, and `hf`; custom builds can advertise other provider-backed
-   schemes without changing resolver source. Local paths continue through
-   OpenUSD's default filesystem resolver — the resolver stays out of the way
-   for them.
+4. **Application opens a USD stage.** Hosts that relied on scheme registration should select
+   `OvStorageUsdPrimaryResolver` with `ArSetPreferredResolver` before the
+   first `ArGetResolver()` call.
+   The chained primary serves remote identifiers claimed by the storage's
+   configured routes and forwards local filesystem paths to OpenUSD's
+   default filesystem resolver.
 
 Once configured, host applications call OpenUSD normally. The resolver
 is a library integration point, not a service.
 
 The runnable [`examples/embed_resolver/`](examples/embed_resolver/) program
 shows this complete source-consumer path, including provider loading, stack
-construction, `LayerHandle` ownership, resolver discovery, context binding,
+construction, `Stack` ownership, resolver discovery, context binding,
 and `UsdStage::Open`.
 
 ## What it does
 
-- **Registers configured URI schemes without implementing their transports.**
-  The resolver delegates provider behavior to ovstorage. Its advertised
-  scheme list is set at build time via the `OVS_USD_RESOLVER_URI_SCHEMES`
-  CMake variable (semicolon-separated). The default `s3;http;https;hf` is the
-  provider profile selected for the 0.1 source release (`s3` via
-  `ovstorage-plugin-s3`; `http`/`https` via `ovstorage-plugin-http`; `hf`
-  via the read-only `ovstorage-plugin-huggingface`), not an architectural
-  allowlist.
-  Additional ovstorage backends — for example an `az://` plugin — are
-  picked up by extending the list before configuring the build. Local
-  paths stay with OpenUSD's default filesystem resolver. Each
-  `ResolverRuntime` may narrow the compiled list with
-  `ResolverOptions::remoteUriSchemes`; resolve, metadata, open, and write calls
-  for a disabled scheme fail before reaching its storage bridge.
+- **Registers one chained primary resolver.** The selected primary uses the
+  same route lookup for the fixed remote profile and for additional schemes
+  supplied by providers. For example, an `az://` identifier can use an Azure
+  provider when the configured stack routes it.
+  The 0.1 provider profile uses `ovstorage-plugin-s3` for `s3`,
+  `ovstorage-plugin-http` for `http` and `https`, and the read-only
+  `ovstorage-plugin-huggingface` for `hf`. Each storage can narrow these
+  four schemes with `ResolverOptions::remoteUriSchemes`. A disabled scheme
+  never reaches that storage's bridge.
 - **Composes remote USD stages** through ovstorage: stat, read, range
   reads, materialization to a bridge-owned on-disk lease, USDZ
   outer-package handling, and SDF format-args round-trip on package
   paths.
 - **Supports legacy-compatible missing-asset resolution when requested.**
   `ResolverOptions::resolveVerifiesExistence` makes `Resolve()` return empty
-  for an authoritative remote `NotFound`, backed by a bounded per-runtime
+  for an authoritative remote `NotFound`, backed by a bounded per-storage
   positive/negative metadata cache. It is off by default for standalone
   low-latency use; Kit/ovstage-style legacy replacement profiles should enable
   it. Authentication, routing, and transient failures remain nonempty so a
@@ -92,7 +82,13 @@ and `UsdStage::Open`.
   existing-object updates use If-Match only when the selected route supports
   it, with the nonempty ETag from the materialization that supplied their seed
   bytes. A capable route fails closed if that validator is missing or empty;
-  routes without If-Match support use overwrite even if they return an ETag. At the OpenUSD producer boundary, saving
+  routes without If-Match support use overwrite even if they return an ETag.
+  A missing destination is created with a create-only close, and only when
+  the selected route advertises create-only writes; on other routes the
+  `Update` open is refused with a diagnostic naming the route and the missing
+  capability (or saying create-only support could not be confirmed when the
+  route could not be asked), with no overwrite fallback, while `Replace` creation and
+  `CanWriteAssetToPath` are unaffected. At the OpenUSD producer boundary, saving
   an existing USDC `SdfLayer` uses `Update`, while `UsdStage::Export` uses
   `Replace` and discards the previous object as a whole.
   SDF format arguments are removed before routing the write because they do not
@@ -136,9 +132,8 @@ and `UsdStage::Open`.
 - OpenUSD owns USD composition; ovstorage owns provider-specific storage
   behavior; applications own how they configure and consume stages.
 - The resolver delegates transports and backend capabilities to ovstorage.
-  A URI reaches it when its scheme is advertised by the build and enabled in
-  the runtime; the configured ovstorage stack supplies the route. See
-  [scheme registration](docs/building.md#scheme-registration).
+  The selected primary uses the storage's current routes to decide which
+  identifiers to serve. See [remote scheme routing](docs/building.md#remote-scheme-routing).
 - Default HTTP and Hugging Face providers are read-only. A route is writable
   when its selected provider advertises the required capability. Provider
   limitations are not intrinsic restrictions on URI schemes. HTTPS writes need
@@ -178,23 +173,32 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Runs the identifier, configuration, storage-bridge, runtime, and
+Runs the identifier, configuration, storage-bridge, resolver-storage, and
 materialized-asset unit tests plus the no-SDK CLI regressions.
 Local file USD continues to work through OpenUSD's default resolver
 without needing this build path.
 
-**With ovstorage 0.3.x** (adds the concrete storage bridge):
+**With ovstorage library 0.4.0 or newer** (adds the concrete storage bridge):
 
-CMake accepts GCC 13+, Clang 17+, or MSVC 19.40+ for the ovstorage C++20
-wrapper. These are configure-time floors, not three qualified release
-platforms. The 0.1 full-stack build and test baseline is GCC 13 on Ubuntu 22.04
-Linux x86_64. Maintainer CI has separate Linux aarch64 and Windows jobs for
+CMake accepts GCC 11+, Clang 17+, Apple Clang 16+ (Xcode 16), or MSVC 19.38+
+for the ovstorage C++17 wrapper, the header-only `ovstorage_cxx17.hpp` present
+in the library 0.4.0 development SDK. Public repository tag `v0.4.0` contains
+library 0.3.0 and lacks this header; see
+[SDK availability](docs/compatibility-matrix.md#ovstorage-version-and-api-floor).
+With `OVS_OVSTORAGE_REQUIRED=ON`, a drop without that header fails configure
+with a clear diagnostic. These are configure-time floors for the concrete
+bridge with user-supplied ovstorage sources or an SDK. macOS CI covers no-SDK
+core/CLI builds and does not exercise that bridge configuration. No Kit SDK,
+provider bundle, OpenUSD plugin, wheel, or prebuilt artifact is qualified on macOS.
+The 0.1 full-stack build and test baseline is GCC 13 on Ubuntu 22.04 Linux
+x86_64; GCC 11.4 is also exercised locally against the 0.4.0 development
+drop. Maintainer CI has separate Linux aarch64 and Windows jobs for
 core/CLI and Kit-plugin fixtures. Those fixtures do not qualify the concrete
 ovstorage providers; matched provider-backed composition remains a separate
 evidence gate. Compiler acceptance alone is not release qualification.
 
 No-SDK core and CLI CI also exercises Linux aarch64, Windows x86_64, and
-macOS arm64, each with default and az-only URI schemes. macOS is a source
+macOS arm64. macOS is a source
 portability target rather than a supported prebuilt release platform. These
 checks do not qualify the SDK-backed plugin, providers, or wheels; see the
 [compatibility matrix](docs/compatibility-matrix.md).
@@ -279,7 +283,7 @@ export OVSTORAGE_PLUGIN_DIR=/path/to/ovstorage/plugins
 ```
 
 Bridge construction has two paths. Library callers hand the resolver a
-pre-built ovstorage `LayerHandle` via
+pre-built ovstorage `Stack` via
 `OvStorageBridgeOptions::layerHandle`. Standalone CLI users and hosts
 that prefer ovstorage to own composition point the bridge at a stack
 configuration file via `OvStorageBridgeOptions::configPath`
@@ -288,8 +292,8 @@ configuration file via `OvStorageBridgeOptions::configPath`
 `pluginDirectory`; the CLI maps `OVSTORAGE_PLUGIN_DIR` to that option.
 If `--stack-config` is omitted, the CLI uses ovstorage's default-path search
 (`./ovstorage.toml`, then the XDG user config path). Hosts that require an
-exact plugin allowlist should build the registry and `LayerHandle` themselves
-and use the first path. Both paths land on the same `LayerHandle`; aggregate
+exact plugin allowlist should build the registry and `Stack` themselves
+and use the first path (in a source build). Both paths land on the same `Stack`; aggregate
 capabilities are derived from the built layer's address-root discovery
 snapshot. Data operations and per-address capability
 queries use the live ovstorage router, including its URL canonicalization and

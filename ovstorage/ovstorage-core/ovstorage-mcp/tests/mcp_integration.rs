@@ -43,7 +43,7 @@ async fn connect_server(config: Option<&Path>) -> RunningService<rmcp::RoleClien
 
 fn write_file_config(root: &Path) -> tempfile::NamedTempFile {
     let config = tempfile::NamedTempFile::new().expect("config temp file");
-    let root = root.to_string_lossy().replace('\\', "\\\\");
+    let root = ovstorage::toml_path_literal(root).unwrap();
     std::fs::write(
         config.path(),
         format!(
@@ -56,7 +56,7 @@ root = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{root}"
+root = {root}
 "#
         ),
     )
@@ -209,7 +209,7 @@ async fn read_under_max_bytes_returns_base64_data() {
 }
 
 #[tokio::test]
-async fn read_over_max_bytes_returns_resource_exhausted() {
+async fn read_over_max_bytes_returns_read_cap_exceeded() {
     let tmp = tempfile::tempdir().unwrap();
     let config = write_file_config(tmp.path());
     let path = tmp.path().join("big.bin");
@@ -227,8 +227,8 @@ async fn read_over_max_bytes_returns_resource_exhausted() {
     assert_eq!(result.is_error, Some(true));
     let env = parse_envelope(&result);
     assert_eq!(env["ok"], false);
-    assert_eq!(env["error"]["code"], "ResourceExhausted");
-    assert_eq!(env["error"]["retryable"], true);
+    assert_eq!(env["error"]["code"], "ReadCapExceeded");
+    assert_eq!(env["error"]["retryable"], false);
 }
 
 #[tokio::test]
@@ -445,12 +445,14 @@ async fn re_materialize_refreshes_ttl() {
         .as_i64()
         .unwrap();
 
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-
+    // The public expiry is wall-clock time truncated to whole Unix seconds,
+    // and the wall clock may step (NTP) between the two reads.  Refresh with
+    // a TTL far enough above the first that neither truncation nor a clock
+    // step can mask the advance, instead of sleeping across it.
     let r2 = call_tool(
         &client,
         "ovstorage_materialize",
-        Some(serde_json::json!({"address": &address, "ttl_seconds": 60})),
+        Some(serde_json::json!({"address": &address, "ttl_seconds": 120})),
     )
     .await;
     let exp2 = parse_envelope(&r2)["result"]["expires_at_unix_seconds"]

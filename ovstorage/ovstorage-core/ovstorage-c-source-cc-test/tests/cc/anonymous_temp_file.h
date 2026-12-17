@@ -49,7 +49,8 @@ static FILE *ovc_test_open_anonymous_temp_file(void)
     }
     if (_sopen_s(&descriptor,
                  path,
-                 _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_TEMPORARY,
+                 _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_TEMPORARY |
+                     _O_NOINHERIT,
                  _SH_DENYNO,
                  _S_IREAD | _S_IWRITE) != 0) {
         return NULL;

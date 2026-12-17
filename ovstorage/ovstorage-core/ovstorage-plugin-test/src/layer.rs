@@ -110,12 +110,16 @@ impl BackendFactory for TestLayerFactory {
             owned_targets,
             attribute_to,
         });
+        // The host's product identity is stack metadata, not a connection to
+        // seed; it comes off the table before the seed check reads it.
+        let mut config = config.clone();
+        ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         // Non-empty layer config is a static connection; a host may instead
         // build with empty config and add roots through `add_connection`.
         if !config.is_empty() {
             let request = ConnectionRequest {
                 backend_kind: BACKEND_KIND.into(),
-                config: config.clone(),
+                config,
                 credentials: SecretBundle::default(),
                 persist: false,
                 display_name: None,
@@ -215,11 +219,34 @@ pub struct TestLayer {
 }
 
 impl TestLayer {
+    /// The instance `test_management_events_root` names. A root that names no
+    /// connected instance is refused rather than logging nowhere, so a test
+    /// waiting on the log fails at the call instead of timing out.
+    fn management_events_log(&self, root: Option<&Url>) -> Result<Option<Arc<TestInstance>>> {
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        self.shared.lookup_instance(root).map(Some).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "test-plugin: test_management_events_root {} names no connected instance",
+                    root.as_str()
+                ),
+            )
+        })
+    }
+
     fn install_connection(
         &self,
         request: ConnectionRequest,
         source: ConnectionSource,
     ) -> Result<Connection> {
+        let mut state = self.state.lock().expect("test-layer state");
+        self.install_connection_locked(&mut state, request, source)
+    }
+
+    fn validate_connection(request: &ConnectionRequest) -> Result<TestConfig> {
         if request.backend_kind != BACKEND_KIND {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -229,8 +256,7 @@ impl TestLayer {
                 ),
             ));
         }
-        let display_name = request.display_name.clone();
-        let cfg = TestConfig::from_request(&request)?;
+        let cfg = TestConfig::from_request(request)?;
         // Add-time gate BEFORE any state mutation (`shared_instance`
         // replaces the instance cfg, so it counts): a rejected add — in
         // particular a fallback re-add with a bad token — must leave no
@@ -242,14 +268,24 @@ impl TestLayer {
                  carry the required 'token'",
             ));
         }
+        Ok(cfg)
+    }
+
+    fn install_connection_locked(
+        &self,
+        state: &mut LayerState,
+        request: ConnectionRequest,
+        source: ConnectionSource,
+    ) -> Result<Connection> {
+        let cfg = Self::validate_connection(&request)?;
+        let display_name = request.display_name;
         let instance = self.shared.shared_instance(cfg.clone());
         // The connection's live bundle — unconditionally overwritten so a
         // re-add cannot inherit a stale bundle from the instance that
         // survives `remove_connection`.
         *instance.credentials.lock().expect("instance credentials") = request.credentials;
         let connection_id = ConnectionId(fresh_id(BACKEND_KIND));
-        let mut capabilities = cfg.capabilities.clone();
-        capabilities.supports_list_stream = true;
+        let capabilities = cfg.capabilities.clone();
         let connection = Connection {
             id: connection_id.clone(),
             backend_kind: BACKEND_KIND.to_string(),
@@ -261,6 +297,9 @@ impl TestLayer {
             last_probed: Some(SystemTime::now()),
             user_metadata: UserMetadata::new(),
             owning_target: self.attribute_to.clone(),
+            access_mode: None,
+            visible: None,
+            realm: cfg.realm.clone(),
         };
         let entry = RootEntry {
             root: cfg.root,
@@ -269,35 +308,32 @@ impl TestLayer {
             source,
         };
         let root_info = self.root_info(&entry);
-        {
-            // The mutation and BOTH announcements happen under one guard.
-            // Announcing after the guard closes lets a concurrent
-            // `remove_connection` commit its own mutation and announce
-            // `Removed` in the window, delivering it to a subscriber ahead of
-            // this `Added` — an order no host can reconcile. `announce_*` are
-            // methods on the guarded state, so they cannot be moved out of this
-            // critical section without a compile error. Holding the guard
-            // across the sends is safe because these are unbounded channels:
-            // `unbounded_send` never blocks.
-            //
-            // That "announce under the lock, on a non-blocking sender"
-            // discipline is what `ovstorage_layer::ordered::Ordered` packages
-            // for production layers. It is deliberately not used here:
-            // `Ordered` carries exactly one sender and these fixtures announce
-            // on two from the same critical section, and its `Emitter` trait is
-            // sealed to the tokio channel types, whereas the update streams
-            // here are `futures::channel::mpsc` and lossless — migrating would
-            // mean bounded-lossy delivery with `Lagged` handling in a
-            // conformance harness whose subscribers rely on losslessness.
-            let mut state = self.state.lock().expect("test-layer state");
-            // Most-recent cfg wins (matches `shared_instance`): a repeat
-            // connection for the same root replaces the prior entry.
-            state.roots.retain(|existing| existing.root != entry.root);
-            state.roots.push(entry);
-            state.connections.push(connection.clone());
-            state.announce_roots(RootInfoChange::Added(vec![root_info]));
-            state.announce_connection(ConnectionChange::Added(connection.clone()));
-        }
+        // The mutation and BOTH announcements happen under one guard.
+        // Announcing after the guard closes lets a concurrent
+        // `remove_connection` commit its own mutation and announce
+        // `Removed` in the window, delivering it to a subscriber ahead of
+        // this `Added` — an order no host can reconcile. `announce_*` are
+        // methods on the guarded state, so they cannot be moved out of this
+        // critical section without a compile error. Holding the guard
+        // across the sends is safe because these are unbounded channels:
+        // `unbounded_send` never blocks.
+        //
+        // That "announce under the lock, on a non-blocking sender"
+        // discipline is what `ovstorage_layer::ordered::Ordered` packages
+        // for production layers. It is deliberately not used here:
+        // `Ordered` carries exactly one sender and these fixtures announce
+        // on two from the same critical section, and its `Emitter` trait is
+        // sealed to the tokio channel types, whereas the update streams
+        // here are `futures::channel::mpsc` and lossless — migrating would
+        // mean bounded-lossy delivery with `Lagged` handling in a
+        // conformance harness whose subscribers rely on losslessness.
+        // Most-recent cfg wins (matches `shared_instance`): a repeat
+        // connection for the same root replaces the prior entry.
+        state.roots.retain(|existing| existing.root != entry.root);
+        state.roots.push(entry);
+        state.connections.push(connection.clone());
+        state.announce_roots(RootInfoChange::Added(vec![root_info]));
+        state.announce_connection(ConnectionChange::Added(connection.clone()));
         Ok(connection)
     }
 
@@ -310,15 +346,18 @@ impl TestLayer {
                 connection_id: entry.connection_id.clone(),
             },
         };
-        let mut capabilities = entry
+        let capabilities = entry
             .instance
             .cfg
             .lock()
             .expect("instance cfg")
             .capabilities
             .clone();
-        capabilities.supports_list_stream = true;
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: entry.root.clone(),
             display_name: None,
             layer_kind: BACKEND_KIND.to_string(),
@@ -392,6 +431,45 @@ impl TestLayer {
         Ok((backend, target))
     }
 
+    /// The access token the connection's live bundle carries: an OAuth token
+    /// in the `oauth` field, as the production layers keep it.
+    fn held_token(&self, connection: &Connection) -> Option<(Vec<u8>, Option<SystemTime>)> {
+        let root = connection.current_addresses.first()?;
+        let instance = self.shared.lookup_instance(root)?;
+        let credentials = instance.credentials.lock().expect("instance credentials");
+        match credentials.fields.get("oauth") {
+            Some(SecretValue::OAuthToken {
+                token, expires_at, ..
+            }) if !token.0.is_empty() => Some((token.0.clone(), *expires_at)),
+            _ => None,
+        }
+    }
+
+    fn token_parked(&self, connection: &Connection) -> bool {
+        connection
+            .current_addresses
+            .first()
+            .and_then(|root| self.shared.lookup_instance(root))
+            .is_some_and(|instance| instance.cfg.lock().expect("instance cfg").token_parked)
+    }
+
+    /// Report the token `connection` holds now (none while parked) through
+    /// the shared token-change module, which calls the host's
+    /// `token_rotated` when it changed.
+    fn report_token(&self, connection: &Connection) {
+        let token = (!self.token_parked(connection))
+            .then(|| self.held_token(connection))
+            .flatten();
+        ovstorage_plugin::token_events::observe(
+            &self.name,
+            &connection.id.0,
+            connection.realm.as_deref(),
+            token
+                .as_ref()
+                .map(|(bytes, expires_at)| (bytes.as_slice(), *expires_at)),
+        );
+    }
+
     fn connection_for_key(&self, key: &ConnectionKey) -> Result<Connection> {
         if key.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
@@ -404,6 +482,38 @@ impl TestLayer {
             .find(|connection| connection.id == key.id)
             .cloned()
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "connection not found"))
+    }
+}
+
+/// Appends `event` to the instance named by `test_management_events_root`.
+fn record_management_event(log: Option<&Arc<TestInstance>>, event: &str) {
+    if let Some(log) = log {
+        log.management_events
+            .lock()
+            .expect("management events")
+            .push(event.to_owned());
+    }
+}
+
+/// Sleeps `delay_ms` before a scripted management mutation, failing with
+/// `Cancelled` if `cancel` fires first. Zero is a no-op.
+async fn cancellable_delay(delay_ms: u64, cancel: Option<&CancellationToken>) -> Result<()> {
+    if delay_ms == 0 {
+        return Ok(());
+    }
+    let delay = std::time::Duration::from_millis(delay_ms);
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                Err(Error::new(ErrorCode::Cancelled, "test-plugin: cancelled by host"))
+            }
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
     }
 }
 
@@ -687,42 +797,6 @@ impl Layer for TestLayer {
             .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        let prefix = request.input.prefix;
-        let (backend, caps) = self.route(&prefix)?;
-        if !caps.supports_list {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "test-plugin: route does not support list",
-            ));
-        }
-        let target = resolved_target(&backend, &prefix);
-        let options = request.input.options;
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
-        let recursive = options.recursive;
-        // This scenario rejects pagination knobs; pull the full set, fold
-        // flat directory markers / infer subdirectory kinds, then paginate
-        // the folded result.
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let items = backend.list(target, backend_options, cancel).await?;
-        let items = fold_markers_and_infer_subdir_kinds(
-            &prefix,
-            items,
-            caps.has_real_directories,
-            recursive,
-        );
-        paginate_list_items(items, max_results, page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
@@ -737,24 +811,13 @@ impl Layer for TestLayer {
             ));
         }
         let options = request.input.options;
-        if options.max_results.is_some() || options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
         let recursive = options.recursive;
         let target = resolved_target(&backend, &prefix);
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
         let stream_cancel = cancel.clone();
-        let items = backend
-            .list(target, backend_options, cancel.clone())
-            .await?;
+        // The in-memory backend enumerates eagerly; the fold and delivery are
+        // incremental so the slot exercises the same pull contract a paging
+        // backend does.
+        let items = backend.list(target, options, cancel.clone()).await?;
         let stream = cancellable_list_items(items, cancel);
         Ok(cancel_list_stream(
             Box::pin(IncrementalListFold::new(
@@ -771,18 +834,19 @@ impl Layer for TestLayer {
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let (backend, target) =
             self.gated_target(&request.input.address, "version listing", |caps| {
                 caps.supports_version_listing
             })?;
+        let stream_cancel = cancel.clone();
         let items = backend
-            .list_versions(target, request.input.options, cancel)
+            .list_versions(target, request.input.options, cancel.clone())
             .await?;
-        Ok(VersionPage {
-            items,
-            next_page_token: None,
-        })
+        Ok(cancel_list_stream(
+            cancellable_list_items(items, cancel),
+            stream_cancel,
+        ))
     }
 
     async fn get_latest_version(
@@ -809,7 +873,7 @@ impl Layer for TestLayer {
         let stream = backend
             .watch_directory(target, request.input.options, cancel)
             .await?;
-        Ok(Box::new(
+        Ok(ChangeStream::from_iter(
             stream.map(|event| event.and_then(backend_change_to_change)),
         ))
     }
@@ -879,6 +943,9 @@ impl Layer for TestLayer {
             last_probed: Some(SystemTime::now()),
             user_metadata: UserMetadata::new(),
             owning_target: self.attribute_to.clone(),
+            access_mode: None,
+            visible: None,
+            realm: None,
         })
     }
 
@@ -887,24 +954,153 @@ impl Layer for TestLayer {
         request: Request<LayerConnectionRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<Connection> {
-        let _ = &cancel; // conformance plugin op: no async work to cancel.
         if request.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
+        let cfg = TestConfig::from_request(&request.input.connection)?;
+        // The new connection's own root has no instance until install, so it
+        // is created here (as `install_connection` would) to log into.
+        let events = match cfg.management_events_root.as_ref() {
+            Some(root) if *root == cfg.root => Some(self.shared.shared_instance(cfg.clone())),
+            root => self.management_events_log(root)?,
+        };
+        record_management_event(events.as_ref(), "add_connection:started");
+        if let Err(err) = cancellable_delay(cfg.add_connection_delay_ms, cancel.as_ref()).await {
+            record_management_event(events.as_ref(), "add_connection:cancelled");
+            return Err(err);
+        }
         let persist = request.input.connection.persist;
-        self.install_connection(
+        let connection = self.install_connection(
             request.input.connection,
             ConnectionSource::Runtime { persisted: persist },
-        )
+        )?;
+        self.report_token(&connection);
+        record_management_event(events.as_ref(), "add_connection:committed");
+        if let Some(code) = cfg.add_connection_error_code {
+            return Err(Error::new(
+                code,
+                "test-plugin: test_add_connection_error_code: scripted add_connection failure after commit",
+            ));
+        }
+        Ok(connection)
+    }
+
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let ReplaceConnectionRequest { key, connection } = request.input;
+        self.connection_for_key(&key)?;
+        let cfg = Self::validate_connection(&connection)?;
+        // Stage a new root's log privately until commit; an existing log is
+        // reused without changing the incumbent's config.
+        let mut events = match cfg.management_events_root.as_ref() {
+            Some(root) if *root == cfg.root => Some(
+                self.shared
+                    .lookup_instance(root)
+                    .unwrap_or_else(|| Arc::new(TestInstance::new(cfg.clone()))),
+            ),
+            root => self.management_events_log(root)?,
+        };
+        record_management_event(events.as_ref(), "replace_connection:started");
+        if let Err(err) = cancellable_delay(cfg.add_connection_delay_ms, cancel.as_ref()).await {
+            record_management_event(events.as_ref(), "replace_connection:cancelled");
+            return Err(err);
+        }
+        let successor = {
+            let mut state = self.state.lock().expect("test-layer state");
+            // The incumbent may have been removed while the delay was pending.
+            let index = state
+                .connections
+                .iter()
+                .position(|connection| connection.id == key.id)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "connection not found"))?;
+            let persist = connection.persist;
+            let successor = self.install_connection_locked(
+                &mut state,
+                connection,
+                ConnectionSource::Runtime { persisted: persist },
+            )?;
+            if let Some(log) = events.as_ref()
+                && cfg.management_events_root.as_ref() == Some(&cfg.root)
+            {
+                let installed = self
+                    .shared
+                    .lookup_instance(&cfg.root)
+                    .expect("installed instance");
+                if !Arc::ptr_eq(log, &installed) {
+                    installed
+                        .management_events
+                        .lock()
+                        .expect("management events")
+                        .extend(std::mem::take(
+                            &mut *log.management_events.lock().expect("management events"),
+                        ));
+                    events = Some(installed);
+                }
+            }
+            state.connections.remove(index);
+            let mut removed_roots = Vec::new();
+            state.roots.retain(|entry| {
+                if entry.connection_id == key.id {
+                    removed_roots.push(self.root_info(entry));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_roots.is_empty() {
+                state.announce_roots(RootInfoChange::Removed(removed_roots));
+            }
+            state.announce_connection(ConnectionChange::Removed { id: key.id.clone() });
+            successor
+        };
+        // The successor continues the incumbent's token generation; the
+        // incumbent's token is revoked with it.
+        ovstorage_plugin::token_events::inherit(
+            &key,
+            &ConnectionKey {
+                target: self.name.clone(),
+                id: successor.id.clone(),
+            },
+        );
+        self.report_token(&successor);
+        ovstorage_plugin::token_events::observe(&self.name, &key.id.0, None, None);
+        record_management_event(events.as_ref(), "replace_connection:committed");
+        Ok(successor)
     }
 
     async fn remove_connection(
         &self,
         key: Request<ConnectionKey>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()> {
         if key.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
+        }
+        let root = {
+            let state = self.state.lock().expect("test-layer state");
+            let connection = state
+                .connections
+                .iter()
+                .find(|connection| connection.id == key.input.id)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "connection not found"))?;
+            connection.current_addresses.first().cloned()
+        };
+        // A connection with no address has no instance, so no knobs apply.
+        let cfg = root
+            .and_then(|root| self.shared.lookup_instance(&root))
+            .map(|instance| instance.cfg.lock().expect("instance cfg").clone());
+        let delay_ms = cfg.as_ref().map_or(0, |cfg| cfg.remove_connection_delay_ms);
+        let events = self.management_events_log(
+            cfg.as_ref()
+                .and_then(|cfg| cfg.management_events_root.as_ref()),
+        )?;
+        record_management_event(events.as_ref(), "remove_connection:started");
+        if let Err(err) = cancellable_delay(delay_ms, cancel.as_ref()).await {
+            record_management_event(events.as_ref(), "remove_connection:cancelled");
+            return Err(err);
         }
         {
             // Mutation and both announcements under one guard — see
@@ -931,7 +1127,17 @@ impl Layer for TestLayer {
             if !removed_roots.is_empty() {
                 state.announce_roots(RootInfoChange::Removed(removed_roots));
             }
-            state.announce_connection(ConnectionChange::Removed { id: key.input.id });
+            state.announce_connection(ConnectionChange::Removed {
+                id: key.input.id.clone(),
+            });
+        }
+        ovstorage_plugin::token_events::observe(&self.name, &key.input.id.0, None, None);
+        record_management_event(events.as_ref(), "remove_connection:committed");
+        if let Some(code) = cfg.and_then(|cfg| cfg.remove_connection_error_code) {
+            return Err(Error::new(
+                code,
+                "test-plugin: test_remove_connection_error_code: scripted remove_connection failure after commit",
+            ));
         }
         Ok(())
     }
@@ -965,37 +1171,106 @@ impl Layer for TestLayer {
         self.shared
             .update_credentials(&connection, request.input.credentials, cancel)
             .await?;
+        self.report_token(&connection);
         Ok(connection)
+    }
+
+    async fn current_access_token(
+        &self,
+        key: Request<ConnectionKey>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        let connection = self.connection_for_key(&key.input)?;
+        if self.token_parked(&connection) {
+            self.report_token(&connection);
+            return Err(Error::new(
+                ErrorCode::AuthRequired,
+                "test-plugin: test_token_parked: the connection needs sign-in",
+            ));
+        }
+        let Some((token, expires_at)) = self.held_token(&connection) else {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "test-plugin: the connection's credential is not an access token",
+            ));
+        };
+        self.report_token(&connection);
+        Ok(AccessToken {
+            access_token: SecretBytes(token),
+            expires_at,
+            generation: ovstorage_plugin::token_events::generation(&self.name, &connection.id.0),
+        })
     }
 
     async fn update_connection_attributes(
         &self,
         request: Request<UpdateConnectionAttributesRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<Connection> {
         if request.input.key.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
-        let mut state = self.state.lock().expect("test-layer state");
-        let connection = state
-            .connections
-            .iter_mut()
-            .find(|connection| connection.id == request.input.key.id)
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "connection not found"))?;
-        if let Some(display_name) = request.input.patch.display_name {
-            connection.display_name = display_name;
+        let id = request.input.key.id;
+        // Knobs come from the updated connection's own instance, as for remove.
+        let root = {
+            let state = self.state.lock().expect("test-layer state");
+            let connection = state
+                .connections
+                .iter()
+                .find(|connection| connection.id == id)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "connection not found"))?;
+            connection.current_addresses.first().cloned()
+        };
+        let cfg = root
+            .and_then(|root| self.shared.lookup_instance(&root))
+            .map(|instance| instance.cfg.lock().expect("instance cfg").clone());
+        let events = self.management_events_log(
+            cfg.as_ref()
+                .and_then(|cfg| cfg.management_events_root.as_ref()),
+        )?;
+        record_management_event(events.as_ref(), "update_connection_attributes:started");
+        let delay_ms = cfg.as_ref().map_or(0, |cfg| cfg.update_connection_delay_ms);
+        if let Err(err) = cancellable_delay(delay_ms, cancel.as_ref()).await {
+            record_management_event(events.as_ref(), "update_connection_attributes:cancelled");
+            return Err(err);
         }
-        for (key, value) in request.input.patch.user_metadata {
-            match value {
-                Some(value) => {
-                    connection.user_metadata.insert(key, value);
-                }
-                None => {
-                    connection.user_metadata.remove(&key);
+        let updated = {
+            let mut state = self.state.lock().expect("test-layer state");
+            let connection = state
+                .connections
+                .iter_mut()
+                .find(|connection| connection.id == id)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "connection not found"))?;
+            if let Some(display_name) = request.input.patch.display_name {
+                connection.display_name = display_name;
+            }
+            // Stored for read-back only; the fixture enforces neither attribute.
+            if let Some(mode) = request.input.patch.access_mode {
+                connection.access_mode = Some(mode);
+            }
+            if let Some(visible) = request.input.patch.visible {
+                connection.visible = Some(visible);
+            }
+            for (key, value) in request.input.patch.user_metadata {
+                match value {
+                    Some(value) => {
+                        connection.user_metadata.insert(key, value);
+                    }
+                    None => {
+                        connection.user_metadata.remove(&key);
+                    }
                 }
             }
+            connection.clone()
+        };
+        record_management_event(events.as_ref(), "update_connection_attributes:committed");
+        if let Some(code) = cfg.and_then(|cfg| cfg.update_connection_error_code) {
+            return Err(Error::new(
+                code,
+                "test-plugin: test_update_connection_error_code: scripted update failure after commit",
+            ));
         }
-        Ok(connection.clone())
+        Ok(updated)
     }
 
     async fn authenticate_connection(
@@ -1061,6 +1336,323 @@ mod tests {
             credentials: SecretBundle::default(),
             persist: false,
             display_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_attributes_are_stored_for_readback() {
+        let layer = layer_with_root("test://demo/");
+        let (snapshot, _) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let initial = &snapshot.connections[0];
+        assert_eq!(initial.access_mode, None);
+        assert_eq!(initial.visible, None);
+        let key = ConnectionKey {
+            target: "test".into(),
+            id: initial.id.clone(),
+        };
+
+        for (mode, visible) in [("read_only", false), ("read_write", true), ("", false)] {
+            let updated = layer
+                .update_connection_attributes(
+                    Request::new(UpdateConnectionAttributesRequest {
+                        key: key.clone(),
+                        patch: AttributePatch {
+                            access_mode: Some(mode.into()),
+                            visible: Some(visible),
+                            ..Default::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated.access_mode.as_deref(), Some(mode));
+            assert_eq!(updated.visible, Some(visible));
+
+            // An unrelated patch preserves both stored attributes.
+            let updated = layer
+                .update_connection_attributes(
+                    Request::new(UpdateConnectionAttributesRequest {
+                        key: key.clone(),
+                        patch: AttributePatch {
+                            display_name: Some("Renamed".into()),
+                            ..Default::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated.access_mode.as_deref(), Some(mode));
+            assert_eq!(updated.visible, Some(visible));
+            let (snapshot, _) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let stored = snapshot
+                .connections
+                .iter()
+                .find(|c| c.id == key.id)
+                .unwrap();
+            assert_eq!(stored.access_mode.as_deref(), Some(mode));
+            assert_eq!(stored.visible, Some(visible));
+            assert_eq!(stored.display_name, "Renamed");
+        }
+    }
+
+    #[tokio::test]
+    async fn management_errors_are_returned_after_commit_and_announcements() {
+        let layer = layer_with_root("test://demo/");
+        let mut connection = runtime_connection("test://second/");
+        for key in [
+            "test_add_connection_error_code",
+            "test_remove_connection_error_code",
+        ] {
+            connection
+                .config
+                .insert(key.into(), ConfigValue::String("CommitAmbiguous".into()));
+        }
+        let (_, updates) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let (_, roots) = layer
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let err = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "test".into(),
+                    connection,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::CommitAmbiguous);
+        let (snapshot, updates_after_add) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let installed = snapshot
+            .connections
+            .iter()
+            .find(|c| c.current_addresses[0].as_str() == "test://second/")
+            .unwrap();
+        assert!(
+            matches!(queued(updates), Some(Ok(ConnectionChange::Added(c))) if c.id == installed.id)
+        );
+        assert!(matches!(queued(roots), Some(Ok(RootInfoChange::Added(_)))));
+        let (_, roots_after_add) = layer
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let err = layer
+            .remove_connection(
+                Request::new(ConnectionKey {
+                    target: "test".into(),
+                    id: installed.id.clone(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::CommitAmbiguous);
+        let (snapshot, _) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert!(snapshot.connections.iter().all(|c| c.id != installed.id));
+        assert!(
+            matches!(queued(updates_after_add), Some(Ok(ConnectionChange::Removed { id })) if id == installed.id)
+        );
+        assert!(matches!(
+            queued(roots_after_add),
+            Some(Ok(RootInfoChange::Removed(_)))
+        ));
+        assert!(
+            layer
+                .route(&Url::parse("test://second/file").unwrap())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_management_error_codes_reject_add_without_mutation() {
+        let layer = layer_with_root("test://demo/");
+        for key in [
+            "test_add_connection_error_code",
+            "test_remove_connection_error_code",
+        ] {
+            let (_, updates) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let mut connection = runtime_connection("test://second/");
+            connection
+                .config
+                .insert(key.into(), ConfigValue::String("Bogus".into()));
+            let err = layer
+                .add_connection(
+                    Request::new(LayerConnectionRequest {
+                        target: "test".into(),
+                        connection,
+                    }),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            let (snapshot, _) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.connections.len(), 1);
+            assert!(queued(updates).is_none());
+            assert!(
+                layer
+                    .shared
+                    .lookup_instance(&Url::parse("test://second/").unwrap())
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn management_delays_cancel_before_mutation() {
+        for pre_cancelled in [false, true] {
+            let layer = layer_with_config(
+                "test://demo/",
+                &[("test_remove_connection_delay_ms", ConfigValue::Int(60_000))],
+            );
+            let (snapshot, updates) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let (_, roots) = layer
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let token = CancellationToken::new();
+            if pre_cancelled {
+                token.cancel();
+            }
+            let mut connection = runtime_connection("test://second/");
+            connection.config.insert(
+                "test_add_connection_delay_ms".into(),
+                ConfigValue::Int(60_000),
+            );
+            let mut add = layer.add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "test".into(),
+                    connection,
+                }),
+                Some(token.clone()),
+            );
+            if !pre_cancelled {
+                assert!(futures::poll!(&mut add).is_pending());
+                assert!(
+                    layer
+                        .shared
+                        .lookup_instance(&Url::parse("test://second/").unwrap())
+                        .is_none()
+                );
+                token.cancel();
+            }
+            let err = tokio::time::timeout(std::time::Duration::from_secs(1), add)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Cancelled);
+            let token = CancellationToken::new();
+            if pre_cancelled {
+                token.cancel();
+            }
+            let mut remove = layer.remove_connection(
+                Request::new(ConnectionKey {
+                    target: "test".into(),
+                    id: snapshot.connections[0].id.clone(),
+                }),
+                Some(token.clone()),
+            );
+            if !pre_cancelled {
+                assert!(futures::poll!(&mut remove).is_pending());
+                assert!(
+                    layer
+                        .route(&Url::parse("test://demo/file").unwrap())
+                        .is_ok()
+                );
+                token.cancel();
+            }
+            let err = tokio::time::timeout(std::time::Duration::from_secs(1), remove)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Cancelled);
+            let (after, _) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(after.connections.len(), 1);
+            assert_eq!(after.connections[0].id, snapshot.connections[0].id);
+            assert!(queued(updates).is_none());
+            assert!(queued(roots).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn management_delays_proceed_with_or_without_token() {
+        for cancel in [None, Some(CancellationToken::new())] {
+            let layer = layer_with_root("test://demo/");
+            let mut connection = runtime_connection("test://second/");
+            for key in [
+                "test_add_connection_delay_ms",
+                "test_remove_connection_delay_ms",
+            ] {
+                connection.config.insert(key.into(), ConfigValue::Int(10));
+            }
+            let start = tokio::time::Instant::now();
+            let mut add = layer.add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "test".into(),
+                    connection,
+                }),
+                cancel.clone(),
+            );
+            assert!(futures::poll!(&mut add).is_pending());
+            assert!(
+                layer
+                    .shared
+                    .lookup_instance(&Url::parse("test://second/").unwrap())
+                    .is_none()
+            );
+            let installed = add.await.unwrap();
+            assert!(start.elapsed() >= std::time::Duration::from_millis(10));
+            let start = tokio::time::Instant::now();
+            let mut remove = layer.remove_connection(
+                Request::new(ConnectionKey {
+                    target: "test".into(),
+                    id: installed.id.clone(),
+                }),
+                cancel,
+            );
+            assert!(futures::poll!(&mut remove).is_pending());
+            assert!(
+                layer
+                    .route(&Url::parse("test://second/file").unwrap())
+                    .is_ok()
+            );
+            remove.await.unwrap();
+            assert!(start.elapsed() >= std::time::Duration::from_millis(10));
+            let (snapshot, _) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            assert!(snapshot.connections.iter().all(|c| c.id != installed.id));
         }
     }
 
@@ -1222,6 +1814,227 @@ mod tests {
         assert!(
             announced,
             "installing a connection must announce its root, got {root_event:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_connection_announces_successor_before_retiring_incumbent() {
+        for root in ["test://demo/", "test://successor/"] {
+            let layer = layer_with_root("test://demo/");
+            let (snapshot, mut connections) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let incumbent = &snapshot.connections[0];
+            let (_, mut roots) = layer
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let mut connection = runtime_connection(root);
+            connection.config.insert(
+                "test_management_events_root".into(),
+                ConfigValue::String(root.into()),
+            );
+            let successor = layer
+                .replace_connection(
+                    Request::new(ReplaceConnectionRequest {
+                        key: ConnectionKey {
+                            target: "test".into(),
+                            id: incumbent.id.clone(),
+                        },
+                        connection,
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+
+            assert_ne!(successor.id, incumbent.id);
+            assert!(
+                matches!(queued(connections.as_mut()), Some(Ok(ConnectionChange::Added(c))) if c == successor)
+            );
+            assert!(
+                matches!(queued(connections.as_mut()), Some(Ok(ConnectionChange::Removed { id })) if id == incumbent.id)
+            );
+            assert!(queued(connections).is_none());
+            assert!(
+                matches!(queued(roots.as_mut()), Some(Ok(RootInfoChange::Added(r)))
+                if r.len() == 1 && r[0].root.as_str() == root && r[0].connection_id.as_ref() == Some(&successor.id))
+            );
+            if root != "test://demo/" {
+                assert!(
+                    matches!(queued(roots.as_mut()), Some(Ok(RootInfoChange::Removed(r)))
+                    if r.len() == 1 && r[0].connection_id.as_ref() == Some(&incumbent.id))
+                );
+            }
+            assert!(queued(roots).is_none());
+            let (snapshot, _) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.connections, vec![successor]);
+            assert!(layer.route(&Url::parse(root).unwrap()).is_ok());
+            let instance = layer
+                .shared
+                .lookup_instance(&Url::parse(root).unwrap())
+                .unwrap();
+            assert_eq!(
+                *instance.management_events.lock().unwrap(),
+                ["replace_connection:started", "replace_connection:committed"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_replacement_preserves_incumbent_and_announces_nothing() {
+        let layer = layer_with_root("test://demo/");
+        let (before, _) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let (before_roots, _) = layer
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap();
+        for failure in ["target", "id", "config", "token"] {
+            let (_, connections) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let (_, roots) = layer
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let mut key = ConnectionKey {
+                target: "test".into(),
+                id: before.connections[0].id.clone(),
+            };
+            let mut connection = runtime_connection("test://demo/");
+            match failure {
+                "target" => key.target = "missing".into(),
+                "id" => key.id = ConnectionId("missing".into()),
+                "config" => {
+                    connection
+                        .config
+                        .insert("test_root".into(), ConfigValue::Int(1));
+                }
+                "token" => {
+                    connection.config.insert(
+                        "test_require_token".into(),
+                        ConfigValue::String("secret".into()),
+                    );
+                    connection.config.insert(
+                        "test_reject_bad_token_at_add".into(),
+                        ConfigValue::String("true".into()),
+                    );
+                    connection.config.insert(
+                        "test_management_events_root".into(),
+                        ConfigValue::String("test://demo/".into()),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let error = layer
+                .replace_connection(
+                    Request::new(ReplaceConnectionRequest { key, connection }),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                match failure {
+                    "target" | "id" => ErrorCode::NotFound,
+                    "token" => ErrorCode::AuthRequired,
+                    _ => ErrorCode::InvalidArgument,
+                }
+            );
+            assert!(queued(connections).is_none());
+            assert!(queued(roots).is_none());
+            let (after, _) = layer
+                .list_connections(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let (after_roots, _) = layer
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(after.connections, before.connections);
+            assert_eq!(after_roots.roots, before_roots.roots);
+            assert!(
+                layer
+                    .shared
+                    .lookup_instance(&Url::parse("test://demo/").unwrap())
+                    .unwrap()
+                    .cfg
+                    .lock()
+                    .unwrap()
+                    .require_token
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_delay_is_cancellable_without_mutation() {
+        use futures::FutureExt;
+
+        let layer = layer_with_root("test://demo/");
+        let (before, connections) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let (_, roots) = layer
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let mut connection = runtime_connection("test://successor/");
+        connection.config.insert(
+            "test_add_connection_delay_ms".into(),
+            ConfigValue::Int(60_000),
+        );
+        connection.config.insert(
+            "test_management_events_root".into(),
+            ConfigValue::String("test://demo/".into()),
+        );
+        let cancel = CancellationToken::new();
+        let mut replacement = layer.replace_connection(
+            Request::new(ReplaceConnectionRequest {
+                key: ConnectionKey {
+                    target: "test".into(),
+                    id: before.connections[0].id.clone(),
+                },
+                connection,
+            }),
+            Some(cancel.clone()),
+        );
+        assert!(replacement.as_mut().now_or_never().is_none());
+        let instance = layer
+            .shared
+            .lookup_instance(&Url::parse("test://demo/").unwrap())
+            .unwrap();
+        assert_eq!(
+            *instance.management_events.lock().unwrap(),
+            ["replace_connection:started"]
+        );
+        cancel.cancel();
+        assert_eq!(replacement.await.unwrap_err().code(), ErrorCode::Cancelled);
+        assert_eq!(
+            *instance.management_events.lock().unwrap(),
+            ["replace_connection:started", "replace_connection:cancelled"]
+        );
+        assert!(queued(connections).is_none());
+        assert!(queued(roots).is_none());
+        let (after, _) = layer
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(after.connections, before.connections);
+        assert!(
+            layer
+                .shared
+                .lookup_instance(&Url::parse("test://successor/").unwrap())
+                .is_none()
         );
     }
 

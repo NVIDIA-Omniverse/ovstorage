@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# src/python/bootstrap.cpp: private ctypes entry points, versioned with Python.
+^ovs_python_abi_version$
+^ovs_python_quiesce_traces$
+^ovs_python_wait_released_trace$
+^ovs_python_register$
+^ovs_python_storage_create$
+^ovs_python_storage_adopt$
+^ovs_python_set_default_storage$
+^ovs_python_set_default_storage_unscoped$
+^ovs_python_set_local_form_routing$
+^ovs_python_set_default_search_path$
+^ovs_python_set_write_message$
+^ovs_python_clear_write_message$
+^ovs_python_storage_release_stack$
+^ovs_python_storage_destroy$
+^ovs_python_bind$
+^ovs_python_unbind$
+^ovs_python_set_gil_release$

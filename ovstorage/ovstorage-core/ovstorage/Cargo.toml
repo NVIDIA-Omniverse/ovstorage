@@ -10,6 +10,7 @@ license = "Apache-2.0"
 build = "build.rs"
 
 [dependencies]
+ovstorage-http = { workspace = true }
 ovstorage-cache = { workspace = true }
 ovstorage-layer = { workspace = true }
 ovstorage-plugin = { workspace = true }
@@ -37,21 +38,22 @@ opentelemetry_sdk = { version = "0.32.1", features = ["trace", "metrics"] }
 # below exists only to unify TLS onto that copy: `rustls-no-provider` links
 # rustls into it without adding a second crypto provider, and the exporter
 # builders install `ring` (the provider behind every other TLS client here)
-# as the process default before the exporter is built. Only the TLS
-# regression test in `tracing_init.rs` names this dependency directly.
+# as the process default before the exporter is built. The OTLP HTTP client
+# is built in `tracing_init.rs` with a preconfigured `rustls::ClientConfig`
+# that combines WebPKI and native roots, bypassing reqwest 0.13's
+# `rustls-platform-verifier` (which omits WebPKI roots on Linux and fails
+# when the native store is empty). Both OTLP exporter paths use this shared
+# HTTP client builder.
 reqwest-otlp = { package = "reqwest", version = "0.13.5", default-features = false, features = [
     "rustls-no-provider",
 ] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 parking_lot = "0.12.5"
 rand = "0.8.6"
-reqwest = { version = "0.12.28", default-features = false, features = [
-    "rustls-tls",
-    "json",
-    "stream",
-    "blocking",
-] }
-rusqlite = { version = "0.39.0", features = ["bundled", "fallible_uint"] }
+reqwest = { workspace = true, features = ["http2", "json", "stream", "blocking"] }
+rusqlite = { workspace = true, features = ["fallible_uint"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.10.9"
@@ -72,7 +74,7 @@ tracing = "0.1.44"
 tracing-log = "0.2.0"
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json", "tracing-log"] }
-url = "2.5.8"
+url = "2.5.9"
 
 # Platform deps for the built-in `file://` backend's best-effort owner
 # resolution (`src/file/owner.rs`): Unix uid→username via `getpwuid_r`,
@@ -94,13 +96,16 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+# Only tests need the example plugin built by build.rs.
+ovstorage = { workspace = true, features = ["test-fixtures"] }
 ovstorage-cache = { workspace = true, features = ["test-seams"] }
 ovstorage-hub-client = { workspace = true, features = ["fake-hub"] }
-ovstorage-plugin-cache = { workspace = true }
+ovstorage-plugin-cache = { workspace = true, features = ["test-seams"] }
 ovstorage-plugin-core = { workspace = true }
 ovstorage-plugin-hub-cache = { workspace = true }
 ovstorage-plugin-http = { workspace = true }
 ovstorage-plugin-test = { workspace = true }
+ovstorage-test-log = { workspace = true }
 # Enable the `test-codec` hooks so the `loaded_v2` round-trip tests can reach
 # the otherwise crate-private FFI change encoders. Dev-only: production builds
 # use the plain `ovstorage-plugin` dependency above without this feature.
@@ -110,6 +115,8 @@ futures = "0.3.32"
 # `tests/plugin_loading.rs` reads `cargo metadata` to tell a plugin artifact
 # this checkout can build from one a different branch left in `target/`.
 serde_json = "1.0.150"
+# Compares file identity (inode / file ID) across paths in the wrapper tests.
+same-file = "1.0.6"
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = [
     "fs",
@@ -127,6 +134,9 @@ tokio = { version = "1.52.3", features = [
 wiremock = "0.6.5"
 
 [features]
+test-fixtures = []
+# Binding-internal interpreter finalization controls; not a general host API.
+binding-lifecycle = ["ovstorage-plugin/binding-lifecycle"]
 # `test-support` exposes `auth::flow::test_support::FakeIdp` (an
 # in-process fake OAuth IdP) so downstream test crates — notably
 # `ovstorage-broker`'s three-tier integration test — can drive both

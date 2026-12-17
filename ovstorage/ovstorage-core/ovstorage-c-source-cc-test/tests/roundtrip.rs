@@ -1,10 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+/// Shared with the Rust fixtures by path: this crate links no Rust plugin SDK.
+#[cfg(any(ovstorage_cpp20, unix))]
+#[path = "../../ovstorage-plugin-test/src/polling_listener.rs"]
+mod polling_listener;
+#[macro_use]
+mod isolated;
+mod support;
+
+use isolated::{libtest_name, run_alone_in_child};
+use support::{locate_test_plugin_so, require_env};
+
 use std::ffi::c_int;
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::OnceLock;
 
 // Portable entry points: compiled on every target so the completeness and
@@ -20,25 +31,59 @@ unsafe extern "C" {
     fn ovstorage_c_source_header_plugin_cpp17() -> c_int;
     fn ovstorage_c_source_permission_bits(which: c_int) -> u32;
     fn ovstorage_c_source_permission_bits_cpp17(which: c_int) -> u32;
+    fn ovstorage_c_source_readonly_rule(
+        is_directory: c_int,
+        readonly: c_int,
+        windows: c_int,
+        out_denies_writes: *mut c_int,
+    ) -> u32;
     fn ovstorage_c_source_secret_wipe_contract() -> c_int;
     fn ovstorage_c_source_auth_credential_contract() -> c_int;
     fn ovstorage_c_source_auth_decoder_plugin_contract(fixture_path: *const c_char) -> c_int;
     fn ovstorage_c_source_roundtrip_c() -> c_int;
+    fn ovstorage_c_source_read_into_c() -> c_int;
+    fn ovstorage_c_source_bytes_ownership_contract() -> c_int;
     fn ovstorage_c_source_stack_build_async_contract() -> c_int;
     fn ovstorage_c_source_runtime_contracts() -> c_int;
+    fn ovstorage_c_source_cache_invalidation_cancellation() -> c_int;
+    fn ovstorage_c_source_cache_watch_sync_contract(cache_plugin_path: *const c_char) -> c_int;
     fn ovstorage_c_source_stream_cancel_contracts() -> c_int;
+    fn ovstorage_c_source_connection_watch_contract() -> c_int;
+    fn ovstorage_c_source_connection_watch_concurrency_contract() -> c_int;
+    fn ovstorage_c_source_connection_watch_router_contract(plugin_path: *const c_char) -> c_int;
     fn ovstorage_c_source_auth_cancel_failed_step() -> c_int;
     fn ovstorage_c_source_auth_nul_progress() -> c_int;
     fn ovstorage_c_source_stream_concurrency() -> c_int;
     fn ovstorage_c_source_auth_terminal_contract() -> c_int;
+    fn ovstorage_c_source_auth_terminal_after_failed_event() -> c_int;
+    fn ovstorage_c_source_auth_terminal_after_cancelled_event() -> c_int;
+    fn ovstorage_c_source_auth_terminal_after_succeeded_event() -> c_int;
     fn ovstorage_c_source_auth_credentials_round_trip() -> c_int;
     fn ovstorage_c_source_auth_credentials_empty_bundle_present() -> c_int;
     fn ovstorage_c_source_pump_reap_contract() -> c_int;
     fn ovstorage_c_source_file_backend_etag_precondition() -> c_int;
+    fn ovstorage_c_source_file_backend_copy_precondition_order() -> c_int;
+    fn ovstorage_c_source_update_layer_config_routing() -> c_int;
     fn ovstorage_c_source_default_vtables_reserved_null() -> c_int;
     fn ovstorage_c_source_connection_ownership_contract() -> c_int;
+    fn ovstorage_c_source_persistence_id_unit_contract() -> c_int;
     fn ovstorage_c_source_handoff_contract() -> c_int;
+    fn ovstorage_c_source_watch_topology_builtin() -> c_int;
+    fn ovstorage_c_source_watch_push_contracts() -> c_int;
     fn ovstorage_c_source_declined_release_contract() -> c_int;
+    fn ovstorage_c_source_auth_code_names_contract() -> c_int;
+    fn ovstorage_c_source_error_code_names_contract() -> c_int;
+    fn ovstorage_c_source_read_cap_retryability_contract() -> c_int;
+    fn ovstorage_c_source_plugin_error_code_name(code: c_int) -> *const c_char;
+    fn ovstorage_c_source_plugin_error_code_row_count() -> usize;
+    fn ovstorage_c_source_plugin_error_code_for_variant(
+        variant: *const c_char,
+        out_code: *mut c_int,
+    ) -> c_int;
+    // The shipped version API, pulled from the linked C archive so the
+    // header-drift test can read what this build actually answers.
+    fn ovstorage_get_version() -> *const c_char;
+    fn ovstorage_get_plugin_abi_version() -> u32;
 }
 
 // The shipped C++ wrapper needs C++20. `build.rs` emits `ovstorage_cpp20`
@@ -49,6 +94,15 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn ovstorage_c_source_header_hpp_cpp20() -> c_int;
     fn ovstorage_c_source_roundtrip_cpp20() -> c_int;
+    fn ovstorage_c_source_product_identity_cpp20(
+        plugin_path: *const c_char,
+        endpoint: *const c_char,
+    ) -> c_int;
+    fn ovstorage_c_source_plugin_read_caps_cpp20(
+        plugin_path: *const c_char,
+        endpoint: *const c_char,
+    ) -> c_int;
+    fn ovstorage_c_source_cache_invalidate_cpp20() -> c_int;
     fn ovstorage_c_source_etag_strength_abi_cpp20(fixture_path: *const c_char) -> c_int;
     fn ovstorage_c_source_versioned_address_abi_cpp20(fixture_path: *const c_char) -> c_int;
 }
@@ -58,7 +112,27 @@ unsafe extern "C" {
 // (LoadLibraryW), so these entry points are compiled on every target.
 unsafe extern "C" {
     fn ovstorage_c_source_inspect_contract(fixture_path: *const c_char) -> c_int;
+    fn ovstorage_c_source_persistence_id_contract(plugin_path: *const c_char) -> c_int;
     fn ovstorage_c_source_stack_build_parked_contract(fixture_path: *const c_char) -> c_int;
+    fn ovstorage_c_source_local_delegate_pinning_contract(
+        cache_plugin_path: *const c_char,
+        test_plugin_path: *const c_char,
+        cache_dir: *const c_char,
+        cpp20_is_pinned: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    ) -> c_int;
+    fn ovstorage_c_source_root_info_for_cached_contract(
+        core_plugin_path: *const c_char,
+        http_plugin_path: *const c_char,
+        cache_plugin_path: *const c_char,
+        cache_path: *const c_char,
+        scoped_file_url: *const c_char,
+        canonical_scratch_path: *const c_char,
+    ) -> c_int;
+}
+
+#[cfg(ovstorage_cpp20)]
+unsafe extern "C" {
+    fn ovstorage_c_source_cpp20_delegate_is_pinned(delegate: *mut c_void) -> c_int;
 }
 
 #[cfg(ovstorage_cpp20)]
@@ -88,6 +162,40 @@ fn process_global_runtime_is_first_build_wins() {
     ensure_runtime_contracts();
 }
 
+isolated_test! {
+    /// Queued cancellation parks every runtime worker, so the fixture owns its runtime.
+    fn cache_invalidation_honors_cancellation(), switch "OVSTORAGE_CC_CACHE_CANCEL_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C entry owns its handle and waits for every callback and worker gate.
+        let status = unsafe { ovstorage_c_source_cache_invalidation_cancellation() };
+        assert_eq!(
+            status, 0,
+            "the cache invalidation cancellation contract failed: pre-dispatch \
+             cancels must skip the sweep, and a mid-sweep cancel must report \
+             Cancelled after the sweep ran"
+        );
+    }
+}
+
+isolated_test! {
+    fn metadata_cache_watch_then_stat_through_the_c_host(), switch "OVSTORAGE_CC_CACHE_WATCH_SYNC_CHILD" => {
+        ensure_runtime_contracts();
+        let Some(plugin) = locate_test_plugin_so(
+            "ovstorage-plugin-cache-abi",
+            "ovstorage_plugin_cache",
+            require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+        ) else {
+            return;
+        };
+        let path = CString::new(plugin.to_string_lossy().into_owned())
+            .expect("plugin path has no interior NUL");
+        // SAFETY: the path lives through the call. The C contract owns the stack
+        // and waits for the watch terminal before releasing its callback state.
+        let status = unsafe { ovstorage_c_source_cache_watch_sync_contract(path.as_ptr()) };
+        assert_eq!(status, 0, "metadata cache watch-then-stat contract failed");
+    }
+}
+
 #[test]
 fn pure_c_source_roundtrip() {
     ensure_runtime_contracts();
@@ -98,6 +206,189 @@ fn pure_c_source_roundtrip() {
         status, 0,
         "the pure-C write/stat/read/stream/list/rename/copy/delete round \
          trip failed"
+    );
+}
+
+#[test]
+fn pure_c_source_bytes_ownership() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns its private handle and buffers and waits for
+    // completion before destroying its callback state.
+    let status = unsafe { ovstorage_c_source_bytes_ownership_contract() };
+    assert_eq!(
+        status, 0,
+        "the pure-C Bytes hand-over and ABI/host buffer destruction contract failed"
+    );
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn ovstorage_c_source_posix_list_survives_unreadable_link_target() -> c_int;
+}
+
+#[test]
+#[cfg(unix)]
+fn pure_c_source_posix_lists_past_an_unreadable_link_target() {
+    ensure_runtime_contracts();
+    // SAFETY: the C contract owns its fixture and waits for the watch terminal.
+    let status = unsafe { ovstorage_c_source_posix_list_survives_unreadable_link_target() };
+    assert_eq!(
+        status, 0,
+        "listing or watching an unreadable symlink target"
+    );
+}
+
+// Windows-only C entry points: the file backend's Win32 primitives against a
+// handle that holds the file, sharing delete the way an antivirus scanner
+// does, or refusing it.
+#[cfg(windows)]
+unsafe extern "C" {
+    fn ovstorage_c_source_win32_transient_hold_contract() -> c_int;
+    fn ovstorage_c_source_win32_unstatable_entries_list_contract() -> c_int;
+    fn ovstorage_c_source_win32_shared_delete_hold_contract() -> c_int;
+    fn ovstorage_c_source_win32_read_does_not_pin_the_name_contract() -> c_int;
+    fn ovstorage_c_source_win32_failure_log_contract() -> c_int;
+    fn ovstorage_c_source_win32_fallback_hold_contract() -> c_int;
+    fn ovstorage_c_source_win32_permanent_hold_contract() -> c_int;
+}
+
+isolated_test! {
+    #[cfg(windows)]
+    /// The attribute-refusal seam is process-global.
+    fn pure_c_source_win32_lists_entries_that_refuse_their_stat(), switch "OVSTORAGE_CC_WIN32_UNSTATABLE_LIST_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C contract owns its stacks and waits for each terminal callback.
+        let status = unsafe { ovstorage_c_source_win32_unstatable_entries_list_contract() };
+        assert_eq!(status, 0, "listing or stat of a refused or delete-pending file failed");
+    }
+}
+
+/// A hold that refuses delete and is released before the deadline never
+/// surfaces: delete, an overwrite, delete_directory, and the test cleanup
+/// helpers each wait it out and succeed.
+#[test]
+#[cfg(windows)]
+fn pure_c_source_win32_primitives_outlive_a_transient_hold() {
+    ensure_runtime_contracts();
+    // SAFETY: build.rs links this no-argument C test entry point into the test
+    // binary. It owns all state it creates, joins its helper thread, and
+    // returns only an integer status.
+    let status = unsafe { ovstorage_c_source_win32_transient_hold_contract() };
+    assert_eq!(
+        status, 0,
+        "a file backend primitive or test cleanup helper failed against a \
+         hold released within the retry budget"
+    );
+}
+
+/// A read never pins the name it reads: while a stream read has the file
+/// open, the name can be deleted at once, and a child process started then
+/// (with handle inheritance) holds nothing on the file once the read ends.
+#[test]
+#[cfg(windows)]
+fn pure_c_source_win32_read_does_not_pin_the_name() {
+    ensure_runtime_contracts();
+    // SAFETY: build.rs links this no-argument C test entry point into the test
+    // binary. It owns all state it creates and returns only an integer status.
+    let status = unsafe { ovstorage_c_source_win32_read_does_not_pin_the_name_contract() };
+    assert_eq!(
+        status, 0,
+        "a read refused the delete of its name, or its handle was inherited \
+         by a child process"
+    );
+}
+
+/// A hold that shares delete, the way a scanner holds a file, blocks
+/// nothing: delete, an overwrite, a rename onto the name, the cleanup
+/// helper's unlink and delete_directory of the emptied directory all succeed
+/// while it is open, and a deleted name is gone at once.
+#[test]
+#[cfg(windows)]
+fn pure_c_source_win32_primitives_ignore_a_shared_delete_hold() {
+    ensure_runtime_contracts();
+    // SAFETY: build.rs links this no-argument C test entry point into the test
+    // binary. It owns all state it creates and returns only an integer status.
+    let status = unsafe { ovstorage_c_source_win32_shared_delete_hold_contract() };
+    assert_eq!(
+        status, 0,
+        "a delete, rename or rmdir did not use POSIX semantics against a \
+         hold that shares delete"
+    );
+}
+
+/// With the POSIX information classes reported unsupported (a test seam),
+/// the primitives fall back to DeleteFileW / MoveFileExW, still wait out a
+/// short hold, and report a permanent one at the caller's deadline; so does
+/// the POSIX path.
+#[test]
+#[cfg(windows)]
+fn pure_c_source_win32_primitives_fall_back_when_posix_semantics_are_unsupported() {
+    ensure_runtime_contracts();
+    // SAFETY: build.rs links this no-argument C test entry point into the test
+    // binary. It owns all state it creates, joins its helper thread, and
+    // returns only an integer status.
+    let status = unsafe { ovstorage_c_source_win32_fallback_hold_contract() };
+    assert_eq!(
+        status, 0,
+        "the classic Win32 fallback did not run, or did not wait out or \
+         report a hold at the caller's deadline"
+    );
+}
+
+isolated_test! {
+    #[cfg(windows)]
+    /// A hold that refuses delete is waited out until the caller's bound: the
+    /// connection's `held_name_wait_ms` (then PermissionDenied) or the caller's
+    /// cancel (then Cancelled); while one held delete per runtime worker waits, a
+    /// write to another name completes before any of them ends; a held write
+    /// cancelled between attempts leaves no staged sibling; and a denial the
+    /// target's attributes explain is reported at once.
+    ///
+    /// Held-name timing measures this fixture alone on its own runtime.
+    fn pure_c_source_win32_primitives_report_a_permanent_hold(), switch "OVSTORAGE_CC_WIN32_PERMANENT_HOLD_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: build.rs links this no-argument C test entry point into the test
+        // binary. It owns all state it creates and returns only an integer status.
+        let status = unsafe { ovstorage_c_source_win32_permanent_hold_contract() };
+        assert_eq!(
+            status, 0,
+            "a held operation did not end at its caller's bound (configured \
+             wait or cancel), a wait held the layer or a runtime worker, or an \
+             explained denial was waited out"
+        );
+    }
+}
+
+#[test]
+fn pure_c_source_read_into() {
+    ensure_runtime_contracts();
+    // SAFETY: build.rs links this no-argument C test entry point into the test
+    // binary. It owns all state it creates and returns only an integer status.
+    let status = unsafe { ovstorage_c_source_read_into_c() };
+    assert_eq!(
+        status, 0,
+        "ovstorage_read_into over the file backend failed: whole, ranged, \
+         short, capped, etag-pinned, empty or argument-error case"
+    );
+}
+
+/// The C++20 wrapper's cache-invalidation coroutine executed against a probe
+/// vtable: the sweep must deliver the exact address, and completion and a
+/// pre-cancelled token must both resume the coroutine with the matching
+/// result. The C verb's cancellation matrix is
+/// `cache_invalidation_honors_cancellation`; this drives the wrapper above it.
+#[test]
+#[cfg(ovstorage_cpp20)]
+fn cpp20_wrapper_cache_invalidation_round_trip() {
+    ensure_runtime_contracts();
+    // SAFETY: build.rs links this no-argument extern-C adapter into the test
+    // binary. It owns all state it creates and returns only an integer status.
+    let status = unsafe { ovstorage_c_source_cache_invalidate_cpp20() };
+    assert_eq!(
+        status, 0,
+        "the C++20 cache-invalidation round trip failed: the probe slot must \
+         see the swept address once, and cancellation must reach the \
+         coroutine result"
     );
 }
 
@@ -178,6 +469,57 @@ fn pure_c_auth_credential_decoder_reclaims_every_nested_allocation() {
 
 struct CredentialScratch {
     path: PathBuf,
+}
+
+isolated_test! {
+    #[cfg(windows)]
+    /// A delete refused by a hold names the stage and raw Win32 error in its
+    /// PermissionDenied and in a debug line under `ovstorage.file.win32`.
+    /// It routes the process-wide plugin log to a sink, so it runs alone.
+    fn pure_c_source_win32_failure_names_its_stage_in_the_log(), switch "OVSTORAGE_CC_WIN32_FAILURE_LOG_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: build.rs links this no-argument C test entry point into the
+        // test binary. It owns all state it creates and returns only an
+        // integer status.
+        let status = unsafe { ovstorage_c_source_win32_failure_log_contract() };
+        assert_eq!(
+            status, 0,
+            "a refused delete did not name its stage and Win32 error in its \
+             error and its debug log line"
+        );
+    }
+}
+
+#[test]
+fn libtest_names_drop_the_crate_and_keep_the_modules() {
+    assert_eq!(libtest_name("roundtrip", "a_test"), "a_test");
+    assert_eq!(
+        libtest_name("roundtrip::nested::deeper", "a_test"),
+        "nested::deeper::a_test"
+    );
+    assert_eq!(libtest_name(module_path!(), "a_test"), "a_test");
+}
+
+mod nested_isolated {
+    isolated_test! {
+        /// A test the macro defines inside a module is found by the name the
+        /// macro derives for it, module prefix included; the child reaching
+        /// the body is the proof.
+        fn a_nested_isolated_test_is_found_by_its_derived_name(), switch "OVSTORAGE_CC_NESTED_NAME_CHILD" => {}
+    }
+}
+
+/// A child whose filter matches no test exits successfully having run
+/// nothing; the parent must read that as a failure, not as a pass.
+#[test]
+#[should_panic(expected = "did not report running the body")]
+fn a_child_that_ran_no_test_is_not_a_pass() {
+    run_alone_in_child(
+        "no_such_test_in_this_binary",
+        "OVSTORAGE_CC_NO_SUCH_TEST_CHILD",
+        |_| (),
+        || unreachable!("the body runs only in the child, and no child test matched"),
+    );
 }
 
 impl CredentialScratch {
@@ -441,12 +783,48 @@ fn pure_c_credential_store_refuses_a_corrupt_file() {
     }
 }
 
-#[test]
-#[cfg(unix)]
-fn pure_c_credential_store_lock_timeout_is_transient() {
+/// Launch the driver in `phase` against the namespace lock and wait for its
+/// one-line readiness announcement `ready`, which the driver prints only once
+/// it owns the lock. `ready` is the bare word: the driver writes it through a
+/// text-mode C stdout, which the Windows CRT terminates with `\r\n`, so the
+/// line is compared without its terminator. The caller kills and reaps the
+/// returned child.
+fn spawn_lock_driver(
+    binary: &str,
+    dir: &Path,
+    namespace: &str,
+    phase: &str,
+    seconds: &str,
+    ready: &str,
+) -> Child {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
+    let mut child = Command::new(binary)
+        .arg(dir)
+        .arg(namespace)
+        .args([phase, seconds])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to launch credential lock {phase} driver: {error}"));
+    let stdout = child
+        .stdout
+        .take()
+        .expect("the credential lock driver has piped stdout");
+    let mut announced = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut announced)
+        .expect("read credential lock driver readiness");
+    if announced.trim_end_matches(['\r', '\n']) != ready {
+        let _ = child.kill();
+        let status = child.wait().expect("reap failed credential lock driver");
+        panic!("credential lock {phase} driver was not ready ({status}): {announced:?}");
+    }
+    child
+}
+
+#[test]
+fn pure_c_credential_store_lock_timeout_is_transient() {
     let Some(binary) = credential_store_process_driver() else {
         return;
     };
@@ -454,28 +832,16 @@ fn pure_c_credential_store_lock_timeout_is_transient() {
     let namespace = "timeout-app";
 
     /* Materialize the private directory and lock file before the holder opens
-     * it directly. The holder announces only after fcntl owns the lock. */
+     * it directly. */
     assert_cred_driver_success(&scratch.path, namespace, &["put", "seed", "seed"]);
-    let mut holder = Command::new(binary)
-        .arg(&scratch.path)
-        .arg(namespace)
-        .args(["hold-lock", "15"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("failed to launch credential lock holder: {error}"));
-    let stdout = holder
-        .stdout
-        .take()
-        .expect("the credential lock holder has piped stdout");
-    let mut ready = String::new();
-    BufReader::new(stdout)
-        .read_line(&mut ready)
-        .expect("read credential lock holder readiness");
-    if ready != "locked\n" {
-        let _ = holder.kill();
-        let status = holder.wait().expect("reap failed credential lock holder");
-        panic!("credential lock holder was not ready ({status}): {ready:?}");
-    }
+    let mut holder = spawn_lock_driver(
+        binary,
+        &scratch.path,
+        namespace,
+        "hold-lock",
+        "15",
+        "locked",
+    );
 
     let put = run_cred_driver_output(&scratch.path, namespace, &["put", "k", "v"]);
     let _ = holder.kill();
@@ -523,6 +889,7 @@ fn cpp_wrapper_c_operation_parity_is_exact() {
         ("ovstorage_stat", "LayerHandle::stat"),
         ("ovstorage_read_bytes", "LayerHandle::read_bytes"),
         ("ovstorage_read_stream", "LayerHandle::read_stream"),
+        ("ovstorage_read_into", "LayerHandle::read_into"),
         ("ovstorage_read_local_file", "LayerHandle::read_local_file"),
         ("ovstorage_write", "LayerHandle::write"),
         ("ovstorage_write_stream", "LayerHandle::write_stream"),
@@ -546,13 +913,25 @@ fn cpp_wrapper_c_operation_parity_is_exact() {
             "ovstorage_delete_directory",
             "LayerHandle::delete_directory",
         ),
+        (
+            "ovstorage_update_layer_config",
+            "LayerHandle::update_layer_config",
+        ),
         ("ovstorage_update_metadata", "LayerHandle::update_metadata"),
         ("ovstorage_check_access", "LayerHandle::check_access"),
         ("ovstorage_probe", "LayerHandle::probe"),
         ("ovstorage_add_connection", "LayerHandle::add_connection"),
         (
+            "ovstorage_replace_connection",
+            "LayerHandle::replace_connection",
+        ),
+        (
             "ovstorage_list_connections",
             "LayerHandle::list_connections",
+        ),
+        (
+            "ovstorage_watch_connections",
+            "LayerHandle::watch_connections",
         ),
         (
             "ovstorage_remove_connection",
@@ -574,7 +953,7 @@ fn cpp_wrapper_c_operation_parity_is_exact() {
             "ovstorage_list_address_roots",
             "LayerHandle::list_address_roots",
         ),
-        ("ovstorage_root_info_for", "LayerHandle::root_info_for"),
+        ("ovstorage_get_root_info", "LayerHandle::root_info_for"),
     ];
     let c_operations = C_HEADER
         .split(';')
@@ -582,7 +961,7 @@ fn cpp_wrapper_c_operation_parity_is_exact() {
             let signature = declaration
                 .split_once("void ovstorage_")
                 .map(|(_, suffix)| format!("ovstorage_{}", suffix.trim_start()))?;
-            if !signature.contains("(const OvStorage_LayerHandle *handle") {
+            if !signature.contains("(const ovstorage_layer_handle_t *handle") {
                 return None;
             }
             signature
@@ -600,13 +979,8 @@ fn cpp_wrapper_c_operation_parity_is_exact() {
             (*c_name).to_owned()
         })
         .collect::<BTreeSet<_>>();
-    let actual = c_operations
-        .difference(&wrapped)
-        .cloned()
-        .collect::<BTreeSet<_>>();
     assert_eq!(
-        actual,
-        BTreeSet::new(),
+        c_operations, wrapped,
         "every public C LayerHandle operation must have a C++ wrapper"
     );
 }
@@ -664,14 +1038,64 @@ fn shipped_wrapper_conforms_as_cpp20() {
     );
 }
 
-#[test]
-fn blocking_pull_cancel_teardown_is_stable() {
-    ensure_runtime_contracts();
-    // SAFETY: the C entry owns every stub stream, cancellation token, pump,
-    // and synchronization primitive. It repeats both watch and public-auth
-    // cancellation 100 times before returning a status.
-    let status = unsafe { ovstorage_c_source_stream_cancel_contracts() };
-    assert_eq!(status, 0, "blocking-pull cancellation teardown failed");
+isolated_test! {
+    /// The push-watch isolation contract parks one of the process-global
+    /// runtime's two workers inside a user callback and needs the other one
+    /// free to drain its neighbour, so it cannot share those workers with
+    /// libtest cases running concurrently.
+    fn blocking_pull_cancel_teardown_is_stable(), switch "OVSTORAGE_CC_STREAM_CANCEL_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C entry owns every stub stream, cancellation token,
+        // pump, and synchronization primitive. It repeats both watch and
+        // public-auth cancellation 100 times before returning a status.
+        let status = unsafe { ovstorage_c_source_stream_cancel_contracts() };
+        assert_eq!(status, 0, "blocking-pull cancellation teardown failed");
+    }
+}
+
+isolated_test! {
+    /// The contract's bounded waits abort on a lapsed deadline; the child
+    /// confines the abort to this test and carries its report.
+    fn connection_watch_contract(), switch "OVSTORAGE_CC_CONNECTION_WATCH_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C contract owns its handles, callback payloads, stub streams,
+        // and synchronization state, and joins all pumps before returning.
+        let status = unsafe { ovstorage_c_source_connection_watch_contract() };
+        assert_eq!(status, 0, "connection-watch C contract failed");
+    }
+}
+
+isolated_test! {
+    /// The contract's bounded waits abort on a lapsed deadline; the child
+    /// confines the abort to this test and carries its report.
+    fn connection_watch_concurrency_contract(), switch "OVSTORAGE_CC_CONNECTION_WATCH_CONCURRENCY_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C contract owns its producer, handles, and callback state,
+        // releases the observer latch, and joins all threads before returning.
+        let status = unsafe { ovstorage_c_source_connection_watch_concurrency_contract() };
+        assert_eq!(status, 0, "connection-watch C concurrency contract failed");
+    }
+}
+
+isolated_test! {
+    /// The contract's bounded waits abort on a lapsed deadline; the child
+    /// confines the abort to this test and carries its report.
+    fn connection_watch_router_contract(), switch "OVSTORAGE_CC_CONNECTION_WATCH_ROUTER_CHILD" => {
+        ensure_runtime_contracts();
+        let Some(plugin) = locate_test_plugin_so(
+            "ovstorage-plugin-core-abi",
+            "ovstorage_plugin_core",
+            require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+        ) else {
+            return;
+        };
+        let plugin = CString::new(plugin.to_string_lossy().into_owned())
+            .expect("plugin path has no interior NUL");
+        // SAFETY: the C contract keeps the loaded Router plugin, child fixtures,
+        // and callback state alive until every watch and handle has been dropped.
+        let status = unsafe { ovstorage_c_source_connection_watch_router_contract(plugin.as_ptr()) };
+        assert_eq!(status, 0, "connection-watch Rust Router contract failed");
+    }
 }
 
 #[test]
@@ -734,26 +1158,32 @@ fn auth_progress_with_interior_nul_converts_lossily() {
     );
 }
 
-#[test]
-fn completed_auth_pumps_are_reaped_before_destroy() {
-    ensure_runtime_contracts();
-    // SAFETY: the C entry owns its stub Layer, tokens, and callback state.
-    // It runs ten auth flows against one live handle and polls the private
-    // pump-registration count down to zero before destroying the handle.
-    let status = unsafe { ovstorage_c_source_pump_reap_contract() };
-    assert_eq!(
-        status, 0,
-        "completed auth pumps must be reaped at their terminal, not at \
-         handle destroy"
-    );
+isolated_test! {
+    /// The contract's bounded waits abort on a lapsed deadline; the child
+    /// confines the abort to this test and carries its report.
+    fn completed_auth_pumps_are_reaped_before_destroy(), switch "OVSTORAGE_CC_PUMP_REAP_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C entry owns its stub Layer, tokens, and callback state.
+        // It runs ten auth flows against one live handle and polls the private
+        // pump-registration count down to zero before destroying the handle.
+        let status = unsafe { ovstorage_c_source_pump_reap_contract() };
+        assert_eq!(
+            status, 0,
+            "completed auth pumps must be reaped at their terminal, not at \
+             handle destroy"
+        );
+    }
 }
 
-#[test]
-fn active_stream_does_not_starve_runtime_io() {
-    ensure_runtime_contracts();
-    // SAFETY: the C entry owns its stub Layer and waits for all callbacks.
-    let status = unsafe { ovstorage_c_source_stream_concurrency() };
-    assert_eq!(status, 0, "an active stream starved stat/read dispatch");
+isolated_test! {
+    /// The contract's bounded waits abort on a lapsed deadline; the child
+    /// confines the abort to this test and carries its report.
+    fn active_stream_does_not_starve_runtime_io(), switch "OVSTORAGE_CC_STREAM_CONCURRENCY_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C entry owns its stub Layer and waits for all callbacks.
+        let status = unsafe { ovstorage_c_source_stream_concurrency() };
+        assert_eq!(status, 0, "an active stream starved stat/read dispatch");
+    }
 }
 
 #[test]
@@ -762,6 +1192,36 @@ fn authenticate_connection_ends_with_empty_success_fire() {
     // SAFETY: the C entry owns its stub Layer and callback state.
     let status = unsafe { ovstorage_c_source_auth_terminal_contract() };
     assert_eq!(status, 0, "authentication terminal callback shape drifted");
+}
+
+#[test]
+fn authenticate_connection_terminal_after_failed_event() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns its stub Layer and waits for all callbacks.
+    let status = unsafe { ovstorage_c_source_auth_terminal_after_failed_event() };
+    assert_eq!(status, 0, "a Failed event must fail the terminal callback");
+}
+
+#[test]
+fn authenticate_connection_terminal_after_cancelled_event() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns its stub Layer and waits for all callbacks.
+    let status = unsafe { ovstorage_c_source_auth_terminal_after_cancelled_event() };
+    assert_eq!(
+        status, 0,
+        "a Cancelled event must fail the terminal callback"
+    );
+}
+
+#[test]
+fn authenticate_connection_terminal_after_succeeded_event() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns its stub Layer and waits for all callbacks.
+    let status = unsafe { ovstorage_c_source_auth_terminal_after_succeeded_event() };
+    assert_eq!(
+        status, 0,
+        "a Succeeded event must end with an empty success"
+    );
 }
 
 #[test]
@@ -792,15 +1252,44 @@ fn auth_credentials_empty_bundle_present_is_not_collapsed_to_absent() {
 }
 
 #[test]
-fn file_backend_etag_mismatch_reports_object_modified() {
+fn file_backend_etag_mismatch_reports_precondition_failed() {
     ensure_runtime_contracts();
     // SAFETY: the C entry owns its Registry, backend handle, temp directory,
-    // and completion latches. The public write options carry no etag slot, so
-    // it drives the real file backend's plugin-ABI write slot directly.
+    // and completion latches. It drives the real file backend's plugin ABI
+    // to inspect the identity context of each refused etag precondition.
     let status = unsafe { ovstorage_c_source_file_backend_etag_precondition() };
     assert_eq!(
         status, 0,
-        "a stale if_dest MatchEtag write must fail with PreconditionFailed"
+        "the file backend must reject a stale etag precondition on read, write, \
+         delete, copy, and rename with PreconditionFailed and report the observed \
+         identity"
+    );
+}
+
+#[test]
+fn file_backend_copy_answers_if_source_before_the_destination_precondition() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns its Registry, backend handle, temp directory,
+    // and completion latches. It drives the real file backend's copy slot at
+    // the plugin ABI, where `if_source` is expressible.
+    let status = unsafe { ovstorage_c_source_file_backend_copy_precondition_order() };
+    assert_eq!(
+        status, 0,
+        "a file-backend copy must answer a set if_source before its destination \
+         precondition, and the destination precondition first without one, as the \
+         Rust host does"
+    );
+}
+
+#[test]
+fn update_layer_config_routes_past_c_backends_and_null_slots() {
+    // SAFETY: the C entry owns its Registry, backend handle, and completion
+    // latches, and drives the file backend and passthrough slots directly.
+    let status = unsafe { ovstorage_c_source_update_layer_config_routing() };
+    assert_eq!(
+        status, 0,
+        "C backends must answer NotFound for other layer names and the \
+         passthrough must decline a NULL inner update_layer_config slot"
     );
 }
 
@@ -814,6 +1303,14 @@ fn default_vtables_keep_reserved_slots_null() {
         "a default vtable populated a frozen _reserved slot (NULL means \
          not-implemented)"
     );
+}
+
+#[test]
+fn persistence_id_validation_and_injection_contract() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns and cleans up its builders, handles, and probes.
+    let status = unsafe { ovstorage_c_source_persistence_id_unit_contract() };
+    assert_eq!(status, 0, "persistence ID validation or injection failed");
 }
 
 #[test]
@@ -846,12 +1343,43 @@ fn exported_handles_import_and_outlive_the_exporter() {
     );
 }
 
+isolated_test! {
+    /// Isolate the C runtime's live-thread and scan counters from parallel
+    /// libtest cases.
+    fn watch_topology_builtin_stack_bounds_threads(), switch "OVSTORAGE_CC_WATCH_TOPOLOGY_CHILD",
+    configure |child: &mut Command| {
+        let scratch = CredentialScratch::new();
+        child
+            .env("OVSTORAGE_AUTH_DIR", &scratch.path)
+            .env("OVSTORAGE_C_WATCH_SCAN_THREADS", "2")
+            .env("OVSTORAGE_C_WATCH_IDLE_CHECK", "1");
+        scratch
+    } => {
+        // SAFETY: the fixture owns all callback state through terminal
+        // delivery.
+        assert_eq!(unsafe { ovstorage_c_source_watch_topology_builtin() }, 0);
+    }
+}
+
+isolated_test! {
+    /// File watches preserve per-subscriber delivery and decorated pull
+    /// wrappers. Isolated from other libtest cases running concurrently, which
+    /// would disturb the process-global pump/scan counters and the two-worker
+    /// isolation contract.
+    fn file_watch_push_contracts(), switch "OVSTORAGE_CC_WATCH_PUSH_CHILD" => {
+        ensure_runtime_contracts();
+        // SAFETY: the C fixture owns its handles and callback state and waits
+        // for terminal delivery before reclaiming them.
+        assert_eq!(unsafe { ovstorage_c_source_watch_push_contracts() }, 0);
+    }
+}
+
 /// Every slot a partial backend leaves at `OVSTORAGE_UNSUPPORTED_VTABLE`
 /// releases the request it was handed.
 ///
 /// The slot owns that request -- the host relinquishes it before the call --
 /// so a slot that answers "unsupported" without releasing leaks every buffer
-/// the request names. All 27 are driven; the six `file_backend.c` inherits
+/// the request names. All 29 are driven; the six `file_backend.c` inherits
 /// are the leak as it ships, `probe` most of all since its request carries a
 /// connection's whole `SecretBundle`.
 ///
@@ -873,6 +1401,96 @@ fn declining_slots_release_the_request_they_own() {
     );
 }
 
+/// `ovstorage.h` promises that the plugin code names `"AuthRequired"`,
+/// `"AuthExpired"` and `"AuthCancelled"` are stable C ABI identifiers, and
+/// hosts match them to tell a sign-in gap from a real permission refusal
+/// behind the folded `PermissionDenied`. Pins each exact spelling as
+/// `ovstorage_error_code_name` returns it from a failed stat, as
+/// `OvStorage_Connection::auth_failed_code_name` exposes it on a connection
+/// row, and as `OvStorage_AuthEvent::as.failed.code_name` exposes it on a
+/// Failed auth event.
+#[test]
+fn auth_code_names_are_the_promised_stable_literals() {
+    ensure_runtime_contracts();
+    // SAFETY: the C entry owns its stub Layers, imported handles, and
+    // callback latches, and returns only after every completion has fired.
+    let status = unsafe { ovstorage_c_source_auth_code_names_contract() };
+    assert_eq!(
+        status, 0,
+        "a failed stat, connection row, or Failed auth event did not carry its stable C ABI auth code name"
+    );
+}
+
+/// The C name tables are hand-written; their spellings are otherwise unpinned.
+/// Check every plugin code and status against independent literal expectations.
+#[test]
+fn plugin_error_code_names_are_pinned_literals() {
+    // SAFETY: the C entry only reads static name tables and owns no runtime state.
+    let status = unsafe { ovstorage_c_source_error_code_names_contract() };
+    assert_eq!(
+        status, 0,
+        "a plugin code or status name changed its literal"
+    );
+
+    // SAFETY: the forwarding entry returns a static, NUL-terminated name.
+    let name = unsafe { ovstorage_c_source_plugin_error_code_name(0x7fffffff) };
+    assert!(!name.is_null());
+    let name = unsafe { std::ffi::CStr::from_ptr(name) };
+    assert_eq!(name.to_bytes(), b"Internal");
+}
+
+#[test]
+fn read_cap_exceeded_status_is_distinct_and_not_retryable() {
+    // SAFETY: the C entry only checks error-code constants and pure mappings.
+    let status = unsafe { ovstorage_c_source_read_cap_retryability_contract() };
+    assert_eq!(
+        status, 0,
+        "read-cap status or retryability contract changed"
+    );
+}
+
+#[test]
+fn plugin_error_code_names_match_rust_as_str() {
+    use ovstorage_layer::ErrorCode;
+    use std::ffi::CStr;
+
+    assert!(!ErrorCode::KNOWN.is_empty());
+    // Every Rust code has a C row (checked below), so equal counts also mean
+    // the C pin table carries no row that Rust lacks.
+    // SAFETY: the C entry only reports the size of a static table.
+    let rows = unsafe { ovstorage_c_source_plugin_error_code_row_count() };
+    assert_eq!(
+        rows,
+        ErrorCode::KNOWN.len(),
+        "the C pin table and ErrorCode::KNOWN cover different codes"
+    );
+    for &code in ErrorCode::KNOWN {
+        // cbindgen keeps the Rust variant name in the C identifier, and the
+        // C pin table records that identifier, so the derived Debug name
+        // selects the matching OvStoragePlugin_ErrorCode value.
+        let variant = CString::new(format!("{code:?}")).expect("variant names have no NUL");
+        let mut ffi_code: c_int = -1;
+        // SAFETY: `variant` is NUL-terminated and outlives the call, and
+        // `ffi_code` is a valid out-pointer. The C entry only reads its
+        // static pin table.
+        let found = unsafe {
+            ovstorage_c_source_plugin_error_code_for_variant(variant.as_ptr(), &mut ffi_code)
+        };
+        assert_eq!(found, 1, "no C pin row for ErrorCode::{code:?}");
+        // SAFETY: the C entry only reads the static plugin error-code name table.
+        let name = unsafe { ovstorage_c_source_plugin_error_code_name(ffi_code) };
+        assert!(!name.is_null(), "C name for ErrorCode::{code:?} is NULL");
+        // SAFETY: the C table returns static process-lifetime, NUL-terminated
+        // strings, never NULL (also checked above).
+        let name = unsafe { CStr::from_ptr(name) };
+        assert_eq!(
+            name.to_bytes(),
+            code.as_str().as_bytes(),
+            "C plugin name for ErrorCode::{code:?} diverged from Rust as_str()"
+        );
+    }
+}
+
 #[test]
 fn stack_build_async_completes_rejects_inline_and_cancels() {
     ensure_runtime_contracts();
@@ -886,6 +1504,147 @@ fn stack_build_async_completes_rejects_inline_and_cancels() {
         status, 0,
         "the pure-C ovstorage_stack_build_async ownership contract failed"
     );
+}
+
+#[test]
+fn persistence_id_crosses_c_host_and_loaded_test_plugin() {
+    ensure_runtime_contracts();
+    let Some(plugin) = locate_test_plugin_so(
+        "ovstorage-plugin-test-abi",
+        "ovstorage_plugin_test_abi",
+        require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+    ) else {
+        return;
+    };
+    let plugin = CString::new(plugin.to_string_lossy().into_owned())
+        .expect("plugin path has no interior NUL");
+    // SAFETY: the path stays live for the call. The C entry owns its builders,
+    // plugin, handles, temporary directory, and latch, and waits for callbacks.
+    let status = unsafe { ovstorage_c_source_persistence_id_contract(plugin.as_ptr()) };
+    assert_eq!(
+        status, 0,
+        "the pure-C persistence_id precedence, scoping, or validation contract failed"
+    );
+}
+
+/// The pinned-delegate contract through the shipped C host
+/// (`tests/cc/local_delegate_pinning_c.c`): the built-in file backend's
+/// delegate is unpinned; a byte_cache hit through the in-tree cache cdylib is
+/// pinned, and holding it keeps its file's bytes and identity through
+/// eviction and a rewrite of the object; the C++17 and, where the toolchain
+/// builds it, C++20 `is_pinned()` mirrors agree with C. The byte cache sits
+/// over the test plugin's in-memory backend, whose strong etags it caches
+/// under (the file backend's weak ones it bypasses).
+#[test]
+fn local_delegate_pinning_c() {
+    ensure_runtime_contracts();
+    let require = require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS");
+    let Some(cache_plugin) = locate_test_plugin_so(
+        "ovstorage-plugin-cache-abi",
+        "ovstorage_plugin_cache",
+        require,
+    ) else {
+        return;
+    };
+    let Some(test_plugin) = locate_test_plugin_so(
+        "ovstorage-plugin-test-abi",
+        "ovstorage_plugin_test_abi",
+        require,
+    ) else {
+        return;
+    };
+    let cache_dir = std::env::temp_dir().join(format!(
+        "ovstorage-c-delegate-pinning-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&cache_dir).expect("create the cache directory");
+    let cache_plugin = CString::new(cache_plugin.to_string_lossy().into_owned())
+        .expect("plugin path has no interior NUL");
+    let test_plugin = CString::new(test_plugin.to_string_lossy().into_owned())
+        .expect("plugin path has no interior NUL");
+    let cache_dir_c = CString::new(cache_dir.to_string_lossy().into_owned())
+        .expect("cache path has no interior NUL");
+    #[cfg(ovstorage_cpp20)]
+    let cpp20: Option<unsafe extern "C" fn(*mut c_void) -> c_int> =
+        Some(ovstorage_c_source_cpp20_delegate_is_pinned);
+    #[cfg(not(ovstorage_cpp20))]
+    let cpp20: Option<unsafe extern "C" fn(*mut c_void) -> c_int> = None;
+    // SAFETY: the paths stay live for the call. The C entry owns its
+    // registry, plugins, stacks, delegates and latch, and returns only after
+    // every callback has completed; the C++20 mirror consumes the delegate
+    // it is handed, as the driver expects.
+    let status = unsafe {
+        ovstorage_c_source_local_delegate_pinning_contract(
+            cache_plugin.as_ptr(),
+            test_plugin.as_ptr(),
+            cache_dir_c.as_ptr(),
+            cpp20,
+        )
+    };
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    assert_eq!(
+        status, 0,
+        "the pinned-delegate contract failed through the C host (see stderr)"
+    );
+}
+
+isolated_test! {
+    fn kit_root_info_for_cached_and_fallback(), switch "OVSTORAGE_CC_ROOT_INFO_CACHED_CHILD",
+    configure |child| {
+        // Surface the capability skip even when the isolated contract passes.
+        child.stderr(std::process::Stdio::inherit());
+    } => {
+        ensure_runtime_contracts();
+        let require = require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS");
+        let plugins = ["core", "http", "cache"].map(|name| {
+            locate_test_plugin_so(
+                &format!("ovstorage-plugin-{name}-abi"),
+                &format!("ovstorage_plugin_{name}"),
+                require,
+            )
+            .map(|path| CString::new(path.to_str().expect("UTF-8 plugin path")).unwrap())
+        });
+        let [Some(core), Some(http), Some(cache)] = plugins else {
+            return;
+        };
+        let scratch = CredentialScratch::new();
+        // A symlinked temp directory would make the backend decline correctly;
+        // use the canonical path so the inline case measures the probe itself.
+        // Windows keeps the plain path: canonicalize adds a verbatim prefix.
+        let root = if cfg!(unix) {
+            std::fs::canonicalize(&scratch.path).unwrap()
+        } else {
+            scratch.path.clone()
+        };
+        let scoped = root.join("scope");
+        std::fs::create_dir(&scoped).unwrap();
+        // The positive inline case uses existing, cached paths.
+        std::fs::write(root.join("test.usd"), b"#usda 1.0\n").unwrap();
+        std::fs::write(scoped.join("test.usd"), b"#usda 1.0\n").unwrap();
+        let alias = root.join("alias");
+        std::fs::create_dir(&alias).unwrap();
+        std::fs::write(alias.join("test.usd"), b"#usda 1.0\n").unwrap();
+        // A symlink loop the contract resolves through both paths.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("loop", scoped.join("loop")).unwrap();
+        let url = ovstorage_layer::Url::from_directory_path(&scoped).expect("local directory URL");
+        let scoped_url = CString::new(url.as_str()).unwrap();
+        let cache_path = root.join("cache");
+        let cache_path = CString::new(cache_path.to_str().unwrap().replace('\\', "/")).unwrap();
+        let root_path = CString::new(root.to_str().expect("UTF-8 scratch path")).unwrap();
+        // SAFETY: all arguments are live NUL-terminated strings for the call.
+        let status = unsafe {
+            ovstorage_c_source_root_info_for_cached_contract(
+                core.as_ptr(),
+                http.as_ptr(),
+                cache.as_ptr(),
+                cache_path.as_ptr(),
+                scoped_url.as_ptr(),
+                root_path.as_ptr(),
+            )
+        };
+        assert_eq!(status, 0);
+    }
 }
 
 /// Serializes the two tests that drive the `ovstorage-plugin-test-abi`
@@ -2393,15 +3152,6 @@ fn unsupported_toolchain_acknowledgement_emits_the_result() {
     assert!(no_runtime.contains("no usable ThreadSanitizer runtime"));
 }
 
-/// An `OVSTORAGE_REQUIRE_*` switch is on only when set to exactly `1`.
-///
-/// Presence alone would make `...=0` turn the requirement ON, which is the
-/// opposite of what anyone typing it means. `1` is the spelling the Makefile,
-/// the workflows and the Python gates all use.
-fn require_env(name: &str) -> bool {
-    std::env::var(name).as_deref() == Ok("1")
-}
-
 /// Exit code the self-check demands from a working LeakSanitizer.
 ///
 /// Any value ASan will exit with does; 23 is simply outside the range the
@@ -2636,54 +3386,90 @@ fn parked_build_is_abandonable_when_the_layer_ignores_its_token() {
     }
 }
 
-/// Locate a workspace test-plugin cdylib next to this test binary's target
-/// profile dir, building it on demand (`cargo build --lib`) if the artifact is
-/// missing — `cargo test -p ovstorage-c-source-cc-test` does not build the
-/// workspace's plugin cdylibs. Returns `None` (a skip) when still absent and
-/// `require` is false; panics when `require` is set.
-///
-/// Naming follows each target's cdylib convention: `lib*.so` / `lib*.dylib` on
-/// Unix, bare `*.dll` on Windows (MSVC does not prefix `lib`).
-fn locate_test_plugin_so(package: &str, stem: &str, require: bool) -> Option<std::path::PathBuf> {
-    let filename = if cfg!(target_os = "macos") {
-        format!("lib{stem}.dylib")
-    } else if cfg!(windows) {
-        format!("{stem}.dll")
+/// Exercise ABI-owned Bytes and host-owned Stream gathers in an instrumented
+/// process, with leak detection demonstrated on the current host.
+#[test]
+#[cfg(unix)]
+fn bytes_ownership_is_clean_under_asan() {
+    let status = env!("OVSTORAGE_C_SOURCE_BYTES_OWNERSHIP_STATUS");
+    let require_sanitizers = require_env("OVSTORAGE_REQUIRE_SANITIZERS");
+    match status {
+        "built" => {}
+        "skipped" => {
+            let notice = "skipping: the bytes ownership contract needs a native build";
+            assert!(!require_sanitizers, "{notice}");
+            eprintln!("{notice}");
+            return;
+        }
+        other => panic!("the bytes ownership contract did not build: {other}"),
+    }
+    let (Some(binary), Some(asan)) = (
+        option_env!("OVSTORAGE_C_SOURCE_BYTES_OWNERSHIP_BIN"),
+        option_env!("OVSTORAGE_C_SOURCE_BYTES_OWNERSHIP_ASAN"),
+    ) else {
+        panic!("a built bytes ownership contract must report its path and sanitizer status");
+    };
+    assert!(
+        asan == "1" || asan == "0",
+        "unknown bytes ownership AddressSanitizer status: {asan}"
+    );
+    let leak_detection = asan == "1" && leak_detection_works();
+    let sanitizer = if asan != "1" {
+        let notice = "running the bytes ownership contract WITHOUT AddressSanitizer: \
+                      this toolchain cannot link or run an -fsanitize=address binary; \
+                      allocator errors and leaks are not checked";
+        assert!(!require_sanitizers, "{notice}");
+        eprintln!("{notice}");
+        "address-sanitizer-unavailable"
+    } else if !leak_detection {
+        let notice = "running the bytes ownership contract WITHOUT proven leak detection: \
+                      the LeakSanitizer self-check did not report its deliberate leaks";
+        assert!(!require_sanitizers, "{notice}");
+        eprintln!("{notice}");
+        "leak-detection-unproven"
     } else {
-        format!("lib{stem}.so")
+        "leak-checked"
     };
-    let Some(profile_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.to_path_buf()))
-    else {
-        assert!(!require, "cannot resolve the target profile dir");
-        eprintln!("skipping: cannot resolve the target profile dir");
-        return None;
+    eprintln!("running {binary} (sanitizer: {sanitizer})");
+
+    // Explicit leak detection is fatal on platforms without LSan support.
+    let asan_options = if leak_detection {
+        "detect_leaks=1:abort_on_error=1:halt_on_error=1:exitcode=1"
+    } else {
+        "abort_on_error=1:halt_on_error=1:exitcode=1"
     };
-    let path = profile_dir.join(&filename);
-    if path.exists() {
-        return Some(path);
-    }
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut cmd = std::process::Command::new(&cargo);
-    cmd.args(["build", "--lib", "--quiet", "--package", package]);
-    if !cfg!(debug_assertions) {
-        cmd.arg("--release");
-    }
-    match cmd.status() {
-        Ok(status) if status.success() && path.exists() => Some(path),
-        other => {
-            assert!(
-                !require,
-                "test plugin `{package}` unavailable at {} (cargo build result: {other:?}) but \
-                 OVSTORAGE_REQUIRE_TEST_PLUGINS is set",
-                path.display(),
-            );
-            eprintln!(
-                "skipping: test plugin `{package}` not built at {} (cargo build result: {other:?})",
-                path.display()
-            );
-            None
+    let mut child = std::process::Command::new(binary)
+        .env("ASAN_OPTIONS", asan_options)
+        // LSan reads this after ASAN_OPTIONS; inherited options must not
+        // disable the leak check.
+        .env("LSAN_OPTIONS", "")
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to launch {binary}: {error}"));
+
+    let timeout = std::time::Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                assert!(
+                    status.success(),
+                    "the bytes ownership contract failed: {status} \
+                     (a wrong outcome, allocator error, or leak)"
+                );
+                return;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "the bytes ownership contract hung for {}s",
+                        timeout.as_secs()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => panic!("failed to poll the bytes ownership contract: {error}"),
         }
     }
 }
@@ -2699,4 +3485,597 @@ fn inspect_plugin_returns_descriptors_and_pins_mapping() {
     // remains pinned for process lifetime; no unload assertion is attempted.
     let status = unsafe { ovstorage_c_source_inspect_contract(fixture.as_ptr()) };
     assert_eq!(status, 0, "plugin inspection did not return its descriptor");
+}
+
+#[test]
+#[cfg(ovstorage_cpp20)]
+fn product_identity_crosses_c_host_and_loaded_http_plugin() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    ensure_runtime_contracts();
+    let Some(plugin) = locate_test_plugin_so(
+        "ovstorage-plugin-http-abi",
+        "ovstorage_plugin_http",
+        require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+    ) else {
+        return;
+    };
+    // Keep the independent C host free of a linked Rust plugin SDK: both
+    // implementations export ABI reclamation symbols with the same names.
+    let listener = polling_listener::PollingListener::bind_loopback().unwrap();
+    let endpoint = CString::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while let Some((mut stream, _)) = listener
+            .accept_while(|| !server_stop.load(Ordering::Acquire))
+            .expect("fixture accept")
+        {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let size = stream.read(&mut buf).unwrap();
+                assert!(size != 0 && request.len() + size <= 8192);
+                request.extend_from_slice(&buf[..size]);
+            }
+            requests.push(String::from_utf8(request).unwrap());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        }
+        requests
+    });
+    let plugin = CString::new(plugin.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: the C++ driver borrows both strings, owns the stacks and waits
+    // for every operation to complete before returning.
+    let status =
+        unsafe { ovstorage_c_source_product_identity_cpp20(plugin.as_ptr(), endpoint.as_ptr()) };
+    stop.store(true, Ordering::Release);
+    let requests = server.join().unwrap();
+    assert_eq!(status, 0);
+    assert!(requests.len() >= 10);
+    for request in requests {
+        let expected = if request.contains("/name-only/") {
+            "kit"
+        } else if request.contains("/cleared/") {
+            "fallback/1"
+        } else if request.contains("/runtime/") {
+            // The runtime connection pins `User-Agent=legacy`; the stack's
+            // token leads it rather than replacing it.
+            "kit/107.1 legacy"
+        } else {
+            "kit/107.1"
+        };
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("user-agent: {expected}\r\n")),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+#[cfg(ovstorage_cpp20)]
+fn read_caps_match_c_host_and_loaded_huggingface_plugin() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    ensure_runtime_contracts();
+    let Some(plugin) = locate_test_plugin_so(
+        "ovstorage-plugin-huggingface",
+        "ovstorage_plugin_huggingface",
+        require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+    ) else {
+        return;
+    };
+    let listener = polling_listener::PollingListener::bind_loopback().unwrap();
+    let endpoint = CString::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while let Some((mut stream, _)) = listener
+            .accept_while(|| !server_stop.load(Ordering::Acquire))
+            .expect("fixture accept")
+        {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let size = stream.read(&mut buf).unwrap();
+                assert!(size != 0 && request.len() + size <= 8192);
+                request.extend_from_slice(&buf[..size]);
+            }
+            requests.push(String::from_utf8(request).unwrap());
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+        }
+        requests
+    });
+    let plugin = CString::new(plugin.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: the driver borrows both strings, owns the stack, and waits for
+    // all reads before returning. The plugin uses only the loopback endpoint.
+    let status =
+        unsafe { ovstorage_c_source_plugin_read_caps_cpp20(plugin.as_ptr(), endpoint.as_ptr()) };
+    stop.store(true, Ordering::Release);
+    let requests = server.join().unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(requests.len(), 4);
+    for request in requests {
+        assert!(
+            request.starts_with("GET /acme/demo/resolve/main/data.bin HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+}
+
+/// The shipped version macros stay in lock-step with the workspace release and
+/// the plugin ABI header.
+///
+/// `ovstorage.h`'s `OVSTORAGE_VERSION_*` macros must spell the crate
+/// `CARGO_PKG_VERSION` (the workspace version the release stamps), and the
+/// value `ovstorage_get_plugin_abi_version()` answers must equal
+/// `ovstorage_plugin.h`'s `OVSTORAGE_PLUGIN_ABI_VERSION`. A release that
+/// restamps Cargo but not `ovstorage.h`, or edits the ABI accessor away from
+/// the generated plugin header, fails here.
+#[test]
+fn header_version_macros_match_the_workspace_and_plugin_abi() {
+    let include_dir = PathBuf::from(env!("OVSTORAGE_C_SOURCE_INCLUDE_DIR"));
+    let header = std::fs::read_to_string(include_dir.join("ovstorage.h"))
+        .expect("read the shipped ovstorage.h");
+    let plugin_header = std::fs::read_to_string(include_dir.join("ovstorage_plugin.h"))
+        .expect("read the shipped ovstorage_plugin.h");
+
+    let macro_u32 = |text: &str, name: &str| -> u32 {
+        let needle = format!("#define {name} ");
+        let line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with(&needle))
+            .unwrap_or_else(|| panic!("{name} is not defined in the header"));
+        line[line.find(&needle).unwrap() + needle.len()..]
+            .split_whitespace()
+            .next()
+            .and_then(|token| token.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("{name} is not a plain integer: {line:?}"))
+    };
+
+    let header_version = format!(
+        "{}.{}.{}",
+        macro_u32(&header, "OVSTORAGE_VERSION_MAJOR"),
+        macro_u32(&header, "OVSTORAGE_VERSION_MINOR"),
+        macro_u32(&header, "OVSTORAGE_VERSION_PATCH"),
+    );
+    assert_eq!(
+        header_version,
+        env!("CARGO_PKG_VERSION"),
+        "ovstorage.h's OVSTORAGE_VERSION_* macros ({header_version}) no longer match the \
+         workspace release ({}); restamp ovstorage.h when Cargo is bumped",
+        env!("CARGO_PKG_VERSION"),
+    );
+
+    // SAFETY: the shipped version API reads a static string / constant and
+    // takes no arguments.
+    let runtime_version = unsafe { std::ffi::CStr::from_ptr(ovstorage_get_version()) }
+        .to_str()
+        .expect("ovstorage_get_version() is UTF-8");
+    assert_eq!(
+        runtime_version, header_version,
+        "ovstorage_get_version() disagrees with the OVSTORAGE_VERSION_* macros it is built from"
+    );
+
+    let header_abi = macro_u32(&plugin_header, "OVSTORAGE_PLUGIN_ABI_VERSION");
+    // SAFETY: no arguments; returns a constant.
+    let runtime_abi = unsafe { ovstorage_get_plugin_abi_version() };
+    assert_eq!(
+        runtime_abi, header_abi,
+        "ovstorage_get_plugin_abi_version() ({runtime_abi}) no longer equals \
+         ovstorage_plugin.h's OVSTORAGE_PLUGIN_ABI_VERSION ({header_abi})"
+    );
+}
+
+/// Two separately compiled copies of the C runtime in one process share a Stack
+/// only through the exported-handle ABI, and keep every other symbol private.
+///
+/// The driver (built by `build.rs`) links two `-fvisibility=hidden` shared
+/// libraries built from the same `src/` set: copy A builds a file Stack and
+/// exports it, copy B imports and drives it, each reports the same version and
+/// ABI from its own image, and a foreign-ABI handle is refused and consumed
+/// exactly once. Run under AddressSanitizer where the toolchain supports it, so
+/// a double-drop or leak in the shared root proxy fails instead of passing. The
+/// test also checks with `nm` that neither library exports an `ovstorage_*` or
+/// `ovc_*` symbol.
+#[test]
+#[cfg(unix)]
+fn two_copy_embedding_shares_a_stack_across_distinct_images() {
+    let status = match option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_STATUS") {
+        Some(status) => status,
+        None => panic!("build.rs must report a two-copy embedding status"),
+    };
+    let require_sanitizers = require_env("OVSTORAGE_REQUIRE_SANITIZERS");
+    match status {
+        "built" => {}
+        "skipped" => {
+            let notice = "skipping: the two-copy embedding regression needs a native Linux build";
+            assert!(!require_sanitizers, "{notice}");
+            eprintln!("{notice}");
+            return;
+        }
+        other => panic!("the two-copy embedding regression did not build: {other}"),
+    }
+    let (Some(binary), Some(lib_a), Some(lib_b), Some(asan)) = (
+        option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_BIN"),
+        option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_LIB_A"),
+        option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_LIB_B"),
+        option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_ASAN"),
+    ) else {
+        panic!("a built two-copy regression must report its paths");
+    };
+
+    // Each copy must keep its ovstorage_*/ovc_* symbols private; only the
+    // prefixed shim entries are exported. Checked with nm where it is present.
+    assert_no_private_symbols_exported(lib_a, "copy A");
+    assert_no_private_symbols_exported(lib_b, "copy B");
+
+    assert!(
+        asan == "1" || asan == "0",
+        "unknown two-copy ASan status: {asan}"
+    );
+    let leak_detection = asan == "1" && leak_detection_works();
+    let sanitizer = if asan != "1" {
+        let notice = "running the two-copy embedding regression WITHOUT AddressSanitizer: \
+                      this toolchain cannot link an -fsanitize=address binary, so a \
+                      double-drop or leak in the shared root proxy is not observed — only \
+                      a wrong cross-copy result is.";
+        assert!(!require_sanitizers, "{notice}");
+        eprintln!("{notice}");
+        "address-sanitizer-unavailable"
+    } else if !leak_detection {
+        let notice = "running the two-copy embedding regression WITHOUT leak detection: \
+                      AddressSanitizer links here but its LeakSanitizer self-check reported \
+                      nothing, so a leaked import is not observed.";
+        assert!(!require_sanitizers, "{notice}");
+        eprintln!("{notice}");
+        "leak-detection-unproven"
+    } else {
+        "leak-checked"
+    };
+    eprintln!("running {binary} (sanitizer: {sanitizer})");
+
+    let asan_options = if leak_detection {
+        "detect_leaks=1:abort_on_error=1:halt_on_error=1:exitcode=1"
+    } else {
+        "abort_on_error=1:halt_on_error=1:exitcode=1"
+    };
+    // Each copy initialises its own auth substrate when it builds a Stack; pin a
+    // fresh scratch root so the test never writes a developer's real one.
+    let scratch = CredentialScratch::new();
+    let output = std::process::Command::new(binary)
+        .env("ASAN_OPTIONS", asan_options)
+        .env("LSAN_OPTIONS", "")
+        .env("OVSTORAGE_AUTH_DIR", &scratch.path)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to launch {binary}: {error}"));
+    assert!(
+        output.status.success(),
+        "the two-copy embedding regression failed: {}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let required = require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS");
+    let core = locate_test_plugin_so(
+        "ovstorage-plugin-core-abi",
+        "ovstorage_plugin_core",
+        required,
+    );
+    let http = locate_test_plugin_so(
+        "ovstorage-plugin-http-abi",
+        "ovstorage_plugin_http",
+        required,
+    );
+    if let (Some(core), Some(http)) = (core, http) {
+        let watch_root = scratch.path.join("watch-topology");
+        std::fs::create_dir(&watch_root).expect("create parent-owned watch fixture");
+        let output = Command::new(binary)
+            .arg("watch")
+            .arg(core)
+            .arg(http)
+            .arg(&watch_root)
+            .env("ASAN_OPTIONS", asan_options)
+            .env("LSAN_OPTIONS", "")
+            .env("OVSTORAGE_AUTH_DIR", &scratch.path)
+            .env("OVSTORAGE_C_WATCH_SCAN_THREADS", "2")
+            .output()
+            .expect("start two-copy Kit watch topology");
+        assert!(
+            output.status.success(),
+            "two-copy watch topology failed: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_watch_fixture_retained(&watch_root);
+        std::fs::remove_dir_all(&watch_root).expect("remove watch fixture after child exit");
+    }
+}
+
+/// Windows runs the same Kit topology routine across two independent DLLs.
+#[test]
+#[cfg(windows)]
+fn two_copy_watch_topology_bounds_threads() {
+    match option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_WATCH_STATUS") {
+        Some("built") => {}
+        Some("skipped") => {
+            eprintln!("skipping two-copy watch topology: cross build");
+            return;
+        }
+        other => panic!("two-copy watch topology was not built: {other:?}"),
+    }
+    let required = require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS");
+    let core = locate_test_plugin_so(
+        "ovstorage-plugin-core-abi",
+        "ovstorage_plugin_core",
+        required,
+    );
+    let http = locate_test_plugin_so(
+        "ovstorage-plugin-http-abi",
+        "ovstorage_plugin_http",
+        required,
+    );
+    let (Some(core), Some(http)) = (core, http) else {
+        return;
+    };
+    let binary = option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_WATCH_BIN")
+        .expect("built two-copy watch driver path");
+    let scratch = CredentialScratch::new();
+    let watch_root = scratch.path.join("watch-topology");
+    std::fs::create_dir(&watch_root).expect("create parent-owned watch fixture");
+    let output = Command::new(binary)
+        .arg("watch")
+        .arg(core)
+        .arg(http)
+        .arg(&watch_root)
+        .env("OVSTORAGE_AUTH_DIR", &scratch.path)
+        .env("OVSTORAGE_C_WATCH_SCAN_THREADS", "2")
+        .output()
+        .expect("start Windows two-copy watch topology");
+    assert!(
+        output.status.success(),
+        "two-copy watch topology failed: {}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_watch_fixture_retained(&watch_root);
+    std::fs::remove_dir_all(&watch_root).expect("remove watch fixture after child exit");
+}
+
+// A terminal callback does not fence every nested plugin's scanner. The parent
+// keeps watched paths intact until the child exits, including its teardown.
+fn assert_watch_fixture_retained(root: &Path) {
+    for index in 0..20 {
+        let path = root.join(format!("d{index}/created"));
+        assert_eq!(
+            std::fs::read(&path).unwrap_or_else(|error| {
+                panic!(
+                    "watch fixture {} must survive child exit: {error}",
+                    path.display()
+                )
+            }),
+            b"created",
+            "watch fixture contents must survive child exit"
+        );
+    }
+}
+
+/// Assert, with `nm`, that `library` exports no `ovstorage_*` / `ovc_*` symbol.
+///
+/// A missing or unusable `nm` leaves the structural guarantee to the build
+/// flags (`-fvisibility=hidden` plus the shim's default-visibility attributes)
+/// and is reported rather than failed, so the test stays runnable on a host
+/// without binutils. Under `OVSTORAGE_REQUIRE_SANITIZERS` it fails instead, as
+/// the other skip paths of this harness do.
+#[cfg(unix)]
+fn assert_no_private_symbols_exported(library: &str, label: &str) {
+    let output = match std::process::Command::new("nm")
+        .args(["-D", "--defined-only", library])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        other => {
+            let notice =
+                format!("skipping the {label} exported-symbol check: nm unavailable ({other:?})");
+            assert!(!require_env("OVSTORAGE_REQUIRE_SANITIZERS"), "{notice}");
+            eprintln!("{notice}");
+            return;
+        }
+    };
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let leaked: Vec<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|symbol| symbol.starts_with("ovstorage_") || symbol.starts_with("ovc_"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "{label} exports private symbols that must stay hidden: {leaked:?}"
+    );
+}
+
+/// The second leg: copy A loads and owns the http plugin image and builds an
+/// http Stack over a loopback origin. Copy B's attempt to load that image is
+/// refused, so it loads no plugin of its own and reads A's Stack through the
+/// imported handle.
+///
+/// Skips when the http test plugin is unavailable, unless
+/// `OVSTORAGE_REQUIRE_TEST_PLUGINS` is set.
+#[test]
+#[cfg(unix)]
+fn two_copy_embedding_crosses_a_loopback_http_origin() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    match option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_STATUS") {
+        Some("built") => {}
+        Some("skipped") => {
+            let notice = "skipping: the two-copy http leg needs a native Linux build";
+            assert!(!require_env("OVSTORAGE_REQUIRE_SANITIZERS"), "{notice}");
+            eprintln!("{notice}");
+            return;
+        }
+        other => panic!("the two-copy http leg did not build: {other:?}"),
+    }
+    let Some(binary) = option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_BIN") else {
+        panic!("a built two-copy regression must report its binary");
+    };
+    let Some(plugin) = locate_test_plugin_so(
+        "ovstorage-plugin-http-abi",
+        "ovstorage_plugin_http",
+        require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+    ) else {
+        return;
+    };
+
+    // The origin's object body. HEAD (stat) gets the same Content-Length with
+    // no body; GET (read) gets the body itself.
+    const PAYLOAD: &str = "loopback origin payload\n";
+    let listener = polling_listener::PollingListener::bind_loopback().unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut methods = Vec::new();
+        while let Some((mut stream, _)) = listener
+            .accept_while(|| !server_stop.load(Ordering::Acquire))
+            .expect("fixture accept")
+        {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let size = stream.read(&mut buf).unwrap();
+                assert!(size != 0 && request.len() + size <= 8192);
+                request.extend_from_slice(&buf[..size]);
+            }
+            let method = request
+                .split(|byte| *byte == b' ')
+                .next()
+                .map(|token| String::from_utf8_lossy(token).into_owned())
+                .unwrap_or_default();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                PAYLOAD.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            if method == "GET" {
+                stream.write_all(PAYLOAD.as_bytes()).unwrap();
+            }
+            methods.push(method);
+        }
+        methods
+    });
+
+    let scratch = CredentialScratch::new();
+    let asan = option_env!("OVSTORAGE_C_SOURCE_TWO_COPY_ASAN") == Some("1");
+    let leak_detection = asan && leak_detection_works();
+    let asan_options = if leak_detection {
+        "detect_leaks=1:abort_on_error=1:halt_on_error=1:exitcode=1"
+    } else {
+        "abort_on_error=1:halt_on_error=1:exitcode=1"
+    };
+    let output = std::process::Command::new(binary)
+        .arg("http")
+        .arg(plugin.to_string_lossy().as_ref())
+        .arg(&endpoint)
+        .arg(PAYLOAD)
+        .env("ASAN_OPTIONS", asan_options)
+        .env("LSAN_OPTIONS", "")
+        .env("OVSTORAGE_AUTH_DIR", &scratch.path)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to launch {binary}: {error}"));
+    stop.store(true, Ordering::Release);
+    let methods = server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "the two-copy http leg failed: {}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        methods.iter().any(|method| method == "HEAD"),
+        "copy B's stat through the imported handle never reached the loopback origin"
+    );
+    assert!(
+        methods.iter().any(|method| method == "GET"),
+        "copy B's read through the imported handle never reached the loopback origin"
+    );
+}
+
+/// The C host's file read-only rule (`file_readonly_rule.h`) matches the Rust
+/// host's case table (`effective_permissions_for_readonly_entries_per_platform`
+/// in ovstorage's `file/mod.rs`) on every platform: a read-only flag denies
+/// writes and advertises `READ` only, except on a Windows directory, which
+/// advertises everything but `DELETE`; a clear flag advertises the full set.
+#[test]
+fn file_backend_readonly_rule_matches_the_rust_host_on_every_platform() {
+    use ovstorage_layer::EffectivePermissions;
+
+    let all = EffectivePermissions::all();
+    let read = EffectivePermissions::READ;
+    let windows_dir = EffectivePermissions::READ
+        | EffectivePermissions::WRITE
+        | EffectivePermissions::UPDATE_METADATA;
+    for windows in [false, true] {
+        for is_directory in [false, true] {
+            for readonly in [false, true] {
+                let expected_denies = readonly && !(windows && is_directory);
+                let expected = if !readonly {
+                    all
+                } else if expected_denies {
+                    read
+                } else {
+                    windows_dir
+                };
+                let mut denies: c_int = -1;
+                // SAFETY: a pure function of its arguments; `denies` is a
+                // valid, writable c_int for the call.
+                let bits = unsafe {
+                    ovstorage_c_source_readonly_rule(
+                        c_int::from(is_directory),
+                        c_int::from(readonly),
+                        c_int::from(windows),
+                        &mut denies,
+                    )
+                };
+                let case =
+                    format!("windows={windows} is_directory={is_directory} readonly={readonly}");
+                assert_eq!(
+                    denies,
+                    c_int::from(expected_denies),
+                    "denies writes, {case}"
+                );
+                assert_eq!(bits, expected.bits(), "effective permissions, {case}");
+            }
+        }
+    }
 }

@@ -8,8 +8,10 @@ otherwise. Component-specific terms remain in force:
 - ovstorage-usd-resolver/LICENSE governs the resolver subtree.
 - ovstorage/skills/ uses CC BY 4.0; preserve ovstorage/skills/LICENSE.txt
   and ovstorage/skills/NOTICE.txt.
-- ovstorage/ovstorage-services/ contains separately licensed service material;
-  consult its preserved license files and ovstorage/THIRD_PARTY_NOTICES.md.
+- The Storage Service contracts under
+  ovstorage/ovstorage-services-client/ovstorage-services-protos/proto/ are
+  separately licensed NVIDIA proprietary material; consult the license files
+  preserved beside them and ovstorage/THIRD_PARTY_NOTICES.md.
 - Shared skills under skills/ follow this Apache-2.0 default unless their own
   license files and metadata explicitly state otherwise.
 

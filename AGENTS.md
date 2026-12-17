@@ -17,7 +17,7 @@ build instructions and report unsupported prerequisites explicitly.
 
 The storage library publishes packages; the resolver publishes no wheels for
 this release. Keep current Kit 25.11 monolithic build restrictions explicit.
-`ovstorage/ovstorage-services/` contains vendored API contracts and reference
-material, not production services or their deployment assets. Read the
+`ovstorage/ovstorage-services-client/` is a client plugin for the Storage
+Service, not the service or its deployment assets. Read the
 [component boundaries](docs/getting-started.md#component-boundaries) before
 routing service or broker work.

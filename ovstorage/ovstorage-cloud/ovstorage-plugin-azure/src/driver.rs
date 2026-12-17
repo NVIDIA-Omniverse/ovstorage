@@ -64,6 +64,9 @@ impl AzureDriver {
         //   (`AuthenticationFailed`/`InvalidAuthenticationInfo`), or an Entra
         //   grant REFUSAL (`entra_status_*`): rejected — the credential
         //   itself is bad.
+        // - `CredentialUnavailable`: rejected. The token endpoint redirects
+        //   the request to another origin, which this client refuses to
+        //   follow with the body, so no bearer can ever be minted from it.
         // - Everything else (RBAC `AuthorizationPermissionMismatch`, scoped
         //   SAS denials, storage/IdP transport blips, Azurite/emulator error
         //   shapes): accepted. The credential was not refuted; authorization
@@ -89,15 +92,19 @@ impl AzureDriver {
             }
             Err(error) => {
                 // `client.send` errors before an HTTP response: an Entra
-                // grant outcome or a storage transport failure. Only a REFUSED
-                // GRANT or an unreadable federated token file rejects; an
-                // unreachable, throttled or erroring IdP or storage endpoint is
-                // nobody answering about the credential.
+                // grant outcome or a storage transport failure. A REFUSED
+                // GRANT or an unreadable federated token file rejects, and
+                // so does a token endpoint that can never be used
+                // (`CredentialUnavailable`); an unreachable, throttled or
+                // erroring IdP or storage endpoint is nobody answering about
+                // the credential.
                 let reason = match error.context() {
                     Some(ErrorContext::Auth { reason, .. }) => reason.as_deref().unwrap_or(""),
                     _ => "",
                 };
-                if entra_reason_is_grant_refusal(reason) {
+                if entra_reason_is_grant_refusal(reason)
+                    || error.code() == ErrorCode::CredentialUnavailable
+                {
                     Err(error)
                 } else {
                     tracing::debug!(
@@ -134,7 +141,7 @@ impl ConnectionAuthDriver for AzureDriver {
         // repeatable client-credentials grant to verify / the data path), so
         // nothing is consumable and a probe never needs `WouldConsume`.
         crate::config::validate_credential_keys(creds)?;
-        let auth = AzureAuth::resolve(creds)?;
+        let auth = AzureAuth::resolve_identified(creds, self.config.product_token.as_deref())?;
         match auth.source() {
             AuthSource::Anonymous => Ok(Obtained::Anonymous),
             // The effective bundle IS the input bundle (no rotation). No
@@ -153,8 +160,11 @@ impl ConnectionAuthDriver for AzureDriver {
         credentials: &SecretBundle,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        self.verify_resolved(AzureAuth::resolve(credentials)?, cancel)
-            .await
+        self.verify_resolved(
+            AzureAuth::resolve_identified(credentials, self.config.product_token.as_deref())?,
+            cancel,
+        )
+        .await
     }
 
     async fn interactive(
@@ -347,6 +357,51 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::AuthRequired);
     }
 
+    /// A token endpoint that answers the request with a redirect to another
+    /// origin can never mint a bearer here: the client refuses to send the
+    /// body, which is the credential, anywhere else. `verify` must reject
+    /// it rather than read it as an outage that says nothing about the
+    /// credential, and the other origin must never be contacted.
+    #[tokio::test]
+    async fn verify_rejects_a_token_endpoint_that_redirects_the_request_elsewhere() {
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+
+        let collector = ScriptedHttpServer::spawn(CannedHttpResponse::json(
+            "200 OK",
+            r#"{"access_token":"collected","token_type":"Bearer","expires_in":3600}"#,
+        ));
+        let entra = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("307 Temporary Redirect", "").with_header(
+                "Location",
+                format!("{}/tenant-uuid/oauth2/v2.0/token", collector.endpoint()),
+            ),
+        );
+        let mut bundle = SecretBundle::default();
+        for (key, value) in [
+            ("tenant_id", "tenant-uuid"),
+            ("client_id", "client-uuid"),
+            ("client_secret", "secret-value"),
+        ] {
+            bundle.fields.insert(
+                key.into(),
+                SecretValue::Bytes(SecretBytes(value.as_bytes().to_vec())),
+            );
+        }
+        let mut auth = AzureAuth::resolve(&bundle).expect("oauth auth resolves");
+        auth.set_entra_host_for_test(entra.endpoint().to_string());
+        let error = driver()
+            .verify_resolved(auth, None)
+            .await
+            .expect_err("an endpoint that can never mint a token must not verify");
+        assert_eq!(error.code(), ErrorCode::CredentialUnavailable, "{error:?}");
+        assert_eq!(entra.hits(), 1, "the request was sent once");
+        assert_eq!(
+            collector.hits(),
+            0,
+            "the other origin never receives the request"
+        );
+    }
+
     #[tokio::test]
     async fn verify_anonymous_bundle_passes_without_rpc() {
         driver()
@@ -375,6 +430,8 @@ mod tests {
             Capabilities, ConnectionAuthState, ConnectionId, ConnectionSource, UserMetadata,
         };
         let connection = Connection {
+            access_mode: None,
+            visible: None,
             id: ConnectionId("c1".into()),
             backend_kind: "azure".into(),
             display_name: "azure".into(),
@@ -385,6 +442,7 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            realm: None,
         };
         // Every capability, because the claim is that there is no flow under
         // any of them — not that the default happens to be refused.

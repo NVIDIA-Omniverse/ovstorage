@@ -120,7 +120,7 @@ def test_an_attach_in_prose_is_ignored(tree):
 
 def test_a_test_module_is_not_scanned(tree):
     """The crate's Rust tests drive the bridge from threads that already hold
-    the GIL, and cannot run in CI at all, so gating them is noise."""
+    the GIL, so gating them is noise."""
     (tree / "p2r_adapter.rs").write_text(
         "fn dispatch() {}\n"
         "\n"

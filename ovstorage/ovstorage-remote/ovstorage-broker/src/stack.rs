@@ -19,7 +19,7 @@
 //!
 //! The canonical broker graph (shipped `ovstorage-broker.toml`, and
 //! [`broker_stack_config`]'s programmatic twin) is `upstream_credential →
-//! watch_limit → alias → copy_rename_fallback → [byte_cache] →
+//! watch_limit → hide → alias → copy_rename_fallback → [byte_cache] →
 //! [metadata_cache] → redirect_follower → retry → router →
 //! [attribution_<kind> →] backend-per-kind`. The attribution overlay sits
 //! per-branch below the router, on the branches whose backend can carry the
@@ -34,8 +34,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ovstorage::{
-    AddressVisibility, ConnectionConfig, LayerConfig, LayerTable, LoadedLayerFactory, Stack,
-    StackConfig, StorageBackendKindDescriptor, Url,
+    ConnectionConfig, LayerConfig, LayerTable, LoadedLayerFactory, Stack, StackConfig,
+    StorageBackendKindDescriptor, Url,
 };
 use ovstorage_authz::{
     AttributionStrategy, UserMetadataKinds, attributed_router_layers, prepare_listener_inner_stack,
@@ -296,8 +296,15 @@ impl BrokerStackBuilder {
     }
 
     /// Supply an operator listener-auth value for resolution after plugins are
-    /// loaded. Trusted-proxy settings are host-owned built-in authn machinery;
+    /// loaded. `trusted_proxy` and `trusted_peers` are host-owned settings;
     /// plugin auth factories receive only their operator config, verbatim.
+    /// A non-empty `trusted_peers` restricts the built-in auth layer's TCP
+    /// callers to those networks in every authn mode; an empty list leaves them
+    /// unrestricted. The gRPC listener enforces the same list ahead of plugin
+    /// auth. The built-in `trusted_unsigned_jwt` and `trusted_forwarded_headers`
+    /// modes honour an identity the caller states about itself, so
+    /// [`BrokerStackBuilder::build`] refuses them unless `trusted_proxy` is
+    /// true, whatever `trusted_peers` holds.
     pub fn listener_auth(
         mut self,
         raw: Option<toml::Value>,
@@ -376,7 +383,11 @@ impl BrokerStackBuilder {
         let auth_plan = self.auth;
         let auth_host_config = self.auth_host_config;
         let require_configured_stack = self.require_configured_stack;
-        let stack_config = self.stack_config;
+        // Refuse a bad `[ovstorage.content_cache]` before any plugin loads.
+        // Idempotent, so the daemon path's already-stamped config passes
+        // through unchanged; `build_stack` stamps once more and derives the
+        // connection defaults from the same table.
+        let stack_config = ovstorage::host::stamp_content_cache(self.stack_config)?;
         let watch_budget = self.watch_budget;
         let plugin_dir = match self.plugin_dir {
             Some(dir) => Some(dir),
@@ -413,10 +424,8 @@ impl BrokerStackBuilder {
             Some(resolved) => resolved,
             None => auth_plan.resolve(&factories)?,
         };
-        if let Some(host_config) = &auth_host_config
-            && host_config.trusted_proxy
-        {
-            if host_config.trusted_peers.is_empty() {
+        if let Some(host_config) = &auth_host_config {
+            if host_config.trusted_proxy && host_config.trusted_peers.is_empty() {
                 return Err(ovstorage::Error::new(
                     ovstorage::ErrorCode::InvalidArgument,
                     "trusted_proxy = true requires a non-empty trusted_peers list",
@@ -427,6 +436,16 @@ impl BrokerStackBuilder {
         if resolved_auth.is_builtin()
             && let Some(host_config) = &auth_host_config
         {
+            // `build` does not run the daemon's startup validator, so the rule
+            // that a trusted authn mode needs a proxy claim is applied here as
+            // well. The peer list injected below is an access list in every
+            // mode; on its own it must not let a listener that claims no proxy
+            // honour an identity its callers state about themselves.
+            crate::require_trusted_proxy_for_authn_mode(
+                &format!("listener {}", host_config.listener_name),
+                ovstorage_authz_layer::configured_authn_mode(resolved_auth.config())?,
+                host_config.trusted_proxy,
+            )?;
             // Listener identity and the built-in layer's internal CIDR key are
             // injected only for built-in auth. Plugin kinds receive their
             // operator-owned config without host-added keys; the gRPC listener
@@ -435,9 +454,8 @@ impl BrokerStackBuilder {
                 resolved_auth.config_mut(),
                 &host_config.listener_name,
             );
-            ovstorage_authz_layer::configure_trusted_proxy(
+            ovstorage_authz_layer::configure_trusted_peers(
                 resolved_auth.config_mut(),
-                host_config.trusted_proxy,
                 &host_config.trusted_peers,
             )?;
         }
@@ -629,48 +647,49 @@ pub(crate) struct BrokerGraphOptions {
     pub follow_cap: Option<u64>,
 }
 
-/// Add host-generated alias and visibility rules to the declared `alias`
-/// layer's plugin configuration.
+/// Add host-generated alias rules to the declared `alias` layer's plugin
+/// configuration. Visibility belongs to `hide`; refusal belongs to policy.
 pub(crate) fn with_alias_rules(
     mut config: StackConfig,
     aliases: Vec<(Url, Url)>,
-    visibility: Vec<(Url, AddressVisibility)>,
+    hidden: Vec<Url>,
 ) -> ovstorage::Result<StackConfig> {
-    if aliases.is_empty() && visibility.is_empty() {
+    if aliases.is_empty() && hidden.is_empty() {
         return Ok(config);
     }
-    let mut alias_layers = config
-        .layers
-        .iter()
-        .filter(|(name, table)| {
-            table.kind.as_deref().unwrap_or(name.as_str()) == ovstorage_plugin_core::ALIAS_KIND
-        })
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
-    alias_layers.sort();
-    let alias_name = match alias_layers.as_slice() {
-        [] => {
-            return Err(ovstorage::Error::new(
-                ovstorage::ErrorCode::NotConfigured,
-                "host-generated alias rules require an `alias`-kind layer",
-            ));
-        }
-        [name] => name,
-        names => {
-            return Err(ovstorage::Error::new(
-                ovstorage::ErrorCode::InvalidArgument,
-                format!(
-                    "host-generated alias rules require exactly one `alias`-kind layer; found {}",
-                    names.join(", ")
-                ),
-            ));
-        }
-    };
-    let alias = config
-        .layers
-        .get_mut(alias_name)
-        .expect("alias layer name came from this map");
     if !aliases.is_empty() {
+        let mut alias_layers = config
+            .layers
+            .iter()
+            .filter(|(name, table)| {
+                table.kind.as_deref().unwrap_or(name.as_str()) == ovstorage_plugin_core::ALIAS_KIND
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        alias_layers.sort();
+        let alias_name = match alias_layers.as_slice() {
+            [] => {
+                return Err(ovstorage::Error::new(
+                    ovstorage::ErrorCode::NotConfigured,
+                    "host-generated alias rules require an `alias`-kind layer",
+                ));
+            }
+            [name] => name,
+            names => {
+                return Err(ovstorage::Error::new(
+                    ovstorage::ErrorCode::InvalidArgument,
+                    format!(
+                        "host-generated alias rules require exactly one `alias`-kind layer; \
+                         found {}",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        };
+        let alias = config
+            .layers
+            .get_mut(alias_name)
+            .expect("alias layer name came from this map");
         if alias.config.contains_key("aliases") {
             return Err(ovstorage::Error::new(
                 ovstorage::ErrorCode::InvalidArgument,
@@ -695,31 +714,56 @@ pub(crate) fn with_alias_rules(
             ),
         );
     }
-    if !visibility.is_empty() {
-        if alias.config.contains_key("visibility") {
+    if !hidden.is_empty() {
+        let mut hide_layers = config
+            .layers
+            .iter()
+            .filter(|(name, table)| {
+                table.kind.as_deref().unwrap_or(name.as_str()) == ovstorage_plugin_core::HIDE_KIND
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        hide_layers.sort();
+        let hide_name = match hide_layers.as_slice() {
+            [] => {
+                return Err(ovstorage::Error::new(
+                    ovstorage::ErrorCode::NotConfigured,
+                    "host-generated presentation rules require a `hide`-kind layer",
+                ));
+            }
+            [name] => name,
+            names => {
+                return Err(ovstorage::Error::new(
+                    ovstorage::ErrorCode::InvalidArgument,
+                    format!(
+                        "host-generated presentation rules require exactly one `hide`-kind layer; found {}",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        };
+        let hide = config
+            .layers
+            .get_mut(hide_name)
+            .expect("hide layer name came from this map");
+        if hide.config.contains_key("rules") {
             return Err(ovstorage::Error::new(
                 ovstorage::ErrorCode::InvalidArgument,
                 format!(
-                    "host-generated visibility rules conflict with operator-declared \
-                     `visibility` in layer `{alias_name}`"
+                    "host-generated presentation rules conflict with operator-declared `rules` in layer `{hide_name}`"
                 ),
             ));
         }
-        alias.config.insert(
-            "visibility".into(),
+        hide.config.insert(
+            "rules".into(),
             toml::Value::Array(
-                visibility
+                hidden
                     .into_iter()
-                    .map(|(address, visibility)| {
-                        let visibility = match visibility {
-                            AddressVisibility::Visible => "visible",
-                            AddressVisibility::Hidden => "hidden",
-                            AddressVisibility::Suppressed => "suppressed",
-                        };
-                        toml::Value::Table(toml::Table::from_iter([
-                            ("address".into(), toml::Value::String(address.to_string())),
-                            ("visibility".into(), toml::Value::String(visibility.into())),
-                        ]))
+                    .map(|address| {
+                        toml::Value::Table(toml::Table::from_iter([(
+                            "address".into(),
+                            toml::Value::String(address.to_string()),
+                        )]))
                     })
                     .collect(),
             ),
@@ -735,24 +779,24 @@ pub(crate) fn with_alias_rules(
 /// fall back to this graph — an empty `[ovstorage.layers]` is refused.)
 ///
 /// Chain (top→bottom), rooted at `upstream_credential`: `upstream_credential →
-/// watch_limit → alias → copy_rename_fallback →
+/// watch_limit → hide → alias → copy_rename_fallback →
 /// [byte_cache →] [metadata_cache →] redirect_follower → retry → router →
 /// [attribution_<kind> →] <kind>*`. The
-/// optional byte/metadata cache layers are present only when requested. Alias and
-/// visibility rules are encoded in the alias Layer's config before the Stack
-/// is built. `follow_cap` drives both the byte cache's `max_object_bytes` and
+/// optional byte/metadata cache layers are present only when requested. Alias
+/// rules are encoded in the alias Layer's config before the Stack is built.
+/// `follow_cap` drives both the byte cache's `max_object_bytes` and
 /// the follower's follow policy: a byte cache AND a cap ⇒ `follow_reads = true`
 /// with that cap; otherwise `follow_reads = false`.
 ///
-/// Attribution sits **below** the router, one instance per branch, and only on
+/// This helper emits stamp-mode attribution **below** the router, only on
 /// branches whose backend kind `declared` says can carry the reserved key
 /// ([`UserMetadataKinds::carries_attribution`]). `declared` need only be a
 /// subset of the truth: this emits a graph before any plugin is loaded, and
 /// `ensure_branch_attribution` runs afterwards with the loaded plugins' own
-/// declarations, splicing a wrapper onto a capable branch that has none and
-/// refusing a graph that puts one where it does not belong. That placement is
-/// what puts the
-/// `copy_rename_fallback` wrapper's fabricated write — issued downward, below
+/// declarations, splicing a stamp wrapper onto a capable branch that has none,
+/// placing a sanitize-only instance over every declining or unset branch, and
+/// refusing misplaced instances or modes that contradict the kind's declaration.
+/// That placement puts the `copy_rename_fallback` wrapper's fabricated write — issued downward, below
 /// that wrapper — inside attribution's path, and what keeps a stamp off the
 /// branches that would reject or discard it.
 pub(crate) fn broker_stack_config(
@@ -769,7 +813,12 @@ pub(crate) fn broker_stack_config(
 
     layers.insert(
         WATCH_LIMIT_KIND.into(),
-        ovstorage::host::wrapper_layer(WATCH_LIMIT_KIND, "alias"),
+        ovstorage::host::wrapper_layer(WATCH_LIMIT_KIND, "hide"),
+    );
+
+    layers.insert(
+        "hide".into(),
+        ovstorage::host::wrapper_layer("hide", "alias"),
     );
 
     layers.insert(
@@ -799,7 +848,7 @@ pub(crate) fn broker_stack_config(
         let mut byte_cache_layer = ovstorage::host::wrapper_layer("byte_cache", inner);
         // The broker is the sanctioned survive-backing-loss + warm-delegates
         // opt-in; the concrete `Arc<Cache>` is injected as an override factory,
-        // so no `cache_root`/`state_root` here.
+        // so no `cache_root` here.
         byte_cache_layer
             .config
             .insert("partition".into(), toml::Value::String("local".into()));
@@ -855,9 +904,12 @@ pub(crate) fn broker_stack_config(
     layers.extend(attributed_router_layers(&kinds, declared));
 
     compose_broker_owned_boundary(StackConfig {
+        product_name: None,
+        product_version: None,
         root: Some(WATCH_LIMIT_KIND.into()),
         layers,
         connections,
+        ..Default::default()
     })
     .expect("the canonical broker graph has a valid broker-owned boundary")
 }
@@ -876,8 +928,8 @@ mod tests {
     };
     use ovstorage_authz::{ATTRIBUTION_KIND, attribution_branch_name};
     use ovstorage_plugin_core::{
-        AliasWrapperFactory, CopyRenameFallbackWrapperFactory, RetryWrapperFactory,
-        RouterFactoryImpl,
+        AliasWrapperFactory, CopyRenameFallbackWrapperFactory, HideWrapperFactory,
+        RetryWrapperFactory, RouterFactoryImpl,
     };
     use ovstorage_plugin_http::RedirectFollowerWrapperFactory;
 
@@ -885,15 +937,15 @@ mod tests {
 
     #[tokio::test]
     async fn final_stack_composition_rejects_an_unregistered_oauth_read_consumer() {
-        let state_root = std::env::temp_dir().join(format!(
-            "ovstorage-unregistered-oauth-read-consumer-{}",
-            std::process::id()
-        ));
+        let state_root = crate::tests::unique_temp_dir();
         let provider = Arc::new(OAuthCredentialProvider::new(
             "upstream-idp",
             "gcs",
             ovstorage::auth::OAuthEndpoints {
-                authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                authorization_endpoint: Some(Url::parse("https://idp.example/authorize").unwrap()),
+                device_authorization_endpoint: Some(
+                    Url::parse("https://idp.example/device_authorization").unwrap(),
+                ),
                 token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                 client_id: "test".into(),
                 scope: None,
@@ -924,7 +976,6 @@ mod tests {
                 .message()
                 .contains("no registered production read-side consumer")
         );
-        let _ = std::fs::remove_dir_all(state_root);
     }
 
     #[test]
@@ -946,9 +997,12 @@ mod tests {
             },
         );
         let config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("alias".into()),
             layers,
             connections: Vec::new(),
+            ..Default::default()
         };
 
         let error = compose_broker_owned_boundary(config).unwrap_err();
@@ -993,6 +1047,7 @@ mod tests {
                 .extra_factory(LoadedLayerFactory::Wrapper(Arc::new(
                     AliasWrapperFactory::default(),
                 )))
+                .extra_factory(LoadedLayerFactory::Wrapper(Arc::new(HideWrapperFactory)))
                 .extra_factory(LoadedLayerFactory::Wrapper(Arc::new(
                     CopyRenameFallbackWrapperFactory,
                 )))
@@ -1025,7 +1080,9 @@ mod tests {
             .inner_layer()
             .expect("upstream_credential wraps watch_limit");
         assert_eq!(watch_limit.name(), WATCH_LIMIT_KIND);
-        let alias = watch_limit.inner_layer().expect("watch_limit wraps alias");
+        let hide = watch_limit.inner_layer().expect("watch_limit wraps hide");
+        assert_eq!(hide.name(), "hide");
+        let alias = hide.inner_layer().expect("hide wraps alias");
         assert_eq!(alias.name(), "alias");
 
         let mut request = Request::new(AuthenticateRequest {
@@ -1093,9 +1150,10 @@ mod tests {
         );
         assert_eq!(
             config.layers[WATCH_LIMIT_KIND].inner.as_deref(),
-            Some("alias"),
-            "watch admission wraps the operator graph's alias root"
+            Some("hide"),
+            "watch admission wraps the operator graph's presentation layer"
         );
+        assert_eq!(config.layers["hide"].inner.as_deref(), Some("alias"));
         assert!(
             !config
                 .layers
@@ -1193,6 +1251,29 @@ mod tests {
 
         assert_eq!(error.code(), ovstorage::ErrorCode::InvalidArgument);
         assert!(error.message().contains("operator-declared"));
+    }
+
+    #[test]
+    fn host_presentation_rules_are_injected_into_hide_not_alias() {
+        let mut config = StackConfig::default();
+        config.layers.insert(
+            "alias".into(),
+            ovstorage::host::wrapper_layer("alias", "file"),
+        );
+        config.layers.insert(
+            "hide".into(),
+            ovstorage::host::wrapper_layer("hide", "alias"),
+        );
+        let address = Url::parse("file:///private/").unwrap();
+
+        let config = with_alias_rules(config, Vec::new(), vec![address.clone()]).unwrap();
+
+        assert!(!config.layers["alias"].config.contains_key("visibility"));
+        let rules = config.layers["hide"].config["rules"]
+            .as_array()
+            .expect("hide rules array");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["address"].as_str(), Some(address.as_str()));
     }
 
     const TEST_AUTH_KIND: &str = "host-wiring-test-auth";
@@ -1326,6 +1407,117 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
         assert!(error.message().contains("not-a-cidr"));
     }
+
+    /// A built-in `auth` table selecting `authn_mode`, as an embedder passes it
+    /// to [`BrokerStackBuilder::listener_auth`].
+    fn builtin_auth_with_mode(mode: &str) -> toml::Value {
+        toml::Value::Table(toml::Table::from_iter([
+            (
+                "kind".to_string(),
+                toml::Value::String(ovstorage_authz_layer::BUILTIN_AUTH_KIND.to_string()),
+            ),
+            (
+                "config".to_string(),
+                toml::Value::Table(toml::Table::from_iter([(
+                    "authn_mode".to_string(),
+                    toml::Value::String(mode.to_string()),
+                )])),
+            ),
+        ]))
+    }
+
+    /// Build a listener the way an embedder does, straight through the public
+    /// builder and so without the daemon's startup validator in front of it.
+    async fn build_listener_auth(
+        raw: toml::Value,
+        trusted_proxy: bool,
+        trusted_peers: &[&str],
+    ) -> ovstorage::Result<BrokerStack> {
+        crate::test_utils::ensure_test_plugin_env();
+        let plugin_dir = tempfile::tempdir().unwrap();
+        unsafe {
+            BrokerStackBuilder::new()
+                .plugin_dir(plugin_dir.path().to_path_buf())
+                .listener_auth(
+                    Some(raw),
+                    "test-listener",
+                    trusted_proxy,
+                    trusted_peers.iter().map(|peer| peer.to_string()).collect(),
+                )
+                .build()
+                .await
+        }
+    }
+
+    /// The trusted authn modes honour an identity the caller states about
+    /// itself. A peer list is an access list and does not stand in for the
+    /// proxy claim, so the builder refuses them without `trusted_proxy`, with
+    /// or without a list: the daemon's startup validator is not on this path.
+    #[tokio::test]
+    async fn direct_builder_refuses_trusted_authn_modes_without_a_proxy_claim() {
+        for mode in ["trusted_unsigned_jwt", "trusted_forwarded_headers"] {
+            for peers in [&["10.0.0.0/8"][..], &[][..]] {
+                let error = build_listener_auth(builtin_auth_with_mode(mode), false, peers)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{mode} with peers {peers:?} must not build"));
+                assert_eq!(error.code(), ErrorCode::InvalidArgument, "{mode}");
+                assert!(
+                    error.message().contains(&format!(
+                        "authn_mode = \"{mode}\" requires trusted_proxy = true"
+                    )),
+                    "{mode} with peers {peers:?}: {}",
+                    error.message()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_builder_admits_trusted_authn_modes_with_a_proxy_claim() {
+        for mode in ["trusted_unsigned_jwt", "trusted_forwarded_headers"] {
+            build_listener_auth(builtin_auth_with_mode(mode), true, &["10.0.0.0/8"])
+                .await
+                .unwrap_or_else(|error| panic!("{mode} with a proxy claim: {error}"));
+        }
+    }
+
+    /// The refusal above must not cost the access list its reach: a listener
+    /// that claims no proxy still restricts its TCP peers to `trusted_peers`.
+    #[tokio::test]
+    async fn direct_builder_trusted_peers_restrict_a_listener_that_claims_no_proxy() {
+        let anonymous = toml::Value::String(ovstorage_authz_layer::ANONYMOUS_AUTH_KIND.to_string());
+        let composed = build_listener_auth(anonymous, false, &["10.0.0.0/8"])
+            .await
+            .unwrap_or_else(|error| panic!("an anonymous listener with peers: {error}"));
+        let broker = crate::Broker::from_composed(composed);
+        let from = |peer_addr: &str| crate::RequestContext {
+            credential: Some(ovstorage_authz_context::AuthCredential::new(
+                None,
+                ovstorage_authz_context::Transport::Tcp {
+                    peer_addr: peer_addr.to_string(),
+                    tls_client_cert: None,
+                },
+            )),
+            audit_id: None,
+        };
+
+        broker
+            .list_backend_kinds(&from("10.1.2.3:5000"))
+            .await
+            .expect("a listed peer is served");
+        let error = broker
+            .list_backend_kinds(&from("192.0.2.9:5000"))
+            .await
+            .expect_err("an unlisted peer is refused");
+        assert_eq!(error.code(), ErrorCode::AuthRequired);
+        assert!(
+            error
+                .message()
+                .contains("is not in this listener's trusted_peers allowlist"),
+            "{error}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1334,6 +1526,8 @@ mod watch_limit_tests {
 
     fn router_only_config() -> StackConfig {
         StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("router".into()),
             layers: HashMap::from([(
                 "router".into(),
@@ -1343,6 +1537,7 @@ mod watch_limit_tests {
                 },
             )]),
             connections: Vec::new(),
+            ..Default::default()
         }
     }
 

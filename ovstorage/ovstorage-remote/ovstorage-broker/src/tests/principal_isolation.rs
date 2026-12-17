@@ -92,10 +92,15 @@ async fn broker_list_fill_is_scoped_per_principal() {
         .unwrap();
 
     // alice lists the prefix: one backend list, filling alice's scope.
-    broker
-        .list(&ctx(1001), prefix.clone(), Default::default())
-        .await
-        .unwrap();
+    ovstorage::collect_complete_list_stream(
+        broker
+            .list(&ctx(1001), prefix.clone(), Default::default(), None)
+            .await
+            .unwrap(),
+        usize::MAX,
+    )
+    .await
+    .unwrap();
     assert_eq!(method_counters(&stack, "list").await, 1);
     let stat_after_list = method_counters(&stack, "stat").await;
 

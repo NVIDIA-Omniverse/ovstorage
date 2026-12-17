@@ -46,6 +46,8 @@ use ovstorage_plugin::{
     SecretBytes, SecretValue, address,
 };
 use ovstorage_plugin_azure::{AzureBackend, AzureLayerFactory};
+use ovstorage_plugin_test::HANG_GUARD;
+use ovstorage_test_log::ThreadLogs;
 use sha2::Sha256;
 
 // === Credentials ===
@@ -153,6 +155,31 @@ pub fn build_hns_backend_with_endpoint(
     build_backend_inner(account, container, Some(endpoint), true)
 }
 
+/// [`build_hns_backend_with_endpoint`] keeping the product's HNS kind
+/// preflight deadline, for the tests whose subject is that deadline. Every
+/// other builder here raises it to [`HANG_GUARD`], so a preflight the
+/// fixture answers is always heard.
+pub fn build_hns_backend_with_product_probe_deadline(
+    account: &str,
+    container: &str,
+    endpoint: &str,
+) -> Arc<AzureBackend> {
+    let config = config_map(
+        account,
+        container,
+        &[("hierarchical_namespace", ConfigValue::Bool(true))],
+    );
+    let parsed =
+        ovstorage_plugin_azure::__test_only_parse_config(&config).expect("parse azure config");
+    let parsed =
+        ovstorage_plugin_azure::__test_only_with_endpoint_override(parsed, endpoint.to_string())
+            .expect("loopback endpoint override parses");
+    Arc::new(
+        ovstorage_plugin_azure::__test_only_with_credentials(parsed, shared_key_bundle())
+            .expect("backend init"),
+    )
+}
+
 fn build_backend_inner(
     account: &str,
     container: &str,
@@ -174,6 +201,8 @@ fn build_backend_inner(
         }
         None => parsed,
     };
+    let parsed =
+        ovstorage_plugin_azure::__test_only_with_hns_kind_probe_deadline(parsed, HANG_GUARD);
     Arc::new(
         ovstorage_plugin_azure::__test_only_with_credentials(parsed, shared_key_bundle())
             .expect("backend init"),
@@ -245,92 +274,34 @@ pub async fn fallback_layer(endpoint: &str, pairs: &[(&str, ConfigValue)]) -> La
 //
 // The fallback's first-touch `info!` is the operator-facing record of which
 // nodes were reached anonymously, so tests assert on the emitted event. The
-// subscriber is installed ONCE per test binary rather than per test with
-// `set_default`: `tracing` caches each callsite's `Interest` globally on
-// first hit, so a thread-local subscriber races other tests for whether the
-// callsite is ever evaluated again. Events are tagged with the emitting
-// thread so parallel tests read only their own; `#[tokio::test]` runs its
-// future on the test thread, so a test's events land under its own id.
+// capture is `ovstorage_test_log`'s thread-scoped one: `#[tokio::test]` runs
+// its future on the test thread, so a test's events land in its own capture.
 
-static EVENTS: Mutex<Vec<(thread::ThreadId, tracing::Level, String)>> = Mutex::new(Vec::new());
-static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
-
-/// Start recording this thread's INFO-and-above events, discarding anything
-/// it logged earlier.
+/// Start recording this thread's events.
 pub fn capture_logs() -> LogCapture {
-    SUBSCRIBER.call_once(|| {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(CaptureLayer))
-            .expect("no other global subscriber in this test binary");
-    });
-    EVENTS
-        .lock()
-        .expect("capture poisoned")
-        .retain(|(thread, _, _)| *thread != thread::current().id());
-    LogCapture {
-        thread: thread::current().id(),
-    }
+    LogCapture(ThreadLogs::start())
 }
 
-pub struct LogCapture {
-    thread: thread::ThreadId,
-}
+pub struct LogCapture(ThreadLogs);
 
 impl LogCapture {
     /// Every rendered event this thread emitted since [`capture_logs`], at
     /// `level` or above.
     pub fn lines_at_least(&self, level: tracing::Level) -> Vec<String> {
-        EVENTS
-            .lock()
-            .expect("capture poisoned")
-            .iter()
-            .filter(|(thread, event_level, _)| *thread == self.thread && *event_level <= level)
-            .map(|(_, _, text)| text.clone())
+        self.0
+            .events()
+            .into_iter()
+            .filter(|event| event.level() <= level)
+            .map(|event| event.rendered().to_owned())
             .collect()
     }
 
-    /// The captured lines whose rendering contains `needle`.
+    /// The captured INFO-and-above lines whose rendering contains `needle`.
     pub fn containing(&self, needle: &str) -> Vec<String> {
         self.lines_at_least(tracing::Level::INFO)
             .into_iter()
             .filter(|line| line.contains(needle))
             .collect()
-    }
-}
-
-struct CaptureLayer;
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        // DEBUG and TRACE are not recorded: nothing here asserts on them and
-        // the fixture would otherwise accumulate every span-less event the
-        // whole binary emits.
-        if *event.metadata().level() > tracing::Level::INFO {
-            return;
-        }
-        let mut visitor = RenderVisitor(String::new());
-        event.record(&mut visitor);
-        EVENTS.lock().expect("capture poisoned").push((
-            thread::current().id(),
-            *event.metadata().level(),
-            visitor.0,
-        ));
-    }
-}
-
-struct RenderVisitor(String);
-
-impl tracing::field::Visit for RenderVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        if !self.0.is_empty() {
-            self.0.push(' ');
-        }
-        let _ = write!(self.0, "{}={value:?}", field.name());
     }
 }
 

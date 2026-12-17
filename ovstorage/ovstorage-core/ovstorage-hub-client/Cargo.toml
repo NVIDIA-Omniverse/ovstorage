@@ -14,7 +14,7 @@ prost = "0.13.5"
 sha2 = "0.10.9"
 tokio = { version = "1.52.3", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing = "0.1.44"
-url = "2.5.8"
+url = "2.5.9"
 uuid = { version = "1.23.2", features = ["v4"] }
 
 [build-dependencies]
@@ -26,8 +26,8 @@ protoc-bin-vendored = "3.2.0"
 # repository's side by side; see tests/proto_parity.rs.
 protoc-bin-vendored = "3.2.0"
 tempfile = "3.27.0"
-# The fake hub's tests drive it from several threads at once, which the
-# library's own single-threaded feature set does not provide.
+# The fake hub's tests use multiple threads and a controlled deadline clock,
+# which the library's own feature set does not provide.
 tokio = { version = "1.52.3", features = [
     "io-util",
     "macros",
@@ -35,6 +35,7 @@ tokio = { version = "1.52.3", features = [
     "rt",
     "rt-multi-thread",
     "sync",
+    "test-util",
     "time",
 ] }
 

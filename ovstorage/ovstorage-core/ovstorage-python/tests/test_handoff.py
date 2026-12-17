@@ -15,6 +15,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import pathlib
+import re
 
 import pytest
 
@@ -108,6 +109,48 @@ async def test_int_handle_is_single_use_and_guards_double_import(
     # Freeing the consumed (nulled) box still works: the husk is reclaimed
     # without re-firing the vtable drop slot.
     _ovstorage_native._free_exported_handle(raw)
+
+
+async def test_plugin_abi_version_matches_header_and_exported_vtable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`plugin_abi_version()` is the generated header's
+    `OVSTORAGE_PLUGIN_ABI_VERSION`, and it is the `abi_version` an exported
+    handle's vtable carries, so a host can compare it with a native
+    consumer's before handing the handle over."""
+
+    header = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "ovstorage-plugin"
+        / "include"
+        / "ovstorage_plugin.h"
+    )
+    match = re.search(
+        r"^#define OVSTORAGE_PLUGIN_ABI_VERSION (\d+)$",
+        header.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert match is not None, f"no OVSTORAGE_PLUGIN_ABI_VERSION in {header}"
+
+    version = ovstorage.plugin_abi_version()
+    assert isinstance(version, int)
+    assert version == int(match.group(1))
+
+    class _RawHandle(ctypes.Structure):
+        _fields_ = [("state", ctypes.c_void_p), ("vtable", ctypes.c_void_p)]
+
+    # `LayerVTableV1` opens with `size_t struct_size; uint32_t abi_version;`.
+    class _VTableHeader(ctypes.Structure):
+        _fields_ = [("struct_size", ctypes.c_size_t), ("abi_version", ctypes.c_uint32)]
+
+    stack = await _build_file_stack(tmp_path)
+    raw = stack.export_handle()
+    try:
+        vtable = _VTableHeader.from_address(_RawHandle.from_address(raw).vtable)
+        assert vtable.abi_version == version
+    finally:
+        ovstorage.LayerBase.import_handle(raw)
+        _ovstorage_native._free_exported_handle(raw)
 
 
 async def test_export_import_capsule_round_trip(tmp_path: pathlib.Path) -> None:
@@ -224,3 +267,62 @@ async def test_imported_layer_composes_as_projection_child(
     composed = await ovstorage.Stack(root="reexport").backend(reexport).build()
     data, _info = await composed.read(source)
     assert data == payload
+
+
+async def test_free_exported_handle_is_public_and_backs_the_helper_pattern(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`free_exported_handle` is the public way to free an int handle's
+    struct (OVS-7: native code takes the int form). The documented helper
+    pattern re-imports an int its consumer never took, so the reference is
+    not leaked, and frees the struct on both paths."""
+
+    assert "free_exported_handle" in ovstorage.__all__
+    assert ovstorage.free_exported_handle is _ovstorage_native.free_exported_handle
+    ovstorage.free_exported_handle(0)  # ignored, as documented
+
+    stack = await _build_file_stack(tmp_path)
+    (tmp_path / "item.bin").write_bytes(b"helper-pattern")
+    source = (tmp_path / "item.bin").as_uri()
+    baseline = _ovstorage_native._live_export_count()
+
+    class _ConsumerFailedBeforeTaking(Exception):
+        pass
+
+    def _refusing_consumer(handle: int) -> None:
+        raise _ConsumerFailedBeforeTaking(handle)
+
+    # Failure path: nothing took the pair, so the helper re-imports it.
+    handle = stack.export_handle()
+    recovered: list[ovstorage.LayerBase] = []
+    with pytest.raises(_ConsumerFailedBeforeTaking):
+        try:
+            _refusing_consumer(handle)
+        except BaseException:
+            recovered.append(ovstorage.LayerBase.import_handle(handle))
+            raise
+        finally:
+            ovstorage.free_exported_handle(handle)
+    assert (await recovered[0].read(source))[0] == b"helper-pattern"
+    recovered.clear()
+    gc.collect()
+    assert _ovstorage_native._live_export_count() == baseline
+
+    # Success path: the consumer takes the pair; the helper frees the struct.
+    handle = stack.export_handle()
+    try:
+        taken = ovstorage.LayerBase.import_handle(handle)
+    finally:
+        ovstorage.free_exported_handle(handle)
+    assert (await taken.read(source))[0] == b"helper-pattern"
+    del taken
+    gc.collect()
+    assert _ovstorage_native._live_export_count() == baseline
+
+    # The pre-0.5.0 private name still works.
+    handle = stack.export_handle()
+    try:
+        taken = ovstorage.LayerBase.import_handle(handle)
+    finally:
+        _ovstorage_native._free_exported_handle(handle)
+    del taken

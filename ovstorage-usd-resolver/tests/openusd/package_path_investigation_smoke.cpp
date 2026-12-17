@@ -13,7 +13,7 @@
 // The resolver calls `parsePackageIdentifier`
 // inside `_OpenAsset`, `_GetModificationTimestamp`, and `_GetAssetInfo`
 // to strip a bracketed `outer[inner]` package URI down to the outer
-// asset URL before calling the runtime. If OpenUSD's own package
+// asset URL before calling the storage. If OpenUSD's own package
 // resolver intercepts the inner-slice extraction first, that parse is
 // dead code during real `UsdStage::Open` composition — the URI
 // resolver never sees a bracketed path.
@@ -49,8 +49,9 @@
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 
+#include "ovstorage_usd_resolver/configuration.hpp"
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/fake_storage_bridge.hpp"
 #include "support/stage_acceptance.hpp"
 
@@ -220,6 +221,7 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
+    const std::string scheme = ovstorage::usd_resolver::defaultResolverOptions().remoteUriSchemes.front();
     const std::string pluginResourceDirectory = argv[1];
     const auto root = std::filesystem::temp_directory_path()
         / "ovstorage-usd-resolver-package-path-investigation";
@@ -228,8 +230,9 @@ int main(int argc, char** argv)
 
     const auto packagePath = createSyntheticUsdz(root);
 
+    const std::string packageOuter = scheme + "://example.com/assets/generated.usdz";
     auto objects = std::make_shared<ObjectMap>();
-    (*objects)["https://example.com/assets/generated.usdz"] = readBytes(packagePath);
+    (*objects)[packageOuter] = readBytes(packagePath);
 
     auto sink = std::make_shared<CaptureSink>();
     ovstorage::usd_resolver::test_support::StageTraceRecorder stageTrace;
@@ -243,16 +246,15 @@ int main(int argc, char** argv)
         (*sink)(e);
         stageTrace.record(e);
     };
-    auto runtimeResult = ovstorage::usd_resolver::createResolverRuntime(std::move(options));
-    require(runtimeResult.ok(), "resolver runtime creation succeeds");
-    require(static_cast<bool>(runtimeResult.runtime), "resolver runtime handle populated");
+    auto storageResult = ovstorage::usd_resolver::createResolverStorage(std::move(options));
+    require(storageResult.ok(), "resolver storage creation succeeds");
+    require(static_cast<bool>(storageResult.storage), "resolver storage handle populated");
 
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
 
     auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(
-        runtimeResult.runtime, "package-path-investigation");
+        storageResult.storage, "package-path-investigation");
 
-    const std::string packageOuter = "https://example.com/assets/generated.usdz";
     const std::string packageRootAsset = packageOuter + "[root.usda]";
     const std::string packageChildAsset = packageOuter + "[child.usda]";
     const std::string packageTextureAsset = packageOuter + "[texture.txt]";

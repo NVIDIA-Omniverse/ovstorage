@@ -10,8 +10,8 @@
 //! `ovstorage-broker-protocol/proto/ovstorage/v1/broker.proto`) is a
 //! *faithful forwarder* of the Backend SPI: the wire carries the
 //! SPI's `if_match` / `if_source` / `if_dest` etag strings on every
-//! conditional op; `ListOptions` carries `recursive`, `max_results`,
-//! and `page_token` verbatim; `CopyOptions` / `RenameOptions` mirror
+//! conditional op; `ListOptions` carries `recursive` and `fields`
+//! verbatim; `CopyOptions` / `RenameOptions` mirror
 //! the SPI's single `if_match` shape. So no `require_*_only_if_match`
 //! plugin-side refusals apply.
 //!
@@ -32,8 +32,8 @@
 //! 3. **Positive forwarding** — confirms the full precondition shape
 //!    (`if_match` / `if_source` / `if_dest` etag strings) crosses the
 //!    plugin boundary intact for read/write/copy/rename, and that
-//!    `recursive`/`page_token` on `list` / `list_versions` are not
-//!    silently dropped or refused. These tests guard against a future
+//!    `recursive` / `fields` on `list` are not silently dropped or
+//!    refused. These tests guard against a future
 //!    refactor accidentally introducing a narrowing helper.
 //!
 //! The plugin's only `tokio::spawn` (write-stream chunk pump) and
@@ -55,10 +55,10 @@ use ovstorage_broker_protocol::{
 use ovstorage_plugin::{
     AccessDecision, AccessOps, AddressRoot, BackendId, Body, ByteRange, ChecksumSet, CopyOptions,
     CreateDirectoryOptions, DeleteDirectoryOptions, DeleteOptions, ErrorCode, IfDestExists,
-    InteractiveAuthCapability, ListOptions, ListPage, ListVersionsOptions, ObjectInfo, ObjectKind,
-    ReadOptions, ReadResult, RedirectResultBatch, RenameOptions, ResolvedTarget, Result,
-    StatOptions, UpdateMetadataOptions, Url, WatchDirectoryOptions, WriteOptions,
-    WriteRedirectBatch, WriteResult, WriteStep, address,
+    InfoFields, InteractiveAuthCapability, ListOptions, ListStream, ListVersionsOptions,
+    ObjectInfo, ObjectKind, ReadOptions, ReadResult, RedirectResultBatch, RenameOptions,
+    ResolvedTarget, Result, StatOptions, UpdateMetadataOptions, Url, WatchDirectoryOptions,
+    WriteOptions, WriteRedirectBatch, WriteResult, WriteStep, address,
 };
 use ovstorage_plugin_broker::BrokerClientBackend;
 
@@ -189,21 +189,18 @@ impl BrokerClientTransport for RecordingTransport {
         Ok(())
     }
 
-    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListPage> {
+    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListStream> {
         *self.list.lock().unwrap() = Some((prefix, options));
-        Ok(ListPage {
-            items: Vec::new(),
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::empty()))
     }
 
     async fn list_versions(
         &self,
         address: Url,
         options: ListVersionsOptions,
-    ) -> Result<Vec<ObjectInfo>> {
+    ) -> Result<ListStream> {
         *self.list_versions.lock().unwrap() = Some((address, options));
-        Ok(Vec::new())
+        Ok(Box::pin(futures::stream::empty()))
     }
 
     async fn get_latest_version(&self, address: Url) -> Result<ObjectInfo> {
@@ -476,46 +473,44 @@ async fn rename_with_if_match_passes_through() {
 }
 
 #[tokio::test]
-async fn list_with_recursive_passes_through() {
+async fn list_forwards_recursive_and_requested_fields() {
     let recorder = Arc::new(RecordingTransport::default());
     let backend = backend_with(recorder.clone());
 
+    let fields = InfoFields::SIZE | InfoFields::ETAG;
     let opts = ListOptions {
         recursive: true,
-        max_results: Some(50),
-        page_token: Some("cursor-1".into()),
-        full_metadata: true,
+        fields,
         versioned_address: false,
     };
-    backend
-        .list(target("https://broker.example.com/dir/"), opts, None)
+    let stream = backend
+        .list_stream(target("https://broker.example.com/dir/"), opts, None)
         .await
         .expect("list forwards");
+    drop(stream);
 
     let (_prefix, observed) = recorder.last_list().expect("transport saw the call");
     assert!(observed.recursive, "recursive must forward");
-    assert_eq!(observed.max_results, Some(50));
-    assert_eq!(observed.page_token.as_deref(), Some("cursor-1"));
-    assert!(observed.full_metadata);
+    assert_eq!(observed.fields, fields);
 }
 
 #[tokio::test]
-async fn list_versions_with_page_token_passes_through() {
+async fn list_versions_passes_through() {
     let recorder = Arc::new(RecordingTransport::default());
     let backend = backend_with(recorder.clone());
 
-    let opts = ListVersionsOptions {
-        max_results: Some(25),
-        page_token: Some("versions-cursor".into()),
-    };
-    backend
-        .list_versions(target("https://broker.example.com/obj"), opts, None)
+    let stream = backend
+        .list_versions(
+            target("https://broker.example.com/obj"),
+            ListVersionsOptions::default(),
+            None,
+        )
         .await
         .expect("list_versions forwards");
+    drop(stream);
 
-    let (_addr, observed) = recorder
+    let (addr, _observed) = recorder
         .last_list_versions()
         .expect("transport saw the call");
-    assert_eq!(observed.max_results, Some(25));
-    assert_eq!(observed.page_token.as_deref(), Some("versions-cursor"));
+    assert_eq!(addr.as_str(), "https://broker.example.com/obj");
 }

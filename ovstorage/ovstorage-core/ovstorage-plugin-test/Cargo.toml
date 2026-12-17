@@ -11,8 +11,19 @@ publish = false
 
 [dependencies]
 ovstorage-plugin = { workspace = true }
+tempfile = "3.27.0"
+# The down-proxy reservation holds a port with a connected socket that carries
+# SO_REUSEPORT and SO_REUSEADDR, so the proxy can later listen beside it on that
+# same port; std cannot set either option before connecting, and socket2's
+# SO_REUSEPORT setter is compiled only with its `all` feature.
+socket2 = { version = "0.6", features = ["all"] }
 async-trait = "0.1.89"
 futures = "0.3.32"
+httpdate = "1.0.3"
+rustls = { version = "0.23.40", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.14.1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.24.0", default-features = false, features = ["handshake"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.10.9"

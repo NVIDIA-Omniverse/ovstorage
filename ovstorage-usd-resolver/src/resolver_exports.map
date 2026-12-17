@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# An anonymous version node limits exports without introducing symbol versions
+# or a stable C++ ABI promise. Keep this entry-point allowlist in sync with the
+# core and plugin inventories in tests/exports/. Export annotations still
+# decide visibility: this map cannot make a hidden symbol global.
+#
+# Each function pattern names the complete entry point. Trailing wildcards
+# cover only parameter encodings, which vary with the standard library and
+# OpenUSD ABI. Return-type cxx11 tags are listed explicitly; C[12] and D[012]
+# cover constructor/destructor ABI variants. RTTI and vtable names are exact.
+{
+    global:
+        # ovstorage_usd_resolver.h
+        ovstorage_usd_resolver_api_version;
+        ovstorage_usd_resolver_get_api_version;
+        ovstorage_usd_resolver_get_last_error;
+        ovstorage_usd_resolver_initialize;
+        ovstorage_usd_resolver_shutdown;
+        ovstorage_usd_resolver_last_error;
+
+        # Private entry point supplied by the OpenUSD plug-in.
+        ovstorage_usd_resolver_openusd_entry;
+
+        # identifier.hpp
+        _ZN9ovstorage12usd_resolver12hasUriSchemeE*;
+        _ZN9ovstorage12usd_resolver9uriSchemeE*;
+        _ZN9ovstorage12usd_resolver9uriSchemeB5cxx11E*;
+        _ZN9ovstorage12usd_resolver18isRemoteIdentifierE*;
+        _ZN9ovstorage12usd_resolver18splitSdfFormatArgsE*;
+        _ZN9ovstorage12usd_resolver22parsePackageIdentifierE*;
+        _ZN9ovstorage12usd_resolver25storageProviderIdentifierE*;
+        _ZN9ovstorage12usd_resolver25storageProviderIdentifierB5cxx11E*;
+        _ZN9ovstorage12usd_resolver28storageWriteTargetIdentifierE*;
+        _ZN9ovstorage12usd_resolver28storageWriteTargetIdentifierB5cxx11E*;
+        _ZN9ovstorage12usd_resolver19normalizeIdentifierE*;
+        _ZN9ovstorage12usd_resolver19normalizeIdentifierB5cxx11E*;
+        _ZN9ovstorage12usd_resolver14joinIdentifierE*;
+        _ZN9ovstorage12usd_resolver14joinIdentifierB5cxx11E*;
+        _ZN9ovstorage12usd_resolver19identifierExtensionE*;
+        _ZN9ovstorage12usd_resolver19identifierExtensionB5cxx11E*;
+        _ZN9ovstorage12usd_resolver30redactIdentifierForDiagnosticsE*;
+        _ZN9ovstorage12usd_resolver30redactIdentifierForDiagnosticsB5cxx11E*;
+        _ZN9ovstorage12usd_resolver23redactDiagnosticMessageE*;
+        _ZN9ovstorage12usd_resolver23redactDiagnosticMessageB5cxx11E*;
+
+        # storage_bridge.hpp
+        _ZN9ovstorage12usd_resolver8toStringE*;
+        _ZNK9ovstorage12usd_resolver13StorageStatus2okEv;
+        _ZN9ovstorage12usd_resolver13StorageStatus7successEv;
+        _ZN9ovstorage12usd_resolver13StorageStatus5errorE*;
+        _ZNK9ovstorage12usd_resolver18StorageReadRequest7isRangeEv;
+        _ZN9ovstorage12usd_resolver18StorageReadRequest3allE*;
+        _ZN9ovstorage12usd_resolver18StorageReadRequest5rangeE*;
+        _ZN9ovstorage12usd_resolver24StorageWritePrecondition9overwriteEv;
+        _ZN9ovstorage12usd_resolver24StorageWritePrecondition4failEv;
+        _ZN9ovstorage12usd_resolver24StorageWritePrecondition9matchEtagE*;
+        _ZN9ovstorage12usd_resolver24StorageWriteAccessResult7allowedEv;
+        _ZN9ovstorage12usd_resolver24StorageWriteAccessResult6deniedE*;
+        _ZN9ovstorage12usd_resolver24StorageWriteAccessResult10unreportedEv;
+        _ZN9ovstorage12usd_resolver24StorageWriteAccessResult5errorE*;
+        _ZN9ovstorage12usd_resolver13StorageBridge16checkWriteAccessE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge13canWriteRouteE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge20canWriteIfMatchRouteE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge24canWriteNoOverwriteRouteE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge21rangeReadModeForRouteE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge32resolveOwningTargetForIdentifierE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge32resolveOwningTargetForIdentifierB5cxx11E*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge16routesIdentifierE*;
+        _ZNK9ovstorage12usd_resolver13StorageBridge16listAddressRootsEv;
+        _ZN9ovstorage12usd_resolver13StorageBridge13statExistenceE*;
+        _ZN9ovstorage12usd_resolver13StorageBridge10statFieldsE*;
+        _ZN9ovstorage12usd_resolver13StorageBridge13cancelPendingEv;
+        _ZN9ovstorage12usd_resolver24UnavailableStorageBridgeC[12]E*;
+        _ZNK9ovstorage12usd_resolver24UnavailableStorageBridge12capabilitiesEv;
+        _ZN9ovstorage12usd_resolver24UnavailableStorageBridge4statE*;
+        _ZN9ovstorage12usd_resolver24UnavailableStorageBridge4readE*;
+        _ZN9ovstorage12usd_resolver24UnavailableStorageBridge11materializeE*;
+        _ZN9ovstorage12usd_resolver24UnavailableStorageBridge5writeE*;
+        _ZTIN9ovstorage12usd_resolver13StorageBridgeE;
+        _ZTSN9ovstorage12usd_resolver13StorageBridgeE;
+        _ZTVN9ovstorage12usd_resolver13StorageBridgeE;
+        _ZTIN9ovstorage12usd_resolver24UnavailableStorageBridgeE;
+        _ZTSN9ovstorage12usd_resolver24UnavailableStorageBridgeE;
+        _ZTVN9ovstorage12usd_resolver24UnavailableStorageBridgeE;
+        _ZTIN9ovstorage12usd_resolver16LocalLeaseHandleE;
+        _ZTSN9ovstorage12usd_resolver16LocalLeaseHandleE;
+        _ZTVN9ovstorage12usd_resolver16LocalLeaseHandleE;
+
+        # materialization_cache.hpp
+        _ZN9ovstorage12usd_resolver17MaterializedAssetC[12]E*;
+        _ZNK9ovstorage12usd_resolver17MaterializedAsset5validEv;
+        _ZNK9ovstorage12usd_resolver17MaterializedAsset4pathEv;
+        _ZNK9ovstorage12usd_resolver17MaterializedAsset4pathB5cxx11Ev;
+        _ZNK9ovstorage12usd_resolver21MaterializationResult2okEv;
+
+        # configuration.hpp
+        _ZN9ovstorage12usd_resolver22defaultResolverOptionsEv;
+        _ZN9ovstorage12usd_resolver23validateResolverOptionsE*;
+        _ZN9ovstorage12usd_resolver20supportsRemoteSchemeE*;
+        _ZN9ovstorage12usd_resolver12hasTraceSinkE*;
+        _ZN9ovstorage12usd_resolver19createStorageBridgeE*;
+        _ZN9ovstorage12usd_resolver31unavailableStorageBridgeFactoryE*;
+        _ZN9ovstorage12usd_resolver19setBlockingWaitHookE*;
+
+        # storage.hpp
+        _ZN9ovstorage12usd_resolver15ResolverStorage5closeEv;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage8isClosedEv;
+        _ZN9ovstorage12usd_resolver15ResolverStorageC[12]ENS0_15ResolverOptionsE;
+        _ZN9ovstorage12usd_resolver15ResolverStorageC[12]EOS1_;
+        _ZN9ovstorage12usd_resolver15ResolverStorageD[12]Ev;
+        _ZN9ovstorage12usd_resolver15ResolverStorageaSEOS1_;
+        _ZN9ovstorage12usd_resolver15ResolverStorage11materializeE*;
+        _ZN9ovstorage12usd_resolver15ResolverStorage4statE*;
+        _ZN9ovstorage12usd_resolver15createStatScopeEv;
+        _ZN9ovstorage12usd_resolver15ResolverStorage11statInScopeE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage24resolveVerifiesExistenceEv;
+        _ZN9ovstorage12usd_resolver15ResolverStorage16resolveExistenceE*;
+        _ZN9ovstorage12usd_resolver15ResolverStorage5writeE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage19storageCapabilitiesEv;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage13canWriteRouteE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage21rangeReadModeForRouteE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage24supportsRemoteIdentifierE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage16routesIdentifierE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage20canWriteIfMatchRouteE*;
+        _ZN9ovstorage12usd_resolver15ResolverStorage16checkWriteAccessE*;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage24canWriteNoOverwriteRouteE*;
+        _ZN9ovstorage12usd_resolver15ResolverStorage19refreshAddressRootsEv;
+        _ZNK9ovstorage12usd_resolver15ResolverStorage9emitTraceE*;
+        _ZNK9ovstorage12usd_resolver27ResolverStorageCreateResult2okEv;
+        _ZN9ovstorage12usd_resolver21createResolverStorageE*;
+
+        # openusd_context.hpp
+        _ZN9ovstorage12usd_resolver25setDefaultResolverStorageE*;
+        _ZN9ovstorage12usd_resolver25getDefaultResolverStorageEv;
+        _ZN9ovstorage12usd_resolver30getDefaultResolverStorageScopeEv;
+        _ZN9ovstorage12usd_resolver20setDefaultSearchPathE*;
+        _ZN9ovstorage12usd_resolver20getDefaultSearchPathEv;
+        _ZN9ovstorage12usd_resolver20getDefaultSearchPathB5cxx11Ev;
+        _ZN9ovstorage12usd_resolver22setDefaultWriteMessageE*;
+        _ZN9ovstorage12usd_resolver24clearDefaultWriteMessageEv;
+        _ZN9ovstorage12usd_resolver18ScopedWriteMessageC[12]E*;
+        _ZN9ovstorage12usd_resolver18ScopedWriteMessageD[12]Ev;
+        _ZTIN9ovstorage12usd_resolver22OpenUsdResolverContextE;
+        _ZTSN9ovstorage12usd_resolver22OpenUsdResolverContextE;
+
+        # src/openusd/writable_asset.hpp: existing smoke-test consumers only.
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset4OpenE*;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAssetD[012]Ev;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset5CloseEv;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset5WriteE*;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset31SetSimulateCloseFailureForTestsEb;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset31SetSimulateWriteFailureForTestsEb;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset44SetSimulateReadbackAllocationFailureForTestsEb;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset30MissingTargetCreateOnlyRefusalE*;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset30MissingTargetCreateOnlyRefusalB5cxx11E*;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset34MissingTargetCreateOnlyUnconfirmedE*;
+        _ZN9ovstorage12usd_resolver22OvstorageWritableAsset34MissingTargetCreateOnlyUnconfirmedB5cxx11E*;
+        _ZTIN9ovstorage12usd_resolver22OvstorageWritableAssetE;
+        _ZTSN9ovstorage12usd_resolver22OvstorageWritableAssetE;
+        _ZTVN9ovstorage12usd_resolver22OvstorageWritableAssetE;
+
+        # openusd_host.hpp: the chained primary type's downstream choice, its
+        # network-share setting, its local-form routing, and the
+        # address-roots notice.
+        _ZN9ovstorage12usd_resolver28setPrimaryDownstreamResolverE*;
+        _ZN9ovstorage12usd_resolver28setPrimaryNetworkShareAccessE*;
+        _ZN9ovstorage12usd_resolver26setPrimaryLocalFormRoutingE*;
+        _ZN9ovstorage12usd_resolver19refreshAddressRootsE*;
+        _ZN9ovstorage12usd_resolver24resolveForExistenceCheckE*;
+        _ZN9ovstorage12usd_resolver17ExpectedMissScopeC[12]Ev;
+        _ZN9ovstorage12usd_resolver17ExpectedMissScopeD[12]Ev;
+
+        # host.hpp
+        _ZN9ovstorage12usd_resolver27createStorageForSharedStackE*;
+    local:
+        *;
+};

@@ -39,8 +39,8 @@ pub trait PublicationLockHolder: Clone + Send + 'static {
 }
 
 /// Stand-in for a durable store write, which is what the publication lock
-/// exists to serialize. `oauth_secret_store::persist_current_lineage` and
-/// `write_leased_refresh_token` hold that lock across a full secret store
+/// exists to serialize. `oauth_secret_store::replace_pair_under_lock` and the
+/// drivers' `persist_stored_credentials` hold that lock across a full secret store
 /// round trip (DBus, Keychain, the Windows credential manager), which the
 /// driver crates' lock-order docs record as taking seconds. This holds the same
 /// lock, on a thread of its own, for exactly as long as the test says — the

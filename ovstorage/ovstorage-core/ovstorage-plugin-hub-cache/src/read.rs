@@ -21,16 +21,88 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use md5::{Digest as _, Md5};
-use ovstorage_hub_client::{HubKey, ReadHandle, ReadOpen, WriteHandle, WriteOpen, hub_key};
+use ovstorage_hub_client::{
+    HubKey, ReadHandle, ReadOpen, Settlement, WriteHandle, WriteOpen, hub_key,
+};
 use ovstorage_plugin::*;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::OwnedSemaphorePermit;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::metrics::{
     self, AbortReason, Armed, BypassReason, FillOutcome, MissReason, Op, Outcome, SkipReason,
 };
+use crate::removal::{Opened, Opening, Removal};
 use crate::{HubCacheWrapper, READ_TO_BYTES_EXTENSION};
+
+/// What serving an opened entry produced.
+pub(crate) enum Entry<T> {
+    /// The entry is proven and served.
+    Hit(T),
+    /// The entry cannot be served and stays in the hub: a path that does not
+    /// exist, a non-file entry, a digest proof that could not run, a removal
+    /// the hub refused or the caller cancelled, a digest-proven entry the
+    /// object's declared size contradicts, an invalid entry no fill of this
+    /// layer could replace, or one whose removal waits for a delegate of it
+    /// in this process. A delegate whose pin a removal refuses is unusable
+    /// too.
+    Unusable,
+    /// The entry was invalid and the hub acknowledged its removal, so one
+    /// ordinary fill may follow. The acknowledgement is not eviction: while
+    /// another reader holds the entry the hub keeps it, and that fill meets
+    /// the committed entry instead of reserving the key.
+    Refill,
+}
+
+/// Removes the entry `handle` leases, unless the caller has cancelled.
+///
+/// `removal` fences the file against new delegates in this process (see
+/// `crate::removal`) until the hub is done with the request, not just until
+/// this caller stops waiting: a task owns it with the request and ends it
+/// once the request settles. If the client can no longer learn when the hub
+/// is done, the fence stays. Only an acknowledged removal offers a refill.
+async fn remove_bad_entry<T>(
+    handle: ReadHandle,
+    removal: Removal,
+    cancel: Option<&CancellationToken>,
+) -> Entry<T> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        removal.end();
+        release_lease(handle, cancel).await;
+        return Entry::Unusable;
+    }
+    let path = handle.path().to_path_buf();
+    let Ok(mut submitted) = handle.submit_remove() else {
+        removal.end();
+        return Entry::Unusable;
+    };
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = answer.send(submitted.outcome().await.is_ok());
+        match submitted.settled().await {
+            Settlement::HubDone => removal.end(),
+            Settlement::Unknown => warn!(
+                path = %path.display(),
+                "the hub client cannot learn whether a removal was carried out; \
+                 the entry is served uncached for the rest of this process"
+            ),
+        }
+    });
+    let acknowledged = async { answered.await.unwrap_or(false) };
+    let acknowledged = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => false,
+            acknowledged = acknowledged => acknowledged,
+        },
+        None => acknowledged.await,
+    };
+    if acknowledged {
+        Entry::Refill
+    } else {
+        Entry::Unusable
+    }
+}
 
 /// What the pre-read `stat` proved: the object's current metadata, carrying
 /// the non-empty, declared-strong validator hub keys are derived from.
@@ -246,6 +318,7 @@ impl HubCacheWrapper {
             return self.inner.read(request, cancel).await;
         };
 
+        let opening = Opening::begin();
         match race_hub(
             cancel.as_ref(),
             self.client
@@ -256,9 +329,9 @@ impl HubCacheWrapper {
             Ok(ReadOpen::Opened(handle)) => {
                 let served = self
                     .serve_hit(
-                        handle,
+                        Opened { handle, opening },
+                        &key,
                         &probe,
-                        key.digest.as_deref(),
                         to_bytes,
                         max_bytes,
                         cancel.as_ref(),
@@ -274,18 +347,16 @@ impl HubCacheWrapper {
                     return Err(Error::new(ErrorCode::Cancelled, "cancelled by host"));
                 }
                 match served {
-                    Some(result) => {
+                    Entry::Hit(result) => {
                         metrics::observe(Op::Read, Outcome::Hit, start);
                         return Ok(result);
                     }
-                    // The entry answered but cannot be served: its file does
-                    // not exist (the extension trap), or its length or
-                    // content contradicts the identity the key claims.
-                    // Serve uncached WITHOUT filling: the key is already
-                    // taken, so a refill would only collect ALREADY_EXISTS.
-                    None => {
+                    Entry::Unusable => {
                         metrics::observe(Op::Read, Outcome::Miss(MissReason::EntryUnusable), start);
                         return self.inner.read(request, cancel).await;
+                    }
+                    Entry::Refill => {
+                        metrics::observe(Op::Read, Outcome::Miss(MissReason::EntryRepaired), start);
                     }
                 }
             }
@@ -440,37 +511,101 @@ impl HubCacheWrapper {
         }
     }
 
-    /// Serves a hub hit, or reports `None` for an entry that answered but
+    /// The size a fill of the object `info` describes reserves, or why this
+    /// layer never fills it: filling is disabled, the declared size is
+    /// unknown or zero (the hub reserves by size and refuses a zero-byte
+    /// reservation, and the commit check needs the declared count), or the
+    /// object is over `max_object_bytes`. The answer depends only on
+    /// configuration and the object's metadata, so a repair asks it before
+    /// removing an entry: an entry no fill could replace stays in the hub.
+    pub(crate) fn fill_size(&self, info: &ObjectInfo) -> std::result::Result<u64, SkipReason> {
+        if self.fill_slots.is_none() {
+            return Err(SkipReason::Disabled);
+        }
+        let Some(size) = info.size.filter(|size| *size > 0) else {
+            return Err(SkipReason::NoSize);
+        };
+        if self.max_object_bytes.is_some_and(|cap| size > cap) {
+            return Err(SkipReason::OverCap);
+        }
+        Ok(size)
+    }
+
+    /// Removes an entry proven invalid: a regular file whose length
+    /// contradicts the object's declared size under a key without a digest,
+    /// or whose bytes do not carry the digest its key names. Any other entry
+    /// is served uncached and left in the hub untouched, and so is an
+    /// invalid entry no fill of this layer could replace (see
+    /// [`Self::fill_size`]): a removal is only ever the first half of a
+    /// repair.
+    ///
+    /// The hub removes an entry only once no reader holds it, but it counts
+    /// only live leases, and a delegate whose connection ended is not a
+    /// holder until its lease keeper opens the key again. The removal is
+    /// therefore ordered against every delegate of the file in this
+    /// process, whichever wrapper served it (see `crate::removal`): it
+    /// does not begin while one is pinned, and a delegate whose serve it
+    /// may have overtaken is refused its pin.
+    async fn remove_mismatched_entry<T>(
+        &self,
+        handle: ReadHandle,
+        probe: &ValidatorProbe,
+        meta: &std::fs::Metadata,
+        cancel: Option<&CancellationToken>,
+    ) -> Entry<T> {
+        if !meta.is_file() || self.fill_size(&probe.info).is_err() {
+            release_lease(handle, cancel).await;
+            return Entry::Unusable;
+        }
+        let Some(removal) = Removal::begin(handle.path()) else {
+            debug!("a delegate of an invalid hub entry is held; leaving it in place");
+            release_lease(handle, cancel).await;
+            return Entry::Unusable;
+        };
+        remove_bad_entry(handle, removal, cancel).await
+    }
+
+    /// Serves a hub hit, or reports a non-hit for an entry that answered but
     /// cannot be served — a path that does not exist (the extension trap),
     /// a file whose length contradicts the object's declared size, or one
     /// whose bytes do not carry the digest its key names.
     ///
-    /// A `None` releases the lease before returning; a served delegate
-    /// carries the lease as its guard, so the entry is pinned against
+    /// A non-hit gives the lease back before returning: an entry proven
+    /// invalid (see `remove_mismatched_entry`) is removed from the hub
+    /// through it with [`ReadHandle::remove`], and any other non-hit only
+    /// releases it. A served delegate carries the lease as its guard, so the
+    /// entry is pinned against
     /// eviction for exactly as long as any clone of the delegate lives. A
     /// caller whose `max_bytes` budget a proven hit exceeds gets `Err`
     /// instead: the error is the caller's own policy rejecting an entry
     /// that is otherwise servable. That route deliberately records no
     /// fresh hit/miss classification — see the `Outcome` docs in
     /// `metrics.rs` for why a policy rejection is not a cache verdict.
+    /// The entry is proven against `key`'s digest when it names one.
     async fn serve_hit(
         &self,
-        handle: ReadHandle,
+        opened: Opened,
+        key: &HubKey,
         probe: &ValidatorProbe,
-        digest: Option<&[u8]>,
         to_bytes: bool,
         max_bytes: Option<u64>,
         cancel: Option<&CancellationToken>,
-    ) -> Result<Option<ReadResult>> {
+    ) -> Result<Entry<ReadResult>> {
+        let digest = key.digest.as_deref();
         if !to_bytes {
             // A streaming caller must not have the object re-materialized
             // into one allocation, so it gets the leased path itself — the
             // same answer `materialize` produces.
-            return Ok(self
-                .serve_leased(handle, probe, digest, cancel)
-                .await
-                .map(ReadResult::LocalDelegate));
+            return Ok(
+                match self.serve_leased(opened, key, probe, digest, cancel).await {
+                    Entry::Hit(delegate) => Entry::Hit(ReadResult::LocalDelegate(delegate)),
+                    Entry::Unusable => Entry::Unusable,
+                    Entry::Refill => Entry::Refill,
+                },
+            );
         }
+        // Bytes read into memory name no file, so nothing is pinned.
+        let Opened { handle, .. } = opened;
         let Ok(meta) = self
             .fs
             .run(
@@ -481,18 +616,23 @@ impl HubCacheWrapper {
             .await
         else {
             release_lease(handle, cancel).await;
-            return Ok(None);
+            return Ok(Entry::Unusable);
         };
-        if probe.info.size.is_some_and(|size| size != meta.len()) {
-            release_lease(handle, cancel).await;
-            return Ok(None);
+        // Under a digest key the digest proof below decides whether the
+        // entry is invalid: a shared entry whose bytes carry the digest is
+        // valid for every URL declaring it, even when this URL's stat
+        // reports another size.
+        let size_contradicted = probe.info.size.is_some_and(|size| size != meta.len());
+        if size_contradicted && digest.is_none() {
+            return Ok(self
+                .remove_mismatched_entry(handle, probe, &meta, cancel)
+                .await);
         }
         let mut info = probe.info.clone();
         info.size = Some(meta.len());
         // The answer is the hub's copy: `size` describes it (byte-identical
-        // to the source by the fill's own checks), but the origin object's
-        // modification time does not describe this file — the same absence
-        // the byte cache reports for its CAS copies.
+        // to the source by the fill's own checks). The hub reports no
+        // modification time for it, which pinned delegate info may omit.
         info.mtime = None;
         // A buffering caller (`read_bytes`) gets whole-object `Bytes`,
         // under its own budget: the budget is a property of the request,
@@ -508,7 +648,7 @@ impl HubCacheWrapper {
         {
             release_lease(handle, cancel).await;
             if digest.is_some() {
-                return Ok(None);
+                return Ok(Entry::Unusable);
             }
             return Err(read_bytes_max_bytes_error(cap));
         }
@@ -525,20 +665,27 @@ impl HubCacheWrapper {
             Ok(bytes) => bytes,
             Err(_) => {
                 release_lease(handle, cancel).await;
-                return Ok(None);
+                return Ok(Entry::Unusable);
             }
         };
-        release_lease(handle, cancel).await;
         // Always hashed, never memoized: the digest is computed over the
         // exact bytes about to be returned, so proof and use are one object
         // and no rewrite of the file — however well it forges the memo's
         // identifiers — can slip planted bytes past it. The cost is CPU
-        // over bytes already in memory, not another disk pass.
+        // over bytes already in memory, not another disk pass. The lease is
+        // held through the proof so a failed entry can be removed through it.
         if let Some(expected) = digest
             && Md5::digest(&bytes)[..] != *expected
         {
-            debug!("a hub entry failed its digest proof; serving uncached");
-            return Ok(None);
+            debug!("a hub entry failed its digest proof; removing it");
+            return Ok(self
+                .remove_mismatched_entry(handle, probe, &meta, cancel)
+                .await);
+        }
+        release_lease(handle, cancel).await;
+        if size_contradicted {
+            debug!("a digest-proven hub entry contradicts the declared size; serving uncached");
+            return Ok(Entry::Unusable);
         }
         if let Some(cap) = max_bytes
             && bytes.len() as u64 > cap
@@ -546,10 +693,10 @@ impl HubCacheWrapper {
             return Err(read_bytes_max_bytes_error(cap));
         }
         info.size = Some(bytes.len() as u64);
-        Ok(Some(ReadResult::Bytes { bytes, info }))
+        Ok(Entry::Hit(ReadResult::Bytes { bytes, info }))
     }
 
-    /// Builds the delegate for an entry the hub opened, or `None` for an
+    /// Builds the delegate for an entry the hub opened, or a non-hit for an
     /// entry that cannot be served: a path that does not exist (the
     /// extension trap), a length the object's declared size contradicts, or
     /// bytes that do not carry the `digest` the entry's key names.
@@ -561,13 +708,22 @@ impl HubCacheWrapper {
     /// entry's bytes may not carry the digest its key claims, and serving
     /// them would answer every URL whose stat reports that digest with the
     /// wrong body. Hashing the local file costs one bounded-buffer pass;
-    /// an entry that fails is simply unusable, exactly like the extension
-    /// trap.
+    /// an entry that fails is removed, so one validated fill can replace it.
+    /// Under a digest key the proof, not the declared size, decides whether
+    /// the entry is invalid: an entry that carries its digest is valid for
+    /// every URL declaring that digest, so a size contradiction from one
+    /// URL's stat leaves it in the hub and only this request is served
+    /// uncached.
     ///
-    /// A `None` releases the lease before returning. A delegate carries the
-    /// lease as its guard — the handle IS the guard, so dropping the
-    /// delegate enqueues the close, and the entry is pinned against
-    /// eviction for exactly as long as any clone of the delegate lives.
+    /// A non-hit gives the lease back before returning: an entry proven
+    /// invalid (see `remove_mismatched_entry`) is removed from the hub
+    /// through it with [`ReadHandle::remove`], and any other non-hit only
+    /// releases it. A delegate carries the
+    /// lease as its guard, so dropping the delegate enqueues the close, and
+    /// the entry is pinned against eviction for exactly as long as any clone
+    /// of the delegate lives. `key` is what the entry was opened under: the
+    /// guard opens it again if a hub reconnect drops the lease (see
+    /// `crate::lease`).
     ///
     /// The waits — the digest pass above all, whose budget scales with the
     /// object — race the caller's token, so a cancelled caller stops
@@ -576,11 +732,13 @@ impl HubCacheWrapper {
     /// before any fallback answer is produced.
     pub(crate) async fn serve_leased(
         &self,
-        handle: ReadHandle,
+        opened: Opened,
+        key: &HubKey,
         probe: &ValidatorProbe,
         digest: Option<&[u8]>,
         cancel: Option<&CancellationToken>,
-    ) -> Option<LocalDelegate> {
+    ) -> Entry<LocalDelegate> {
+        let Opened { handle, opening } = opened;
         let Ok(meta) = self
             .fs
             .run(
@@ -591,11 +749,13 @@ impl HubCacheWrapper {
             .await
         else {
             release_lease(handle, cancel).await;
-            return None;
+            return Entry::Unusable;
         };
-        if probe.info.size.is_some_and(|size| size != meta.len()) {
-            release_lease(handle, cancel).await;
-            return None;
+        let size_contradicted = probe.info.size.is_some_and(|size| size != meta.len());
+        if size_contradicted && digest.is_none() {
+            return self
+                .remove_mismatched_entry(handle, probe, &meta, cancel)
+                .await;
         }
         if let Some(expected) = digest
             && !self.proven.contains(handle.path(), &meta, expected)
@@ -611,25 +771,56 @@ impl HubCacheWrapper {
                     file_md5(handle.path().to_path_buf()),
                 )
                 .await;
-            if !hashed.is_ok_and(|hash| hash[..] == *expected) {
-                debug!("a hub entry failed its digest proof; serving uncached");
-                release_lease(handle, cancel).await;
-                return None;
+            match hashed {
+                Ok(hash) if hash[..] == *expected => {
+                    self.proven.record(handle.path(), &meta, expected);
+                }
+                // The bytes were read and do not carry the digest: invalid.
+                Ok(_) => {
+                    debug!("a hub entry failed its digest proof; removing it");
+                    return self
+                        .remove_mismatched_entry(handle, probe, &meta, cancel)
+                        .await;
+                }
+                // The proof could not run (a stall, an IO error, the
+                // caller's token): nothing is known about the entry.
+                Err(_) => {
+                    release_lease(handle, cancel).await;
+                    return Entry::Unusable;
+                }
             }
-            self.proven.record(handle.path(), &meta, expected);
+        }
+        if size_contradicted {
+            debug!("a digest-proven hub entry contradicts the declared size; serving uncached");
+            release_lease(handle, cancel).await;
+            return Entry::Unusable;
         }
         let mut info = probe.info.clone();
         info.size = Some(meta.len());
         // The answer is the hub's copy: `size` describes it (byte-identical
-        // to the source by the fill's own checks), but the origin object's
-        // modification time does not describe this file — the same absence
-        // the byte cache reports for its CAS copies.
+        // to the source by the fill's own checks). The hub reports no
+        // modification time for it, which pinned delegate info may omit.
         info.mtime = None;
         let path = handle.path().to_path_buf();
-        Some(LocalDelegate {
+        let fingerprint = crate::lease::Fingerprint::collect(
+            &self.fs,
+            self.io_deadline(),
+            crate::lease::SlotWait::FailFast(cancel),
+            &path,
+            &meta,
+        )
+        .await;
+        #[cfg(test)]
+        self.pause_before_pin().await;
+        let Some(claim) = opening.pin(&handle) else {
+            debug!("a removal of a hub entry overtook its serve; serving uncached");
+            release_lease(handle, cancel).await;
+            return Entry::Unusable;
+        };
+        Entry::Hit(LocalDelegate {
             path,
             info,
-            guard: Some(Arc::new(handle)),
+            guard: Some(self.leases.pin(handle, claim, key, fingerprint)),
         })
     }
 
@@ -653,18 +844,15 @@ impl HubCacheWrapper {
             metrics::record_fill(op, FillOutcome::Skipped(SkipReason::NoSlot));
             return FillStart::Skipped;
         };
-        // No usable size means no reservation: the hub reserves by size and
-        // refuses a zero-byte one outright, and the commit check needs the
-        // declared count. Skipping up front keeps a routine empty object
-        // from collecting a hub error on every read.
-        let Some(expected) = probe.info.size.filter(|size| *size > 0) else {
-            metrics::record_fill(op, FillOutcome::Skipped(SkipReason::NoSize));
-            return FillStart::Skipped;
+        // Skipping an unknown or zero size up front keeps a routine empty
+        // object from collecting a hub error on every read.
+        let expected = match self.fill_size(&probe.info) {
+            Ok(expected) => expected,
+            Err(reason) => {
+                metrics::record_fill(op, FillOutcome::Skipped(reason));
+                return FillStart::Skipped;
+            }
         };
-        if self.max_object_bytes.is_some_and(|cap| expected > cap) {
-            metrics::record_fill(op, FillOutcome::Skipped(SkipReason::OverCap));
-            return FillStart::Skipped;
-        }
         let opened = match race_hub(
             cancel,
             self.client
@@ -779,7 +967,7 @@ impl FsHealth {
         Self::with_slots(FS_MAX_INFLIGHT)
     }
 
-    fn with_slots(slots: usize) -> Self {
+    pub(crate) fn with_slots(slots: usize) -> Self {
         Self {
             stalled_until: std::sync::Mutex::new(None),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
@@ -798,7 +986,17 @@ impl FsHealth {
         }
     }
 
-    fn note_stall(&self) {
+    /// Whether a missed budget has latched a cooldown that is still running,
+    /// without clearing an expired one.
+    #[cfg(test)]
+    pub(crate) fn stall_latched(&self) -> bool {
+        self.stalled_until
+            .lock()
+            .expect("FsHealth mutex poisoned")
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    pub(crate) fn note_stall(&self) {
         let mut stalled = self.stalled_until.lock().expect("FsHealth mutex poisoned");
         *stalled = Some(tokio::time::Instant::now() + FS_STALL_COOLDOWN);
     }
@@ -825,7 +1023,31 @@ impl FsHealth {
         cancel: Option<&CancellationToken>,
         op: impl Future<Output = std::io::Result<T>> + Send + 'static,
     ) -> std::io::Result<T> {
-        self.run_inner(limit, cancel, op, true).await
+        self.run_inner(limit, cancel, op, true, false).await
+    }
+
+    /// Like [`FsHealth::run`], except that with every slot taken it waits up
+    /// to `limit` for one to free, rather than failing at once. For
+    /// background work that is not answering a caller (re-acquiring held
+    /// delegates' leases after a reconnect), where a slot table busy with
+    /// healthy serves is no reason to give anything up. A stall cooldown
+    /// still fails it at once.
+    pub(crate) async fn run_waiting<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        op: impl Future<Output = std::io::Result<T>> + Send + 'static,
+    ) -> std::io::Result<T> {
+        self.run_inner(limit, None, op, true, true).await
+    }
+
+    /// [`FsHealth::run_waiting`] without the stall latch, as
+    /// [`FsHealth::run_unlatched`] is to [`FsHealth::run`].
+    pub(crate) async fn run_unlatched_waiting<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        op: impl Future<Output = std::io::Result<T>> + Send + 'static,
+    ) -> std::io::Result<T> {
+        self.run_inner(limit, None, op, false, true).await
     }
 
     /// Like [`FsHealth::run`], except an expired budget latches no
@@ -840,7 +1062,7 @@ impl FsHealth {
         cancel: Option<&CancellationToken>,
         op: impl Future<Output = std::io::Result<T>> + Send + 'static,
     ) -> std::io::Result<T> {
-        self.run_inner(limit, cancel, op, false).await
+        self.run_inner(limit, cancel, op, false, false).await
     }
 
     async fn run_inner<T: Send + 'static>(
@@ -849,6 +1071,7 @@ impl FsHealth {
         cancel: Option<&CancellationToken>,
         op: impl Future<Output = std::io::Result<T>> + Send + 'static,
         latch: bool,
+        wait_for_slot: bool,
     ) -> std::io::Result<T> {
         if !self.available() {
             return Err(std::io::Error::new(
@@ -856,7 +1079,15 @@ impl FsHealth {
                 "the hub cache filesystem is in its stall cooldown",
             ));
         }
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+        let slot = if wait_for_slot {
+            match tokio::time::timeout(limit, self.slots.clone().acquire_owned()).await {
+                Ok(Ok(slot)) => Some(slot),
+                _ => None,
+            }
+        } else {
+            self.slots.clone().try_acquire_owned().ok()
+        };
+        let Some(slot) = slot else {
             // Every slot belongs to an operation that has not finished — on
             // a stalled mount, to the abandoned operations themselves.
             return Err(std::io::Error::new(
@@ -907,74 +1138,100 @@ impl FsHealth {
 /// pins identifiers a non-root local writer cannot restore — on Unix the
 /// device, inode, and change time, which the kernel advances on every
 /// write (including the timestamp restore itself) and refuses to move
-/// back. Where no such identifier exists the memo stays empty and every
-/// serve re-proves; a root-privileged writer is outside the threat model,
-/// as the configuration guide's trust-boundary note states. The set is
-/// bounded by clearing it when full — crude, but a cleared record only
-/// costs one re-hash.
+/// back. Where no such identifier exists, [`ProofKey::of`] has no key, the
+/// memo stays empty, and every serve re-proves; a root-privileged writer is
+/// outside the threat model, as the configuration guide's trust-boundary
+/// note states. The set is bounded by clearing it when full — crude, but a
+/// cleared record only costs one re-hash.
+///
+/// Windows has no such identifier in the metadata a serve reads. NTFS's
+/// change time is writable by any process holding the file's write-attribute
+/// right (`SetFileInformationByHandle` with `FILE_BASIC_INFO` sets it along
+/// with the other three timestamps), and the volume serial number and file
+/// index stay the same across an in-place rewrite, so every serve there
+/// re-proves.
 #[derive(Default)]
 pub(crate) struct DigestProofs {
-    #[cfg(unix)]
     proven: std::sync::Mutex<std::collections::HashSet<ProofKey>>,
 }
 
-#[cfg(unix)]
+/// One proven file state: the only value [`DigestProofs::record`] stores and
+/// [`DigestProofs::contains`] looks up, built by [`ProofKey::of`] alone.
 #[derive(Hash, PartialEq, Eq)]
 struct ProofKey {
     path: std::path::PathBuf,
     len: u64,
     mtime: Option<std::time::SystemTime>,
-    /// `(dev, ino, ctime, ctime_nsec)`: the identity a non-root local
-    /// writer cannot forge or restore.
-    identity: (u64, u64, i64, i64),
+    /// The identifiers a non-root local writer cannot forge or restore.
+    unforgeable: Unforgeable,
     digest: Vec<u8>,
+}
+
+/// `(dev, ino, ctime, ctime_nsec)`.
+#[cfg(unix)]
+type Unforgeable = (u64, u64, i64, i64);
+
+/// Uninhabited: no platform but Unix has an identifier to pin.
+#[cfg(not(unix))]
+type Unforgeable = std::convert::Infallible;
+
+impl ProofKey {
+    /// The key for `digest` over the file at `path` whose metadata is
+    /// `meta`, or `None` where the platform has no unforgeable identifier
+    /// to pin the state with.
+    fn of(path: &Path, meta: &std::fs::Metadata, digest: &[u8]) -> Option<Self> {
+        Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            unforgeable: unforgeable(meta)?,
+            digest: digest.to_vec(),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature is shared with the platforms that have no identifier"
+)]
+fn unforgeable(meta: &std::fs::Metadata) -> Option<Unforgeable> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn unforgeable(_meta: &std::fs::Metadata) -> Option<Unforgeable> {
+    None
 }
 
 /// The most proofs retained at once. Far above any realistic working set of
 /// distinct cached objects served between process restarts.
-#[cfg(unix)]
 const DIGEST_PROOF_CAP: usize = 1024;
 
 impl DigestProofs {
-    #[cfg(unix)]
-    fn key(path: &Path, meta: &std::fs::Metadata, digest: &[u8]) -> ProofKey {
-        use std::os::unix::fs::MetadataExt as _;
-        ProofKey {
-            path: path.to_path_buf(),
-            len: meta.len(),
-            mtime: meta.modified().ok(),
-            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-            digest: digest.to_vec(),
-        }
-    }
-
-    #[cfg(unix)]
+    /// Whether `digest` is already proven for this exact file state.
     pub(crate) fn contains(&self, path: &Path, meta: &std::fs::Metadata, digest: &[u8]) -> bool {
-        self.proven
-            .lock()
-            .expect("DigestProofs mutex poisoned")
-            .contains(&Self::key(path, meta, digest))
+        ProofKey::of(path, meta, digest).is_some_and(|key| {
+            self.proven
+                .lock()
+                .expect("DigestProofs mutex poisoned")
+                .contains(&key)
+        })
     }
 
-    /// Without a kernel-maintained change identifier, a rewrite can be made
-    /// invisible to any key this memo could build, so nothing is ever
-    /// remembered and every serve re-proves.
-    #[cfg(not(unix))]
-    pub(crate) fn contains(&self, _path: &Path, _meta: &std::fs::Metadata, _digest: &[u8]) -> bool {
-        false
-    }
-
-    #[cfg(unix)]
+    /// Remembers that `digest` was proven for this exact file state; a no-op
+    /// where the state cannot be pinned.
     pub(crate) fn record(&self, path: &Path, meta: &std::fs::Metadata, digest: &[u8]) {
+        let Some(key) = ProofKey::of(path, meta, digest) else {
+            return;
+        };
         let mut proven = self.proven.lock().expect("DigestProofs mutex poisoned");
         if proven.len() >= DIGEST_PROOF_CAP {
             proven.clear();
         }
-        proven.insert(Self::key(path, meta, digest));
+        proven.insert(key);
     }
-
-    #[cfg(not(unix))]
-    pub(crate) fn record(&self, _path: &Path, _meta: &std::fs::Metadata, _digest: &[u8]) {}
 }
 
 /// Releases a hit's lease: acknowledged when someone is still waiting,
@@ -1081,7 +1338,7 @@ pub(crate) async fn fill_from_bytes(
 
 /// The md5 of the file at `path`, computed in bounded chunks so an
 /// arbitrarily large entry is never buffered whole.
-async fn file_md5(path: std::path::PathBuf) -> std::io::Result<[u8; 16]> {
+pub(crate) async fn file_md5(path: std::path::PathBuf) -> std::io::Result<[u8; 16]> {
     use tokio::io::AsyncReadExt as _;
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Md5::new();
@@ -1420,6 +1677,492 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn size_mismatched_entries_refill_once_then_hit() {
+        for length in [0, CONTENT.len() - 1, CONTENT.len() + 1] {
+            for operation in ["read", "bytes", "materialize"] {
+                let fx = fixture(|_| {}).await;
+                fx.hub.seed_entry(&expected_key(), "bin", &vec![0; length]);
+                for _ in 0..2 {
+                    let mut request = read_request(ADDRESS);
+                    let result = match operation {
+                        "bytes" => {
+                            request.extensions.insert(READ_TO_BYTES_EXTENSION, vec![1]);
+                            fx.wrapper.read(request, None).await.unwrap()
+                        }
+                        "materialize" => ReadResult::LocalDelegate(
+                            fx.wrapper.materialize(request, None).await.unwrap(),
+                        ),
+                        _ => fx.wrapper.read(request, None).await.unwrap(),
+                    };
+                    assert_eq!(collect(result).await, CONTENT, "{operation}/{length}");
+                    fx.wrapper.client.quiesce().await;
+                }
+                assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+                assert_eq!(fx.hub.counters().opens_for_write, 1);
+                assert_eq!(fx.hub.counters().removes, 1);
+                assert_eq!(fx.wrapper.client.pending_ops(), 0);
+                fx.hub.wait_for_open_handles(0).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_read_lease_preserves_file_and_later_sole_reader_repairs() {
+        for buffered in [false, true] {
+            let fx = fixture(|_| {}).await;
+            fx.hub.seed_entry(&expected_key(), "bin", CONTENT);
+            let held = fx
+                .wrapper
+                .materialize(read_request(ADDRESS), None)
+                .await
+                .unwrap();
+            tokio::fs::write(&held.path, b"short").await.unwrap();
+            let mut request = read_request(ADDRESS);
+            if buffered {
+                request.extensions.insert(READ_TO_BYTES_EXTENSION, vec![1]);
+            }
+            assert_eq!(
+                collect(fx.wrapper.read(request, None).await.unwrap()).await,
+                CONTENT
+            );
+            assert_eq!(tokio::fs::read(&held.path).await.unwrap(), b"short");
+            assert_eq!(fx.hub.counters().opens_for_write, 0);
+            assert_eq!(fx.hub.counters().removes, 0);
+            drop(held);
+            fx.wrapper.client.quiesce().await;
+            assert_eq!(fx.hub.committed_bytes(&expected_key()).unwrap(), b"short");
+            assert_eq!(
+                collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap()).await,
+                CONTENT
+            );
+            assert_eq!(
+                collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap()).await,
+                CONTENT
+            );
+            fx.wrapper.client.quiesce().await;
+            assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 2);
+            assert_eq!(fx.hub.counters().opens_for_write, 1);
+            assert_eq!(fx.hub.counters().removes, 1);
+            assert_eq!(fx.wrapper.client.pending_ops(), 0);
+            fx.hub.wait_for_open_handles(0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_and_zero_origin_sizes_do_not_remove_empty_hits() {
+        for size in [None, Some(0)] {
+            for buffered in [false, true] {
+                let fx = fixture(|_| {}).await;
+                *fx.probe.stat_size.lock().unwrap() = size;
+                fx.hub.seed_entry(&expected_key(), "bin", b"");
+                let mut request = read_request(ADDRESS);
+                if buffered {
+                    request.extensions.insert(READ_TO_BYTES_EXTENSION, vec![1]);
+                }
+                assert!(
+                    collect(fx.wrapper.read(request, None).await.unwrap())
+                        .await
+                        .is_empty()
+                );
+                fx.wrapper.client.quiesce().await;
+                assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+                assert_eq!(fx.hub.counters().removes, 0);
+                assert_eq!(fx.hub.counters().opens_for_write, 0);
+                fx.hub.wait_for_open_handles(0).await;
+            }
+        }
+    }
+
+    /// A removal is only ever the first half of a repair: an invalid entry
+    /// no fill of this layer could replace stays in the hub, and the request
+    /// is served uncached. That covers a nonempty entry under a zero declared
+    /// size, an entry failing its digest proof under an unknown or zero
+    /// size, and a contradicted entry while filling is disabled or the object
+    /// is over `max_object_bytes`, on `read`, `read_bytes` and `materialize`.
+    #[tokio::test]
+    async fn invalid_entries_no_fill_could_replace_are_left_in_place() {
+        let claimed = Md5::digest(CONTENT).to_vec();
+        let wrong: Vec<u8> = CONTENT.iter().map(|byte| byte.wrapping_add(1)).collect();
+        let full = Some(CONTENT.len() as u64);
+        struct Case<'a> {
+            name: &'a str,
+            digest: bool,
+            size: Option<u64>,
+            config: Option<(&'a str, i64)>,
+            entry: &'a [u8],
+        }
+        let cases = [
+            Case {
+                name: "nonempty entry, zero size",
+                digest: false,
+                size: Some(0),
+                config: None,
+                entry: CONTENT,
+            },
+            Case {
+                name: "failed digest, unknown size",
+                digest: true,
+                size: None,
+                config: None,
+                entry: &wrong,
+            },
+            Case {
+                name: "failed digest, zero size",
+                digest: true,
+                size: Some(0),
+                config: None,
+                entry: &wrong,
+            },
+            Case {
+                name: "short entry, filling disabled",
+                digest: false,
+                size: full,
+                config: Some(("max_streaming_fills", 0)),
+                entry: b"short",
+            },
+            Case {
+                name: "short entry, over max_object_bytes",
+                digest: false,
+                size: full,
+                config: Some(("max_object_bytes", 4)),
+                entry: b"short",
+            },
+        ];
+        for Case {
+            name: case,
+            digest,
+            size,
+            config: extra,
+            entry,
+        } in cases
+        {
+            for operation in ["read", "bytes", "materialize"] {
+                let fx = fixture(|config| {
+                    if digest {
+                        config.insert(
+                            "key_scheme".to_string(),
+                            ConfigValue::String("omni-client-compat".to_string()),
+                        );
+                    }
+                    if let Some((name, value)) = extra {
+                        config.insert(name.to_string(), ConfigValue::Int(value));
+                    }
+                })
+                .await;
+                *fx.probe.stat_size.lock().unwrap() = size;
+                let key = if digest {
+                    *fx.probe.md5.lock().unwrap() = Some(claimed.clone());
+                    fx.hub.seed_entry(&digest_key(&claimed), "usd", entry);
+                    digest_key(&claimed)
+                } else {
+                    fx.hub.seed_entry(&expected_key(), "bin", entry);
+                    expected_key()
+                };
+
+                let mut request = read_request(ADDRESS);
+                match operation {
+                    "materialize" => {
+                        let error = fx
+                            .wrapper
+                            .materialize(request, None)
+                            .await
+                            .expect_err("the inner layer stages no files");
+                        assert_eq!(error.code(), ErrorCode::Unsupported, "{case}/{operation}");
+                        assert_eq!(fx.probe.materializes.load(Ordering::SeqCst), 1);
+                    }
+                    _ => {
+                        if operation == "bytes" {
+                            request.extensions.insert(READ_TO_BYTES_EXTENSION, vec![1]);
+                        }
+                        let result = fx.wrapper.read(request, None).await.unwrap();
+                        assert_eq!(collect(result).await, CONTENT, "{case}/{operation}");
+                    }
+                }
+                fx.wrapper.client.quiesce().await;
+                let counters = fx.hub.counters();
+                assert_eq!(
+                    counters.opens_for_read, 1,
+                    "{case}/{operation}: the hub is asked"
+                );
+                assert_eq!(
+                    counters.removes, 0,
+                    "{case}/{operation}: nothing is removed"
+                );
+                assert_eq!(
+                    counters.opens_for_write, 0,
+                    "{case}/{operation}: nothing is filled"
+                );
+                assert_eq!(
+                    fx.hub.committed_bytes(&key).as_deref(),
+                    Some(entry),
+                    "{case}/{operation}: the entry stays"
+                );
+                fx.hub.wait_for_open_handles(0).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_refill_validator_drift_does_not_publish() {
+        let fx = fixture(|_| {}).await;
+        fx.hub.seed_entry(&expected_key(), "bin", b"");
+        *fx.probe.read_etag.lock().unwrap() = Some("v2".into());
+        assert_eq!(
+            collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap()).await,
+            CONTENT
+        );
+        fx.wrapper.client.quiesce().await;
+        assert!(fx.hub.entry(&expected_key()).is_none());
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hub.counters().opens_for_write, 1);
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    async fn repair_test_lease(fx: &crate::testing::Fixture) -> Option<ReadHandle> {
+        match fx
+            .wrapper
+            .client
+            .open_for_read(&expected_key(), "test", "bin")
+            .await
+            .unwrap()
+        {
+            ReadOpen::Opened(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_remove_closes_without_removing_or_refilling() {
+        let fx = fixture(|_| {}).await;
+        assert!(repair_test_lease(&fx).await.is_none());
+        fx.hub.seed_entry(&expected_key(), "bin", b"");
+        let handle = repair_test_lease(&fx).await.unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let removal = Removal::begin(handle.path()).unwrap();
+        let entry: Entry<()> = remove_bad_entry(handle, removal, Some(&token)).await;
+        assert!(matches!(entry, Entry::Unusable));
+        fx.wrapper.client.quiesce().await;
+        assert!(fx.hub.entry(&expected_key()).is_some());
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(fx.hub.counters().removes, 0);
+        assert_eq!(fx.hub.counters().opens_for_write, 0);
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    #[tokio::test]
+    async fn failed_remove_does_not_offer_a_refill() {
+        let fx = fixture(|_| {}).await;
+        fx.hub.seed_entry(&expected_key(), "bin", b"");
+        let handle = repair_test_lease(&fx).await.unwrap();
+        fx.hub.shutdown();
+        let removal = Removal::begin(handle.path()).unwrap();
+        let entry: Entry<()> = remove_bad_entry(handle, removal, None).await;
+        assert!(matches!(entry, Entry::Unusable));
+        fx.wrapper.client.quiesce().await;
+        assert!(fx.hub.entry(&expected_key()).is_some());
+        assert_eq!(fx.hub.counters().opens_for_write, 0);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    #[test]
+    fn a_repaired_entry_records_one_repaired_miss_and_one_fill() {
+        for operation in ["read", "materialize"] {
+            let recorder = crate::testing::TestRecorder::default();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            ::metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(async {
+                    let fx = fixture(|_| {}).await;
+                    fx.hub.seed_entry(&expected_key(), "bin", b"");
+                    match operation {
+                        "read" => {
+                            collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap())
+                                .await;
+                        }
+                        _ => {
+                            drop(
+                                fx.wrapper
+                                    .materialize(read_request(ADDRESS), None)
+                                    .await
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                    fx.wrapper.client.quiesce().await;
+                    fx.hub.wait_for_open_handles(0).await;
+                })
+            });
+            assert_eq!(
+                recorder.count(
+                    "ovstorage_hub_cache_requests_total",
+                    &[
+                        ("op", operation),
+                        ("outcome", "miss"),
+                        ("reason", "entry_repaired")
+                    ]
+                ),
+                1
+            );
+            for reason in ["entry_unusable", "not_cached"] {
+                assert_eq!(
+                    recorder.count(
+                        "ovstorage_hub_cache_requests_total",
+                        &[("op", operation), ("outcome", "miss"), ("reason", reason)]
+                    ),
+                    0,
+                    "{operation}/{reason}"
+                );
+            }
+            assert_eq!(
+                recorder.count(
+                    "ovstorage_hub_cache_fills_total",
+                    &[
+                        ("op", operation),
+                        ("outcome", "committed"),
+                        ("reason", "filled")
+                    ]
+                ),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_remove_releases_lease_and_does_not_refill() {
+        let fx = fixture(|_| {}).await;
+        fx.hub.seed_entry(&expected_key(), "bin", b"");
+        fx.hub
+            .fault_next_remove(&expected_key(), true, Duration::ZERO);
+        assert_eq!(
+            collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap()).await,
+            CONTENT
+        );
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.hub.counters().removes, 1);
+        assert_eq!(fx.hub.counters().opens_for_write, 0);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hub.committed_bytes(&expected_key()).unwrap(), b"");
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_remove_times_out_without_refill_and_settles() {
+        let fx = fixture(|config| {
+            config.insert("timeout_ms".into(), ConfigValue::Int(100));
+        })
+        .await;
+        fx.hub.seed_entry(&expected_key(), "bin", b"");
+        fx.hub
+            .fault_next_remove(&expected_key(), false, Duration::from_millis(200));
+        assert_eq!(
+            collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap()).await,
+            CONTENT
+        );
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.hub.counters().removes, 1);
+        assert_eq!(fx.hub.counters().opens_for_write, 0);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.wrapper.client.pending_ops(), 0);
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_remove_is_terminal_and_server_stop_interrupts_delay() {
+        for stop in [false, true] {
+            let fx = fixture(|_| {}).await;
+            fx.hub.seed_entry(&expected_key(), "bin", b"");
+            let delay = if stop {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(200)
+            };
+            fx.hub.fault_next_remove(&expected_key(), true, delay);
+            let token = CancellationToken::new();
+            let read = fx.wrapper.read(read_request(ADDRESS), Some(token.clone()));
+            let cancel = async {
+                fx.hub
+                    .wait_for("remove received", |hub| hub.counters().removes == 1)
+                    .await;
+                token.cancel();
+            };
+            let (result, ()) = tokio::join!(read, cancel);
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Cancelled);
+            assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+            assert_eq!(fx.hub.counters().opens_for_write, 0);
+            if stop {
+                fx.hub.shutdown();
+            }
+            fx.wrapper.client.quiesce().await;
+            fx.hub.wait_for_open_handles(0).await;
+            assert_eq!(fx.wrapper.client.pending_ops(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_filesystem_failures_close_without_removing_or_refilling() {
+        for directory in [false, true] {
+            let fx = fixture(|_| {}).await;
+            let path = fx.hub.seed_entry(&expected_key(), "bin", CONTENT);
+            tokio::fs::remove_file(&path).await.unwrap();
+            if directory {
+                tokio::fs::create_dir(&path).await.unwrap();
+                *fx.probe.stat_size.lock().unwrap() = None;
+            }
+            let mut request = read_request(ADDRESS);
+            request.extensions.insert(READ_TO_BYTES_EXTENSION, vec![1]);
+            assert_eq!(
+                collect(fx.wrapper.read(request, None).await.unwrap()).await,
+                CONTENT
+            );
+            fx.wrapper.client.quiesce().await;
+            assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(fx.hub.counters().removes, 0);
+            assert_eq!(fx.hub.counters().opens_for_write, 0);
+            fx.hub.wait_for_open_handles(0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn size_mismatched_non_file_entries_are_served_uncached_without_removal() {
+        for operation in ["read", "bytes", "materialize"] {
+            let fx = fixture(|_| {}).await;
+            let path = fx.hub.seed_entry(&expected_key(), "bin", CONTENT);
+            tokio::fs::remove_file(&path).await.unwrap();
+            tokio::fs::create_dir(&path).await.unwrap();
+            let mut request = read_request(ADDRESS);
+            match operation {
+                "materialize" => {
+                    let error = fx
+                        .wrapper
+                        .materialize(request, None)
+                        .await
+                        .expect_err("the inner layer's answer propagates");
+                    assert_eq!(error.code(), ErrorCode::Unsupported);
+                    assert_eq!(fx.probe.materializes.load(Ordering::SeqCst), 1);
+                    assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+                }
+                _ => {
+                    if operation == "bytes" {
+                        request.extensions.insert(READ_TO_BYTES_EXTENSION, vec![1]);
+                    }
+                    let result = fx.wrapper.read(request, None).await.unwrap();
+                    assert_eq!(collect(result).await, CONTENT, "{operation}");
+                    assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1, "{operation}");
+                }
+            }
+            fx.wrapper.client.quiesce().await;
+            assert_eq!(fx.hub.counters().removes, 0, "{operation}");
+            assert_eq!(fx.hub.counters().opens_for_write, 0, "{operation}");
+            assert!(tokio::fs::metadata(&path).await.unwrap().is_dir());
+            fx.hub.wait_for_open_handles(0).await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_fill_race_against_a_still_filling_writer_skips_without_disturbing_it() {
         let fx = fixture(|_| {}).await;
         let holder = HubCacheClient::new(HubClientConfig {
@@ -1574,6 +2317,7 @@ mod tests {
             endpoint: fx.hub.endpoint(),
             ..HubClientConfig::default()
         });
+        let opening = crate::removal::Opening::begin();
         let ovstorage_hub_client::ReadOpen::Opened(handle) =
             client.open_for_read(&key, "test", "usd").await.unwrap()
         else {
@@ -1586,11 +2330,26 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
 
+        let hub_key = HubKey {
+            key,
+            extension: "usd".to_string(),
+            provider: "test".to_string(),
+            digest: Some(claimed.clone()),
+        };
         let served = fx
             .wrapper
-            .serve_leased(handle, &probe, Some(&claimed), Some(&token))
+            .serve_leased(
+                crate::removal::Opened { handle, opening },
+                &hub_key,
+                &probe,
+                Some(&claimed),
+                Some(&token),
+            )
             .await;
-        assert!(served.is_none(), "a cancelled wait serves nothing");
+        assert!(
+            matches!(served, Entry::Unusable),
+            "a cancelled wait serves nothing"
+        );
 
         client.quiesce().await;
         fx.wrapper.client.quiesce().await;
@@ -1617,10 +2376,14 @@ mod tests {
             .expect("no cooldown was latched by the unlatched overrun");
     }
 
-    /// One proof per file state: the record pins path, length, mtime and
-    /// digest, so any change re-proves and the set stays bounded.
+    /// One proof per file state where the platform can pin one: the record
+    /// pins path, length, mtime, the platform's unforgeable identifiers and
+    /// digest, so any change re-proves and the set stays bounded. Where no
+    /// unforgeable identifier exists (every platform but Unix), nothing is
+    /// remembered and every check misses.
     #[tokio::test]
     async fn digest_proofs_pin_the_exact_file_state() {
+        let remembers = cfg!(unix);
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("entry.bin");
         std::fs::write(&path, CONTENT).expect("stages");
@@ -1630,39 +2393,46 @@ mod tests {
 
         assert!(!proofs.contains(&path, &meta, &digest));
         proofs.record(&path, &meta, &digest);
-        assert!(proofs.contains(&path, &meta, &digest));
+        assert_eq!(
+            proofs.contains(&path, &meta, &digest),
+            remembers,
+            "an unchanged file state matches its record exactly where the platform pins one"
+        );
+        assert_eq!(
+            proofs.contains(&path, &std::fs::metadata(&path).expect("stats"), &digest),
+            remembers,
+            "a fresh stat of the unchanged file builds the same key"
+        );
         // A different digest for the same state is a different proof.
         assert!(!proofs.contains(&path, &meta, b"other"));
 
         // A same-length rewrite with the modification time restored — the
-        // forgery a local writer can actually produce — still misses: the
-        // change time advanced on both writes and cannot be moved back. The
-        // sleep spans the filesystem clock's coarse granularity, as the gap
-        // between a real proof and a real rewrite always does.
-        #[cfg(unix)]
-        {
-            std::thread::sleep(Duration::from_millis(30));
-            let mtime = meta.modified().expect("mtime");
-            std::fs::write(&path, b"planted bytes!!").expect("rewrites in place");
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .expect("reopens");
-            file.set_times(std::fs::FileTimes::new().set_modified(mtime))
-                .expect("restores the modification time");
-            drop(file);
-            let restored = std::fs::metadata(&path).expect("stats");
-            assert_eq!(restored.len(), meta.len(), "the forgery preserves length");
-            assert_eq!(
-                restored.modified().ok(),
-                meta.modified().ok(),
-                "the forgery restores the modification time"
-            );
-            assert!(
-                !proofs.contains(&path, &restored, &digest),
-                "a restored surface state must not satisfy the memo"
-            );
-        }
+        // forgery a local writer can actually produce — still misses: on
+        // Unix the change time advanced on both writes and cannot be moved
+        // back; elsewhere nothing was remembered. The sleep spans the
+        // filesystem clock's coarse granularity, as the gap between a real
+        // proof and a real rewrite always does.
+        std::thread::sleep(Duration::from_millis(30));
+        let mtime = meta.modified().expect("mtime");
+        std::fs::write(&path, b"planted bytes!!").expect("rewrites in place");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopens");
+        file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .expect("restores the modification time");
+        drop(file);
+        let restored = std::fs::metadata(&path).expect("stats");
+        assert_eq!(restored.len(), meta.len(), "the forgery preserves length");
+        assert_eq!(
+            restored.modified().ok(),
+            meta.modified().ok(),
+            "the forgery restores the modification time"
+        );
+        assert!(
+            !proofs.contains(&path, &restored, &digest),
+            "a restored surface state must not satisfy the memo"
+        );
 
         // A rewrite produces a new length (or timestamp) and re-proves.
         std::fs::write(&path, b"rewritten with another length").expect("rewrites");
@@ -1772,6 +2542,17 @@ mod tests {
         .key
     }
 
+    fn digest_key_at(url: &str, digest: &[u8]) -> HubKey {
+        hub_key(
+            KeyScheme::OmniClientCompat,
+            "local",
+            &Url::parse(url).unwrap(),
+            ETAG,
+            Some(digest),
+        )
+        .expect("a digest keys")
+    }
+
     #[tokio::test]
     async fn a_digest_bearing_object_fills_under_the_compat_hash_tier() {
         let fx = fixture(|config| {
@@ -1843,10 +2624,11 @@ mod tests {
     /// omni.client copies bodies into the hub with the origin's
     /// `Content-MD5` passed through unverified, so a foreign digest entry's
     /// bytes may not carry the digest its key claims. A hit proves the
-    /// bytes before serving them; an entry that fails is unusable and the
-    /// read degrades to the backend — on both serve shapes.
+    /// bytes before serving them; an entry that fails is never served. It is
+    /// removed and refilled from the backend with bytes that carry the
+    /// digest, so the next read is a hit — on both serve shapes.
     #[tokio::test]
-    async fn a_foreign_digest_entry_whose_bytes_do_not_match_its_key_is_never_served() {
+    async fn a_foreign_digest_entry_whose_bytes_do_not_match_its_key_is_repaired() {
         for to_bytes in [false, true] {
             let fx = fixture(|config| {
                 config.insert(
@@ -1880,6 +2662,65 @@ mod tests {
                 "the backend answers instead (to_bytes: {to_bytes})"
             );
             fx.wrapper.client.quiesce().await;
+            assert_eq!(fx.hub.counters().removes, 1, "to_bytes: {to_bytes}");
+            assert_eq!(
+                fx.hub.committed_bytes(&digest_key(&claimed)).as_deref(),
+                Some(CONTENT),
+                "the entry is refilled with proven bytes (to_bytes: {to_bytes})"
+            );
+
+            let again = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+            assert_eq!(collect(again).await, CONTENT);
+            assert_eq!(
+                fx.probe.reads.load(Ordering::SeqCst),
+                1,
+                "the repaired entry answers the next read (to_bytes: {to_bytes})"
+            );
+            fx.wrapper.client.quiesce().await;
+            fx.hub.wait_for_open_handles(0).await;
+        }
+    }
+
+    /// Under a digest key the digest proof, not one URL's declared size,
+    /// decides whether a shared entry is invalid: an entry whose bytes carry
+    /// the digest stays in the hub when a stat contradicts its length, and
+    /// only that request is served uncached.
+    #[tokio::test]
+    async fn a_digest_proven_entry_is_kept_when_the_declared_size_contradicts_it() {
+        for to_bytes in [false, true] {
+            let fx = fixture(|config| {
+                config.insert(
+                    "key_scheme".to_string(),
+                    ConfigValue::String("omni-client-compat".to_string()),
+                );
+            })
+            .await;
+            let claimed = Md5::digest(CONTENT).to_vec();
+            *fx.probe.md5.lock().unwrap() = Some(claimed.clone());
+            *fx.probe.stat_size.lock().unwrap() = Some(CONTENT.len() as u64 + 7);
+            fx.hub.seed_entry(&digest_key(&claimed), "usd", CONTENT);
+
+            let mut request = read_request(ADDRESS);
+            if to_bytes {
+                request
+                    .extensions
+                    .insert(READ_TO_BYTES_EXTENSION.to_string(), vec![1]);
+            }
+            let result = fx.wrapper.read(request, None).await.unwrap();
+            assert_eq!(collect(result).await, CONTENT);
+            assert_eq!(
+                fx.probe.reads.load(Ordering::SeqCst),
+                1,
+                "the contradicted entry is not served (to_bytes: {to_bytes})"
+            );
+            fx.wrapper.client.quiesce().await;
+            assert_eq!(fx.hub.counters().removes, 0, "to_bytes: {to_bytes}");
+            assert_eq!(fx.hub.counters().opens_for_write, 0, "to_bytes: {to_bytes}");
+            assert_eq!(
+                fx.hub.committed_bytes(&digest_key(&claimed)).as_deref(),
+                Some(CONTENT),
+                "the proven entry stays (to_bytes: {to_bytes})"
+            );
             fx.hub.wait_for_open_handles(0).await;
         }
     }
@@ -1913,6 +2754,7 @@ mod tests {
             .expect("the inner layer serves what the hub could not prove");
         assert_eq!(collect(result).await, CONTENT);
         assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hub.counters().removes, 0);
         fx.wrapper.client.quiesce().await;
         fx.hub.wait_for_open_handles(0).await;
     }
@@ -1938,6 +2780,187 @@ mod tests {
             fx.probe.reads.load(Ordering::SeqCst),
             0,
             "the proven entry answers"
+        );
+        fx.wrapper.client.quiesce().await;
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    /// Compat identity is the origin-reported content digest alone: the
+    /// bytes are checked against that digest, but the entry is not tied to
+    /// a URL. A second URL declaring it receives the first URL's cached bytes.
+    #[tokio::test]
+    async fn a_second_url_declaring_the_same_digest_is_served_the_first_urls_bytes() {
+        const OTHER: &str = "test:///elsewhere/other.usd";
+        const OTHER_CONTENT: &[u8] = b"a different one";
+        let fx = fixture(|config| {
+            config.insert(
+                "key_scheme".to_string(),
+                ConfigValue::String("omni-client-compat".to_string()),
+            );
+        })
+        .await;
+        let digest = Md5::digest(CONTENT).to_vec();
+        *fx.probe.md5.lock().unwrap() = Some(digest.clone());
+
+        let first = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+        assert_eq!(collect(first).await, CONTENT);
+        fx.wrapper.client.quiesce().await;
+        assert!(matches!(
+            fx.hub.entry(&digest_key(&digest)),
+            Some(EntryState::Committed { .. })
+        ));
+
+        *fx.probe.content_override.lock().unwrap() = Some(OTHER_CONTENT.to_vec());
+        let second = fx.wrapper.read(read_request(OTHER), None).await.unwrap();
+        assert_eq!(collect(second).await, CONTENT);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hub.counters().opens_for_write, 1);
+        assert_eq!(digest_key_at(OTHER, &digest).key, digest_key(&digest));
+        fx.wrapper.client.quiesce().await;
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    /// Native keys bind entries to their URLs, so two URLs reporting the
+    /// same digest each fill and retain their own origin bytes.
+    #[tokio::test]
+    async fn the_ovstorage_scheme_keys_the_same_digest_under_two_urls_separately() {
+        const OTHER: &str = "test:///elsewhere/other.usd";
+        const OTHER_CONTENT: &[u8] = b"a different one";
+        let fx = fixture(|_| {}).await;
+        *fx.probe.md5.lock().unwrap() = Some(Md5::digest(CONTENT).to_vec());
+
+        let first = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+        assert_eq!(collect(first).await, CONTENT);
+        fx.wrapper.client.quiesce().await;
+
+        *fx.probe.content_override.lock().unwrap() = Some(OTHER_CONTENT.to_vec());
+        let second = fx.wrapper.read(read_request(OTHER), None).await.unwrap();
+        assert_eq!(collect(second).await, OTHER_CONTENT);
+        fx.wrapper.client.quiesce().await;
+
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(fx.hub.counters().opens_for_write, 2);
+        let first_key = hub_key(
+            KeyScheme::Ovstorage,
+            "local",
+            &Url::parse(ADDRESS).unwrap(),
+            ETAG,
+            None,
+        )
+        .unwrap();
+        let second_key = hub_key(
+            KeyScheme::Ovstorage,
+            "local",
+            &Url::parse(OTHER).unwrap(),
+            ETAG,
+            None,
+        )
+        .unwrap();
+        assert_ne!(first_key.key, second_key.key);
+        for key in [&first_key.key, &second_key.key] {
+            assert!(matches!(
+                fx.hub.entry(key),
+                Some(EntryState::Committed { .. })
+            ));
+        }
+        assert_eq!(
+            fx.hub.committed_bytes(&first_key.key).as_deref(),
+            Some(CONTENT)
+        );
+        assert_eq!(
+            fx.hub.committed_bytes(&second_key.key).as_deref(),
+            Some(OTHER_CONTENT)
+        );
+        fx.wrapper.client.quiesce().await;
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    /// A URL-derived extension makes the layer miss its own digest-key fill
+    /// for another address while that entry remains cached. Eviction lets
+    /// the other extension fill the key, swapping which address misses.
+    #[tokio::test]
+    async fn the_compat_digest_key_springs_the_extension_trap_on_its_own_reads() {
+        let usda_url = "test:///assets/scene.usda";
+        let fx = fixture(|config| {
+            config.insert(
+                "key_scheme".to_string(),
+                ConfigValue::String("omni-client-compat".to_string()),
+            );
+        })
+        .await;
+        let digest = Md5::digest(CONTENT).to_vec();
+        *fx.probe.md5.lock().unwrap() = Some(digest.clone());
+
+        let first = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+        assert_eq!(collect(first).await, CONTENT);
+        fx.wrapper.client.quiesce().await;
+        assert!(matches!(
+            fx.hub.entry(&digest_key(&digest)),
+            Some(EntryState::Committed { extension, .. }) if extension == "usd"
+        ));
+
+        for attempt in 1..=3 {
+            let result = fx.wrapper.read(read_request(usda_url), None).await.unwrap();
+            assert_eq!(collect(result).await, CONTENT);
+            assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1 + attempt);
+        }
+        assert_eq!(fx.hub.counters().opens_for_write, 1);
+        assert_eq!(fx.hub.counters().opens_for_read, 4);
+        assert_eq!(
+            fx.hub.entry(&digest_key(&digest)),
+            Some(EntryState::Committed {
+                size: CONTENT.len() as u64,
+                extension: "usd".to_string(),
+            })
+        );
+        let usda_key = digest_key_at(usda_url, &digest);
+        assert_eq!(usda_key.key, digest_key(&digest));
+        assert_eq!(usda_key.extension, "usda");
+        assert_eq!(
+            fx.hub.committed_bytes(&usda_key.key).as_deref(),
+            Some(CONTENT)
+        );
+        fx.wrapper.client.quiesce().await;
+        fx.hub.wait_for_open_handles(0).await;
+
+        assert_eq!(fx.hub.evict_unleased(), 1);
+        assert_eq!(fx.hub.entry(&usda_key.key), None);
+
+        let refill = fx.wrapper.read(read_request(usda_url), None).await.unwrap();
+        assert_eq!(collect(refill).await, CONTENT);
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 5);
+        assert_eq!(fx.hub.counters().opens_for_write, 2);
+        assert_eq!(
+            fx.hub.entry(&usda_key.key),
+            Some(EntryState::Committed {
+                size: CONTENT.len() as u64,
+                extension: "usda".to_string(),
+            })
+        );
+
+        let hit = fx.wrapper.read(read_request(usda_url), None).await.unwrap();
+        assert_eq!(collect(hit).await, CONTENT);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 5);
+        assert_eq!(fx.hub.counters().opens_for_write, 2);
+
+        for attempt in 1..=2 {
+            let result = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+            assert_eq!(collect(result).await, CONTENT);
+            assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 5 + attempt);
+        }
+        assert_eq!(fx.hub.counters().opens_for_write, 2);
+        assert_eq!(fx.hub.counters().opens_for_read, 8);
+        assert_eq!(
+            fx.hub.entry(&usda_key.key),
+            Some(EntryState::Committed {
+                size: CONTENT.len() as u64,
+                extension: "usda".to_string(),
+            })
+        );
+        assert_eq!(
+            fx.hub.committed_bytes(&usda_key.key).as_deref(),
+            Some(CONTENT)
         );
         fx.wrapper.client.quiesce().await;
         fx.hub.wait_for_open_handles(0).await;
@@ -2087,9 +3110,8 @@ mod tests {
         fx.hub.wait_for_open_handles(0).await;
     }
 
-    /// A hit answers with the hub's copy: its size describes that file, but
-    /// the origin object's modification time does not, and echoing it next
-    /// to the hub file would hand consumers a mismatched (path, mtime) pair.
+    /// A hit answers with the hub's copy, reporting its size and no
+    /// modification time.
     #[tokio::test]
     async fn cached_answers_do_not_report_the_origin_objects_mtime() {
         let fx = fixture(|_| {}).await;
@@ -2296,6 +3318,7 @@ mod tests {
             0,
             "a taken key is never refilled"
         );
+        assert_eq!(fx.hub.counters().removes, 0);
         fx.wrapper.client.quiesce().await;
         fx.hub.wait_for_open_handles(0).await;
     }
@@ -2411,24 +3434,43 @@ mod tests {
             .read(buffered, None)
             .await
             .expect_err("the budget is enforced");
-        assert_eq!(error.code(), ErrorCode::ResourceExhausted);
+        assert_eq!(error.code(), ErrorCode::ReadCapExceeded);
 
+        assert_eq!(fx.hub.counters().removes, 0);
         fx.wrapper.client.quiesce().await;
         fx.hub.wait_for_open_handles(0).await;
     }
 
+    /// A committed entry whose length contradicts the declared size is
+    /// removed and refilled by the read that finds it, so the next read is
+    /// a hit served from the hub's file with no origin read.
     #[tokio::test]
-    async fn a_hit_whose_size_contradicts_the_stat_serves_uncached() {
+    async fn a_hit_whose_size_contradicts_the_stat_is_repaired_and_then_served_from_the_cache() {
         let fx = fixture(|_| {}).await;
-        collect(fx.wrapper.read(read_request(ADDRESS), None).await.unwrap()).await;
-        *fx.probe.stat_size.lock().unwrap() = Some(CONTENT.len() as u64 + 7);
+        fx.hub
+            .seed_entry(&expected_key(), "bin", &CONTENT[..CONTENT.len() - 1]);
 
-        let result = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
-        assert_eq!(collect(result).await, CONTENT);
+        let first = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+        assert_eq!(collect(first).await, CONTENT);
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hub.counters().removes, 1, "the bad entry is removed");
+        assert_eq!(
+            fx.hub.committed_bytes(&expected_key()).as_deref(),
+            Some(CONTENT),
+            "the removed entry is refilled with the origin's bytes"
+        );
+
+        let second = fx.wrapper.read(read_request(ADDRESS), None).await.unwrap();
+        assert!(
+            matches!(&second, ReadResult::LocalDelegate(_)),
+            "the repaired entry is served from the hub"
+        );
+        assert_eq!(collect(second).await, CONTENT);
         assert_eq!(
             fx.probe.reads.load(Ordering::SeqCst),
-            2,
-            "a contradicted entry is not served"
+            1,
+            "the second read costs no origin read"
         );
         fx.wrapper.client.quiesce().await;
         fx.hub.wait_for_open_handles(0).await;

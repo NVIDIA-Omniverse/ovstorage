@@ -208,14 +208,13 @@ pub use request::*;
 ///   the fail-safe, untrusted reading for a producer that made no declaration.
 /// - v19: [`ObjectInfo`] and [`BackendItemInfo`] each gained a tail-appended
 ///   `versioned_address: Optional<Str>`, the address that names the served
-///   version of the object (`present == false` when the backend does not
-///   version it or was not asked), and [`StatOptions`] and [`ListOptions`]
+///   version of the object, and [`StatOptions`] and [`ListOptions`]
 ///   each gained a tail-appended `versioned_address: bool`, the caller's
 ///   declaration that it will pay for that pin. Neither info struct has a
 ///   `struct_size` prefix, and both are embedded by value: `ObjectInfo` in
 ///   [`WriteResult`], [`ReadResultBytes`], [`ReadResultStream`] and
 ///   [`LocalDelegate`], and as the element behind `List<ObjectInfo>` in
-///   [`ListPage`], [`VersionPage`] and every `list_stream` entry, whose
+///   the two paged results of the time and every `list_stream` entry, whose
 ///   stride grows by one `Optional<Str>` while the `List` itself stays a
 ///   pointer and a length. The two options structs do carry `struct_size`,
 ///   but the new `bool` lands in padding both already had, so neither changes
@@ -225,6 +224,9 @@ pub use request::*;
 ///   structs, and the loader rejects every pre-v19 cdylib at load.
 ///   `present == false` is the zero value, so a producer that never writes
 ///   the field answers "no pin" rather than a dangling pointer.
+///   `LayerVTableV1` also consumes the next reserved slot for the runtime
+///   `update_layer_config` operation; older v19 vtables leave that slot NULL
+///   and hosts report `Unsupported` for the operation.
 ///   v19 also respells the reserved user-metadata namespace and the
 ///   attribution key as `ovstorage_` and `ovstorage_modified_by`, and names the
 ///   per-operation annotation key `MESSAGE_METADATA_KEY`, spelled
@@ -236,7 +238,99 @@ pub use request::*;
 ///   writer. The same exact-match check that guards the grown layouts refuses
 ///   such a cdylib, so an attributing host never runs over a plugin that
 ///   spells the namespace differently.
-pub const OVSTORAGE_PLUGIN_ABI_V2_VERSION: u32 = 19;
+/// - v21: listing and watching lost every caller-visible cursor. The buffered
+///   listing slot is gone; `list_stream` moved into the vacated operational
+///   position (after `materialize`) so the vtable keeps one listing slot, and
+///   `list_versions` returns the same [`ListEntryStream`]. Listing options no
+///   longer carry a collection limit or continuation position; version-listing
+///   options carry only a reserved word. Watch options no longer carry a
+///   starting position, and change events expose no resume state.
+///   [`Capabilities`] retains `supports_list` as the listing gate. A plugin
+///   that pages natively or holds a reconnect token keeps it inside its stream
+///   state; a watch that cannot maintain continuity yields `Lapsed`. Every one
+///   of these is a layout change without a `struct_size` signal, so the
+///   exact-match `abi_version` check rejects every pre-v21 cdylib at load.
+/// - v22: [`Capabilities`] gained tail-appended `supports_if_match_delete`,
+///   and [`ResponseParsing`] gained tail-appended
+///   `user_metadata_header_prefixes` so redirected reads can carry
+///   caller-owned metadata. Both structs are embedded by value across the ABI
+///   and have no `struct_size` prefix, so the exact-match `abi_version` check
+///   rejects every pre-v22 cdylib at load.
+/// - v23: the terminal Layer vtable gained the synchronous
+///   `invalidate_cached_metadata_subtree` hook, so a metadata cache loaded
+///   from a cdylib is reached by a caller's subtree invalidation. The
+///   exact-match check rejects pre-v23 cdylibs because a v22 vtable has no
+///   such slot.
+/// - v24: `ErrorCode` includes `ReadCapExceeded = 41`. Rust consumers use a
+///   `#[repr(C)]` enum, so a discriminant absent from their enum is invalid
+///   even when the layout is unchanged. The exact-match `abi_version` check
+///   keeps this code from reaching a pre-v24 consumer.
+/// - v25: [`Connection`] carries tail-appended `access_mode: Optional<Str>`
+///   and `visible: Optional<u8>` stored attributes. Present visibility is
+///   encoded as 0 for false or 1 for true. The byte payload lets the decoder
+///   reject other values before constructing a Rust `bool`. This validation
+///   covers only the payload: `Optional.present` and other ABI `bool` fields
+///   require valid 0/1 encodings from the producer. The two attributes grow
+///   the struct, its by-value embeddings in `Optional<Connection>` and
+///   `AuthEventSucceeded`, and the element stride of `List<Connection>`.
+///   No `struct_size` covers this layout, so the exact-match `abi_version`
+///   check refuses every pre-v25 cdylib.
+/// - v26: [`LayerVTableV1`] gains the additive terminal `replace_connection`
+///   slot, consuming one reserved slot (15 -> 14), taking
+///   [`ReplaceConnectionRequest`] and returning [`Connection`]. It is a named
+///   required slot rather than a nullable reserved read for the same reason
+///   as v23: a NULL read from a v25 cdylib would mean "cannot replace", and a
+///   host would fall back to remove-then-add, reopening the visibility gap
+///   the slot exists to close. The exact-match `abi_version` check refuses
+///   pre-v26 cdylibs at load.
+/// - 2026-10-23 (no version bump): [`RootInfo::case_insensitive`] occupies one
+///   reserved tail slot, satisfying all four exemption conditions in
+///   `docs/public/plugin-development/README.md`: size and prior offsets stay
+///   fixed, the slot satisfies bool alignment, zero decodes as exact matching,
+///   and the value imposes no release obligation on an older consumer. Unlike
+///   the owning [`RootInfo::owning_target`] string, this bool needs no cleanup
+///   that an older consumer cannot perform.
+/// - v27: [`LayerVTableV1`] appends the required `watch_directory_push`
+///   slot with [`ChangeSink`] for owner-driven event and terminal callbacks,
+///   consuming one reserved slot (14 -> 13). The exact-match `abi_version`
+///   check refuses pre-v27 cdylibs; loaders must also refuse a NULL push
+///   slot. The default-table pull-to-push bridge marker is realized by the
+///   C runtime's per-layer proxies, so push consumers reach the wrapped
+///   layer's own, possibly decorated, `watch_directory` slot.
+/// - v28: [`RootInfo`] carries `services`, an owned [`List`] of
+///   [`ServiceEntry`], and `services_refreshed_at_unix_nanos`, taking three of
+///   its four reserved tail slots; size and prior offsets stay fixed. The bump
+///   is required because the list owns its entries: a pre-v28 consumer frees
+///   a `RootInfo` without reading those slots and leaks every entry; the
+///   list rides on what `root_info_for` and `list_address_roots` already
+///   deliver. [`LayerVTableV1`] appends the required `current_access_token`
+///   slot ([`CurrentAccessTokenRequest`] in, [`AccessToken`] out), consuming
+///   one reserved slot (13 -> 12); loaders refuse a NULL slot.
+///   [`HostCallbacks`] appends `token_rotated`
+///   (grown by `struct_size`), and [`Connection`]
+///   grows by the tail `realm: Optional<Str>`, which changes the stride of
+///   `List<Connection>`. The exact-match `abi_version` check refuses pre-v28
+///   cdylibs.
+/// - 2026-11-06 (no version bump): every enum field a plugin writes and the
+///   host reads is declared as the integer it already occupied (`u32`, or
+///   `u8` for the `#[repr(u8)]` object enums), as are the [`StreamStep`]
+///   returned by every `next_fn` and passed to `ChangeSink::on_terminal`; see
+///   [`AbiDiscriminant`]. A C enum and a `#[repr(C)]` Rust enum are both
+///   `int`-sized, so every size, offset and calling convention is unchanged
+///   and binaries on either side of the change interoperate. The enum
+///   declarations and their values are unchanged.
+/// - v29: [`ResponseParsing`] gains tail-appended `declared_etag`. It is
+///   embedded by value with no `struct_size` prefix, so the exact-match
+///   `abi_version` check refuses pre-v29 cdylibs.
+/// - v30: [`StatOptions`] and [`ListOptions`] replace the full-metadata
+///   boolean with `fields: u32` (`InfoFields` bits). [`Capabilities`] appends
+///   `list_entry_fields` and `stat_fields` at the tail. The exact-match
+///   `abi_version` check refuses pre-v30 cdylibs.
+/// - v30 (reserved-tail addition): [`RootInfo::flags`] occupies the last
+///   reserved pointer slot. Bit 0 advertises local content read in place.
+///   Size and offsets are unchanged on supported 64-bit platforms; zero means
+///   not advertised and adds no ownership obligation to older consumers.
+pub const OVSTORAGE_PLUGIN_ABI_V2_VERSION: u32 = 30;
 
 /// The v2 (Layer) **family floor**: the first `abi_version` ever assigned
 /// to the Layer ABI line. Loaders route a manifest to the v2 family when

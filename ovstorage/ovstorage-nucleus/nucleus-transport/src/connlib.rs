@@ -10,16 +10,14 @@ use futures::{SinkExt, StreamExt, stream::SplitSink};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::error::TransportError;
 use crate::redact::{message_kind, message_len, redact_server_text, redact_url};
 use crate::runtime::io_runtime;
 use crate::transport::{RawResponse, Subscription, Transport, TransportDescriptor};
-
-const STOP_CHANNEL_CAPACITY: usize = 1024;
 
 struct PendingEntry {
     tx: mpsc::Sender<Result<RawResponse>>,
@@ -40,16 +38,16 @@ pub struct ConnLibTransport {
     send_tx: mpsc::Sender<Message>,
     pending: PendingMap,
     next_id: Arc<AtomicU64>,
-    stop_tx: mpsc::Sender<u64>,
+    stop_tx: mpsc::UnboundedSender<u64>,
     cancel: CancellationToken,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ConnLibTransport {
     pub async fn connect(url: &str) -> Result<Self> {
-        // Run the entire connect — `connect_async` plus loop spawns — on the
+        // Run the WebSocket dial helper and spawn the transport loops on the
         // plugin-wide IO runtime. Tokio registers the underlying TCP/TLS I/O
-        // driver with whichever runtime ran `connect_async`; if we did it on
+        // driver with the runtime that runs the helper. If we dialed on
         // the caller's runtime, the WebSocket stream would still depend on
         // that runtime even after we moved the loops to `io_runtime`. When
         // the caller's runtime later drops (e.g. an auth-pump runtime that
@@ -70,14 +68,13 @@ impl ConnLibTransport {
 
     async fn connect_inner(url: &str) -> Result<Self> {
         let conn_id = next_conn_id();
-        // Callers reach this with a URL they built, and a query parameter is
-        // the shape a credential arrives in. `connect_async` gets the URL as
-        // given; only the field value is redacted.
+        // The dial helper needs the original URL, which can carry credentials
+        // in its query parameters. Redact the URL used for logging.
         let logged_url = redact_url(url);
         info!(conn_id = %conn_id, url = %logged_url, "connecting to nucleus");
 
-        let (ws, _response) = connect_async(url).await.map_err(|e| {
-            error!(conn_id = %conn_id, url = %logged_url, err = %e, "websocket connection failed");
+        let ws = crate::dial::websocket(url).await.map_err(|e| {
+            warn!(conn_id = %conn_id, url = %logged_url, err = %e, "websocket connection failed");
             TransportError::ConnectionFailed(format!("websocket connect failed: {e}"))
         })?;
 
@@ -89,7 +86,7 @@ impl ConnLibTransport {
         let cancel = CancellationToken::new();
 
         let (send_tx, send_rx) = mpsc::channel::<Message>(64);
-        let (stop_tx, stop_rx) = mpsc::channel(STOP_CHANNEL_CAPACITY);
+        let (stop_tx, stop_rx) = mpsc::unbounded_channel();
 
         // We're already running on `io_runtime` (see `connect`); plain
         // `tokio::spawn` lands the loops on the same runtime that owns the
@@ -269,7 +266,7 @@ impl ConnLibTransport {
                 msg = send_rx.recv() => match msg {
                     Some(msg) => {
                         if let Err(e) = sink.send(msg).await {
-                            error!(conn_id = %conn_id, err = %e, "websocket send failed, send loop exiting");
+                            warn!(conn_id = %conn_id, err = %e, "websocket send failed, send loop exiting");
                             cancel.cancel();
                             let msg = format!("send half failed: {e}");
                             Self::notify_pending_error(&conn_id, &pending, || {
@@ -286,7 +283,7 @@ impl ConnLibTransport {
     }
 
     async fn stop_loop(
-        mut stop_rx: mpsc::Receiver<u64>,
+        mut stop_rx: mpsc::UnboundedReceiver<u64>,
         send_tx: mpsc::Sender<Message>,
         pending: PendingMap,
         next_id: Arc<AtomicU64>,
@@ -392,7 +389,7 @@ impl Transport for ConnLibTransport {
         );
 
         if let Err(e) = self.send_tx.send(Message::Binary(frame)).await {
-            error!(conn_id = %self.conn_id, id, method, "failed to send request (transport disconnected)");
+            warn!(conn_id = %self.conn_id, id, method, "failed to send request (transport disconnected)");
             self.pending.lock().await.remove(&id);
             return Err(e.into());
         }
@@ -409,4 +406,182 @@ struct ResponseMeta {
     fin: bool,
     #[serde(default)]
     stopped: bool,
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the transport's own tests dial loopback fixtures directly"
+)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn bind_mock_server() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    fn spawn_stop_collector(
+        listener: TcpListener,
+        expected_stops: usize,
+    ) -> JoinHandle<(WebSocketStream<TcpStream>, Vec<u64>, Vec<u64>)> {
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut request_ids = Vec::new();
+            let mut stop_ids = Vec::new();
+
+            while stop_ids.len() < expected_stops {
+                let msg = ws
+                    .next()
+                    .await
+                    .expect("socket closed before all stops arrived")
+                    .unwrap();
+                if let Message::Binary(data) = msg {
+                    let json_end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                    let frame =
+                        serde_json::from_slice::<serde_json::Value>(&data[..json_end]).unwrap();
+                    if frame["command"] == "stop" {
+                        stop_ids.push(frame["subscription_id"].as_u64().unwrap());
+                    } else {
+                        request_ids.push(frame["id"].as_u64().unwrap());
+                    }
+                }
+            }
+
+            // Keep the socket open so read_loop cannot drain pending on disconnect.
+            (ws, request_ids, stop_ids)
+        })
+    }
+
+    async fn assert_dropped_subscriptions_reach_wire(n: usize) {
+        let (listener, url) = bind_mock_server().await;
+        let server = spawn_stop_collector(listener, n);
+        let transport = ConnLibTransport::connect(&url).await.unwrap();
+        let mut subs = Vec::with_capacity(n);
+        for _ in 0..n {
+            subs.push(
+                transport
+                    .send("ignored", "subscribe", json!({}), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        drop(subs);
+
+        let (ws, mut request_ids, mut stop_ids) =
+            tokio::time::timeout(Duration::from_secs(30), server)
+                .await
+                .expect("timed out waiting for stop frames")
+                .unwrap();
+        assert_eq!(request_ids.len(), n);
+        assert_eq!(stop_ids.len(), n);
+        request_ids.sort_unstable();
+        stop_ids.sort_unstable();
+        assert_eq!(stop_ids, request_ids);
+        assert!(transport.pending.lock().await.is_empty());
+        drop(ws);
+    }
+
+    #[tokio::test]
+    async fn dropped_subscriptions_at_legacy_stop_capacity_reach_wire() {
+        assert_dropped_subscriptions_reach_wire(1024).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_subscriptions_past_legacy_stop_capacity_reach_wire() {
+        assert_dropped_subscriptions_reach_wire(1025).await;
+    }
+
+    #[tokio::test]
+    async fn stop_completes_in_one_poll_and_sends_wire_stop() {
+        let (listener, url) = bind_mock_server().await;
+        let server = spawn_stop_collector(listener, 1);
+        let transport = ConnLibTransport::connect(&url).await.unwrap();
+        let mut sub = transport
+            .send("ignored", "subscribe", json!({}), None)
+            .await
+            .unwrap();
+        assert!(sub.stop().now_or_never().is_some());
+        drop(sub);
+
+        let (ws, request_ids, stop_ids) = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("timed out waiting for stop frame")
+            .unwrap();
+        assert_eq!(request_ids.len(), 1);
+        assert_eq!(stop_ids.len(), 1);
+        assert_eq!(stop_ids, request_ids);
+        assert!(transport.pending.lock().await.is_empty());
+        drop(ws);
+    }
+
+    #[tokio::test]
+    async fn stop_finished_subscription_unblocks_demux() {
+        let (listener, url) = bind_mock_server().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let transport = ConnLibTransport::connect(&url).await.unwrap();
+        let mut ws = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("timed out accepting mock connection")
+            .unwrap();
+        let mut first_sub = transport
+            .send("ignored", "subscribe", json!({}), None)
+            .await
+            .unwrap();
+        let mut second_sub = transport
+            .send("ignored", "subscribe", json!({}), None)
+            .await
+            .unwrap();
+        let (finished, capacity) = {
+            let pending = transport.pending.lock().await;
+            let entry = pending.get(&first_sub.id()).unwrap();
+            (Arc::clone(&entry.finished), entry.tx.max_capacity())
+        };
+
+        // Fill the first receiver so its final response blocks the read loop.
+        for _ in 0..capacity {
+            let frame = serde_json::to_vec(&json!({"id": first_sub.id(), "fin": false})).unwrap();
+            ws.send(Message::Binary(frame)).await.unwrap();
+        }
+        for id in [first_sub.id(), second_sub.id()] {
+            let frame = serde_json::to_vec(&json!({"id": id, "fin": true})).unwrap();
+            ws.send(Message::Binary(frame)).await.unwrap();
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !finished.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read loop did not reach the first subscription's final response");
+        assert!(second_sub.recv_raw().now_or_never().is_none());
+
+        first_sub.stop().await;
+
+        let raw = tokio::time::timeout(Duration::from_secs(30), second_sub.recv_raw())
+            .await
+            .expect(
+                "stop left read loop blocked delivering the first subscription's final response",
+            )
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&raw.json).unwrap();
+        assert_eq!(response["id"].as_u64(), Some(second_sub.id()));
+        assert_eq!(response["fin"], true);
+
+        // Retain the first receiver until the unrelated response arrives.
+        drop(first_sub);
+        drop(ws);
+    }
 }

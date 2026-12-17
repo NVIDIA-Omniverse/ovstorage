@@ -42,6 +42,7 @@ mod tests {
     fn request(server: &str) -> ConnectionRequest {
         let mut config = HashMap::new();
         config.insert("server".into(), ConfigValue::String(server.into()));
+        crate::driver::tests::isolate_test_connection(&mut config);
         ConnectionRequest {
             backend_kind: NUCLEUS_KIND.into(),
             config,
@@ -77,6 +78,9 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -110,6 +114,15 @@ mod tests {
                 .iter()
                 .any(|field| field.key == "use_lft")
         );
+        assert!(
+            descriptor
+                .credential_schema
+                .iter()
+                .any(|field| field.key == "access_token")
+        );
+        assert!(descriptor.credential_methods.iter().any(|method| {
+            method.key == "access_token" && method.fields == vec!["access_token".to_string()]
+        }));
     }
 
     /// The connection's root and capabilities are config-derived: no auth and
@@ -129,22 +142,23 @@ mod tests {
 
     #[test]
     fn checkpoint_selector_parses_native_forms_deterministically() {
-        let native =
-            parse_nucleus_address(&Url::parse("omniverse://srv/Users/alice/foo.usd?&3").unwrap())
-                .unwrap();
+        let native = parse_nucleus_address(
+            &Url::parse("omniverse://srv.invalid/Users/alice/foo.usd?&3").unwrap(),
+        )
+        .unwrap();
         assert_eq!(native.path, "/Users/alice/foo.usd");
         assert_eq!(native.branch, None);
         assert_eq!(native.checkpoint, Some(3));
 
         let named = parse_nucleus_address(
-            &Url::parse("omniverse://srv/Users/alice/foo.usd?main&42").unwrap(),
+            &Url::parse("omniverse://srv.invalid/Users/alice/foo.usd?main&42").unwrap(),
         )
         .unwrap();
         assert_eq!(named.branch.as_deref(), Some("main"));
         assert_eq!(named.checkpoint, Some(42));
 
         let query_key = parse_nucleus_address(
-            &Url::parse("omniverse://srv/Users/alice/foo.usd?checkpoint=9").unwrap(),
+            &Url::parse("omniverse://srv.invalid/Users/alice/foo.usd?checkpoint=9").unwrap(),
         )
         .unwrap();
         assert_eq!(query_key.checkpoint, Some(9));
@@ -152,19 +166,20 @@ mod tests {
 
     #[test]
     fn invalid_checkpoint_selector_is_rejected() {
-        let error =
-            parse_nucleus_address(&Url::parse("omniverse://srv/Users/alice/foo.usd?&abc").unwrap())
-                .unwrap_err();
+        let error = parse_nucleus_address(
+            &Url::parse("omniverse://srv.invalid/Users/alice/foo.usd?&abc").unwrap(),
+        )
+        .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
     }
 
     #[tokio::test]
     async fn object_io_returns_auth_required_before_session_install() {
-        let request = request("srv");
+        let request = request("srv.invalid");
         let backend = NucleusBackend::from_shared(shared_for(&request));
         let error = backend
             .read(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 ReadOptions::default(),
                 None,
             )
@@ -185,7 +200,7 @@ mod tests {
     #[tokio::test]
     async fn obtain_rejects_ambiguous_multi_shape_bundle() {
         use ovstorage_plugin::connection::{ConnectionAuthDriver as _, GrantPolicy};
-        let mut request = request("srv");
+        let mut request = request("srv.invalid");
         for (key, value) in [("api_token", "tok"), ("username", "u"), ("password", "p")] {
             request.credentials.fields.insert(
                 key.into(),
@@ -207,7 +222,7 @@ mod tests {
     #[tokio::test]
     async fn obtain_treats_empty_password_as_half_pair() {
         use ovstorage_plugin::connection::{ConnectionAuthDriver as _, GrantPolicy};
-        let mut request = request("srv");
+        let mut request = request("srv.invalid");
         request.credentials.fields.insert(
             "username".into(),
             SecretValue::Bytes(SecretBytes(b"alice".to_vec())),
@@ -222,6 +237,22 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::AuthRequired);
+    }
+
+    /// A request whose discovery endpoint is a loopback fixture that refuses
+    /// the websocket upgrade, so a real handshake fails the same way on every
+    /// machine and never resolves a host name.
+    fn request_with_refusing_discovery() -> ConnectionRequest {
+        use ovstorage_plugin_test::scripted_http::{CannedHttpResponse, ScriptedHttpServer};
+        let discovery =
+            ScriptedHttpServer::spawn(CannedHttpResponse::new("503 Service Unavailable", ""));
+        let endpoint = discovery.endpoint().replacen("http://", "ws://", 1);
+        let mut request = request("nucleus.invalid");
+        request.config.insert(
+            "endpoint".into(),
+            ConfigValue::String(format!("{endpoint}/omni/discovery")),
+        );
+        request
     }
 
     async fn interactive_events(
@@ -255,7 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn interactive_with_api_token_drives_real_handshake_and_fails_on_unreachable_host() {
-        let mut request = request("nucleus.invalid");
+        let mut request = request_with_refusing_discovery();
         request.credentials.fields.insert(
             "api_token".into(),
             SecretValue::Bytes(SecretBytes(b"abc".to_vec())),
@@ -276,9 +307,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interactive_with_access_token_reports_discovery_failure() {
+        let mut request = request_with_refusing_discovery();
+        request.credentials.fields.insert(
+            "access_token".into(),
+            SecretValue::Bytes(SecretBytes(b"already-issued".to_vec())),
+        );
+        let events = interactive_events(&request, InteractiveAuthCapability::Browser).await;
+        assert_eq!(
+            events.len(),
+            2,
+            "expected Progress then Failed; got {events:?}"
+        );
+        match &events[0] {
+            AuthEvent::Progress { message } => {
+                assert!(message.contains("supplied access token"));
+            }
+            other => panic!("expected Progress, got {other:?}"),
+        }
+        match &events[1] {
+            AuthEvent::Failed { error } => {
+                assert_eq!(error.code(), ErrorCode::Transient);
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn access_token_refresh_reports_auth_expired_for_caller_replacement() {
+        let mut request = request("nucleus.invalid");
+        request.credentials.fields.insert(
+            "access_token".into(),
+            SecretValue::Bytes(SecretBytes(b"expired-access-token".to_vec())),
+        );
+        let shared = shared_for(&request);
+        *shared.session.lock().unwrap() = Some(crate::handshake::NucleusSession {
+            access_token: "expired-access-token".into(),
+            refresh_token: None,
+            tokens_url: String::new(),
+            principal: "alice".into(),
+        });
+
+        let error = NucleusDriver::new(shared)
+            .refresh(&request.credentials, None, 0)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), ErrorCode::AuthExpired);
+        assert!(error.message().contains("replacement `access_token`"));
+        assert!(!error.message().contains("api_token"));
+    }
+
+    #[tokio::test]
     async fn interactive_with_username_password_drives_real_handshake_and_fails_on_unreachable_host()
      {
-        let mut request = request("nucleus.invalid");
+        let mut request = request_with_refusing_discovery();
         request.credentials.fields.insert(
             "username".into(),
             SecretValue::Bytes(SecretBytes(b"alice".to_vec())),
@@ -305,7 +388,7 @@ mod tests {
     /// Synchronous Credentials.auth does not need a browser; verifies all capability modes work.
     #[tokio::test]
     async fn interactive_with_username_password_runs_under_capability_none() {
-        let mut request = request("nucleus.invalid");
+        let mut request = request_with_refusing_discovery();
         request.credentials.fields.insert(
             "username".into(),
             SecretValue::Bytes(SecretBytes(b"alice".to_vec())),
@@ -324,7 +407,8 @@ mod tests {
     /// handshake — surface the legacy `AuthRequired` failure event.
     #[tokio::test]
     async fn interactive_without_credentials_under_capability_none_emits_auth_required() {
-        let events = interactive_events(&request("srv"), InteractiveAuthCapability::None).await;
+        let events =
+            interactive_events(&request("srv.invalid"), InteractiveAuthCapability::None).await;
         assert_eq!(events.len(), 1);
         match &events[0] {
             AuthEvent::Failed { error } => {
@@ -335,13 +419,13 @@ mod tests {
     }
 
     /// Without creds but with an interactive capability, the dispatch should
-    /// drive the URL+nonce-poll handshake (which will fail against the
-    /// unreachable test host but emits the same Progress→Failed shape as the
+    /// drive the URL+nonce-poll handshake (which fails against the refusing
+    /// discovery fixture but emits the same Progress→Failed shape as the
     /// explicit `interactive_auth` marker path).
     #[tokio::test]
     async fn interactive_without_credentials_with_capability_drives_interactive_handshake() {
         let events = interactive_events(
-            &request("nucleus.invalid"),
+            &request_with_refusing_discovery(),
             InteractiveAuthCapability::Browser,
         )
         .await;
@@ -357,7 +441,9 @@ mod tests {
 #[cfg(test)]
 mod spi_tests {
     use super::session::NucleusShared;
-    use super::spi::{NucleusBackend, NucleusContinuation, encode_nucleus_continuation};
+    use super::spi::{
+        CHECKPOINT_MESSAGE_KEY, NucleusBackend, NucleusContinuation, encode_nucleus_continuation,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
@@ -385,15 +471,16 @@ mod spi_tests {
     /// refresh_override / cred_epoch are all reachable on it).
     async fn factory_with_mock() -> (Arc<NucleusShared>, Arc<NucleusBackend>, Arc<MockTransport>) {
         let mut config = HashMap::new();
-        config.insert("server".into(), ConfigValue::String("srv".into()));
+        config.insert("server".into(), ConfigValue::String("srv.invalid".into()));
         factory_with_mock_config(config).await
     }
 
     /// Same as [`factory_with_mock`] with a caller-supplied connection config
     /// (`prefix`, and so on).
     async fn factory_with_mock_config(
-        config: HashMap<String, ConfigValue>,
+        mut config: HashMap<String, ConfigValue>,
     ) -> (Arc<NucleusShared>, Arc<NucleusBackend>, Arc<MockTransport>) {
+        crate::driver::tests::isolate_test_connection(&mut config);
         let request = ConnectionRequest {
             backend_kind: NUCLEUS_KIND.into(),
             config,
@@ -420,15 +507,9 @@ mod spi_tests {
         }
     }
 
-    /// Stat probes both file and folder shapes in parallel. Each non-trailing-slash
-    /// stat call therefore produces two requests; tests enqueue this canned response
-    /// to absorb the folder probe so the file probe drives the assertions.
-    fn folder_probe_invalid_uri() -> CannedResponse {
-        CannedResponse {
-            interface: "Connection".into(),
-            method: "stat2".into(),
-            frames: vec![RawFrame::from_json(&json!({"status": "INVALID_URI"}))],
-        }
+    /// Reject the file spelling of a folder or missing path so stat probes the folder spelling.
+    fn file_probe_invalid_uri() -> CannedResponse {
+        stat2_status("INVALID_URI", None)
     }
 
     #[tokio::test]
@@ -447,36 +528,32 @@ mod spi_tests {
                 "transaction_id": "tx-9",
             }))],
         });
-        mock.enqueue(folder_probe_invalid_uri());
 
         let info = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 None,
             )
             .await
             .unwrap();
 
-        assert_eq!(info.etag.as_deref(), Some("etag-1"));
         assert_eq!(
-            info.etag_strength,
-            ovstorage_plugin::EtagStrength::Unspecified
+            info.address.as_str(),
+            "omniverse://srv.invalid/Users/alice/foo.usd"
         );
+        assert_eq!(info.etag.as_deref(), Some("etag-1"));
+        assert_eq!(info.etag_strength, ovstorage_plugin::EtagStrength::Strong);
         assert_eq!(info.size, Some(1024));
         assert_eq!(info.version.as_deref(), Some("tx-9"));
 
         let recorded = mock.requests();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].interface, "Connection");
         assert_eq!(recorded[0].method, "stat2");
         assert_eq!(
             recorded[0].params,
             json!({"path": {"path": "/Users/alice/foo.usd"}})
-        );
-        assert_eq!(
-            recorded[1].params,
-            json!({"path": {"path": "/Users/alice/foo.usd/"}})
         );
     }
 
@@ -488,12 +565,9 @@ mod spi_tests {
         // or a direct stat caller would see `ObjectKind::File` for a
         // real directory.
         //
-        // Unannotated addresses (no trailing slash) probe both file
-        // and folder shapes in parallel. The file probe fails with
-        // INVALID_URI, the folder probe succeeds — its `type: folder`
-        // payload must surface as `ObjectKind::Directory`.
+        // INVALID_URI for the file spelling triggers the trailing-slash probe.
         let (_shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(folder_probe_invalid_uri());
+        mock.enqueue(file_probe_invalid_uri());
         mock.enqueue(CannedResponse {
             interface: "Connection".into(),
             method: "stat2".into(),
@@ -507,19 +581,30 @@ mod spi_tests {
 
         let info = backend
             .stat(
-                target("omniverse://srv/Users/alice/Library"),
+                target("omniverse://srv.invalid/Users/alice/Library"),
                 StatOptions::default(),
                 None,
             )
             .await
             .unwrap();
         assert_eq!(info.kind, ovstorage_plugin::ObjectKind::Directory);
+        assert_eq!(
+            info.address.as_str(),
+            "omniverse://srv.invalid/Users/alice/Library/"
+        );
+        assert_eq!(
+            stat2_calls(&mock),
+            [
+                json!({"path": {"path": "/Users/alice/Library"}}),
+                json!({"path": {"path": "/Users/alice/Library/"}}),
+            ]
+        );
     }
 
     #[tokio::test]
     async fn stat_tags_mount_path_type_as_directory_kind() {
         let (_shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(folder_probe_invalid_uri());
+        mock.enqueue(file_probe_invalid_uri());
         mock.enqueue(CannedResponse {
             interface: "Connection".into(),
             method: "stat2".into(),
@@ -532,13 +617,24 @@ mod spi_tests {
         });
         let info = backend
             .stat(
-                target("omniverse://srv/Projects/Foo"),
+                target("omniverse://srv.invalid/Projects/Foo"),
                 StatOptions::default(),
                 None,
             )
             .await
             .unwrap();
         assert_eq!(info.kind, ovstorage_plugin::ObjectKind::Directory);
+        assert_eq!(
+            info.address.as_str(),
+            "omniverse://srv.invalid/Projects/Foo/"
+        );
+        assert_eq!(
+            stat2_calls(&mock),
+            [
+                json!({"path": {"path": "/Projects/Foo"}}),
+                json!({"path": {"path": "/Projects/Foo/"}}),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -553,7 +649,7 @@ mod spi_tests {
         });
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 None,
             )
@@ -565,37 +661,135 @@ mod spi_tests {
     #[tokio::test]
     async fn stat_maps_not_exist_status_to_not_found() {
         let (_shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(CannedResponse {
-            interface: "Connection".into(),
-            method: "stat2".into(),
-            frames: vec![RawFrame::from_json(&json!({"status": "NOT_EXIST"}))],
-        });
+        mock.enqueue(stat2_status("NOT_EXIST", None));
+        mock.enqueue(stat2_status("NOT_EXIST", None));
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/missing.usd"),
+                target("omniverse://srv.invalid/Users/alice/missing.usd"),
                 StatOptions::default(),
                 None,
             )
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound);
+        assert_eq!(
+            stat2_calls(&mock),
+            [
+                json!({"path": {"path": "/Users/alice/missing.usd"}}),
+                json!({"path": {"path": "/Users/alice/missing.usd/"}}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stat_returns_the_folder_when_the_file_probe_fails_with_another_error() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        mock.enqueue(stat2_status("DENIED", None));
+        mock.enqueue(stat2_status("OK", Some("folder")));
+
+        let info = backend
+            .stat(
+                target("omniverse://srv.invalid/Users/alice/Library"),
+                StatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.kind, ObjectKind::Directory);
+        assert_eq!(
+            info.address.as_str(),
+            "omniverse://srv.invalid/Users/alice/Library/"
+        );
+        assert_eq!(
+            stat2_calls(&mock),
+            [
+                json!({"path": {"path": "/Users/alice/Library"}}),
+                json!({"path": {"path": "/Users/alice/Library/"}}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stat_returns_the_folder_after_a_file_probe_transport_error() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        // The unmatched file spelling makes the mock transport return an error.
+        mock.enqueue_for_path(stat2_status("OK", Some("folder")), "/Users/alice/Library/");
+
+        let info = backend
+            .stat(
+                target("omniverse://srv.invalid/Users/alice/Library"),
+                StatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.kind, ObjectKind::Directory);
+        assert_eq!(
+            info.address.as_str(),
+            "omniverse://srv.invalid/Users/alice/Library/"
+        );
+        assert_eq!(
+            stat2_calls(&mock),
+            [
+                json!({"path": {"path": "/Users/alice/Library"}}),
+                json!({"path": {"path": "/Users/alice/Library/"}}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stat_reports_the_file_probe_error_when_both_probes_fail() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        mock.enqueue(stat2_status("DENIED", None));
+        mock.enqueue(stat2_status("NOT_EXIST", None));
+
+        let err = backend
+            .stat(
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                StatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PermissionDenied);
+        assert_eq!(
+            stat2_calls(&mock),
+            [
+                json!({"path": {"path": "/Users/alice/foo.usd"}}),
+                json!({"path": {"path": "/Users/alice/foo.usd/"}}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stat_of_a_trailing_slash_address_sends_one_folder_probe() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        mock.enqueue(stat2_status("OK", Some("folder")));
+        let folder = target("omniverse://srv.invalid/Users/alice/Library/");
+
+        let info = backend
+            .stat(folder.clone(), StatOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(info.kind, ObjectKind::Directory);
+        assert_eq!(info.address, folder.resolved_address);
+        assert_eq!(
+            stat2_calls(&mock),
+            [json!({"path": {"path": "/Users/alice/Library/"}})]
+        );
     }
 
     #[tokio::test]
     async fn read_returns_inline_bytes_with_etag_and_size() {
         let (_shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(CannedResponse {
-            interface: "Connection".into(),
-            method: "read_asset_version".into(),
-            frames: vec![RawFrame::from_json_with_blob(
-                &json!({"status": "OK", "etag": "v1", "size": 5}),
-                b"hello".to_vec(),
-            )],
-        });
+        mock.enqueue_read_answer(RawFrame::from_json_with_blob(
+            &json!({"status": "OK", "etag": "v1", "size": 5}),
+            b"hello".to_vec(),
+        ));
 
         let result = backend
             .read(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 ReadOptions::default(),
                 None,
             )
@@ -607,6 +801,7 @@ mod spi_tests {
                 assert_eq!(bytes, b"hello");
                 assert_eq!(info.size, Some(5));
                 assert_eq!(info.etag.as_deref(), Some("v1"));
+                assert_eq!(info.etag_strength, ovstorage_plugin::EtagStrength::Strong);
             }
             other => panic!("expected Bytes, got {other:?}"),
         }
@@ -687,7 +882,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/new/tree/leaf.usd",
+            "omniverse://srv.invalid/Users/alice/new/tree/leaf.usd",
             b"one",
         )
         .await
@@ -704,7 +899,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/new/tree/other.usd",
+            "omniverse://srv.invalid/Users/alice/new/tree/other.usd",
             b"two",
         )
         .await
@@ -726,9 +921,13 @@ mod spi_tests {
         mock.enqueue_for_path(ancestor_status("OK"), "/Users/alice/a/");
         mock.enqueue_for_path(ancestor_status("OK"), "/Users/alice/a/b/");
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/a/b/leaf.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/a/b/leaf.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             recorded_paths(&mock, "create_directory"),
             [
@@ -743,9 +942,13 @@ mod spi_tests {
 
         // Every level the walk created is remembered.
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/a/sibling.usd", b"y")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/a/sibling.usd",
+            b"y",
+        )
+        .await
+        .unwrap();
         assert_eq!(recorded_paths(&mock, "create_directory").len(), 5);
     }
 
@@ -758,7 +961,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/tree/first.usd",
+            "omniverse://srv.invalid/Users/alice/tree/first.usd",
             b"first",
         )
         .await
@@ -769,7 +972,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/tree/second.usd",
+            "omniverse://srv.invalid/Users/alice/tree/second.usd",
             b"second",
         )
         .await
@@ -796,9 +999,13 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("NOT_EXIST"));
-        let err = write_default(&backend, "omniverse://srv/Users/alice/tree/leaf.usd", b"x")
-            .await
-            .unwrap_err();
+        let err = write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/leaf.usd",
+            b"x",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             recorded_methods(&mock),
@@ -811,15 +1018,19 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/first.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/first.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         mock.enqueue(asset_status("NOT_EXIST"));
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("NOT_EXIST"));
         let err = write_default(
             &backend,
-            "omniverse://srv/Users/alice/tree/second.usd",
+            "omniverse://srv.invalid/Users/alice/tree/second.usd",
             b"y",
         )
         .await
@@ -833,14 +1044,18 @@ mod spi_tests {
     #[tokio::test]
     async fn ancestor_walk_stops_at_the_connection_prefix() {
         let mut config = HashMap::new();
-        config.insert("server".into(), ConfigValue::String("srv".into()));
+        config.insert("server".into(), ConfigValue::String("srv.invalid".into()));
         config.insert("prefix".into(), ConfigValue::String("/Users/alice".into()));
         let (_shared, backend, mock) = factory_with_mock_config(config).await;
         mock.enqueue_for_path(ancestor_status("NOT_EXIST"), "/Users/alice/deep/");
         mock.enqueue_for_path(ancestor_status("NOT_EXIST"), "/Users/alice/");
-        let err = write_default(&backend, "omniverse://srv/Users/alice/deep/leaf.usd", b"x")
-            .await
-            .unwrap_err();
+        let err = write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/deep/leaf.usd",
+            b"x",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             recorded_paths(&mock, "create_directory"),
@@ -860,7 +1075,7 @@ mod spi_tests {
         mock.enqueue_for_path(ancestor_status("OK"), "/Users/alice/x/y/");
         backend
             .create_directory(
-                target("omniverse://srv/Users/alice/x/y"),
+                target("omniverse://srv.invalid/Users/alice/x/y"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -875,7 +1090,7 @@ mod spi_tests {
         mock.enqueue_for_path(stat2_status("OK", Some("folder")), "/Users/alice/x/y/");
         backend
             .create_directory(
-                target("omniverse://srv/Users/alice/x/y/"),
+                target("omniverse://srv.invalid/Users/alice/x/y/"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -907,8 +1122,8 @@ mod spi_tests {
         mock.enqueue(batch_status("copy2", "OK", "OK"));
         backend
             .copy(
-                target("omniverse://srv/Users/alice/src/a.usd"),
-                target("omniverse://srv/Users/bob/dst/b.usd"),
+                target("omniverse://srv.invalid/Users/alice/src/a.usd"),
+                target("omniverse://srv.invalid/Users/bob/dst/b.usd"),
                 CopyOptions::default(),
                 None,
             )
@@ -929,8 +1144,8 @@ mod spi_tests {
         mock.enqueue(batch_status("rename2", "OK", "OK"));
         backend
             .rename(
-                target("omniverse://srv/Users/alice/src/a.usd"),
-                target("omniverse://srv/Users/bob/moved/a.usd"),
+                target("omniverse://srv.invalid/Users/alice/src/a.usd"),
+                target("omniverse://srv.invalid/Users/bob/moved/a.usd"),
                 RenameOptions::default(),
                 None,
             )
@@ -960,8 +1175,8 @@ mod spi_tests {
         );
         let err = backend
             .copy(
-                target("omniverse://srv/Users/alice/does-not-exist.usd"),
-                target("omniverse://srv/Users/bob/brand/new/b.usd"),
+                target("omniverse://srv.invalid/Users/alice/does-not-exist.usd"),
+                target("omniverse://srv.invalid/Users/bob/brand/new/b.usd"),
                 CopyOptions::default(),
                 None,
             )
@@ -983,8 +1198,8 @@ mod spi_tests {
         mock.enqueue(batch_status("copy2", "OK", "OK"));
         backend
             .copy(
-                target("omniverse://srv/Users/alice/folder"),
-                target("omniverse://srv/Users/bob/fresh/folder"),
+                target("omniverse://srv.invalid/Users/alice/folder"),
+                target("omniverse://srv.invalid/Users/bob/fresh/folder"),
                 CopyOptions::default(),
                 None,
             )
@@ -1004,15 +1219,19 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/first.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/first.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         mock.enqueue(asset_status("NOT_EXIST"));
         mock.enqueue(ancestor_status("ALREADY_EXISTS"));
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/tree/second.usd",
+            "omniverse://srv.invalid/Users/alice/tree/second.usd",
             b"y",
         )
         .await
@@ -1041,7 +1260,7 @@ mod spi_tests {
         mock.enqueue_for_path(ancestor_status("ALREADY_EXISTS"), "/Users/alice/x/y/");
         backend
             .create_directory(
-                target("omniverse://srv/Users/alice/x/y"),
+                target("omniverse://srv.invalid/Users/alice/x/y"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -1062,9 +1281,13 @@ mod spi_tests {
         mock.enqueue_for_path(ancestor_status("NOT_EXIST"), "/Users/alice/a/b/");
         mock.enqueue_for_path(ancestor_status("OK"), "/Users/alice/a/");
         mock.enqueue_for_path(ancestor_status("NOT_EXIST"), "/Users/alice/a/b/");
-        let err = write_default(&backend, "omniverse://srv/Users/alice/a/b/leaf.usd", b"x")
-            .await
-            .unwrap_err();
+        let err = write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/a/b/leaf.usd",
+            b"x",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             recorded_paths(&mock, "create_directory"),
@@ -1078,7 +1301,7 @@ mod spi_tests {
     async fn ancestor_walk_never_creates_the_root() {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue_for_path(ancestor_status("NOT_EXIST"), "/Users/");
-        let err = write_default(&backend, "omniverse://srv/Users/leaf.usd", b"x")
+        let err = write_default(&backend, "omniverse://srv.invalid/Users/leaf.usd", b"x")
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound);
@@ -1095,7 +1318,7 @@ mod spi_tests {
         mock.enqueue_for_path(stat2_status("INVALID_URI", None), "/Users/alice/file.usd/");
         let err = backend
             .create_directory(
-                target("omniverse://srv/Users/alice/file.usd"),
+                target("omniverse://srv.invalid/Users/alice/file.usd"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -1109,7 +1332,7 @@ mod spi_tests {
         mock.enqueue_for_path(stat2_status("OK", Some("asset")), "/Users/alice/other.usd/");
         let err = backend
             .create_directory(
-                target("omniverse://srv/Users/alice/other.usd"),
+                target("omniverse://srv.invalid/Users/alice/other.usd"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -1122,7 +1345,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/file.usd/child.usd",
+            "omniverse://srv.invalid/Users/alice/file.usd/child.usd",
             b"x",
         )
         .await
@@ -1135,13 +1358,19 @@ mod spi_tests {
     #[tokio::test]
     async fn write_redirect_with_if_match_skips_ancestor_handling() {
         let (shared, backend, mock) = factory_with_mock().await;
-        *shared.lft_client.lock().unwrap() = Some(lft_with_threshold(1024));
+        // The LFT fixture refuses the mint, so the redirect fails on its own.
+        let lft = ovstorage_plugin_test::scripted_http::ScriptedHttpServer::spawn(
+            ovstorage_plugin_test::scripted_http::CannedHttpResponse::new(
+                "503 Service Unavailable",
+                "",
+            ),
+        );
+        *shared.lft_client.lock().unwrap() = Some(lft_at(lft.endpoint(), 1024));
         mock.enqueue(ancestor_status("DENIED"));
-        // The mint against the unreachable test LFT address fails on its own;
-        // the assertion is that no ancestor RPC preceded it.
+        // The assertion is that no ancestor RPC preceded the mint.
         let _ = backend
             .write_redirect(
-                target("omniverse://srv/Users/alice/tree/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/tree/big.bin"),
                 WriteOptions {
                     if_dest: IfDestExists::MatchEtag("e1".into()),
                     size_hint: Some(4096),
@@ -1151,6 +1380,7 @@ mod spi_tests {
             )
             .await;
         assert!(recorded_methods(&mock).is_empty());
+        assert_eq!(lft.hits(), 1, "the mint ran");
     }
 
     /// The ancestor call before the LFT mint is a precursor, not a
@@ -1159,14 +1389,20 @@ mod spi_tests {
     #[tokio::test]
     async fn write_redirect_ancestor_refusal_does_not_block_the_mint() {
         let (shared, backend, mock) = factory_with_mock().await;
-        *shared.lft_client.lock().unwrap() = Some(lft_with_threshold(1024));
+        // The LFT fixture refuses the mint, so the redirect fails on its own.
+        let lft = ovstorage_plugin_test::scripted_http::ScriptedHttpServer::spawn(
+            ovstorage_plugin_test::scripted_http::CannedHttpResponse::new(
+                "503 Service Unavailable",
+                "",
+            ),
+        );
+        *shared.lft_client.lock().unwrap() = Some(lft_at(lft.endpoint(), 1024));
         mock.enqueue(ancestor_status("DENIED"));
-        // The mint against the unreachable test LFT address fails on its own;
-        // the assertions are that the refusal was not the answer and that the
-        // ancestor call was the only omni1 RPC.
+        // The assertions are that the refusal was not the answer, that the
+        // ancestor call was the only omni1 RPC, and that the mint ran.
         let err = backend
             .write_redirect(
-                target("omniverse://srv/Users/alice/tree/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/tree/big.bin"),
                 WriteOptions {
                     size_hint: Some(4096),
                     ..WriteOptions::default()
@@ -1177,6 +1413,7 @@ mod spi_tests {
             .unwrap_err();
         assert_ne!(err.code(), ErrorCode::PermissionDenied);
         assert_eq!(recorded_methods(&mock), ["create_directory"]);
+        assert_eq!(lft.hits(), 1, "the mint ran");
     }
 
     /// A principal that may write assets but not create folders: the
@@ -1188,9 +1425,13 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_status("DENIED"));
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/first.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/first.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             recorded_methods(&mock),
             ["create_directory", "create_asset"]
@@ -1204,14 +1445,18 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/first.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/first.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         mock.enqueue(asset_status("NOT_EXIST"));
         mock.enqueue(ancestor_status("DENIED"));
         let err = write_default(
             &backend,
-            "omniverse://srv/Users/alice/tree/second.usd",
+            "omniverse://srv.invalid/Users/alice/tree/second.usd",
             b"y",
         )
         .await
@@ -1238,8 +1483,8 @@ mod spi_tests {
         mock.enqueue(ancestor_status("DENIED"));
         let err = backend
             .copy(
-                target("omniverse://srv/Users/alice/src/a.usd"),
-                target("omniverse://srv/Users/bob/dst/b.usd"),
+                target("omniverse://srv.invalid/Users/alice/src/a.usd"),
+                target("omniverse://srv.invalid/Users/bob/dst/b.usd"),
                 CopyOptions::default(),
                 None,
             )
@@ -1260,13 +1505,17 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_status("ALREADY_EXISTS"));
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/first.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/first.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/tree/second.usd",
+            "omniverse://srv.invalid/Users/alice/tree/second.usd",
             b"y",
         )
         .await
@@ -1281,9 +1530,13 @@ mod spi_tests {
         for _ in 0..2 {
             mock.enqueue(ancestor_status("ALREADY_EXISTS"));
             mock.enqueue(asset_status("NOT_EXIST"));
-            let err = write_default(&backend, "omniverse://srv/Users/alice/file.usd/child", b"z")
-                .await
-                .unwrap_err();
+            let err = write_default(
+                &backend,
+                "omniverse://srv.invalid/Users/alice/file.usd/child",
+                b"z",
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.code(), ErrorCode::NotFound);
         }
         assert_eq!(recorded_methods(&mock).len(), 7);
@@ -1296,9 +1549,13 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/leaf.usd", b"x")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/leaf.usd",
+            b"x",
+        )
+        .await
+        .unwrap();
         mock.enqueue(CannedResponse {
             interface: "Connection".into(),
             method: "delete2".into(),
@@ -1308,7 +1565,7 @@ mod spi_tests {
         });
         backend
             .delete_directory(
-                target("omniverse://srv/Users/alice/tree/"),
+                target("omniverse://srv.invalid/Users/alice/tree/"),
                 ovstorage_plugin::DeleteDirectoryOptions,
                 None,
             )
@@ -1316,9 +1573,13 @@ mod spi_tests {
             .unwrap();
         mock.enqueue(ancestor_ok());
         mock.enqueue(asset_status("OK"));
-        write_default(&backend, "omniverse://srv/Users/alice/tree/again.usd", b"y")
-            .await
-            .unwrap();
+        write_default(
+            &backend,
+            "omniverse://srv.invalid/Users/alice/tree/again.usd",
+            b"y",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             recorded_methods(&mock),
             [
@@ -1339,7 +1600,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/src/sub/leaf.usd",
+            "omniverse://srv.invalid/Users/alice/src/sub/leaf.usd",
             b"x",
         )
         .await
@@ -1347,8 +1608,8 @@ mod spi_tests {
         mock.enqueue(batch_status("rename2", "OK", "OK"));
         backend
             .rename(
-                target("omniverse://srv/Users/alice/src"),
-                target("omniverse://srv/Users/alice/moved"),
+                target("omniverse://srv.invalid/Users/alice/src"),
+                target("omniverse://srv.invalid/Users/alice/moved"),
                 RenameOptions::default(),
                 None,
             )
@@ -1358,7 +1619,7 @@ mod spi_tests {
         mock.enqueue(asset_status("OK"));
         write_default(
             &backend,
-            "omniverse://srv/Users/alice/src/sub/again.usd",
+            "omniverse://srv.invalid/Users/alice/src/sub/again.usd",
             b"y",
         )
         .await
@@ -1377,8 +1638,8 @@ mod spi_tests {
         mock.enqueue_for_path(stat2_status("NOT_EXIST", None), "/Users/alice/folder/");
         let err = backend
             .copy(
-                target("omniverse://srv/Users/alice/folder/"),
-                target("omniverse://srv/Users/bob/fresh/folder/"),
+                target("omniverse://srv.invalid/Users/alice/folder/"),
+                target("omniverse://srv.invalid/Users/bob/fresh/folder/"),
                 CopyOptions::default(),
                 None,
             )
@@ -1395,7 +1656,7 @@ mod spi_tests {
         let (_shared, backend, mock) = factory_with_mock().await;
         backend
             .create_directory(
-                target("omniverse://srv/"),
+                target("omniverse://srv.invalid/"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -1416,7 +1677,7 @@ mod spi_tests {
         });
         let err = backend
             .write(
-                target("omniverse://srv/Users/alice/tree/leaf.usd"),
+                target("omniverse://srv.invalid/Users/alice/tree/leaf.usd"),
                 b"x".to_vec(),
                 WriteOptions {
                     if_dest: IfDestExists::MatchEtag("e1".into()),
@@ -1448,7 +1709,7 @@ mod spi_tests {
         });
         backend
             .write(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 b"data".to_vec(),
                 WriteOptions {
                     message: Some("first cut".into()),
@@ -1481,7 +1742,7 @@ mod spi_tests {
         });
         backend
             .write(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 b"data".to_vec(),
                 WriteOptions::default(),
                 None,
@@ -1506,8 +1767,8 @@ mod spi_tests {
         });
         backend
             .copy(
-                target("omniverse://srv/Users/alice/a.usd"),
-                target("omniverse://srv/Users/alice/b.usd"),
+                target("omniverse://srv.invalid/Users/alice/a.usd"),
+                target("omniverse://srv.invalid/Users/alice/b.usd"),
                 CopyOptions {
                     message: Some("dup for review".into()),
                     ..Default::default()
@@ -1537,8 +1798,8 @@ mod spi_tests {
         });
         backend
             .rename(
-                target("omniverse://srv/Users/alice/old.usd"),
-                target("omniverse://srv/Users/alice/new.usd"),
+                target("omniverse://srv.invalid/Users/alice/old.usd"),
+                target("omniverse://srv.invalid/Users/alice/new.usd"),
                 RenameOptions {
                     message: Some("rename for clarity".into()),
                     ..Default::default()
@@ -1570,7 +1831,7 @@ mod spi_tests {
 
         let result = backend
             .write(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 b"hello".to_vec(),
                 WriteOptions::default(),
                 None,
@@ -1587,6 +1848,10 @@ mod spi_tests {
         );
         assert_eq!(recorded[1].params["overwrite"], json!(true));
         assert_eq!(result.info.etag.as_deref(), Some("new-etag"));
+        assert_eq!(
+            result.info.etag_strength,
+            ovstorage_plugin::EtagStrength::Strong
+        );
         assert_eq!(result.info.version.as_deref(), Some("7"));
     }
 
@@ -1606,9 +1871,9 @@ mod spi_tests {
             if_dest: IfDestExists::MatchEtag("v1".into()),
             ..Default::default()
         };
-        backend
+        let result = backend
             .write(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 b"hi".to_vec(),
                 opts,
                 None,
@@ -1619,6 +1884,11 @@ mod spi_tests {
         let recorded = mock.requests();
         assert_eq!(recorded[0].method, "update_asset");
         assert_eq!(recorded[0].params["etag"], json!("v1"));
+        assert_eq!(result.info.etag.as_deref(), Some("v2"));
+        assert_eq!(
+            result.info.etag_strength,
+            ovstorage_plugin::EtagStrength::Strong
+        );
     }
 
     #[tokio::test]
@@ -1626,7 +1896,7 @@ mod spi_tests {
         let (_factory, backend, _mock) = factory_with_mock().await;
         let err = backend
             .write_redirect(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 WriteOptions::default(),
                 None,
             )
@@ -1662,7 +1932,7 @@ mod spi_tests {
 
         let step = backend
             .continue_write(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 batch,
                 results,
                 None,
@@ -1721,7 +1991,7 @@ mod spi_tests {
 
         backend
             .continue_write(
-                target("omniverse://srv/Users/bob/victim.bin"),
+                target("omniverse://srv.invalid/Users/bob/victim.bin"),
                 batch,
                 results,
                 None,
@@ -1780,7 +2050,7 @@ mod spi_tests {
             };
             let err = backend
                 .continue_write(
-                    target("omniverse://srv/Users/alice/big.bin"),
+                    target("omniverse://srv.invalid/Users/alice/big.bin"),
                     synthetic_batch(&cont, "http://lft.invalid/content/"),
                     results,
                     None,
@@ -1807,7 +2077,7 @@ mod spi_tests {
         };
         let err = backend
             .continue_write(
-                target("omniverse://srv/Users/alice/big.bin?checkpoint=7"),
+                target("omniverse://srv.invalid/Users/alice/big.bin?checkpoint=7"),
                 synthetic_batch(&cont, "http://lft.invalid/content/"),
                 synthetic_success_result(),
                 None,
@@ -1878,7 +2148,7 @@ mod spi_tests {
 
         backend
             .continue_write(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 batch,
                 results,
                 None,
@@ -1915,7 +2185,7 @@ mod spi_tests {
 
         let err = backend
             .continue_write(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 batch,
                 results,
                 None,
@@ -1930,19 +2200,223 @@ mod spi_tests {
         );
     }
 
+    /// Read an asset whose newest history entry is the content frame `entry`
+    /// (with inline `blob`), answered as the server answers: that frame, then
+    /// `Latest`. Content arrives only in `OK` frames; the closing `Latest`
+    /// carries none (see `precondition_tests` in `spi.rs` for an answer that
+    /// holds no content frame).
+    async fn read_canned_asset_version(
+        backend: &NucleusBackend,
+        mock: &MockTransport,
+        entry: serde_json::Value,
+        blob: Option<Vec<u8>>,
+    ) -> ovstorage_plugin::Result<ReadResult> {
+        let frame = match blob {
+            Some(blob) => RawFrame::from_json_with_blob(&entry, blob),
+            None => RawFrame::from_json(&entry),
+        };
+        mock.enqueue_read_answer(frame);
+        let result = backend
+            .read(
+                target("omniverse://srv.invalid/Users/alice/asset.usd"),
+                ReadOptions::default(),
+                None,
+            )
+            .await;
+        let requests = mock.requests();
+        assert_eq!(requests[0].interface, "Connection");
+        assert_eq!(requests[0].method, "read_asset_version");
+        result
+    }
+
+    #[tokio::test]
+    async fn read_declared_nonzero_size_without_blob_reports_content_mismatch() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result = read_canned_asset_version(
+            &backend,
+            &mock,
+            json!({"status": "OK", "etag": "v1", "size": 5}),
+            None,
+        )
+        .await;
+        assert_eq!(mock.requests().len(), 1);
+        assert_eq!(result.unwrap_err().code(), ErrorCode::ContentMismatch);
+    }
+
+    #[tokio::test]
+    async fn read_blob_shorter_than_declared_size_reports_content_mismatch() {
+        for blob in [Vec::new(), b"abc".to_vec()] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            let result = read_canned_asset_version(
+                &backend,
+                &mock,
+                json!({"status": "OK", "size": 5}),
+                Some(blob),
+            )
+            .await;
+            assert_eq!(mock.requests().len(), 1);
+            assert_eq!(result.unwrap_err().code(), ErrorCode::ContentMismatch);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_blob_longer_than_declared_size_reports_content_mismatch() {
+        for size in [0, 2] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            let result = read_canned_asset_version(
+                &backend,
+                &mock,
+                json!({"status": "OK", "size": size}),
+                Some(b"abc".to_vec()),
+            )
+            .await;
+            assert_eq!(mock.requests().len(), 1);
+            assert_eq!(result.unwrap_err().code(), ErrorCode::ContentMismatch);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_declared_zero_size_without_blob_is_empty_success() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result =
+            read_canned_asset_version(&backend, &mock, json!({"status": "OK", "size": 0}), None)
+                .await;
+        assert_eq!(mock.requests().len(), 1);
+        match result.unwrap() {
+            ReadResult::Bytes { bytes, info } => {
+                assert!(bytes.is_empty());
+                assert_eq!(info.size, Some(0));
+            }
+            other => panic!("expected Bytes, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_declared_zero_size_with_explicit_empty_blob_is_empty_success() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result = read_canned_asset_version(
+            &backend,
+            &mock,
+            json!({"status": "OK", "size": 0}),
+            Some(Vec::new()),
+        )
+        .await;
+        assert_eq!(mock.requests().len(), 1);
+        match result.unwrap() {
+            ReadResult::Bytes { bytes, info } => {
+                assert!(bytes.is_empty());
+                assert_eq!(info.size, Some(0));
+            }
+            other => panic!("expected Bytes, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_matching_declared_size_returns_bytes() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result = read_canned_asset_version(
+            &backend,
+            &mock,
+            json!({"status": "OK", "size": 3}),
+            Some(b"abc".to_vec()),
+        )
+        .await;
+        assert_eq!(mock.requests().len(), 1);
+        match result.unwrap() {
+            ReadResult::Bytes { bytes, info } => {
+                assert_eq!(bytes, b"abc");
+                assert_eq!(info.size, Some(3));
+            }
+            other => panic!("expected Bytes, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_without_declared_size_infers_size_from_payload() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result = read_canned_asset_version(
+            &backend,
+            &mock,
+            json!({"status": "OK"}),
+            Some(b"abc".to_vec()),
+        )
+        .await;
+        assert_eq!(mock.requests().len(), 1);
+        match result.unwrap() {
+            ReadResult::Bytes { bytes, info } => {
+                assert_eq!(bytes, b"abc");
+                assert_eq!(info.size, Some(3));
+            }
+            other => panic!("expected Bytes, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_without_declared_size_and_no_blob_is_empty_success() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result =
+            read_canned_asset_version(&backend, &mock, json!({"status": "OK"}), None).await;
+        assert_eq!(mock.requests().len(), 1);
+        match result.unwrap() {
+            ReadResult::Bytes { bytes, info } => {
+                assert!(bytes.is_empty());
+                assert_eq!(info.size, Some(0));
+            }
+            other => panic!("expected Bytes, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_without_declared_size_with_explicit_empty_blob_is_empty_success() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let result =
+            read_canned_asset_version(&backend, &mock, json!({"status": "OK"}), Some(Vec::new()))
+                .await;
+        assert_eq!(mock.requests().len(), 1);
+        match result.unwrap() {
+            ReadResult::Bytes { bytes, info } => {
+                assert!(bytes.is_empty());
+                assert_eq!(info.size, Some(0));
+            }
+            other => panic!("expected Bytes, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lft_redirect_with_declared_size_and_no_blob_still_redirects() {
+        for blob in [None, Some(Vec::new())] {
+            let (shared, backend, mock) = factory_with_mock().await;
+            *shared.lft_client.lock().unwrap() = Some(synthetic_lft_client(5 * 1024 * 1024));
+            let result = read_canned_asset_version(
+                &backend,
+                &mock,
+                json!({
+                    "status": "OK",
+                    "size": 1024,
+                    "uri_redirection": "https://lft.invalid/content/1234",
+                }),
+                blob,
+            )
+            .await;
+            assert_eq!(mock.requests().len(), 1);
+            match result.unwrap() {
+                ReadResult::Redirect(redirect) => {
+                    assert_eq!(redirect.request.url, "https://lft.invalid/content/1234");
+                }
+                other => panic!("expected Redirect, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn read_with_uri_redirection_returns_redirect() {
         let (shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(CannedResponse {
-            interface: "Connection".into(),
-            method: "read_asset_version".into(),
-            frames: vec![RawFrame::from_json(&json!({
-                "status": "OK",
-                "uri_redirection": "https://lft.invalid/content/1234",
-            }))],
-        });
+        mock.enqueue_read_answer(RawFrame::from_json(&json!({
+            "status": "OK",
+            "uri_redirection": "https://lft.invalid/content/1234",
+        })));
         let lft_client = Arc::new(
-            nucleus_client::LftClient::new(
+            crate::net::lft_client(
                 "https://lft.invalid".into(),
                 0,
                 "conn-id-test".into(),
@@ -1952,13 +2426,14 @@ mod spi_tests {
                 None,
                 5 * 1024 * 1024,
             )
-            .unwrap(),
+            .unwrap()
+            .with_user_agent("Kit/107.1".into()),
         );
         *shared.lft_client.lock().unwrap() = Some(lft_client);
 
         let result = backend
             .read(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 ReadOptions::default(),
                 None,
             )
@@ -1968,6 +2443,7 @@ mod spi_tests {
             ReadResult::Redirect(redirect) => {
                 assert_eq!(redirect.request.method, "GET");
                 assert_eq!(redirect.request.url, "https://lft.invalid/content/1234");
+                assert_eq!(redirect.response_parsing.etag_header.as_deref(), None);
                 let header_keys: Vec<_> = redirect
                     .request
                     .headers
@@ -1976,14 +2452,662 @@ mod spi_tests {
                     .collect();
                 assert!(header_keys.contains(&"X-OV-Connection-ID"));
                 assert!(header_keys.contains(&"Authorization-Token"));
+                assert!(
+                    redirect
+                        .request
+                        .headers
+                        .iter()
+                        .any(|(name, value)| name == "User-Agent" && value == "Kit/107.1")
+                );
             }
             other => panic!("expected Redirect, got {other:?}"),
         }
     }
 
+    /// The server's answer to a read of a large asset: one `OK` frame with the
+    /// asset's etag and an LFT `uri_redirection` (the LFT server itself sends
+    /// no omni1 etag), then `Latest`.
+    fn enqueue_lft_read_answer(mock: &MockTransport, etag: Option<&str>, url: String) {
+        mock.enqueue_read_answer(RawFrame::from_json(&json!({
+            "status": "OK",
+            "etag": etag,
+            "uri_redirection": url,
+        })));
+    }
+
+    fn assert_reads_sent_no_cursor(mock: &MockTransport) {
+        for request in mock.requests() {
+            assert_eq!(request.method, "read_asset_version");
+            assert_eq!(
+                request.params.get("etag"),
+                None,
+                "a read pin must never travel as the history cursor: {:?}",
+                request.params
+            );
+        }
+    }
+
+    mod read_redirect_credentials {
+        use super::*;
+        use futures::StreamExt;
+        use nucleus_client::LftClient;
+        use ovstorage_plugin::ReadRedirect;
+        use ovstorage_plugin_test::scripted_http::{
+            CannedHttpResponse, ScriptedHttpServer, request_has_header, request_header_names,
+        };
+
+        const ADDRESS: &str = "omniverse://srv.invalid/NVIDIA/a.usd";
+
+        fn credentialed_lft(origin: &str) -> LftClient {
+            crate::net::lft_client(
+                origin.into(),
+                0,
+                "conn-id".into(),
+                Some("signature".into()),
+                Some("connlib-token".into()),
+                Some("access-token".into()),
+                Some("alice".into()),
+                5 * 1024 * 1024,
+            )
+            .unwrap()
+            .with_user_agent("Kit/107.1".into())
+        }
+
+        async fn read_redirect(
+            backend: &NucleusBackend,
+            mock: &MockTransport,
+            destination: &str,
+        ) -> ovstorage_plugin::Result<ReadRedirect> {
+            enqueue_lft_read_answer(mock, None, destination.into());
+            let result = backend
+                .read(target(ADDRESS), ReadOptions::default(), None)
+                .await?;
+            let ReadResult::Redirect(redirect) = result else {
+                panic!("expected Redirect, got {result:?}");
+            };
+            assert_eq!(redirect.request.url, destination);
+            Ok(redirect)
+        }
+
+        async fn follow_body(redirect: &ReadRedirect) -> Vec<u8> {
+            let mut followed = ovstorage_plugin_http::follow_read_redirect_streaming(
+                Url::parse(ADDRESS).unwrap(),
+                redirect,
+                None,
+                None,
+                &Default::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut body = Vec::new();
+            while let Some(frame) = followed.stream.next().await {
+                body.extend_from_slice(&frame.unwrap());
+            }
+            body
+        }
+
+        #[tokio::test]
+        async fn cleartext_session_sends_connection_headers_to_its_lft_origin() {
+            let origin = ScriptedHttpServer::spawn(CannedHttpResponse::new("200 OK", "LFT bytes"));
+            let (shared, backend, mock) = factory_with_mock().await;
+            let lft = credentialed_lft(origin.endpoint()).with_cleartext_session(true);
+            let expected_headers = lft.auth_headers();
+            *shared.lft_client.lock().unwrap() = Some(Arc::new(lft));
+
+            let url = format!("{}/content/1", origin.endpoint());
+            let redirect = read_redirect(&backend, &mock, &url).await.unwrap();
+            assert_eq!(redirect.scope.credential, RedirectCredential::Connection);
+            assert_eq!(redirect.request.headers, expected_headers);
+            assert_eq!(follow_body(&redirect).await, b"LFT bytes");
+
+            assert_eq!(origin.hits(), 1);
+            let request = &origin.requests()[0];
+            assert!(request_has_header(
+                request,
+                "Authorization-Token",
+                "connlib-token"
+            ));
+            assert!(request_has_header(
+                request,
+                "Authorization",
+                "Bearer access-token"
+            ));
+            assert!(request_has_header(request, "X-OV-Connection-ID", "conn-id"));
+            assert_reads_sent_no_cursor(&mock);
+        }
+
+        #[tokio::test]
+        async fn off_origin_reads_forward_only_the_user_agent() {
+            let mount = ScriptedHttpServer::spawn(CannedHttpResponse::new("200 OK", "mount bytes"));
+            let (shared, backend, mock) = factory_with_mock().await;
+            *shared.lft_client.lock().unwrap() =
+                Some(Arc::new(credentialed_lft("https://lft.invalid")));
+
+            let mount_url = format!("{}/NVIDIA/a.usd", mount.endpoint());
+            for url in [
+                "https://content-production.invalid/NVIDIA/a.usd",
+                "https://bucket.s3.invalid/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc",
+                "http://mount.invalid/NVIDIA/a.usd",
+                &mount_url,
+            ] {
+                let redirect = read_redirect(&backend, &mock, url).await.unwrap();
+                assert_eq!(
+                    redirect.scope.credential,
+                    RedirectCredential::Unspecified,
+                    "{url}"
+                );
+                assert_eq!(
+                    redirect.request.headers,
+                    [("User-Agent".into(), "Kit/107.1".into())],
+                    "{url}"
+                );
+                if url == mount_url {
+                    assert_eq!(follow_body(&redirect).await, b"mount bytes");
+                }
+            }
+
+            assert_eq!(mount.hits(), 1);
+            let request = &mount.requests()[0];
+            assert!(request_has_header(request, "User-Agent", "Kit/107.1"));
+            let names = request_header_names(request);
+            for header in [
+                "Authorization-Token",
+                "Authorization",
+                "X-OV-Connection-ID",
+                "Connection-Token",
+                "Connection-Signature",
+                "X-OV-Username",
+            ] {
+                assert!(
+                    !names.iter().any(|name| name.eq_ignore_ascii_case(header)),
+                    "mount received {header}"
+                );
+            }
+            assert_reads_sent_no_cursor(&mock);
+        }
+
+        #[tokio::test]
+        async fn http_lft_origin_requires_a_cleartext_session() {
+            let origin = ScriptedHttpServer::spawn(CannedHttpResponse::new("200 OK", "LFT bytes"));
+            let (shared, backend, mock) = factory_with_mock().await;
+            *shared.lft_client.lock().unwrap() =
+                Some(Arc::new(credentialed_lft(origin.endpoint())));
+            let url = format!("{}/content/1", origin.endpoint());
+
+            let err = read_redirect(&backend, &mock, &url).await.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::PermissionDenied);
+            let authority = origin.endpoint().strip_prefix("http://").unwrap();
+            assert!(err.message().contains(authority), "{err}");
+            assert!(err.message().contains("https"), "{err}");
+            assert_eq!(origin.hits(), 0);
+
+            let lft = credentialed_lft(origin.endpoint()).with_cleartext_session(true);
+            *shared.lft_client.lock().unwrap() = Some(Arc::new(lft));
+            let redirect = read_redirect(&backend, &mock, &url).await.unwrap();
+            assert_eq!(redirect.scope.credential, RedirectCredential::Connection);
+            assert_eq!(follow_body(&redirect).await, b"LFT bytes");
+            assert_eq!(origin.hits(), 1);
+            assert!(request_has_header(
+                &origin.requests()[0],
+                "Authorization-Token",
+                "connlib-token"
+            ));
+            assert_reads_sent_no_cursor(&mock);
+        }
+    }
+
+    /// An LFT read declares the omni1 etag of the frame that carried the
+    /// redirect, as a strong validator; an HTTP `ETag` on the LFT response, as
+    /// the scripted origin here sends, only guards resume. Pinning the next
+    /// read to the declared etag returns the redirect again, and the
+    /// follower's own check of the pin against the strong declaration passes.
+    #[tokio::test]
+    async fn pinned_lft_read_declares_the_strong_omni1_etag_its_pin_is_checked_against() {
+        use futures::StreamExt;
+        use ovstorage_plugin_test::scripted_http::{CannedHttpResponse, ScriptedHttpServer};
+
+        let origin = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("200 OK", "asset bytes").with_header("ETag", "\"lft-content\""),
+        );
+        let (shared, backend, mock) = factory_with_mock().await;
+        *shared.lft_client.lock().unwrap() = Some(synthetic_lft_client(5 * 1024 * 1024));
+
+        let address = "omniverse://srv.invalid/Users/alice/big.bin";
+        let mut pin = None;
+        for _ in 0..2 {
+            enqueue_lft_read_answer(
+                &mock,
+                Some("41"),
+                format!("{}/content/1234", origin.endpoint()),
+            );
+            let result = backend
+                .read(
+                    target(address),
+                    ReadOptions {
+                        if_match: pin.clone(),
+                        ..ReadOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let ReadResult::Redirect(redirect) = result else {
+                panic!("expected Redirect, got {result:?}");
+            };
+            assert_eq!(
+                redirect.response_parsing.etag_header.as_deref(),
+                Some("etag")
+            );
+            assert_eq!(
+                redirect.response_parsing.declared_etag.as_deref(),
+                Some("41")
+            );
+            assert_eq!(
+                redirect.response_parsing.etag_strength,
+                ovstorage_plugin::EtagStrength::Strong
+            );
+
+            let mut followed = ovstorage_plugin_http::follow_read_redirect_streaming(
+                Url::parse(address).unwrap(),
+                &redirect,
+                pin.as_deref(),
+                None,
+                &Default::default(),
+                None,
+            )
+            .await
+            .expect("the pin names the declared etag, not the LFT ETag");
+            assert_eq!(followed.info.etag.as_deref(), Some("41"));
+            assert_eq!(
+                followed.info.etag_strength,
+                ovstorage_plugin::EtagStrength::Strong
+            );
+            pin = followed.info.etag;
+            let mut body = Vec::new();
+            while let Some(frame) = followed.stream.next().await {
+                body.extend_from_slice(&frame.expect("body frame"));
+            }
+            assert_eq!(body, b"asset bytes");
+        }
+        assert_eq!(origin.hits(), 2);
+        assert_eq!(mock.requests().len(), 2);
+        assert_reads_sent_no_cursor(&mock);
+    }
+
+    /// A redirect without an omni1 etag (an entry under a mount; a blank etag
+    /// counts as none) declares no identity and does not report an HTTP `ETag`
+    /// on the LFT response as one, with the strength an absent etag has. A
+    /// pin on it has nothing to be compared with, so the pinned read is
+    /// served like the unpinned one, and the follower serves it too.
+    #[tokio::test]
+    async fn lft_read_without_an_omni1_etag_reports_none_and_serves_a_pin() {
+        use futures::StreamExt;
+        use ovstorage_plugin_test::scripted_http::{CannedHttpResponse, ScriptedHttpServer};
+
+        let origin = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("200 OK", "asset bytes").with_header("ETag", "\"lft-content\""),
+        );
+        for etag in [None, Some("")] {
+            let (shared, backend, mock) = factory_with_mock().await;
+            *shared.lft_client.lock().unwrap() = Some(synthetic_lft_client(5 * 1024 * 1024));
+            let address = "omniverse://srv.invalid/Users/alice/big.bin";
+            let url = format!("{}/content/1234", origin.endpoint());
+
+            enqueue_lft_read_answer(&mock, etag, url.clone());
+            let pinned = backend
+                .read(
+                    target(address),
+                    ReadOptions {
+                        if_match: Some("41".into()),
+                        ..ReadOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("a pin on a redirect without an etag is served");
+            let ReadResult::Redirect(pinned) = pinned else {
+                panic!("expected Redirect, got {pinned:?}");
+            };
+            assert_eq!(pinned.response_parsing.declared_etag, None);
+            let mut followed = ovstorage_plugin_http::follow_read_redirect_streaming(
+                Url::parse(address).unwrap(),
+                &pinned,
+                Some("41"),
+                None,
+                &Default::default(),
+                None,
+            )
+            .await
+            .expect("the follower serves a pin it has no etag to compare with");
+            assert_eq!(
+                followed.info.etag, None,
+                "an unverified pin is never reported as the identity"
+            );
+            assert_eq!(
+                followed.info.etag_strength,
+                ovstorage_plugin::EtagStrength::default()
+            );
+            let mut body = Vec::new();
+            while let Some(frame) = followed.stream.next().await {
+                body.extend_from_slice(&frame.expect("body frame"));
+            }
+            assert_eq!(body, b"asset bytes");
+
+            enqueue_lft_read_answer(&mock, etag, url);
+            let result = backend
+                .read(target(address), ReadOptions::default(), None)
+                .await
+                .unwrap();
+            let ReadResult::Redirect(redirect) = result else {
+                panic!("expected Redirect, got {result:?}");
+            };
+            assert_eq!(redirect.response_parsing.declared_etag, None);
+            assert_eq!(redirect.response_parsing.etag_header, None);
+            assert_eq!(
+                redirect.response_parsing.etag_strength,
+                ovstorage_plugin::EtagStrength::default()
+            );
+            let mut followed = ovstorage_plugin_http::follow_read_redirect_streaming(
+                Url::parse(address).unwrap(),
+                &redirect,
+                None,
+                None,
+                &Default::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(followed.info.etag, None);
+            assert_eq!(
+                followed.info.etag_strength,
+                ovstorage_plugin::EtagStrength::default()
+            );
+            let mut body = Vec::new();
+            while let Some(frame) = followed.stream.next().await {
+                body.extend_from_slice(&frame.expect("body frame"));
+            }
+            assert_eq!(body, b"asset bytes");
+            assert_eq!(mock.requests().len(), 2);
+            assert_reads_sent_no_cursor(&mock);
+        }
+        assert_eq!(
+            origin.hits(),
+            4,
+            "each pinned and each unpinned read's redirect is followed once"
+        );
+    }
+
+    #[tokio::test]
+    async fn mount_lft_read_reports_a_midstream_failure_without_a_validator() {
+        use futures::StreamExt;
+        use ovstorage_plugin_test::scripted_http::{CannedHttpResponse, ScriptedHttpServer};
+
+        const PREFIX_LEN: usize = 64 * 1024;
+        let payload: String = (0..2 * PREFIX_LEN)
+            .map(|index| char::from(b'a' + (index % 26) as u8))
+            .collect();
+        let origin = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("200 OK", payload.clone()).truncate_body_after(PREFIX_LEN),
+        );
+        let (shared, backend, mock) = factory_with_mock().await;
+        enqueue_lft_read_answer(&mock, None, format!("{}/content/1234", origin.endpoint()));
+        *shared.lft_client.lock().unwrap() = Some(synthetic_lft_client(5 * 1024 * 1024));
+
+        let address = "omniverse://srv.invalid/Users/alice/big.bin";
+        let result = backend
+            .read(target(address), ReadOptions::default(), None)
+            .await
+            .unwrap();
+        let ReadResult::Redirect(redirect) = result else {
+            panic!("expected Redirect, got {result:?}");
+        };
+        assert_eq!(redirect.response_parsing.declared_etag, None);
+        let mut followed = ovstorage_plugin_http::follow_read_redirect_streaming(
+            Url::parse(address).unwrap(),
+            &redirect,
+            None,
+            None,
+            &Default::default(),
+            None,
+        )
+        .await
+        .expect("the mount redirect opens without a validator");
+        assert_eq!(followed.info.etag, None);
+        assert_eq!(followed.info.size, Some(payload.len() as u64));
+
+        let mut body = Vec::new();
+        let mut failure = None;
+        while let Some(frame) = followed.stream.next().await {
+            match frame {
+                Ok(bytes) => body.extend_from_slice(&bytes),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let failure = failure.expect("a truncated LFT response must surface an error");
+        assert_eq!(failure.code(), ErrorCode::Transient);
+        assert!(failure.message().contains("no response validator"));
+        assert_eq!(body, payload.as_bytes()[..PREFIX_LEN]);
+        assert_eq!(
+            origin.hits(),
+            1,
+            "a read without a validator cannot resume safely"
+        );
+        assert_eq!(mock.requests().len(), 1);
+        assert_reads_sent_no_cursor(&mock);
+    }
+
+    #[tokio::test]
+    async fn unpinned_lft_read_resumes_from_the_high_water_mark_and_reports_etag() {
+        assert_lft_read_resumes_from_the_high_water_mark(None, Some("41"), Some("lft-content"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn pinned_lft_read_resumes_from_the_high_water_mark_and_reports_etag() {
+        assert_lft_read_resumes_from_the_high_water_mark(
+            Some("41"),
+            Some("41"),
+            Some("lft-content"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pinned_lft_read_resumes_using_its_declared_etag_without_if_match() {
+        assert_lft_read_resumes_from_the_high_water_mark(Some("41"), Some("41"), None).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_lft_read_rejects_a_changed_resume_validator() {
+        assert_lft_read_resumes_from_the_high_water_mark(
+            Some("41"),
+            Some("41"),
+            Some("changed-content"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lft_read_without_an_omni1_etag_resumes_using_only_the_http_validator() {
+        for omni1_etag in [None, Some("")] {
+            for resumed_etag in ["lft-content", "changed-content"] {
+                assert_lft_read_resumes_from_the_high_water_mark(
+                    None,
+                    omni1_etag,
+                    Some(resumed_etag),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn assert_lft_read_resumes_from_the_high_water_mark(
+        pin: Option<&str>,
+        omni1_etag: Option<&str>,
+        resumed_etag: Option<&str>,
+    ) {
+        use futures::StreamExt;
+        use ovstorage_plugin_test::scripted_http::{
+            CannedHttpResponse, ScriptedHttpServer, request_has_header, request_header_names,
+        };
+
+        const PREFIX_LEN: usize = 64 * 1024;
+        let payload: String = (0..2 * PREFIX_LEN)
+            .map(|index| char::from(b'a' + (index % 26) as u8))
+            .collect();
+        let mut initial =
+            CannedHttpResponse::new("200 OK", payload.clone()).truncate_body_after(PREFIX_LEN);
+        let mut resumed = CannedHttpResponse::new("206 Partial Content", &payload[PREFIX_LEN..])
+            .with_header(
+                "Content-Range",
+                format!("bytes {PREFIX_LEN}-{}/{}", payload.len() - 1, payload.len()),
+            );
+        if let Some(etag) = resumed_etag {
+            initial = initial.with_header("ETag", "\"lft-content\"");
+            resumed = resumed.with_header("ETag", format!("\"{etag}\""));
+        }
+        let origin = ScriptedHttpServer::spawn_sequence(vec![Some(initial), Some(resumed)]);
+        let (shared, backend, mock) = factory_with_mock().await;
+        enqueue_lft_read_answer(
+            &mock,
+            omni1_etag,
+            format!("{}/content/1234", origin.endpoint()),
+        );
+        *shared.lft_client.lock().unwrap() = Some(synthetic_lft_client(5 * 1024 * 1024));
+
+        let address = "omniverse://srv.invalid/Users/alice/big.bin";
+        let result = backend
+            .read(
+                target(address),
+                ReadOptions {
+                    if_match: pin.map(str::to_owned),
+                    ..ReadOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ReadResult::Redirect(redirect) = result else {
+            panic!("expected Redirect, got {result:?}");
+        };
+        let declared = omni1_etag.filter(|value| !value.is_empty());
+        let strength = if declared.is_some() {
+            ovstorage_plugin::EtagStrength::Strong
+        } else {
+            ovstorage_plugin::EtagStrength::default()
+        };
+        assert_eq!(
+            redirect.response_parsing.etag_header.as_deref(),
+            declared.map(|_| "etag")
+        );
+        assert_eq!(redirect.response_parsing.etag_strength, strength);
+        let mut followed = ovstorage_plugin_http::follow_read_redirect_streaming(
+            Url::parse(address).unwrap(),
+            &redirect,
+            pin,
+            None,
+            &Default::default(),
+            None,
+        )
+        .await
+        .expect("the LFT redirect opens");
+        assert_eq!(followed.info.etag.as_deref(), declared);
+        assert_eq!(followed.info.etag_strength, strength);
+        assert_eq!(followed.info.size, Some(payload.len() as u64));
+
+        let mut body = Vec::new();
+        let mut failure = None;
+        while let Some(frame) = followed.stream.next().await {
+            match frame {
+                Ok(bytes) => body.extend_from_slice(&bytes),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if resumed_etag.is_none_or(|etag| etag == "lft-content") {
+            assert!(
+                failure.is_none(),
+                "the truncated response resumes safely: {failure:?}"
+            );
+            assert_eq!(body, payload.as_bytes());
+        } else {
+            let failure = failure.expect("a changed LFT validator must prevent resume");
+            assert_eq!(failure.code(), ErrorCode::ObjectModified);
+            assert_eq!(body, payload.as_bytes()[..PREFIX_LEN]);
+        }
+        let requests = origin.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!request_has_header(
+            &requests[0],
+            "If-Match",
+            "\"lft-content\""
+        ));
+        assert!(request_has_header(
+            &requests[1],
+            "Range",
+            &format!("bytes={PREFIX_LEN}-")
+        ));
+        if resumed_etag.is_some() {
+            assert!(request_has_header(
+                &requests[1],
+                "If-Match",
+                "\"lft-content\""
+            ));
+        } else {
+            assert!(
+                request_header_names(&requests[1])
+                    .iter()
+                    .all(|name| !name.eq_ignore_ascii_case("if-match"))
+            );
+        }
+        assert_eq!(mock.requests().len(), 1);
+        assert_reads_sent_no_cursor(&mock);
+    }
+
+    /// A pin naming another etag than the frame carrying the LFT redirect is
+    /// refused before the redirect is returned, with the asset's etag in the
+    /// error context. An older pin and one the server would read as a cursor
+    /// past the asset's history are refused alike.
+    #[tokio::test]
+    async fn pinned_lft_read_with_another_etag_is_refused_before_the_redirect() {
+        for stale in ["41", "43"] {
+            let (shared, backend, mock) = factory_with_mock().await;
+            enqueue_lft_read_answer(&mock, Some("42"), "http://lft.invalid/content/1234".into());
+            *shared.lft_client.lock().unwrap() = Some(synthetic_lft_client(5 * 1024 * 1024));
+
+            let error = backend
+                .read(
+                    target("omniverse://srv.invalid/Users/alice/big.bin"),
+                    ReadOptions {
+                        if_match: Some(stale.into()),
+                        ..ReadOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("a stale pin must fail before returning an LFT redirect");
+            assert_eq!(error.code(), ErrorCode::PreconditionFailed, "pin {stale}");
+            assert_eq!(
+                error.context(),
+                Some(&ovstorage_plugin::ErrorContext::Identity {
+                    new_etag: Some("42".into())
+                }),
+                "pin {stale}"
+            );
+            assert_eq!(mock.requests().len(), 1);
+            assert_reads_sent_no_cursor(&mock);
+        }
+    }
+
     fn synthetic_lft_client(chunk_size: u64) -> Arc<nucleus_client::LftClient> {
         Arc::new(
-            nucleus_client::LftClient::new(
+            crate::net::lft_client(
                 "http://lft.invalid".into(),
                 0,
                 "conn-id".into(),
@@ -1993,7 +3117,8 @@ mod spi_tests {
                 None,
                 chunk_size,
             )
-            .unwrap(),
+            .unwrap()
+            .with_user_agent("Kit/107.1".into()),
         )
     }
 
@@ -2008,7 +3133,7 @@ mod spi_tests {
 
     fn parsed_target(path: &str) -> crate::address::NucleusTarget {
         crate::address::NucleusTarget {
-            server: "srv".into(),
+            server: "srv.invalid".into(),
             path: path.into(),
             branch: None,
             checkpoint: None,
@@ -2034,6 +3159,13 @@ mod spi_tests {
             .unwrap();
         assert_eq!(batch.redirects.len(), 1);
         assert_eq!(content_start_of(&batch.redirects[0].request.headers), 0);
+        assert!(
+            batch.redirects[0]
+                .request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "User-Agent" && value == "Kit/107.1")
+        );
         assert_eq!(
             batch.redirects[0].body_source,
             RedirectBodySource::UserBytes {
@@ -2074,6 +3206,13 @@ mod spi_tests {
                 *offset,
                 "part {i}: Content-Start mismatch",
             );
+            assert!(
+                batch.redirects[i]
+                    .request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "User-Agent" && value == "Kit/107.1")
+            );
             // Same Content-ID across all parts is the protocol contract.
             assert_eq!(
                 batch.redirects[i]
@@ -2094,7 +3233,7 @@ mod spi_tests {
         *shared.lft_client.lock().unwrap() = Some(lft);
         let err = backend
             .write_redirect(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 WriteOptions {
                     size_hint: None,
                     ..Default::default()
@@ -2150,7 +3289,7 @@ mod spi_tests {
 
         backend
             .continue_write(
-                target("omniverse://srv/Users/alice/multi.bin"),
+                target("omniverse://srv.invalid/Users/alice/multi.bin"),
                 batch,
                 results,
                 None,
@@ -2196,7 +3335,7 @@ mod spi_tests {
         };
         let err = backend
             .continue_write(
-                target("omniverse://srv/Users/alice/multi.bin"),
+                target("omniverse://srv.invalid/Users/alice/multi.bin"),
                 batch,
                 results,
                 None,
@@ -2268,7 +3407,7 @@ mod spi_tests {
 
         backend
             .delete(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 DeleteOptions::default(),
                 None,
             )
@@ -2300,22 +3439,35 @@ mod spi_tests {
 
         let items = backend
             .list(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 ListOptions::default(),
                 None,
             )
             .await
             .unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].address.as_str(), "omniverse://srv/Users/alice/sub");
+        assert_eq!(
+            items[0].address.as_str(),
+            "omniverse://srv.invalid/Users/alice/sub"
+        );
         assert_eq!(items[0].kind, ObjectKind::Directory);
         assert_eq!(
             items[1].address.as_str(),
-            "omniverse://srv/Users/alice/foo.usd"
+            "omniverse://srv.invalid/Users/alice/foo.usd"
         );
         assert_eq!(items[1].kind, ObjectKind::File);
         assert_eq!(items[1].size, Some(17));
         assert_eq!(items[1].etag.as_deref(), Some("e1"));
+        assert_eq!(
+            items[1].etag_strength,
+            ovstorage_plugin::EtagStrength::Strong
+        );
+        // A folder carries no etag, so it reports none of a strength either.
+        assert_eq!(items[0].etag, None);
+        assert_eq!(
+            items[0].etag_strength,
+            ovstorage_plugin::EtagStrength::default()
+        );
     }
 
     /// `list` sends the directory form and relativizes against it.
@@ -2329,8 +3481,8 @@ mod spi_tests {
     #[tokio::test]
     async fn list_sends_the_directory_form_and_relativizes_against_it() {
         for spelling in [
-            "omniverse://srv/Users/alice/docs",
-            "omniverse://srv/Users/alice/docs/",
+            "omniverse://srv.invalid/Users/alice/docs",
+            "omniverse://srv.invalid/Users/alice/docs/",
         ] {
             let (_shared, backend, mock) = factory_with_mock().await;
             mock.enqueue(CannedResponse {
@@ -2357,7 +3509,7 @@ mod spi_tests {
             assert_eq!(items.len(), 1, "{spelling}");
             assert_eq!(
                 items[0].address.as_str(),
-                "omniverse://srv/Users/alice/docs/a.usd",
+                "omniverse://srv.invalid/Users/alice/docs/a.usd",
                 "{spelling}"
             );
         }
@@ -2380,7 +3532,7 @@ mod spi_tests {
 
         let versions = backend
             .list_versions(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 ListVersionsOptions::default(),
                 None,
             )
@@ -2389,7 +3541,7 @@ mod spi_tests {
         assert_eq!(versions.len(), 2);
         assert_eq!(
             versions[0].address.as_str(),
-            "omniverse://srv/Users/alice/foo.usd?&3"
+            "omniverse://srv.invalid/Users/alice/foo.usd?&3"
         );
         assert_eq!(versions[0].version.as_deref(), Some("3"));
         for version in &versions {
@@ -2398,6 +3550,123 @@ mod spi_tests {
                 Some(&version.address),
                 "a version's own address is already the pin"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_versions_preserves_branch_spelling_from_sibling_pins() {
+        const FILE: &str = "omniverse://srv.invalid/Users/alice/foo.usd";
+        for (branch_text, branch) in [
+            ("", None),
+            ("main", Some("main")),
+            ("a+b", Some("a+b")),
+            ("feature/x", Some("feature/x")),
+            ("release%2Bfix", Some("release+fix")),
+            ("release%252Bfix", Some("release%2Bfix")),
+        ] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            mock.enqueue(checkpoints_response(&[5, 6]));
+            let versions = backend
+                .list_versions(
+                    target(&format!("{FILE}?{branch_text}&5")),
+                    ListVersionsOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(versions.len(), 2);
+            for (version, checkpoint) in versions.iter().zip([5, 6]) {
+                assert_eq!(
+                    version.address.as_str(),
+                    format!("{FILE}?{branch_text}&{checkpoint}")
+                );
+                assert_eq!(version.versioned_address.as_ref(), Some(&version.address));
+            }
+
+            mock.enqueue(checkpoints_response(&[5, 6]));
+            let siblings = backend
+                .list_versions(
+                    target(versions[1].address.as_str()),
+                    ListVersionsOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(siblings.len(), versions.len());
+            for (original, sibling) in versions.iter().zip(&siblings) {
+                assert_eq!(original.address, sibling.address, "{branch_text}");
+                assert!(ovstorage_plugin::address::same_node(
+                    &original.address,
+                    &sibling.address
+                ));
+                assert_eq!(sibling.versioned_address.as_ref(), Some(&sibling.address));
+            }
+            let calls = get_checkpoints_calls(&mock);
+            assert_eq!(calls.len(), 2);
+            for call in calls {
+                assert_eq!(call["path"]["path"], "/Users/alice/foo.usd");
+                assert_eq!(call["path"]["branch"].as_str(), branch, "{branch_text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_versions_carries_the_checkpoint_message_as_system_metadata() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        mock.enqueue(CannedResponse {
+            interface: "Connection".into(),
+            method: "get_checkpoints".into(),
+            frames: vec![RawFrame::from_json(&json!({
+                "status": "OK",
+                "checkpoints": [
+                    {"status": "OK", "checkpoint_id": 3, "message": "third"},
+                    {"status": "OK", "checkpoint_id": 2, "message": ""},
+                    {"status": "OK", "checkpoint_id": 1, "message": "first"},
+                ],
+            }))],
+        });
+
+        let versions = backend
+            .list_versions(
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                ListVersionsOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 3);
+        for (version, message) in versions.iter().zip(["third", "", "first"]) {
+            assert_eq!(
+                version.system_metadata.as_ref().unwrap()[CHECKPOINT_MESSAGE_KEY],
+                message
+            );
+            assert!(version.user_metadata.is_none());
+        }
+        assert_eq!(get_checkpoints_calls(&mock).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_versions_omits_checkpoint_message_when_omni1_sends_none() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        mock.enqueue(checkpoints_response(&[2, 1]));
+
+        let versions = backend
+            .list_versions(
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                ListVersionsOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        for (version, id) in versions.iter().zip(["2", "1"]) {
+            assert!(version.system_metadata.is_none());
+            assert_eq!(version.version.as_deref(), Some(id));
+            assert_eq!(
+                version.address.as_str(),
+                format!("omniverse://srv.invalid/Users/alice/foo.usd?&{id}")
+            );
+            assert_eq!(version.versioned_address.as_ref(), Some(&version.address));
         }
     }
 
@@ -2484,9 +3753,8 @@ mod spi_tests {
     }
 
     /// Queue the answer for the `stat2` that reads `path` at `checkpoint`.
-    /// The head probes for the same path carry no checkpoint and never
-    /// consume it, so the test proves which stat2 the reported facts come
-    /// from.
+    /// The file probe carries no checkpoint, so only the pinned stat2
+    /// can consume this answer.
     fn enqueue_stat2_at_checkpoint(mock: &MockTransport, path: &str, checkpoint: u64) {
         let want = path.to_string();
         mock.enqueue_filtered(file_stat2_at_checkpoint(path, checkpoint), move |params| {
@@ -2495,7 +3763,7 @@ mod spi_tests {
     }
 
     /// The flag costs one get_checkpoints plus one stat2 at the chosen
-    /// checkpoint on top of the head probes, reports the newest checkpoint
+    /// checkpoint after the file probe, reports the newest checkpoint
     /// whatever order the server lists them in, and describes that
     /// checkpoint's own facts beside the pin. The head and pinned stat2
     /// answers differ in etag and size, so the assertion tells them apart: a
@@ -2505,13 +3773,12 @@ mod spi_tests {
     async fn stat_with_versioned_address_reports_the_newest_checkpoint_and_its_facts() {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(file_stat2_ok("/Users/alice/a.usd"));
-        mock.enqueue(folder_probe_invalid_uri());
         mock.enqueue(checkpoints_response(&[3, 7, 5]));
         enqueue_stat2_at_checkpoint(&mock, "/Users/alice/a.usd", 7);
 
         let info = backend
             .stat(
-                target("omniverse://srv/Users/alice/a.usd"),
+                target("omniverse://srv.invalid/Users/alice/a.usd"),
                 versioned_stat(),
                 None,
             )
@@ -2520,11 +3787,11 @@ mod spi_tests {
 
         assert_eq!(
             info.versioned_address.as_ref().map(Url::as_str),
-            Some("omniverse://srv/Users/alice/a.usd?&7")
+            Some("omniverse://srv.invalid/Users/alice/a.usd?&7")
         );
         assert_eq!(
             info.address.as_str(),
-            "omniverse://srv/Users/alice/a.usd",
+            "omniverse://srv.invalid/Users/alice/a.usd",
             "the address itself is untouched"
         );
         assert_eq!(info.kind, ObjectKind::File);
@@ -2539,13 +3806,15 @@ mod spi_tests {
         );
         assert_eq!(
             rpc_sequence(&mock),
-            vec!["stat2", "stat2", "get_checkpoints", "stat2"],
-            "two head probes, the lookup, then the pinned stat2"
+            vec!["stat2", "get_checkpoints", "stat2"],
+            "the file probe, the lookup, then the pinned stat2"
         );
         assert_eq!(
-            stat2_calls(&mock).last(),
-            Some(&json!({"path": {"path": "/Users/alice/a.usd", "checkpoint": 7}})),
-            "the closing stat2 reads the file at the chosen checkpoint"
+            stat2_calls(&mock),
+            vec![
+                json!({"path": {"path": "/Users/alice/a.usd"}}),
+                json!({"path": {"path": "/Users/alice/a.usd", "checkpoint": 7}}),
+            ]
         );
     }
 
@@ -2556,12 +3825,11 @@ mod spi_tests {
     async fn stat_with_versioned_address_on_a_file_without_checkpoints_keeps_head_facts() {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(file_stat2_ok("/Users/alice/a.usd"));
-        mock.enqueue(folder_probe_invalid_uri());
         mock.enqueue(checkpoints_response(&[]));
 
         let info = backend
             .stat(
-                target("omniverse://srv/Users/alice/a.usd"),
+                target("omniverse://srv.invalid/Users/alice/a.usd"),
                 versioned_stat(),
                 None,
             )
@@ -2569,14 +3837,15 @@ mod spi_tests {
             .unwrap();
 
         assert_eq!(info.versioned_address, None);
+        assert_eq!(rpc_sequence(&mock), vec!["stat2", "get_checkpoints"]);
         assert_eq!(
             (info.etag.as_deref(), info.size),
             (Some("e1"), Some(3)),
             "the head facts stand when there is no checkpoint to describe"
         );
         assert_eq!(
-            rpc_sequence(&mock),
-            vec!["stat2", "stat2", "get_checkpoints"]
+            stat2_calls(&mock),
+            vec![json!({"path": {"path": "/Users/alice/a.usd"}})]
         );
     }
 
@@ -2585,11 +3854,10 @@ mod spi_tests {
     async fn stat_without_the_flag_makes_no_get_checkpoints_call() {
         let (_shared, backend, mock) = factory_with_mock().await;
         mock.enqueue(file_stat2_ok("/Users/alice/a.usd"));
-        mock.enqueue(folder_probe_invalid_uri());
 
         let info = backend
             .stat(
-                target("omniverse://srv/Users/alice/a.usd"),
+                target("omniverse://srv.invalid/Users/alice/a.usd"),
                 StatOptions::default(),
                 None,
             )
@@ -2598,44 +3866,50 @@ mod spi_tests {
 
         assert_eq!(info.versioned_address, None);
         assert!(get_checkpoints_calls(&mock).is_empty());
+        assert_eq!(
+            stat2_calls(&mock),
+            vec![json!({"path": {"path": "/Users/alice/a.usd"}})]
+        );
     }
 
     /// A caller-supplied checkpoint pin already names one checkpoint, so it
     /// is echoed in the canonical spelling without a lookup, flag or not.
     #[tokio::test]
     async fn stat_on_a_pinned_address_echoes_the_checkpoint_without_a_lookup() {
-        for (spelling, expected) in [
+        const FILE: &str = "omniverse://srv.invalid/Users/alice/a.usd";
+        for (selector, expected, branch) in [
+            ("&5", "&5", None),
+            ("main&5", "main&5", Some("main")),
+            ("main&05", "main&5", Some("main")),
+            ("a+b&5", "a+b&5", Some("a+b")),
+            ("feature/x&5", "feature/x&5", Some("feature/x")),
+            ("release%2Bfix&5", "release%2Bfix&5", Some("release+fix")),
             (
-                "omniverse://srv/Users/alice/a.usd?&5",
-                "omniverse://srv/Users/alice/a.usd?&5",
+                "release%252Bfix&5",
+                "release%252Bfix&5",
+                Some("release%2Bfix"),
             ),
-            (
-                "omniverse://srv/Users/alice/a.usd?main&5",
-                "omniverse://srv/Users/alice/a.usd?main&5",
-            ),
-            (
-                "omniverse://srv/Users/alice/a.usd?checkpoint=5",
-                "omniverse://srv/Users/alice/a.usd?&5",
-            ),
+            ("checkpoint=5", "&5", None),
         ] {
+            let spelling = format!("{FILE}?{selector}");
             for opts in [StatOptions::default(), versioned_stat()] {
                 let (_shared, backend, mock) = factory_with_mock().await;
                 mock.enqueue(file_stat2_ok("/Users/alice/a.usd"));
-                mock.enqueue(folder_probe_invalid_uri());
 
-                let info = backend.stat(target(spelling), opts, None).await.unwrap();
+                let info = backend.stat(target(&spelling), opts, None).await.unwrap();
 
-                assert_eq!(
-                    info.versioned_address.as_ref().map(Url::as_str),
-                    Some(expected),
-                    "{spelling}"
-                );
+                let pin = info.versioned_address.as_ref().expect("checkpoint pin");
+                assert_eq!(pin.as_str(), format!("{FILE}?{expected}"), "{spelling}");
+                if selector == expected {
+                    assert!(ovstorage_plugin::address::same_node(&info.address, pin));
+                }
                 assert!(get_checkpoints_calls(&mock).is_empty(), "{spelling}");
-                assert_eq!(
-                    stat2_calls(&mock).len(),
-                    2,
-                    "{spelling}: only the two head probes, no pinned re-read"
-                );
+                let calls = stat2_calls(&mock);
+                assert_eq!(calls.len(), 1, "{spelling}: only the file probe");
+                let path = &calls[0]["path"];
+                assert_eq!(path["path"], "/Users/alice/a.usd", "{spelling}");
+                assert_eq!(path["branch"].as_str(), branch, "{spelling}");
+                assert_eq!(path["checkpoint"], 5, "{spelling}");
             }
         }
     }
@@ -2644,7 +3918,7 @@ mod spi_tests {
     #[tokio::test]
     async fn stat_on_a_folder_reports_no_versioned_address() {
         let (_shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(folder_probe_invalid_uri());
+        mock.enqueue(file_probe_invalid_uri());
         mock.enqueue(CannedResponse {
             interface: "Connection".into(),
             method: "stat2".into(),
@@ -2657,7 +3931,7 @@ mod spi_tests {
 
         let info = backend
             .stat(
-                target("omniverse://srv/Users/alice/Library"),
+                target("omniverse://srv.invalid/Users/alice/Library"),
                 versioned_stat(),
                 None,
             )
@@ -2667,6 +3941,13 @@ mod spi_tests {
         assert_eq!(info.kind, ObjectKind::Directory);
         assert_eq!(info.versioned_address, None);
         assert!(get_checkpoints_calls(&mock).is_empty());
+        assert_eq!(
+            stat2_calls(&mock),
+            vec![
+                json!({"path": {"path": "/Users/alice/Library"}}),
+                json!({"path": {"path": "/Users/alice/Library/"}}),
+            ]
+        );
     }
 
     /// A flagged listing costs one get_checkpoints plus one stat2 per file
@@ -2698,7 +3979,7 @@ mod spi_tests {
 
         let items = backend
             .list(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 versioned_list(),
                 None,
             )
@@ -2720,12 +4001,12 @@ mod spi_tests {
             vec![
                 (None, None, None),
                 (
-                    Some("omniverse://srv/Users/alice/foo.usd?&4"),
+                    Some("omniverse://srv.invalid/Users/alice/foo.usd?&4"),
                     Some("cp4"),
                     Some(104)
                 ),
                 (
-                    Some("omniverse://srv/Users/alice/bar.usd?&9"),
+                    Some("omniverse://srv.invalid/Users/alice/bar.usd?&9"),
                     Some("cp9"),
                     Some(109)
                 ),
@@ -2735,7 +4016,7 @@ mod spi_tests {
         );
         assert_eq!(
             items[1].address.as_str(),
-            "omniverse://srv/Users/alice/foo.usd",
+            "omniverse://srv.invalid/Users/alice/foo.usd",
             "the emitted address stays unpinned"
         );
         assert_eq!(
@@ -2770,7 +4051,7 @@ mod spi_tests {
 
         let items = backend
             .list(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 ListOptions::default(),
                 None,
             )
@@ -2804,7 +4085,7 @@ mod spi_tests {
 
         let result = backend
             .list(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 versioned_list(),
                 None,
             )
@@ -2833,12 +4114,12 @@ mod spi_tests {
         mock.enqueue(checkpoints_response(&[3, 1]));
         enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 3);
         let latest = backend
-            .get_latest_version(target("omniverse://srv/Users/alice/foo.usd"), None)
+            .get_latest_version(target("omniverse://srv.invalid/Users/alice/foo.usd"), None)
             .await
             .unwrap();
         assert_eq!(
             latest.address.as_str(),
-            "omniverse://srv/Users/alice/foo.usd?&3"
+            "omniverse://srv.invalid/Users/alice/foo.usd?&3"
         );
         assert_eq!(latest.versioned_address.as_ref(), Some(&latest.address));
         assert_eq!(
@@ -2848,23 +4129,197 @@ mod spi_tests {
         );
         assert_eq!(get_checkpoints_calls(&mock).len(), 1);
 
+        for (selector, branch) in [("a+b&5", "a+b"), ("main&05", "main")] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            mock.enqueue(checkpoints_response(&[7, 5]));
+            enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 5);
+            let pinned = backend
+                .get_latest_version(
+                    target(&format!(
+                        "omniverse://srv.invalid/Users/alice/foo.usd?{selector}"
+                    )),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                pinned.address.as_str(),
+                format!("omniverse://srv.invalid/Users/alice/foo.usd?{branch}&5")
+            );
+            assert_eq!(pinned.versioned_address.as_ref(), Some(&pinned.address));
+            assert_eq!(
+                pinned.etag.as_deref(),
+                Some("cp5"),
+                "the facts are read at the caller's checkpoint"
+            );
+            assert_eq!(get_checkpoints_calls(&mock).len(), 1);
+            assert_eq!(
+                stat2_calls(&mock),
+                vec![
+                    json!({"path": {"path": "/Users/alice/foo.usd", "branch": branch, "checkpoint": 5}})
+                ]
+            );
+        }
+    }
+
+    fn checkpoints_with_messages(checkpoints: &[(u64, Option<&str>)]) -> CannedResponse {
+        let checkpoints: Vec<serde_json::Value> = checkpoints
+            .iter()
+            .map(|(id, message)| match message {
+                Some(message) => json!({"status": "OK", "checkpoint_id": id, "message": message}),
+                None => json!({"status": "OK", "checkpoint_id": id}),
+            })
+            .collect();
+        CannedResponse {
+            interface: "Connection".into(),
+            method: "get_checkpoints".into(),
+            frames: vec![RawFrame::from_json(&json!({
+                "status": "OK",
+                "checkpoints": checkpoints,
+            }))],
+        }
+    }
+
+    /// The unpinned arm takes the message from the `get_checkpoints` answer
+    /// it already reads to choose the newest checkpoint.
+    #[tokio::test]
+    async fn get_latest_version_carries_the_newest_checkpoint_message() {
         let (_shared, backend, mock) = factory_with_mock().await;
-        enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 5);
-        let pinned = backend
-            .get_latest_version(target("omniverse://srv/Users/alice/foo.usd?main&5"), None)
+        mock.enqueue(checkpoints_with_messages(&[
+            (1, Some("first")),
+            (3, Some("third")),
+        ]));
+        enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 3);
+        let latest = backend
+            .get_latest_version(target("omniverse://srv.invalid/Users/alice/foo.usd"), None)
             .await
             .unwrap();
         assert_eq!(
-            pinned.address.as_str(),
-            "omniverse://srv/Users/alice/foo.usd?main&5"
+            latest.system_metadata.as_ref().unwrap()[CHECKPOINT_MESSAGE_KEY],
+            "third"
         );
-        assert_eq!(pinned.versioned_address.as_ref(), Some(&pinned.address));
-        assert_eq!(
-            pinned.etag.as_deref(),
-            Some("cp5"),
-            "the facts are read at the caller's checkpoint"
-        );
-        assert!(get_checkpoints_calls(&mock).is_empty());
+        assert_eq!(rpc_sequence(&mock), vec!["get_checkpoints", "stat2"]);
+    }
+
+    /// The pinned arm reads the caller's checkpoint's message with one
+    /// `get_checkpoints` call and keeps the stat-derived keys beside it.
+    #[tokio::test]
+    async fn get_latest_version_carries_the_pinned_checkpoint_message() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        mock.enqueue(checkpoints_with_messages(&[
+            (7, Some("seventh")),
+            (5, Some("fifth")),
+        ]));
+        mock.enqueue(CannedResponse {
+            interface: "Connection".into(),
+            method: "stat2".into(),
+            frames: vec![RawFrame::from_json(&json!({
+                "status": "OK",
+                "type": "asset",
+                "uri": "/Users/alice/foo.usd",
+                "etag": "cp5",
+                "created_by": "alice",
+            }))],
+        });
+        let pinned = backend
+            .get_latest_version(
+                target("omniverse://srv.invalid/Users/alice/foo.usd?main&5"),
+                None,
+            )
+            .await
+            .unwrap();
+        let system_metadata = pinned.system_metadata.as_ref().unwrap();
+        assert_eq!(system_metadata[CHECKPOINT_MESSAGE_KEY], "fifth");
+        assert_eq!(system_metadata["created_by"], "alice");
+        let calls = get_checkpoints_calls(&mock);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["path"]["branch"], "main");
+        assert_eq!(stat2_calls(&mock)[0]["path"]["checkpoint"], 5);
+    }
+
+    /// On a pinned address the message is optional metadata read after the
+    /// pinned stat2: a failed or unmatched lookup leaves the key absent and
+    /// still returns the version.
+    #[tokio::test]
+    async fn get_latest_version_pinned_survives_a_failed_or_unmatched_message_lookup() {
+        let failed = CannedResponse {
+            interface: "Connection".into(),
+            method: "get_checkpoints".into(),
+            frames: vec![RawFrame::from_json(&json!({"status": "DENIED"}))],
+        };
+        for (case, lookup) in [
+            ("failed", failed),
+            (
+                "unmatched",
+                checkpoints_with_messages(&[(7, Some("seventh"))]),
+            ),
+        ] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            mock.enqueue(lookup);
+            enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 5);
+            let pinned = backend
+                .get_latest_version(
+                    target("omniverse://srv.invalid/Users/alice/foo.usd?&5"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(pinned.etag.as_deref(), Some("cp5"), "{case}");
+            assert!(pinned.system_metadata.is_none(), "{case}");
+            assert_eq!(
+                rpc_sequence(&mock),
+                vec!["stat2", "get_checkpoints"],
+                "{case}"
+            );
+        }
+    }
+
+    /// No message leaves the key absent and, with no stat-derived keys,
+    /// `system_metadata` `None`, as in `list_versions`; on both arms.
+    #[tokio::test]
+    async fn get_latest_version_omits_checkpoint_message_when_omni1_sends_none() {
+        for address in [
+            "omniverse://srv.invalid/Users/alice/foo.usd",
+            "omniverse://srv.invalid/Users/alice/foo.usd?&3",
+        ] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            mock.enqueue(checkpoints_with_messages(&[(3, None), (1, Some("first"))]));
+            enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 3);
+            let latest = backend
+                .get_latest_version(target(address), None)
+                .await
+                .unwrap();
+            assert_eq!(latest.etag.as_deref(), Some("cp3"), "{address}");
+            assert!(latest.system_metadata.is_none(), "{address}");
+            assert_eq!(get_checkpoints_calls(&mock).len(), 1, "{address}");
+        }
+    }
+
+    /// An empty message is carried verbatim, as in `list_versions`; on both
+    /// arms.
+    #[tokio::test]
+    async fn get_latest_version_carries_an_empty_checkpoint_message() {
+        for address in [
+            "omniverse://srv.invalid/Users/alice/foo.usd",
+            "omniverse://srv.invalid/Users/alice/foo.usd?&3",
+        ] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            mock.enqueue(checkpoints_with_messages(&[
+                (3, Some("")),
+                (1, Some("first")),
+            ]));
+            enqueue_stat2_at_checkpoint(&mock, "/Users/alice/foo.usd", 3);
+            let latest = backend
+                .get_latest_version(target(address), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                latest.system_metadata.as_ref().unwrap()[CHECKPOINT_MESSAGE_KEY],
+                "",
+                "{address}"
+            );
+            assert_eq!(get_checkpoints_calls(&mock).len(), 1, "{address}");
+        }
     }
 
     #[tokio::test]
@@ -2890,13 +4345,13 @@ mod spi_tests {
         *shared.session.lock().unwrap() = Some(NucleusSession {
             access_token: "at".into(),
             refresh_token: None,
-            tokens_url: "wss://srv/tokens".into(),
+            tokens_url: "wss://srv.invalid/tokens".into(),
             principal: "alice".into(),
         });
 
         let decision = backend
             .check_access(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 AccessOps {
                     read: true,
                     write: true,
@@ -2937,7 +4392,7 @@ mod spi_tests {
 
         let decision = backend
             .check_access(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 AccessOps {
                     read: true,
                     write: true,
@@ -2972,8 +4427,8 @@ mod spi_tests {
 
         backend
             .copy(
-                target("omniverse://srv/Users/alice/foo.usd"),
-                target("omniverse://srv/Users/alice/foo-copy.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo-copy.usd"),
                 CopyOptions::default(),
                 None,
             )
@@ -3009,8 +4464,8 @@ mod spi_tests {
 
         backend
             .rename(
-                target("omniverse://srv/Users/alice/old.usd"),
-                target("omniverse://srv/Users/alice/new.usd"),
+                target("omniverse://srv.invalid/Users/alice/old.usd"),
+                target("omniverse://srv.invalid/Users/alice/new.usd"),
                 RenameOptions::default(),
                 None,
             )
@@ -3028,7 +4483,7 @@ mod spi_tests {
     // path_at_version and accept the version selector; covered separately.
 
     fn checkpoint_target() -> ResolvedTarget {
-        target("omniverse://srv/Users/alice/foo.usd?checkpoint=1")
+        target("omniverse://srv.invalid/Users/alice/foo.usd?checkpoint=1")
     }
 
     fn checkpoint_assert_invalid(err: ovstorage_plugin::Error, op_label: &str) {
@@ -3101,7 +4556,7 @@ mod spi_tests {
         let err = backend
             .rename(
                 checkpoint_target(),
-                target("omniverse://srv/Users/alice/dest.usd"),
+                target("omniverse://srv.invalid/Users/alice/dest.usd"),
                 RenameOptions::default(),
                 None,
             )
@@ -3115,7 +4570,7 @@ mod spi_tests {
         let (_factory, backend, _mock) = factory_with_mock().await;
         let err = backend
             .rename(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 checkpoint_target(),
                 RenameOptions::default(),
                 None,
@@ -3130,7 +4585,7 @@ mod spi_tests {
         let (_factory, backend, _mock) = factory_with_mock().await;
         let err = backend
             .copy(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 checkpoint_target(),
                 CopyOptions::default(),
                 None,
@@ -3158,7 +4613,7 @@ mod spi_tests {
         backend
             .copy(
                 checkpoint_target(),
-                target("omniverse://srv/Users/alice/dest.usd"),
+                target("omniverse://srv.invalid/Users/alice/dest.usd"),
                 CopyOptions::default(),
                 None,
             )
@@ -3182,7 +4637,7 @@ mod spi_tests {
 
         backend
             .create_directory(
-                target("omniverse://srv/Users/alice/new-folder/"),
+                target("omniverse://srv.invalid/Users/alice/new-folder/"),
                 CreateDirectoryOptions::default(),
                 None,
             )
@@ -3200,7 +4655,7 @@ mod spi_tests {
     /// A slashless directory verb must not address the same-named FILE.
     ///
     /// Nucleus passes the path straight to omni1, and `delete2` takes it
-    /// verbatim — so `delete_directory("omniverse://srv/.../docs")` on a server
+    /// verbatim — so `delete_directory("omniverse://srv.invalid/.../docs")` on a server
     /// holding both a file `docs` and a folder `docs/` destroyed the file. The
     /// host does not add the separator (`x` and `x/` are one node, and choosing
     /// for the backend would be choosing which object is destroyed), so the
@@ -3210,8 +4665,8 @@ mod spi_tests {
     #[tokio::test]
     async fn directory_verbs_send_the_directory_form_for_either_spelling() {
         for spelling in [
-            "omniverse://srv/Users/alice/docs",
-            "omniverse://srv/Users/alice/docs/",
+            "omniverse://srv.invalid/Users/alice/docs",
+            "omniverse://srv.invalid/Users/alice/docs/",
         ] {
             let (_shared, backend, mock) = factory_with_mock().await;
             mock.enqueue(CannedResponse {
@@ -3263,18 +4718,21 @@ mod spi_tests {
     #[tokio::test]
     async fn watch_directory_subscribes_to_the_directory_form() {
         for spelling in [
-            "omniverse://srv/Users/alice/docs",
-            "omniverse://srv/Users/alice/docs/",
+            "omniverse://srv.invalid/Users/alice/docs",
+            "omniverse://srv.invalid/Users/alice/docs/",
         ] {
             let (_shared, backend, mock) = factory_with_mock().await;
             mock.enqueue(CannedResponse {
                 interface: "Connection".into(),
                 method: "subscribe_list".into(),
-                frames: vec![RawFrame::from_json(&json!({
-                    "status": "OK",
-                    "event": "create",
-                    "entry": {"path": "/Users/alice/docs/new.usd", "etag": "e1", "size": 9},
-                }))],
+                frames: vec![
+                    RawFrame::subscribe_latest(),
+                    RawFrame::from_json(&json!({
+                        "status": "OK",
+                        "event": "create",
+                        "entry": {"path": "/Users/alice/docs/new.usd", "etag": "e1", "size": 9},
+                    })),
+                ],
             });
 
             let mut stream = backend
@@ -3290,7 +4748,7 @@ mod spi_tests {
             match stream.next().unwrap().unwrap() {
                 BackendChangeEvent::Object { address, .. } => assert_eq!(
                     address.as_str(),
-                    "omniverse://srv/Users/alice/docs/new.usd",
+                    "omniverse://srv.invalid/Users/alice/docs/new.usd",
                     "{spelling}"
                 ),
                 other => panic!("expected Object event, got {other:?}"),
@@ -3305,6 +4763,7 @@ mod spi_tests {
             interface: "Connection".into(),
             method: "subscribe_list".into(),
             frames: vec![
+                RawFrame::subscribe_latest(),
                 RawFrame::from_json(&json!({
                     "status": "OK",
                     "event": "create",
@@ -3315,12 +4774,18 @@ mod spi_tests {
                     "event": "delete",
                     "entry": {"path": "/Users/alice/gone.usd"},
                 })),
+                // A blank etag names nothing.
+                RawFrame::from_json(&json!({
+                    "status": "OK",
+                    "event": "change_acl",
+                    "entry": {"path": "/Users/alice/new.usd", "etag": ""},
+                })),
             ],
         });
 
         let mut stream = backend
             .watch_directory(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 WatchDirectoryOptions::default(),
                 None,
             )
@@ -3329,17 +4794,36 @@ mod spi_tests {
 
         let first = stream.next().unwrap().unwrap();
         match first {
-            BackendChangeEvent::Object { address, kind, .. } => {
-                assert_eq!(address.as_str(), "omniverse://srv/Users/alice/new.usd");
+            BackendChangeEvent::Object {
+                address,
+                kind,
+                etag,
+                ..
+            } => {
+                assert_eq!(
+                    address.as_str(),
+                    "omniverse://srv.invalid/Users/alice/new.usd"
+                );
                 assert_eq!(kind, ChangeKind::Created);
+                assert_eq!(etag.as_deref(), Some("e1"));
             }
             other => panic!("expected Object event, got {other:?}"),
         }
         let second = stream.next().unwrap().unwrap();
         match second {
             BackendChangeEvent::Object { address, kind, .. } => {
-                assert_eq!(address.as_str(), "omniverse://srv/Users/alice/gone.usd");
+                assert_eq!(
+                    address.as_str(),
+                    "omniverse://srv.invalid/Users/alice/gone.usd"
+                );
                 assert_eq!(kind, ChangeKind::Deleted);
+            }
+            other => panic!("expected Object event, got {other:?}"),
+        }
+        match stream.next().unwrap().unwrap() {
+            BackendChangeEvent::Object { kind, etag, .. } => {
+                assert_eq!(kind, ChangeKind::MetadataChanged);
+                assert_eq!(etag, None, "a blank etag is reported as none");
             }
             other => panic!("expected Object event, got {other:?}"),
         }
@@ -3351,18 +4835,150 @@ mod spi_tests {
         assert!(stream.next().is_none());
     }
 
-    /// Every interactive sign-in — the SSO stream and the api-token /
-    /// username-password arms alike — reaches the live cell through an IDENTITY
-    /// install and nothing else. Recording the principal there is what keeps a
-    /// sign-in from persisting a record that names nobody, which any connection
-    /// sharing the key could then adopt.
-    #[tokio::test]
-    async fn an_identity_install_binds_the_principal_the_server_authenticated() {
-        let (shared, _backend, _mock) = factory_with_mock().await;
-        assert!(
-            shared.binding.current().is_none(),
-            "a connection starts bound to nobody",
+    const WATCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+    async fn open_watch(
+        backend: &NucleusBackend,
+        cancel: Option<ovstorage_plugin::CancellationToken>,
+    ) -> ovstorage_plugin::Result<ovstorage_plugin::BackendChangeStream> {
+        tokio::time::timeout(
+            WATCH_TIMEOUT,
+            backend.watch_directory(
+                target("omniverse://srv.invalid/Users/alice/"),
+                WatchDirectoryOptions::default(),
+                cancel,
+            ),
+        )
+        .await
+        .expect("watch open timed out")
+    }
+
+    async fn assert_watch_stopped(mock: &MockTransport, subscription_id: u64) {
+        assert_eq!(
+            tokio::time::timeout(WATCH_TIMEOUT, mock.next_stop())
+                .await
+                .expect("subscription stop timed out"),
+            subscription_id
         );
+    }
+
+    #[tokio::test]
+    async fn watch_directory_reports_first_frame_refusals() {
+        for (status, code) in [
+            ("DENIED", ErrorCode::PermissionDenied),
+            ("RESOURCE_BUSY", ErrorCode::ResourceExhausted),
+        ] {
+            for is_final in [false, true] {
+                let (_shared, backend, mock) = factory_with_mock().await;
+                let answer = mock.enqueue_held("Connection", "subscribe_list");
+                let mut open = std::pin::pin!(open_watch(&backend, None));
+                assert!(futures::poll!(&mut open).is_pending());
+                let id = answer.subscription_id();
+                let frame = RawFrame::from_json(&json!({"status": status}));
+                if is_final {
+                    answer.send_final(frame);
+                } else {
+                    answer.send(frame).await;
+                }
+
+                let Err(error) = open.await else {
+                    panic!("watch opened on {status} (final={is_final})");
+                };
+                assert_eq!(error.code(), code, "{status} (final={is_final})");
+                if is_final {
+                    assert!(mock.try_stops().is_empty());
+                } else {
+                    assert_watch_stopped(&mock, id).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_directory_waits_for_latest() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let answer = mock.enqueue_held("Connection", "subscribe_list");
+        let mut open = std::pin::pin!(open_watch(&backend, None));
+        assert!(futures::poll!(&mut open).is_pending());
+        assert_ne!(answer.subscription_id(), 0);
+        answer.send(RawFrame::subscribe_latest()).await;
+        let _stream = open.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_quiet_watch_ends_stream_and_stops_subscription() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let answer = mock.enqueue_held("Connection", "subscribe_list");
+        answer.send(RawFrame::subscribe_latest()).await;
+        let cancel = ovstorage_plugin::CancellationToken::new();
+        let mut stream = open_watch(&backend, Some(cancel.clone())).await.unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let reader = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            (stream.next(), stream)
+        });
+        ready.await.unwrap();
+        assert!(mock.try_stops().is_empty());
+        cancel.cancel();
+        let (event, _stream) = tokio::time::timeout(WATCH_TIMEOUT, reader)
+            .await
+            .expect("cancelled watch reader timed out")
+            .unwrap();
+        assert!(event.is_none());
+        assert_watch_stopped(&mock, answer.subscription_id()).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_quiet_watch_stops_subscription() {
+        let (_shared, backend, mock) = factory_with_mock().await;
+        let answer = mock.enqueue_held("Connection", "subscribe_list");
+        answer.send(RawFrame::subscribe_latest()).await;
+        let stream = open_watch(&backend, None).await.unwrap();
+        assert!(mock.try_stops().is_empty());
+        tokio::time::timeout(
+            WATCH_TIMEOUT,
+            tokio::task::spawn_blocking(move || drop(stream)),
+        )
+        .await
+        .expect("dropping the watch timed out")
+        .unwrap();
+        assert_watch_stopped(&mock, answer.subscription_id()).await;
+    }
+
+    #[tokio::test]
+    async fn mid_stream_refusal_ends_watch_and_stops_subscription() {
+        for status in ["DENIED", "ACCESS_LOST"] {
+            let (_shared, backend, mock) = factory_with_mock().await;
+            let answer = mock.enqueue_held("Connection", "subscribe_list");
+            answer.send(RawFrame::subscribe_latest()).await;
+            let mut stream = open_watch(&backend, None).await.unwrap();
+            answer
+                .send(RawFrame::from_json(&json!({"status": status})))
+                .await;
+            let reader = tokio::task::spawn_blocking(move || {
+                assert_eq!(
+                    stream.next().unwrap().unwrap_err().code(),
+                    ErrorCode::PermissionDenied,
+                    "{status}"
+                );
+                assert!(stream.next().is_none());
+                stream
+            });
+            let _stream = tokio::time::timeout(WATCH_TIMEOUT, reader)
+                .await
+                .expect("refused watch reader timed out")
+                .unwrap();
+            assert_watch_stopped(&mock, answer.subscription_id()).await;
+        }
+    }
+
+    /// An identity install publishes the session and advances its generation.
+    #[tokio::test]
+    async fn an_identity_install_publishes_the_authenticated_session() {
+        let (shared, _backend, _mock) = factory_with_mock().await;
+        let generation = shared
+            .identity_gen
+            .load(std::sync::atomic::Ordering::Acquire);
         let ops = shared.ops.lock().unwrap().clone().unwrap();
         let session = synthetic_session();
         let principal = session.principal.clone();
@@ -3373,37 +4989,25 @@ mod spi_tests {
             session,
             SecretBundle::default(),
             crate::backend::session::InstallKind::Identity,
-            None,
+            Some(generation),
         ));
-
-        let binding = shared
-            .binding
-            .current()
-            .expect("an identity install records who signed in");
-        assert_eq!(binding.subject, principal);
-        assert_eq!(binding.issuer, shared.config.server);
-        // A record naming nobody would verify against every identity, and the
-        // storage layer refuses to write one at all.
-        assert!(binding.is_specific());
+        assert_eq!(
+            shared.session.lock().unwrap().as_ref().unwrap().principal,
+            principal
+        );
+        assert_eq!(
+            shared
+                .identity_gen
+                .load(std::sync::atomic::Ordering::Acquire),
+            generation + 1
+        );
     }
 
-    /// The generation compare must happen under the same lock an IDENTITY
-    /// install holds while it writes the binding and bumps the generation.
-    ///
-    /// Two independent loads leave a window: a winner that has recorded its
-    /// identity but not yet bumped is visible as "another principal, same
-    /// generation", so the in-flight refresh returns a false `AuthRequired`
-    /// against the connection about to win, and the lifecycle parks it. The
-    /// seam runs at the compare point, so a version that samples outside the
-    /// lock fails here — no threads and no sleeping, which the previous shape
-    /// needed and which could false-pass on a loaded runner.
+    /// Refresh observes the generation under the session install lock.
     #[tokio::test]
     async fn the_refresh_generation_compare_runs_under_the_install_lock() {
         let (shared, _backend, _mock) = factory_with_mock().await;
         let ops = shared.ops.lock().unwrap().clone().unwrap();
-        shared
-            .binding
-            .expect(crate::backend::session::identity_binding(&shared, "alice"));
 
         let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::clone(&held);
@@ -3441,85 +5045,103 @@ mod spi_tests {
 
         assert!(
             held.load(std::sync::atomic::Ordering::SeqCst),
-            "the session lock is held across the generation compare and the \
-             identity check, so a half-applied install is not observable",
+            "the session lock is held across the generation compare",
         );
     }
 
-    /// A refresh grant returning a DIFFERENT principal is refused before the
-    /// session reaches the live cell.
-    ///
-    /// That a refresh is same-identity is a statement about the provider, not
-    /// something this process observes, so it is checked. Were it not, the
-    /// other principal's session would go live under the bound connection and
-    /// its rotated token would be persisted beside a record it contradicts.
+    /// The stored lineage can authenticate as a different principal; its
+    /// handshake installs while the in-process identity generation is current.
     #[tokio::test]
-    async fn a_refresh_that_authenticates_as_someone_else_is_refused() {
+    async fn a_refresh_can_install_a_different_principal() {
         let (shared, _backend, _mock) = factory_with_mock().await;
         let ops = shared.ops.lock().unwrap().clone().unwrap();
-        // The connection is bound to alice; the grant will come back as
-        // `synthetic_session()`'s principal, which is somebody else.
-        shared
-            .binding
-            .expect(crate::backend::session::identity_binding(&shared, "alice"));
-        let session = synthetic_session();
-        assert_ne!(session.principal, "alice");
-        let installed_ops = Arc::clone(&ops);
+        *shared.session.lock().unwrap() = Some(NucleusSession {
+            principal: "alice".into(),
+            ..synthetic_session()
+        });
+        let generation = shared
+            .identity_gen
+            .load(std::sync::atomic::Ordering::Acquire);
         *shared.refresh_override.lock().unwrap() = Some(std::sync::Arc::new(move || {
-            Ok((Arc::clone(&installed_ops), None, synthetic_session()))
+            Ok((Arc::clone(&ops), None, synthetic_session()))
         }));
-
-        let err = crate::backend::session::refresh_under_epoch(
-            &shared,
-            &SecretBundle::default(),
-            shared.cred_epoch.load(std::sync::atomic::Ordering::Acquire),
-            shared
-                .identity_gen
-                .load(std::sync::atomic::Ordering::Acquire),
-        )
-        .await
-        .expect_err("a refresh as another principal is refused");
-        assert_eq!(err.code(), ErrorCode::AuthRequired);
-
-        // The binding survives the refusal, so a retry is refused too, and the
-        // credential epoch did not advance on a session that never installed.
-        assert_eq!(shared.binding.current().unwrap().subject, "alice");
-        assert_eq!(
-            shared.cred_epoch.load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
-    }
-
-    /// The same path with the principal the connection is bound to: the
-    /// refresh installs, and the established record is neither lost nor
-    /// restated.
-    #[tokio::test]
-    async fn a_same_identity_refresh_installs_and_keeps_the_binding() {
-        let (shared, _backend, _mock) = factory_with_mock().await;
-        let ops = shared.ops.lock().unwrap().clone().unwrap();
-        let principal = synthetic_session().principal;
-        shared
-            .binding
-            .expect(crate::backend::session::identity_binding(
-                &shared, &principal,
-            ));
-        let installed_ops = Arc::clone(&ops);
-        *shared.refresh_override.lock().unwrap() = Some(std::sync::Arc::new(move || {
-            Ok((Arc::clone(&installed_ops), None, synthetic_session()))
-        }));
-
         let effective = crate::backend::session::refresh_under_epoch(
             &shared,
             &SecretBundle::default(),
             shared.cred_epoch.load(std::sync::atomic::Ordering::Acquire),
+            generation,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            shared.session.lock().unwrap().as_ref().unwrap().principal,
+            "test-user"
+        );
+        assert!(matches!(
+            crate::backend::session::refresh_token(&effective).unwrap(),
+            crate::backend::session::RefreshToken::Present("test-refresh")
+        ));
+        assert_eq!(
+            shared.cred_epoch.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(
             shared
                 .identity_gen
                 .load(std::sync::atomic::Ordering::Acquire),
+            generation
+        );
+    }
+
+    /// A refresh publishes the new credential without changing the identity generation.
+    #[tokio::test]
+    async fn a_same_identity_refresh_installs_and_keeps_the_generation() {
+        let (shared, _backend, _mock) = factory_with_mock().await;
+        let ops = shared.ops.lock().unwrap().clone().unwrap();
+        *shared.session.lock().unwrap() = Some(synthetic_session());
+        let generation = shared
+            .identity_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        *shared.refresh_override.lock().unwrap() = Some(std::sync::Arc::new(move || {
+            Ok((
+                Arc::clone(&ops),
+                None,
+                NucleusSession {
+                    refresh_token: Some("rotated".into()),
+                    ..synthetic_session()
+                },
+            ))
+        }));
+        let effective = crate::backend::session::refresh_under_epoch(
+            &shared,
+            &SecretBundle::default(),
+            shared.cred_epoch.load(std::sync::atomic::Ordering::Acquire),
+            generation,
         )
         .await
+        .unwrap()
         .unwrap();
-        assert!(effective.is_some());
-        assert_eq!(shared.binding.current().unwrap().subject, principal);
+        assert!(matches!(
+            crate::backend::session::refresh_token(&effective).unwrap(),
+            crate::backend::session::RefreshToken::Present("rotated")
+        ));
+        assert_eq!(
+            shared
+                .identity_gen
+                .load(std::sync::atomic::Ordering::Acquire),
+            generation
+        );
+        ovstorage_plugin::oauth_secret_store::IdentityEpoch::with_identity_fence(
+            shared.as_ref(),
+            &mut |view| {
+                assert_eq!(
+                    view.published_credential,
+                    Some(ovstorage_plugin::oauth_secret_store::fingerprint("rotated").as_str())
+                );
+                ovstorage_plugin::oauth_secret_store::LeaseVerdict::Current
+            },
+        );
     }
 
     /// Field values are immaterial; the override bypasses the production refresh path.
@@ -3570,6 +5192,9 @@ mod spi_tests {
             last_probed: None,
             user_metadata: ovstorage_plugin::UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         };
         let mut creds = SecretBundle::default();
         creds.fields.insert(
@@ -3595,8 +5220,9 @@ mod spi_tests {
     #[tokio::test]
     async fn stat_maps_token_expired_to_auth_expired_after_failed_refresh() {
         let (shared, backend, mock, set, id) = recovery_harness().await;
-        // Both attempts see TOKEN_EXPIRED so the one-shot retry exhausts.
-        // Each attempt fires a parallel file+folder probe -> 4 enqueues total.
+        // On each attempt the file probe returns TOKEN_EXPIRED, triggering the
+        // folder probe. Both probes expire, consuming two answers per attempt
+        // and four across the initial stat and its retry.
         for _ in 0..4 {
             mock.enqueue(CannedResponse {
                 interface: "Connection".into(),
@@ -3616,7 +5242,7 @@ mod spi_tests {
         let err = set
             .with_recovery(&id, || {
                 backend.stat(
-                    target("omniverse://srv/Users/alice/foo.usd"),
+                    target("omniverse://srv.invalid/Users/alice/foo.usd"),
                     StatOptions::default(),
                     None,
                 )
@@ -3625,6 +5251,12 @@ mod spi_tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::AuthExpired);
         assert_eq!(mock.requests().len(), 4);
+        let file = json!({"path": {"path": "/Users/alice/foo.usd"}});
+        let folder = json!({"path": {"path": "/Users/alice/foo.usd/"}});
+        assert_eq!(
+            stat2_calls(&mock),
+            [file.clone(), folder.clone(), file, folder]
+        );
         // Epoch bumps because the override "succeeded"; the retry failure does not roll it back.
         assert_eq!(shared.cred_epoch.load(Ordering::Acquire), 1);
     }
@@ -3633,7 +5265,7 @@ mod spi_tests {
     #[tokio::test]
     async fn stat_succeeds_after_one_shot_refresh_retry() {
         let (shared, backend, mock, set, id) = recovery_harness().await;
-        // First attempt: both file + folder probes hit TOKEN_EXPIRED.
+        // On the first attempt the file probe expires, then the folder probe expires.
         for _ in 0..2 {
             mock.enqueue(CannedResponse {
                 interface: "Connection".into(),
@@ -3641,7 +5273,7 @@ mod spi_tests {
                 frames: vec![RawFrame::from_json(&json!({"status": "TOKEN_EXPIRED"}))],
             });
         }
-        // Retry: file probe gets OK, folder probe gets INVALID_URI.
+        // The retry succeeds on the file probe and skips the folder probe.
         mock.enqueue(CannedResponse {
             interface: "Connection".into(),
             method: "stat2".into(),
@@ -3655,7 +5287,6 @@ mod spi_tests {
                 "transaction_id": "tx-1",
             }))],
         });
-        mock.enqueue(folder_probe_invalid_uri());
         let original_ops = shared.ops.lock().unwrap().clone().unwrap();
         let refresh_count = std::sync::Arc::new(AtomicU64::new(0));
         let counter = std::sync::Arc::clone(&refresh_count);
@@ -3671,7 +5302,7 @@ mod spi_tests {
         let info = set
             .with_recovery(&id, || {
                 backend.stat(
-                    target("omniverse://srv/Users/alice/foo.usd"),
+                    target("omniverse://srv.invalid/Users/alice/foo.usd"),
                     StatOptions::default(),
                     None,
                 )
@@ -3681,27 +5312,26 @@ mod spi_tests {
         assert_eq!(info.etag.as_deref(), Some("etag-1"));
         assert_eq!(refresh_count.load(Ordering::Acquire), 1);
         assert_eq!(shared.cred_epoch.load(Ordering::Acquire), 1);
-        assert_eq!(mock.requests().len(), 4);
+        assert_eq!(mock.requests().len(), 3);
+        let file = json!({"path": {"path": "/Users/alice/foo.usd"}});
+        let folder = json!({"path": {"path": "/Users/alice/foo.usd/"}});
+        assert_eq!(stat2_calls(&mock), [file.clone(), folder, file]);
     }
 
     /// N racing recovered `stat`s observe `TOKEN_EXPIRED` and collapse onto a
     /// single refresh (the `ConnectionSet` coalesces recoveries per
     /// connection; `refresh_under_epoch`'s epoch re-check is the second belt).
-    /// The 50ms `std::thread::sleep` in the override gives every task time to
-    /// queue before the first holder bumps `cred_epoch`.
+    /// The refresh waits until the set's recovery queue seam has counted all
+    /// N recoveries, so every task captures the pre-refresh generation before
+    /// the winner installs its replacement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_token_expired_collapses_to_single_refresh() {
         let (shared, backend, mock, set, id) = recovery_harness().await;
         const N: usize = 5;
-        // Each stat fires parallel file+folder probes. First attempt: 2N
-        // TOKEN_EXPIRED responses — any matching stat2 consumes one in
-        // FIFO order. Retry: N file-OK keyed on the file path + N
-        // folder-INVALID keyed on the folder path. Path-keying makes the
-        // retry phase order-independent across the N racing tasks; without
-        // it, the test was 50%-flaky because two tasks could both pull
-        // INVALID responses by accident.
-        let file_path = "/Users/alice/foo.usd";
-        let folder_path = "/Users/alice/foo.usd/";
+        // Each initial stat gets TOKEN_EXPIRED for the file and then the folder,
+        // consuming 2N answers before the shared refresh. Each retry consumes
+        // one OK answer keyed to the file path.
+        let paths: Vec<_> = (0..N).map(|i| format!("/Users/alice/{i}.usd")).collect();
         for _ in 0..(2 * N) {
             mock.enqueue(CannedResponse {
                 interface: "Connection".into(),
@@ -3709,30 +5339,41 @@ mod spi_tests {
                 frames: vec![RawFrame::from_json(&json!({"status": "TOKEN_EXPIRED"}))],
             });
         }
-        for _ in 0..N {
-            mock.enqueue_for_path(
-                CannedResponse {
-                    interface: "Connection".into(),
-                    method: "stat2".into(),
-                    frames: vec![RawFrame::from_json(&json!({
-                        "status": "OK",
-                        "type": "asset",
-                        "uri": "/x",
-                        "etag": "e1",
-                        "size": 1,
-                        "transaction_id": "1",
-                    }))],
-                },
-                file_path,
-            );
-            mock.enqueue_for_path(folder_probe_invalid_uri(), folder_path);
+        for path in &paths {
+            mock.enqueue_for_path(file_stat2_ok(path), path);
         }
         let original_ops = shared.ops.lock().unwrap().clone().unwrap();
+        let queued =
+            std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let arrivals = std::sync::Arc::clone(&queued);
+        set.set_recovery_queue_seam(std::sync::Arc::new(move || {
+            let (count, changed) = &*arrivals;
+            *count.lock().unwrap() += 1;
+            changed.notify_all();
+        }));
         let refresh_count = std::sync::Arc::new(AtomicU64::new(0));
         let counter = std::sync::Arc::clone(&refresh_count);
         *shared.refresh_override.lock().unwrap() = Some(std::sync::Arc::new(move || {
-            // 50ms is long enough for all N tasks to queue on `refresh_lock`.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // The winner runs this under the single-flight lock. Every other
+            // recovery must have queued behind it before the refresh returns.
+            // `block_in_place` hands this worker's queued tasks to another
+            // worker while it waits. The deadline only turns a lost recovery
+            // into a failure instead of a hang.
+            tokio::task::block_in_place(|| {
+                let (count, changed) = &*queued;
+                let (count, wait) = changed
+                    .wait_timeout_while(
+                        count.lock().unwrap(),
+                        std::time::Duration::from_secs(30),
+                        |count| *count < N,
+                    )
+                    .unwrap();
+                assert!(
+                    !wait.timed_out(),
+                    "only {} of {N} recoveries queued behind the refresh",
+                    *count
+                );
+            });
             counter.fetch_add(1, Ordering::AcqRel);
             Ok((
                 std::sync::Arc::clone(&original_ops),
@@ -3742,23 +5383,35 @@ mod spi_tests {
         }));
 
         let mut joins = Vec::with_capacity(N);
-        for _ in 0..N {
+        for path in &paths {
+            let address = format!("omniverse://srv.invalid{path}");
             let backend = std::sync::Arc::clone(&backend);
             let set = std::sync::Arc::clone(&set);
             let id = id.clone();
             joins.push(tokio::spawn(async move {
                 set.with_recovery(&id, || {
-                    backend.stat(
-                        target("omniverse://srv/Users/alice/foo.usd"),
-                        StatOptions::default(),
-                        None,
-                    )
+                    backend.stat(target(&address), StatOptions::default(), None)
                 })
                 .await
             }));
         }
         for join in joins {
             join.await.unwrap().unwrap();
+        }
+        let calls = stat2_calls(&mock);
+        assert_eq!(calls.len(), 3 * N);
+        for path in &paths {
+            let folder = format!("{path}/");
+            let probes: Vec<_> = calls
+                .iter()
+                .map(|call| call["path"]["path"].as_str().unwrap())
+                .filter(|probe| *probe == path.as_str() || *probe == folder.as_str())
+                .collect();
+            assert_eq!(
+                probes,
+                [path.as_str(), folder.as_str(), path.as_str()],
+                "{path}"
+            );
         }
         assert_eq!(
             refresh_count.load(Ordering::Acquire),
@@ -3781,7 +5434,7 @@ mod spi_tests {
         }
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 None,
             )
@@ -3802,7 +5455,7 @@ mod spi_tests {
         });
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 None,
             )
@@ -3833,7 +5486,7 @@ mod spi_tests {
         }
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 None,
             )
@@ -3855,7 +5508,11 @@ mod spi_tests {
             ..Default::default()
         };
         let err = backend
-            .read(target("omniverse://srv/Users/alice/foo.usd"), opts, None)
+            .read(
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                opts,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unsupported);
@@ -3868,7 +5525,11 @@ mod spi_tests {
             if_match: Some("v1".into()),
         };
         let err = backend
-            .delete(target("omniverse://srv/Users/alice/foo.usd"), opts, None)
+            .delete(
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                opts,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unsupported);
@@ -3883,8 +5544,8 @@ mod spi_tests {
         };
         let err = backend
             .copy(
-                target("omniverse://srv/Users/alice/foo.usd"),
-                target("omniverse://srv/Users/alice/bar.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/bar.usd"),
                 opts,
                 None,
             )
@@ -3902,8 +5563,8 @@ mod spi_tests {
         };
         let err = backend
             .rename(
-                target("omniverse://srv/Users/alice/foo.usd"),
-                target("omniverse://srv/Users/alice/bar.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/bar.usd"),
                 opts,
                 None,
             )
@@ -3913,53 +5574,13 @@ mod spi_tests {
     }
 
     #[tokio::test]
-    async fn list_with_page_token_returns_unsupported() {
-        let (_factory, backend, _mock) = factory_with_mock().await;
-        let opts = ListOptions {
-            page_token: Some("opaque".into()),
-            ..Default::default()
-        };
-        let err = backend
-            .list(target("omniverse://srv/Users/alice/"), opts, None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::Unsupported);
-    }
-
-    #[tokio::test]
-    async fn list_truncates_to_max_results() {
-        let (_shared, backend, mock) = factory_with_mock().await;
-        mock.enqueue(CannedResponse {
-            interface: "Connection".into(),
-            method: "list2".into(),
-            frames: vec![RawFrame::from_json(&json!({
-                "status": "DONE",
-                "entries": [
-                    {"path": "/Users/alice/a", "path_type": "asset", "size": 1, "etag": "e1"},
-                    {"path": "/Users/alice/b", "path_type": "asset", "size": 1, "etag": "e2"},
-                    {"path": "/Users/alice/c", "path_type": "asset", "size": 1, "etag": "e3"},
-                ],
-            }))],
-        });
-        let opts = ListOptions {
-            max_results: Some(2),
-            ..Default::default()
-        };
-        let items = backend
-            .list(target("omniverse://srv/Users/alice/"), opts, None)
-            .await
-            .unwrap();
-        assert_eq!(items.len(), 2);
-    }
-
-    #[tokio::test]
     async fn stat_observes_pre_cancelled_token() {
         let (_factory, backend, _mock) = factory_with_mock().await;
         let token = ovstorage_plugin::CancellationToken::new();
         token.cancel();
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 Some(token),
             )
@@ -3974,15 +5595,18 @@ mod spi_tests {
         mock.enqueue(CannedResponse {
             interface: "Connection".into(),
             method: "subscribe_list".into(),
-            frames: vec![RawFrame::from_json(&json!({
-                "status": "OK",
-                "event": "create",
-                "entry": {"path": "/foo.usd", "etag": "e", "size": 1},
-            }))],
+            frames: vec![
+                RawFrame::subscribe_latest(),
+                RawFrame::from_json(&json!({
+                    "status": "OK",
+                    "event": "create",
+                    "entry": {"path": "/foo.usd", "etag": "e", "size": 1},
+                })),
+            ],
         });
         let mut stream = backend
             .watch_directory(
-                target("omniverse://srv/"),
+                target("omniverse://srv.invalid/"),
                 WatchDirectoryOptions::default(),
                 None,
             )
@@ -3990,28 +5614,10 @@ mod spi_tests {
             .unwrap();
         match stream.next().unwrap().unwrap() {
             BackendChangeEvent::Object { address, .. } => {
-                assert_eq!(address.as_str(), "omniverse://srv/foo.usd");
+                assert_eq!(address.as_str(), "omniverse://srv.invalid/foo.usd");
             }
             other => panic!("expected Object event, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn watch_directory_with_since_emits_lapsed_only() {
-        let (_factory, backend, _mock) = factory_with_mock().await;
-        let opts = WatchDirectoryOptions {
-            since: Some(ovstorage_plugin::WatchDirectoryCursor(b"opaque".to_vec())),
-            ..Default::default()
-        };
-        let mut stream = backend
-            .watch_directory(target("omniverse://srv/Users/alice/"), opts, None)
-            .await
-            .unwrap();
-        match stream.next().unwrap().unwrap() {
-            BackendChangeEvent::Lapsed { .. } => {}
-            other => panic!("expected Lapsed, got {other:?}"),
-        }
-        assert!(stream.next().is_none());
     }
 
     #[tokio::test]
@@ -4021,6 +5627,7 @@ mod spi_tests {
             interface: "Connection".into(),
             method: "subscribe_list".into(),
             frames: vec![
+                RawFrame::subscribe_latest(),
                 RawFrame::from_json(&json!({
                     "status": "OK",
                     "event": "create",
@@ -4035,7 +5642,7 @@ mod spi_tests {
         });
         let mut stream = backend
             .watch_directory(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 WatchDirectoryOptions::default(),
                 None,
             )
@@ -4043,7 +5650,10 @@ mod spi_tests {
             .unwrap();
         match stream.next().unwrap().unwrap() {
             BackendChangeEvent::Object { address, .. } => {
-                assert_eq!(address.as_str(), "omniverse://srv/Users/alice/top.usd");
+                assert_eq!(
+                    address.as_str(),
+                    "omniverse://srv.invalid/Users/alice/top.usd"
+                );
             }
             other => panic!("expected Object event, got {other:?}"),
         }
@@ -4056,6 +5666,7 @@ mod spi_tests {
             interface: "Connection".into(),
             method: "subscribe_list".into(),
             frames: vec![
+                RawFrame::subscribe_latest(),
                 RawFrame::from_json(&json!({
                     "status": "OK",
                     "event": "change_acl",
@@ -4073,12 +5684,15 @@ mod spi_tests {
             ..Default::default()
         };
         let mut stream = backend
-            .watch_directory(target("omniverse://srv/Users/alice/"), opts, None)
+            .watch_directory(target("omniverse://srv.invalid/Users/alice/"), opts, None)
             .await
             .unwrap();
         match stream.next().unwrap().unwrap() {
             BackendChangeEvent::Object { address, kind, .. } => {
-                assert_eq!(address.as_str(), "omniverse://srv/Users/alice/bar.usd");
+                assert_eq!(
+                    address.as_str(),
+                    "omniverse://srv.invalid/Users/alice/bar.usd"
+                );
                 assert_eq!(kind, ChangeKind::Created);
             }
             other => panic!("expected Object event, got {other:?}"),
@@ -4098,7 +5712,7 @@ mod spi_tests {
         });
         let err = backend
             .list(
-                target("omniverse://srv/Users/alice/"),
+                target("omniverse://srv.invalid/Users/alice/"),
                 ListOptions::default(),
                 None,
             )
@@ -4121,7 +5735,7 @@ mod spi_tests {
             });
         }
         let lft = Arc::new(
-            nucleus_client::LftClient::new(
+            crate::net::lft_client(
                 "https://lft.invalid".into(),
                 0,
                 "conn-id".into(),
@@ -4146,7 +5760,7 @@ mod spi_tests {
         let _ = set
             .with_recovery(&id, || {
                 backend.stat(
-                    target("omniverse://srv/Users/alice/foo.usd"),
+                    target("omniverse://srv.invalid/Users/alice/foo.usd"),
                     StatOptions::default(),
                     None,
                 )
@@ -4170,7 +5784,7 @@ mod spi_tests {
         }));
         let err = backend
             .write_stream(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 stream,
                 WriteOptions::default(),
                 None,
@@ -4188,7 +5802,7 @@ mod spi_tests {
     async fn write_stream_with_understated_size_hint_is_bounded() {
         let (shared, backend, _mock) = factory_with_mock().await;
         let lft = Arc::new(
-            nucleus_client::LftClient::new(
+            crate::net::lft_client(
                 "https://lft.invalid".into(),
                 4096, // tiny threshold so the ceiling trips after a few chunks
                 "conn-id".into(),
@@ -4211,7 +5825,7 @@ mod spi_tests {
         }));
         let err = backend
             .write_stream(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 stream,
                 WriteOptions {
                     size_hint: Some(16), // wildly understated
@@ -4230,9 +5844,14 @@ mod spi_tests {
     }
 
     fn lft_with_threshold(threshold: u64) -> Arc<nucleus_client::LftClient> {
+        lft_at("https://lft.invalid", threshold)
+    }
+
+    /// An LFT client whose setup requests go to `address`.
+    fn lft_at(address: &str, threshold: u64) -> Arc<nucleus_client::LftClient> {
         Arc::new(
-            nucleus_client::LftClient::new(
-                "https://lft.invalid".into(),
+            crate::net::lft_client(
+                address.into(),
                 threshold,
                 "conn-id".into(),
                 None,
@@ -4267,7 +5886,7 @@ mod spi_tests {
         let stream = ovstorage_plugin::BodyStream::from_iter((0..3).map(|_| Ok(vec![0u8; 1024])));
         backend
             .write_stream(
-                target("omniverse://srv/Users/alice/small.bin"),
+                target("omniverse://srv.invalid/Users/alice/small.bin"),
                 stream,
                 WriteOptions {
                     size_hint: Some(body.len() as u64),
@@ -4297,7 +5916,7 @@ mod spi_tests {
         }));
         let err = backend
             .write_stream(
-                target("omniverse://srv/Users/alice/huge.bin"),
+                target("omniverse://srv.invalid/Users/alice/huge.bin"),
                 stream,
                 WriteOptions {
                     size_hint: Some(1024),
@@ -4333,7 +5952,7 @@ mod spi_tests {
         }));
         let err = backend
             .write_stream(
-                target("omniverse://srv/Users/alice/big.bin"),
+                target("omniverse://srv.invalid/Users/alice/big.bin"),
                 stream,
                 WriteOptions {
                     size_hint: Some(super::spi::MAX_BUFFERED_WRITE_BYTES + 1),
@@ -4369,7 +5988,7 @@ mod spi_tests {
             ovstorage_plugin::BodyStream::from_iter(std::iter::once(Ok(vec![0u8; 8 * 1024])));
         let err = backend
             .write_stream(
-                target("omniverse://srv/Users/alice/one-chunk.bin"),
+                target("omniverse://srv.invalid/Users/alice/one-chunk.bin"),
                 stream,
                 WriteOptions {
                     size_hint: Some(16),
@@ -4676,6 +6295,9 @@ mod spi_tests {
             last_probed: None,
             user_metadata: ovstorage_plugin::UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -4721,7 +6343,7 @@ mod spi_tests {
         );
         let err = backend
             .stat(
-                target("omniverse://srv/Users/alice/foo.usd"),
+                target("omniverse://srv.invalid/Users/alice/foo.usd"),
                 StatOptions::default(),
                 None,
             )

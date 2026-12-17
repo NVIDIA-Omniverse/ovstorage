@@ -96,6 +96,10 @@ async fn an_http_origin_with_content_md5_fills_under_omni_clients_key() {
 
     let mut config = LayerConfig::new();
     config.insert("endpoint".to_string(), ConfigValue::String(hub.endpoint()));
+    // A hang bound, not the production 1000 ms fault deadline: a runner
+    // stall longer than that during the fill would degrade it to a silent
+    // pass-through, as the crate's own test fixture explains.
+    config.insert("timeout_ms".to_string(), ConfigValue::Int(60_000));
     config.insert(
         "key_scheme".to_string(),
         ConfigValue::String("omni-client-compat".to_string()),

@@ -45,7 +45,6 @@ and a file connection for development or integration testing.
 - Setting TLS on UDS or peer credentials on TCP.
 - Pointing `OVSTORAGE_PLUGIN_DIR` at an untrusted or incomplete directory.
 - Using the retained policy `plugin` field as though it selected a cdylib.
-- Editing the vendored `ovstorage-services/` subtree for broker-only work.
 
 ## References
 

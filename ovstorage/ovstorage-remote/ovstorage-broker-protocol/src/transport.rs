@@ -7,7 +7,7 @@
 use ovstorage_plugin::{
     AccessDecision, AccessOps, AddressRoot, Body, CancellationToken, ChangeEvent, CopyOptions,
     CreateDirectoryOptions, DeleteDirectoryOptions, DeleteOptions, InteractiveAuthCapability,
-    ListOptions, ListPage, ListVersionsOptions, ObjectInfo, ReadOptions, ReadResult,
+    ListOptions, ListStream, ListVersionsOptions, ObjectInfo, ReadOptions, ReadResult,
     RedirectResultBatch, RenameOptions, Result, StatOptions, UpdateMetadataOptions, Url,
     WatchDirectoryOptions, WriteOptions, WriteRedirectBatch, WriteResult, WriteStep,
 };
@@ -65,12 +65,15 @@ pub trait BrokerClientTransport: Send + Sync {
         results: RedirectResultBatch,
     ) -> Result<WriteStep>;
     async fn delete(&self, address: Url, options: DeleteOptions) -> Result<()>;
-    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListPage>;
-    async fn list_versions(
-        &self,
-        address: Url,
-        options: ListVersionsOptions,
-    ) -> Result<Vec<ObjectInfo>>;
+    /// Stream the entries below `prefix`. The daemon follows any upstream
+    /// continuation privately; the transport yields entries as frames arrive
+    /// and fetches the next frame only when the consumer polls past the
+    /// current one.
+    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListStream>;
+    /// Stream the retained versions of one object, with the same frame
+    /// contract as [`Self::list`].
+    async fn list_versions(&self, address: Url, options: ListVersionsOptions)
+    -> Result<ListStream>;
     async fn get_latest_version(&self, address: Url) -> Result<ObjectInfo>;
     async fn watch_directory(
         &self,

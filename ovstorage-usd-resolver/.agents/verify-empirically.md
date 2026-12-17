@@ -14,6 +14,9 @@ Required principles:
 - keep private artifact URLs, credentials, and local-only absolute paths out of
   committed files;
 - distinguish default no-SDK checks from SDK-backed bridge checks;
+- run `openusd_primary_only_schemes` for primary dispatch, composition and
+  writes across core and provider-specific schemes using a fake bridge.
+  Provider-backed evidence requires a live ovstorage route for the identifier;
 - record whether a check used real OpenUSD, real ovstorage, loopback HTTP, or
   optional live public content;
 - do not treat native `s3://` as release-tested for 0.1 unless the

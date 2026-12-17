@@ -276,6 +276,21 @@ impl Layer for Probe {
     }
 }
 
+/// The `timeout_ms` a [`Fixture`] configures: the deadline for every hub
+/// call and every cache-filesystem operation the layer under test makes.
+///
+/// It is a hang bound, like the fake hub's own `wait_for` limit, and not the
+/// production fault detector. The layer treats a missed deadline as a
+/// failed hub or a stalled mount and degrades to pass-through, which is
+/// invisible to a caller by design. Under a production-sized deadline, any
+/// host stall longer than it (a CI runner flushing its disk during a fill's
+/// `fsync`, a descheduled process) therefore turns a healthy fill into a
+/// silent fall-through, and a test about the healthy path fails far from the
+/// cause. Tests whose subject is the deadline drive [`crate::read::FsHealth`]
+/// or the client with budgets of their own, under paused time where they
+/// wait one out.
+pub(crate) const FIXTURE_TIMEOUT_MS: i64 = 60_000;
+
 pub(crate) struct Fixture {
     // Held for its Drop: the fake serves files out of this directory.
     _dir: tempfile::TempDir,
@@ -284,23 +299,27 @@ pub(crate) struct Fixture {
     pub(crate) wrapper: HubCacheWrapper,
 }
 
-pub(crate) async fn fixture(tweak: impl FnOnce(&mut LayerConfig)) -> Fixture {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let hub = FakeHub::start(dir.path().to_path_buf()).await;
-    let probe = Probe::new();
-    let mut config = LayerConfig::new();
-    config.insert("endpoint".to_string(), ConfigValue::String(hub.endpoint()));
-    tweak(&mut config);
-    let wrapper = HubCacheWrapperFactory
-        .build("hub-cache", &config, probe.clone())
-        .expect("the wrapper builds");
-    assert_eq!(wrapper.descriptor.kind, HUB_CACHE_KIND);
-    Fixture {
-        _dir: dir,
-        hub,
-        probe,
-        wrapper,
+impl Drop for Fixture {
+    /// Names the layer's own degradation signals when the test is failing.
+    /// A degraded layer answers through the inner probe, so the assertion
+    /// that fails reports a symptom (an unfilled entry, the probe's
+    /// `Unsupported`) rather than why the hub was not used.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "hub-cache fixture at failure: cache filesystem stall latched: {}; \
+                 hub client in its reconnect cooldown: {}; hub counters: {:?}; \
+                 fixture deadline: {FIXTURE_TIMEOUT_MS} ms",
+                self.wrapper.fs.stall_latched(),
+                self.wrapper.client.unavailable(),
+                self.hub.counters(),
+            );
+        }
     }
+}
+
+pub(crate) async fn fixture(tweak: impl FnOnce(&mut LayerConfig)) -> Fixture {
+    fixture_with_hub_config(FakeHubConfig::default(), tweak).await
 }
 
 /// Builds a [`Fixture`] like [`fixture`], but starts the fake hub with
@@ -316,6 +335,10 @@ pub(crate) async fn fixture_with_hub_config(
     let probe = Probe::new();
     let mut config = LayerConfig::new();
     config.insert("endpoint".to_string(), ConfigValue::String(hub.endpoint()));
+    config.insert(
+        "timeout_ms".to_string(),
+        ConfigValue::Int(FIXTURE_TIMEOUT_MS),
+    );
     tweak(&mut config);
     let wrapper = HubCacheWrapperFactory
         .build("hub-cache", &config, probe.clone())
@@ -525,5 +548,36 @@ impl TestRecorder {
             .filter(|((metric, _), _)| metric == name)
             .map(|(_, count)| *count)
             .sum()
+    }
+}
+
+/// A one-shot pause point: the paused task signals [`Pause::reached`] and
+/// waits for [`Pause::resume`]. `Notify` keeps a permit for a signal that
+/// comes before its waiter, so neither side can miss the other.
+#[derive(Default)]
+pub(crate) struct Pause {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) resume: tokio::sync::Notify,
+}
+
+impl HubCacheWrapper {
+    /// Makes the next serve that reaches its pin pause there.
+    pub(crate) fn pause_next_pin(&self) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        *self.pin_pause.lock().unwrap() = Some(Arc::clone(&pause));
+        pause
+    }
+
+    /// Takes the pause [`HubCacheWrapper::pause_next_pin`] set, if any.
+    pub(crate) async fn pause_before_pin(&self) {
+        let pause = self.pin_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
+        let block = self.pin_block.lock().unwrap().take();
+        if let Some(block) = block {
+            block();
+        }
     }
 }

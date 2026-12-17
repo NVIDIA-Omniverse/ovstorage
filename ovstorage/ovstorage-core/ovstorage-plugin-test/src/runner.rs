@@ -7,6 +7,8 @@
 
 use std::time::SystemTime;
 
+use ovstorage_plugin::Capabilities;
+
 use crate::recorder::ObservedCall;
 use crate::scenarios::{ExpectedCall, FailureContract, Scenario, ScenarioRegistry};
 
@@ -165,14 +167,50 @@ impl ConformanceReport {
     }
 }
 
+/// The capability that obliges a provider to drive `scenario` rather than
+/// skip it, when the scenario has one. A provider whose root advertises the
+/// capability makes a claim only a driver can check.
+pub fn obliging_capability(scenario: &str) -> Option<&'static str> {
+    match scenario {
+        "list-entry-fields-match-listing" => Some("wants_list_backed_stat"),
+        _ => None,
+    }
+}
+
+fn advertises_obligation(caps: &Capabilities, capability: &str) -> bool {
+    match capability {
+        "wants_list_backed_stat" => caps.wants_list_backed_stat,
+        _ => true,
+    }
+}
+
 /// Verification harness for one [`ScenarioRegistry`].
+///
+/// [`Self::skip`] reports a scenario that a tested root's capability obliges
+/// (see [`obliging_capability`]) as failed, not skipped. A runner built with
+/// [`Self::new`] states no roots, so it cannot skip such a scenario at all;
+/// a provider runner states its roots through [`Self::for_roots`].
 pub struct ScenarioRunner<'a> {
     registry: &'a ScenarioRegistry,
+    roots: Option<Vec<Capabilities>>,
 }
 
 impl<'a> ScenarioRunner<'a> {
     pub fn new(registry: &'a ScenarioRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            roots: None,
+        }
+    }
+
+    /// A runner for a provider whose tested roots advertise `roots`, one
+    /// entry per root shape the provider can publish. An empty slice states
+    /// no roots, as [`Self::new`] does.
+    pub fn for_roots(registry: &'a ScenarioRegistry, roots: &[Capabilities]) -> Self {
+        Self {
+            registry,
+            roots: (!roots.is_empty()).then(|| roots.to_vec()),
+        }
     }
 
     /// Look up a scenario by name.
@@ -266,9 +304,40 @@ impl<'a> ScenarioRunner<'a> {
         }
     }
 
-    /// Skip a scenario with an explicit reason.
+    /// Skip a scenario with an explicit reason, unless a tested root's
+    /// capability obliges the provider to drive it.
     pub fn skip(&self, name: &str, reason: impl Into<String>) -> ScenarioReport {
         let reason = reason.into();
+        if let (Some(s), Some(capability)) = (self.scenario(name), obliging_capability(name)) {
+            match &self.roots {
+                None => {
+                    return ScenarioReport::failed(
+                        s,
+                        format!(
+                            "a root that advertises `{capability}` must drive this scenario, and \
+                             the runner states no roots: build it with \
+                             ScenarioRunner::for_roots (skip reason: {reason})"
+                        ),
+                        Vec::new(),
+                    );
+                }
+                Some(roots)
+                    if roots
+                        .iter()
+                        .any(|caps| advertises_obligation(caps, capability)) =>
+                {
+                    return ScenarioReport::failed(
+                        s,
+                        format!(
+                            "a tested root advertises `{capability}`, so this scenario must be \
+                             driven (skip reason: {reason})"
+                        ),
+                        Vec::new(),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
         match self.scenario(name) {
             Some(s) => ScenarioReport {
                 name: s.name,
@@ -386,6 +455,40 @@ mod tests {
 
     fn fixture_registry() -> ScenarioRegistry {
         ScenarioRegistry::with_defaults()
+    }
+
+    /// An opted-in root without a driver fails the sweep; a root that does
+    /// not opt in may skip.
+    #[test]
+    fn an_obliged_scenario_cannot_be_skipped() {
+        let registry = fixture_registry();
+        let scenario = "list-entry-fields-match-listing";
+        let opted_in = Capabilities {
+            wants_list_backed_stat: true,
+            ..Capabilities::empty()
+        };
+        for runner in [
+            ScenarioRunner::new(&registry),
+            ScenarioRunner::for_roots(&registry, &[]),
+            ScenarioRunner::for_roots(&registry, &[Capabilities::empty(), opted_in]),
+        ] {
+            let report = runner.skip(scenario, "no driver");
+            assert!(
+                matches!(report.outcome, ScenarioOutcome::Failed { .. }),
+                "{report:?}"
+            );
+        }
+        let runner = ScenarioRunner::for_roots(&registry, &[Capabilities::empty()]);
+        assert!(matches!(
+            runner.skip(scenario, "no driver").outcome,
+            ScenarioOutcome::Skipped { .. }
+        ));
+        assert!(matches!(
+            ScenarioRunner::new(&registry)
+                .skip("stat-basic-objectinfo", "unrelated")
+                .outcome,
+            ScenarioOutcome::Skipped { .. }
+        ));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::Stream;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::debug;
 
 use crate::error::TransportError;
 
@@ -23,7 +23,7 @@ pub struct RawResponse {
 pub struct Subscription {
     rx: mpsc::Receiver<Result<RawResponse>>,
     id: u64,
-    stop_tx: mpsc::Sender<u64>,
+    stop_tx: mpsc::UnboundedSender<u64>,
     finished: Arc<AtomicBool>,
 }
 
@@ -31,7 +31,7 @@ impl Subscription {
     pub fn new(
         rx: mpsc::Receiver<Result<RawResponse>>,
         id: u64,
-        stop_tx: mpsc::Sender<u64>,
+        stop_tx: mpsc::UnboundedSender<u64>,
         finished: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -74,9 +74,13 @@ impl Subscription {
     }
 
     pub async fn stop(&mut self) {
+        if self.finished.load(Ordering::Relaxed) {
+            self.rx.close();
+            return;
+        }
+        let _ = self.stop_tx.send(self.id);
         self.finished.store(true, Ordering::Relaxed);
         self.rx.close();
-        let _ = self.stop_tx.send(self.id).await;
     }
 }
 
@@ -90,10 +94,8 @@ impl Stream for Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if !self.finished.load(Ordering::Relaxed)
-            && let Err(e) = self.stop_tx.try_send(self.id)
-        {
-            warn!(id = self.id, err = %e, "subscription drop cancellation lost");
+        if !self.finished.load(Ordering::Relaxed) && self.stop_tx.send(self.id).is_err() {
+            debug!(id = self.id, "stop loop already exited; transport closed");
         }
     }
 }
@@ -124,10 +126,122 @@ pub trait Transport: Send + Sync {
 mod tests {
     use super::*;
 
+    const LEGACY_STOP_QUEUE_CAPACITY: usize = 1024;
+
+    fn drop_subscriptions_and_collect(n: usize) -> Vec<u64> {
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+        let subscriptions: Vec<_> = (0..n as u64)
+            .map(|id| {
+                let (_tx, rx) = mpsc::channel(4);
+                let finished = Arc::new(AtomicBool::new(false));
+                Subscription::new(rx, id, stop_tx.clone(), finished)
+            })
+            .collect();
+
+        // Keep the receiver idle until every subscription queues its stop ID.
+        drop(subscriptions);
+
+        let mut ids = Vec::new();
+        while let Ok(id) = stop_rx.try_recv() {
+            ids.push(id);
+        }
+        ids
+    }
+
+    #[test]
+    fn subscription_drop_delivers_every_id_at_legacy_capacity() {
+        let n = LEGACY_STOP_QUEUE_CAPACITY;
+        let mut ids = drop_subscriptions_and_collect(n);
+        ids.sort_unstable();
+        assert_eq!(ids, (0..n as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn subscription_drop_delivers_every_id_past_legacy_capacity() {
+        let n = LEGACY_STOP_QUEUE_CAPACITY + 1;
+        let mut ids = drop_subscriptions_and_collect(n);
+        ids.sort_unstable();
+        assert_eq!(ids, (0..n as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn subscription_stop_completes_in_one_poll_and_delivers_id_once() {
+        use futures::FutureExt;
+
+        let (_tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut sub = Subscription::new(rx, 42, stop_tx.clone(), Arc::clone(&finished));
+
+        // The hand-off completes on the first poll so cancellation cannot interrupt it.
+        assert!(sub.stop().now_or_never().is_some());
+
+        assert!(finished.load(Ordering::Relaxed));
+        assert_eq!(stop_rx.try_recv(), Ok(42));
+
+        drop(sub);
+
+        assert_eq!(stop_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        drop(stop_tx);
+    }
+
+    #[tokio::test]
+    async fn subscription_stop_then_drop_delivers_exactly_one_id() {
+        let (_tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut sub = Subscription::new(rx, 42, stop_tx.clone(), finished);
+
+        sub.stop().await;
+        drop(sub);
+
+        assert_eq!(stop_rx.try_recv(), Ok(42));
+        assert_eq!(stop_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        drop(stop_tx);
+    }
+
+    #[tokio::test]
+    async fn subscription_stop_is_idempotent() {
+        let (_tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut sub = Subscription::new(rx, 42, stop_tx, finished);
+
+        sub.stop().await;
+        sub.stop().await;
+
+        assert_eq!(stop_rx.try_recv(), Ok(42));
+        assert_eq!(stop_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[tokio::test]
+    async fn subscription_stop_skips_send_when_already_finished() {
+        let (tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(true));
+        let mut sub = Subscription::new(rx, 42, stop_tx, finished);
+
+        sub.stop().await;
+
+        assert!(tx.is_closed());
+        assert_eq!(stop_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn subscription_drop_after_stop_loop_exit_does_not_panic() {
+        let (_tx, rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = mpsc::unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let sub = Subscription::new(rx, 42, stop_tx, finished);
+
+        drop(stop_rx);
+        drop(sub);
+    }
+
     #[tokio::test]
     async fn subscription_recv_returns_sent_data() {
         let (tx, rx) = mpsc::channel(4);
-        let (stop_tx, _stop_rx) = mpsc::channel(4);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let mut sub = Subscription::new(rx, 42, stop_tx, finished);
 
@@ -147,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_recv_deserializes_json() {
         let (tx, rx) = mpsc::channel(4);
-        let (stop_tx, _stop_rx) = mpsc::channel(4);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let mut sub = Subscription::new(rx, 1, stop_tx, finished);
 
@@ -169,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_recv_timeout_fires() {
         let (_tx, rx) = mpsc::channel::<Result<RawResponse>>(4);
-        let (stop_tx, _stop_rx) = mpsc::channel(4);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let mut sub = Subscription::new(rx, 1, stop_tx, finished);
 
@@ -184,7 +298,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_recv_raw_errors_on_closed_channel() {
         let (tx, rx) = mpsc::channel(4);
-        let (stop_tx, _stop_rx) = mpsc::channel(4);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let mut sub = Subscription::new(rx, 1, stop_tx, finished);
 
@@ -198,7 +312,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_stop_sets_finished() {
         let (_tx, rx) = mpsc::channel(4);
-        let (stop_tx, mut stop_rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let mut sub = Subscription::new(rx, 99, stop_tx, Arc::clone(&finished));
 
@@ -212,7 +326,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_drop_sends_stop_if_not_finished() {
         let (_tx, rx) = mpsc::channel(4);
-        let (stop_tx, mut stop_rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let sub = Subscription::new(rx, 77, stop_tx, finished);
 
@@ -225,7 +339,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_drop_skips_stop_if_already_finished() {
         let (_tx, rx) = mpsc::channel(4);
-        let (stop_tx, mut stop_rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(true));
         let sub = Subscription::new(rx, 77, stop_tx, finished);
 
@@ -240,7 +354,7 @@ mod tests {
         use futures::StreamExt;
 
         let (tx, rx) = mpsc::channel(4);
-        let (stop_tx, _stop_rx) = mpsc::channel(4);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let mut sub = Subscription::new(rx, 1, stop_tx, finished);
 

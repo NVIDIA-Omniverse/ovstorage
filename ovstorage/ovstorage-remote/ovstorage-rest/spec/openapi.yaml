@@ -5,7 +5,7 @@ info:
   license:
     name: Apache-2.0
     identifier: Apache-2.0
-  version: 0.3.0
+  version: 0.5.0
 paths:
   /v1/address-roots:
     get:
@@ -106,6 +106,8 @@ paths:
         Read an object's bytes; the gateway may respond `307` with an
         upstream `Location` and `X-OV-Audit-Id` when the backend prefers
         the client fetch directly.
+        GCS redirects carrying a generation precondition are followed server-side
+        because a `Location` alone cannot preserve their required request header.
       description: |-
         An optional `If-Match: "<etag>"` header (RFC 7232) refuses the
         read unless the target's current etag matches. The etag MAY be
@@ -169,6 +171,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '412':
           description: If-Match precondition failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: A GCS generation precondition requires a redirect follower in the gateway graph
           content:
             application/json:
               schema:
@@ -445,7 +453,7 @@ paths:
           type: boolean
       - name: full_metadata
         in: query
-        description: Populate per-item user metadata
+        description: Request size, modification time, etag, permissions and last writer.
         required: false
         schema:
           type: boolean
@@ -455,6 +463,14 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: max_results
+        in: query
+        description: Upper bound on returned entries (default 10000); `truncated` reports when the listing continued past it
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
       responses:
         '200':
           description: ''
@@ -599,7 +615,7 @@ paths:
           type: string
       - name: full_metadata
         in: query
-        description: Include user metadata (may require an extra backend call on listing-backed stat implementations)
+        description: Request size, modification time, etag, permissions and last writer.
         required: false
         schema:
           type: boolean
@@ -639,18 +655,12 @@ paths:
           type: string
       - name: max_results
         in: query
-        description: Page size cap
+        description: Upper bound on returned versions (default 10000); `truncated` reports when the history continued past it
         required: false
         schema:
           type: integer
           format: int32
           minimum: 0
-      - name: page_token
-        in: query
-        description: Continuation token from a prior page
-        required: false
-        schema:
-          type: string
       responses:
         '200':
           description: ''
@@ -663,9 +673,9 @@ paths:
       tags:
       - objects
       summary: |-
-        Stream directory change events as SSE; pass the latest `cursor`
-        as `since` to resume. A `lapsed` event signals the client should
-        re-list before resuming.
+        Stream directory change events as SSE. A `lapsed` event signals that
+        continuity was lost and the client should re-list before trusting the
+        stream again; the backend owns any reconnection.
       operationId: watch_directory_sse
       parameters:
       - name: prefix
@@ -686,12 +696,6 @@ paths:
         required: false
         schema:
           type: boolean
-      - name: since
-        in: query
-        description: Resume cursor from a previous watch session
-        required: false
-        schema:
-          type: string
       - name: poll_interval_ms
         in: query
         description: Polling cadence for backends without push notifications (default 1000ms)
@@ -805,7 +809,9 @@ components:
           description: Operator-supplied human-readable label.
         visibility:
           $ref: '#/components/schemas/AddressVisibilityResponse'
-          description: Advertised visibility. Suppressed roots are omitted from the response.
+          description: |-
+            Advertised visibility. Suppressed is a carried marker; omission of
+            suppressed roots is the authorization layer's responsibility.
     AddressVisibilityResponse:
       type: string
       description: Visibility carried by an advertised address root.
@@ -868,11 +874,11 @@ components:
       - populates_effective_permissions_on_stat
       - supports_access_check
       - supports_watch_directory
-      - watch_directory_resumable
       - supports_write
       - supports_write_stream
       - supports_write_redirect
       - supports_delete
+      - supports_if_match_delete
       - supports_create_directory
       - supports_delete_directory
       properties:
@@ -903,6 +909,9 @@ components:
         supports_delete_directory:
           type: boolean
           description: Backend implements explicit directory delete.
+        supports_if_match_delete:
+          type: boolean
+          description: Backend honors delete preconditions.
         supports_if_match_write:
           type: boolean
           description: Backend honors `If-Match` on writes.
@@ -948,27 +957,31 @@ components:
         wants_list_backed_stat:
           type: boolean
           description: '`stat` resolves via listing; clients should batch stats.'
-        watch_directory_resumable:
-          type: boolean
-          description: Watch streams support resume-from-cursor.
         writes_are_atomic:
           type: boolean
           description: Writes commit atomically (readers never see partial state).
     ChangeEventResponse:
       oneOf:
       - type: object
+        description: |-
+          The backend watch is established; clients can start their initial
+          listing after receiving this event.
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - opened
+      - type: object
         description: An object changed under the watched prefix.
         required:
         - address
         - kind
-        - cursor
         - type
         properties:
           address:
             type: string
-          cursor:
-            type: string
-            description: Resume cursor (pass as `since` on reconnect).
           etag:
             type:
             - string
@@ -1009,14 +1022,16 @@ components:
               on backends that don't version.
       - type: object
         description: |-
-          Events were missed from the previous cursor; client should
-          re-list and resume from the new cursor.
+          Continuity was lost: events may have been missed since
+          `since_unix_nanos` (or an unknown point when absent). The client
+          should re-list before trusting later events.
         required:
-        - cursor
         - type
         properties:
-          cursor:
-            type: string
+          since_unix_nanos:
+            type:
+            - integer
+            - 'null'
           type:
             type: string
             enum:
@@ -1128,11 +1143,17 @@ components:
       description: Returned by `GET /v1/objects:list`.
       required:
       - items
+      - truncated
       properties:
         items:
           type: array
           items:
             $ref: '#/components/schemas/ObjectInfoResponse'
+        truncated:
+          type: boolean
+          description: |-
+            `true` when the listing continued past `max_results`; `items` is then
+            a prefix of the full listing, not the whole of it.
     ObjectInfoResponse:
       type: object
       description: Metadata describing a single object.
@@ -1200,8 +1221,13 @@ components:
           - 'null'
           description: |-
             Address that names this version of the object (a pin, not an
-            identity). Omitted when the backend does not version it or the
-            caller did not ask.
+            identity). Omitted from a `stat` or `list` answer when the backend
+            does not version it, or the caller did not ask and the answer was
+            not free. A write or copy result may carry the pin of the version
+            that operation created; its omission there means only that the
+            result supplies no known pin. It does not establish that the object
+            is unversioned, and a later `stat` reports the version current at
+            that time, which another writer may have created.
     PartialBody:
       type: object
       description: |-
@@ -1250,11 +1276,15 @@ components:
       description: Returned by `GET /v1/objects:versions`; newest-first by default.
       required:
       - items
+      - truncated
       properties:
         items:
           type: array
           items:
             $ref: '#/components/schemas/ObjectInfoResponse'
+        truncated:
+          type: boolean
+          description: '`true` when the history continued past `max_results`.'
 tags:
 - name: objects
   description: Object operations (read/write/list/etc.)

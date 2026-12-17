@@ -27,7 +27,8 @@ use parking_lot::RwLock;
 
 use crate::driver::OpenDalDriver;
 use crate::{
-    OpenDalBackend, build_operator, driver_capabilities, kind_descriptor, parse_connection_config,
+    OpenDalBackend, OpenDalConnectionConfig, build_operator, driver_capabilities, kind_descriptor,
+    parse_connection_config,
 };
 
 /// `BackendFactory` the `ovstorage_layer_plugin!` macro instantiates. Holds
@@ -57,15 +58,24 @@ impl BackendFactory for OpenDalLayerFactory {
         config: &LayerConfig,
         cancel: Option<CancellationToken>,
     ) -> Result<LayerHandle> {
+        // The host's product identity is stack metadata, not a connection to
+        // seed: it comes off the table before the seed check reads it and is
+        // retained so the seeded, runtime and probed connections all lead
+        // their HTTP `User-Agent` with it.
+        let mut config = config.clone();
+        let product_identity =
+            ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         let layer = Arc::new(OpenDalLayer {
             name: name.to_string(),
             descriptor: self.descriptor.clone(),
             connection_set: Arc::new(ConnectionSet::with_defaults()),
             state: RwLock::new(OpenDalLayerState {
                 instances: Vec::new(),
+                pending_roots: Vec::new(),
                 routes: RouteTable::empty(),
             }),
             next_instance_counter: AtomicU64::new(0),
+            product_identity,
         });
         // A non-empty layer config seeds one static connection (the
         // config-as-Stack path); runtime connections arrive via
@@ -73,7 +83,7 @@ impl BackendFactory for OpenDalLayerFactory {
         if !config.is_empty() {
             let request = ConnectionRequest {
                 backend_kind: self.descriptor.kind.clone(),
-                config: config.clone(),
+                config,
                 credentials: SecretBundle::default(),
                 persist: false,
                 display_name: None,
@@ -110,11 +120,36 @@ pub(crate) struct OpenDalLayer {
     /// Disambiguates trace/routing-only `BackendId`s for byte-identical configs;
     /// connection identity is the `ConnectionId`.
     next_instance_counter: AtomicU64,
+    /// The host's stack-wide product identity, applied to every connection
+    /// request this layer instantiates or probes so the s3 and webdav
+    /// operators lead their `User-Agent` with the product token.
+    product_identity: ovstorage_plugin::product_identity::ProductIdentity,
 }
 
 struct OpenDalLayerState {
     instances: Vec<Arc<OpenDalInstance>>,
+    pending_roots: Vec<Url>,
     routes: RouteTable<Arc<OpenDalInstance>>,
+}
+
+/// Holds a runtime root across credential verification and route installation.
+/// Dropping an add future releases its reservation too.
+struct RootReservation<'a> {
+    state: &'a RwLock<OpenDalLayerState>,
+    root: Url,
+}
+
+impl Drop for RootReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.write();
+        if let Some(index) = state
+            .pending_roots
+            .iter()
+            .position(|root| address::same_node(root, &self.root))
+        {
+            state.pending_roots.swap_remove(index);
+        }
+    }
 }
 
 /// One backend instance serving one connection. Routing/dispatch state only —
@@ -126,7 +161,7 @@ struct OpenDalInstance {
     backend: Arc<OpenDalBackend>,
     /// fs/webdav profiles have REAL directories; the s3 profile folds
     /// markers. Per-connection (the `service` config picks the profile);
-    /// drives the `Layer::list` fold.
+    /// drives the `Layer::list_stream` fold.
     has_real_directories: bool,
     roots: Vec<RootInfo>,
 }
@@ -148,21 +183,48 @@ fn build_routes(instances: &[Arc<OpenDalInstance>]) -> RouteTable<Arc<OpenDalIns
 }
 
 impl OpenDalLayer {
-    /// Build a connection: parse the config, resolve+freeze the auth into an
-    /// [`OpenDalBackend`], hand an [`OpenDalDriver`] to the `ConnectionSet`
-    /// (which validates + owns the lifecycle), then publish the
-    /// config-derived root via `set_addresses`.
-    ///
-    /// Roots are published **unconditionally** (even for a parked
-    /// `AwaitingAuth` connection): they derive from config, not from an
-    /// auth-gated discovery, so callers can still locate and authenticate a
-    /// parked connection.
-    async fn instantiate_connection(
+    /// Reserve `root` for a runtime add, refusing it with `RouteConflict` when
+    /// one of this layer's live or in-flight connections already serves the
+    /// same node. Only an equal node conflicts: a prefix nested under another
+    /// is independently routable under longest-prefix lookup.
+    fn reserve_root(&self, root: &Url) -> Result<RootReservation<'_>> {
+        let mut state = self.state.write();
+        let occupied = state.instances.iter().any(|instance| {
+            instance
+                .roots
+                .iter()
+                .any(|info| address::same_node(&info.root, root))
+        }) || state
+            .pending_roots
+            .iter()
+            .any(|pending| address::same_node(pending, root));
+        if occupied {
+            return Err(Error::new(
+                ErrorCode::RouteConflict,
+                format!(
+                    "another connection already serves an address root on '{}'",
+                    origin_only(root)
+                ),
+            ));
+        }
+        state.pending_roots.push(root.clone());
+        Ok(RootReservation {
+            state: &self.state,
+            root: root.clone(),
+        })
+    }
+
+    /// Apply the host's product identity to a connection request, validate it
+    /// against this layer and return its parsed config. `add_connection` calls
+    /// this to learn the root before reserving it and hands the config on to
+    /// [`Self::instantiate_validated`], so a runtime add parses once; the seed
+    /// path takes both steps through [`Self::instantiate_connection`]. The
+    /// backend-kind and config-parse guards live here so their errors land
+    /// ahead of any `RouteConflict` or credential work.
+    fn validate_connection_config(
         &self,
-        request: ConnectionRequest,
-        source: ConnectionSource,
-        cancel: Option<CancellationToken>,
-    ) -> Result<Arc<OpenDalInstance>> {
+        request: &mut ConnectionRequest,
+    ) -> Result<OpenDalConnectionConfig> {
         if request.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -172,7 +234,40 @@ impl OpenDalLayer {
                 ),
             ));
         }
-        let config = parse_connection_config(&request)?;
+        self.product_identity.apply(&mut request.config);
+        parse_connection_config(request)
+    }
+
+    /// Validate `request`, then build its connection through
+    /// [`Self::instantiate_validated`].
+    async fn instantiate_connection(
+        &self,
+        mut request: ConnectionRequest,
+        source: ConnectionSource,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Arc<OpenDalInstance>> {
+        let config = self.validate_connection_config(&mut request)?;
+        self.instantiate_validated(request, config, source, cancel)
+            .await
+    }
+
+    /// Build a connection from a request [`Self::validate_connection_config`]
+    /// already parsed into `config`: resolve+freeze the auth into an
+    /// [`OpenDalBackend`], hand an [`OpenDalDriver`] to the `ConnectionSet`
+    /// (which validates + owns the lifecycle), then publish the
+    /// config-derived root via `set_addresses`.
+    ///
+    /// Roots are published **unconditionally** (even for a parked
+    /// `AwaitingAuth` connection): they derive from config, not from an
+    /// auth-gated discovery, so callers can still locate and authenticate a
+    /// parked connection.
+    async fn instantiate_validated(
+        &self,
+        request: ConnectionRequest,
+        config: OpenDalConnectionConfig,
+        source: ConnectionSource,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Arc<OpenDalInstance>> {
         let counter = self.next_instance_counter.fetch_add(1, Ordering::Relaxed);
         let backend_id = BackendId(format!(
             "opendal:{}:{}:{counter}",
@@ -192,6 +287,7 @@ impl OpenDalLayer {
             operator,
             prefix: config.prefix.clone(),
             capabilities: capabilities.clone(),
+            product_token: ovstorage_plugin::product_identity::product_token(&request.config),
         });
         let driver = Arc::new(OpenDalDriver::new(config.driver, request.config.clone()));
 
@@ -201,6 +297,8 @@ impl OpenDalLayer {
             .clone()
             .unwrap_or_else(|| config.driver.display_name.to_string());
         let connection = Connection {
+            access_mode: None,
+            visible: None,
             id: connection_id.clone(),
             backend_kind: self.descriptor.kind.clone(),
             display_name,
@@ -219,6 +317,7 @@ impl OpenDalLayer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         // `ConnectionSet` validates (via the driver) and records auth state; a
         // soft obtain/verify failure parks the connection (`AwaitingAuth`)
@@ -266,6 +365,10 @@ impl OpenDalLayer {
             },
         };
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: address,
             display_name: None,
             layer_kind: self.descriptor.kind.clone(),
@@ -353,6 +456,17 @@ impl Layer for OpenDalLayer {
         vec![self.name.clone()]
     }
 
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let state = self.state.try_read()?;
+        Some(
+            state
+                .routes
+                .lookup_quiet(url)
+                .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
+                .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address")),
+        )
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
@@ -364,7 +478,7 @@ impl Layer for OpenDalLayer {
             .read()
             .routes
             .lookup(url)
-            .map(|(root, _)| root.clone())
+            .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
             .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
     }
 
@@ -500,64 +614,18 @@ impl Layer for OpenDalLayer {
         .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        // Pull the full set
-        // (no backend-side paging), fold flat directory markers / infer
-        // subdirectory kinds, then paginate the folded result so synthesized
-        // entries land on stable page boundaries.
-        let prefix = request.input.prefix.clone();
-        let options = request.input.options;
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        // The fold flag is read from the SAME routed instance that serves
-        // the listing (single lookup): fs/webdav profiles have real
-        // directories, the s3 profile folds markers.
-        let (items, has_real_directories) = self
-            .recover(&request.input.prefix, move |instance, target| {
-                let options = backend_options.clone();
-                let cancel = cancel.clone();
-                async move {
-                    let items = instance.backend.list(target, options, cancel).await?;
-                    Ok((items, instance.has_real_directories))
-                }
-            })
-            .await?;
-        let items =
-            fold_markers_and_infer_subdir_kinds(&prefix, items, has_real_directories, recursive);
-        paginate_list_items(items, max_results, page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
         let prefix = request.input.prefix;
-        let options = request.input.options;
-        if options.max_results.is_some() || options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
+        let backend_options = request.input.options;
+        let recursive = backend_options.recursive;
         let stream_cancel = cancel.clone();
+        // The fold flag is read from the SAME routed instance that opens the
+        // stream (single lookup): fs/webdav profiles have real directories,
+        // the s3 profile folds markers.
         // Preserve the native Lister's provider emission order. Recursive flat
         // walks require byte-sorted input for bounded ancestor synthesis, so
         // IncrementalListFold rejects an ordering regression rather than
@@ -725,7 +793,7 @@ impl Layer for OpenDalLayer {
         // A probe is transient and side-effect-free: it validates the
         // prospective credentials but never registers the connection or
         // emits connection-change events.
-        let req = request.input.connection;
+        let mut req = request.input.connection;
         if req.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -742,6 +810,9 @@ impl Layer for OpenDalLayer {
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
             return Err(Error::new(ErrorCode::Cancelled, "cancelled by host"));
         }
+        // The probe's throwaway operator and its verify `check()` identify
+        // themselves exactly as the add would.
+        self.product_identity.apply(&mut req.config);
         let config = parse_connection_config(&req)?;
         let is_anonymous = req.credentials.fields.is_empty();
         let capabilities = driver_capabilities(config.driver);
@@ -761,6 +832,8 @@ impl Layer for OpenDalLayer {
         let driver = Arc::new(OpenDalDriver::new(config.driver, req.config.clone()));
         let now = SystemTime::now();
         let mut view = Connection {
+            access_mode: None,
+            visible: None,
             id: ConnectionId(fresh_id("opendal")),
             backend_kind: self.descriptor.kind.clone(),
             display_name: req
@@ -782,6 +855,7 @@ impl Layer for OpenDalLayer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         let outcome = self
             .connection_set
@@ -838,10 +912,14 @@ impl Layer for OpenDalLayer {
         if request.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
-        let persist = request.input.connection.persist;
+        let mut connection = request.input.connection;
+        let config = self.validate_connection_config(&mut connection)?;
+        let _reservation = self.reserve_root(&config.prefix)?;
+        let persist = connection.persist;
         let instance = self
-            .instantiate_connection(
-                request.input.connection,
+            .instantiate_validated(
+                connection,
+                config,
                 ConnectionSource::Runtime { persisted: persist },
                 cancel,
             )
@@ -973,8 +1051,77 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn root_info_for_cached_declines_if_routes_are_write_locked() {
+        let layer = OpenDalLayer {
+            name: "opendal".into(),
+            descriptor: kind_descriptor(),
+            connection_set: Arc::new(ConnectionSet::with_defaults()),
+            state: RwLock::new(OpenDalLayerState {
+                instances: Vec::new(),
+                pending_roots: Vec::new(),
+                routes: RouteTable::empty(),
+            }),
+            next_instance_counter: AtomicU64::new(0),
+            product_identity: Default::default(),
+        };
+        let url = Url::parse("opendal://fs/object").unwrap();
+        let during_write = std::thread::scope(|scope| {
+            let write = layer.state.write();
+            let layer = &layer;
+            let url = &url;
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(layer.root_info_for_cached(url, &Extensions::new()));
+            });
+            let result = rx.recv_timeout(ovstorage_plugin_test::HANG_GUARD);
+            // Release before joining even when a regressed lookup blocks.
+            drop(write);
+            result
+        });
+        assert!(
+            during_write
+                .expect("sync lookup must not wait for routes")
+                .is_none()
+        );
+        assert_eq!(
+            layer
+                .root_info_for_cached(&url, &Extensions::new())
+                .expect("uncontended lookup answers synchronously")
+                .unwrap_err()
+                .code(),
+            ErrorCode::NoRoute
+        );
+    }
+
     #[tokio::test]
-    async fn fs_list_stream_matches_buffered_list() {
+    async fn root_info_for_cached_matches_connection_root() {
+        let root = TempDir::new().unwrap();
+        let config = LayerConfig::from([
+            ("service".into(), ConfigValue::String("fs".into())),
+            (
+                "root".into(),
+                ConfigValue::String(root.path().display().to_string()),
+            ),
+        ]);
+        let layer = OpenDalLayerFactory::default()
+            .create_backend("assets", &config, None)
+            .await
+            .unwrap();
+        let cx = Extensions::new();
+        let url = address::parse("opendal://fs/scene.usd").unwrap();
+        let root = layer.root_info_for_cached(&url, &cx).unwrap().unwrap();
+        assert_eq!(root, layer.root_info_for(&url, &cx, None).await.unwrap());
+        assert!(root.connection_id.is_some());
+        assert_eq!(root.owning_target.as_deref(), Some("assets"));
+
+        let miss = address::parse("file:///scene.usd").unwrap();
+        let err = layer.root_info_for_cached(&miss, &cx).unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoRoute);
+    }
+
+    #[tokio::test]
+    async fn fs_list_stream_delivers_the_whole_tree() {
         let root = TempDir::new().unwrap();
         std::fs::create_dir_all(root.path().join("a/b")).unwrap();
         std::fs::write(root.path().join("a/one.txt"), b"one").unwrap();
@@ -996,9 +1143,20 @@ mod tests {
             .root_info_for(&prefix, &Extensions::new(), None)
             .await
             .unwrap();
-        assert!(root_info.capabilities.supports_list_stream);
+        assert!(root_info.capabilities.supports_list);
 
-        for recursive in [false, true] {
+        for (recursive, expected) in [
+            (false, vec!["opendal://fs/a/"]),
+            (
+                true,
+                vec![
+                    "opendal://fs/a/",
+                    "opendal://fs/a/b/",
+                    "opendal://fs/a/b/two.txt",
+                    "opendal://fs/a/one.txt",
+                ],
+            ),
+        ] {
             let request = || {
                 Request::new(ListRequest {
                     prefix: prefix.clone(),
@@ -1008,7 +1166,6 @@ mod tests {
                     },
                 })
             };
-            let buffered = layer.list(request(), None).await.unwrap().items;
             let streamed = layer
                 .list_stream(request(), None)
                 .await
@@ -1016,7 +1173,10 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
-            assert_eq!(streamed, buffered, "recursive={recursive}");
+            let mut addresses: Vec<&str> =
+                streamed.iter().map(|item| item.address.as_str()).collect();
+            addresses.sort_unstable();
+            assert_eq!(addresses, expected, "recursive={recursive}");
         }
     }
 }

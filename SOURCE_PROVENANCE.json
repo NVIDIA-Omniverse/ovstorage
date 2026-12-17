@@ -1,18 +1,18 @@
 {
-  "automation_sha": "132c4472217b5240b0a5652d430273b27435d67e",
+  "automation_sha": "8d18627290e958282557c4aa02b40544ba4bf463",
   "components": {
     "ovstorage": {
-      "source_sha": "c06d05bedb0f86b08fdfb31d5ababdb57ea7b016",
-      "tree": "3e0040d225fe9e2346c80705c3e8648be8b5b175",
-      "version": "0.3.0"
+      "source_sha": "4e1707643235d1ca1097645082b69c05083c4f23",
+      "tree": "d9107689d6c7fd32db97444e72fc2e17cc331984",
+      "version": "0.5.0"
     },
     "ovstorage-usd-resolver": {
-      "source_sha": "132c4472217b5240b0a5652d430273b27435d67e",
-      "tree": "f58965a539f93fdbe875810ba32ac89ad9a24adc",
-      "version": "0.1.0"
+      "source_sha": "8d18627290e958282557c4aa02b40544ba4bf463",
+      "tree": "f23aecd84c800cb237951289eb8f384219536e46",
+      "version": "0.2.0"
     }
   },
-  "release_label": "v0.4.0",
-  "repository_version": "0.4.0",
+  "release_label": "v0.5.0",
+  "repository_version": "0.5.0",
   "schema": 1
 }

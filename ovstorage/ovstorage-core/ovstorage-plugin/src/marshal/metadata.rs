@@ -162,9 +162,9 @@ pub unsafe fn object_info_from_ffi(value: ffi::ObjectInfo) -> Result<ObjectInfo,
         });
 
         Ok(ObjectInfo {
-            etag_strength: identity::etag_strength_from_ffi(etag_strength_ffi),
+            etag_strength: identity::etag_strength_from_ffi(etag_strength_ffi)?,
             address: address?,
-            kind: identity::object_kind_from_ffi(kind_ffi),
+            kind: identity::object_kind_from_ffi(kind_ffi)?,
             etag: etag?,
             version: version?,
             size: size?,

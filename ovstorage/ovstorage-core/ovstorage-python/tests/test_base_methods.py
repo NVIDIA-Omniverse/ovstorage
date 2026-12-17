@@ -59,6 +59,32 @@ async def test_read_check_access_and_version_queries_native_path(
     assert latest.size == len(payload)
 
 
+async def test_get_latest_version_checks_if_match(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "conditional.bin"
+    path.write_bytes(b"original")
+    stack = await _build_file_stack(tmp_path)
+    address = path.as_uri()
+    original = await stack.stat(address)
+    assert original.etag is not None
+
+    latest = await stack.get_latest_version(address, if_match=original.etag)
+    assert latest.etag == original.etag
+
+    # A different size changes the file validator even on coarse-mtime filesystems.
+    path.write_bytes(b"changed contents")
+    current = await stack.stat(address)
+    assert current.etag is not None
+    assert current.etag != original.etag
+    with pytest.raises(ovstorage.PreconditionFailedError) as exc_info:
+        await stack.get_latest_version(address, if_match=original.etag)
+    assert exc_info.value.code == "PreconditionFailed"
+
+    for if_match in (None, current.etag):
+        latest = await stack.get_latest_version(address, if_match=if_match)
+        assert latest.etag == current.etag
+        assert latest.size == len(b"changed contents")
+
+
 async def test_probe_native_path_raises_typed_unsupported(
     tmp_path: pathlib.Path,
 ) -> None:

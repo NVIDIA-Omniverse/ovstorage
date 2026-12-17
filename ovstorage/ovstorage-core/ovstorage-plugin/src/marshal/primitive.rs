@@ -257,7 +257,7 @@ pub fn str_is_unset(raw: &ffi::Str) -> bool {
 /// results decode through this function, so the Rust host and the C host
 /// answer the same way for the same wire bytes on those fields: the C client
 /// sees NULL where this returns `None`. The set is `RootInfo::display_name`,
-/// the route-source, alias-source and alias-state strings, `next_page_token`,
+/// the route-source, alias-source and alias-state strings,
 /// `ObjectInfo` / `BackendItemInfo` `etag` / `version` / `modified_by`,
 /// `AccessDecision::reason` and the change-event `etag` / `version`; the
 /// connection-id wrapper has [`optional_connection_id_unset_as_none`].

@@ -51,8 +51,8 @@
 //!
 //! The `ovstorage-layer` crate carries a richer redactor of the same name. The
 //! `nucleus-*` crates are omni1 protocol bindings that depend on no ovstorage
-//! crate, so this one stands alone deliberately. Its parameter-name list is a
-//! superset of that redactor's list, and both redact userinfo.
+//! crate, so this one stands alone deliberately. Its parameter-name list
+//! matches that redactor's list, and both redact userinfo.
 
 use tokio_tungstenite::tungstenite::Message;
 

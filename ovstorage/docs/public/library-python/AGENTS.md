@@ -18,11 +18,18 @@ Persona: a Python developer importing the `ovstorage` wheel.
 
 - `ovstorage.Stack` is the composer. It accepts declarative layer
   declarations, `ConnectionRequest`s, and an optional `PluginRegistry`, then
-  builds one immutable runtime stack. `Stack.from_config(...)` loads an opaque,
-  terminal config graph; only `.with_registry(...)` may compose with it, not
-  `.layer()`, `.backend()`, `.wrapper()`, `.router()`, or `.connection()`.
-  There is no runtime connection or alias management on the Python surface:
-  connections are declared before the build.
+  builds a runtime stack with a fixed layer graph. `Stack.from_config(...)`
+  loads an opaque, terminal config graph; only `.with_registry(...)` may
+  compose with it, not `.layer()`, `.backend()`, `.wrapper()`, `.router()`, or
+  `.connection()`.
+  Connections can be declared before the build or managed at runtime through
+  `add_connection`, `replace_connection`, `remove_connection`,
+  `update_connection_attributes`, and `update_connection_credentials`, subject
+  to the owning native layer's support. Alias rules use add/remove targeting
+  the alias layer's instance name. Add with `ConnectionRequest("alias")`,
+  string-valued config entries `from` and `to`, optional `id`, and no other
+  config keys. Leave `persist` set to `False` (the default). Changing a rule
+  requires remove-then-add.
 - `ovstorage.LayerBase` is the shared root for direct native-Python wrapper
   classes. The layer modules are `ovstorage.file`, `ovstorage.plugin`,
   `ovstorage.router`, `ovstorage.byte_cache`, `ovstorage.metadata_cache`,
@@ -46,17 +53,20 @@ Persona: a Python developer importing the `ovstorage` wheel.
   `init_auth_substrate(auth_dir=...)` call pins the auth directory; a later
   explicit init with a different directory raises `Unsupported`.
 - The operational surface covers the object/query/mutation set:
-  `stat`, `read`, `read_bytes`, `write`, `write_stream`, `delete`, `copy`,
-  `rename`, `update_metadata`, `check_access`, `materialize`, `list`,
-  `list_versions`, `get_latest_version`, directory operations, `probe`, and
-  `watch_directory`. Built Stack reads return `(bytes, Info)`; use
-  `max_bytes` or `materialize` for bounded memory use.
+  `stat`, `read`, `read_bytes`, `read_stream`, `write`, `write_stream`,
+  `delete`, `copy`, `rename`, `update_metadata`, `check_access`, `materialize`,
+  `list`, `list_versions`, `get_latest_version`, directory operations, `probe`,
+  and `watch_directory`. Built Stack `read` and `read_bytes` return
+  `(bytes, Info)`; use `max_bytes` to bound collection, `read_stream` for
+  chunked reads, or `materialize` for a local file.
 - The built Stack additionally exposes the one-shot
   `list_connections()` and `list_address_roots()` snapshots plus
   `set_credential(...)`. `watch_directory(...)` is a closable multi-event
   stream, `write_stream(...)` consumes bytes-like or async-iterator input, and
   declaration-form Python `read` overrides may produce async byte iterators.
-  The built Stack buffers those read streams and exposes native interactive
+  The built Stack's `read` and `read_bytes` buffer those read streams;
+  `read_stream` returns `(AsyncReadStream, Info)` for chunked consumption with
+  `async for`. The built Stack exposes native interactive
   authentication through `authenticate_connection(...)`. Python-authored auth
   streams and connection and address-root update streams are unsupported.
 - A Python-implemented layer cannot emit auth events: `PyLayerAdapter`

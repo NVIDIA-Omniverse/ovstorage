@@ -3,12 +3,17 @@
 
 //! Metric names and low-cardinality label mapping for the `hub_cache`
 //! layer's observability: request classification (hit, miss, bypass),
-//! lookup latency, and fill outcomes (committed, aborted, skipped).
+//! lookup latency, fill outcomes (committed, aborted, skipped), and held
+//! delegates' leases lost to a hub reconnect.
 //!
 //! Mirrors the shape `ovstorage-retry` uses: this crate declares private
 //! `const` metric names and emits through the `metrics` crate directly; the
 //! `ovstorage` crate re-declares the same names as `pub const` and
 //! registers their descriptions in `ovstorage::metrics::describe_metrics`.
+//! The lookup histogram is also described here, in seconds, before its
+//! first observation: behind the plugin boundary that description is what
+//! tells the host its unit and bucket schema, since the host-side
+//! `describe_metrics` runs in a different binary.
 //! The label-building logic lives here rather than inline at every call
 //! site because `read.rs` and `materialize.rs` each have many terminal
 //! points that need to agree on the same low-cardinality vocabulary.
@@ -16,11 +21,29 @@
 //! No label ever carries a URL, key, etag, endpoint, or partition — every
 //! label value comes from a fixed, small set defined by the enums below.
 
+use std::sync::Once;
 use std::time::Instant;
 
 const HUB_CACHE_REQUESTS_TOTAL: &str = "ovstorage_hub_cache_requests_total";
 const HUB_CACHE_LOOKUP_DURATION_SECONDS: &str = "ovstorage_hub_cache_lookup_duration_seconds";
 const HUB_CACHE_FILLS_TOTAL: &str = "ovstorage_hub_cache_fills_total";
+const HUB_CACHE_LEASE_LOST_TOTAL: &str = "ovstorage_hub_cache_lease_lost_total";
+
+/// Describes the lookup histogram to whichever recorder is installed when
+/// the first lookup is classified. A loaded plugin's recorder registers
+/// the instrument with the host on that first use, so the unit has to be
+/// known by then.
+fn describe_lookup_histogram() {
+    static DESCRIBED: Once = Once::new();
+    DESCRIBED.call_once(|| {
+        metrics::describe_histogram!(
+            HUB_CACHE_LOOKUP_DURATION_SECONDS,
+            metrics::Unit::Seconds,
+            "Wall-clock latency of a hub_cache lookup from entry to its hit/miss/bypass \
+             classification, by op."
+        );
+    });
+}
 
 /// Which [`ovstorage_plugin::Layer`] slot a lookup or fill belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +82,15 @@ pub(crate) enum Outcome {
 pub(crate) enum MissReason {
     NotCached,
     PendingWrite,
-    /// The extension trap (the hub named a path it never wrote), a length
-    /// that contradicts the object's declared size, or bytes that do not
-    /// carry the digest the entry's key names.
+    /// An entry that cannot be served and stays in the hub: the extension
+    /// trap (the hub named a path it never wrote), a non-file entry, a
+    /// removal the hub refused, or a digest-proven entry this object's
+    /// declared size contradicts. No fill follows.
     EntryUnusable,
+    /// An invalid entry (a regular file whose length contradicts the
+    /// declared size, or whose bytes do not carry the digest its key names)
+    /// whose removal the hub acknowledged. One ordinary fill follows.
+    EntryRepaired,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +113,7 @@ impl Outcome {
                     MissReason::NotCached => "not_cached",
                     MissReason::PendingWrite => "pending_write",
                     MissReason::EntryUnusable => "entry_unusable",
+                    MissReason::EntryRepaired => "entry_repaired",
                 },
             ),
             Outcome::Bypass(reason) => (
@@ -107,6 +136,7 @@ impl Outcome {
 /// always the moment the classification was reached, before any fill is
 /// attempted.
 pub(crate) fn observe(op: Op, outcome: Outcome, start: Instant) {
+    describe_lookup_histogram();
     metrics::histogram!(HUB_CACHE_LOOKUP_DURATION_SECONDS, "op" => op.as_str())
         .record(start.elapsed().as_secs_f64());
     let (outcome_label, reason_label) = outcome.labels();
@@ -263,4 +293,11 @@ impl Drop for Armed {
             record_fill(self.op, FillOutcome::Aborted(AbortReason::CallerDropped));
         }
     }
+}
+
+/// Records a held delegate's lease that a hub reconnect dropped and that
+/// could not be re-acquired (see `crate::lease`). Unlabelled: the event is
+/// rare, and what made it fail is in the `warn` line logged with it.
+pub(crate) fn record_lease_lost() {
+    metrics::counter!(HUB_CACHE_LEASE_LOST_TOTAL).increment(1);
 }

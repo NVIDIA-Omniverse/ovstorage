@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Clippy selects the nearest config instead of merging parent files. Keep the
+# workspace rules below alongside the plugin-only cache rules.
+
+# A socket accepted from a non-blocking std listener inherits O_NONBLOCK on
+# macOS and Windows but not on Linux, so a fixture that reads it with blocking
+# calls passes on Linux and drops requests elsewhere. Test fixtures poll for
+# connections through ovstorage_plugin_test::PollingListener, which returns
+# blocking streams; a listener handed to tokio's `from_std` (which requires
+# non-blocking mode and owns every accepted socket), or one set back to
+# blocking, carries an `#[expect]` naming why. `into_std` on a tokio listener
+# yields a non-blocking std listener without calling `set_nonblocking`, so it
+# is disallowed for the same reason. `allow-invalid` keeps the entries quiet
+# on targets or crates where the path does not exist (Unix sockets on
+# Windows, crates without tokio).
+#
+# ovstorage-plugin-nucleus opens Nucleus websockets and LFT clients only through
+# its `net` module, which makes the crate's unit-test build refuse any dial that
+# leaves the machine. The transport and client crates' own tests, which dial
+# loopback fixtures or (ignored) live servers, `#[expect]` these entries.
+# Nucleus websocket dials go through nucleus_transport::dial::websocket so
+# TCP_NODELAY takes effect before the TLS and websocket handshakes.
+disallowed-methods = [
+    { path = "ovstorage_cache::ByteCache::put", reason = "route whole-object cache work through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::put_validated", reason = "route whole-object cache work through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::put_and_lease", reason = "route whole-object cache work through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::put_path_and_lease", reason = "route whole-object cache work through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::put_path_and_lease_sized", reason = "route whole-object cache work through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::put_path_and_lease_validated", reason = "route whole-object cache work through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::compare_and_put", reason = "route availability swaps through byte_cache::blocking" },
+    { path = "ovstorage_cache::ByteCache::clear_marker_if_current", reason = "route availability marker locks through byte_cache::blocking" },
+    { path = "ovstorage_cache::StreamingPut::commit", reason = "route cache commits through byte_cache::blocking" },
+    { path = "ovstorage_cache::StreamingPut::commit_to", reason = "route cache commits through byte_cache::blocking" },
+    { path = "ovstorage_cache::StreamingPut::write_chunk", reason = "route whole-body writes through byte_cache::blocking; expect only chunk-at-a-time streaming calls" },
+    { path = "std::net::TcpListener::set_nonblocking", reason = "accepted sockets inherit non-blocking mode on macOS and Windows only; poll with ovstorage_plugin_test::PollingListener, or #[expect] this where tokio's from_std takes the listener" },
+    { path = "std::os::unix::net::UnixListener::set_nonblocking", reason = "accepted sockets inherit non-blocking mode on macOS only; #[expect] this where tokio's from_std takes the listener", allow-invalid = true },
+    { path = "tokio::net::TcpListener::into_std", reason = "the std listener it returns is non-blocking, so its accepted sockets inherit that mode on macOS and Windows only; poll with ovstorage_plugin_test::PollingListener::from_listener, or #[expect] this where the listener is set blocking", allow-invalid = true },
+    { path = "nucleus_transport::SowsTransport::connect", reason = "dial through ovstorage-plugin-nucleus's net::connect_sows, which keeps unit tests hermetic", allow-invalid = true },
+    { path = "nucleus_transport::ConnLibTransport::connect", reason = "dial through ovstorage-plugin-nucleus's net::connect_connlib, which keeps unit tests hermetic", allow-invalid = true },
+    { path = "nucleus_client::LftClient::new", reason = "build through ovstorage-plugin-nucleus's net::lft_client, which keeps unit tests hermetic", allow-invalid = true },
+    { path = "nucleus_client::LftClient::with_client", reason = "build through ovstorage-plugin-nucleus's net::lft_client, which keeps unit tests hermetic", allow-invalid = true },
+    { path = "tokio_tungstenite::connect_async", reason = "dial through nucleus_transport::dial::websocket, which disables Nagle's algorithm before the handshakes", allow-invalid = true },
+    { path = "tokio_tungstenite::connect_async_with_config", reason = "dial through nucleus_transport::dial::websocket, which disables Nagle's algorithm before the handshakes", allow-invalid = true },
+    { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "dial through nucleus_transport::dial::websocket, which disables Nagle's algorithm before the handshakes", allow-invalid = true },
+]

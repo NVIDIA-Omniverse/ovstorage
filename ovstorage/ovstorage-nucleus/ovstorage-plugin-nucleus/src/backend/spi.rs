@@ -9,12 +9,14 @@ use std::time::{Duration, SystemTime};
 
 use nucleus_client::LftClient;
 use nucleus_client::types::{PathAtBranch, PathAtVersion, PathsToCopy, PathsToRename, StatusType};
+use ovstorage_plugin::instance_metadata::refuse_instance_metadata;
 use ovstorage_plugin::{
     AccessDecision, AccessOps, BodyStream, CancellationToken, Capabilities, ChangeKindSet,
     CopyOptions, CreateDirectoryOptions, DeleteDirectoryOptions, DeleteOptions,
-    EffectivePermissions, Error, ErrorCode, IfDestExists, ListOptions, ListVersionsOptions,
-    ObjectInfo, ObjectKind, ReadOptions, RenameOptions, ResolvedTarget, Result, StatOptions,
-    UpdateMetadataOptions, Url, VersionListOrder, WatchDirectoryOptions, WriteOptions, WriteResult,
+    EffectivePermissions, Error, ErrorCode, IfDestExists, InfoFields, ListOptions,
+    ListVersionsOptions, ObjectInfo, ObjectKind, ReadOptions, RedactedUrl, RenameOptions,
+    ResolvedTarget, Result, StatOptions, SystemMetadata, UpdateMetadataOptions, Url,
+    VersionListOrder, WatchDirectoryOptions, WriteOptions, WriteResult,
 };
 use ovstorage_plugin::{
     BackendChangeStream, BackendItemInfo, HttpRequest, ReadRedirect, ReadResult,
@@ -25,23 +27,22 @@ use ovstorage_plugin::{
 
 use tracing::Instrument;
 
-use crate::address::{NucleusTarget, parse_nucleus_address, path_is_under_prefix};
-use crate::convert::require_etag_only_if_match;
-use crate::ops::{NucleusOps, acl_to_effective_permissions, status_to_result};
-use crate::trace::RedactedUrl;
-
 use super::ancestors::Ensured;
 use super::convert::{
-    create_asset_to_object_info, list_entry_to_item, path_at_version, poisoned_state,
+    create_asset_to_object_info, list_entry_to_item, omni1_etag, path_at_version, poisoned_state,
     read_result_to_object_info, stat2_to_object_info, update_asset_to_object_info,
 };
 use super::session::NucleusShared;
 use super::watch::WatchIter;
+use crate::address::{
+    NucleusTarget, checkpoint_selector, parse_nucleus_address, path_is_under_prefix,
+};
+use crate::convert::{check_read_pin, require_etag_only_if_match};
+use crate::ops::{NucleusOps, acl_to_effective_permissions, status_to_result};
 
 pub struct NucleusBackend {
     server: String,
     prefix: String,
-    #[allow(dead_code)]
     root: Url,
     shared: Arc<NucleusShared>,
 }
@@ -77,6 +78,51 @@ fn batch_status(status: StatusType, responses: &[StatusType], op: &str) -> Resul
     Ok(())
 }
 
+/// Map the status of the first frame of a `read_asset_version` answer.
+///
+/// A successful answer is one `OK` content frame per history entry, starting
+/// at the asset's last full update, closed by a `Latest` frame that carries no
+/// etag and no content. A failed answer is a single error frame. An answer
+/// that opens with `Latest` therefore holds no content frame: it describes no
+/// bytes and is never an empty asset, which arrives as an `OK` frame without
+/// content. The server answers this way when every attempt to reserve the
+/// asset's content fails, through contention between concurrent readers of
+/// that content or a damaged reference count, and when the asset's record
+/// holds no history entry from its last full update onward. Contention passes,
+/// so the answer is a retryable `Transient` failure; a damaged record fails
+/// the same way once the caller's retries are spent.
+fn read_answer_status(status: StatusType) -> Result<()> {
+    match status {
+        StatusType::Latest => Err(Error::new(
+            ErrorCode::Transient,
+            "nucleus read_asset_version: the server answered without a content frame",
+        )),
+        status => status_to_result(status, "read_asset_version"),
+    }
+}
+
+fn read_redirect_credential(
+    lft: &LftClient,
+    redirect_url: &str,
+) -> Result<(Vec<(String, String)>, RedirectCredential)> {
+    if lft.is_same_http_origin(redirect_url)
+        && let Ok(url) = Url::parse(redirect_url)
+    {
+        if url.scheme() == "http" && !lft.cleartext_session() {
+            let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "refusing to send TLS session credentials over http to {host}. \
+                     Please serve LFT over https."
+                ),
+            ));
+        }
+        return Ok((lft.auth_headers(), RedirectCredential::Connection));
+    }
+    Ok((lft.user_agent_headers(), RedirectCredential::Unspecified))
+}
+
 impl NucleusBackend {
     pub(crate) fn from_shared(shared: Arc<NucleusShared>) -> Self {
         Self {
@@ -84,6 +130,14 @@ impl NucleusBackend {
             prefix: shared.config.prefix.clone(),
             root: shared.config.root.clone(),
             shared,
+        }
+    }
+
+    fn apply_route_permissions(&self, info: &mut ObjectInfo) {
+        if self.shared.config.signed_in_fallback
+            && let Some(permissions) = &mut info.effective_permissions
+        {
+            *permissions &= EffectivePermissions::READ;
         }
     }
 
@@ -479,9 +533,9 @@ impl NucleusBackend {
         let parsed = self.target(&target)?;
         let address = target.resolved_address.clone();
         let span = tracing::info_span!("nucleus.stat", op = "stat", plugin = "nucleus", "object.address" = %RedactedUrl(&address));
-        // Nucleus stat2 only matches one path shape: files have no trailing
-        // slash, folders require one. The host SPI doesn't tell us which it
-        // is, so when the address is unannotated we probe both in parallel.
+        // Without a trailing slash, probe the file spelling first. A file takes
+        // one stat2 RPC. A folder or missing path takes two sequential RPCs
+        // because any file probe failure triggers the trailing-slash probe.
         let needs_dual_probe = !parsed.path.ends_with('/');
         race_cancel(cancel.as_ref(), {
             let parsed = parsed.clone();
@@ -493,31 +547,25 @@ impl NucleusBackend {
                     status_to_result(result.status, "stat2")?;
                     stat2_to_object_info(address.clone(), result)
                 } else {
-                    let file_target = parsed.clone();
-                    let mut folder_target = parsed.clone();
-                    folder_target.path = format!("{}/", folder_target.path);
-
-                    let file_fut = async {
-                        let r = ops.stat2(path_at_version(&file_target)).await?;
-                        status_to_result(r.status, "stat2")?;
-                        Ok::<_, Error>(r)
+                    let probe = async |path| {
+                        let result = ops.stat2(path).await?;
+                        status_to_result(result.status, "stat2")?;
+                        Ok::<_, Error>(result)
                     };
-                    let folder_fut = async {
-                        let r = ops.stat2(path_at_version(&folder_target)).await?;
-                        status_to_result(r.status, "stat2")?;
-                        Ok::<_, Error>(r)
-                    };
-                    let (file_res, folder_res) = tokio::join!(file_fut, folder_fut);
-
-                    match (file_res, folder_res) {
-                        (Ok(file_result), _) => stat2_to_object_info(address.clone(), file_result),
-                        (Err(_), Ok(folder_result)) => {
+                    match probe(path_at_version(&parsed)).await {
+                        Ok(file_result) => stat2_to_object_info(address.clone(), file_result),
+                        Err(file_err) => {
+                            let mut folder_target = parsed.clone();
+                            folder_target.path.push('/');
+                            let Ok(folder_result) = probe(path_at_version(&folder_target)).await
+                            else {
+                                return Err(file_err);
+                            };
                             let mut folder_address = address.clone();
                             let new_path = format!("{}/", folder_address.path());
                             folder_address.set_path(&new_path);
                             stat2_to_object_info(folder_address, folder_result)
                         }
-                        (Err(file_err), Err(_)) => return Err(file_err),
                     }
                 };
                 if info.kind == ObjectKind::File {
@@ -535,6 +583,7 @@ impl NucleusBackend {
                         None => {}
                     }
                 }
+                self.apply_route_permissions(&mut info);
                 Ok(info)
             }
         })
@@ -575,38 +624,27 @@ impl NucleusBackend {
         let parsed = self.target(&target)?;
         let address = target.resolved_address.clone();
         let span = tracing::info_span!("nucleus.read", op = "read", plugin = "nucleus", "object.address" = %RedactedUrl(&address));
-        let etag = opts.if_match;
+        let pin = opts.if_match;
         race_cancel(
             cancel.as_ref(),
             {
                 let parsed = parsed.clone();
                 let address = address.clone();
-                let etag = etag.clone();
                 async move {
                     let ops = self.ops()?;
-                    let result = ops
-                        .read_asset_version(path_at_version(&parsed), etag.clone())
-                        .await?;
-                    // SPI: read with if_match returns ObjectModified on mismatch
-                    // (PreconditionFailed is reserved for write/update_metadata).
-                    match status_to_result(result.status, "read_asset_version") {
-                        Ok(()) => {}
-                        Err(err)
-                            if etag.is_some() && err.code() == ErrorCode::PreconditionFailed =>
-                        {
-                            return Err(Error::new(
-                                ErrorCode::ObjectModified,
-                                err.message().to_string(),
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    }
+                    let result = ops.read_asset_version(path_at_version(&parsed)).await?;
+                    read_answer_status(result.status)?;
+                    // The pin is checked against the frame whose bytes this
+                    // read returns, inline or behind the LFT redirect, before
+                    // either is handed out.
+                    let (etag, etag_strength) = omni1_etag(result.etag.clone());
+                    check_read_pin(pin.as_deref(), etag.as_deref())?;
                     // Nucleus signals an LFT download by setting uri_redirection;
                     // observed live, it ALSO returns `content: Some([])` (empty
                     // placeholder) alongside, so we cannot gate on `content.is_none()`.
                     // The redirect URL takes precedence whenever it's set.
                     if let Some(redirect_url) = result.uri_redirection.as_deref() {
-                        tracing::debug!(redirect.kind = "lft_download", redirect.target = %redirect_url, "nucleus read: LFT redirect");
+                        tracing::debug!(redirect.kind = "lft_download", "nucleus read: LFT redirect");
                         let lft = self.lft()?.ok_or_else(|| {
                             Error::new(
                                 ErrorCode::Unsupported,
@@ -614,14 +652,47 @@ impl NucleusBackend {
                                  plugin has no LftClient (set use_lft=true and authenticate)",
                             )
                         })?;
+                        if self.shared.config.signed_in_fallback {
+                            let allowed_destination = if let Ok(url) = Url::parse(redirect_url) {
+                                refuse_instance_metadata(&url)?;
+                                // Compare the percent-encoded omniverse host in HTTP's IDNA form.
+                                let addressed_host = self.root.host_str()
+                                    .and_then(|host| url::Host::parse(host).ok());
+                                addressed_host.zip(url.host())
+                                    .is_some_and(|(addressed, destination)| addressed == destination)
+                                    && (url.scheme() == "https"
+                                        || (url.scheme() == "http"
+                                            && nucleus_discovery::is_local_cleartext(&self.server)))
+                            } else {
+                                false
+                            };
+                            if !allowed_destination || !lft.is_same_http_origin(redirect_url) {
+                                return Err(Error::new(
+                                    ErrorCode::PermissionDenied,
+                                    "a signed-in Nucleus fallback read requires a redirect to the \
+                                     session's LFT origin on the addressed Nucleus host over HTTPS, \
+                                     or HTTP when that host is local",
+                                ));
+                            }
+                        }
+                        let (headers, credential) = read_redirect_credential(&lft, redirect_url)?;
                         let expires = SystemTime::now() + Duration::from_secs(300);
                         return Ok(ReadResult::Redirect(ReadRedirect {
                             request: HttpRequest {
                                 method: "GET".into(),
                                 url: redirect_url.to_string(),
-                                headers: lft.auth_headers(),
+                                headers,
                             },
-                            response_parsing: ResponseParsing::default(),
+                            // The follower checks the pin against the declared strong omni1
+                            // etag and uses it to guard resume and parallel ranged parts.
+                            // LFT sends neither ETag nor Last-Modified, so without an
+                            // omni1 etag the read stays on one stream and cannot resume.
+                            response_parsing: ResponseParsing {
+                                etag_header: etag.as_ref().map(|_| "etag".into()),
+                                declared_etag: etag,
+                                etag_strength,
+                                ..ResponseParsing::default()
+                            },
                             expires_at: expires,
                             scope: RedirectScope {
                                 physical_url_prefix: redirect_url.to_string(),
@@ -630,16 +701,31 @@ impl NucleusBackend {
                                     ..AccessOps::default()
                                 },
                                 expires_at: expires,
-                                // `lft.auth_headers()` are the connection's own
-                                // credentials, bound to nothing about this
-                                // object.
-                                credential: RedirectCredential::Connection,
+                                // LFT uses the connection's credentials. A mounted
+                                // URL may carry a signature of unknown scope.
+                                credential,
                             },
                             audit_id: format!("nucleus-lft-read:{}", parsed.path),
                             policy_epoch: 0,
                         }));
                     }
                     let bytes = result.content.clone().unwrap_or_default();
+                    // Compare lengths, not blob presence: ConnLib yields None without
+                    // a NUL separator, and SOWS never yields Some([]). The redirect
+                    // branch above intentionally bypasses this inline size guard.
+                    // Without a declared size, metadata uses the received length;
+                    // there is no expected inline length to validate against.
+                    if let Some(declared) = result.size
+                        && declared != bytes.len() as u64
+                    {
+                        return Err(Error::new(
+                            ErrorCode::ContentMismatch,
+                            format!(
+                                "nucleus read_asset_version: server declared size {declared} but returned {} inline bytes",
+                                bytes.len()
+                            ),
+                        ));
+                    }
                     let info = read_result_to_object_info(address, &result, &bytes);
                     Ok(ReadResult::Bytes { bytes, info })
                 }
@@ -930,12 +1016,6 @@ impl NucleusBackend {
         opts: ListOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<Vec<ObjectInfo>> {
-        if opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Nucleus list: page_token is not supported (omni1 list2 has no cursor)",
-            ));
-        }
         if opts.recursive {
             // omni1 list2 returns one level per call; the SPI rule forbids
             // silently amplifying a single call into N internal calls.
@@ -948,7 +1028,6 @@ impl NucleusBackend {
         let span = tracing::info_span!("nucleus.list", op = "list", plugin = "nucleus", "object.address" = %RedactedUrl(&prefix.resolved_address));
         let prefix_address = prefix.resolved_address.clone();
         let recursive = opts.recursive;
-        let max_results = opts.max_results.map(|n| n as usize);
         let versioned_address = opts.versioned_address;
         race_cancel(cancel.as_ref(), {
             let parsed = parsed.clone();
@@ -962,7 +1041,7 @@ impl NucleusBackend {
                 // Per-frame status was already validated by `ops.list2`; re-checking
                 // here would reject `PartiallyCompleted` frames that the streaming
                 // loop deliberately accepts.
-                'outer: for response in responses {
+                for response in responses {
                     for entry in response.entries.into_iter().flatten() {
                         let Some(mut item) =
                             list_entry_to_item(&prefix_address, &path, entry, recursive)?
@@ -981,12 +1060,8 @@ impl NucleusBackend {
                                 .await?;
                             }
                         }
+                        self.apply_route_permissions(&mut item);
                         items.push(item);
-                        if let Some(cap) = max_results
-                            && items.len() >= cap
-                        {
-                            break 'outer;
-                        }
                     }
                 }
                 Ok(items)
@@ -1002,26 +1077,8 @@ impl NucleusBackend {
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<Vec<ObjectInfo>> {
-        // omni1 `get_checkpoints` returns the full checkpoint list in a
-        // single response with no `max_results` / `page_token` parameters.
-        // Silently dropping a caller-supplied page_token would loop them
-        // indefinitely; silently truncating to max_results would lose
-        // versions without telling the host. Refuse both rather than
-        // ignore them; the SPI's capability-honesty rule (a backend that
-        // can't honor a caller-supplied option must surface `Unsupported`
-        // rather than silently ignore it) applies.
-        if opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Nucleus list_versions: page_token is not supported (omni1 get_checkpoints has no cursor)",
-            ));
-        }
-        if opts.max_results.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Nucleus list_versions: max_results is not supported (omni1 get_checkpoints returns the full list in one call)",
-            ));
-        }
+        // omni1 `get_checkpoints` answers the whole history in one call.
+        let ListVersionsOptions {} = opts;
         let parsed = self.target(&target)?;
         let span = tracing::info_span!("nucleus.list_versions", op = "list_versions", plugin = "nucleus", "object.address" = %RedactedUrl(&target.resolved_address));
         let base_address = target.resolved_address.clone();
@@ -1041,6 +1098,10 @@ impl NucleusBackend {
                     let Some(id) = checkpoint.checkpoint_id else {
                         continue;
                     };
+                    let mut system_metadata = SystemMetadata::new();
+                    if let Some(message) = checkpoint.message {
+                        system_metadata.insert(CHECKPOINT_MESSAGE_KEY.into(), message);
+                    }
                     let address = checkpoint_address(&base_address, &parsed, id);
                     let info = ObjectInfo {
                         etag_strength: Default::default(),
@@ -1052,7 +1113,7 @@ impl NucleusBackend {
                         mtime: None,
                         checksums: Default::default(),
                         effective_permissions: None,
-                        system_metadata: None,
+                        system_metadata: (!system_metadata.is_empty()).then_some(system_metadata),
                         user_metadata: None,
                         modified_by: None,
                         versioned_address: Some(address),
@@ -1086,9 +1147,9 @@ impl NucleusBackend {
                 let address = address.clone();
                 async move {
                     let ops = self.ops()?;
-                    let checkpoint = match parsed.checkpoint {
-                        Some(checkpoint) => checkpoint,
-                        None => latest_checkpoint_id(&*ops, &parsed).await?.ok_or_else(|| {
+                    let (checkpoint, message) = match parsed.checkpoint {
+                        Some(checkpoint) => (checkpoint, None),
+                        None => latest_checkpoint(&*ops, &parsed).await?.ok_or_else(|| {
                             Error::new(
                                 ErrorCode::Unsupported,
                                 "Nucleus path has no checkpoints; create one before requesting the latest version",
@@ -1097,7 +1158,20 @@ impl NucleusBackend {
                     };
                     // A version's own address is already its pin.
                     let version_address = checkpoint_address(&address, &parsed, checkpoint);
-                    checkpoint_pinned_info(&*ops, &version_address, &parsed, checkpoint).await
+                    let mut info =
+                        checkpoint_pinned_info(&*ops, &version_address, &parsed, checkpoint)
+                            .await?;
+                    let message = match parsed.checkpoint {
+                        Some(_) => pinned_checkpoint_message(&*ops, &parsed, checkpoint).await,
+                        None => message,
+                    };
+                    if let Some(message) = message {
+                        info.system_metadata
+                            .get_or_insert_with(SystemMetadata::new)
+                            .insert(CHECKPOINT_MESSAGE_KEY.into(), message);
+                    }
+                    self.apply_route_permissions(&mut info);
+                    Ok(info)
                 }
             },
         )
@@ -1113,9 +1187,6 @@ impl NucleusBackend {
     ) -> Result<BackendChangeStream> {
         let parsed = self.target(&prefix)?;
         let span = tracing::info_span!("nucleus.watch_directory", op = "watch_directory", plugin = "nucleus", "object.address" = %RedactedUrl(&prefix.resolved_address));
-        if opts.since.is_some() {
-            return Ok(Box::new(WatchIter::lapsed_only()));
-        }
         let watched_prefix = directory_path(&parsed.path);
         let handle = race_cancel(cancel.as_ref(), {
             let parsed = parsed.clone();
@@ -1136,6 +1207,7 @@ impl NucleusBackend {
             watched_prefix,
             opts.recursive,
             opts.include_metadata_changes,
+            cancel,
         )))
     }
 
@@ -1474,9 +1546,12 @@ impl NucleusBackend {
     }
 }
 
-/// The newest checkpoint id on `target`'s path and branch, or `None` when the
-/// path has none. One `get_checkpoints` round-trip.
-async fn latest_checkpoint_id(ops: &dyn NucleusOps, target: &NucleusTarget) -> Result<Option<u64>> {
+/// Every checkpoint on `target`'s path and branch that carries an id, as
+/// `(id, message)` in the server's order. One `get_checkpoints` round-trip.
+async fn checkpoints(
+    ops: &dyn NucleusOps,
+    target: &NucleusTarget,
+) -> Result<Vec<(u64, Option<String>)>> {
     let response = ops
         .get_checkpoints(PathAtBranch {
             path: target.path.clone(),
@@ -1484,13 +1559,55 @@ async fn latest_checkpoint_id(ops: &dyn NucleusOps, target: &NucleusTarget) -> R
         })
         .await?;
     status_to_result(response.status, "get_checkpoints")?;
-    // omni1 doesn't document checkpoint ordering; checkpoint_id is monotonic,
-    // so max() is the head regardless of how the server sorts the list.
     Ok(response
         .checkpoints
         .into_iter()
-        .filter_map(|checkpoint| checkpoint.checkpoint_id)
-        .max())
+        .filter_map(|checkpoint| Some((checkpoint.checkpoint_id?, checkpoint.message)))
+        .collect())
+}
+
+/// The newest checkpoint on `target`'s path and branch with its message, or
+/// `None` when the path has none. One `get_checkpoints` round-trip.
+async fn latest_checkpoint(
+    ops: &dyn NucleusOps,
+    target: &NucleusTarget,
+) -> Result<Option<(u64, Option<String>)>> {
+    // omni1 doesn't document checkpoint ordering; checkpoint_id is monotonic,
+    // so the max is the head regardless of how the server sorts the list.
+    Ok(checkpoints(ops, target)
+        .await?
+        .into_iter()
+        .max_by_key(|(id, _)| *id))
+}
+
+/// `checkpoint`'s message on `target`'s path and branch, or `None` when it has
+/// none, is not listed, or the lookup fails. One `get_checkpoints` round-trip.
+async fn pinned_checkpoint_message(
+    ops: &dyn NucleusOps,
+    target: &NucleusTarget,
+    checkpoint: u64,
+) -> Option<String> {
+    match checkpoints(ops, target).await {
+        Ok(checkpoints) => checkpoints
+            .into_iter()
+            .find(|(id, _)| *id == checkpoint)
+            .and_then(|(_, message)| message),
+        // The message is optional metadata; the pinned stat2 already answered.
+        Err(error) => {
+            tracing::warn!(
+                checkpoint,
+                %error,
+                "nucleus get_latest_version: checkpoint message lookup failed; returning the version without it"
+            );
+            None
+        }
+    }
+}
+
+/// The newest checkpoint id on `target`'s path and branch, or `None` when the
+/// path has none. One `get_checkpoints` round-trip.
+async fn latest_checkpoint_id(ops: &dyn NucleusOps, target: &NucleusTarget) -> Result<Option<u64>> {
+    Ok(latest_checkpoint(ops, target).await?.map(|(id, _)| id))
 }
 
 /// `address` described by the facts of `target` at `checkpoint`, with the
@@ -1518,11 +1635,11 @@ async fn checkpoint_pinned_info(
 /// `crate::address::parse_nucleus_address`.
 fn checkpoint_address(base: &Url, target: &NucleusTarget, checkpoint: u64) -> Url {
     let mut address = base.clone();
-    address.set_query(None);
     address.set_fragment(None);
-    let selector = match target.branch.as_deref() {
-        Some(branch) => format!("{branch}&{checkpoint}"),
-        None => format!("&{checkpoint}"),
+    // Keep the native branch spelling stable across sibling checkpoint pins.
+    let selector = match base.query().and_then(|q| q.rsplit_once('&')) {
+        Some((branch, _)) => format!("{branch}&{checkpoint}"),
+        None => checkpoint_selector(target.branch.as_deref(), checkpoint),
     };
     address.set_query(Some(&selector));
     address
@@ -1559,13 +1676,24 @@ pub(crate) fn native_capabilities() -> Capabilities {
         supports_write_stream: true,
         supports_write_redirect: true,
         supports_delete: true,
+        supports_if_match_delete: false,
         supports_server_side_copy: true,
         supports_server_side_rename: true,
         supports_atomic_rename: false,
         has_real_directories: true,
         supports_list: true,
-        supports_list_stream: false,
         wants_list_backed_stat: true,
+        // A `list2` entry carries the etag, the size and the modification
+        // time (whole seconds) from the same server record `stat2` reports
+        // them from, and `list_entry_to_item` decodes them as
+        // `stat2_to_object_info` does. Its `transaction_id` is an integer
+        // where `stat2` answers a string, so VERSION is not declared, and
+        // its `acl` and `modified_by` are not declared either: they are not
+        // checked against `stat2` on a live server, and a cached stat that
+        // differs from the backend's is wrong where one that misses only
+        // costs a `stat2`.
+        list_entry_fields: InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG,
+        stat_fields: InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG,
         // omni1 list2 returns a single directory level; recursive walks are host-driven.
         supports_recursive_list: false,
         supports_create_directory: true,
@@ -1582,12 +1710,15 @@ pub(crate) fn native_capabilities() -> Capabilities {
             deleted: true,
             metadata_changed: true,
         },
-        watch_directory_resumable: false,
         watch_directory_max_lag: None,
         // Patched with the server-advertised value once `LftClient` installs.
         redirect_size_threshold: Some(DEFAULT_LFT_THRESHOLD_BYTES),
     }
 }
+
+/// The system-metadata key under which a version item carries its
+/// checkpoint's message verbatim.
+pub(crate) const CHECKPOINT_MESSAGE_KEY: &str = "checkpoint.message";
 
 /// 16 MiB matches the omni1 buffered-PUT upper bound for typical deployments.
 pub(crate) const DEFAULT_LFT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
@@ -1606,4 +1737,223 @@ pub(crate) const MAX_BUFFERED_WRITE_BYTES: u64 = 4 * DEFAULT_LFT_THRESHOLD_BYTES
 /// the chunk). Extracted so the overflow-safe boundary is unit-testable.
 pub(crate) fn would_exceed_cap(current_len: u64, chunk_len: u64, cap: u64) -> bool {
     current_len.saturating_add(chunk_len) > cap
+}
+
+#[cfg(test)]
+mod read_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn tls_session_with_http_lft_scopes_read_credentials_by_origin() {
+        let lft = crate::net::lft_client(
+            "http://lft.invalid:8080".into(),
+            0,
+            "connection-id".into(),
+            Some("signature".into()),
+            Some("connlib-token".into()),
+            Some("access-token".into()),
+            Some("alice".into()),
+            1024,
+        )
+        .unwrap()
+        .with_user_agent("Kit/107.1".into());
+
+        for destination in [
+            "https://cdn.invalid/asset?signature=example",
+            "http://lft.invalid:8081/mount/asset",
+        ] {
+            let (headers, credential) = read_redirect_credential(&lft, destination).unwrap();
+            assert_eq!(headers, [("User-Agent".into(), "Kit/107.1".into())]);
+            assert_eq!(credential, RedirectCredential::Unspecified);
+        }
+
+        let error = read_redirect_credential(&lft, "http://lft.invalid:8080/content/?token=secret")
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        assert!(error.message().contains("lft.invalid:8080"));
+        assert!(error.message().contains("serve LFT over https"));
+        assert!(!error.message().contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod precondition_tests {
+    use super::*;
+    use ovstorage_plugin::{
+        BackendId, ConfigValue, ConnectionRequest, ErrorContext, EtagStrength, SecretBundle,
+    };
+    use serde_json::json;
+
+    use crate::address::NUCLEUS_KIND;
+    use crate::config::NucleusConfig;
+    use crate::ops::RuntimeOps;
+    use crate::test_support::{CannedResponse, MockTransport, MockTransportHandle, RawFrame};
+
+    fn backend_with_mock() -> (NucleusBackend, Arc<MockTransport>) {
+        let request = ConnectionRequest {
+            backend_kind: NUCLEUS_KIND.into(),
+            config: [("server".into(), ConfigValue::String("srv.invalid".into()))].into(),
+            credentials: SecretBundle::default(),
+            persist: false,
+            display_name: None,
+        };
+        let shared = NucleusShared::new(
+            NucleusConfig::from_request(&request).unwrap(),
+            SecretBundle::default(),
+        );
+        let mock = Arc::new(MockTransport::new());
+        *shared.ops.lock().unwrap() = Some(Arc::new(RuntimeOps::new(MockTransportHandle::new(
+            Arc::clone(&mock),
+        ))));
+        (NucleusBackend::from_shared(shared), mock)
+    }
+
+    async fn read(backend: &NucleusBackend, pin: Option<&str>) -> Result<ReadResult> {
+        backend
+            .read(
+                ResolvedTarget {
+                    backend_id: BackendId("test".into()),
+                    resolved_address: Url::parse("omniverse://srv.invalid/asset.usd").unwrap(),
+                },
+                ReadOptions {
+                    if_match: pin.map(str::to_owned),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+    }
+
+    /// The asset's newest history entry as the server sends it: etag `7` and
+    /// five inline bytes.
+    fn current_entry() -> RawFrame {
+        RawFrame::from_json_with_blob(
+            &json!({"status": "OK", "etag": "7", "size": 5}),
+            b"hello".to_vec(),
+        )
+    }
+
+    fn assert_sent_no_cursor(mock: &MockTransport) {
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "read_asset_version");
+        assert_eq!(
+            requests[0].params.get("etag"),
+            None,
+            "a read pin must never travel as the history cursor: {:?}",
+            requests[0].params
+        );
+    }
+
+    /// A read pinned to the asset's current etag returns the whole content.
+    /// The server reads the RPC's etag argument as a history cursor, so a pin
+    /// sent there would skip the current entry and leave an answer with no
+    /// content; the pin is checked on the answer instead.
+    #[tokio::test]
+    async fn a_read_pinned_to_the_current_etag_returns_the_whole_content() {
+        let (backend, mock) = backend_with_mock();
+        mock.enqueue_read_answer(current_entry());
+        let result = read(&backend, Some("7"))
+            .await
+            .expect("the pin names the current etag");
+        let ReadResult::Bytes { bytes, info } = result else {
+            panic!("expected inline bytes, got {result:?}");
+        };
+        assert_eq!(bytes, b"hello");
+        assert_eq!(info.size, Some(5));
+        assert_eq!(info.etag.as_deref(), Some("7"));
+        assert_eq!(info.etag_strength, EtagStrength::Strong);
+        assert_sent_no_cursor(&mock);
+    }
+
+    /// A pin naming another etag is refused before any byte is returned, with
+    /// the etag the server reported in `ErrorContext::Identity`, as every
+    /// backend reports a refused read precondition. An older pin, a pin the
+    /// server would read as a cursor past the asset's history, and an empty
+    /// pin are all refused the same way.
+    #[tokio::test]
+    async fn a_read_pinned_to_another_etag_is_refused_with_the_current_etag() {
+        for stale in ["6", "8", ""] {
+            let (backend, mock) = backend_with_mock();
+            mock.enqueue_read_answer(current_entry());
+            let error = read(&backend, Some(stale))
+                .await
+                .expect_err("a stale pin must refuse the read");
+            assert_eq!(error.code(), ErrorCode::PreconditionFailed, "pin {stale:?}");
+            assert_eq!(
+                error.context(),
+                Some(&ErrorContext::Identity {
+                    new_etag: Some("7".into())
+                }),
+                "pin {stale:?}"
+            );
+            assert_sent_no_cursor(&mock);
+        }
+    }
+
+    /// An entry under a mount carries no etag, so a pin has nothing to be
+    /// compared with. The read is served, pinned or not, with no etag and the
+    /// strength an absent etag has: a pin is enforced only where the answer
+    /// reports an etag.
+    #[tokio::test]
+    async fn a_pinned_read_of_an_entry_without_an_etag_is_served() {
+        let mounted = || {
+            RawFrame::from_json_with_blob(&json!({"status": "OK", "size": 5}), b"hello".to_vec())
+        };
+        for pin in [Some("7"), None] {
+            let (backend, mock) = backend_with_mock();
+            mock.enqueue_read_answer(mounted());
+            let result = read(&backend, pin)
+                .await
+                .expect("an answer without an etag is served");
+            let ReadResult::Bytes { bytes, info } = result else {
+                panic!("expected inline bytes, got {result:?}");
+            };
+            assert_eq!(bytes, b"hello", "pin {pin:?}");
+            assert_eq!(info.etag, None, "pin {pin:?}");
+            assert_eq!(info.etag_strength, EtagStrength::default(), "pin {pin:?}");
+            assert_sent_no_cursor(&mock);
+        }
+    }
+
+    /// The server closes every successful answer with a `Latest` frame that
+    /// carries no etag, size or content, so an answer that opens with it holds
+    /// no content frame. That is a retryable failure, never a successful empty
+    /// read, whether or not the read is pinned.
+    #[tokio::test]
+    async fn an_answer_without_a_content_frame_is_an_error() {
+        for pin in [None, Some("7")] {
+            let (backend, mock) = backend_with_mock();
+            mock.enqueue(CannedResponse {
+                interface: "Connection".into(),
+                method: "read_asset_version".into(),
+                frames: vec![RawFrame::read_latest()],
+            });
+            let error = read(&backend, pin)
+                .await
+                .expect_err("an answer without a content frame must not read as empty");
+            assert_eq!(error.code(), ErrorCode::Transient, "pin {pin:?}");
+            assert!(error.code().retryable());
+        }
+    }
+
+    /// An empty asset is an `OK` frame with its etag and no content: the server
+    /// omits a zero size, and sends no blob. It reads as zero bytes, and a pin
+    /// on its etag is satisfied.
+    #[tokio::test]
+    async fn an_empty_asset_is_a_content_frame_without_content() {
+        for pin in [None, Some("9")] {
+            let (backend, mock) = backend_with_mock();
+            mock.enqueue_read_answer(RawFrame::from_json(&json!({"status": "OK", "etag": "9"})));
+            let result = read(&backend, pin).await.expect("an empty asset reads");
+            let ReadResult::Bytes { bytes, info } = result else {
+                panic!("expected inline bytes, got {result:?}");
+            };
+            assert!(bytes.is_empty());
+            assert_eq!(info.size, Some(0));
+            assert_eq!(info.etag.as_deref(), Some("9"));
+            assert_eq!(info.etag_strength, EtagStrength::Strong);
+            assert_sent_no_cursor(&mock);
+        }
+    }
 }

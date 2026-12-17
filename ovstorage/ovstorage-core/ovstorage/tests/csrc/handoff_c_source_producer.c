@@ -36,10 +36,8 @@
  * other way (consumer-allocated request bytes freed by the pure-C plugin
  * decode path).
  *
- * The temp directory is deliberately left on disk: unlike `handoff_c.c`,
- * which drives every op itself and cleans up in the same process, this
- * fixture only *seeds* the object -- the consumer (a second process, for
- * the pytest leg) drives the ops afterward, so cleanup here would race it.
+ * The directory stays available while the imported handle is live and is
+ * removed when the consumer process exits.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -54,6 +52,7 @@
 #include "../../../../ovstorage-c-source/src/temp_dir.h"
 
 #include <pthread.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +64,46 @@ static const unsigned char OVSX_FIXTURE_PAYLOAD[] =
 static char ovsx_fixture_error_buf[256];
 static char ovsx_fixture_prefix_buf[560];
 static char ovsx_fixture_object_buf[600];
+
+struct ovsx_fixture_root {
+    char path[OVC_TEMP_DIR_PATH_MAX];
+    struct ovsx_fixture_root *next;
+};
+
+static struct ovsx_fixture_root *ovsx_fixture_roots;
+
+static int ovsx_fixture_remove_entry(const char *path, const struct stat *info,
+                                      int kind, struct FTW *walk)
+{
+    (void)info;
+    (void)kind;
+    (void)walk;
+    return remove(path);
+}
+
+static void ovsx_fixture_remove_root(const char *path)
+{
+    (void)nftw(path, ovsx_fixture_remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+static void ovsx_fixture_remove_roots(void)
+{
+    struct ovsx_fixture_root *root = ovsx_fixture_roots;
+    while (root != NULL) {
+        struct ovsx_fixture_root *next = root->next;
+        /*
+         * A zero-length path marks an entry whose directory was already
+         * removed on a failure path; skip it so `nftw` is not sent chasing a
+         * path that no longer exists.
+         */
+        if (root->path[0] != '\0') {
+            ovsx_fixture_remove_root(root->path);
+        }
+        free(root);
+        root = next;
+    }
+    ovsx_fixture_roots = NULL;
+}
 
 struct ovsx_fixture_completion {
     pthread_mutex_t mutex;
@@ -138,6 +177,7 @@ int create_exported_stack(OvStoragePlugin_LayerHandle *out_handle)
     struct ovsx_fixture_completion completion;
     int written;
     int exit_code = -1;
+    struct ovsx_fixture_root *owned_root;
 
     ovsx_fixture_error_buf[0] = '\0';
     if (out_handle == NULL) {
@@ -152,12 +192,19 @@ int create_exported_stack(OvStoragePlugin_LayerHandle *out_handle)
         ovsx_fixture_fail("creating a temporary directory failed");
         return -1;
     }
+    /*
+     * Validate the derived buffers before registering the directory with the
+     * atexit walker: an early return here removes the directory immediately,
+     * and a stale entry pointing at a nonexistent path would send `nftw`
+     * chasing a path that no longer exists.
+     */
     written = snprintf(ovsx_fixture_prefix_buf,
                        sizeof(ovsx_fixture_prefix_buf),
                        "file://%s/",
                        directory);
     if (written < 0 || (size_t)written >= sizeof(ovsx_fixture_prefix_buf)) {
         ovsx_fixture_fail("fixture prefix is too long");
+        ovsx_fixture_remove_root(directory);
         return -1;
     }
     written = snprintf(ovsx_fixture_object_buf,
@@ -166,8 +213,24 @@ int create_exported_stack(OvStoragePlugin_LayerHandle *out_handle)
                        ovsx_fixture_prefix_buf);
     if (written < 0 || (size_t)written >= sizeof(ovsx_fixture_object_buf)) {
         ovsx_fixture_fail("fixture object address is too long");
+        ovsx_fixture_remove_root(directory);
         return -1;
     }
+    owned_root = malloc(sizeof(*owned_root));
+    if (owned_root == NULL) {
+        ovsx_fixture_remove_root(directory);
+        ovsx_fixture_fail("tracking the temporary directory failed");
+        return -1;
+    }
+    if (ovsx_fixture_roots == NULL && atexit(ovsx_fixture_remove_roots) != 0) {
+        free(owned_root);
+        ovsx_fixture_remove_root(directory);
+        ovsx_fixture_fail("registering temporary directory cleanup failed");
+        return -1;
+    }
+    snprintf(owned_root->path, sizeof(owned_root->path), "%s", directory);
+    owned_root->next = ovsx_fixture_roots;
+    ovsx_fixture_roots = owned_root;
 
     ovsx_fixture_completion_init(&completion);
 
@@ -232,6 +295,16 @@ cleanup:
     ovstorage_config_value_destroy(root_value);
     ovstorage_registry_destroy(registry);
     ovstorage_error_clear(&error);
+    if (exit_code != 0) {
+        ovsx_fixture_remove_root(directory);
+        /*
+         * The directory is gone; blank the tracked entry so the atexit walker
+         * does not run `nftw` on a stale path. Blanking (rather than popping)
+         * keeps the linked-list intact without depending on registration
+         * order.
+         */
+        owned_root->path[0] = '\0';
+    }
     return exit_code;
 }
 

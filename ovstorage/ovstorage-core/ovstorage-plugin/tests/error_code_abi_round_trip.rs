@@ -60,6 +60,66 @@ fn known_codes_occupy_distinct_ffi_discriminants() {
 /// so a reordering of the FFI enum is a test failure rather than a silent
 /// reinterpretation by an already-built peer.
 #[test]
+fn read_cap_exceeded_discriminant_is_pinned() {
+    assert_eq!(ffi::ErrorCode::ReadCapExceeded as i32, 41);
+    assert!(
+        ovstorage_plugin::thunks_v2::LAYER_VTABLE.abi_version >= 24,
+        "ReadCapExceeded is not a valid error discriminant for ABI 23 peers",
+    );
+}
+
+/// A full-size vtable from the ABI without `ReadCapExceeded` is rejected
+/// before even its name slot is called. The stable drop slot still consumes
+/// the refused handle, so rejecting the peer does not leak its state.
+#[test]
+fn abi_23_layer_is_rejected_before_calling_producer_slots() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ovstorage_plugin::consume_v2::ForeignVtableLayer;
+    use ovstorage_plugin::thunks_v2;
+
+    #[derive(Default)]
+    struct Probe {
+        calls: AtomicUsize,
+        drops: AtomicUsize,
+    }
+
+    unsafe extern "C" fn name(state: *mut core::ffi::c_void, out: *mut ffi::Str) {
+        let probe = unsafe { &*state.cast::<Arc<Probe>>() };
+        probe.calls.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            out.write(ovstorage_plugin::marshal::primitive::str_to_ffi(
+                "abi-23-producer".to_string(),
+            ));
+        }
+    }
+
+    unsafe extern "C" fn drop_state(state: *mut core::ffi::c_void) {
+        let probe = unsafe { Box::from_raw(state.cast::<Arc<Probe>>()) };
+        probe.drops.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // SAFETY: the vtable contains only scalars and function pointers. The
+    // probe replaces every slot the import can reach with its own callbacks.
+    let mut vtable = unsafe { std::ptr::read(std::ptr::addr_of!(thunks_v2::LAYER_VTABLE)) };
+    vtable.abi_version = 23;
+    vtable.name = name;
+    vtable.drop = drop_state;
+    let probe = Arc::new(Probe::default());
+    let handle = ffi::LayerHandle {
+        state: Box::into_raw(Box::new(Arc::clone(&probe))).cast(),
+        vtable: Box::leak(Box::new(vtable)),
+    };
+    let error = ForeignVtableLayer::from_handle(handle, None)
+        .err()
+        .expect("an ABI 23 layer must not reach the current error decoder");
+    assert_eq!(error.code(), ErrorCode::IncompatibleType);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn partial_completion_discriminants_are_pinned() {
     assert_eq!(ffi::ErrorCode::PartialCompletion as i32, 40);
     assert_eq!(ffi::ErrorContextKindV1::Partial as i32, 2);
@@ -100,10 +160,10 @@ fn an_all_unspecified_partial_context_is_refused() {
     // is what holds `Unspecified` at zero, and it goes red on that move — so
     // the pair covers the property soundly and this test need not.
     let zeroed = ffi::ErrorContextV1::from_partial(ffi::PartialErrorContextV1 {
-        completed: ffi::PartialStageV1::Unspecified,
-        failed: ffi::PartialStageV1::Unspecified,
-        failed_outcome: ffi::StageOutcomeV1::Unspecified,
-        rollback: ffi::RollbackEffectV1::Unspecified,
+        completed: ffi::PartialStageV1::Unspecified.to_raw(),
+        failed: ffi::PartialStageV1::Unspecified.to_raw(),
+        failed_outcome: ffi::StageOutcomeV1::Unspecified.to_raw(),
+        rollback: ffi::RollbackEffectV1::Unspecified.to_raw(),
     });
     // SAFETY: built by this test through the documented constructor.
     assert!(
@@ -115,10 +175,10 @@ fn an_all_unspecified_partial_context_is_refused() {
     // Only `rollback` unset, the rest valid — the narrow case, and the
     // dangerous one.
     let unset_rollback = ffi::ErrorContextV1::from_partial(ffi::PartialErrorContextV1 {
-        completed: ffi::PartialStageV1::ObjectData,
-        failed: ffi::PartialStageV1::SourceRemoval,
-        failed_outcome: ffi::StageOutcomeV1::Unknown,
-        rollback: ffi::RollbackEffectV1::Unspecified,
+        completed: ffi::PartialStageV1::ObjectData.to_raw(),
+        failed: ffi::PartialStageV1::SourceRemoval.to_raw(),
+        failed_outcome: ffi::StageOutcomeV1::Unknown.to_raw(),
+        rollback: ffi::RollbackEffectV1::Unspecified.to_raw(),
     });
     // SAFETY: as above.
     assert!(unsafe { context_from_ffi(unset_rollback) }.is_err());
@@ -126,10 +186,10 @@ fn an_all_unspecified_partial_context_is_refused() {
     // Control: the same shape with `rollback` set does decode, so the
     // assertions above are about the unset field and not about the shape.
     let complete = ffi::ErrorContextV1::from_partial(ffi::PartialErrorContextV1 {
-        completed: ffi::PartialStageV1::ObjectData,
-        failed: ffi::PartialStageV1::SourceRemoval,
-        failed_outcome: ffi::StageOutcomeV1::Unknown,
-        rollback: ffi::RollbackEffectV1::RestoresPriorState,
+        completed: ffi::PartialStageV1::ObjectData.to_raw(),
+        failed: ffi::PartialStageV1::SourceRemoval.to_raw(),
+        failed_outcome: ffi::StageOutcomeV1::Unknown.to_raw(),
+        rollback: ffi::RollbackEffectV1::RestoresPriorState.to_raw(),
     });
     // SAFETY: as above.
     assert!(unsafe { context_from_ffi(complete) }.is_ok());

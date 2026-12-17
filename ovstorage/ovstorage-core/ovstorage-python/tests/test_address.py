@@ -48,6 +48,30 @@ def test_parse_resolves_dot_segments() -> None:
     assert address.parse("omniverse://H/a/../b/./c") == "omniverse://h/b/c"
 
 
+@pytest.mark.parametrize(
+    ("spelling", "expected"),
+    [
+        # An empty segment is a segment: the `..` spends itself on it.
+        ("s3://b/a//../b", "s3://b/a/b"),
+        # `%2F` is a separator before dot segments are removed.
+        ("s3://b/a%2F..%2Fb", "s3://b/b"),
+        ("https://h/a%2F%2F..%2Fb", "https://h/a/b"),
+        ("s3://b/scenes/%2e/../asset", "s3://b/asset"),
+    ],
+)
+def test_parse_resolves_dot_segments_the_way_a_browser_does(spelling: str, expected: str) -> None:
+    assert address.parse(spelling) == expected
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["s3://b/a/../../x", "s3://b/a%2F..%2F..%2Fx", "file:///C:/../x"],
+)
+def test_parse_refuses_a_dot_segment_that_climbs_above_the_root(spelling: str) -> None:
+    with pytest.raises(ovstorage.InvalidArgumentError):
+        address.parse(spelling)
+
+
 def test_parse_applies_the_url_parsers_own_normalization_too() -> None:
     # Scheme case, default port, and path encoding come from the URL parser.
     assert address.parse("HTTP://EXAMPLE.COM:80/a b") == "http://example.com/a%20b"
@@ -125,9 +149,12 @@ def test_join_relative_round_trips_a_backslash_on_every_scheme() -> None:
 
 def test_join_relative_passes_sub_delimiters_through_untouched() -> None:
     # The path encode set covers controls, space, `"`, `<`, `>`, backtick, `#`,
-    # `?`, `{`, `}` - so these are name characters and must round-trip.
+    # `?`, `^`, `{`, `}` - so `|`, `[` and `]` are name characters and pass
+    # through raw. `^` joined the set in url 2.5.9 (the URL Standard's path
+    # percent-encode set), so it is escaped in the address; the key it names
+    # is unchanged.
     joined = address.join_relative("s3://bucket/dir/", "a|b^c[d]e.txt")
-    assert joined == "s3://bucket/dir/a|b^c[d]e.txt"
+    assert joined == "s3://bucket/dir/a|b%5Ec[d]e.txt"
     assert address.key(joined) == "dir/a|b^c[d]e.txt"
 
 

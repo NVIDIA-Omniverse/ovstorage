@@ -113,8 +113,8 @@ mod tests {
     use super::*;
     use crate::auth::AzureAuth;
     use ovstorage_plugin::{ConfigValue, Result, SecretBundle, SecretBytes, SecretValue};
+    use ovstorage_test_log::ThreadLogs;
     use std::collections::HashMap;
-    use std::sync::Mutex;
 
     use base64::Engine as _;
 
@@ -179,79 +179,10 @@ mod tests {
     // The warning is the entire operator-facing signal for every allowed
     // cleartext configuration, so it is asserted on directly. Without this,
     // deleting the `tracing::warn!` — or naming the wrong endpoint or
-    // credential mode in it — leaves the rest of this module green.
-    //
-    // Installed ONCE for the whole test binary rather than per-test with
-    // `set_default`. `tracing` caches each callsite's `Interest` globally on
-    // first hit, so with a thread-local subscriber whichever test reaches the
-    // `warn!` first decides whether it is ever evaluated again — and a
-    // concurrent test can re-cache it to `never` between install and emit.
-    // That raced: this assertion passed in isolation and failed
-    // intermittently in the full parallel suite. One process-wide subscriber
-    // resolves the callsite once, for good; events are tagged with the
-    // emitting thread so parallel tests read only their own.
-
-    static EVENTS: Mutex<Vec<(std::thread::ThreadId, tracing::Level, String)>> =
-        Mutex::new(Vec::new());
-    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
-
-    /// Start recording on this thread, discarding anything it logged earlier.
-    fn capture_warnings() {
-        SUBSCRIBER.call_once(|| {
-            use tracing_subscriber::layer::SubscriberExt as _;
-            tracing::subscriber::set_global_default(
-                tracing_subscriber::registry().with(CaptureLayer),
-            )
-            .expect("no other global subscriber in this test binary");
-        });
-        EVENTS
-            .lock()
-            .expect("capture poisoned")
-            .retain(|(thread, _, _)| *thread != std::thread::current().id());
-    }
-
-    /// Every WARN this thread has emitted since [`capture_warnings`].
-    fn warnings() -> Vec<String> {
-        EVENTS
-            .lock()
-            .expect("capture poisoned")
-            .iter()
-            .filter(|(thread, level, _)| {
-                *thread == std::thread::current().id() && *level == tracing::Level::WARN
-            })
-            .map(|(_, _, text)| text.clone())
-            .collect()
-    }
-
-    struct CaptureLayer;
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let mut visitor = RenderVisitor(String::new());
-            event.record(&mut visitor);
-            EVENTS.lock().expect("capture poisoned").push((
-                std::thread::current().id(),
-                *event.metadata().level(),
-                visitor.0,
-            ));
-        }
-    }
-
-    struct RenderVisitor(String);
-
-    impl tracing::field::Visit for RenderVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write as _;
-            if !self.0.is_empty() {
-                self.0.push(' ');
-            }
-            let _ = write!(self.0, "{}={value:?}", field.name());
-        }
-    }
+    // credential mode in it — leaves the rest of this module green. The
+    // capture is `ovstorage_test_log`'s, which is exact under the parallel
+    // suite; a subscriber installed here would race `tracing`'s callsite
+    // cache.
 
     /// Every cleartext off-host configuration emits exactly one WARN naming
     /// the endpoint, the credential mode and the exposure. Nothing is
@@ -267,10 +198,10 @@ mod tests {
             ),
             (&[("account_key", "")][..], "account_key", "Service SAS"),
         ] {
-            capture_warnings();
+            let logs = ThreadLogs::start();
             build(&[blob_endpoint(ENDPOINT)], fields)
                 .expect("a cleartext endpoint must build; the warning is the only signal");
-            let warnings = warnings();
+            let warnings = logs.warnings();
             assert_eq!(
                 warnings.len(),
                 1,
@@ -296,13 +227,13 @@ mod tests {
             "http://[::1]:10000",
             "https://myaccount.privatelink.blob.core.windows.net",
         ] {
-            capture_warnings();
+            let logs = ThreadLogs::start();
             build(&[blob_endpoint(endpoint)], &[("account_key", "")])
                 .unwrap_or_else(|err| panic!("{endpoint} must build, got: {err}"));
             assert!(
-                warnings().is_empty(),
+                logs.warnings().is_empty(),
                 "{endpoint} must not warn, got {:#?}",
-                warnings()
+                logs.warnings()
             );
             assert!(
                 cleartext_exposure(

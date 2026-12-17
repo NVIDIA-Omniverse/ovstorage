@@ -6,7 +6,8 @@ use ovstorage::auth::flow::test_support::FakeIdp;
 use ovstorage::auth::{AuthRefreshLock, OAuthCredentialProvider, OAuthStrategy};
 use ovstorage::ext::LayerExt as _;
 use ovstorage::{
-    ConfigValue, ConnectionRequest, RedirectResult, RedirectResultBatch, SecretBundle,
+    BackendFactory, ConfigValue, ConnectionRequest, InfoFields, LayerHandle, RedirectResult,
+    RedirectResultBatch, SecretBundle,
 };
 use ovstorage_broker_protocol as protocol;
 
@@ -69,9 +70,10 @@ async fn broker_chain_keeps_addresses_in_user_address_space() {
     .unwrap();
 
     let listed = client
-        .list_page(
+        .list_collect(
             alias_prefix.clone(),
             ovstorage::ListOptions::default(),
+            usize::MAX,
             None,
         )
         .await
@@ -128,7 +130,12 @@ async fn broker_grpc_round_trips_without_client_backend_plugin() {
     assert_eq!(bytes, b"brokered bytes");
     assert_eq!(info.size, Some(14));
     let listed = client
-        .list_page(prefix.clone(), ovstorage::ListOptions::default(), None)
+        .list_collect(
+            prefix.clone(),
+            ovstorage::ListOptions::default(),
+            usize::MAX,
+            None,
+        )
         .await
         .unwrap()
         .items;
@@ -150,6 +157,109 @@ async fn broker_grpc_round_trips_without_client_backend_plugin() {
     );
     shutdown_test_server(server).await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+struct StatFieldRecorder {
+    backend: LayerHandle,
+    fields: std::sync::Mutex<Option<InfoFields>>,
+}
+
+#[async_trait::async_trait]
+impl ovstorage::Layer for StatFieldRecorder {
+    fn name(&self) -> &str {
+        self.backend.name()
+    }
+
+    fn descriptor(&self) -> ovstorage::LayerKindDescriptor {
+        self.backend.descriptor()
+    }
+
+    fn inner_layer(&self) -> Option<&LayerHandle> {
+        Some(&self.backend)
+    }
+
+    fn owned_targets(&self) -> Vec<String> {
+        self.backend.owned_targets()
+    }
+
+    async fn stat(
+        &self,
+        request: ovstorage::Request<StatRequest>,
+        cancel: Option<ovstorage::CancellationToken>,
+    ) -> ovstorage::Result<ovstorage::ObjectInfo> {
+        *self.fields.lock().unwrap() = Some(request.input.options.fields);
+        self.backend.stat(request, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn broker_grpc_stat_round_trips_small_and_large_answers() {
+    let backend = ovstorage_plugin_test::TestLayerFactory::default()
+        .create_backend(
+            "test",
+            &HashMap::from([(
+                "test_root".into(),
+                ConfigValue::String("test://demo/".into()),
+            )]),
+            None,
+        )
+        .await
+        .unwrap();
+    let recorder = Arc::new(StatFieldRecorder {
+        backend,
+        fields: Default::default(),
+    });
+    let stack = Stack::builder("test")
+        .attach("test", recorder.clone())
+        .build()
+        .await
+        .unwrap();
+    let broker = Arc::new(Broker::new(Arc::new(stack)));
+    let server =
+        spawn_broker_grpc_tcp_listener(broker.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = broker_client_stack(&server.endpoint_url()).await;
+
+    for (address_chars, metadata_bytes) in [(35, 0), (65, 0), (73, 0), (267, 0), (35, 64 * 1024)] {
+        let prefix = "test://demo/";
+        let object = address::parse(&format!(
+            "{prefix}{}",
+            "x".repeat(address_chars - prefix.len())
+        ))
+        .unwrap();
+        let metadata = (metadata_bytes > 0)
+            .then(|| HashMap::from([("padding".to_string(), "v".repeat(metadata_bytes))]));
+        broker
+            .write(
+                &RequestContext::default(),
+                object.clone(),
+                Body::Bytes(b"x".to_vec()),
+                WriteOptions {
+                    user_metadata: metadata.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let fields = InfoFields::SIZE | InfoFields::USER_METADATA;
+        let info = ovstorage::ext::LayerExt::stat(
+            &*client,
+            object.clone(),
+            StatOptions {
+                fields,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorder.fields.lock().unwrap().take(), Some(fields));
+        assert_eq!(info.address, object);
+        assert_eq!(info.size, Some(1));
+        assert_eq!(info.user_metadata, metadata);
+    }
+
+    shutdown_test_server(server).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -456,6 +566,7 @@ prefix = "*"
             client_ca_path: Some(client_ca_path),
         }),
         trusted_proxy: false,
+        allow_plaintext: false,
         trusted_peers: Vec::new(),
         auth: Some(
             r#"
@@ -731,6 +842,185 @@ prefix = "*"
     remove_dir_all_retry(root).unwrap();
 }
 
+/// Stand up an anonymous, plaintext, loopback listener carrying `extra` listener
+/// keys, and report whether a `ListAddressRoots` call from the loopback test
+/// client is admitted. The client's peer is always `127.0.0.1`, so `trusted_peers`
+/// decides the outcome.
+async fn anonymous_listener_admits_loopback_client(extra: &str) -> Result<(), tonic::Code> {
+    let listener = parse_broker_config(&format!(
+        "[listener]\nbind = \"127.0.0.1:0\"\nauth = \"anonymous\"\n{extra}\n"
+    ))
+    .unwrap()
+    .listener
+    .unwrap();
+    validate_broker_config_for_startup(&BrokerConfig {
+        listener: Some(listener.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let auth_config = broker_listener_auth_preflight(Some(&listener))
+        .unwrap()
+        .into_builtin_config()
+        .unwrap();
+    let broker = Arc::new(
+        BrokerStackFixture::new()
+            .auth_config(auth_config)
+            .build_broker()
+            .await,
+    );
+    let server = spawn_broker_grpc_tcp_listener_with_config(
+        broker,
+        "127.0.0.1:0".parse().unwrap(),
+        &listener,
+    )
+    .unwrap();
+    let channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", server.local_addr()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut client = pb::broker_service_client::BrokerServiceClient::new(channel);
+    let outcome = client
+        .list_address_roots(tonic::Request::new(pb::ListAddressRootsRequest {}))
+        .await
+        .map(|_| ())
+        .map_err(|status| status.code());
+    shutdown_test_server(server).await;
+    outcome
+}
+
+/// `trusted_peers` is an access list in every authn mode, not only the two
+/// trusted ones. An anonymous listener that lists networks excluding the caller
+/// refuses it; one that lists the caller's network, or lists nothing, serves it.
+/// The rejection is the end-to-end test an anonymous listener needs: with the
+/// list ignored there, every caller was admitted and the setting restricted no one.
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_grpc_anonymous_trusted_peers_rejects_an_unlisted_peer() {
+    assert_eq!(
+        anonymous_listener_admits_loopback_client("trusted_peers = [\"10.0.0.0/8\"]").await,
+        Err(tonic::Code::Unauthenticated),
+        "a loopback peer outside trusted_peers must be refused in anonymous mode"
+    );
+    assert_eq!(
+        anonymous_listener_admits_loopback_client("trusted_peers = [\"127.0.0.0/8\"]").await,
+        Ok(()),
+        "a listed peer is served"
+    );
+    assert_eq!(
+        anonymous_listener_admits_loopback_client("").await,
+        Ok(()),
+        "an empty list restricts nobody"
+    );
+}
+
+/// The refusal reaches the caller with a message that names the access list, so
+/// an operator who wrote `trusted_peers` and finds a client turned away can see
+/// why rather than chasing credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_grpc_trusted_peers_refusal_names_the_allowlist() {
+    let listener = parse_broker_config(
+        r#"
+[listener]
+bind = "127.0.0.1:0"
+auth = "anonymous"
+trusted_peers = ["10.0.0.0/8"]
+"#,
+    )
+    .unwrap()
+    .listener
+    .unwrap();
+    let auth_config = broker_listener_auth_preflight(Some(&listener))
+        .unwrap()
+        .into_builtin_config()
+        .unwrap();
+    let broker = Arc::new(
+        BrokerStackFixture::new()
+            .auth_config(auth_config)
+            .build_broker()
+            .await,
+    );
+    let server = spawn_broker_grpc_tcp_listener_with_config(
+        broker,
+        "127.0.0.1:0".parse().unwrap(),
+        &listener,
+    )
+    .unwrap();
+    let channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", server.local_addr()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut client = pb::broker_service_client::BrokerServiceClient::new(channel);
+    let status = client
+        .list_address_roots(tonic::Request::new(pb::ListAddressRootsRequest {}))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    assert!(
+        status
+            .message()
+            .contains("is not in this listener's trusted_peers allowlist"),
+        "unexpected refusal: {}",
+        status.message()
+    );
+    shutdown_test_server(server).await;
+}
+
+/// The health service carries no credential and reports only whether the
+/// process is serving, so `trusted_peers` does not gate it: a kubelet or load
+/// balancer probing from outside the listed networks keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_grpc_health_is_not_gated_by_trusted_peers() {
+    let listener = parse_broker_config(
+        r#"
+[listener]
+bind = "127.0.0.1:0"
+auth = "anonymous"
+trusted_peers = ["10.0.0.0/8"]
+"#,
+    )
+    .unwrap()
+    .listener
+    .unwrap();
+    let auth_config = broker_listener_auth_preflight(Some(&listener))
+        .unwrap()
+        .into_builtin_config()
+        .unwrap();
+    let broker = Arc::new(
+        BrokerStackFixture::new()
+            .auth_config(auth_config)
+            .build_broker()
+            .await,
+    );
+    let server = spawn_broker_grpc_tcp_listener_with_config(
+        broker,
+        "127.0.0.1:0".parse().unwrap(),
+        &listener,
+    )
+    .unwrap();
+    let channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", server.local_addr()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut client = health_pb::health_client::HealthClient::new(channel);
+    let response = client
+        .check(health_pb::HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .expect("health is served to a peer outside trusted_peers")
+        .into_inner();
+    assert_eq!(
+        response.status,
+        health_pb::health_check_response::ServingStatus::Serving as i32
+    );
+    shutdown_test_server(server).await;
+}
+
 #[test]
 fn broker_gathers_raw_text_metadata_for_auth_layer_resolution() {
     let listener = parse_broker_config(
@@ -931,13 +1221,12 @@ async fn auth_rpc_threads_bearer_principal_and_audit_metadata() {
     let provider = Arc::new(OAuthCredentialProvider::new(
         "upstream-idp",
         "http",
-        idp.endpoints(true),
+        idp.endpoints(),
         Arc::clone(&secret_store),
         Arc::clone(&refresh_lock),
         OAuthStrategy::Device,
     ));
-    let providers =
-        Arc::new(OAuthProviderRegistry::new().with_provider("upstream-idp", Arc::clone(&provider)));
+    let providers = Arc::new(OAuthProviderRegistry::new().with_provider("upstream-idp", provider));
     let bindings = BrokerOAuthRouteBindings::new().with_route(http_root.clone(), "upstream-idp");
 
     let jwt_secret = b"abcdefghijklmnopqrstuvwxyz012345";
@@ -1061,9 +1350,22 @@ async fn auth_rpc_threads_bearer_principal_and_audit_metadata() {
         b"alice-upstream-access"
     );
 
+    let weak_refresh_lock = Arc::downgrade(&refresh_lock);
+    let weak_secret_store = Arc::downgrade(&secret_store);
+    // The broker owns the remaining SQLite connections through its OAuth provider.
+    drop(refresh_lock);
+    drop(secret_store);
     drop(events);
     shutdown_test_server(server).await;
     let _ = jwks_shutdown.send(());
+    assert!(
+        weak_refresh_lock.upgrade().is_none(),
+        "the refresh lock must release its SQLite connection before cleanup"
+    );
+    assert!(
+        weak_secret_store.upgrade().is_none(),
+        "the secret store must release its SQLite connection before cleanup"
+    );
     remove_dir_all_retry(state_root).unwrap();
 }
 

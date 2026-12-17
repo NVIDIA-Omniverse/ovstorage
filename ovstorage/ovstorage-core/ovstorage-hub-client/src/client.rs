@@ -44,6 +44,16 @@ const SUPPORTED_CACHE_ASIDE_VERSION: u32 = 1;
 /// healthy in-flight count; a backstop, not a throttle.
 const MAX_PENDING_REQUESTS: usize = 4096;
 
+/// How many ended connections a client keeps open while each carries a
+/// `Remove` the hub has neither answered nor closed the connection on,
+/// before it dials no further connection. Such a connection is held so the
+/// removal's sender can learn when the hub is done with it (see
+/// [`SubmittedRemove::settled`]); a hub that keeps leaving them open would
+/// otherwise cost one socket and one task per reconnect. One is enough: a
+/// hub that has not finished with an earlier connection is not answering,
+/// and while it holds one the cache is bypassed rather than dialled again.
+const MAX_SETTLING_CONNECTIONS: usize = 1;
+
 /// A hub client bound to one endpoint.
 ///
 /// Construction performs no I/O. The client is cheap to clone — a clone
@@ -67,6 +77,9 @@ impl HubCacheClient {
                 inflight: Arc::new(Inflight::default()),
                 slot: Mutex::new(Slot::default()),
                 dial: tokio::sync::Mutex::new(()),
+                losses: watch::Sender::new(0),
+                settling_connections: Arc::default(),
+                connection_tasks: Arc::default(),
             }),
         }
     }
@@ -175,6 +188,45 @@ impl HubCacheClient {
         }
     }
 
+    /// A receiver whose value counts the connections this client has lost,
+    /// changing each time a live connection ends.
+    ///
+    /// The hub drops every lease a connection held when it ends, so a
+    /// [`ReadHandle`] from a lost connection no longer pins its entry (see
+    /// [`ReadHandle::is_live`]). A caller that must keep entries pinned
+    /// watches this and opens them again. The sender lives as long as the
+    /// client's shared state, so `changed` fails once every clone and handle
+    /// is gone.
+    pub fn connection_losses(&self) -> watch::Receiver<u64> {
+        self.shared.losses.subscribe()
+    }
+
+    /// Dials the hub now unless a connection is live, even during the
+    /// cooldown that follows a lost connection.
+    ///
+    /// The cooldown spares ordinary operations a dial each while the hub is
+    /// down. A caller re-acquiring leases its lost connection dropped cannot
+    /// wait it out: every moment without them is one in which the hub may
+    /// evict the entries. A dial that fails starts a fresh cooldown, as any
+    /// failed dial does.
+    pub async fn reconnect(&self) -> Result<(), HubError> {
+        let _dialing = self.shared.dial.lock().await;
+        {
+            let mut slot = lock(&self.shared.slot);
+            if slot.conn.is_some() {
+                return Ok(());
+            }
+            slot.cooldown_until = None;
+        }
+        match self.shared.dial_and_handshake().await {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.shared.enter_cooldown();
+                Err(err)
+            }
+        }
+    }
+
     /// Whether the client currently knows it cannot serve: no connection is
     /// installed and the last failure's cooldown is still running.
     ///
@@ -251,6 +303,65 @@ impl ReadHandle {
         &self.path
     }
 
+    /// Releases this lease and asks the hub to remove its cached entry.
+    ///
+    /// Removal collects only the last holder's entry. If another reader
+    /// holds it, the hub closes this lease and preserves the entry without
+    /// scheduling a later deletion. Success acknowledges the RPC, not eviction.
+    /// Errors or cancellation retain Drop cleanup, which closes any lease
+    /// the hub still holds without retrying removal.
+    pub async fn remove(self) -> Result<(), HubError> {
+        self.submit_remove()?.outcome().await
+    }
+
+    /// Sends the `Remove` [`ReadHandle::remove`] sends and returns it in
+    /// flight, so a caller can learn both its answer and when the hub is done
+    /// with it (see [`SubmittedRemove::settled`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails without sending anything when the connection that leased the
+    /// entry has ended.
+    pub fn submit_remove(self) -> Result<SubmittedRemove, HubError> {
+        let Some(conn) = self.shared.connection_for(self.generation) else {
+            return Err(HubError::unavailable(
+                "the connection that leased this entry ended before removal",
+            ));
+        };
+        let request_id = conn.next_id();
+        let (settled_tx, settled) = watch::channel(false);
+        // Withdraws the claim again if the request is not sent after all.
+        let claim = SettlementClaim {
+            conn: Arc::downgrade(&conn),
+            request_id,
+        };
+        let response = submit_call(
+            &conn,
+            request_id,
+            self.shared.config.timeout,
+            WireParams::CacheAsideRemove(proto::CacheAsideRemoveParams {
+                handle: self.handle,
+            }),
+            LateRelease::None,
+            Some(settled_tx),
+        )?;
+        Ok(SubmittedRemove {
+            handle: Some(self),
+            response,
+            outcome: None,
+            settled,
+            _claim: claim,
+        })
+    }
+
+    /// Whether the hub still holds this lease: the connection that opened it
+    /// is the live one. A lost connection takes its leases with it, so once
+    /// this is false the entry is no longer pinned, and only opening the key
+    /// again pins it (see [`HubCacheClient::connection_losses`]).
+    pub fn is_live(&self) -> bool {
+        self.shared.connection_for(self.generation).is_some()
+    }
+
     /// Releases the lease and waits for the hub's acknowledgement.
     ///
     /// A handle whose connection has been replaced has nothing to release —
@@ -270,6 +381,119 @@ impl ReadHandle {
         )
         .await
     }
+}
+
+/// A `Remove` sent for a read lease.
+///
+/// Its answer can come back without the hub having finished with it: a
+/// response that misses the client's deadline, or a connection the client
+/// tears down, fails the request locally while the hub may still hold the
+/// frame and act on it later. [`SubmittedRemove::settled`] waits for what
+/// ends that: the hub's answer, even one that arrives after the client gave
+/// up on the connection, or the hub's end of that connection closing.
+///
+/// While one waits, the client keeps the ended connection open to hear
+/// either, and dials no further connection once
+/// `MAX_SETTLING_CONNECTIONS` such connections are held. Dropping the
+/// `SubmittedRemove` gives that up.
+///
+/// The client can lose the means to hear either: the socket fails without
+/// the hub having closed it, or the connection's task is lost with its
+/// runtime. The removal then stays unsettled for good
+/// ([`Settlement::Unknown`]), and the connection is no longer held for it.
+pub struct SubmittedRemove {
+    /// Released once the hub acknowledges the removal; otherwise its drop
+    /// gives the lease back as any unreleased handle does.
+    handle: Option<ReadHandle>,
+    response: oneshot::Receiver<Result<Delivered, HubError>>,
+    /// The answer, once [`SubmittedRemove::outcome`] has received it.
+    outcome: Option<Result<(), HubError>>,
+    /// `true` once the hub is done with the request. Its sender dropped
+    /// without that means the client can no longer learn it.
+    settled: watch::Receiver<bool>,
+    /// Keeps the request's connection open after it ends, until the request
+    /// settles or this drops.
+    _claim: SettlementClaim,
+}
+
+/// A removal's interest in when the hub is done with it, registered with
+/// its connection. Dropping it withdraws the interest.
+struct SettlementClaim {
+    conn: Weak<Connection>,
+    request_id: u64,
+}
+
+impl Drop for SettlementClaim {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.upgrade() {
+            conn.settling
+                .send_if_modified(|settling| settling.remove(&self.request_id).is_some());
+        }
+    }
+}
+
+impl SubmittedRemove {
+    /// The removal's answer, as [`ReadHandle::remove`] reports it: success
+    /// acknowledges the RPC, not eviction. Cancel-safe: a caller that stops
+    /// waiting may ask again, and the answer is kept once received.
+    ///
+    /// # Errors
+    ///
+    /// The hub's refusal, a connection that ended first, or the client's
+    /// deadline.
+    pub async fn outcome(&mut self) -> Result<(), HubError> {
+        if let Some(outcome) = &self.outcome {
+            return outcome.clone();
+        }
+        let outcome = match (&mut self.response).await {
+            Ok(Ok(delivered)) => release_outcome(delivered.take()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(HubError::unavailable(
+                "the hub connection closed before the response arrived",
+            )),
+        };
+        if outcome.is_ok()
+            && let Some(handle) = self.handle.as_mut()
+        {
+            handle.released = true;
+        }
+        self.outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Waits until the hub is done with this removal: it answered, or it
+    /// closed the connection the request travelled on. A connection the
+    /// client gives up on is half-closed and read until one of those
+    /// happens, since a hub may still process a frame it already holds.
+    /// Never returns while a hub that holds the frame stays open but silent.
+    ///
+    /// Only those two events settle a removal. A response the client cannot
+    /// decode does not: the client stops decoding and reads on for the hub's
+    /// close. When the client can no longer hear the hub at all, this
+    /// returns [`Settlement::Unknown`] and the hub may still act on the
+    /// request.
+    pub async fn settled(mut self) -> Settlement {
+        // Anything but an unavailable answer is the hub's own response.
+        if !matches!(self.outcome().await, Err(HubError::Unavailable(_))) {
+            return Settlement::HubDone;
+        }
+        match self.settled.wait_for(|settled| *settled).await {
+            Ok(_) => Settlement::HubDone,
+            Err(_) => Settlement::Unknown,
+        }
+    }
+}
+
+/// What [`SubmittedRemove::settled`] learned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Settlement {
+    /// The hub answered the removal or closed the connection it travelled
+    /// on, so it will not act on the request later.
+    HubDone,
+    /// The client lost the means to learn when the hub is done with the
+    /// removal. The hub may still act on it at any time.
+    Unknown,
 }
 
 impl Drop for ReadHandle {
@@ -434,6 +658,14 @@ struct Shared {
     /// Serialises dialling so a burst of concurrent first operations opens
     /// one connection rather than one each.
     dial: tokio::sync::Mutex<()>,
+    /// How many live connections have ended; see
+    /// [`HubCacheClient::connection_losses`].
+    losses: watch::Sender<u64>,
+    /// How many ended connections are held open for a removal's settlement;
+    /// bounded by `MAX_SETTLING_CONNECTIONS`.
+    settling_connections: Arc<AtomicUsize>,
+    /// How many connection tasks are running, each owning its socket.
+    connection_tasks: Arc<AtomicUsize>,
 }
 
 /// The current connection, or the cooldown that has to expire first.
@@ -484,6 +716,18 @@ impl Shared {
 
     async fn dial_and_handshake(self: &Arc<Self>) -> Result<Arc<Connection>, HubError> {
         let endpoint = self.config.endpoint.clone();
+        // The bound is on sockets, so it is never met by giving up on a
+        // removal that has not settled: the client dials no more until the
+        // hub finishes with one of the connections it holds. A connection
+        // is counted here before its slot is vacated (see `run_connection`),
+        // and this runs only once the slot is seen vacant, so no dial slips
+        // in between an ended connection and its count.
+        if self.settling_connections.load(Ordering::Acquire) >= MAX_SETTLING_CONNECTIONS {
+            return Err(HubError::unavailable(format!(
+                "the hub at {endpoint} has not finished with an earlier connection \
+                 that carries an unsettled removal"
+            )));
+        }
         let mut stream = tokio::time::timeout(self.config.timeout, TcpStream::connect(&endpoint))
             .await
             .map_err(|_| {
@@ -515,6 +759,9 @@ impl Shared {
                 next_request_id: self.next_request_id.clone(),
                 inflight: self.inflight.clone(),
                 pending: Mutex::new(Some(HashMap::new())),
+                settling: watch::Sender::new(HashMap::new()),
+                settling_connections: self.settling_connections.clone(),
+                connection_tasks: self.connection_tasks.clone(),
             });
             // Published before the connection task exists: teardown retires
             // the slot by generation, so the slot must already name this
@@ -526,6 +773,7 @@ impl Shared {
             slot.cooldown_until = None;
             conn
         };
+        self.connection_tasks.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(run_connection(
             stream,
             rx,
@@ -663,14 +911,21 @@ impl Shared {
 
     /// Retires connection `generation` if it is still the current one.
     fn retire(&self, generation: u64) {
-        let mut slot = lock(&self.slot);
-        if slot
-            .conn
-            .as_ref()
-            .is_some_and(|conn| conn.generation == generation)
-        {
-            slot.conn = None;
-            slot.cooldown_until = Some(Instant::now() + self.config.cooldown);
+        let retired = {
+            let mut slot = lock(&self.slot);
+            let current = slot
+                .conn
+                .as_ref()
+                .is_some_and(|conn| conn.generation == generation);
+            if current {
+                slot.conn = None;
+                slot.cooldown_until = Some(Instant::now() + self.config.cooldown);
+            }
+            current
+        };
+        // Outside the slot lock: a watcher woken by this takes it to reconnect.
+        if retired {
+            self.losses.send_modify(|losses| *losses += 1);
         }
     }
 
@@ -714,7 +969,13 @@ async fn release_call(
     timeout: Duration,
     params: WireParams,
 ) -> Result<(), HubError> {
-    let result = call(conn, timeout, params, LateRelease::None).await?;
+    release_outcome(call(conn, timeout, params, LateRelease::None).await)
+}
+
+/// A release's answer: the hub's result code, or the failure that came
+/// instead.
+fn release_outcome(result: Result<WireResult, HubError>) -> Result<(), HubError> {
+    let result = result?;
     let code = match &result {
         WireResult::CacheAsideClose(close) => close.result_code,
         WireResult::CacheAsideRemove(remove) => remove.result_code,
@@ -856,23 +1117,48 @@ struct Connection {
     /// `None` once the connection is torn down, which rejects late
     /// submissions instead of leaving them unanswered.
     pending: Mutex<Option<HashMap<u64, Pending>>>,
+    /// The removals sent on this connection whose senders wait to learn
+    /// when the hub is done with them, by request id; each entry's sender
+    /// is told when it is.
+    settling: watch::Sender<HashMap<u64, watch::Sender<bool>>>,
+    settling_connections: Arc<AtomicUsize>,
+    connection_tasks: Arc<AtomicUsize>,
 }
 
 impl Connection {
+    /// A request id no other request of this client uses.
+    fn next_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Tells the removal waiting on `request_id`, if any, that the hub is
+    /// done with it.
+    fn settle(&self, request_id: u64) {
+        self.settling.send_if_modified(|settling| {
+            settling
+                .remove(&request_id)
+                .map(|settled| settled.send_replace(true))
+                .is_some()
+        });
+    }
+
     /// Registers a correlation entry and queues the frame that fills it.
+    /// `claim`, when given, is told once the hub is done with the request
+    /// (see [`SubmittedRemove::settled`]).
     fn submit(
         &self,
+        request_id: u64,
         params: WireParams,
         late: LateRelease,
+        claim: Option<watch::Sender<bool>>,
     ) -> Result<oneshot::Receiver<Delivered>, HubError> {
         let (reply, receiver) = oneshot::channel();
-        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let pending = Pending::Call {
             reply,
             late,
             _guard: self.inflight.enter(),
         };
-        self.register(request_id, pending)?;
+        self.register(request_id, pending, claim)?;
         self.dispatch_frame(request_id, params)?;
         Ok(receiver)
     }
@@ -884,12 +1170,21 @@ impl Connection {
         let pending = Pending::Release {
             _guard: self.inflight.enter(),
         };
-        if self.register(request_id, pending).is_ok() {
+        if self.register(request_id, pending, None).is_ok() {
             let _ = self.dispatch_frame(request_id, params);
         }
     }
 
-    fn register(&self, request_id: u64, pending: Pending) -> Result<(), HubError> {
+    /// Records a request, and its settlement claim if it has one, unless
+    /// the connection has stopped taking requests. The claim is recorded
+    /// under the same lock that [`Connection::close_submissions`] takes, so
+    /// the claims a closed connection has are all it will ever have.
+    fn register(
+        &self,
+        request_id: u64,
+        pending: Pending,
+        claim: Option<watch::Sender<bool>>,
+    ) -> Result<(), HubError> {
         let mut guard = lock(&self.pending);
         let map = guard
             .as_mut()
@@ -908,6 +1203,11 @@ impl Connection {
             return Err(reason);
         }
         map.insert(request_id, pending);
+        if let Some(claim) = claim {
+            self.settling.send_modify(|settling| {
+                settling.insert(request_id, claim);
+            });
+        }
         Ok(())
     }
 
@@ -941,6 +1241,9 @@ impl Connection {
     /// Routes one response to the request that asked for it.
     fn dispatch(self: &Arc<Self>, response: proto::Response) {
         let request_id = response.request_id;
+        // Any answer, even to a request already failed locally, means the
+        // hub is done with it.
+        self.settle(request_id);
         let Some(pending) = self.take_pending(request_id) else {
             debug!(request_id, "a hub response matched no pending request");
             return;
@@ -1012,19 +1315,26 @@ impl Connection {
         self.submit_release(release_params(handle, late == LateRelease::Remove));
     }
 
-    /// Fails every unanswered request and refuses new ones.
-    fn fail_pending(&self, reason: &HubError) {
-        let Some(map) = lock(&self.pending).take() else {
-            return;
-        };
-        for pending in map.into_values() {
-            if let Pending::Call { reply, late, .. } = pending {
-                let _ = reply.send(Delivered {
-                    result: Some(Err(reason.clone())),
-                    late,
-                    conn: Weak::new(),
-                });
-            }
+    /// Refuses new requests. Returns the unanswered ones, and whether any
+    /// removal sent on this connection waits to settle. No claim is added
+    /// after this, so that answer only ever changes from held to not held.
+    fn close_submissions(&self) -> (HashMap<u64, Pending>, bool) {
+        let mut guard = lock(&self.pending);
+        let unanswered = guard.take().unwrap_or_default();
+        let held = !self.settling.borrow().is_empty();
+        (unanswered, held)
+    }
+}
+
+/// Fails every request in `unanswered` with `reason`.
+fn fail_requests(unanswered: HashMap<u64, Pending>, reason: &HubError) {
+    for pending in unanswered.into_values() {
+        if let Pending::Call { reply, late, .. } = pending {
+            let _ = reply.send(Delivered {
+                result: Some(Err(reason.clone())),
+                late,
+                conn: Weak::new(),
+            });
         }
     }
 }
@@ -1057,7 +1367,28 @@ async fn call(
     params: WireParams,
     late: LateRelease,
 ) -> Result<WireResult, HubError> {
-    let receiver = conn.submit(params, late)?;
+    let response = submit_call(conn, conn.next_id(), timeout, params, late, None)?;
+    match response.await {
+        Ok(Ok(delivered)) => delivered.take(),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(HubError::unavailable(
+            "the hub connection closed before the response arrived",
+        )),
+    }
+}
+
+/// Submits `params` under [`call`]'s watchdog and returns the channel its
+/// outcome arrives on. The request is queued before this returns, so
+/// dropping the channel stops only the waiting.
+fn submit_call(
+    conn: &Arc<Connection>,
+    request_id: u64,
+    timeout: Duration,
+    params: WireParams,
+    late: LateRelease,
+    claim: Option<watch::Sender<bool>>,
+) -> Result<oneshot::Receiver<Result<Delivered, HubError>>, HubError> {
+    let receiver = conn.submit(request_id, params, late, claim)?;
     let (relay, response) = oneshot::channel();
     let watchdog = conn.clone();
     tokio::spawn(async move {
@@ -1079,13 +1410,7 @@ async fn call(
         // a dropped `Delivered` releases any lease it carries.
         let _ = relay.send(outcome);
     });
-    match response.await {
-        Ok(Ok(delivered)) => delivered.take(),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(HubError::unavailable(
-            "the hub connection closed before the response arrived",
-        )),
-    }
+    Ok(response)
 }
 
 /// Owns one socket for its whole life: writes queued frames, reads
@@ -1099,18 +1424,118 @@ async fn run_connection(
     endpoint: String,
     write_timeout: Duration,
 ) {
-    let (read_half, write_half) = stream.into_split();
-    let reader = tokio::spawn(read_loop(read_half, conn.clone(), endpoint.clone()));
-    let reason = write_loop(write_half, rx, shutdown, &endpoint, write_timeout).await;
-    reader.abort();
-    let _ = reader.await;
+    // Declared first so it is released last, after the socket closes.
+    let _task = CountGuard::adopt(conn.connection_tasks.clone());
+    // A task that ends without running its teardown, as when its runtime
+    // shuts down, still leaves the client able to dial again and has not
+    // seen the hub finish with anything.
+    let _ended = EndOnExit {
+        conn: conn.clone(),
+        shared: shared.clone(),
+    };
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = tokio::spawn(read_loop(read_half, conn.clone(), endpoint.clone()));
+    let reason = write_loop(&mut write_half, rx, shutdown, &endpoint, write_timeout).await;
+    // Half-close: the hub sees the end of the requests, while the read half
+    // stays open to hear what the hub still says.
+    let _ = tokio::io::AsyncWriteExt::shutdown(&mut write_half).await;
     debug!(endpoint = %endpoint, generation = conn.generation, %reason, "hub connection ended");
+    // A hub may still act on a removal frame it already holds, so while a
+    // removal's sender waits to learn when the hub is done with it, the
+    // socket stays open until the hub answers it or closes its end. Nothing
+    // else keeps an ended connection open.
+    //
+    // Whether this connection is held is decided as it stops taking
+    // requests, and it is counted before its slot is vacated: a caller that
+    // sees the slot vacant, or is woken by the loss, then finds the count
+    // already in place and does not dial past the bound.
+    //
+    // The count is owned by a guard, so a task that stops while it waits
+    // here gives the place back and the client can dial again.
+    let (unanswered, held) = conn.close_submissions();
+    let held_place = held.then(|| CountGuard::take(conn.settling_connections.clone()));
     // Retire the connection before failing its requests so a caller that
     // retries immediately sees the cooldown rather than this dead socket.
     if let Some(shared) = shared.upgrade() {
         shared.retire(conn.generation);
     }
-    conn.fail_pending(&reason);
+    fail_requests(unanswered, &reason);
+    let mut read_end = None;
+    if held {
+        let mut settling = conn.settling.subscribe();
+        tokio::select! {
+            // A reader that did not run to its end says nothing about the
+            // hub.
+            end = &mut reader => read_end = Some(end.unwrap_or(ReadEnd::Unknown)),
+            _ = settling.wait_for(HashMap::is_empty) => {}
+        }
+    }
+    drop(held_place);
+    if read_end.is_none() {
+        reader.abort();
+        let _ = reader.await;
+    }
+    // Nothing more is heard on this connection. Only the hub closing its end
+    // settles the removals still waiting; otherwise their senders learn that
+    // the client cannot tell (`Settlement::Unknown`).
+    let hub_closed = read_end == Some(ReadEnd::HubClosed);
+    conn.settling.send_modify(|settling| {
+        for (_, settled) in settling.drain() {
+            if hub_closed {
+                settled.send_replace(true);
+            }
+        }
+    });
+    drop(write_half);
+}
+
+/// One unit of a shared count, given back when dropped: on a task's normal
+/// end and when the task is dropped at an await point alike.
+struct CountGuard(Arc<AtomicUsize>);
+
+impl CountGuard {
+    /// Adds one to `count` and owns it.
+    fn take(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+
+    /// Owns one unit the caller already added to `count`.
+    fn adopt(count: Arc<AtomicUsize>) -> Self {
+        Self(count)
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Ends a connection when its task exits, however it exits. The task's own
+/// teardown has done all of this by its normal end, and each step does
+/// nothing the second time. A task dropped before that, as when its runtime
+/// shuts down, still stops taking requests, vacates the client's slot so a
+/// surviving clone dials again, fails what was unanswered, and tells the
+/// removals still waiting that the client cannot learn when the hub is done
+/// with them: it has not seen the hub finish with anything.
+struct EndOnExit {
+    conn: Arc<Connection>,
+    shared: Weak<Shared>,
+}
+
+impl Drop for EndOnExit {
+    fn drop(&mut self) {
+        let (unanswered, _) = self.conn.close_submissions();
+        if let Some(shared) = self.shared.upgrade() {
+            shared.retire(self.conn.generation);
+        }
+        fail_requests(
+            unanswered,
+            &HubError::unavailable("the hub connection's task ended"),
+        );
+        self.conn.settling.send_modify(HashMap::clear);
+    }
 }
 
 /// Writes queued frames until the channel closes or a shutdown is
@@ -1125,7 +1550,7 @@ async fn run_connection(
 /// carries its own deadline: a hub that cannot drain one small frame
 /// within the call budget is wedged.
 async fn write_loop(
-    mut write_half: tokio::net::tcp::OwnedWriteHalf,
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     mut rx: mpsc::UnboundedReceiver<Frame>,
     mut shutdown: watch::Receiver<Option<HubError>>,
     endpoint: &str,
@@ -1151,7 +1576,7 @@ async fn write_loop(
                 params: Some(frame.params),
             }),
         };
-        let write = tokio::time::timeout(write_timeout, write_frame(&mut write_half, &request));
+        let write = tokio::time::timeout(write_timeout, write_frame(write_half, &request));
         tokio::pin!(write);
         tokio::select! {
             biased;
@@ -1174,26 +1599,74 @@ async fn write_loop(
     }
 }
 
-/// Reads responses until the socket ends, then tells the writer to stop.
+/// How a connection's read side ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadEnd {
+    /// The hub closed or reset its end of the connection.
+    HubClosed,
+    /// The socket failed without the hub having closed it, so the hub may
+    /// still hold the connection and the requests sent on it.
+    Unknown,
+}
+
+impl ReadEnd {
+    /// What a failed socket read says about the hub's end. `read_frame`
+    /// reports a stream that ended inside a frame as `UnexpectedEof`.
+    fn of_error(err: &std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => {
+                Self::HubClosed
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Reads responses until the socket ends or one cannot be decoded, tells the
+/// writer to stop, and returns how the read side ended.
+///
+/// A frame that cannot be decoded ends the conversation but not the
+/// connection: the hub has not closed its end, so the bytes that follow are
+/// read and discarded until it does. The connection's task stops this once
+/// no removal waits on the answer.
 async fn read_loop(
     mut read_half: tokio::net::tcp::OwnedReadHalf,
     conn: Arc<Connection>,
     endpoint: String,
-) {
-    let reason = loop {
+) -> ReadEnd {
+    let (reason, end) = loop {
         match read_frame::<_, proto::Response>(&mut read_half).await {
             Ok(Some(response)) => conn.dispatch(response),
             Ok(None) => {
-                break HubError::unavailable(format!(
-                    "the hub at {endpoint} closed the connection"
-                ));
+                break (
+                    HubError::unavailable(format!("the hub at {endpoint} closed the connection")),
+                    Some(ReadEnd::HubClosed),
+                );
             }
             Err(err) => {
-                break HubError::unavailable(format!("reading from the hub at {endpoint}: {err}"));
+                // `read_frame` reports an oversize or undecodable frame as
+                // `InvalidData`; the socket itself is still open.
+                let end = (err.kind() != std::io::ErrorKind::InvalidData)
+                    .then(|| ReadEnd::of_error(&err));
+                break (
+                    HubError::unavailable(format!("reading from the hub at {endpoint}: {err}")),
+                    end,
+                );
             }
         }
     };
     conn.signal_shutdown(reason);
+    if let Some(end) = end {
+        return end;
+    }
+    let mut discarded = [0u8; 4096];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut read_half, &mut discarded).await {
+            Ok(0) => return ReadEnd::HubClosed,
+            Ok(_) => {}
+            Err(err) => return ReadEnd::of_error(&err),
+        }
+    }
 }
 
 /// Locks a mutex this crate only ever holds for a few statements, treating
@@ -1236,6 +1709,13 @@ mod tests {
     const NOT_FOUND: i32 = 6;
     const PENDING_WRITE: i32 = 7;
 
+    /// What the scripted hub writes to a connection.
+    enum Outbound {
+        Response(proto::Response),
+        /// Bytes written as they are, framed or not.
+        Raw(Vec<u8>),
+    }
+
     /// What the scripted hub does with a cache-aside open.
     enum Reaction {
         /// Answer immediately.
@@ -1262,7 +1742,12 @@ mod tests {
         responder: Box<dyn Fn(&WireParams) -> Reaction + Send + Sync>,
         connections: AtomicUsize,
         requests: Mutex<Vec<proto::Request>>,
-        out: Mutex<Option<mpsc::UnboundedSender<proto::Response>>>,
+        out: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
+        /// Keeps every socket open after the client closes its end, for as
+        /// long as it is set.
+        linger: std::sync::atomic::AtomicBool,
+        /// Leaves every Remove unanswered.
+        silent_removes: std::sync::atomic::AtomicBool,
     }
 
     impl HubState {
@@ -1298,6 +1783,9 @@ mod tests {
                         result_code: SUCCESS,
                     }))
                 }
+                WireParams::CacheAsideRemove(_) if self.silent_removes.load(Ordering::SeqCst) => {
+                    Reaction::Silent
+                }
                 WireParams::CacheAsideRemove(_) => Reaction::Now(WireResult::CacheAsideRemove(
                     proto::CacheAsideRemoveResult {
                         result_code: SUCCESS,
@@ -1319,6 +1807,8 @@ mod tests {
                 connections: AtomicUsize::new(0),
                 requests: Mutex::new(Vec::new()),
                 out: Mutex::new(None),
+                linger: Default::default(),
+                silent_removes: Default::default(),
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("local addr");
@@ -1414,13 +1904,22 @@ mod tests {
                 .as_ref()
                 .expect("a live connection")
                 .clone();
-            out.send(proto::Response {
+            out.send(Outbound::Response(proto::Response {
                 request_id,
                 result: Some(proto::ResponseResult {
                     result: Some(result),
                 }),
-            })
+            }))
             .expect("the connection writer is running");
+        }
+
+        /// Writes `bytes` to the live connection as they are.
+        fn send_raw(&self, bytes: &[u8]) {
+            lock(&self.state.out)
+                .as_ref()
+                .expect("a live connection")
+                .send(Outbound::Raw(bytes.to_vec()))
+                .expect("the connection writer is running");
         }
 
         async fn wait_for(&self, what: &str, mut ready: impl FnMut(&Self) -> bool) {
@@ -1437,11 +1936,17 @@ mod tests {
     async fn serve(socket: TcpStream, state: Arc<HubState>) {
         let _ = socket.set_nodelay(true);
         let (mut read_half, mut write_half) = socket.into_split();
-        let (out, mut outbox) = mpsc::unbounded_channel::<proto::Response>();
+        let (out, mut outbox) = mpsc::unbounded_channel::<Outbound>();
         *lock(&state.out) = Some(out.clone());
         let writer = tokio::spawn(async move {
-            while let Some(response) = outbox.recv().await {
-                if write_frame(&mut write_half, &response).await.is_err() {
+            while let Some(outbound) = outbox.recv().await {
+                let written = match outbound {
+                    Outbound::Response(response) => write_frame(&mut write_half, &response).await,
+                    Outbound::Raw(bytes) => {
+                        tokio::io::AsyncWriteExt::write_all(&mut write_half, &bytes).await
+                    }
+                };
+                if written.is_err() {
                     return;
                 }
             }
@@ -1450,18 +1955,25 @@ mod tests {
             lock(&state.requests).push(request.clone());
             match state.react(&request) {
                 Reaction::Now(result) => {
-                    let _ = out.send(proto::Response {
+                    let _ = out.send(Outbound::Response(proto::Response {
                         request_id: request.request_id,
                         result: Some(proto::ResponseResult {
                             result: Some(result),
                         }),
-                    });
+                    }));
                 }
                 Reaction::Silent => {}
                 Reaction::Disconnect => break,
             }
         }
+        // Neither answers nor closes while it lingers.
+        while state.linger.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(read_half);
         writer.abort();
+        // The write half closes with the writer, and the hub's end with it.
+        let _ = writer.await;
     }
 
     fn param_name(request: &proto::Request) -> &'static str {
@@ -1746,21 +2258,29 @@ mod tests {
         assert_eq!(client.pending_ops(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_deadline_expiry_tears_down_the_wedged_connection() {
         let hub = ScriptedHub::cache_aside(|_| Reaction::Silent).await;
-        let client = hub.client(Duration::from_millis(60), Duration::from_secs(60));
+        let deadline = Duration::from_millis(60);
+        let client = hub.client(deadline, Duration::from_secs(60));
 
-        let err = client
-            .open_for_read("k", "s3", "bin")
+        let call = {
+            let client = client.clone();
+            tokio::spawn(async move { client.open_for_read("k", "s3", "bin").await })
+        };
+        observe_without_advancing_time("the open to reach the hub", || hub.opens(false).len() == 1)
+            .await;
+        tokio::time::advance(deadline).await;
+        let err = without_advancing_time("the silent open to expire", call)
             .await
+            .expect("the caller completes")
             .expect_err("the deadline expires");
         assert!(err.is_unavailable(), "{err}");
 
         // The teardown fails the correlation map: the client settles rather
         // than holding the abandoned entry (and its in-flight guard)
         // forever.
-        client.quiesce().await;
+        without_advancing_time("the client to quiesce", client.quiesce()).await;
         assert_eq!(client.pending_ops(), 0);
 
         // The slot is in its cooldown: the next call fails fast rather than
@@ -1800,10 +2320,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_abandoned_call_still_enforces_its_deadline_on_a_silent_hub() {
         let hub = ScriptedHub::cache_aside(|_| Reaction::Silent).await;
-        let client = hub.client(Duration::from_millis(60), Duration::from_secs(60));
+        let timeout = Duration::from_millis(60);
+        let client = hub.client(timeout, Duration::from_secs(60));
 
         // The caller stops waiting mid-flight: the open has reached the hub,
         // then its future is dropped. The correlation entry stays behind for
@@ -1812,12 +2333,23 @@ mod tests {
             let client = client.clone();
             tokio::spawn(async move { client.open_for_read("k", "s3", "bin").await })
         };
-        hub.wait_for("the open reaches the hub", |hub| {
-            !hub.opens(false).is_empty()
-        })
-        .await;
+        // Keep the runtime runnable while real TCP I/O progresses, so paused
+        // time cannot auto-advance to the deadline before the caller aborts.
+        // A wall-clock bound still catches a request that never reaches the hub.
+        let waiting = std::time::Instant::now();
+        while hub.opens(false).is_empty() {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(10),
+                "timed out waiting for the open to reach the hub"
+            );
+            tokio::task::yield_now().await;
+        }
         call.abort();
-        let _ = call.await;
+        assert!(
+            call.await
+                .expect_err("the caller is aborted")
+                .is_cancelled()
+        );
         assert_eq!(client.pending_ops(), 1);
 
         // The dropped future did not take the deadline with it: one entry
@@ -1825,6 +2357,7 @@ mod tests {
         // hub would hold the entry — and any reservation behind it — until
         // something else ended the connection. The watchdog presumes the
         // connection wedged and the teardown reclaims everything.
+        tokio::time::advance(timeout).await;
         tokio::time::timeout(Duration::from_secs(10), client.quiesce())
             .await
             .expect("the abandoned call's deadline tears the connection down");
@@ -1984,7 +2517,8 @@ mod tests {
 
         // The stale handle's number belongs to the connection that is gone;
         // sending it now would release someone else's entry.
-        drop(stale);
+        assert!(stale.remove().await.unwrap_err().is_unavailable());
+        assert!(hub.removed().is_empty());
         drop(live);
         client.quiesce().await;
 
@@ -2066,5 +2600,485 @@ mod tests {
         clone.open_for_read("b", "s3", "bin").await.expect("opens");
 
         assert_eq!(hub.connections(), 1);
+    }
+
+    /// Drives real I/O while keeping paused Tokio time from auto-advancing.
+    /// A wall-clock bound still catches an operation that cannot finish.
+    async fn without_advancing_time<T>(
+        what: &str,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let started = std::time::Instant::now();
+        tokio::pin!(future);
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for {what}"
+            );
+            tokio::select! {
+                biased;
+                result = &mut future => return result,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+
+    /// Observes an event without spending the deadline the test will expire.
+    async fn observe_without_advancing_time(what: &str, mut ready: impl FnMut() -> bool) {
+        without_advancing_time(what, async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    /// Polls `ready` for up to five seconds.
+    async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..5_000 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// The id of the first Remove the hub received.
+    fn remove_request_id(hub: &ScriptedHub) -> u64 {
+        hub.requests()
+            .iter()
+            .find(|request| param_name(request) == "remove")
+            .expect("a Remove reached the hub")
+            .request_id
+    }
+
+    /// A hub that answers handshakes but nothing else, and never closes a
+    /// socket, costs nothing once each timed-out connection ends: with no
+    /// removal waiting on it, the client closes the socket and its task
+    /// ends. Dropping the client does the same for its live connection.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_silent_connections_are_closed_and_their_tasks_end() {
+        let hub = ScriptedHub::cache_aside(|_| Reaction::Silent).await;
+        hub.state.linger.store(true, Ordering::SeqCst);
+        let deadline = Duration::from_millis(60);
+        let client = hub.client(deadline, Duration::ZERO);
+        let tasks = client.shared.connection_tasks.clone();
+        for attempt in 1..=5 {
+            let call = {
+                let client = client.clone();
+                tokio::spawn(async move { client.open_for_read("k", "s3", "bin").await })
+            };
+            observe_without_advancing_time("the open to reach the hub", || {
+                hub.opens(false).len() == attempt
+            })
+            .await;
+            tokio::time::advance(deadline).await;
+            let err = without_advancing_time("the silent open to expire", call)
+                .await
+                .expect("the caller completes")
+                .expect_err("the silent hub times out");
+            assert!(err.is_unavailable(), "{err}");
+        }
+        observe_without_advancing_time("every timed-out connection task to end", || {
+            tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        assert_eq!(hub.connections(), 5, "every attempt dialled");
+        assert_eq!(client.shared.settling_connections.load(Ordering::SeqCst), 0);
+
+        without_advancing_time("the handshake to complete", client.reconnect())
+            .await
+            .expect("the handshake is answered");
+        assert_eq!(tasks.load(Ordering::SeqCst), 1);
+        drop(client);
+        observe_without_advancing_time("the live connection's task to end", || {
+            tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+    }
+
+    /// A Remove the hub leaves unanswered keeps its ended connection open,
+    /// even past the client's drop, until the hub answers it; meanwhile the
+    /// client dials nothing more. The late answer settles the removal and
+    /// the connection closes.
+    #[tokio::test(start_paused = true)]
+    async fn an_unsettled_removal_holds_its_connection_and_bounds_further_dials() {
+        let hub = ScriptedHub::cache_aside(|params| match params {
+            WireParams::CacheAsideOpenForRead(_) => {
+                Reaction::Now(read_result(SUCCESS, Some(7), Some("/cache/k.bin")))
+            }
+            _ => Reaction::Silent,
+        })
+        .await;
+        hub.state.linger.store(true, Ordering::SeqCst);
+        hub.state.silent_removes.store(true, Ordering::SeqCst);
+        let deadline = Duration::from_millis(60);
+        let client = hub.client(deadline, Duration::ZERO);
+        let tasks = client.shared.connection_tasks.clone();
+        let settling = client.shared.settling_connections.clone();
+        let ReadOpen::Opened(handle) =
+            without_advancing_time("the healthy open", client.open_for_read("k", "s3", "bin"))
+                .await
+                .unwrap()
+        else {
+            panic!("the open succeeds");
+        };
+        let mut submitted = handle.submit_remove().unwrap();
+        observe_without_advancing_time("the Remove to reach the hub", || hub.removed() == vec![7])
+            .await;
+        tokio::time::advance(deadline).await;
+        let err = without_advancing_time("the silent Remove to expire", submitted.outcome())
+            .await
+            .expect_err("the Remove times out");
+        assert!(err.is_unavailable(), "{err}");
+        observe_without_advancing_time("the ended connection to be held", || {
+            settling.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        for _ in 0..3 {
+            let refused = client.reconnect().await.expect_err("no further dial");
+            assert!(
+                refused.to_string().contains("unsettled removal"),
+                "{refused}"
+            );
+        }
+        assert_eq!(hub.connections(), 1);
+        drop(client);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert_eq!(tasks.load(Ordering::SeqCst), 1, "held for the removal");
+
+        hub.respond(
+            remove_request_id(&hub),
+            WireResult::CacheAsideRemove(proto::CacheAsideRemoveResult {
+                result_code: SUCCESS,
+            }),
+        );
+        let settlement =
+            without_advancing_time("the late answer to settle the removal", submitted.settled())
+                .await;
+        assert_eq!(settlement, Settlement::HubDone);
+        observe_without_advancing_time("the held connection to close", || {
+            tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        assert_eq!(settling.load(Ordering::SeqCst), 0);
+    }
+
+    /// A removal's sender that stops caring releases the connection held for
+    /// it, and the client dials again.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_unsettled_removal_releases_its_connection() {
+        let hub = ScriptedHub::cache_aside(|params| match params {
+            WireParams::CacheAsideOpenForRead(_) => {
+                Reaction::Now(read_result(SUCCESS, Some(7), Some("/cache/k.bin")))
+            }
+            _ => Reaction::Silent,
+        })
+        .await;
+        hub.state.linger.store(true, Ordering::SeqCst);
+        hub.state.silent_removes.store(true, Ordering::SeqCst);
+        let deadline = Duration::from_millis(60);
+        let client = hub.client(deadline, Duration::ZERO);
+        let tasks = client.shared.connection_tasks.clone();
+        let ReadOpen::Opened(handle) =
+            without_advancing_time("the healthy open", client.open_for_read("k", "s3", "bin"))
+                .await
+                .unwrap()
+        else {
+            panic!("the open succeeds");
+        };
+        let mut submitted = handle.submit_remove().unwrap();
+        observe_without_advancing_time("the Remove to reach the hub", || hub.removed() == vec![7])
+            .await;
+        tokio::time::advance(deadline).await;
+        let err = without_advancing_time("the silent Remove to expire", submitted.outcome())
+            .await
+            .expect_err("the Remove times out");
+        assert!(err.is_unavailable(), "{err}");
+        observe_without_advancing_time("the ended connection to be held", || {
+            client.shared.settling_connections.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        drop(submitted);
+        observe_without_advancing_time("the held connection to close", || {
+            tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        without_advancing_time("the healthy reconnect", client.reconnect())
+            .await
+            .expect("the client dials again");
+        assert_eq!(hub.connections(), 2);
+    }
+
+    /// A hub that grants one read lease, leaves every Remove unanswered and
+    /// keeps its sockets open, with a client whose deadline is `timeout`.
+    async fn hub_holding_removes(timeout: Duration) -> (ScriptedHub, HubCacheClient) {
+        let hub = ScriptedHub::cache_aside(|params| match params {
+            WireParams::CacheAsideOpenForRead(open) if open.key == "k" => {
+                Reaction::Now(read_result(SUCCESS, Some(7), Some("/cache/k.bin")))
+            }
+            _ => Reaction::Silent,
+        })
+        .await;
+        hub.state.linger.store(true, Ordering::SeqCst);
+        hub.state.silent_removes.store(true, Ordering::SeqCst);
+        let client = hub.client(timeout, Duration::ZERO);
+        (hub, client)
+    }
+
+    /// A response the client cannot decode ends the conversation, but it is
+    /// not the hub being done with a Remove it holds: the removal stays
+    /// unsettled and its connection held, whatever else the hub sends, until
+    /// the hub closes its end.
+    #[tokio::test]
+    async fn an_undecodable_response_leaves_a_removal_unsettled_until_the_hub_closes() {
+        let (hub, client) = hub_holding_removes(Duration::from_secs(5)).await;
+        let tasks = client.shared.connection_tasks.clone();
+        let settling = client.shared.settling_connections.clone();
+        let ReadOpen::Opened(handle) = client.open_for_read("k", "s3", "bin").await.unwrap() else {
+            panic!("the open succeeds");
+        };
+        let mut submitted = handle.submit_remove().unwrap();
+        hub.wait_for("the Remove to reach the hub", |hub| {
+            hub.removed() == vec![7]
+        })
+        .await;
+
+        // A one-byte body that is a truncated protobuf field key.
+        hub.send_raw(&[0, 0, 0, 1, 0xff]);
+        let err = submitted.outcome().await.expect_err("the connection ended");
+        assert!(err.is_unavailable(), "{err}");
+        assert!(err.to_string().contains("decode"), "{err}");
+        eventually("the ended connection to be held", || {
+            settling.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        let settled = submitted.settled();
+        tokio::pin!(settled);
+        // Whatever follows is discarded, not decoded: neither a second
+        // malformed frame nor bytes shaped like this Remove's answer settle.
+        hub.send_raw(&[0xff; 64]);
+        hub.respond(
+            remove_request_id(&hub),
+            WireResult::CacheAsideRemove(proto::CacheAsideRemoveResult {
+                result_code: SUCCESS,
+            }),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut settled)
+                .await
+                .is_err(),
+            "the hub still holds the connection and the Remove"
+        );
+        assert_eq!(tasks.load(Ordering::SeqCst), 1, "held for the removal");
+        let refused = client.reconnect().await.expect_err("no further dial");
+        assert!(
+            refused.to_string().contains("unsettled removal"),
+            "{refused}"
+        );
+
+        hub.state.linger.store(false, Ordering::SeqCst);
+        let settlement = tokio::time::timeout(Duration::from_secs(5), settled)
+            .await
+            .expect("the hub closing its end settles the removal");
+        assert_eq!(settlement, Settlement::HubDone);
+        eventually("the held connection to close", || {
+            tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        assert_eq!(settling.load(Ordering::SeqCst), 0);
+    }
+
+    /// A removal whose connection task is lost with its runtime, before the
+    /// hub answered or closed, is not settled: nothing observed the hub
+    /// being done with it.
+    #[tokio::test]
+    async fn a_removal_whose_connection_task_is_lost_is_reported_unknown() {
+        let (hub, client) = hub_holding_removes(Duration::from_secs(5)).await;
+        let survivor = client.clone();
+        let tasks = client.shared.connection_tasks.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // The connection task and the request's watchdog live on `runtime`.
+        let submitted = runtime
+            .spawn(async move {
+                let ReadOpen::Opened(handle) =
+                    client.open_for_read("k", "s3", "bin").await.unwrap()
+                else {
+                    panic!("the open succeeds");
+                };
+                handle.submit_remove().unwrap()
+            })
+            .await
+            .unwrap();
+        hub.wait_for("the Remove to reach the hub", |hub| {
+            hub.removed() == vec![7]
+        })
+        .await;
+
+        runtime.shutdown_background();
+        let settlement = tokio::time::timeout(Duration::from_secs(5), submitted.settled())
+            .await
+            .expect("the lost connection ends the wait");
+        assert_eq!(settlement, Settlement::Unknown);
+
+        // The lost task left nothing behind: a clone on another runtime
+        // dials a new connection.
+        eventually("the lost connection's task to be released", || {
+            tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        survivor
+            .reconnect()
+            .await
+            .expect("the surviving clone dials again");
+        assert_eq!(hub.connections(), 2);
+    }
+
+    /// A runtime that stops while an ended connection is held for an
+    /// unsettled removal gives the held place back: a surviving clone dials
+    /// again, and the removal is reported unknown, not done.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_connection_lost_with_its_runtime_releases_its_place() {
+        let deadline = Duration::from_millis(60);
+        let (hub, client) = hub_holding_removes(deadline).await;
+        let survivor = client.clone();
+        let tasks = client.shared.connection_tasks.clone();
+        let settling = client.shared.settling_connections.clone();
+        let state = hub.state.clone();
+        let held = settling.clone();
+        let (prepared, preparation) = tokio::sync::oneshot::channel();
+        let setup = std::thread::Builder::new()
+            .name("ovs-held-hub".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                let (submitted, now) = runtime.block_on(async move {
+                    let ReadOpen::Opened(handle) = without_advancing_time(
+                        "the healthy open",
+                        client.open_for_read("k", "s3", "bin"),
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("the open succeeds");
+                    };
+                    let mut submitted = handle.submit_remove().unwrap();
+                    observe_without_advancing_time("the Remove to reach the hub", || {
+                        lock(&state.requests)
+                            .iter()
+                            .any(|request| param_name(request) == "remove")
+                    })
+                    .await;
+                    tokio::time::advance(deadline).await;
+                    let err =
+                        without_advancing_time("the silent Remove to expire", submitted.outcome())
+                            .await
+                            .expect_err("the Remove times out");
+                    assert!(err.is_unavailable(), "{err}");
+                    observe_without_advancing_time("the ended connection to be held", || {
+                        held.load(Ordering::SeqCst) == 1
+                    })
+                    .await;
+                    (submitted, tokio::time::Instant::now())
+                });
+                assert!(prepared.send((runtime, submitted, now)).is_ok());
+            })
+            .expect("failed to spawn thread");
+        let (runtime, submitted, now) = without_advancing_time("the held removal", preparation)
+            .await
+            .expect("the helper prepares the held removal");
+        setup.join().expect("the runtime setup completes");
+        // Both runtimes compare the client's shared cooldown against this instant.
+        tokio::time::advance(now.saturating_duration_since(tokio::time::Instant::now())).await;
+        let refused = survivor.reconnect().await.expect_err("no further dial");
+        assert!(
+            refused.to_string().contains("unsettled removal"),
+            "{refused}"
+        );
+
+        runtime.shutdown_background();
+        observe_without_advancing_time("the held place to be given back", || {
+            settling.load(Ordering::SeqCst) == 0 && tasks.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        let settlement =
+            without_advancing_time("the lost connection to end the wait", submitted.settled())
+                .await;
+        assert_eq!(settlement, Settlement::Unknown);
+        without_advancing_time("the healthy reconnect", survivor.reconnect())
+            .await
+            .expect("the surviving clone dials again");
+        assert_eq!(hub.connections(), 2);
+    }
+
+    /// A connection held for an unsettled removal is counted before its loss
+    /// can be seen, so a caller that reconnects the instant it learns of the
+    /// loss is refused: the bound on held connections has no window between
+    /// one connection ending and its being counted. The unanswered opens
+    /// make failing the connection's requests slow, so a count taken only
+    /// after that step would be seen missing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_connection_is_counted_before_its_loss_is_published() {
+        const UNANSWERED_OPENS: usize = 3_500;
+        let (hub, client) = hub_holding_removes(Duration::from_millis(500)).await;
+        let settling = client.shared.settling_connections.clone();
+        let ReadOpen::Opened(handle) = client.open_for_read("k", "s3", "bin").await.unwrap() else {
+            panic!("the open succeeds");
+        };
+        let submitted = handle.submit_remove().unwrap();
+        let opens: Vec<_> = (0..UNANSWERED_OPENS)
+            .map(|index| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    client
+                        .open_for_read(&format!("o{index}"), "s3", "bin")
+                        .await
+                })
+            })
+            .collect();
+
+        // An OS thread watches for the loss without yielding to anything,
+        // and reconnects the moment it is published.
+        let losses = client.connection_losses();
+        let runtime = tokio::runtime::Handle::current();
+        let observer = {
+            let client = client.clone();
+            let settling = settling.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while *losses.borrow() == 0 {
+                    assert!(std::time::Instant::now() < deadline, "no connection loss");
+                    std::hint::spin_loop();
+                }
+                let held = settling.load(Ordering::SeqCst);
+                (held, runtime.block_on(client.reconnect()))
+            })
+        };
+        let (held, reconnect) = tokio::task::spawn_blocking(move || observer.join().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(held, 1, "counted when the loss was published");
+        let refused = reconnect.expect_err("no dial past the bound");
+        assert!(
+            refused.to_string().contains("unsettled removal"),
+            "{refused}"
+        );
+        assert_eq!(hub.connections(), 1);
+        assert_eq!(settling.load(Ordering::SeqCst), 1);
+        for open in opens {
+            assert!(open.await.unwrap().is_err(), "failed with the connection");
+        }
+        drop(submitted);
     }
 }

@@ -10,6 +10,12 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use futures::{Stream, StreamExt};
+use ovstorage_plugin::content_cache::reqwest::checksum::{StreamingVerifier, verified_stream};
+use ovstorage_plugin::content_cache::reqwest::parallel::{
+    self, LayerPartLimits, ParallelRead, ParallelReadConfig, PartAnswer, PartGuard, PartLimiter,
+    PartSender,
+};
+use ovstorage_plugin::content_cache::reqwest::resource::{Presign, same_http_resource};
 use ovstorage_plugin::subscription::WatchCoalescer;
 use ovstorage_plugin::*;
 use ovstorage_plugin::{
@@ -19,50 +25,41 @@ use ovstorage_plugin::{
     StatOptions, UpdateMetadataOptions, WatchDirectoryOptions, WriteRedirectBatch, WriteStep,
     race_cancel, reject_pinned_for_mutation,
 };
+use reqwest::header::AUTHORIZATION;
 
 const PINNED_VERSION_KEYS: &[&str] = &["generation"];
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, warn};
 
 mod auth;
+mod content_cache;
 mod convert;
 mod driver;
 mod error_body;
 mod fallback;
 mod layer;
 
-/// Display wrapper that strips query params and fragment from a URL before logging.
-/// Signed URLs embed credentials in query strings; this prevents accidental leakage.
-struct RedactedUrl<'a>(&'a Url);
-
-impl std::fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let u = self.0;
-        write!(
-            f,
-            "{}://{}{}",
-            u.scheme(),
-            u.host_str().unwrap_or(""),
-            u.path()
-        )
-    }
-}
 mod parse;
 mod promotion;
 mod sign;
+mod signing;
 mod subscription;
 
 use auth::{Authenticator, CredentialSource};
 use convert::require_version_only_if_match;
 use error_body::provider_detail;
 use parse::{
-    GcsList, GcsObject, ParsedObject, RewriteResponse, TestIamPermissionsResponse, parse_object,
+    ChecksumAccess, GcsList, GcsObject, ParsedObject, RewriteResponse, TestIamPermissionsResponse,
+    parse_object,
 };
 use sign::{DEFAULT_EXPIRY_SECONDS, V4Request, sign_url};
 
 const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 const HTTP_USER_AGENT: &str = concat!("ovstorage-plugin-gcs/", env!("CARGO_PKG_VERSION"));
 const RESULT_CAPTURE_BODY_BYTES: u32 = 64 * 1024;
+const MAX_MEDIA_PART_RESUMES: u32 = 5;
+/// Media responses report the object generation that served the bytes.
+const GENERATION_HEADER: &str = "x-goog-generation";
 /// GCS object size cap (5 TiB). Sentinel length on resumable redirects
 /// when body size is unknown; the host uses chunked encoding and the
 /// real length is settled at end-of-stream.
@@ -70,10 +67,8 @@ const GCS_MAX_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 
 /// Continuation tokens retained by the unbudgeted streaming walk.
 ///
-/// Buffered GCS listing has no token guard today. The streaming path cannot
-/// retain every token because its page count is deliberately unbounded, so it
-/// remembers a small recent window to reject nearby cycles without making
-/// residency grow with the number of pages consumed.
+/// The walk remembers a fixed window to detect nearby cycles while keeping
+/// memory bounded across arbitrarily many pages.
 const LIST_STREAM_TOKEN_WINDOW: usize = 32;
 
 struct GcsListPage {
@@ -93,60 +88,65 @@ const TEST_IAM_PERMISSIONS_PATH: &str = "iam/testPermissions";
 /// The static backend descriptor; converted to the v2 `LayerKindDescriptor`
 /// via `descriptor_to_layer_kind` at the factory/layer surface.
 pub(crate) fn kind_descriptor() -> StorageBackendKindDescriptor {
-    StorageBackendKindDescriptor {
-            kind: "gcs".into(),
-            display_name: "Google Cloud Storage".into(),
-            description: Some(
-                "Native Google Cloud Storage provider with JSON REST, V4 signed URLs, resumable uploads, and ADC credential discovery".into(),
+    let mut config_schema = vec![
+        text_field(
+            "bucket",
+            "Bucket",
+            true,
+            Some("example-bucket"),
+            Some("GCS bucket served by this connection"),
+            false,
+        ),
+        text_field(
+            "project_id",
+            "Project ID",
+            false,
+            Some("example-project"),
+            Some("Optional Google Cloud project used by provider-native operations"),
+            true,
+        ),
+        text_field(
+            "service_account",
+            "Service account",
+            false,
+            Some("storage-reader@example-project.iam.gserviceaccount.com"),
+            Some("Optional named service account in the GCS credential chain"),
+            true,
+        ),
+        url_field(
+            "endpoint",
+            "Endpoint",
+            false,
+            Some("https://storage.googleapis.com"),
+            Some("Optional endpoint override for GCS-compatible deployments"),
+            true,
+        ),
+        watch_text_field(
+            "pubsub_subscription",
+            "Pub/Sub subscription",
+            Some("projects/example-project/subscriptions/object-changes"),
+            Some(
+                "Cloud Pub/Sub subscription that receives Cloud Storage object-change notifications",
             ),
-            config_schema: vec![
-                text_field(
-                    "bucket",
-                    "Bucket",
-                    true,
-                    Some("example-bucket"),
-                    Some("GCS bucket served by this connection"),
-                    false,
-                ),
-                text_field(
-                    "project_id",
-                    "Project ID",
-                    false,
-                    Some("example-project"),
-                    Some("Optional Google Cloud project used by provider-native operations"),
-                    true,
-                ),
-                text_field(
-                    "service_account",
-                    "Service account",
-                    false,
-                    Some("storage-reader@example-project.iam.gserviceaccount.com"),
-                    Some("Optional named service account in the GCS credential chain"),
-                    true,
-                ),
-                url_field(
-                    "endpoint",
-                    "Endpoint",
-                    false,
-                    Some("https://storage.googleapis.com"),
-                    Some("Optional endpoint override for GCS-compatible deployments"),
-                    true,
-                ),
-                watch_text_field(
-                    "pubsub_subscription",
-                    "Pub/Sub subscription",
-                    Some("projects/example-project/subscriptions/object-changes"),
-                    Some("Cloud Pub/Sub subscription that receives Cloud Storage object-change notifications"),
-                ),
-                watch_int_field(
-                    "pubsub_pull_max",
-                    "Pub/Sub pull max",
-                    Some(100),
-                    Some("Maximum Pub/Sub messages requested per pull for directory watches"),
-                    Some("100"),
-                ),
-            ],
-            credential_schema: vec![
+        ),
+        watch_int_field(
+            "pubsub_pull_max",
+            "Pub/Sub pull max",
+            Some(100),
+            Some("Maximum Pub/Sub messages requested per pull for directory watches"),
+            Some("100"),
+        ),
+    ];
+    config_schema.extend(ovstorage_plugin::content_cache::config_fields());
+    config_schema.extend(parallel::config_fields());
+    StorageBackendKindDescriptor {
+        kind: "gcs".into(),
+        display_name: "Google Cloud Storage".into(),
+        description: Some(
+            "Native Google Cloud Storage provider with JSON REST, V4 signed URLs, resumable uploads, and ADC credential discovery".into(),
+        ),
+        config_schema,
+        credential_schema: vec![
                 CredentialField {
                     key: "service_account_key".into(),
                     display_name: "Credentials JSON".into(),
@@ -167,8 +167,8 @@ pub(crate) fn kind_descriptor() -> StorageBackendKindDescriptor {
                     ),
                     advanced: false,
                 },
-            ],
-            credential_methods: vec![
+        ],
+        credential_methods: vec![
                 CredentialMethod {
                     // Key kept stable for existing configs; the display text
                     // follows the field, which accepts all four ADC types.
@@ -189,17 +189,22 @@ pub(crate) fn kind_descriptor() -> StorageBackendKindDescriptor {
                     ),
                     advanced: false,
                 },
-            ],
-            icon: None,
-            supports_runtime_add: true,
-            supports_user_metadata: true,
-        }
+        ],
+        icon: None,
+        supports_runtime_add: true,
+        supports_user_metadata: true,
+    }
 }
 
 #[derive(Clone)]
 pub struct GcsBackend {
     config: GcsConnectionConfig,
+    parallel: PartLimiter,
+    /// The direct client. It builds every request and carries every one that
+    /// does not take the content cache.
     http: reqwest::Client,
+    /// The content-cache route, when one is configured.
+    cache_http: Option<content_cache::CacheClient>,
     auth: Arc<Authenticator>,
     /// Per-connection watch coalescer: concurrent `watch_directory` calls
     /// (any prefix, any principal) merge onto ONE Pub/Sub pull consumer per
@@ -207,15 +212,40 @@ pub struct GcsBackend {
     watch_coalescer: Arc<WatchCoalescer>,
 }
 
+// The directory fold preserves every file and its order, but looks ahead and
+// may synthesize directories. Keep one checksum decision per native file so
+// only a file yielded by the fold can trigger its lookup or refusal.
+type ListChecksumLookups = Arc<parking_lot::Mutex<VecDeque<ChecksumAccess>>>;
+
 struct GcsListWalkState {
     backend: GcsBackend,
     target: GcsObjectRef,
-    opts: ListOptions,
+    recursive: bool,
+    checksum_lookups: Option<ListChecksumLookups>,
     cancel: Option<CancellationToken>,
     listed_marker_name: String,
+    /// The JSON API `nextPageToken` the walk follows privately.
     page_token: Option<String>,
-    remaining: Option<u32>,
     done: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StorageRequest {
+    Classified,
+    DirectControl,
+    Media { is_part: bool },
+}
+
+struct StorageResponse {
+    response: reqwest::Response,
+    /// What the final hop sent, when every hop of the chain went direct.
+    media_headers: Option<MediaHeaders>,
+}
+
+#[derive(Clone)]
+struct MediaHeaders {
+    /// SHA-256 of the `Authorization` the final hop carried, if any.
+    bearer_fingerprint: Option<[u8; 32]>,
 }
 
 /// Pull-driven page flattener for GCS object listings.
@@ -377,36 +407,253 @@ impl GcsBackend {
     ///
     /// Every storage request in this crate goes through here, which is what
     /// makes the judgment complete — but nothing in the type system enforces
-    /// that. A new call site that reaches for `self.http` directly would send an
-    /// unjudged request, and the connection would simply never promote on it.
-    /// The IdP exchange and the Pub/Sub calls do exactly that, deliberately.
+    /// that. A new storage call site that executes a client directly would send
+    /// an unjudged request, and the connection would simply never promote on
+    /// it. IdP exchanges and Pub/Sub calls bypass this method deliberately on
+    /// the control client because neither is storage-origin evidence.
+    ///
+    /// The request is routed by what its method and URL say it is, and by
+    /// whether it carries the bearer: a bearer-authorized media download goes
+    /// direct (`RequestClass::route_for`). A call site whose request must stay
+    /// off the content cache regardless — because the ANSWER is what it is
+    /// after, not the bytes — uses [`Self::send_direct`].
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        Ok(self
+            .send_as(request, StorageRequest::Classified)
+            .await?
+            .response)
+    }
+
+    /// Send one storage request on the direct client whatever its method and
+    /// URL would classify it as, and judge it like any other.
+    ///
+    /// For the two requests that ask the origin what it makes of this
+    /// credential: the driver's verify probe and `testIamPermissions`. Only the
+    /// origin can answer that, so neither may be routed through the content
+    /// cache, where the answer would be whatever the proxy does with the
+    /// request. A proxy that is down fails them `Transient`, which the lenient
+    /// verify reads as "not refuted" — a connection would report
+    /// `Authenticated` with no origin ever having seen its bearer. A proxy that
+    /// misbehaves — storing what it should not, or keying on the URL without
+    /// the `Authorization` header, as nginx does by default — would hand one
+    /// principal's verdict to another. Auth and authorization endpoints are the
+    /// standing exclusion from the cache for exactly these reasons, and these
+    /// two requests are that class dressed as storage reads.
+    async fn send_direct(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        Ok(self
+            .send_as(request, StorageRequest::DirectControl)
+            .await?
+            .response)
+    }
+
+    /// Route the request and record promotion evidence from its final response.
+    async fn send_as(
+        &self,
+        request: reqwest::RequestBuilder,
+        mode: StorageRequest,
+    ) -> Result<StorageResponse> {
         let request = request.build().map_err(|err| {
             Error::new(
                 ErrorCode::Internal,
                 format!("GCS request could not be built: {err}"),
             )
         })?;
+        let class = match mode {
+            StorageRequest::Classified => content_cache::classify(request.method(), request.url()),
+            StorageRequest::DirectControl => {
+                ovstorage_plugin::content_cache::RequestClass::ControlPlane
+            }
+            StorageRequest::Media { .. } => ovstorage_plugin::content_cache::RequestClass::Data,
+        };
+        let is_part = matches!(mode, StorageRequest::Media { is_part: true });
+        let request_url = request.url().to_string();
         // The request is built rather than sent through the builder so the
-        // redirect watch can wrap the execution itself; `RequestBuilder::send`
-        // is `client.execute(self.build()?)`, so nothing else changes.
-        let (outcome, bearer_survived) =
-            promotion::watching_redirects(self.http.execute(request)).await;
-        let response = outcome.map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("GCS HTTP transport error: {err}"),
-            )
-        })?;
-        note_promotion_evidence(&self.auth, bearer_survived, &response);
-        Ok(response)
+        // redirect watch can wrap the whole chain.
+        let (outcome, bearer_survived) = promotion::watching_redirects(
+            self.send_following_redirects(request, class, &request_url, is_part),
+        )
+        .await;
+        let (response, cache_status, media_headers) = outcome?;
+        let provenance = if !bearer_survived {
+            Provenance::BearerStripped
+        } else if cache_status.is_some_and(|status| !content_cache::origin_answered(&status)) {
+            Provenance::CacheReplay
+        } else {
+            Provenance::Origin
+        };
+        note_promotion_evidence(&self.auth, provenance, &response);
+        Ok(StorageResponse {
+            response,
+            media_headers,
+        })
     }
 
-    fn new(config: GcsConnectionConfig, http: reqwest::Client, auth: Arc<Authenticator>) -> Self {
+    /// Send `request` and follow every redirect under the shared rule
+    /// (`ovstorage_plugin::redirect_chain`): a hop to another origin carries
+    /// neither the bearer nor any `x-goog-*` header, and a hop back to the
+    /// origin the request started on carries them again.
+    ///
+    /// Every hop is routed for itself. A hop the shared rule sends through
+    /// the content cache keeps its logical HTTPS URL until immediately before
+    /// the proxy transmission; anything else — a bearer-authorized
+    /// `alt=media` download, a plain-`http` hop, and every request when no
+    /// cache is configured — goes direct.
+    ///
+    /// Returns the final response together with the cache status it carried,
+    /// when the cache served the final hop: the evidence judgment needs to
+    /// know whether the origin answered THIS request or the cache replayed an
+    /// earlier one. When no hop went through the cache it also returns what
+    /// the final hop sent ([`MediaHeaders`]), which a media part compares
+    /// with the read's first response.
+    ///
+    /// A part (`is_part`) holds an origin slot from the parallel limiter for
+    /// each direct hop, and keeps the final hop's slot in the response for
+    /// its body read. Its time budget runs only while a hop is being sent,
+    /// not while the part waits for a slot.
+    async fn send_following_redirects(
+        &self,
+        mut request: reqwest::Request,
+        class: ovstorage_plugin::content_cache::RequestClass,
+        original_url: &str,
+        is_part: bool,
+    ) -> Result<(
+        reqwest::Response,
+        Option<ovstorage_plugin::content_cache::CacheStatus>,
+        Option<MediaHeaders>,
+    )> {
+        use ovstorage_plugin::redirect_chain::{FollowError, FollowOptions, RedirectChain};
+        use sha2::{Digest, Sha256};
+        // One deadline for the chain, as when the client followed by itself:
+        // its timeout bounded every hop together. A part keeps its own
+        // budget below instead, so queueing for a slot does not spend it.
+        let mut chain = RedirectChain::with_options(
+            &request,
+            FollowOptions {
+                client_timeout: (!is_part).then_some(HTTP_TIMEOUT),
+                ..FollowOptions::default()
+            },
+        );
+        let mut remaining = HTTP_TIMEOUT;
+        let mut via_cache = false;
+        loop {
+            let replay = request.try_clone();
+            let cache_http = self.cache_http.as_ref().filter(|_| {
+                content_cache::route(&request, class, false)
+                    == ovstorage_plugin::content_cache::Route::ContentCache
+            });
+            via_cache |= cache_http.is_some();
+            let bearer_fingerprint = request
+                .headers()
+                .get(AUTHORIZATION)
+                .map(|value| Sha256::digest(value.as_bytes()).into());
+            let (mut response, cache_status, permit) = if let Some(cache_http) = cache_http {
+                let logical = replay.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "GCS cache-routed read request body is not replayable",
+                    )
+                })?;
+                let response = cache_http.send(request, class).await?.map_err(|error| {
+                    Error::new(
+                        ErrorCode::Transient,
+                        format!(
+                            "GCS HTTP transport error for {original_url}: {}",
+                            FollowError::Transport(error).describe()
+                        ),
+                    )
+                })?;
+                let cache_status = self.note_content_cache_status(&response, logical);
+                (response, Some(cache_status), None)
+            } else {
+                let permit = if is_part {
+                    *request.timeout_mut() = Some(remaining);
+                    Some(self.parallel.acquire_for(request.url()).await?)
+                } else {
+                    None
+                };
+                let started = tokio::time::Instant::now();
+                let response = self.http.execute(request).await.map_err(|error| {
+                    Error::new(
+                        ErrorCode::Transient,
+                        format!(
+                            "GCS HTTP transport error: {}",
+                            FollowError::Transport(error).describe()
+                        ),
+                    )
+                })?;
+                remaining = remaining.saturating_sub(started.elapsed());
+                (response, None, permit)
+            };
+            match chain.next(&response, replay) {
+                Ok(Some(next)) => {
+                    promotion::note_redirect_hop(chain.hop_is_credentialed());
+                    // This hop's slot is released before the next hop queues.
+                    request = next;
+                }
+                Ok(None) => {
+                    // The final response keeps its slot through the body read.
+                    if let Some(permit) = permit {
+                        response.extensions_mut().insert(Arc::new(permit));
+                    }
+                    let media_headers = (!via_cache).then_some(MediaHeaders { bearer_fingerprint });
+                    return Ok((response, cache_status, media_headers));
+                }
+                // Fails rather than handing the caller an unfollowed `3xx`
+                // that would flow on into body parsing. The URL is left out:
+                // on the direct path it can be a resumable-upload session,
+                // whose `upload_id` is a capability.
+                Err(error) => {
+                    return Err(Error::new(
+                        ErrorCode::Transient,
+                        format!("GCS HTTP transport error: {error}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Log and count what the content cache says about one response, and hand
+    /// the status back so the caller can tell a fetched answer from a replay.
+    /// `request` is the logical request for this hop, its URL still `https`
+    /// and still carrying any signed query, so the event names the origin
+    /// through [`RedactedUrl`] and never the transmit form.
+    fn note_content_cache_status(
+        &self,
+        response: &reqwest::Response,
+        request: &reqwest::Request,
+    ) -> ovstorage_plugin::content_cache::CacheStatus {
+        let cache_status = ovstorage_plugin::content_cache::CacheStatus::from_headers(
+            response.headers().iter().filter_map(|(name, value)| {
+                value.to_str().ok().map(|value| (name.as_str(), value))
+            }),
+        );
+        tracing::debug!(
+            plugin = "gcs",
+            content_cache.status = %cache_status.status_or_none(),
+            content_cache.via = %cache_status.via_or_none(),
+            content_cache.age = %cache_status.age_or_none(),
+            http.method = %request.method(),
+            http.version = ?response.version(),
+            url = %RedactedUrl(request.url()),
+            "gcs: content-cache response"
+        );
+        cache_status.record_metric_for(ovstorage_plugin::content_cache::route_label::GCS);
+        cache_status
+    }
+
+    fn new(
+        config: GcsConnectionConfig,
+        http: reqwest::Client,
+        cache_http: Option<content_cache::CacheClient>,
+        auth: Arc<Authenticator>,
+        part_limits: &LayerPartLimits,
+    ) -> Self {
         let watch_coalescer = WatchCoalescer::new();
         Self {
+            parallel: part_limits.for_connection(config.parallel),
             config,
             http,
+            cache_http,
             auth,
             watch_coalescer,
         }
@@ -485,23 +732,32 @@ impl GcsBackend {
         self.auth.access_token().await
     }
 
-    async fn fetch_object(&self, object: &GcsObjectRef) -> Result<GcsObject> {
+    async fn fetch_object(
+        &self,
+        object: &GcsObjectRef,
+        require_checksums: bool,
+    ) -> Result<GcsObject> {
         let token = self.bearer_token().await?;
+        let mut projection = String::from(
+            "bucket,name,etag,generation,metageneration,size,updated,timeCreated,md5Hash,crc32c,storageClass,contentType,contentEncoding,contentLanguage,contentDisposition,cacheControl,customTime,temporaryHold,eventBasedHold,retentionExpirationTime,metadata",
+        );
+        if require_checksums {
+            projection.push_str(",customerEncryption(encryptionAlgorithm)");
+        }
         let mut request = self
             .http
             .get(self.object_url(&object.bucket, &object.object))
-            .query(&[
-                (
-                    "fields",
-                    "bucket,name,etag,generation,metageneration,size,updated,timeCreated,md5Hash,crc32c,storageClass,contentType,contentEncoding,contentLanguage,contentDisposition,cacheControl,customTime,temporaryHold,eventBasedHold,retentionExpirationTime,metadata",
-                ),
-            ])
+            .query(&[("fields", projection)])
             .maybe_bearer_auth(token);
         if let Some(generation) = object.generation_selector() {
             request = request.query(&[("generation", generation.as_str())]);
         }
         let response = self.send(request).await?;
-        decode_object(response).await
+        let found = decode_object(response).await?;
+        if require_checksums {
+            found.checksum_access().ensure_access()?;
+        }
+        Ok(found)
     }
 
     /// One cheap read-only RPC for the connection driver's verify:
@@ -509,6 +765,8 @@ impl GcsBackend {
     /// splits the auth verdict natively by status (401 = bad/expired
     /// credentials via `ensure_success`; 403 = valid-but-unauthorized), so
     /// the driver classifies the MAPPED error — no raw-response plumbing.
+    ///
+    /// Sent direct, never through the content cache: see [`Self::send_direct`].
     pub(crate) async fn verify_probe(&self) -> Result<()> {
         let token = self.bearer_token().await?;
         let request = self
@@ -516,7 +774,7 @@ impl GcsBackend {
             .get(self.list_url(&self.config.bucket))
             .query(&[("maxResults", "1"), ("fields", "items(name)")])
             .maybe_bearer_auth(token);
-        let response = self.send(request).await?;
+        let response = self.send_direct(request).await?;
         let _: GcsList = decode_json(response).await?;
         Ok(())
     }
@@ -544,7 +802,7 @@ impl GcsBackend {
     pub async fn stat(
         &self,
         target: ResolvedTarget,
-        _opts: StatOptions,
+        opts: StatOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         let span = tracing::debug_span!(
@@ -563,7 +821,8 @@ impl GcsBackend {
                         "GCS stat at the bucket root is not supported",
                     ));
                 }
-                match self.fetch_object(&object).await {
+                let require_checksums = opts.fields.contains(InfoFields::CHECKSUMS);
+                match self.fetch_object(&object, require_checksums).await {
                     Ok(found) => {
                         let parsed = parse_object(&found)?;
                         let mut info =
@@ -586,7 +845,7 @@ impl GcsBackend {
                         object: directory_marker_name(&object.object),
                         selector: None,
                     };
-                    match self.fetch_object(&marker_object).await {
+                    match self.fetch_object(&marker_object, require_checksums).await {
                         Ok(found) => {
                             let parsed = parse_object(&found)?;
                             let mut info =
@@ -625,6 +884,7 @@ impl GcsBackend {
             plugin = "gcs",
             object.address = %RedactedUrl(&target.resolved_address),
         );
+        let stream_cancel = cancel.clone();
         race_cancel(
             cancel.as_ref(),
             async move {
@@ -633,6 +893,7 @@ impl GcsBackend {
                 let if_generation_match = opts.if_match.clone();
                 let range_header = read_range_header(opts.range.as_ref())?;
                 if self.auth.is_anonymous() {
+                    reject_pinned_generation_conflict(&object, if_generation_match.as_deref())?;
                     let endpoint = self.config.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT);
                     let host = endpoint
                         .strip_prefix("https://")
@@ -650,15 +911,6 @@ impl GcsBackend {
                     if let Some(generation) = object.generation_selector() {
                         query.push(("generation".into(), generation));
                     }
-                    // SPI `if_match` rides as `ifGenerationMatch` on the
-                    // public download URL: GCS enforces it server-side
-                    // and the redirect follower surfaces 412 as
-                    // `ObjectModified`. Dropping it (the prior shape)
-                    // would let a stale-read race silently return the
-                    // newer object's bytes.
-                    if let Some(generation) = if_generation_match.as_ref() {
-                        query.push(("ifGenerationMatch".into(), generation.clone()));
-                    }
                     if !query.is_empty() {
                         let encoded: Vec<String> = query
                             .iter()
@@ -670,6 +922,13 @@ impl GcsBackend {
                         url.push_str(&encoded.join("&"));
                     }
                     let mut extras: Vec<(String, String)> = Vec::new();
+                    // XML downloads carry the generation precondition in a
+                    // request header; `generation` selects an address version.
+                    // The follower surfaces an initial 412 refusal as
+                    // `PreconditionFailed` before returning any bytes.
+                    if let Some(generation) = if_generation_match.as_ref() {
+                        extras.push((GCS_IF_GENERATION_MATCH_HEADER.into(), generation.clone()));
+                    }
                     if let Some(range) = range_header.clone() {
                         extras.push(("range".into(), range));
                     }
@@ -680,22 +939,36 @@ impl GcsBackend {
                         host,
                         extras,
                         RedirectCredential::None,
+                        self.config.product_token.as_deref(),
+                        SystemTime::now() + Duration::from_secs(DEFAULT_EXPIRY_SECONDS),
                     )));
                 }
                 let source = self.auth.resolve_source()?;
-                // GCS preconditions are generation-based; etag is separate
-                // and has no `ifEtagMatch` endpoint, so `if_match.etag` is
-                // silently ignored — strict gating requires generation.
+                // SPI `if_match` carries a numeric GCS generation; the HTTP
+                // ETag is a separate value and is not a valid pin here.
                 match source {
                     CredentialSource::Anonymous => unreachable!("checked above"),
                     CredentialSource::ServiceAccount(sa) => {
+                        reject_pinned_generation_conflict(&object, if_generation_match.as_deref())?;
                         let mut query: Vec<(String, String)> = Vec::new();
                         if let Some(generation) = object.generation_selector() {
                             query.push(("generation".to_string(), generation));
                         }
-                        if let Some(generation) = if_generation_match.as_ref() {
-                            query.push(("ifGenerationMatch".to_string(), generation.clone()));
-                        }
+                        let signed_headers: Vec<(String, String)> = if_generation_match
+                            .as_ref()
+                            .map(|pin| (GCS_IF_GENERATION_MATCH_HEADER.into(), pin.clone()))
+                            .into_iter()
+                            .collect();
+                        // With a content cache the signing time and lifetime
+                        // are epoch-aligned so every read of one object with
+                        // the same precondition within an epoch mints the
+                        // identical URL and the shared cache can serve it;
+                        // without one they are per request.
+                        let window = ovstorage_plugin::content_cache::presign_window(
+                            self.config.content_cache.as_ref(),
+                            SystemTime::now(),
+                            Duration::from_secs(DEFAULT_EXPIRY_SECONDS),
+                        );
                         let signed = sign_url(
                             &sa,
                             V4Request {
@@ -703,22 +976,25 @@ impl GcsBackend {
                                 bucket: &object.bucket,
                                 object: &object.object,
                                 query: &query,
-                                now: SystemTime::now(),
-                                expires_in_seconds: DEFAULT_EXPIRY_SECONDS,
+                                signed_headers: &signed_headers,
+                                now: window.start,
+                                expires_in_seconds: window.expires_in.as_secs(),
                                 endpoint: self.config.endpoint.as_deref(),
                             },
                         )?;
-                        let mut extras: Vec<(String, String)> = Vec::new();
+                        let mut extras = signed_headers;
                         if let Some(range) = range_header.clone() {
                             extras.push(("range".into(), range));
                         }
-                        // V4 signature over this bucket, object, method and a
-                        // `DEFAULT_EXPIRY_SECONDS` window.
+                        // V4 signature over this bucket, object, method and the
+                        // window above.
                         Ok(ReadResult::Redirect(read_redirect(
                             signed.url,
                             signed.host_header,
                             extras,
                             RedirectCredential::Request,
+                            self.config.product_token.as_deref(),
+                            window.expires_at(),
                         )))
                     }
                     // No RSA private key to V4-sign with, so these read
@@ -726,25 +1002,54 @@ impl GcsBackend {
                     CredentialSource::User(_)
                     | CredentialSource::ExternalAccount(_)
                     | CredentialSource::Impersonated(_) => {
-                        let info = parse_object(&self.fetch_object(&object).await?)?;
+                        let info = parse_object(&self.fetch_object(&object, false).await?)?;
                         let info = materialize_info(&target.resolved_address, info);
-                        // Whole-object reads stream; range reads buffer
-                        // (bounded slice + identity-from-headers stays simple).
+                        // Bind the media URL to the metadata's generation so
+                        // the body and its ObjectInfo describe one version.
+                        // Metadata without one (GCS always reports it; an
+                        // emulator may not) falls back to the address's own
+                        // `generation=` pin, else to an unpinned download, as
+                        // before. This bearer-authorized download goes direct
+                        // to the origin whether or not a content cache is
+                        // configured, so the fallback never reaches a store.
+                        let generation = info
+                            .version
+                            .clone()
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| object.generation_selector());
+                        if if_generation_match
+                            .as_deref()
+                            .zip(generation.as_deref())
+                            .is_some_and(|(expected, generation)| expected != generation)
+                        {
+                            return Err(Error::new(
+                                ErrorCode::PreconditionFailed,
+                                "GCS read metadata does not match the requested generation",
+                            )
+                            .with_context(ErrorContext::Identity {
+                                new_etag: info.etag.clone(),
+                            }));
+                        }
+                        // Whole-object reads stream; range reads buffer.
                         if range_header.is_none() {
                             let stream = self
-                                .download_stream(&object, if_generation_match.as_deref())
-                                .await
-                                .map_err(|err| read_precondition_to_modified(err, &opts))?;
+                                .download_stream(
+                                    &object,
+                                    generation.as_deref(),
+                                    if_generation_match.as_deref(),
+                                    stream_cancel,
+                                )
+                                .await?;
                             return Ok(ReadResult::Stream { stream, info });
                         }
                         let bytes = self
                             .download_bytes(
                                 &object,
                                 range_header.as_deref(),
+                                generation.as_deref(),
                                 if_generation_match.as_deref(),
                             )
-                            .await
-                            .map_err(|err| read_precondition_to_modified(err, &opts))?;
+                            .await?;
                         Ok(ReadResult::Bytes { bytes, info })
                     }
                 }
@@ -980,8 +1285,11 @@ impl GcsBackend {
         // is put right by the host's attribution overlay, which is the one
         // place every `continue_write` result passes through; what GCS
         // *persisted* was committed server-side when the resumable session was
-        // opened and the caller never held it.
-        let info = materialize_info(&target.resolved_address, parsed);
+        // opened and the caller never held it. The generation, and so the
+        // pin, is read from that same captured body and reaches only the
+        // caller that supplied it.
+        let info =
+            materialize_written_info(&target.resolved_address, &target_object.object, parsed)?;
         Ok(WriteStep::Done(WriteResult { info }))
     }
 
@@ -1025,9 +1333,31 @@ impl GcsBackend {
         .await
     }
 
+    /// GCS omits hashes from KMS-encrypted listing entries. Fetch them for
+    /// the generation in the page so an overwrite cannot change the answer.
+    async fn fill_listed_checksums(&self, info: &mut ObjectInfo) -> Result<()> {
+        let pinned = info.versioned_address.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "GCS omitted the generation of a KMS-encrypted listing entry",
+            )
+        })?;
+        let target = parse_gcs_address(pinned)?;
+        let resource = self.fetch_object(&target, true).await?;
+        let parsed = parse_object(&resource)?;
+        if parsed.version != info.version || parsed.checksums.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "GCS did not return checksums for the listed generation",
+            ));
+        }
+        info.checksums = parsed.checksums;
+        Ok(())
+    }
+
     /// Build the shared lazy GCS object-list page walk.
     ///
-    /// Each poll past a yielded page issues at most one further request. Page
+    /// Each poll past a yielded page fetches one more list response. Page
     /// conversion preserves GCS's established emission order: `items` first,
     /// followed by `prefixes`, with marker/prefix duplicates removed within
     /// that page. A converted response is the only variably-sized state held
@@ -1035,7 +1365,8 @@ impl GcsBackend {
     async fn list_pages(
         &self,
         prefix: ResolvedTarget,
-        opts: ListOptions,
+        recursive: bool,
+        checksum_lookups: Option<ListChecksumLookups>,
         cancel: Option<CancellationToken>,
     ) -> Result<GcsListPageStream> {
         // Make cancellation before open observable before constructing the
@@ -1051,18 +1382,13 @@ impl GcsBackend {
         };
         let state = GcsListWalkState {
             backend: self.clone(),
+            checksum_lookups,
+            recursive,
             target,
-            opts,
             cancel,
             listed_marker_name,
             page_token: None,
-            remaining: None,
             done: false,
-        };
-        let state = GcsListWalkState {
-            page_token: state.opts.page_token.clone(),
-            remaining: state.opts.max_results,
-            ..state
         };
 
         Ok(Box::pin(futures::stream::try_unfold(
@@ -1079,14 +1405,11 @@ impl GcsBackend {
                         address::directory_key(&state.target.object),
                     ));
                 }
-                if !state.opts.recursive {
+                if !state.recursive {
                     query.push(("delimiter".to_string(), "/".to_string()));
                 }
                 if let Some(token) = state.page_token.as_ref() {
                     query.push(("pageToken".to_string(), token.clone()));
-                }
-                if let Some(limit) = state.remaining {
-                    query.push(("maxResults".to_string(), limit.to_string()));
                 }
 
                 let listing = race_cancel(state.cancel.as_ref(), async {
@@ -1103,7 +1426,6 @@ impl GcsBackend {
                 .await?;
 
                 let mut items = Vec::new();
-                let mut emitted: u32 = 0;
                 let mut marker_addresses = std::collections::HashSet::new();
                 for object in &listing.items {
                     let Some(name) = object.name.as_deref() else {
@@ -1112,8 +1434,11 @@ impl GcsBackend {
                     if !state.listed_marker_name.is_empty() && name == state.listed_marker_name {
                         continue;
                     }
-                    let is_marker =
-                        name.ends_with('/') && object.size.as_deref().unwrap_or("0") == "0";
+                    let is_marker = name.ends_with('/')
+                        && object
+                            .size
+                            .as_deref()
+                            .is_none_or(|raw| raw.parse::<u64>() == Ok(0));
                     if is_marker {
                         let Ok(address) =
                             address::join_relative(&state.backend.config.address_root, name)
@@ -1145,7 +1470,6 @@ impl GcsBackend {
                             modified_by: None,
                             versioned_address: None,
                         });
-                        emitted += 1;
                         continue;
                     }
                     let parsed = parse_object(object)?;
@@ -1160,8 +1484,11 @@ impl GcsBackend {
                         );
                         continue;
                     };
-                    items.push(materialize_versioned_info(&address, parsed)?);
-                    emitted += 1;
+                    let info = materialize_versioned_info(&address, parsed)?;
+                    if let Some(lookups) = &state.checksum_lookups {
+                        lookups.lock().push_back(object.checksum_access());
+                    }
+                    items.push(info);
                 }
                 for prefix_value in &listing.prefixes {
                     let Ok(address) =
@@ -1179,15 +1506,8 @@ impl GcsBackend {
                         continue;
                     }
                     items.push(inferred_directory_info(&address));
-                    emitted += 1;
                 }
 
-                if let Some(limit) = state.remaining {
-                    state.remaining = Some(limit.saturating_sub(emitted));
-                    if state.remaining == Some(0) {
-                        state.done = true;
-                    }
-                }
                 let next_page_token = listing.next_page_token.filter(|next| !next.is_empty());
                 if !state.done {
                     match next_page_token.as_ref() {
@@ -1209,8 +1529,9 @@ impl GcsBackend {
 
     /// Materialize one prefix by draining the shared GCS page walk.
     ///
-    /// This retains GCS's existing native paging, max-results, and emission
-    /// semantics. `list_stream` is the bounded-residency surface.
+    /// A backend-internal convenience over the same walk `list_stream`
+    /// exposes; not a Layer slot. `list_stream` is the bounded-residency
+    /// surface.
     pub async fn list(
         &self,
         prefix: ResolvedTarget,
@@ -1227,12 +1548,8 @@ impl GcsBackend {
         race_cancel(
             cancel_for_race.as_ref(),
             async move {
-                let mut pages = self.list_pages(prefix, opts, cancel).await?;
-                let mut items: Vec<ObjectInfo> = Vec::new();
-                while let Some(page) = pages.next().await {
-                    items.extend(page?.items);
-                }
-                Ok(items)
+                let stream = self.list_stream(prefix, opts, cancel).await?;
+                futures::TryStreamExt::try_collect(stream).await
             }
             .instrument(span),
         )
@@ -1252,93 +1569,148 @@ impl GcsBackend {
         opts: ListOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<ovstorage_plugin::ListStream> {
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-        let requested_prefix = prefix.resolved_address.clone();
-        let stream_cancel = cancel.clone();
-        let pages = self.list_pages(prefix, opts, cancel).await?;
-        Ok(Box::pin(GcsListStream::new(
-            pages,
-            requested_prefix,
-            stream_cancel,
-        )))
+        self.open_list_stream(prefix, opts, cancel, false).await
     }
 
+    async fn open_list_stream(
+        &self,
+        prefix: ResolvedTarget,
+        opts: ListOptions,
+        cancel: Option<CancellationToken>,
+        fold_directories: bool,
+    ) -> Result<ovstorage_plugin::ListStream> {
+        let requested_prefix = prefix.resolved_address.clone();
+        let lookups = opts
+            .fields
+            .contains(InfoFields::CHECKSUMS)
+            .then(ListChecksumLookups::default);
+        let pages = self
+            .list_pages(prefix, opts.recursive, lookups.clone(), cancel.clone())
+            .await?;
+        let mut stream: ovstorage_plugin::ListStream = Box::pin(GcsListStream::new(
+            pages,
+            requested_prefix.clone(),
+            cancel.clone(),
+        ));
+        if fold_directories {
+            stream = Box::pin(IncrementalListFold::new(
+                stream,
+                &requested_prefix,
+                false,
+                opts.recursive,
+            ));
+        }
+        if let Some(lookups) = lookups {
+            let state = (stream, lookups, self.clone());
+            stream = Box::pin(futures::stream::try_unfold(
+                state,
+                |(mut entries, lookups, backend)| async move {
+                    let Some(entry) = entries.next().await else {
+                        return Ok(None);
+                    };
+                    let mut info = entry?;
+                    if info.kind.is_file() {
+                        let lookup = lookups.lock().pop_front().ok_or_else(|| {
+                            Error::new(ErrorCode::Internal, "missing GCS list checksum decision")
+                        })?;
+                        lookup.ensure_access()?;
+                        if matches!(lookup, ChecksumAccess::KmsMetadata) {
+                            backend.fill_listed_checksums(&mut info).await?;
+                        }
+                    }
+                    Ok(Some((info, (entries, lookups, backend))))
+                },
+            ));
+        }
+        Ok(ovstorage_plugin::cancel_list_stream(stream, cancel))
+    }
+
+    /// Stream the retained generations of one object, newest first.
+    ///
+    /// `objects.list?versions=true` is keyed by prefix and pages on
+    /// `nextPageToken`. The walk follows that token privately, fetching the
+    /// next page only when the consumer polls past the current one, and skips
+    /// entries for other names sharing the prefix.
     pub async fn list_versions(
         &self,
         target: ResolvedTarget,
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<Vec<ObjectInfo>> {
-        let span = tracing::debug_span!(
-            "gcs.list_versions",
-            op = "list",
-            plugin = "gcs",
-            object.address = %RedactedUrl(&target.resolved_address),
-        );
-        race_cancel(
-            cancel.as_ref(),
-            async move {
-                let object = self.parse_target(&target, true)?;
-                let mut versions = Vec::new();
-                let mut page_token = opts.page_token.clone();
-                'pages: loop {
-                    let mut query: Vec<(String, String)> = vec![
-                        ("prefix".to_string(), object.object.clone()),
-                        ("versions".to_string(), "true".to_string()),
-                    ];
-                    if let Some(token) = page_token.as_ref() {
-                        query.push(("pageToken".to_string(), token.clone()));
-                    }
-                    if let Some(limit) = opts.max_results {
-                        let already = versions.len() as u32;
-                        let need = limit.saturating_sub(already);
-                        if need == 0 {
-                            break;
-                        }
-                        query.push(("maxResults".to_string(), need.to_string()));
-                    }
-                    let token = self.bearer_token().await?;
-                    let request = self
-                        .http
-                        .get(self.list_url(&object.bucket))
-                        .query(&query)
-                        .maybe_bearer_auth(token);
-                    let response = self.send(request).await?;
-                    let listing: GcsList = decode_json(response).await?;
-                    for entry in &listing.items {
-                        let Some(name) = entry.name.as_deref() else {
-                            continue;
-                        };
-                        if name != object.object {
-                            continue;
-                        }
-                        let Some(generation) = entry.generation.clone() else {
-                            continue;
-                        };
-                        let parsed = parse_object(entry)?;
-                        let address = generation_address(&target.resolved_address, &generation)?;
-                        versions.push(materialize_versioned_info(&address, parsed)?);
-                        if let Some(limit) = opts.max_results
-                            && versions.len() as u32 >= limit
-                        {
-                            break 'pages;
-                        }
-                    }
-                    match listing.next_page_token {
-                        Some(next) if !next.is_empty() => page_token = Some(next),
-                        _ => break,
-                    }
-                }
-                Ok(versions)
+    ) -> Result<ovstorage_plugin::ListStream> {
+        let ListVersionsOptions {} = opts;
+        race_cancel(cancel.as_ref(), async { Ok(()) }).await?;
+        let object = self.parse_target(&target, true)?;
+        let stream_cancel = cancel.clone();
+        struct Walk {
+            backend: GcsBackend,
+            object: GcsObjectRef,
+            requested: Url,
+            cancel: Option<CancellationToken>,
+            page_token: Option<String>,
+            done: bool,
+        }
+        let walk = Walk {
+            backend: self.clone(),
+            object,
+            requested: target.resolved_address.clone(),
+            cancel,
+            page_token: None,
+            done: false,
+        };
+        // One page per poll past the current one; the page's matching
+        // versions are the only variably-sized state the walk holds.
+        let pages = futures::stream::try_unfold(walk, |mut walk| async move {
+            if walk.done {
+                return Ok(None);
             }
-            .instrument(span),
-        )
-        .await
+            let mut query: Vec<(String, String)> = vec![
+                ("prefix".to_string(), walk.object.object.clone()),
+                ("versions".to_string(), "true".to_string()),
+            ];
+            if let Some(token) = walk.page_token.as_ref() {
+                query.push(("pageToken".to_string(), token.clone()));
+            }
+            let listing = race_cancel(walk.cancel.as_ref(), async {
+                let token = walk.backend.bearer_token().await?;
+                let request = walk
+                    .backend
+                    .http
+                    .get(walk.backend.list_url(&walk.object.bucket))
+                    .query(&query)
+                    .maybe_bearer_auth(token);
+                let response = walk.backend.send(request).await?;
+                decode_json::<GcsList>(response).await
+            })
+            .await?;
+            let mut versions = Vec::new();
+            for entry in &listing.items {
+                let Some(name) = entry.name.as_deref() else {
+                    continue;
+                };
+                if name != walk.object.object {
+                    continue;
+                }
+                let Some(generation) = entry.generation.clone() else {
+                    continue;
+                };
+                let parsed = parse_object(entry)?;
+                let address = generation_address(&walk.requested, &generation)?;
+                versions.push(materialize_versioned_info(&address, parsed)?);
+            }
+            match listing.next_page_token {
+                Some(next) if !next.is_empty() => walk.page_token = Some(next),
+                _ => walk.done = true,
+            }
+            Ok::<_, Error>(Some((
+                futures::stream::iter(versions.into_iter().map(Ok)),
+                walk,
+            )))
+        });
+        let entries = futures::TryStreamExt::try_flatten(pages);
+        Ok(ovstorage_plugin::cancel_list_stream(
+            Box::pin(entries),
+            stream_cancel,
+        ))
     }
 
     pub async fn get_latest_version(
@@ -1363,7 +1735,7 @@ impl GcsBackend {
                     ));
                 }
                 let pinned = object.generation_selector();
-                let fetched = self.fetch_object(&object).await?;
+                let fetched = self.fetch_object(&object, false).await?;
                 let parsed = parse_object(&fetched)?;
                 let value = pinned.or_else(|| parsed.version.clone()).ok_or_else(|| {
                     Error::new(
@@ -1501,7 +1873,8 @@ impl GcsBackend {
                 let src_ref = self.parse_target(&src, true)?;
                 let dest_ref = self.parse_target(&dest, true)?;
                 let parsed = self.rewrite_object(&src_ref, &dest_ref, &opts).await?;
-                let info = materialize_info(&dest.resolved_address, parsed);
+                let info =
+                    materialize_written_info(&dest.resolved_address, &dest_ref.object, parsed)?;
                 Ok(WriteStep::Done(WriteResult { info }))
             }
             .instrument(span),
@@ -1706,8 +2079,11 @@ impl GcsBackend {
                 query.push(("permissions", permission));
             }
             let token = self.bearer_token().await?;
+            // An authorization verdict is about this principal, now. It is
+            // asked of the origin directly, never through the content cache:
+            // see `send_direct`.
             let request = self.http.get(url).query(&query).maybe_bearer_auth(token);
-            let response = self.send(request).await?;
+            let response = self.send_direct(request).await?;
             let body: TestIamPermissionsResponse = decode_json(response).await?;
             let allowed: std::collections::HashSet<&str> =
                 body.permissions.iter().map(|p| p.as_str()).collect();
@@ -1735,21 +2111,196 @@ impl GcsBackend {
     }
 }
 
+#[derive(Clone)]
+struct GcsPartSender {
+    backend: GcsBackend,
+    object: GcsObjectRef,
+    expected_url: Url,
+    expected_headers: MediaHeaders,
+    generation: Option<String>,
+    if_generation_match: Option<String>,
+    guard: PartGuard,
+    total: u64,
+}
+
+impl GcsPartSender {
+    fn allows_bearer_refresh(&self, url: &Url) -> bool {
+        let Some(generation) = self.generation.as_deref().filter(|pin| !pin.is_empty()) else {
+            return false;
+        };
+        // Google scopes a generation to the object, independent of the reader.
+        // Require the settled URL to retain that pin after any redirects, and
+        // each part to report the same generation.
+        Presign::Gcs.owns_endpoint(url)
+            && self
+                .guard
+                .repeat
+                .as_ref()
+                .is_some_and(|(name, value)| name == GENERATION_HEADER && value == generation)
+            && url
+                .query_pairs()
+                .filter(|(name, _)| name == "generation")
+                .map(|(_, value)| value)
+                .eq([generation])
+    }
+}
+
+impl PartSender for GcsPartSender {
+    fn manages_origin_permits(&self) -> bool {
+        true
+    }
+
+    fn send_part(
+        &self,
+        range: ByteRange,
+        is_probe: bool,
+    ) -> futures::future::BoxFuture<'static, Result<PartAnswer>> {
+        let sender = self.clone();
+        Box::pin(async move {
+            let range_header = read_range_header(Some(&range))?;
+            let request = parallel::outside_probe_deadline(sender.backend.media_request(
+                &sender.object,
+                range_header.as_deref(),
+                sender.generation.as_deref(),
+                sender.if_generation_match.as_deref(),
+            ))
+            .await?;
+            let StorageResponse {
+                response,
+                media_headers,
+            } = sender
+                .backend
+                .send_as(
+                    sender.guard.apply(request),
+                    StorageRequest::Media { is_part: true },
+                )
+                .await?;
+            if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+                return Err(Error::new(
+                    ErrorCode::ObjectModified,
+                    "GCS media part precondition failed (HTTP 412)",
+                ));
+            }
+            // The initial media response proved the object existed. A part for
+            // its generation is 404 once that generation is overwritten in an
+            // unversioned bucket, or deleted.
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(Error::new(
+                    ErrorCode::ObjectModified,
+                    "GCS object was replaced or deleted during the read (HTTP 404)",
+                ));
+            }
+            let Some(headers) = media_headers else {
+                return Ok(PartAnswer::Declined);
+            };
+            let original_bearer = sender.expected_headers.bearer_fingerprint;
+            let bearer = headers.bearer_fingerprint;
+            let refreshed = original_bearer.zip(bearer).is_some_and(|(a, b)| a != b);
+            let bearer_matches = original_bearer == bearer
+                || (refreshed && sender.allows_bearer_refresh(response.url()));
+            // A refreshed token does not mean the object changed. Unless the
+            // generation pin proves the part reads the same bytes, the probe
+            // declines below and a committed part fails the read as Transient,
+            // so a retried read starts with the new token.
+            if !is_probe && refreshed && !bearer_matches {
+                return Ok(PartAnswer::Unusable(Error::new(
+                    ErrorCode::Transient,
+                    "GCS credentials were refreshed during the read, and this endpoint gives \
+                     no generation pin that proves a part reads the same object; retry the read",
+                )));
+            }
+            if !PartAnswer::handles_status(response.status(), is_probe) {
+                let hint = parallel::retry_after(response.headers());
+                return Ok(PartAnswer::HttpError(
+                    media_part_error(response, &range).await,
+                    hint,
+                ));
+            }
+            // Different hop chains can settle at the same URL with different
+            // bearers, even when the validators coincide.
+            if !bearer_matches || !same_http_resource(&sender.expected_url, response.url()) {
+                return Ok(PartAnswer::Declined);
+            }
+            PartAnswer::from_response(response, &range, sender.total, &sender.guard, is_probe)
+        })
+    }
+}
+
+/// Choose how each media part proves that it carries the initial response's bytes.
+///
+/// Every part repeats the media request's `generation` selector, and a GCS
+/// generation names immutable bytes, so a pinned read checks that each part
+/// reports that generation and sends no `If-Match`. The JSON API's media ETag
+/// encodes the metageneration as well as the generation, and GCS compares an
+/// `If-Match` with it verbatim. A part conditioned on the ETag would therefore
+/// fail after a metadata-only update, and with HTTP 412 on every part if the
+/// tag were quoted.
+fn media_part_guard(
+    headers: &reqwest::header::HeaderMap,
+    generation: Option<&str>,
+) -> Option<PartGuard> {
+    // The JSON API's media ETag is bare and compared verbatim, so this
+    // guard, not the generic HTTP one, decides what each part sends.
+    let mut guard = PartGuard::for_provider_parts(headers)?;
+    let Some(pin) = generation.filter(|pin| !pin.is_empty()) else {
+        // Without a generation selector (an emulator that reports none), the
+        // ETag is the only guard. Send it as the response spelled it. Keep
+        // wildcard and list syntax quoted as a single entity tag.
+        if let Some((name, etag)) = &guard.repeat
+            && name == "etag"
+            && etag != "*"
+            && !etag.as_bytes().contains(&b',')
+        {
+            guard.precondition = Some((reqwest::header::IF_MATCH, etag.clone()));
+        }
+        return Some(guard);
+    };
+    guard.precondition = None;
+    let mut reported = headers.get_all(GENERATION_HEADER).iter();
+    match (reported.next(), reported.next()) {
+        (Some(value), None) if value.as_bytes() == pin.as_bytes() => {
+            guard.repeat = Some((GENERATION_HEADER.into(), value.clone()));
+        }
+        // An emulator that omits the header still has the ETag repeated.
+        (None, _) => {}
+        // A media response for another generation, or with conflicting
+        // values, cannot vouch for the parts. Finish on the one stream.
+        _ => return None,
+    }
+    Some(guard)
+}
+
+async fn media_part_error(mut response: reqwest::Response, range: &ByteRange) -> Error {
+    let status = response.status().as_u16();
+    let remaining = range.end_inclusive.expect("closed media part") - range.start + 1;
+    let limit = remaining.min(provider_error::SCAN_LIMIT as u64) as usize;
+    let mut body = Vec::with_capacity(limit);
+    while body.len() < limit {
+        let Ok(Some(chunk)) = response.chunk().await else {
+            break;
+        };
+        let take = chunk.len().min(limit - body.len());
+        body.extend_from_slice(&chunk[..take]);
+    }
+    map_status_to_error(status, std::str::from_utf8(&body).unwrap_or_default())
+}
+
 impl GcsBackend {
-    async fn download_bytes(
+    async fn media_request(
         &self,
         object: &GcsObjectRef,
         range_header: Option<&str>,
+        generation: Option<&str>,
         if_generation_match: Option<&str>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<reqwest::RequestBuilder> {
         let token = self.bearer_token().await?;
         let mut request = self
             .http
             .get(self.object_url(&object.bucket, &object.object))
             .query(&[("alt", "media")])
             .maybe_bearer_auth(token);
-        if let Some(generation) = object.generation_selector() {
-            request = request.query(&[("generation", generation.as_str())]);
+        if let Some(generation) = generation {
+            request = request.query(&[("generation", generation)]);
         }
         if let Some(generation) = if_generation_match {
             request = request.query(&[("ifGenerationMatch", generation)]);
@@ -1757,6 +2308,19 @@ impl GcsBackend {
         if let Some(range) = range_header {
             request = request.header(reqwest::header::RANGE, range);
         }
+        Ok(request)
+    }
+
+    async fn download_bytes(
+        &self,
+        object: &GcsObjectRef,
+        range_header: Option<&str>,
+        generation: Option<&str>,
+        if_generation_match: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let request = self
+            .media_request(object, range_header, generation, if_generation_match)
+            .await?;
         let response = self.send(request).await?;
         let response = ensure_success(response).await?;
         response.bytes().await.map(|b| b.to_vec()).map_err(|err| {
@@ -1767,37 +2331,63 @@ impl GcsBackend {
         })
     }
 
-    /// Streaming counterpart to `download_bytes`: yields a stream of
-    /// `bytes::Bytes` straight from reqwest's `bytes_stream()` — no
-    /// `to_vec()` copy and no mpsc bridge.
+    /// Streams the whole object, fetching guarded ranges for large media responses.
     async fn download_stream(
         &self,
         object: &GcsObjectRef,
+        generation: Option<&str>,
         if_generation_match: Option<&str>,
+        cancel: Option<CancellationToken>,
     ) -> Result<ovstorage_plugin::ReadStream> {
-        use futures::StreamExt;
-        let token = self.bearer_token().await?;
-        let mut request = self
-            .http
-            .get(self.object_url(&object.bucket, &object.object))
-            .query(&[("alt", "media")])
-            .maybe_bearer_auth(token);
-        if let Some(generation) = object.generation_selector() {
-            request = request.query(&[("generation", generation.as_str())]);
-        }
-        if let Some(generation) = if_generation_match {
-            request = request.query(&[("ifGenerationMatch", generation)]);
-        }
-        let response = self.send(request).await?;
+        let request = self
+            .media_request(object, None, generation, if_generation_match)
+            .await?;
+        let StorageResponse {
+            response,
+            media_headers,
+        } = self
+            .send_as(request, StorageRequest::Media { is_part: false })
+            .await?;
         let response = ensure_success(response).await?;
-        let stream = response.bytes_stream().map(|item| match item {
-            Ok(bytes) => Ok(bytes),
-            Err(err) => Err(Error::new(
-                ErrorCode::Transient,
-                format!("GCS streamed read: {err}"),
-            )),
-        });
-        Ok(Box::pin(stream))
+        let body = |response: reqwest::Response| -> ReadStream {
+            Box::pin(response.bytes_stream().map(|item| {
+                item.map_err(|err| {
+                    Error::new(ErrorCode::Transient, format!("GCS streamed read: {err}"))
+                })
+            }))
+        };
+        if response.status() == reqwest::StatusCode::OK
+            && let Some(headers) = media_headers
+            && let Some(total) = response.content_length()
+            && parallel::should_split(self.parallel.config(), total)
+            && let Some(guard) = media_part_guard(response.headers(), generation)
+        {
+            let expected_url = response.url().clone();
+            let verifier = StreamingVerifier::for_goog_hash(response.headers());
+            let stream = parallel::parallel_read_stream(ParallelRead {
+                origin: expected_url.clone(),
+                first: body(response),
+                span: ByteRange {
+                    start: 0,
+                    end_inclusive: Some(total - 1),
+                },
+                sender: Arc::new(GcsPartSender {
+                    backend: self.clone(),
+                    object: object.clone(),
+                    expected_url,
+                    expected_headers: headers,
+                    generation: generation.map(str::to_owned),
+                    if_generation_match: if_generation_match.map(str::to_owned),
+                    guard,
+                    total,
+                }),
+                limiter: self.parallel.clone(),
+                max_part_resumes: MAX_MEDIA_PART_RESUMES,
+            });
+            let stream = verified_stream(stream, verifier);
+            return Ok(parallel::cancellable_read_stream(stream, cancel));
+        }
+        Ok(body(response))
     }
 
     /// Single-shot multipart upload bundling JSON metadata + binary body.
@@ -1858,7 +2448,7 @@ impl GcsBackend {
             .map_err(|err| precondition_to_already_exists(err, &opts.if_dest))?;
         let object_resource: GcsObject = decode_json(response).await?;
         let parsed = parse_object(&object_resource)?;
-        let info = materialize_info(&target.resolved_address, parsed);
+        let info = materialize_written_info(&target.resolved_address, &object.object, parsed)?;
         Ok(WriteResult { info })
     }
 
@@ -1923,10 +2513,13 @@ impl GcsBackend {
         let request = HttpRequest {
             method: "PUT".to_string(),
             url: session_url.clone(),
-            headers: vec![(
-                "content-type".to_string(),
-                "application/octet-stream".to_string(),
-            )],
+            headers: ovstorage_plugin::product_identity::redirect_headers(
+                self.config.product_token.as_deref(),
+                vec![(
+                    "content-type".to_string(),
+                    "application/octet-stream".to_string(),
+                )],
+            ),
         };
         let scope = RedirectScope {
             physical_url_prefix: trim_session_query(&session_url),
@@ -2143,7 +2736,7 @@ impl GcsBackend {
         };
 
         let parsed = parse_object(&object_resource)?;
-        let info = materialize_info(&target.resolved_address, parsed);
+        let info = materialize_written_info(&target.resolved_address, &object.object, parsed)?;
         Ok(WriteStep::Done(WriteResult { info }))
     }
 
@@ -2205,7 +2798,7 @@ impl GcsBackend {
         let (message_payload, snapshot_generation) =
             match opts.message.as_deref().filter(|m| !m.is_empty()) {
                 Some(message) => {
-                    let source = self.fetch_object(src).await?;
+                    let source = self.fetch_object(src, false).await?;
                     let body = rewrite_metadata_body(&source, message);
                     (Some(body), source.generation)
                 }
@@ -2364,22 +2957,23 @@ fn trim_session_query(url: &str) -> String {
 
 /// `credential` is decided by the caller's auth branch: the public-bucket URL
 /// carries nothing, the service-account URL is V4-signed over this object and
-/// this method.
+/// this method. Generation preconditions ride as a request header, signed on
+/// service-account reads; `Range` and `User-Agent` stay unsigned.
 fn read_redirect(
     url: String,
     host: String,
     extra_headers: Vec<(String, String)>,
     credential: RedirectCredential,
+    product_token: Option<&str>,
+    expires_at: SystemTime,
 ) -> ReadRedirect {
-    // V4 only signs `host`; other headers (notably `Range`) pass through
-    // unsigned. Generation/etag preconditions ride in the signed query.
-    let mut headers = Vec::with_capacity(1 + extra_headers.len());
+    let mut headers = Vec::with_capacity(2 + extra_headers.len());
     headers.push(("host".into(), host));
     headers.extend(extra_headers);
     let request = HttpRequest {
         method: "GET".to_string(),
         url: url.clone(),
-        headers,
+        headers: ovstorage_plugin::product_identity::redirect_headers(product_token, headers),
     };
     // `x-goog-hash` is a multi-value composite (repeated headers or a
     // single comma-separated value, each tagged `crc32c=` / `md5=`).
@@ -2391,13 +2985,11 @@ fn read_redirect(
     checksum_headers.insert(ChecksumAlgorithm::crc32c(), "x-goog-hash".into());
     checksum_headers.insert(ChecksumAlgorithm::md5(), "x-goog-hash".into());
     let response_parsing = ResponseParsing {
-        // GCS interprets the SPI `if_match` etag as a numeric generation
-        // (`ifGenerationMatch=<n>`), and `parse_object` in the
-        // non-redirect path returns `etag = generation`. Pin the
-        // redirect's etag to the same surface (`x-goog-generation`) so
-        // a `stat -> read -> if_match=info.etag` round-trip stays
-        // generation-shaped; HTTP `ETag` is a separate value that would
-        // be rejected as a precondition token.
+        declared_etag: None,
+        // SPI `if_match` carries a numeric generation, as returned by
+        // `parse_object`. The follower compares the declared Strong response
+        // header against the pin before exposing body bytes. HTTP `ETag` is
+        // a separate value and is not a valid generation precondition.
         etag_header: Some("x-goog-generation".into()),
         etag_strength: EtagStrength::Strong,
         version_header: Some("x-goog-generation".into()),
@@ -2411,11 +3003,11 @@ fn read_redirect(
             "x-goog-stored-content-encoding".into(),
             "x-goog-hash".into(),
         ],
+        user_metadata_header_prefixes: vec!["x-goog-meta-".into()],
         content_checksum_header: Some("x-goog-hash".into()),
         content_checksum_algorithm: Some(ChecksumAlgorithm::crc32c()),
         checksum_headers,
     };
-    let expires_at = SystemTime::now() + Duration::from_secs(DEFAULT_EXPIRY_SECONDS);
     let scope = RedirectScope {
         physical_url_prefix: trim_session_query(&url),
         operations: AccessOps {
@@ -2568,8 +3160,7 @@ fn materialize_info(addr: &Url, parsed: ParsedObject) -> ObjectInfo {
 /// (`stat`, `list`, `list_versions`, `get_latest_version`). `generation`
 /// rides on every object resource those calls receive, so the pin is free
 /// and populated whatever the caller's `versioned_address` flag says.
-/// Write-completion callers keep [`materialize_info`], whose results carry
-/// no pin.
+/// Write and copy results go through [`materialize_written_info`].
 ///
 /// `generation_address` rebuilds the query from the generation alone, so a
 /// caller pin echoes as its canonical spelling and a `list_versions` /
@@ -2584,6 +3175,24 @@ fn materialize_versioned_info(addr: &Url, parsed: ParsedObject) -> Result<Object
         versioned_address,
         ..materialize_info(addr, parsed)
     })
+}
+
+/// [`materialize_versioned_info`] for a write or copy result. `parsed` is the
+/// object resource the insert, the resumable session's final chunk or the
+/// finished rewrite answered with, so its generation names the object that
+/// operation committed and the pin is the one `stat` reports for it. An
+/// object whose name ends in `/` is a directory marker, which `stat` reports
+/// as a directory kind without a pin.
+fn materialize_written_info(
+    addr: &Url,
+    object_name: &str,
+    parsed: ParsedObject,
+) -> Result<ObjectInfo> {
+    let mut info = materialize_versioned_info(addr, parsed)?;
+    if object_name.ends_with('/') {
+        info.versioned_address = None;
+    }
+    Ok(info)
 }
 
 fn inferred_directory_info(addr: &Url) -> ObjectInfo {
@@ -2630,6 +3239,20 @@ fn backend_item_info(parsed: ParsedObject) -> BackendItemInfo {
     }
 }
 
+/// Whose answer a response is, for the purpose of judging this connection's
+/// credential on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provenance {
+    /// The storage origin evaluated the bearer this request carried.
+    Origin,
+    /// A redirect hop crossed host or port and took the bearer with it, so
+    /// whatever answered did so to an unsigned request.
+    BearerStripped,
+    /// The content cache replayed a stored answer without forwarding this
+    /// request, so no origin evaluated this bearer.
+    CacheReplay,
+}
+
 /// Record what `response` says about `auth`'s credential.
 ///
 /// A refusal condemns the credential for everyone signing through it, so it
@@ -2646,7 +3269,7 @@ fn backend_item_info(parsed: ParsedObject) -> BackendItemInfo {
 /// an acceptance and no refusal.
 fn note_promotion_evidence(
     auth: &Authenticator,
-    bearer_survived: bool,
+    provenance: Provenance,
     response: &reqwest::Response,
 ) {
     // An anonymous connection has no credential to prove or to condemn, so an
@@ -2655,23 +3278,44 @@ fn note_promotion_evidence(
         return;
     }
     let status = response.status().as_u16();
-    // Judge in NEITHER direction an answer the credential did not reach. A hop
-    // that changed host or port took the `Authorization` header with it and
-    // reqwest never restores it, so a chain that returns to the configured
-    // endpoint still delivers a 200 fetched with no credential at all — and, the
-    // other way round, a redirect target wanting its own auth answers 401 to a
-    // request it was never given a bearer for. Counting that as a refusal would
-    // condemn the connection on every request, which is worse than the promotion
-    // it was protecting. A SAME-origin redirect keeps the bearer, so its verdict
-    // is ours and is judged normally.
-    if !bearer_survived {
-        tracing::debug!(
-            plugin = "gcs",
-            status,
-            "gcs: a redirect stripped this request's credential; recording no \
-             evidence in either direction"
-        );
-        return;
+    match provenance {
+        Provenance::Origin => {}
+        // Judge in NEITHER direction an answer the credential did not reach. A
+        // hop that changed host or port took the `Authorization` header with it
+        // and reqwest never restores it, so a chain that returns to the
+        // configured endpoint still delivers a 200 fetched with no credential at
+        // all — and, the other way round, a redirect target wanting its own auth
+        // answers 401 to a request it was never given a bearer for. Counting
+        // that as a refusal would condemn the connection on every request, which
+        // is worse than the promotion it was protecting. A SAME-origin redirect
+        // keeps the bearer, so its verdict is ours and is judged normally.
+        Provenance::BearerStripped => {
+            tracing::debug!(
+                plugin = "gcs",
+                status,
+                "gcs: a redirect stripped this request's credential; recording no \
+                 evidence in either direction"
+            );
+            return;
+        }
+        // A cache hit is a body the origin produced for some EARLIER request,
+        // and nginx keys its store on method, URL and a few validators but never
+        // on `Authorization`. It says the origin once accepted somebody's
+        // request for these bytes, not that it accepted this credential — and
+        // promotion is permanent here (`refresh` is `Unsupported`), so a hit
+        // must not promote. Nor is a replayed 401 the origin refusing THIS
+        // bearer. Only an answer the proxy demonstrably fetched for this request
+        // is the origin's verdict; `content_cache::origin_answered` draws that
+        // line.
+        Provenance::CacheReplay => {
+            tracing::debug!(
+                plugin = "gcs",
+                status,
+                "gcs: the content cache replayed this response without consulting the \
+                 origin; recording no evidence in either direction"
+            );
+            return;
+        }
     }
     if promotion::vetoes_promotion(status) {
         auth.note_refusal();
@@ -2753,7 +3397,7 @@ fn map_status_to_error(status: u16, body: &str) -> Error {
         408 | 504 => ErrorCode::DeadlineExceeded,
         429 | 503 => ErrorCode::ResourceExhausted,
         500..=599 => ErrorCode::Transient,
-        _ => ErrorCode::Transient,
+        status => ovstorage_plugin::http_status_error_code(status),
     };
     Error::new(code, format!("GCS returned HTTP {status}: {detail}"))
 }
@@ -2779,47 +3423,58 @@ fn precondition_to_already_exists(err: Error, if_dest: &IfDestExists) -> Error {
     err
 }
 
-// SPI: read with if_match returns ObjectModified on a precondition mismatch
-// (PreconditionFailed is reserved for write/update_metadata).
-fn read_precondition_to_modified(err: Error, opts: &ReadOptions) -> Error {
-    if opts.if_match.is_some() && err.code() == ErrorCode::PreconditionFailed {
-        return Error::new(ErrorCode::ObjectModified, err.message().to_string());
+/// The `User-Agent` this plugin sends. A stack-wide product identity (when a
+/// host declared one) leads the plugin's own token, so an origin's logs and
+/// access policies see the product ahead of the library that carried it.
+fn user_agent(product_token: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match product_token {
+        Some(product) => format!("{product} {HTTP_USER_AGENT}").into(),
+        None => HTTP_USER_AGENT.into(),
     }
-    err
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(HTTP_USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        // Redirects are followed; the policy only
-        // OBSERVES them, recording the hop that costs the request its bearer so
-        // the promotion rule can decline to judge an answer the credential did
-        // not earn. reqwest drops `Authorization` when host or port changes
-        // (`redirect::remove_sensitive_headers`) and never restores it, so the
-        // same test decides it here.
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if let Some(previous) = attempt.previous().last()
-                && (previous.host_str() != attempt.url().host_str()
-                    || previous.port_or_known_default() != attempt.url().port_or_known_default())
-            {
-                promotion::note_bearer_stripped();
-            }
-            // Matches `Policy::limited(10)`, the default this replaces, in both
-            // respects: it follows ten hops and FAILS on the eleventh rather
-            // than handing the caller an unfollowed `3xx` that would flow on
-            // into body parsing.
-            if attempt.previous().len() > 10 {
-                attempt.error("too many redirects")
-            } else {
-                attempt.follow()
-            }
-        }))
+/// The total timeout of every client this plugin builds. A redirect chain
+/// shares one (`FollowOptions::client_timeout`).
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn http_client_builder(product_token: Option<&str>) -> reqwest::ClientBuilder {
+    ovstorage_http::client_builder()
+        .user_agent(user_agent(product_token).into_owned())
+        .timeout(HTTP_TIMEOUT)
+        // The client follows nothing by itself. Every call site follows under
+        // the shared rule (`ovstorage_plugin::redirect_chain`), which decides
+        // hop by hop what a request carries: reqwest's own following drops
+        // `Authorization` only when host or port changes, forwards every
+        // other header wherever the chain goes, and never restores a
+        // credential when the chain returns.
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// The direct client and, when a content cache is configured, the cache
+/// client.
+fn build_http_clients(
+    cache: Option<&ovstorage_plugin::content_cache::ContentCache>,
+    product_token: Option<&str>,
+) -> Result<(reqwest::Client, Option<content_cache::CacheClient>)> {
+    let http = build_control_http_client(product_token)?;
+    let cache_http = cache
+        .map(|cache| content_cache::CacheClient::new(http_client_builder(product_token), cache))
+        .transpose()?;
+    Ok((http, cache_http))
+}
+
+/// The direct client: origin certificates verified, no redirect followed by
+/// the client itself, no proxy. It builds every request and carries token
+/// exchanges, Pub/Sub, writes, the control-plane probes, and every read the
+/// content cache does not.
+fn build_control_http_client(product_token: Option<&str>) -> Result<reqwest::Client> {
+    http_client_builder(product_token)
+        .http1_only()
         .build()
         .map_err(|err| {
             Error::new(
                 ErrorCode::Internal,
-                format!("failed to build GCS HTTP client: {err}"),
+                format!("failed to build GCS control HTTP client: {err}"),
             )
         })
 }
@@ -2844,6 +3499,12 @@ pub struct GcsConnectionConfig {
     pubsub_endpoint: Option<String>,
     pubsub_subscription: Option<String>,
     pubsub_pull_max: u32,
+    /// Stack-wide product token (`name/version`) the host forwarded, led into
+    /// the `User-Agent` of every client this connection builds and of every
+    /// read or write redirect it hands the host to follow.
+    product_token: Option<String>,
+    content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
+    parallel: ParallelReadConfig,
 }
 
 impl GcsConnectionConfig {
@@ -2863,6 +3524,8 @@ impl GcsConnectionConfig {
         }
         let pubsub_pull_max =
             optional_int(&request.config, "pubsub_pull_max", 1, 1000)?.unwrap_or(100) as u32;
+        let content_cache =
+            ovstorage_plugin::content_cache::ContentCache::from_config(&request.config)?;
         validate_credentials(&request.credentials)?;
         let address_root = address::parse(&format!("gs://{bucket}/"))?;
         Ok(Self {
@@ -2872,6 +3535,9 @@ impl GcsConnectionConfig {
             pubsub_endpoint,
             pubsub_subscription,
             pubsub_pull_max,
+            product_token: ovstorage_plugin::product_identity::product_token(&request.config),
+            content_cache,
+            parallel: ParallelReadConfig::from_config(&request.config)?,
         })
     }
 
@@ -2894,7 +3560,16 @@ impl GcsConnectionConfig {
             pubsub_endpoint: None,
             pubsub_subscription: None,
             pubsub_pull_max: 100,
+            product_token: None,
+            content_cache: None,
+            parallel: ParallelReadConfig::default(),
         })
+    }
+
+    /// The same config carrying the stack product token.
+    pub(crate) fn with_product_token(mut self, product_token: Option<String>) -> Self {
+        self.product_token = product_token;
+        self
     }
 }
 
@@ -2917,6 +3592,21 @@ impl GcsObjectRef {
         }
         None
     }
+}
+
+fn reject_pinned_generation_conflict(object: &GcsObjectRef, if_match: Option<&str>) -> Result<()> {
+    if let Some((generation, pin)) = object.generation_selector().zip(if_match)
+        && generation != pin
+    {
+        return Err(Error::new(
+            ErrorCode::PreconditionFailed,
+            format!("GCS address generation {generation} does not match the read pin {pin}"),
+        )
+        .with_context(ErrorContext::Identity {
+            new_etag: Some(generation),
+        }));
+    }
+    Ok(())
 }
 
 fn parse_gcs_address(addr: &Url) -> Result<GcsObjectRef> {
@@ -3167,6 +3857,14 @@ fn optional_int(
 
 fn gcs_capabilities(config: &GcsConnectionConfig) -> Capabilities {
     let supports_watch_directory = config.pubsub_subscription.is_some();
+    // File entries use the default noAcl object projection and the same
+    // metadata conversion as objects.get. SYSTEM_METADATA includes content-type.
+    let list_entry_fields = InfoFields::SIZE
+        | InfoFields::MTIME
+        | InfoFields::ETAG
+        | InfoFields::VERSION
+        | InfoFields::SYSTEM_METADATA
+        | InfoFields::USER_METADATA;
     Capabilities {
         supports_if_match_write: true,
         supports_no_overwrite_write: true,
@@ -3179,13 +3877,16 @@ fn gcs_capabilities(config: &GcsConnectionConfig) -> Capabilities {
         supports_write_stream: true,
         supports_write_redirect: true,
         supports_delete: true,
+        supports_if_match_delete: true,
         supports_server_side_copy: true,
         supports_server_side_rename: false,
         supports_atomic_rename: false,
         has_real_directories: false,
         supports_list: true,
-        supports_list_stream: true,
         wants_list_backed_stat: true,
+        list_entry_fields,
+        // objects.get withholds hashes when the object requires a customer-supplied key.
+        stat_fields: list_entry_fields,
         supports_recursive_list: true,
         supports_create_directory: true,
         supports_delete_directory: true,
@@ -3205,7 +3906,6 @@ fn gcs_capabilities(config: &GcsConnectionConfig) -> Capabilities {
         } else {
             ChangeKindSet::empty()
         },
-        watch_directory_resumable: false,
         watch_directory_max_lag: supports_watch_directory.then_some(Duration::from_secs(30)),
         redirect_size_threshold: None,
     }
@@ -3316,9 +4016,36 @@ pub fn __test_only_backend(
     config: GcsConnectionConfig,
     credentials: SecretBundle,
 ) -> Result<GcsBackend> {
-    let http = build_http_client()?;
+    let (http, cache_http) = build_http_clients(
+        config.content_cache.as_ref(),
+        config.product_token.as_deref(),
+    )?;
     let authenticator = Arc::new(Authenticator::new(&credentials, http.clone())?);
-    Ok(GcsBackend::new(config, http, authenticator))
+    Ok(GcsBackend::new(
+        config,
+        http,
+        cache_http,
+        authenticator,
+        &Default::default(),
+    ))
+}
+
+/// Route storage requests through a test client with fixture-specific DNS and TLS trust.
+#[doc(hidden)]
+pub fn __test_only_set_storage_client(backend: &mut GcsBackend, client: reqwest::Client) {
+    backend.http = client;
+}
+
+/// Test-only: run `future` with `evidence` installed as the operation's
+/// acceptance sink, the way `GcsLayer` does around every operation slot, so a
+/// test driving `GcsBackend` directly can observe whether a response was
+/// credited as the origin's acceptance of this credential.
+#[doc(hidden)]
+pub async fn __test_only_with_operation_evidence<T>(
+    evidence: Arc<ovstorage_plugin::connection::promotion::OperationEvidence>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    promotion::with_operation_evidence(evidence, future).await
 }
 
 ovstorage_plugin::ovstorage_layer_plugin!(backend, GcsLayerFactory::default);
@@ -3328,6 +4055,7 @@ mod tests {
     use futures::TryStreamExt as _;
 
     use super::*;
+
     fn request(bucket: &str) -> ConnectionRequest {
         let mut config = HashMap::new();
         config.insert("bucket".into(), ConfigValue::String(bucket.into()));
@@ -3372,6 +4100,10 @@ mod tests {
                 "endpoint",
                 "pubsub_subscription",
                 "pubsub_pull_max",
+                "content_cache_url",
+                "content_cache_tls_verify",
+                "parallel_read_part_bytes",
+                "parallel_read_max_in_flight",
             ]
         );
         assert_eq!(
@@ -3415,7 +4147,6 @@ mod tests {
     async fn add_connection_reports_native_capabilities() {
         let caps = layer_root_caps(&request("asset-bucket")).await;
         assert!(caps.supports_native_metadata_patch);
-        assert!(caps.supports_list_stream);
         assert!(!caps.supports_watch_directory);
     }
 
@@ -3432,8 +4163,131 @@ mod tests {
         assert!(!caps.watch_directory_kinds.modified);
         assert!(caps.watch_directory_kinds.deleted);
         assert!(caps.watch_directory_kinds.metadata_changed);
-        assert!(!caps.watch_directory_resumable);
         assert_eq!(caps.watch_directory_max_lag, Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn duplicate_runtime_root_is_rejected_without_registration() {
+        use ovstorage_plugin::{
+            BackendFactory as _, ConnectionKey, LayerConnectionRequest, Request,
+        };
+        let layer = GcsLayerFactory::default()
+            .create_backend("gcs", &ovstorage_plugin::LayerConfig::new(), None)
+            .await
+            .unwrap();
+        let add = |connection: ConnectionRequest| {
+            Request::new(LayerConnectionRequest {
+                target: "gcs".into(),
+                connection,
+            })
+        };
+        let first = layer
+            .add_connection(add(request("shared-bucket")), None)
+            .await
+            .unwrap();
+        let err = layer
+            .add_connection(add(request("shared-bucket")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        assert!(err.message().contains("gs://shared-bucket"), "{err:?}");
+        // The refusal lands before the credential is touched: an ADC path
+        // `Authenticator::new` would fail to read still reports the conflict.
+        let missing_adc = tempfile::tempdir().unwrap().path().join("adc.json");
+        let mut invalid_credentials = request("shared-bucket");
+        invalid_credentials.credentials.fields.insert(
+            "file_path".into(),
+            SecretValue::Bytes(SecretBytes(missing_adc.display().to_string().into_bytes())),
+        );
+        let err = layer
+            .add_connection(add(invalid_credentials), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        let (snapshot, _) = layer
+            .list_connections(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.connections.len(), 1);
+        assert_eq!(snapshot.connections[0].id, first.id);
+        let (roots, _) = layer
+            .list_address_roots(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(roots.roots.len(), 1);
+        assert_eq!(roots.roots[0].connection_id.as_ref(), Some(&first.id));
+        layer
+            .add_connection(add(request("other-bucket")), None)
+            .await
+            .unwrap();
+        layer
+            .remove_connection(
+                Request::new(ConnectionKey {
+                    target: "gcs".into(),
+                    id: first.id,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        layer
+            .add_connection(add(request("shared-bucket")), None)
+            .await
+            .unwrap();
+    }
+
+    /// Request validation (`InvalidArgument`) runs before the root reservation
+    /// (`RouteConflict`), so a malformed second add for an already-served root
+    /// reports the malformed request rather than the conflict.
+    #[tokio::test]
+    async fn invalid_argument_precedes_route_conflict_on_duplicate_root() {
+        use ovstorage_plugin::{BackendFactory as _, LayerConnectionRequest, Request};
+        let layer = GcsLayerFactory::default()
+            .create_backend("gcs", &ovstorage_plugin::LayerConfig::new(), None)
+            .await
+            .unwrap();
+        let add = |connection: ConnectionRequest| {
+            Request::new(LayerConnectionRequest {
+                target: "gcs".into(),
+                connection,
+            })
+        };
+        layer
+            .add_connection(add(request("shared-bucket")), None)
+            .await
+            .unwrap();
+        let mut mismatched = request("shared-bucket");
+        mismatched.backend_kind = "not-gcs".into();
+        let err = layer
+            .add_connection(add(mismatched), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    }
+
+    /// The anonymous fallback serving a bucket is not an incumbent: the first
+    /// real connection for that bucket is admitted, and a second one is not.
+    #[tokio::test]
+    async fn fallback_served_bucket_admits_its_first_connection() {
+        use ovstorage_plugin::{BackendFactory as _, LayerConnectionRequest, Request};
+        let mut config = ovstorage_plugin::LayerConfig::new();
+        config.insert(
+            "anonymous_fallback".into(),
+            ConfigValue::Toml("anonymous_fallback = [\"gs\"]\n".into()),
+        );
+        let layer = GcsLayerFactory::default()
+            .create_backend("gcs", &config, None)
+            .await
+            .unwrap();
+        let add = || {
+            Request::new(LayerConnectionRequest {
+                target: "gcs".into(),
+                connection: request("shared-bucket"),
+            })
+        };
+        layer.add_connection(add(), None).await.unwrap();
+        let err = layer.add_connection(add(), None).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
     }
 
     #[test]
@@ -3467,6 +4321,122 @@ mod tests {
     }
 
     #[test]
+    fn connection_config_parses_content_cache_settings() {
+        let mut req = request("asset-bucket");
+        req.config.insert(
+            ovstorage_plugin::content_cache::URL_KEY.into(),
+            ConfigValue::String("https://cache.example:8443".into()),
+        );
+        req.config.insert(
+            ovstorage_plugin::content_cache::TLS_VERIFY_KEY.into(),
+            ConfigValue::Bool(false),
+        );
+
+        let config = GcsConnectionConfig::from_request(&req).unwrap();
+        let cache = config.content_cache.expect("content cache is configured");
+        assert_eq!(cache.proxy.as_str(), "https://cache.example:8443/");
+        assert!(!cache.tls_verify);
+    }
+
+    /// Only an `https` origin can take the cache route, and no test origin is
+    /// one the direct client would trust, so the requests name a logical
+    /// `https` origin whose port accepts and closes every connection: a
+    /// request sent direct fails there at once and is counted, while the relay
+    /// delivers a cache-routed one to `origin` whatever authority it names.
+    #[tokio::test]
+    async fn metadata_and_anonymous_media_use_the_cache_while_bearer_media_and_writes_go_direct() {
+        use ovstorage_plugin_test::{
+            CannedHttpResponse, ProxyMode, ScriptedForwardProxy, ScriptedHttpServer,
+            request_has_header,
+        };
+
+        let origin = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", "{}"));
+        let proxy = ScriptedForwardProxy::spawn(ProxyMode::Relay {
+            upstream: origin.endpoint().to_string(),
+        });
+        let direct = ScriptedForwardProxy::spawn_refusing();
+        let logical_origin = direct.https_endpoint();
+        let mut req = request("asset-bucket");
+        req.config.insert(
+            "endpoint".into(),
+            ConfigValue::String(logical_origin.clone()),
+        );
+        req.config.insert(
+            ovstorage_plugin::content_cache::URL_KEY.into(),
+            ConfigValue::String(proxy.endpoint().to_string()),
+        );
+        let config = GcsConnectionConfig::from_request(&req).unwrap();
+        let (http, cache_http) = build_http_clients(
+            config.content_cache.as_ref(),
+            config.product_token.as_deref(),
+        )
+        .unwrap();
+        let auth = Arc::new(Authenticator::new(&req.credentials, http.clone()).unwrap());
+        let backend = GcsBackend::new(config, http, cache_http, auth, &Default::default());
+
+        let object_path = "/storage/v1/b/asset-bucket/o/a.usd";
+        let metadata_url = format!("{logical_origin}{object_path}");
+        backend
+            .send(backend.http.get(&metadata_url))
+            .await
+            .expect("metadata request succeeds through cache");
+        assert_eq!(proxy.hits(), 1);
+        assert_eq!(origin.hits(), 1);
+        let cached = proxy.requests();
+        let transmitted = format!("{}{object_path}", direct.endpoint());
+        assert!(
+            cached[0].starts_with(&format!("GET {transmitted} HTTP/1.1\r\n")),
+            "the proxy receives the absolute-form origin URL flipped to http: {}",
+            cached[0]
+        );
+        assert!(request_has_header(
+            &cached[0],
+            "Cache-Control",
+            "no-cache, no-store"
+        ));
+
+        // Bearer media goes straight to the origin; anonymous media is the
+        // payload the cache serves.
+        let media_url = format!("{metadata_url}?alt=media&generation=42");
+        backend
+            .send(backend.http.get(&media_url).bearer_auth("user-token"))
+            .await
+            .expect_err("bearer media goes direct, where nothing answers");
+        assert_eq!(proxy.hits(), 1, "bearer media never reaches the cache");
+        assert_eq!(direct.accepts(), 1, "the bearer media went direct");
+        backend
+            .send(backend.http.get(&media_url))
+            .await
+            .expect("anonymous media request succeeds through cache");
+        assert_eq!(proxy.hits(), 2, "anonymous media takes the cache");
+        assert_eq!(origin.hits(), 2);
+        assert_eq!(direct.accepts(), 1);
+
+        let write_url =
+            format!("{logical_origin}/upload/storage/v1/b/asset-bucket/o?uploadType=media");
+        backend
+            .send(backend.http.post(write_url).body("bytes"))
+            .await
+            .expect_err("the write goes direct, where nothing answers");
+        assert_eq!(proxy.hits(), 2, "writes bypass the content cache");
+        assert_eq!(direct.accepts(), 2, "the write went direct");
+
+        // A plain-http origin never meets the cache, whatever the class: no
+        // cache can tell it from an https origin rewritten for the proxy hop.
+        let plain_metadata_url = format!("{}{object_path}", origin.endpoint());
+        backend
+            .send(backend.http.get(&plain_metadata_url))
+            .await
+            .expect("plain-http metadata succeeds direct");
+        assert_eq!(proxy.hits(), 2, "plain-http metadata bypasses the cache");
+        assert_eq!(origin.hits(), 3, "the origin answers it directly");
+        assert!(
+            !request_has_header(&origin.requests()[2], "Cache-Control", "no-cache, no-store"),
+            "a direct request carries no cache directive"
+        );
+    }
+
+    #[test]
     fn parser_extracts_object_path_and_selector() {
         // `address::parse` canonicalizes before this parser sees the input: dot
         // segments resolve, percent-escapes decode — so `%2F` arrives as a real
@@ -3474,7 +4444,7 @@ mod tests {
         // carries none. The selector is the parsed query, so it carries no
         // leading `?` either.
         let parsed = parse_gcs_address(
-            &address::parse("gs://asset-bucket/a//../b.%2F?generation=7&x=y#frag").unwrap(),
+            &address::parse("gs://asset-bucket/a/x/../b.%2F?generation=7&x=y#frag").unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -3486,6 +4456,12 @@ mod tests {
             }
         );
         assert_eq!(parsed.generation_selector().as_deref(), Some("7"));
+        assert_eq!(
+            address::parse("gs://asset-bucket/a//../b.%2F?generation=7&x=y#frag")
+                .unwrap()
+                .as_str(),
+            "gs://asset-bucket/a/b./?generation=7&x=y"
+        );
     }
 
     #[test]
@@ -3541,8 +4517,9 @@ mod tests {
             Some("gs://asset-bucket/dir/file.txt?generation=42")
         );
 
-        // No generation, no pin; and the write-side `materialize_info`
-        // never pins even when a generation is present.
+        // No generation, no pin; and the bare `materialize_info`, which
+        // builds the info of a streamed read, never pins even when a
+        // generation is present.
         let bare: GcsObject = serde_json::from_str(r#"{"name":"dir/file.txt"}"#).unwrap();
         let info = materialize_versioned_info(&address, parse_object(&bare).unwrap()).unwrap();
         assert_eq!(info.versioned_address, None);
@@ -3587,9 +4564,13 @@ mod tests {
         );
         assert_eq!(map_status_to_error(500, "").code(), ErrorCode::Transient);
         assert_eq!(map_status_to_error(502, "").code(), ErrorCode::Transient);
-        // Non-classified statuses surface as Transient (proxy/gateway weirdness),
-        // never Internal — Internal is reserved for plugin-detected logic bugs.
-        assert_eq!(map_status_to_error(418, "").code(), ErrorCode::Transient);
+        // Unknown client refusals are terminal; unclassified redirects remain
+        // retryable according to the shared fallback.
+        assert_eq!(
+            map_status_to_error(418, "").code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(map_status_to_error(302, "").code(), ErrorCode::Transient);
     }
 
     #[test]
@@ -3917,11 +4898,133 @@ mod tests {
             "storage.googleapis.com".into(),
             vec![("range".into(), "bytes=0-1023".into())],
             RedirectCredential::None,
+            None,
+            SystemTime::now() + Duration::from_secs(DEFAULT_EXPIRY_SECONDS),
         );
         let headers = &redirect.request.headers;
         assert_eq!(headers[0].0, "host");
         assert_eq!(headers[1].0, "range");
         assert_eq!(headers[1].1, "bytes=0-1023");
+    }
+
+    async fn assert_read_redirect_generation_preconditions(service_account: bool) {
+        use ovstorage_plugin_test::scripted_http::{CannedHttpResponse, ScriptedHttpServer};
+
+        let origin = ScriptedHttpServer::spawn(CannedHttpResponse::new(
+            "500 Internal Server Error",
+            "unexpected request",
+        ));
+        let mut req = request("bkt");
+        req.config.insert(
+            "endpoint".into(),
+            ConfigValue::String(origin.endpoint().into()),
+        );
+        if service_account {
+            let key = serde_json::json!({
+                "type": "service_account",
+                "client_email": "tester@example.iam.gserviceaccount.com",
+                "private_key": include_str!("../tests/synthetic_rsa_pkcs8.pem"),
+                "token_uri": format!("{}/token", origin.endpoint()),
+            });
+            req.credentials.fields.insert(
+                "service_account_key".into(),
+                SecretValue::Bytes(SecretBytes(key.to_string().into_bytes())),
+            );
+        }
+        let config = GcsConnectionConfig::from_request(&req).unwrap();
+        let backend = __test_only_backend(config, req.credentials).unwrap();
+        for generation in [None, Some("42"), Some("99")] {
+            for pin in [None, Some("42")] {
+                let selector = generation
+                    .map(|g| format!("?generation={g}"))
+                    .unwrap_or_default();
+                let result = backend
+                    .read(
+                        make_target(&format!("gs://bkt/x.txt{selector}")),
+                        ReadOptions {
+                            if_match: pin.map(str::to_owned),
+                            range: Some(ByteRange {
+                                start: 1,
+                                end_inclusive: Some(3),
+                            }),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await;
+                if generation
+                    .zip(pin)
+                    .is_some_and(|(generation, pin)| generation != pin)
+                {
+                    let err = result
+                        .expect_err("conflicting address generation must not mint a redirect");
+                    assert_eq!(err.code(), ErrorCode::PreconditionFailed);
+                    assert_eq!(
+                        err.context(),
+                        Some(&ErrorContext::Identity {
+                            new_etag: generation.map(str::to_owned),
+                        })
+                    );
+                    assert!(err.to_string().contains("99"));
+                    assert!(err.to_string().contains("42"));
+                    continue;
+                }
+                let ReadResult::Redirect(redirect) = result.unwrap() else {
+                    panic!("XML read must return a redirect");
+                };
+                let url = url::Url::parse(&redirect.request.url).unwrap();
+                let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                assert_eq!(query.get("generation").map(String::as_str), generation);
+                assert!(!query.contains_key("ifGenerationMatch"));
+                assert_eq!(redirect.request.method, "GET");
+                let mut expected_headers = vec![(
+                    "host".into(),
+                    origin.endpoint().trim_start_matches("http://").into(),
+                )];
+                if let Some(pin) = pin {
+                    expected_headers.push((GCS_IF_GENERATION_MATCH_HEADER.into(), pin.into()));
+                }
+                expected_headers.push(("range".into(), "bytes=1-3".into()));
+                assert_eq!(redirect.request.headers, expected_headers);
+                let credential = if service_account {
+                    let expected_signed_headers = if pin.is_some() {
+                        "host;x-goog-if-generation-match"
+                    } else {
+                        "host"
+                    };
+                    assert_eq!(query["X-Goog-SignedHeaders"], expected_signed_headers);
+                    assert_eq!(query.len(), 6 + usize::from(generation.is_some()));
+                    RedirectCredential::Request
+                } else {
+                    assert_eq!(
+                        redirect.request.url,
+                        format!("{}/bkt/x.txt{selector}", origin.endpoint())
+                    );
+                    RedirectCredential::None
+                };
+                assert_eq!(redirect.scope.credential, credential);
+                assert_eq!(
+                    effective_redirect_credential(credential, &redirect.request.headers),
+                    credential
+                );
+                assert!(redirect_is_delegable(credential, &redirect.request.headers));
+            }
+        }
+        assert_eq!(
+            origin.hits(),
+            0,
+            "redirect construction and local refusal require no HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_read_redirect_generation_preconditions() {
+        assert_read_redirect_generation_preconditions(false).await;
+    }
+
+    #[tokio::test]
+    async fn signed_read_redirect_generation_preconditions() {
+        assert_read_redirect_generation_preconditions(true).await;
     }
 
     #[test]
@@ -3931,6 +5034,8 @@ mod tests {
             "storage.googleapis.com".into(),
             Vec::new(),
             RedirectCredential::None,
+            None,
+            SystemTime::now() + Duration::from_secs(DEFAULT_EXPIRY_SECONDS),
         );
         let parsing = &redirect.response_parsing;
         assert_eq!(
@@ -3964,22 +5069,22 @@ mod tests {
 
     #[test]
     fn read_redirect_pins_etag_header_to_x_goog_generation() {
-        // GCS interprets the SPI `if_match` etag as a generation
-        // (`ifGenerationMatch=<n>`), and the non-redirect path
-        // (`parse_object`) sets `ObjectInfo.etag = generation`. The
-        // redirect path must match so a `stat -> read -> if_match`
-        // round-trip stays generation-shaped; HTTP `ETag` would be
-        // rejected as a precondition token.
+        // The non-redirect path sets `ObjectInfo.etag = generation`.
+        // Redirects declare the corresponding Strong response header so the
+        // follower can compare it against `if_match` before exposing bytes,
+        // and returned metadata keeps the same generation-shaped validator.
         let redirect = read_redirect(
             "https://storage.googleapis.com/b/o?X-Goog-Signature=zz".into(),
             "storage.googleapis.com".into(),
             Vec::new(),
             RedirectCredential::None,
+            None,
+            SystemTime::now() + Duration::from_secs(DEFAULT_EXPIRY_SECONDS),
         );
         assert_eq!(
             redirect.response_parsing.etag_header.as_deref(),
             Some("x-goog-generation"),
-            "redirect must extract etag from x-goog-generation so it round-trips to ifGenerationMatch",
+            "redirect must declare x-goog-generation as the response validator for the read pin",
         );
         assert_eq!(
             redirect.response_parsing.etag_strength,
@@ -4008,6 +5113,8 @@ mod tests {
             "storage.googleapis.com".into(),
             Vec::new(),
             RedirectCredential::None,
+            None,
+            SystemTime::now() + Duration::from_secs(DEFAULT_EXPIRY_SECONDS),
         );
         let map = &redirect.response_parsing.checksum_headers;
         let crc_header = map.get(&ChecksumAlgorithm::crc32c()).expect("crc32c entry");
@@ -4048,6 +5155,32 @@ mod tests {
         assert!("foo/bar".starts_with(&marker));
     }
 
+    /// The stack-wide product identity the host forwards under
+    /// `ovstorage_product_name` / `ovstorage_product_version` is parsed onto
+    /// the connection config and leads this plugin's own token in the
+    /// `User-Agent` every client the connection builds sends.
+    #[test]
+    fn forwarded_product_identity_leads_the_user_agent() {
+        // Absent a declared identity, the plugin's own token stands alone.
+        assert_eq!(user_agent(None), HTTP_USER_AGENT);
+
+        let mut req = request("bkt");
+        req.config.insert(
+            ovstorage_plugin::product_identity::PRODUCT_NAME_KEY.into(),
+            ConfigValue::String("AcmeApp".into()),
+        );
+        req.config.insert(
+            ovstorage_plugin::product_identity::PRODUCT_VERSION_KEY.into(),
+            ConfigValue::String("4.2".into()),
+        );
+        let config = GcsConnectionConfig::from_request(&req).unwrap();
+        assert_eq!(config.product_token.as_deref(), Some("AcmeApp/4.2"));
+        assert_eq!(
+            user_agent(config.product_token.as_deref()),
+            format!("AcmeApp/4.2 {HTTP_USER_AGENT}")
+        );
+    }
+
     fn make_backend(bucket: &str) -> Arc<GcsBackend> {
         make_backend_at(bucket, "https://storage.googleapis.com")
     }
@@ -4057,9 +5190,19 @@ mod tests {
         req.config
             .insert("endpoint".into(), ConfigValue::String(endpoint.to_string()));
         let config = GcsConnectionConfig::from_request(&req).unwrap();
-        let http = build_http_client().unwrap();
+        let (http, cache_http) = build_http_clients(
+            config.content_cache.as_ref(),
+            config.product_token.as_deref(),
+        )
+        .unwrap();
         let auth = Authenticator::new(&req.credentials, http.clone()).unwrap();
-        Arc::new(GcsBackend::new(config, http, Arc::new(auth)))
+        Arc::new(GcsBackend::new(
+            config,
+            http,
+            cache_http,
+            Arc::new(auth),
+            &Default::default(),
+        ))
     }
 
     fn make_target(addr: &str) -> ResolvedTarget {

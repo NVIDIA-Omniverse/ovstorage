@@ -14,12 +14,13 @@
 use ovstorage_integration_tests::app_suite;
 
 app_suite! {
-    backends: [File, Azure, S3, Gcs, Huggingface],
+    backends: [File, Azure, S3, Gcs, Huggingface, HuggingfaceWrite, HuggingfaceBucket, HuggingfacePublicBucket],
     scenarios: [
         write_stat_read,
+        write_creates_missing_ancestors,
         delete,
         list_prefix_delimiter,
-        list_recursive_and_pagination,
+        list_recursive_and_streaming,
         copy,
         rename,
         update_metadata,
@@ -36,6 +37,7 @@ app_suite! {
         directory_marker_ops,
         list_versions,
         get_latest_version,
+        hf_commit_message_lands,
         read_only_list_stat_read,
         read_only_range_read,
         read_only_version_pinning,

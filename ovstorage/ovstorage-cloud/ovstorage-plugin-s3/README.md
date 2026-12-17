@@ -72,11 +72,17 @@ wire-protocol handling.
     quoting, checksum mapping, version-id extraction.
   - `subscription.rs`: S3 / EventBridge notification parsing,
     metadata / recursion filters, receipt-handle stale classification.
-- `tests/precondition.rs`, `tests/multipart_state_machine.rs` —
+- `tests/s3_objects/precondition.rs`, `tests/s3_objects/multipart_state_machine.rs` —
   integration tests driving the SDK against an in-process HTTP server
   (the backend's `endpoint` points at `127.0.0.1`): precondition /
   redirect shapes and the multipart `WriteStep::Redirects` +
   `continue_write` ETag flow.
-- `tests/sqs_watch_subscription.rs` — drives `watch_directory` against
+- `tests/s3_objects/copy_destination_preflight.rs` — scripted destination HEAD
+  refusals and successful conditional copy/rename with retained headers,
+  plus AWS native conditional headers and refusals without a HEAD.
+- `tests/s3_objects/copy_destination_fallback.rs` — composed stacks use native conditional
+  copies to preserve metadata and checksums, and propagate destination
+  pre-flight refusals without invoking host fallback.
+- `tests/s3_objects/sqs_watch_subscription.rs` — drives `watch_directory` against
   an in-process **awsJson1.0** SQS fixture (receive / delete, ack
   ordering, long-poll cancellation, batch-failure classification).

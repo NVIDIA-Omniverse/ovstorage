@@ -14,9 +14,10 @@ use futures::Stream;
 use futures::StreamExt;
 use ovstorage_plugin::{
     AccessDecision, AccessOps, BackendId, ByteRange, CancellationToken, Capabilities, ChecksumSet,
-    CopyOptions, DeleteOptions, IfDestExists, ListOptions, ListVersionsOptions, ObjectInfo,
-    ObjectKind, ReadOptions, ReadResult, RedirectResult, RedirectResultBatch, RenameOptions,
-    ResolvedTarget, StatOptions, UpdateMetadataOptions, Url, WriteOptions, WriteStep,
+    CopyOptions, DeleteOptions, EtagStrength, IfDestExists, InfoFields, ListOptions,
+    ListVersionsOptions, ObjectInfo, ObjectKind, ReadOptions, ReadResult, RedirectResult,
+    RedirectResultBatch, RenameOptions, ResolvedTarget, StatOptions, UpdateMetadataOptions, Url,
+    WriteOptions, WriteStep,
 };
 use ovstorage_plugin_services_client::auth::DiscoveryState;
 use ovstorage_plugin_services_client::backend::OmniverseStorageBackend;
@@ -40,6 +41,7 @@ struct Recorded {
     completed_multiparts: Vec<fo::CompleteMultipartUploadRequest>,
     aborted_multiparts: Vec<fo::AbortMultipartUploadRequest>,
     stat_calls: u32,
+    list_stat_requests: Vec<ff::ListStatRequest>,
     copy_requests: Vec<fo::CopyRequest>,
     move_requests: Vec<fo::MoveRequest>,
     read_calls: Vec<fo::ReadRequest>,
@@ -52,6 +54,41 @@ struct Recorded {
     /// rather than in a constructor argument so a test can flip it without
     /// threading a parameter through six `spawn_fake_server_*` wrappers.
     update_metadata_behavior: UpdateMetadataBehavior,
+    /// How `Stat` populates `ResourceInfo.resource_identity`.
+    stat_identity_behavior: IdentityBehavior,
+    /// How commit RPCs (`Write`, `CompleteRedirectUpload`,
+    /// `CompleteMultipartUpload`, `Copy`, `Move`) populate `resource_identity`.
+    commit_identity_behavior: IdentityBehavior,
+    /// String keys the fake metadata service returns only for one URI, layered
+    /// over its shared entries, so a test can tell an address read from an
+    /// identity read.
+    metadata_by_uri: Vec<(String, Vec<(String, String)>)>,
+}
+
+/// How a fake RPC populates `ResourceIdentity` on its response.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityBehavior {
+    #[default]
+    Populated,
+    Missing,
+    Empty,
+}
+
+impl IdentityBehavior {
+    fn into_resource_identity(
+        self,
+        default_encoded: impl Into<String>,
+    ) -> Option<fo::ResourceIdentity> {
+        match self {
+            IdentityBehavior::Populated => Some(fo::ResourceIdentity {
+                encoded_identity: default_encoded.into(),
+            }),
+            IdentityBehavior::Missing => None,
+            IdentityBehavior::Empty => Some(fo::ResourceIdentity {
+                encoded_identity: String::new(),
+            }),
+        }
+    }
 }
 
 /// How `FakeMetadataService::update_metadata` answers. `AlwaysFail` is the
@@ -93,6 +130,8 @@ enum ReadServerBehavior {
     /// Server rejects with NOT_FOUND — simulates an identity supplied
     /// via if_match that the service cannot honor.
     RejectNotFound,
+    /// Server explicitly refuses the supplied identity precondition.
+    RejectFailedPrecondition,
 }
 
 #[derive(Clone)]
@@ -127,6 +166,7 @@ impl Default for VersionServerBehavior {
 struct CapabilityServerBehavior {
     folder_mode: Option<ff::FolderMode>,
     optimistic_supports_write: Option<bool>,
+    optimistic_supports_delete: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -160,16 +200,22 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         &self,
         req: Request<fo::StatRequest>,
     ) -> std::result::Result<Response<fo::StatResponse>, Status> {
-        self.recorded.lock().unwrap().stat_calls += 1;
+        let stat_identity_behavior = {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.stat_calls += 1;
+            recorded.stat_identity_behavior
+        };
         let address = req.into_inner().resource_address;
-        if address.contains("missing") {
+        if address.ends_with('/') {
+            return Err(Status::invalid_argument("Cannot stat a folder"));
+        }
+        if address.contains("missing") || address.contains("folder") {
             return Err(Status::not_found("simulated missing object"));
         }
         Ok(Response::new(fo::StatResponse {
             resource_info: Some(fo::ResourceInfo {
-                resource_identity: Some(fo::ResourceIdentity {
-                    encoded_identity: format!("identity:{address}"),
-                }),
+                resource_identity: stat_identity_behavior
+                    .into_resource_identity(format!("identity:{address}")),
                 metadata: Some(fo::Metadata {
                     data_object_size: Some(42),
                     last_modified_timestamp: None,
@@ -187,6 +233,9 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         let behavior = self.read_behavior.lock().unwrap().clone();
         if matches!(behavior, ReadServerBehavior::RejectNotFound) {
             return Err(Status::not_found("simulated rejected identity"));
+        }
+        if matches!(behavior, ReadServerBehavior::RejectFailedPrecondition) {
+            return Err(Status::failed_precondition("simulated rejected identity"));
         }
         let (tx, rx) = mpsc::channel(8);
         let total_size: u64 = match &behavior {
@@ -238,7 +287,9 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
                 .await
                 .ok();
             }
-            ReadServerBehavior::Empty | ReadServerBehavior::RejectNotFound => {}
+            ReadServerBehavior::Empty
+            | ReadServerBehavior::RejectNotFound
+            | ReadServerBehavior::RejectFailedPrecondition => {}
         }
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -257,6 +308,9 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         let behavior = self.read_behavior.lock().unwrap().clone();
         if matches!(behavior, ReadServerBehavior::RejectNotFound) {
             return Err(Status::not_found("simulated missing object"));
+        }
+        if matches!(behavior, ReadServerBehavior::RejectFailedPrecondition) {
+            return Err(Status::failed_precondition("simulated rejected identity"));
         }
         let (tx, rx) = mpsc::channel(8);
         // First: ResourceInfo.
@@ -321,7 +375,9 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
                 .await
                 .ok();
             }
-            ReadServerBehavior::Empty | ReadServerBehavior::RejectNotFound => {}
+            ReadServerBehavior::Empty
+            | ReadServerBehavior::RejectNotFound
+            | ReadServerBehavior::RejectFailedPrecondition => {}
         }
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -392,12 +448,13 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
                 .ok();
             }
             WriteServerBehavior::Inline => {
+                let commit_identity_behavior =
+                    self.recorded.lock().unwrap().commit_identity_behavior;
                 tx.send(Ok(fo::WriteResponse {
                     write_response_type: Some(fo::write_response::WriteResponseType::ResourceInfo(
                         fo::ResourceInfo {
-                            resource_identity: Some(fo::ResourceIdentity {
-                                encoded_identity: "etag-inline".into(),
-                            }),
+                            resource_identity: commit_identity_behavior
+                                .into_resource_identity("etag-inline"),
                             metadata: Some(fo::Metadata {
                                 data_object_size: Some(0),
                                 last_modified_timestamp: None,
@@ -416,16 +473,15 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         &self,
         req: Request<fo::CompleteRedirectUploadRequest>,
     ) -> std::result::Result<Response<fo::CompleteRedirectUploadResponse>, Status> {
-        self.recorded
-            .lock()
-            .unwrap()
-            .completed_redirects
-            .push(req.get_ref().clone());
+        let commit_identity_behavior = {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.completed_redirects.push(req.get_ref().clone());
+            recorded.commit_identity_behavior
+        };
         Ok(Response::new(fo::CompleteRedirectUploadResponse {
             resource_info: Some(fo::ResourceInfo {
-                resource_identity: Some(fo::ResourceIdentity {
-                    encoded_identity: "etag-after-redirect".into(),
-                }),
+                resource_identity: commit_identity_behavior
+                    .into_resource_identity("etag-after-redirect"),
                 metadata: Some(fo::Metadata {
                     data_object_size: Some(100),
                     last_modified_timestamp: None,
@@ -452,16 +508,15 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         &self,
         req: Request<fo::CompleteMultipartUploadRequest>,
     ) -> std::result::Result<Response<fo::CompleteMultipartUploadResponse>, Status> {
-        self.recorded
-            .lock()
-            .unwrap()
-            .completed_multiparts
-            .push(req.get_ref().clone());
+        let commit_identity_behavior = {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.completed_multiparts.push(req.get_ref().clone());
+            recorded.commit_identity_behavior
+        };
         Ok(Response::new(fo::CompleteMultipartUploadResponse {
             resource_info: Some(fo::ResourceInfo {
-                resource_identity: Some(fo::ResourceIdentity {
-                    encoded_identity: "etag-after-multipart".into(),
-                }),
+                resource_identity: commit_identity_behavior
+                    .into_resource_identity("etag-after-multipart"),
                 metadata: Some(fo::Metadata {
                     data_object_size: Some(2048),
                     last_modified_timestamp: None,
@@ -499,14 +554,16 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
             .as_ref()
             .map(|identity| identity.encoded_identity.as_str() == "rejected-v1")
             .unwrap_or(false);
-        self.recorded.lock().unwrap().copy_requests.push(inner);
+        let commit_identity_behavior = {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.copy_requests.push(inner);
+            recorded.commit_identity_behavior
+        };
         if rejected_source {
             return Err(Status::not_found("simulated rejected source identity"));
         }
         Ok(Response::new(fo::CopyResponse {
-            resource_identity: Some(fo::ResourceIdentity {
-                encoded_identity: "copy-result-etag".into(),
-            }),
+            resource_identity: commit_identity_behavior.into_resource_identity("copy-result-etag"),
         }))
     }
 
@@ -515,11 +572,13 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         req: Request<fo::MoveRequest>,
     ) -> std::result::Result<Response<fo::MoveResponse>, Status> {
         let inner = req.into_inner();
-        self.recorded.lock().unwrap().move_requests.push(inner);
+        let commit_identity_behavior = {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.move_requests.push(inner);
+            recorded.commit_identity_behavior
+        };
         Ok(Response::new(fo::MoveResponse {
-            resource_identity: Some(fo::ResourceIdentity {
-                encoded_identity: "move-result-etag".into(),
-            }),
+            resource_identity: commit_identity_behavior.into_resource_identity("move-result-etag"),
         }))
     }
 
@@ -531,9 +590,12 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
         let Some(supports_write) = behavior.optimistic_supports_write else {
             return Err(Status::unimplemented("unused"));
         };
+        let supports_delete = behavior
+            .optimistic_supports_delete
+            .unwrap_or(supports_write);
         Ok(Response::new(fo::GetOptimisticLockingSupportResponse {
             supports_write,
-            supports_delete: false,
+            supports_delete,
             supports_copy: false,
             supports_move: false,
         }))
@@ -542,6 +604,7 @@ impl fo::file_object_service_server::FileObjectService for FakeFileObjectService
 
 #[derive(Clone)]
 struct FakeFileFolderService {
+    recorded: Arc<Mutex<Recorded>>,
     capability_behavior: Arc<Mutex<CapabilityServerBehavior>>,
     list_stat_stream: Arc<Mutex<Option<ListStatReceiver>>>,
 }
@@ -562,15 +625,29 @@ impl ff::file_folder_service_server::FileFolderService for FakeFileFolderService
 
     async fn list_stat(
         &self,
-        _req: Request<ff::ListStatRequest>,
+        req: Request<ff::ListStatRequest>,
     ) -> std::result::Result<Response<Self::ListStatStream>, Status> {
-        let receiver = self
-            .list_stat_stream
+        let req = req.into_inner();
+        self.recorded
             .lock()
             .unwrap()
-            .take()
-            .ok_or_else(|| Status::unimplemented("unused"))?;
-        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+            .list_stat_requests
+            .push(req.clone());
+        if let Some(receiver) = self.list_stat_stream.lock().unwrap().take() {
+            return Ok(Response::new(Box::pin(ReceiverStream::new(receiver))));
+        }
+        let uri = req.folder.map(|folder| folder.uri).unwrap_or_default();
+        if uri.contains("missing") {
+            Err(Status::not_found("simulated missing folder"))
+        } else if uri.contains("forbidden") {
+            Err(Status::permission_denied("simulated denied listing"))
+        } else if uri.ends_with('/') {
+            Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                ff::ListStatResponse::default(),
+            )))))
+        } else {
+            Err(Status::unimplemented("unused"))
+        }
     }
 
     async fn create_folder(
@@ -670,6 +747,8 @@ async fn spawn_fake_server_with_versions(
 enum AclResponse {
     /// Server has no record of this object's metadata at all.
     None,
+    /// Reject the all-metadata query with the supplied gRPC status.
+    RejectAll(tonic::Code),
     /// Server returns an `acl` user-metadata key with the supplied list of
     /// permission tokens.
     Acl(Vec<&'static str>),
@@ -697,6 +776,23 @@ impl md::metadata_service_server::MetadataService for FakeMetadataService {
             .get_metadata_requests
             .push(request.clone());
         let response = self.response.lock().unwrap().clone();
+        let per_uri: Vec<(String, String)> = self
+            .recorded
+            .lock()
+            .unwrap()
+            .metadata_by_uri
+            .iter()
+            .filter(|(uri, _)| *uri == request.uri)
+            .flat_map(|(_, keys)| keys.clone())
+            .collect();
+        if request.user_metadata_keys.is_empty()
+            && let AclResponse::RejectAll(code) = &response
+        {
+            return Err(Status::new(
+                *code,
+                "empty user_metadata_keys is not supported",
+            ));
+        }
         let mut user_metadata = self.entries.lock().unwrap().clone();
         user_metadata
             .entry("modified_by".to_string())
@@ -733,6 +829,7 @@ impl md::metadata_service_server::MetadataService for FakeMetadataService {
                     },
                 );
             }
+            AclResponse::RejectAll(_) => {}
             AclResponse::OtherKey => {
                 user_metadata.insert(
                     "label".to_string(),
@@ -744,6 +841,17 @@ impl md::metadata_service_server::MetadataService for FakeMetadataService {
                     },
                 );
             }
+        }
+        for (key, value) in per_uri {
+            user_metadata.insert(
+                key,
+                md::UserMetadataValue {
+                    value: Some(Value {
+                        kind: Some(Kind::StringValue(value)),
+                    }),
+                    etag: String::new(),
+                },
+            );
         }
         if !request.user_metadata_keys.is_empty() {
             user_metadata.retain(|key, _| {
@@ -912,6 +1020,7 @@ async fn spawn_fake_server_full_with_versions_capabilities_and_list(
         recorded: recorded.clone(),
     };
     let filefolder_service = FakeFileFolderService {
+        recorded: recorded.clone(),
         capability_behavior: capability_behavior.clone(),
         list_stat_stream: Arc::new(Mutex::new(list_stat_stream)),
     };
@@ -980,6 +1089,34 @@ fn missing_target() -> ResolvedTarget {
     }
 }
 
+fn folder_target() -> ResolvedTarget {
+    ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/folder/").unwrap(),
+    }
+}
+
+fn folder_target_without_slash() -> ResolvedTarget {
+    ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/folder").unwrap(),
+    }
+}
+
+fn missing_folder_target() -> ResolvedTarget {
+    ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/missing/").unwrap(),
+    }
+}
+
+fn forbidden_folder_target() -> ResolvedTarget {
+    ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/forbidden/").unwrap(),
+    }
+}
+
 fn version_info(resource_address: &str, identity: &str, sorting_key: &str) -> ver::VersionInfo {
     ver::VersionInfo {
         resource_info: Some(fo::ResourceInfo {
@@ -1032,6 +1169,177 @@ async fn stat_round_trips_through_duplex_channel() {
 }
 
 #[tokio::test]
+async fn stat_on_trailing_slash_folder_probes_list_stat_without_stat() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let info = backend
+        .stat(folder_target(), StatOptions::default(), None)
+        .await
+        .expect("folder stat ok");
+    assert_eq!(info.kind, ObjectKind::Directory);
+    assert_eq!(info.address.as_str(), "omni://server/folder/");
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.stat_calls, 0);
+    assert_eq!(recorded.list_stat_requests.len(), 1);
+    assert_eq!(
+        recorded.list_stat_requests[0].folder.as_ref().unwrap().uri,
+        "omni://server/folder/"
+    );
+    assert!(recorded.get_metadata_requests.is_empty());
+}
+
+#[tokio::test]
+async fn stat_on_folder_without_slash_falls_back_to_probe_after_not_found() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let info = backend
+        .stat(folder_target_without_slash(), StatOptions::default(), None)
+        .await
+        .expect("folder stat ok");
+    assert_eq!(info.kind, ObjectKind::Directory);
+    assert_eq!(info.address.as_str(), "omni://server/folder");
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.stat_calls, 1);
+    assert_eq!(recorded.list_stat_requests.len(), 1);
+    assert_eq!(
+        recorded.list_stat_requests[0].folder.as_ref().unwrap().uri,
+        "omni://server/folder/"
+    );
+}
+
+#[tokio::test]
+async fn stat_on_missing_folder_is_not_found_with_and_without_slash() {
+    for (target, expected_stat_calls) in [(missing_folder_target(), 0), (missing_target(), 1)] {
+        let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+        let err = backend
+            .stat(target, StatOptions::default(), None)
+            .await
+            .expect_err("missing folder must not be found");
+        assert_eq!(err.code(), ovstorage_plugin::ErrorCode::NotFound);
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.stat_calls, expected_stat_calls);
+        assert_eq!(recorded.list_stat_requests.len(), 1);
+        assert_eq!(
+            recorded.list_stat_requests[0].folder.as_ref().unwrap().uri,
+            "omni://server/missing/"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stat_preserves_not_found_when_folder_probe_rejects_address() {
+    let (frame_tx, frame_rx) = mpsc::channel(1);
+    frame_tx
+        .send(Err(Status::invalid_argument(
+            "simulated unsupported address",
+        )))
+        .await
+        .unwrap();
+    let (backend, recorded) = spawn_fake_server_with_list(frame_rx).await;
+    let err = backend
+        .stat(missing_target(), StatOptions::default(), None)
+        .await
+        .expect_err("rejected folder probe must preserve the missing object error");
+    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::NotFound);
+    assert_eq!(
+        err.message(),
+        "omniverse-storage-service: simulated missing object"
+    );
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.stat_calls, 1);
+    assert_eq!(recorded.list_stat_requests.len(), 1);
+    assert_eq!(
+        recorded.list_stat_requests[0].folder.as_ref().unwrap().uri,
+        "omni://server/missing/"
+    );
+}
+
+#[tokio::test]
+async fn stat_on_trailing_slash_folder_propagates_invalid_argument_from_probe() {
+    let (frame_tx, frame_rx) = mpsc::channel(1);
+    frame_tx
+        .send(Err(Status::invalid_argument(
+            "simulated unsupported address",
+        )))
+        .await
+        .unwrap();
+    let (backend, recorded) = spawn_fake_server_with_list(frame_rx).await;
+    let err = backend
+        .stat(folder_target(), StatOptions::default(), None)
+        .await
+        .expect_err("a direct folder probe must propagate invalid argument");
+    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "omniverse-storage-service: simulated unsupported address"
+    );
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.stat_calls, 0);
+    assert_eq!(recorded.list_stat_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn stat_on_missing_target_propagates_denied_or_unavailable_folder_probe() {
+    for (status_code, expected_code) in [
+        (
+            tonic::Code::PermissionDenied,
+            ovstorage_plugin::ErrorCode::PermissionDenied,
+        ),
+        (
+            tonic::Code::Unavailable,
+            ovstorage_plugin::ErrorCode::Transient,
+        ),
+    ] {
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        frame_tx
+            .send(Err(Status::new(status_code, "simulated probe failure")))
+            .await
+            .unwrap();
+        let (backend, recorded) = spawn_fake_server_with_list(frame_rx).await;
+        let err = backend
+            .stat(missing_target(), StatOptions::default(), None)
+            .await
+            .expect_err("denied or unavailable folder probe must propagate");
+        assert_eq!(err.code(), expected_code);
+        assert_eq!(
+            err.message(),
+            "omniverse-storage-service: simulated probe failure"
+        );
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.stat_calls, 1);
+        assert_eq!(recorded.list_stat_requests.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn stat_on_file_makes_one_stat_and_no_probe() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let info = backend
+        .stat(target(), StatOptions::default(), None)
+        .await
+        .expect("file stat ok");
+    assert_eq!(info.kind, ObjectKind::File);
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.stat_calls, 1);
+    assert!(recorded.list_stat_requests.is_empty());
+}
+
+#[tokio::test]
+async fn stat_propagates_a_denied_folder_probe() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let err = backend
+        .stat(forbidden_folder_target(), StatOptions::default(), None)
+        .await
+        .expect_err("denied folder probe must fail");
+    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::PermissionDenied);
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.stat_calls, 0);
+    assert_eq!(recorded.list_stat_requests.len(), 1);
+    assert_eq!(
+        recorded.list_stat_requests[0].folder.as_ref().unwrap().uri,
+        "omni://server/forbidden/"
+    );
+}
+
+#[tokio::test]
 async fn capabilities_for_root_applies_native_folder_mode_and_optimistic_locking() {
     let (backend, _) = spawn_fake_server_full_with_versions_and_capabilities(
         WriteServerBehavior::Inline,
@@ -1041,22 +1349,27 @@ async fn capabilities_for_root_applies_native_folder_mode_and_optimistic_locking
         CapabilityServerBehavior {
             folder_mode: Some(ff::FolderMode::Native),
             optimistic_supports_write: Some(true),
+            optimistic_supports_delete: Some(true),
         },
         Capabilities::empty(),
     )
     .await;
     let address = target().resolved_address;
-    let caps = backend.capabilities_for_root(&address).await;
+    let caps = backend
+        .capabilities_for_root(&address, ovstorage_plugin::AddressVisibility::Visible)
+        .await;
     assert!(caps.has_real_directories);
     assert!(caps.supports_create_directory);
     assert!(caps.supports_delete_directory);
     assert!(caps.supports_if_match_write);
+    assert!(caps.supports_if_match_delete);
 }
 
 #[tokio::test]
 async fn capabilities_for_root_can_turn_off_directory_and_write_locking_bits() {
     let base_capabilities = Capabilities {
         supports_if_match_write: true,
+        supports_if_match_delete: true,
         has_real_directories: true,
         supports_create_directory: true,
         supports_delete_directory: true,
@@ -1070,16 +1383,20 @@ async fn capabilities_for_root_can_turn_off_directory_and_write_locking_bits() {
         CapabilityServerBehavior {
             folder_mode: Some(ff::FolderMode::NoEmpty),
             optimistic_supports_write: Some(false),
+            optimistic_supports_delete: Some(false),
         },
         base_capabilities,
     )
     .await;
     let address = target().resolved_address;
-    let caps = backend.capabilities_for_root(&address).await;
+    let caps = backend
+        .capabilities_for_root(&address, ovstorage_plugin::AddressVisibility::Visible)
+        .await;
     assert!(!caps.has_real_directories);
     assert!(!caps.supports_create_directory);
     assert!(!caps.supports_delete_directory);
     assert!(!caps.supports_if_match_write);
+    assert!(!caps.supports_if_match_delete);
 }
 
 #[tokio::test]
@@ -1212,7 +1529,7 @@ async fn read_returns_redirect_when_server_emits_one() {
             "AWS4-HMAC-SHA256 …".to_string(),
         ),
     ];
-    let (backend, _) = spawn_fake_server_with_read(
+    let (backend, recorded) = spawn_fake_server_with_read(
         WriteServerBehavior::Inline,
         ReadServerBehavior::Redirect {
             url: url.clone(),
@@ -1229,12 +1546,81 @@ async fn read_returns_redirect_when_server_emits_one() {
             assert_eq!(redirect.request.method, "GET");
             assert_eq!(redirect.request.url, url);
             assert_eq!(redirect.request.headers, headers);
+            assert_eq!(
+                redirect.response_parsing.declared_etag,
+                Some("identity:omni://server/path".into()),
+            );
+            assert_eq!(
+                redirect.response_parsing.etag_strength,
+                EtagStrength::Strong
+            );
+            assert_eq!(redirect.response_parsing.etag_header, None);
             assert_eq!(redirect.scope.physical_url_prefix, url);
             assert!(redirect.scope.operations.read);
             assert!(!redirect.scope.operations.write);
         }
         other => panic!("expected Redirect, got {other:?}"),
     }
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.read_from_address_calls.len(), 1);
+    assert_eq!(recorded.read_calls.len(), 1);
+    assert_eq!(
+        recorded.read_calls[0]
+            .resource_identity
+            .as_ref()
+            .unwrap()
+            .encoded_identity,
+        "identity:omni://server/path"
+    );
+}
+
+#[tokio::test]
+async fn read_returns_redirect_when_server_emits_one_with_if_match() {
+    let pin = "identity:omni://server/path";
+    let (backend, recorded) = spawn_fake_server_with_read(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Redirect {
+            url: "https://signed.example/blob?sig=pinned".into(),
+            headers: Vec::new(),
+        },
+    )
+    .await;
+    let result = backend
+        .read(
+            target(),
+            ReadOptions {
+                if_match: Some(pin.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("pinned read ok");
+    match result {
+        ReadResult::Redirect(redirect) => {
+            assert_eq!(
+                redirect.response_parsing.declared_etag.as_deref(),
+                Some(pin)
+            );
+            assert_eq!(
+                redirect.response_parsing.etag_strength,
+                EtagStrength::Strong
+            );
+            assert_eq!(redirect.response_parsing.etag_header, None);
+        }
+        other => panic!("expected Redirect, got {other:?}"),
+    }
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.read_calls.len(), 1);
+    assert_eq!(
+        recorded.read_calls[0]
+            .resource_identity
+            .as_ref()
+            .expect("resource_identity populated")
+            .encoded_identity,
+        pin,
+    );
+    assert_eq!(recorded.read_from_address_calls.len(), 1);
 }
 
 #[tokio::test]
@@ -1254,11 +1640,9 @@ async fn read_returns_empty_stream_for_zero_byte_object() {
     }
 }
 
-/// `ReadOptions.if_match` is already the Storage API ResourceIdentity token.
-/// The plugin passes it directly to `Read` instead of first resolving
-/// the address through `ReadFromAddress`.
+/// Matching pins use the current address's bytes without a redundant version fetch.
 #[tokio::test]
-async fn read_with_if_match_uses_read_identity_directly() {
+async fn read_with_if_match_compares_current_address_identity() {
     let (backend, recorded) = spawn_fake_server_with_read(
         WriteServerBehavior::Inline,
         ReadServerBehavior::Chunks {
@@ -1267,7 +1651,7 @@ async fn read_with_if_match_uses_read_identity_directly() {
     )
     .await;
     let opts = ReadOptions {
-        if_match: Some("etag-v1".into()),
+        if_match: Some("identity:omni://server/path".into()),
         ..Default::default()
     };
     let result = backend
@@ -1276,34 +1660,22 @@ async fn read_with_if_match_uses_read_identity_directly() {
         .expect("if_match identity must return body");
     match result {
         ReadResult::Stream { info, .. } => {
-            assert_eq!(info.etag.as_deref(), Some("etag-v1"));
+            assert_eq!(info.etag.as_deref(), Some("identity:omni://server/path"));
         }
         other => panic!("expected Stream, got {other:?}"),
     }
     let recorded = recorded.lock().unwrap();
-    assert_eq!(
-        recorded.read_calls.len(),
-        1,
-        "with if_match, plugin must call Read by identity exactly once",
-    );
-    let identity = recorded.read_calls[0]
-        .resource_identity
-        .as_ref()
-        .expect("resource_identity populated");
-    assert_eq!(identity.encoded_identity, "etag-v1");
-    assert!(
-        recorded.read_from_address_calls.is_empty(),
-        "ReadFromAddress must not be used when if_match already supplies the identity",
-    );
+    assert!(recorded.read_calls.is_empty());
+    assert_eq!(recorded.read_from_address_calls.len(), 1);
 }
 
 /// A missing or server-rejected identity is a failed precondition, not
 /// a plain missing-address read.
 #[tokio::test]
-async fn read_with_rejected_if_match_identity_surfaces_object_modified() {
+async fn read_with_rejected_if_match_identity_surfaces_precondition_failed() {
     let (backend, _) = spawn_fake_server_with_read(
         WriteServerBehavior::Inline,
-        ReadServerBehavior::RejectNotFound,
+        ReadServerBehavior::RejectFailedPrecondition,
     )
     .await;
     let opts = ReadOptions {
@@ -1313,8 +1685,12 @@ async fn read_with_rejected_if_match_identity_surfaces_object_modified() {
     let err = backend
         .read(target(), opts, None)
         .await
-        .expect_err("rejected if_match identity must surface ObjectModified");
-    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::ObjectModified);
+        .expect_err("rejected if_match identity must surface PreconditionFailed");
+    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::PreconditionFailed);
+    assert!(matches!(
+        err.context(),
+        Some(ovstorage_plugin::ErrorContext::Identity { new_etag: None })
+    ));
 }
 
 /// Regression guard: without if_match, the plugin uses
@@ -1411,7 +1787,7 @@ async fn read_with_range_redirect_passes_through_unchanged() {
 /// `if_match` etag/resource identity does not name readable bytes, so the
 /// precondition failed.
 #[tokio::test]
-async fn read_with_missing_identity_surfaces_object_modified() {
+async fn read_with_missing_identity_surfaces_precondition_failed() {
     let (backend, _) = spawn_fake_server_with_read(
         WriteServerBehavior::Inline,
         ReadServerBehavior::RejectNotFound,
@@ -1424,8 +1800,12 @@ async fn read_with_missing_identity_surfaces_object_modified() {
     let err = backend
         .read(target(), opts, None)
         .await
-        .expect_err("missing if_match identity must surface ObjectModified");
-    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::ObjectModified);
+        .expect_err("missing if_match identity must surface PreconditionFailed");
+    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::PreconditionFailed);
+    assert!(matches!(
+        err.context(),
+        Some(ovstorage_plugin::ErrorContext::Identity { new_etag: None })
+    ));
 }
 
 /// `range.end_inclusive < range.start` is an invalid range. The plugin
@@ -1524,7 +1904,7 @@ async fn list_refuses_recursive() {
 }
 
 /// A live `ListStat` response is flattened frame-by-frame: the first entry is
-/// available while the server stream remains open, full-metadata enrichment is
+/// available while the server stream remains open, metadata enrichment is
 /// applied before that entry is yielded, and cancellation is observed before a
 /// second entry already resident in the same frame can escape.
 #[tokio::test]
@@ -1536,7 +1916,7 @@ async fn list_stream_yields_before_completion_and_cancels_between_entries() {
         .list_stream(
             target(),
             ListOptions {
-                full_metadata: true,
+                fields: InfoFields::all(),
                 ..ListOptions::default()
             },
             Some(cancel.clone()),
@@ -1596,41 +1976,19 @@ async fn list_stream_yields_before_completion_and_cancels_between_entries() {
         .expect_err("the pending second entry must not escape after cancellation");
     assert_eq!(error.code(), ovstorage_plugin::ErrorCode::Cancelled);
     assert!(stream.next().await.is_none(), "cancellation is terminal");
-    let metadata_requests = &recorded.lock().unwrap().get_metadata_requests;
-    assert_eq!(metadata_requests.len(), 1);
-    assert_eq!(metadata_requests[0].uri, "omni://server/path/a.usd");
-}
-
-/// EnumerateVersions has no pagination knobs on the wire, and the
-/// host doesn't paginate list_versions for the plugin. Honor the
-/// caller's bounded request or refuse — silently returning every
-/// version when they asked for a page is wrong.
-#[tokio::test]
-async fn list_versions_refuses_max_results() {
-    let (backend, _) = spawn_fake_server(WriteServerBehavior::Inline).await;
-    let opts = ListVersionsOptions {
-        max_results: Some(10),
-        ..Default::default()
-    };
-    let err = backend
-        .list_versions(target(), opts, None)
-        .await
-        .expect_err("list_versions must refuse max_results");
-    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::Unsupported);
-}
-
-#[tokio::test]
-async fn list_versions_refuses_page_token() {
-    let (backend, _) = spawn_fake_server(WriteServerBehavior::Inline).await;
-    let opts = ListVersionsOptions {
-        page_token: Some("cursor".into()),
-        ..Default::default()
-    };
-    let err = backend
-        .list_versions(target(), opts, None)
-        .await
-        .expect_err("list_versions must refuse page_token");
-    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::Unsupported);
+    let mut metadata_uris: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .get_metadata_requests
+        .iter()
+        .map(|request| request.uri.clone())
+        .collect();
+    metadata_uris.sort();
+    assert_eq!(
+        metadata_uris,
+        ["a-etag", "omni://server/path/a.usd"],
+        "the first entry reads its address and its identity; the second reads nothing"
+    );
 }
 
 #[tokio::test]
@@ -1646,10 +2004,7 @@ async fn list_versions_uses_resource_address_for_version_address() {
         ..Default::default()
     })
     .await;
-    let versions = backend
-        .list_versions(target(), ListVersionsOptions::default(), None)
-        .await
-        .expect("list_versions ok");
+    let versions = collect_versions(&backend).await.expect("list_versions ok");
     assert_eq!(versions.len(), 2);
     assert_eq!(
         versions[0].address.as_str(),
@@ -1674,8 +2029,7 @@ async fn list_versions_refuses_items_without_resource_address() {
         ..Default::default()
     })
     .await;
-    let err = backend
-        .list_versions(target(), ListVersionsOptions::default(), None)
+    let err = collect_versions(&backend)
         .await
         .expect_err("missing resource_address is unsupported");
     assert_eq!(err.code(), ovstorage_plugin::ErrorCode::Unsupported);
@@ -1688,8 +2042,7 @@ async fn list_versions_refuses_service_rejected_version_address() {
         ..Default::default()
     })
     .await;
-    let err = backend
-        .list_versions(target(), ListVersionsOptions::default(), None)
+    let err = collect_versions(&backend)
         .await
         .expect_err("opaque version address cannot be expanded to full history");
     assert_eq!(err.code(), ovstorage_plugin::ErrorCode::Unsupported);
@@ -1815,7 +2168,7 @@ async fn get_latest_version_refuses_unspecified_order() {
 
 fn versioned_stat() -> StatOptions {
     StatOptions {
-        full_metadata: false,
+        fields: InfoFields::empty(),
         versioned_address: true,
     }
 }
@@ -1829,7 +2182,7 @@ fn versioned_list() -> ListOptions {
 
 fn versioned_list_with_metadata() -> ListOptions {
     ListOptions {
-        full_metadata: true,
+        fields: InfoFields::all(),
         ..versioned_list()
     }
 }
@@ -1954,27 +2307,91 @@ fn assert_pinned_listing(items: &[ObjectInfo], recorded: &Recorded) {
     );
 }
 
-/// What `list` and `list_stream` must both add to `assert_pinned_listing` when
-/// `full_metadata` is on as well: the metadata merge lands on each pinned file
-/// entry rather than being replaced by the pin's rebuild.
-fn assert_metadata_on_pinned_listing(items: &[ObjectInfo], recorded: &Recorded) {
-    assert!(
-        items[0].modified_by.is_none(),
-        "a subfolder has no metadata fetched"
-    );
-    for item in &items[1..] {
-        assert_eq!(
-            item.modified_by.as_deref(),
-            Some("alice@example"),
-            "{}",
-            item.address
+/// Newer B versions arrive before the A identities ListStat observed. The
+/// matching A versions arrive in a later frame, with different facts and pins.
+fn snapshot_pins_for_listing_frame(matching_version: bool) -> VersionServerBehavior {
+    let mut behavior = pins_for_listing_frame();
+    if matching_version {
+        for (name, (_, responses)) in ["a", "b"]
+            .into_iter()
+            .zip(&mut behavior.responses_by_address)
+        {
+            responses.extend(newest_first(version_info_with_facts(
+                &format!("omni://server/path/{name}.usd?version=v1"),
+                &format!("{name}-etag"),
+                "k1",
+                1,
+                1_700_000_001,
+            )));
+        }
+    }
+    behavior
+}
+
+fn seed_newer_identity_metadata(recorded: &Arc<Mutex<Recorded>>, identity: &str) {
+    recorded.lock().unwrap().metadata_by_uri.push((
+        identity.to_string(),
+        vec![
+            ("label".into(), "newer-version".into()),
+            ("modified_by".into(), "newer@example".into()),
+        ],
+    ));
+}
+
+fn seed_listing_snapshot_metadata(recorded: &Arc<Mutex<Recorded>>) {
+    let mut seeded = Vec::new();
+    for (name, newer_identity) in [("a", "a-v7-etag"), ("b", "b-v2-etag")] {
+        seed_address_and_identity_metadata(
+            recorded,
+            &format!("omni://server/path/{name}.usd"),
+            &format!("{name}-etag"),
         );
+        seed_newer_identity_metadata(recorded, newer_identity);
+        seeded.append(&mut recorded.lock().unwrap().metadata_by_uri);
+    }
+    recorded.lock().unwrap().metadata_by_uri = seeded;
+}
+
+fn assert_snapshot_listing(
+    items: &[ObjectInfo],
+    recorded: &Arc<Mutex<Recorded>>,
+    matching_version: bool,
+) {
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].kind, ObjectKind::Directory);
+    assert!(items[0].versioned_address.is_none());
+    assert!(items[0].user_metadata.is_none());
+    for (name, item) in ["a", "b"].into_iter().zip(&items[1..]) {
+        assert_eq!(
+            item.address.as_str(),
+            format!("omni://server/path/{name}.usd")
+        );
+        assert_eq!(item.kind, ObjectKind::File);
+        assert_eq!(item.etag.as_deref(), Some(format!("{name}-etag").as_str()));
+        assert_eq!(item.size, Some(1));
+        assert_eq!(
+            item.mtime,
+            matching_version
+                .then_some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001))
+        );
+        assert_eq!(
+            item.versioned_address.as_ref().map(Url::as_str),
+            matching_version
+                .then(|| format!("omni://server/path/{name}.usd?version=v1"))
+                .as_deref()
+        );
+        assert_layered_metadata(item);
     }
     assert_eq!(
-        recorded.get_metadata_requests.len(),
-        2,
-        "one metadata fetch per file entry"
+        metadata_uris(recorded),
+        [
+            "a-etag",
+            "b-etag",
+            "omni://server/path/a.usd",
+            "omni://server/path/b.usd"
+        ]
     );
+    assert_eq!(recorded.lock().unwrap().enumerate_versions_calls.len(), 2);
 }
 
 /// Open `list_stream` with `opts`, send `listing_frame` once the RPC is open,
@@ -2046,63 +2463,70 @@ async fn stat_with_versioned_address_reports_latest_resource_address() {
     );
 }
 
-/// `Stat` and `EnumerateVersions` are two round trips and a write can land
-/// between them, so the facts beside the pin are the pinned version's, not the
-/// head `Stat` saw: the fake `Stat` answers identity `identity:<address>`, size
-/// 42 and no mtime, and the version answers otherwise on all three.
-/// `full_metadata` is on as well: its merge lands on the rebuilt fields rather
-/// than being replaced by them.
+/// A newer head in EnumerateVersions must not replace Stat's identity while
+/// the metadata read retrieves content-derived keys at that original identity.
 #[tokio::test]
-async fn stat_with_versioned_address_describes_the_pinned_version_and_keeps_full_metadata() {
-    let (backend, recorded) = spawn_fake_server_with_versions(VersionServerBehavior {
-        responses: vec![ver::EnumerateVersionsResponse {
-            versions_order: ver::VersionsOrder::NewestFirst as i32,
-            items: vec![version_info_with_facts(
-                "omni://server/path?version=v9",
-                "identity-v9",
-                "k9",
-                9_000,
-                1_700_000_009,
-            )],
-        }],
-        ..Default::default()
-    })
-    .await;
-    let info = backend
-        .stat(
-            target(),
-            StatOptions {
-                full_metadata: true,
-                versioned_address: true,
-            },
-            None,
-        )
-        .await
-        .expect("stat ok");
-    assert_eq!(info.address.as_str(), "omni://server/path");
-    assert_eq!(info.kind, ObjectKind::File);
-    assert_eq!(info.etag.as_deref(), Some("identity-v9"));
-    assert_eq!(info.size, Some(9_000));
-    assert_eq!(
-        info.mtime,
-        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_009))
-    );
-    assert_eq!(
-        info.versioned_address.as_ref().map(Url::as_str),
-        Some("omni://server/path?version=v9")
-    );
-    assert_eq!(info.modified_by.as_deref(), Some("alice@example"));
-    let sys = info
-        .system_metadata
-        .expect("system_metadata merged onto the pinned version");
-    assert_eq!(
-        sys.get("created_by").map(String::as_str),
-        Some("bob@example")
-    );
-    let recorded = recorded.lock().unwrap();
-    assert_eq!(recorded.stat_calls, 1);
-    assert_eq!(recorded.enumerate_versions_calls.len(), 1);
-    assert_eq!(recorded.get_metadata_requests.len(), 1);
+async fn stat_with_standard_metadata_pins_the_observed_identity_not_a_newer_head() {
+    for matching_version in [true, false] {
+        let mut responses = newest_first(version_info_with_facts(
+            "omni://server/path?version=v9",
+            "identity-v9",
+            "k9",
+            9_000,
+            1_700_000_009,
+        ));
+        if matching_version {
+            // A separate frame verifies that NewestFirst does not stop at B.
+            responses.extend(newest_first(version_info_with_facts(
+                "omni://server/path?version=v1",
+                "identity:omni://server/path",
+                "k1",
+                42,
+                1_700_000_001,
+            )));
+        }
+        let (backend, recorded) = spawn_fake_server_with_versions(VersionServerBehavior {
+            responses,
+            ..Default::default()
+        })
+        .await;
+        seed_address_and_identity_metadata(
+            &recorded,
+            "omni://server/path",
+            "identity:omni://server/path",
+        );
+        seed_newer_identity_metadata(&recorded, "identity-v9");
+        let info = backend
+            .stat(
+                target(),
+                StatOptions {
+                    fields: InfoFields::all(),
+                    versioned_address: true,
+                },
+                None,
+            )
+            .await
+            .expect("stat ok");
+        assert_eq!(info.address.as_str(), "omni://server/path");
+        assert_eq!(info.kind, ObjectKind::File);
+        assert_eq!(info.etag.as_deref(), Some("identity:omni://server/path"));
+        assert_eq!(info.size, Some(42));
+        assert_eq!(
+            info.mtime,
+            matching_version
+                .then_some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001))
+        );
+        assert_eq!(
+            info.versioned_address.as_ref().map(Url::as_str),
+            matching_version.then_some("omni://server/path?version=v1")
+        );
+        assert_layered_metadata(&info);
+        assert_eq!(
+            metadata_uris(&recorded),
+            ["identity:omni://server/path", "omni://server/path"]
+        );
+        assert_eq!(recorded.lock().unwrap().enumerate_versions_calls.len(), 1);
+    }
 }
 
 /// A selected version without `resource_info` has nothing to describe itself
@@ -2135,6 +2559,74 @@ async fn stat_with_versioned_address_keeps_the_stat_facts_when_the_version_has_n
 }
 
 #[tokio::test]
+async fn standard_metadata_without_an_identity_keeps_latest_pin_and_address_only_metadata() {
+    for identity in [IdentityBehavior::Missing, IdentityBehavior::Empty] {
+        let (backend, recorded) = spawn_fake_server_with_versions(VersionServerBehavior {
+            responses: newest_first(version_info_with_facts(
+                "omni://server/path?version=v2",
+                "new-identity",
+                "k2",
+                2,
+                1_700_000_002,
+            )),
+            ..Default::default()
+        })
+        .await;
+        recorded.lock().unwrap().stat_identity_behavior = identity;
+        let info = backend
+            .stat(
+                target(),
+                StatOptions {
+                    fields: InfoFields::all(),
+                    versioned_address: true,
+                },
+                None,
+            )
+            .await
+            .expect("stat succeeds without an observed identity");
+        assert_eq!(info.etag.as_deref(), Some("new-identity"));
+        assert_eq!(info.size, Some(2));
+        assert_eq!(
+            info.versioned_address.as_ref().map(Url::as_str),
+            Some("omni://server/path?version=v2")
+        );
+        assert_eq!(metadata_uris(&recorded), ["omni://server/path"]);
+
+        for streamed in [false, true] {
+            let mut frame = listing_frame();
+            for entry in &mut frame.entries {
+                entry.resource_info.as_mut().unwrap().resource_identity =
+                    identity.into_resource_identity("unused");
+            }
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Ok(frame)).await.unwrap();
+            drop(tx);
+            let (backend, recorded) =
+                spawn_fake_server_with_list_and_versions(rx, pins_for_listing_frame()).await;
+            let items = if streamed {
+                let stream = backend
+                    .list_stream(target(), versioned_list_with_metadata(), None)
+                    .await
+                    .unwrap();
+                ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX)
+                    .await
+                    .unwrap()
+            } else {
+                backend
+                    .list(target(), versioned_list_with_metadata(), None)
+                    .await
+                    .unwrap()
+            };
+            assert_pinned_listing(&items, &recorded.lock().unwrap());
+            assert_eq!(
+                metadata_uris(&recorded),
+                ["omni://server/path/a.usd", "omni://server/path/b.usd"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn stat_default_makes_no_enumerate_versions_call() {
     let (backend, recorded) =
         spawn_fake_server_with_versions(VersionServerBehavior::default()).await;
@@ -2144,6 +2636,26 @@ async fn stat_default_makes_no_enumerate_versions_call() {
         .expect("stat ok");
     assert!(info.versioned_address.is_none());
     assert_eq!(recorded.lock().unwrap().enumerate_versions_calls.len(), 0);
+}
+
+#[tokio::test]
+async fn stat_on_folder_with_versioned_address_makes_no_enumerate_versions_call() {
+    let (backend, recorded) =
+        spawn_fake_server_with_versions(VersionServerBehavior::default()).await;
+    let info = backend
+        .stat(
+            folder_target(),
+            StatOptions {
+                fields: InfoFields::empty(),
+                versioned_address: true,
+            },
+            None,
+        )
+        .await
+        .expect("folder stat ok");
+    assert_eq!(info.kind, ObjectKind::Directory);
+    assert!(info.versioned_address.is_none());
+    assert!(recorded.lock().unwrap().enumerate_versions_calls.is_empty());
 }
 
 #[tokio::test]
@@ -2209,22 +2721,26 @@ async fn list_with_versioned_address_pins_each_file_entry_and_leaves_subfolders_
 }
 
 #[tokio::test]
-async fn list_with_versioned_address_and_full_metadata_merges_onto_the_pinned_entries() {
-    let (frame_tx, frame_rx) = mpsc::channel(1);
-    let (backend, recorded) =
-        spawn_fake_server_with_list_and_versions(frame_rx, pins_for_listing_frame()).await;
-    frame_tx
-        .send(Ok(listing_frame()))
-        .await
-        .expect("server sends the frame");
-    drop(frame_tx);
-    let items = backend
-        .list(target(), versioned_list_with_metadata(), None)
-        .await
-        .expect("list ok");
-    let recorded = recorded.lock().unwrap();
-    assert_pinned_listing(&items, &recorded);
-    assert_metadata_on_pinned_listing(&items, &recorded);
+async fn list_with_standard_metadata_pins_the_observed_identities_not_newer_heads() {
+    for matching_version in [true, false] {
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        let (backend, recorded) = spawn_fake_server_with_list_and_versions(
+            frame_rx,
+            snapshot_pins_for_listing_frame(matching_version),
+        )
+        .await;
+        seed_listing_snapshot_metadata(&recorded);
+        frame_tx
+            .send(Ok(listing_frame()))
+            .await
+            .expect("server sends the frame");
+        drop(frame_tx);
+        let items = backend
+            .list(target(), versioned_list_with_metadata(), None)
+            .await
+            .expect("list ok");
+        assert_snapshot_listing(&items, &recorded, matching_version);
+    }
 }
 
 #[tokio::test]
@@ -2275,14 +2791,18 @@ async fn list_stream_with_versioned_address_pins_each_file_entry_and_leaves_subf
 }
 
 #[tokio::test]
-async fn list_stream_with_versioned_address_and_full_metadata_merges_onto_the_pinned_entries() {
-    let (frame_tx, frame_rx) = mpsc::channel(1);
-    let (backend, recorded) =
-        spawn_fake_server_with_list_and_versions(frame_rx, pins_for_listing_frame()).await;
-    let items = stream_listing_frame(&backend, versioned_list_with_metadata(), frame_tx).await;
-    let recorded = recorded.lock().unwrap();
-    assert_pinned_listing(&items, &recorded);
-    assert_metadata_on_pinned_listing(&items, &recorded);
+async fn list_stream_with_standard_metadata_pins_the_observed_identities_not_newer_heads() {
+    for matching_version in [true, false] {
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        let (backend, recorded) = spawn_fake_server_with_list_and_versions(
+            frame_rx,
+            snapshot_pins_for_listing_frame(matching_version),
+        )
+        .await;
+        seed_listing_snapshot_metadata(&recorded);
+        let items = stream_listing_frame(&backend, versioned_list_with_metadata(), frame_tx).await;
+        assert_snapshot_listing(&items, &recorded, matching_version);
+    }
 }
 
 #[tokio::test]
@@ -2298,10 +2818,7 @@ async fn list_versions_items_carry_their_own_address_as_versioned_address() {
         ..Default::default()
     })
     .await;
-    let versions = backend
-        .list_versions(target(), ListVersionsOptions::default(), None)
-        .await
-        .expect("list_versions ok");
+    let versions = collect_versions(&backend).await.expect("list_versions ok");
     assert_eq!(versions.len(), 2);
     for item in &versions {
         assert_eq!(
@@ -2371,7 +2888,7 @@ async fn delete_accepts_etag_only_if_match() {
 }
 
 #[tokio::test]
-async fn stat_full_metadata_populates_modified_by_and_system_metadata() {
+async fn stat_standard_metadata_populates_modified_by_and_system_metadata() {
     let (backend, _) = spawn_fake_server_full(
         WriteServerBehavior::Inline,
         ReadServerBehavior::Empty,
@@ -2382,7 +2899,7 @@ async fn stat_full_metadata_populates_modified_by_and_system_metadata() {
         .stat(
             target(),
             StatOptions {
-                full_metadata: true,
+                fields: InfoFields::all(),
                 versioned_address: false,
             },
             None,
@@ -2411,21 +2928,454 @@ async fn stat_full_metadata_populates_modified_by_and_system_metadata() {
 }
 
 #[tokio::test]
-async fn stat_default_skips_metadata_round_trip() {
+async fn stat_standard_metadata_on_folder_fetches_metadata_on_the_trailing_slash_uri() {
+    for target in [folder_target(), folder_target_without_slash()] {
+        let (backend, recorded) = spawn_fake_server_full(
+            WriteServerBehavior::Inline,
+            ReadServerBehavior::Empty,
+            AclResponse::None,
+        )
+        .await;
+        let info = backend
+            .stat(
+                target,
+                StatOptions {
+                    fields: InfoFields::all(),
+                    versioned_address: false,
+                },
+                None,
+            )
+            .await
+            .expect("folder stat ok");
+        assert_eq!(info.kind, ObjectKind::Directory);
+        assert_eq!(info.modified_by.as_deref(), Some("alice@example"));
+        let sys = info.system_metadata.expect("system_metadata populated");
+        assert_eq!(
+            sys.get("created_by").map(String::as_str),
+            Some("bob@example")
+        );
+        let user = info.user_metadata.expect("user_metadata populated");
+        assert_eq!(
+            user.get("created_by").map(String::as_str),
+            Some("bob@example")
+        );
+        // A slashless folder address is first tried as a file, whose
+        // address read runs alongside Stat; only the folder read is used.
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded
+                .get_metadata_requests
+                .last()
+                .map(|request| request.uri.as_str()),
+            Some("omni://server/folder/")
+        );
+        assert!(
+            recorded
+                .get_metadata_requests
+                .iter()
+                .all(|request| request.uri.starts_with("omni://server/folder"))
+        );
+    }
+}
+
+/// Hold the folder probe open until its metadata request arrives. Sequential
+/// reads deadlock here; both slash spellings must start the folder URI read
+/// before the existence response, and probe errors retain precedence.
+#[tokio::test]
+async fn stat_standard_metadata_on_folder_overlaps_probe_and_metadata_read() {
+    for target in [folder_target(), folder_target_without_slash()] {
+        for probe_error in [
+            None,
+            Some(tonic::Code::NotFound),
+            Some(tonic::Code::PermissionDenied),
+        ] {
+            let (frame_tx, frame_rx) = mpsc::channel(1);
+            let (backend, recorded) = spawn_fake_server_full_with_versions_capabilities_and_list(
+                WriteServerBehavior::Inline,
+                ReadServerBehavior::Empty,
+                if probe_error.is_some() {
+                    AclResponse::RejectAll(tonic::Code::Unavailable)
+                } else {
+                    AclResponse::None
+                },
+                VersionServerBehavior::default(),
+                CapabilityServerBehavior::default(),
+                capabilities(),
+                Some(frame_rx),
+            )
+            .await;
+            let expected_address = target.resolved_address.clone();
+            let target = target.clone();
+            let stat = tokio::spawn(async move {
+                backend
+                    .stat(
+                        target,
+                        StatOptions {
+                            fields: InfoFields::all(),
+                            versioned_address: true,
+                        },
+                        None,
+                    )
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if metadata_uris(&recorded).contains(&"omni://server/folder/".into())
+                        && recorded.lock().unwrap().list_stat_requests.len() == 1
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("folder metadata starts before the probe returns");
+            assert!(!stat.is_finished(), "the probe still waits for a frame");
+            frame_tx
+                .send(match probe_error {
+                    Some(code) => Err(Status::new(code, "simulated probe failure")),
+                    None => Ok(ff::ListStatResponse::default()),
+                })
+                .await
+                .expect("probe is live");
+            drop(frame_tx);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), stat)
+                .await
+                .expect("stat completes")
+                .expect("stat task succeeds");
+            if let Some(code) = probe_error {
+                assert_eq!(
+                    result.expect_err("probe error wins").code(),
+                    match code {
+                        tonic::Code::NotFound => ovstorage_plugin::ErrorCode::NotFound,
+                        _ => ovstorage_plugin::ErrorCode::PermissionDenied,
+                    }
+                );
+            } else {
+                let info = result.expect("folder stat succeeds");
+                assert_eq!(info.address, expected_address);
+                assert_eq!(info.kind, ObjectKind::Directory);
+                assert!(info.versioned_address.is_none());
+                assert_eq!(info.modified_by.as_deref(), Some("alice@example"));
+            }
+            let stored = recorded.lock().unwrap();
+            assert_eq!(stored.list_stat_requests.len(), 1);
+            assert_eq!(
+                stored.list_stat_requests[0].folder.as_ref().unwrap().uri,
+                "omni://server/folder/"
+            );
+            assert!(stored.enumerate_versions_calls.is_empty());
+            assert!(
+                stored
+                    .get_metadata_requests
+                    .iter()
+                    .all(|r| r.uri.starts_with("omni://server/folder"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stat_standard_metadata_on_folder_ignores_invalid_argument() {
+    let (backend, recorded) = spawn_fake_server_full(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::InvalidArgument),
+    )
+    .await;
+    let info = backend
+        .stat(
+            folder_target(),
+            StatOptions {
+                fields: InfoFields::all(),
+                versioned_address: false,
+            },
+            None,
+        )
+        .await
+        .expect("folder stat succeeds when standard metadata is refused");
+    assert_eq!(info.kind, ObjectKind::Directory);
+    assert!(info.modified_by.is_none());
+    assert!(info.system_metadata.is_none());
+    assert!(info.user_metadata.is_none());
+    assert_eq!(recorded.lock().unwrap().get_metadata_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn stat_and_list_ignore_invalid_argument_from_standard_metadata_fetch() {
+    let (backend, recorded) = spawn_fake_server_full(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::InvalidArgument),
+    )
+    .await;
+    let stat = backend
+        .stat(
+            target(),
+            StatOptions {
+                fields: InfoFields::all(),
+                versioned_address: false,
+            },
+            None,
+        )
+        .await
+        .expect("stat succeeds when standard metadata is refused");
+    assert_eq!(stat.etag.as_deref(), Some("identity:omni://server/path"));
+    assert!(stat.modified_by.is_none());
+
+    let (frame_tx, frame_rx) = mpsc::channel(1);
+    frame_tx
+        .send(Ok(listing_frame()))
+        .await
+        .expect("send listing response");
+    drop(frame_tx);
+    let (backend, recorded_list) = spawn_fake_server_full_with_versions_capabilities_and_list(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::InvalidArgument),
+        VersionServerBehavior::default(),
+        CapabilityServerBehavior::default(),
+        capabilities(),
+        Some(frame_rx),
+    )
+    .await;
+    let items = backend
+        .list(
+            target(),
+            ListOptions {
+                fields: InfoFields::all(),
+                ..ListOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("list succeeds when per-entry standard metadata is refused");
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|item| item.modified_by.is_none()));
+    assert_eq!(recorded.lock().unwrap().get_metadata_requests.len(), 2);
+    assert_eq!(recorded_list.lock().unwrap().get_metadata_requests.len(), 4);
+}
+
+#[tokio::test]
+async fn other_standard_metadata_errors_still_fail_and_writes_are_unchanged() {
     let (backend, _) = spawn_fake_server_full(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::PermissionDenied),
+    )
+    .await;
+    let error = backend
+        .stat(
+            target(),
+            StatOptions {
+                fields: InfoFields::all(),
+                versioned_address: false,
+            },
+            None,
+        )
+        .await
+        .expect_err("PermissionDenied must not be treated as absent metadata");
+    assert_eq!(error.code(), ovstorage_plugin::ErrorCode::PermissionDenied);
+
+    let (frame_tx, frame_rx) = mpsc::channel(1);
+    frame_tx
+        .send(Ok(listing_frame()))
+        .await
+        .expect("send listing response");
+    drop(frame_tx);
+    let (backend, _) = spawn_fake_server_full_with_versions_capabilities_and_list(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::PermissionDenied),
+        VersionServerBehavior::default(),
+        CapabilityServerBehavior::default(),
+        capabilities(),
+        Some(frame_rx),
+    )
+    .await;
+    let error = backend
+        .list(
+            target(),
+            ListOptions {
+                fields: InfoFields::all(),
+                ..ListOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("PermissionDenied from per-entry metadata must fail list");
+    assert_eq!(error.code(), ovstorage_plugin::ErrorCode::PermissionDenied);
+
+    let (backend, recorded_write) = spawn_fake_server_full(
         WriteServerBehavior::Inline,
         ReadServerBehavior::Empty,
         AclResponse::None,
     )
     .await;
-    let info = backend
-        .stat(target(), StatOptions::default(), None)
+    set_update_behavior(
+        &recorded_write,
+        UpdateMetadataBehavior::AlwaysFail(tonic::Code::InvalidArgument),
+    );
+    let error = backend
+        .update_metadata(
+            target(),
+            UpdateMetadataOptions {
+                user_metadata_set: metadata_map(&[("label", "hero")]),
+                ..Default::default()
+            },
+            None,
+        )
         .await
-        .expect("stat ok");
-    // No full_metadata → no GetMetadata call → no modified_by populated.
-    assert!(info.modified_by.is_none());
-    assert!(info.system_metadata.is_none());
-    assert!(info.user_metadata.is_none());
+        .expect_err("InvalidArgument from metadata writes must still fail");
+    assert_eq!(error.code(), ovstorage_plugin::ErrorCode::InvalidArgument);
+    assert_eq!(
+        recorded_write
+            .lock()
+            .unwrap()
+            .update_metadata_requests
+            .len(),
+        1,
+        "the write RPC still reaches the service"
+    );
+}
+
+#[tokio::test]
+async fn list_stream_ignores_invalid_argument_but_propagates_other_metadata_errors() {
+    let (frame_tx, frame_rx) = mpsc::channel(1);
+    frame_tx
+        .send(Ok(listing_frame()))
+        .await
+        .expect("send listing response");
+    drop(frame_tx);
+    let (backend, recorded) = spawn_fake_server_full_with_versions_capabilities_and_list(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::InvalidArgument),
+        VersionServerBehavior::default(),
+        CapabilityServerBehavior::default(),
+        capabilities(),
+        Some(frame_rx),
+    )
+    .await;
+    let mut stream = backend
+        .list_stream(
+            target(),
+            ListOptions {
+                fields: InfoFields::all(),
+                ..ListOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("list stream opens");
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item.expect("InvalidArgument means extra metadata is unavailable"));
+    }
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|item| item.modified_by.is_none()));
+    assert_eq!(recorded.lock().unwrap().get_metadata_requests.len(), 4);
+
+    let (frame_tx, frame_rx) = mpsc::channel(1);
+    frame_tx
+        .send(Ok(listing_frame()))
+        .await
+        .expect("send listing response");
+    drop(frame_tx);
+    let (backend, _) = spawn_fake_server_full_with_versions_capabilities_and_list(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::PermissionDenied),
+        VersionServerBehavior::default(),
+        CapabilityServerBehavior::default(),
+        capabilities(),
+        Some(frame_rx),
+    )
+    .await;
+    let mut stream = backend
+        .list_stream(
+            target(),
+            ListOptions {
+                fields: InfoFields::all(),
+                ..ListOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("list stream opens");
+    assert!(stream.next().await.expect("subfolder is yielded").is_ok());
+    let error = stream
+        .next()
+        .await
+        .expect("metadata error is yielded")
+        .expect_err("PermissionDenied must fail the stream");
+    assert_eq!(error.code(), ovstorage_plugin::ErrorCode::PermissionDenied);
+    assert!(stream.next().await.is_none(), "failed stream is terminated");
+}
+
+fn standard_metadata_requests() -> [(InfoFields, bool); 6] {
+    [
+        (InfoFields::empty(), false),
+        (
+            InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG,
+            false,
+        ),
+        (InfoFields::CONTENT_TYPE, false),
+        (InfoFields::USER_METADATA, true),
+        (InfoFields::MODIFIED_BY, true),
+        (InfoFields::SYSTEM_METADATA, true),
+    ]
+}
+
+#[tokio::test]
+async fn stat_fetches_standard_metadata_only_for_fields_it_supplies() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    for (fields, fetch) in standard_metadata_requests() {
+        for (address, reads) in [(target(), 2), (folder_target(), 1)] {
+            recorded.lock().unwrap().get_metadata_requests.clear();
+            let opts = StatOptions {
+                fields,
+                ..Default::default()
+            };
+            let info = backend.stat(address, opts, None).await.expect("stat ok");
+            assert_eq!(info.modified_by.is_some(), fetch, "{fields:?}");
+            assert_eq!(info.system_metadata.is_some(), fetch, "{fields:?}");
+            assert_eq!(info.user_metadata.is_some(), fetch, "{fields:?}");
+            assert_eq!(
+                recorded.lock().unwrap().get_metadata_requests.len(),
+                if fetch { reads } else { 0 },
+                "{fields:?} at {}",
+                info.address
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn listings_fetch_standard_metadata_only_for_fields_it_supplies() {
+    for (fields, fetch) in standard_metadata_requests() {
+        for streamed in [false, true] {
+            let (tx, rx) = mpsc::channel(1);
+            let (backend, recorded) = spawn_fake_server_with_list(rx).await;
+            let opts = ListOptions {
+                fields,
+                ..Default::default()
+            };
+            let items = if streamed {
+                stream_listing_frame(&backend, opts, tx).await
+            } else {
+                tx.send(Ok(listing_frame())).await.unwrap();
+                drop(tx);
+                backend.list(target(), opts, None).await.expect("list ok")
+            };
+            assert_eq!(items.len(), 3);
+            assert_eq!(
+                recorded.lock().unwrap().get_metadata_requests.len(),
+                if fetch { 4 } else { 0 },
+                "{fields:?}, streamed={streamed}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2531,6 +3481,127 @@ async fn check_access_stats_target_before_acl_lookup() {
         .expect_err("missing target must not be granted by empty metadata");
     assert_eq!(err.code(), ovstorage_plugin::ErrorCode::NotFound);
     assert_eq!(recorded.lock().unwrap().stat_calls, 1);
+}
+
+/// `check_access` reads `acl` at the caller's address and at the identity
+/// `Stat` returned, where post-commit annotations land; the identity's value
+/// wins. A non-list `acl` grants nothing, which makes the winner observable.
+#[tokio::test]
+async fn check_access_reads_acl_at_identity_over_address() {
+    let (backend, recorded) = spawn_fake_server_full(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::OtherKey,
+    )
+    .await;
+    recorded.lock().unwrap().metadata_by_uri = vec![(
+        "identity:omni://server/path".to_string(),
+        vec![("acl".to_string(), "not-a-list".to_string())],
+    )];
+    let decision = backend
+        .check_access(
+            target(),
+            AccessOps {
+                read: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("check_access ok");
+    assert!(
+        !decision.allowed,
+        "the acl stored at the committed identity must be seen"
+    );
+    let mut uris: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .get_metadata_requests
+        .iter()
+        .map(|r| r.uri.clone())
+        .collect();
+    uris.sort();
+    assert_eq!(
+        uris,
+        vec![
+            "identity:omni://server/path".to_string(),
+            "omni://server/path".to_string()
+        ]
+    );
+}
+
+/// With no identity from `Stat`, `check_access` reads `acl` only at the
+/// caller's address, the same degradation as `stat` and list.
+#[tokio::test]
+async fn check_access_without_identity_reads_only_address() {
+    for identity_behavior in [IdentityBehavior::Missing, IdentityBehavior::Empty] {
+        let (backend, recorded) = spawn_fake_server_full(
+            WriteServerBehavior::Inline,
+            ReadServerBehavior::Empty,
+            AclResponse::OtherKey,
+        )
+        .await;
+        {
+            let mut recorded = recorded.lock().unwrap();
+            recorded.stat_identity_behavior = identity_behavior;
+            recorded.metadata_by_uri = vec![(
+                "omni://server/path".to_string(),
+                vec![("acl".to_string(), "not-a-list".to_string())],
+            )];
+        }
+        let decision = backend
+            .check_access(
+                target(),
+                AccessOps {
+                    read: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("check_access ok");
+        assert!(
+            !decision.allowed,
+            "{identity_behavior:?}: address acl applies"
+        );
+        let uris: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .get_metadata_requests
+            .iter()
+            .map(|r| r.uri.clone())
+            .collect();
+        assert_eq!(
+            uris,
+            vec!["omni://server/path".to_string()],
+            "{identity_behavior:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_metadata_readback_still_fails_on_invalid_argument() {
+    let (backend, recorded) = spawn_fake_server_full(
+        WriteServerBehavior::Inline,
+        ReadServerBehavior::Empty,
+        AclResponse::RejectAll(tonic::Code::InvalidArgument),
+    )
+    .await;
+    let mut opts = UpdateMetadataOptions::default();
+    opts.user_metadata_set.insert("label".into(), "hero".into());
+
+    let error = backend
+        .update_metadata(target(), opts, None)
+        .await
+        .expect_err("InvalidArgument on the post-write metadata read-back must fail");
+    assert_eq!(error.code(), ovstorage_plugin::ErrorCode::InvalidArgument);
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.update_metadata_requests.len(), 1);
+    assert_eq!(
+        recorded.get_metadata_requests.len(),
+        1,
+        "the successful metadata write must be followed by the failing read-back"
+    );
 }
 
 #[tokio::test]
@@ -2882,9 +3953,9 @@ async fn copy_with_if_dest_match_etag_puts_etag_on_previous_version() {
 
 /// If the server rejects the supplied source identity as missing or
 /// otherwise invalid, surface the source precondition failure as
-/// `ObjectModified`.
+/// `PreconditionFailed`.
 #[tokio::test]
-async fn copy_with_rejected_if_source_identity_surfaces_object_modified() {
+async fn copy_with_rejected_if_source_identity_surfaces_precondition_failed() {
     let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
     let opts = CopyOptions {
         if_source: Some("rejected-v1".into()),
@@ -2893,8 +3964,12 @@ async fn copy_with_rejected_if_source_identity_surfaces_object_modified() {
     let err = backend
         .copy(target(), dest_target(), opts, None)
         .await
-        .expect_err("rejected if_source must surface ObjectModified");
-    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::ObjectModified);
+        .expect_err("rejected if_source must surface PreconditionFailed");
+    assert_eq!(err.code(), ovstorage_plugin::ErrorCode::PreconditionFailed);
+    assert!(matches!(
+        err.context(),
+        Some(ovstorage_plugin::ErrorContext::Identity { new_etag: None })
+    ));
     let recorded = recorded.lock().unwrap();
     assert_eq!(
         recorded.stat_calls, 0,
@@ -3382,7 +4457,7 @@ async fn user_metadata_written_inline_reads_back_from_stat() {
         .stat(
             target(),
             StatOptions {
-                full_metadata: true,
+                fields: InfoFields::all(),
                 versioned_address: false,
             },
             None,
@@ -3587,7 +4662,7 @@ async fn a_partially_applied_map_still_reports_one_partial_completion() {
         .stat(
             target(),
             StatOptions {
-                full_metadata: true,
+                fields: InfoFields::all(),
                 versioned_address: false,
             },
             None,
@@ -3643,7 +4718,7 @@ async fn a_mixed_unimplemented_run_reports_not_applied_and_promises_no_retry() {
         .stat(
             target(),
             StatOptions {
-                full_metadata: true,
+                fields: InfoFields::all(),
                 versioned_address: false,
             },
             None,
@@ -3758,7 +4833,7 @@ async fn a_callers_entry_is_the_only_value_stashed_under_the_message_key_on_an_i
         .stat(
             target(),
             StatOptions {
-                full_metadata: true,
+                fields: InfoFields::all(),
                 ..Default::default()
             },
             None,
@@ -3941,61 +5016,38 @@ async fn a_write_without_user_metadata_is_unaffected_by_a_refusing_metadata_serv
 // checks the call succeeded.
 // ---------------------------------------------------------------------------
 
-/// Capture the tracing events emitted while an async `body` runs.
+/// Capture the tracing events emitted while an async `body` runs, each
+/// rendered as ` | <field>=<value> …` so a field reads as a whole word between
+/// separators.
 ///
-/// Deliberately a PROCESS-GLOBAL subscriber behind a lock rather than
-/// `tracing::subscriber::set_default`. The thread-local form captured nothing
-/// under the full suite while passing in isolation — the warning is emitted
-/// from a future the runtime is free to poll off the thread the guard was
-/// installed on, so the capture is a coin flip that lands heads when the
-/// machine is idle. A test that silently stops observing is worse than no test:
-/// it would have reported the exemption "warns" long after the warning was
-/// gone. The lock serialises the capturing tests against each other; every
-/// other test in this file is unaffected.
-static EVENT_CAPTURE: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Async-aware: this guard is held across the body's await points, and a
-/// `std::sync::Mutex` held across an await can park a runtime worker holding
-/// the lock. `clippy::await_holding_lock` catches exactly that.
-static CAPTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static CAPTURE_INSTALLED: std::sync::Once = std::sync::Once::new();
-
+/// Process-wide rather than thread-scoped: the warning is emitted from a
+/// future the runtime is free to poll off the test's thread. The lock
+/// serialises the capturing tests against each other; every other test in
+/// this file is unaffected.
 async fn captured_events<F, T>(body: F) -> (T, Vec<String>)
 where
     F: std::future::Future<Output = T>,
 {
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
-
-    struct Capture;
-
-    struct Visitor(String);
-
-    impl tracing::field::Visit for Visitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!(" | {}={:?}", field.name(), value));
-        }
-    }
-
-    impl<S: tracing::Subscriber> Layer<S> for Capture {
-        fn on_event(&self, event: &tracing::Event<'_>, _cx: Context<'_, S>) {
-            let mut visitor = Visitor(String::new());
-            event.record(&mut visitor);
-            if let Ok(mut buffer) = EVENT_CAPTURE.lock() {
-                buffer.push(visitor.0);
-            }
-        }
-    }
+    /// Async-aware: this guard is held across the body's await points, and a
+    /// `std::sync::Mutex` held across an await can park a runtime worker
+    /// holding the lock. `clippy::await_holding_lock` catches exactly that.
+    static CAPTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     let guard = CAPTURE_LOCK.lock().await;
-    CAPTURE_INSTALLED.call_once(|| {
-        let subscriber = tracing_subscriber::registry().with(Capture);
-        // Ignore an existing global: another test may have installed one, in
-        // which case this capture cannot run and the assertions below will say
-        // so rather than passing vacuously.
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    });
-    EVENT_CAPTURE.lock().unwrap().clear();
+    let logs = ovstorage_test_log::ProcessLogs::start();
     let out = body.await;
-    let events = EVENT_CAPTURE.lock().unwrap().clone();
+    let events = logs
+        .events()
+        .iter()
+        .map(|event| {
+            event
+                .fields()
+                .iter()
+                .map(|(name, value)| format!(" | {name}={value}"))
+                .collect()
+        })
+        .collect();
+    drop(logs);
     drop(guard);
     (out, events)
 }
@@ -4310,4 +5362,691 @@ async fn a_per_key_refusal_is_not_reported_as_an_unreachable_service() {
         warning.contains("service_unreachable="),
         "the field must be emitted: {warning}",
     );
+}
+
+/// Drain `list_versions` for `target()`, surfacing an open-time refusal and a
+/// first-entry refusal the same way.
+async fn collect_versions(
+    backend: &OmniverseStorageBackend,
+) -> ovstorage_plugin::Result<Vec<ovstorage_plugin::ObjectInfo>> {
+    let stream = backend
+        .list_versions(target(), ListVersionsOptions::default(), None)
+        .await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
+}
+
+#[tokio::test]
+async fn post_commit_annotations_target_the_committed_identity_at_every_commit_site() {
+    // 1. Inline write: user_metadata (including `acl` and host attribution) + message.
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    backend
+        .write(
+            target(),
+            b"hello".to_vec(),
+            WriteOptions {
+                user_metadata: Some(metadata_map(&[
+                    ("label", "hero"),
+                    ("acl", "read"),
+                    (
+                        ovstorage_plugin::ATTRIBUTION_KEY_MODIFIED_BY,
+                        "alice@example",
+                    ),
+                ])),
+                message: Some("inline-msg".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("inline write ok");
+    {
+        let stored = recorded.lock().unwrap();
+        assert_eq!(stored.update_metadata_requests.len(), 4);
+        for req in &stored.update_metadata_requests {
+            assert_eq!(
+                req.uri, "etag-inline",
+                "inline write must send every post-commit annotation to the committed identity, got {:?}",
+                req,
+            );
+        }
+    }
+
+    // 2. Single-redirect completion: user_metadata + message.
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::SingleRedirect).await;
+    let batch = backend
+        .write_redirect(
+            target(),
+            WriteOptions {
+                size_hint: Some(1024),
+                user_metadata: Some(metadata_map(&[("label", "hero")])),
+                message: Some("redirect-msg".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("write_redirect ok");
+    let results = RedirectResultBatch {
+        results: vec![RedirectResult {
+            status_code: 200,
+            captured_headers: vec![("etag".into(), "remote-etag".into())],
+            captured_body: Vec::new(),
+        }],
+    };
+    backend
+        .continue_write(target(), batch, results, None, None)
+        .await
+        .expect("single-redirect continue_write ok");
+    {
+        let stored = recorded.lock().unwrap();
+        assert_eq!(stored.update_metadata_requests.len(), 2);
+        for req in &stored.update_metadata_requests {
+            assert_eq!(
+                req.uri, "etag-after-redirect",
+                "single-redirect completion must send annotations to the committed identity, got {:?}",
+                req,
+            );
+        }
+    }
+
+    // 3. Multipart completion: user_metadata + message.
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Multipart { parts: 2 }).await;
+    let batch = backend
+        .write_redirect(
+            target(),
+            WriteOptions {
+                size_hint: Some(1024),
+                user_metadata: Some(metadata_map(&[("label", "hero")])),
+                message: Some("multipart-msg".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("write_redirect ok");
+    let results = RedirectResultBatch {
+        results: batch
+            .redirects
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| RedirectResult {
+                status_code: 200,
+                captured_headers: vec![("etag".into(), format!("part-{idx}"))],
+                captured_body: Vec::new(),
+            })
+            .collect(),
+    };
+    backend
+        .continue_write(target(), batch, results, None, None)
+        .await
+        .expect("multipart continue_write ok");
+    {
+        let stored = recorded.lock().unwrap();
+        assert_eq!(stored.update_metadata_requests.len(), 2);
+        for req in &stored.update_metadata_requests {
+            assert_eq!(
+                req.uri, "etag-after-multipart",
+                "multipart completion must send annotations to the committed identity, got {:?}",
+                req,
+            );
+        }
+    }
+
+    // 4. Copy: message.
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let dest = ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/copied").unwrap(),
+    };
+    backend
+        .copy(
+            target(),
+            dest.clone(),
+            CopyOptions {
+                message: Some("copy-msg".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("copy ok");
+    {
+        let stored = recorded.lock().unwrap();
+        assert_eq!(stored.update_metadata_requests.len(), 1);
+        assert_eq!(stored.update_metadata_requests[0].uri, "copy-result-etag");
+        assert_eq!(
+            stored.update_metadata_requests[0].user_metadata_key,
+            "x_ov_message"
+        );
+    }
+
+    // 5. Rename (Move): message.
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let moved_dest = ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/moved").unwrap(),
+    };
+    backend
+        .rename(
+            target(),
+            moved_dest,
+            RenameOptions {
+                message: Some("move-msg".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("rename ok");
+    {
+        let stored = recorded.lock().unwrap();
+        assert_eq!(stored.update_metadata_requests.len(), 1);
+        assert_eq!(stored.update_metadata_requests[0].uri, "move-result-etag");
+        assert_eq!(
+            stored.update_metadata_requests[0].user_metadata_key,
+            "x_ov_message"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_or_empty_identity_degrades_consistently_across_stat_list_and_post_commit() {
+    for identity_behavior in [IdentityBehavior::Missing, IdentityBehavior::Empty] {
+        // 1. stat requesting all fields succeeds and reads at the resource address.
+        let (backend, recorded) = spawn_fake_server_full(
+            WriteServerBehavior::Inline,
+            ReadServerBehavior::Empty,
+            AclResponse::OtherKey,
+        )
+        .await;
+        recorded.lock().unwrap().stat_identity_behavior = identity_behavior;
+        let info = backend
+            .stat(
+                target(),
+                StatOptions {
+                    fields: InfoFields::all(),
+                    versioned_address: false,
+                },
+                None,
+            )
+            .await
+            .expect("stat with missing/empty identity must succeed");
+        assert_eq!(info.etag, None, "{identity_behavior:?}");
+        assert_eq!(
+            info.etag_strength,
+            EtagStrength::Unspecified,
+            "{identity_behavior:?}"
+        );
+        assert_eq!(
+            info.user_metadata
+                .as_ref()
+                .and_then(|m| m.get("label"))
+                .map(String::as_str),
+            Some("widget"),
+            "{identity_behavior:?}"
+        );
+        assert_eq!(
+            metadata_uris(&recorded),
+            [target().resolved_address.as_str()],
+            "{identity_behavior:?}: only the address is read"
+        );
+
+        // 2. list and list_stream requesting all fields keep entries with missing/empty identity.
+        let frame_without_identity = || ff::ListStatResponse {
+            subfolder_addresses: Vec::new(),
+            entries: vec![ff::ListItem {
+                resource_address: "omni://server/path/a.usd".into(),
+                resource_info: Some(fo::ResourceInfo {
+                    resource_identity: identity_behavior.into_resource_identity("unused"),
+                    metadata: Some(fo::Metadata {
+                        data_object_size: Some(7),
+                        last_modified_timestamp: None,
+                    }),
+                }),
+            }],
+        };
+
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        frame_tx
+            .send(Ok(frame_without_identity()))
+            .await
+            .expect("send listing response");
+        drop(frame_tx);
+        let (backend, recorded) = spawn_fake_server_full_with_versions_capabilities_and_list(
+            WriteServerBehavior::Inline,
+            ReadServerBehavior::Empty,
+            AclResponse::OtherKey,
+            VersionServerBehavior::default(),
+            CapabilityServerBehavior::default(),
+            capabilities(),
+            Some(frame_rx),
+        )
+        .await;
+        let page = backend
+            .list(
+                target(),
+                ListOptions {
+                    fields: InfoFields::all(),
+                    ..ListOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("list with missing/empty identity must succeed");
+        assert_eq!(page.len(), 1, "{identity_behavior:?}");
+        assert_eq!(page[0].etag, None, "{identity_behavior:?}");
+        assert_eq!(
+            page[0].etag_strength,
+            EtagStrength::Unspecified,
+            "{identity_behavior:?}"
+        );
+        assert_eq!(
+            metadata_uris(&recorded),
+            ["omni://server/path/a.usd"],
+            "{identity_behavior:?}: only the address is read"
+        );
+
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        frame_tx
+            .send(Ok(frame_without_identity()))
+            .await
+            .expect("send listing response");
+        drop(frame_tx);
+        let (backend, recorded) = spawn_fake_server_full_with_versions_capabilities_and_list(
+            WriteServerBehavior::Inline,
+            ReadServerBehavior::Empty,
+            AclResponse::OtherKey,
+            VersionServerBehavior::default(),
+            CapabilityServerBehavior::default(),
+            capabilities(),
+            Some(frame_rx),
+        )
+        .await;
+        let stream = backend
+            .list_stream(
+                target(),
+                ListOptions {
+                    fields: InfoFields::all(),
+                    ..ListOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("list_stream opens");
+        let streamed = ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX)
+            .await
+            .expect("list_stream with missing/empty identity must succeed");
+        assert_eq!(streamed.len(), 1, "{identity_behavior:?}");
+        assert_eq!(streamed[0].etag, None, "{identity_behavior:?}");
+        assert_eq!(
+            streamed[0].etag_strength,
+            EtagStrength::Unspecified,
+            "{identity_behavior:?}"
+        );
+        assert_eq!(
+            metadata_uris(&recorded),
+            ["omni://server/path/a.usd"],
+            "{identity_behavior:?}: only the address is read"
+        );
+
+        // 3. Inline write, single-redirect completion, multipart completion, copy, and rename
+        //    all fall back to the destination resource address when the commit response carries
+        //    no non-empty identity.
+        let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+        recorded.lock().unwrap().commit_identity_behavior = identity_behavior;
+        let write_res = backend
+            .write(
+                target(),
+                b"hello".to_vec(),
+                WriteOptions {
+                    user_metadata: Some(metadata_map(&[("label", "hero")])),
+                    message: Some("inline-msg".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("inline write without identity must succeed");
+        assert_eq!(write_res.info.etag, None, "{identity_behavior:?}");
+        assert_eq!(
+            write_res.info.etag_strength,
+            EtagStrength::Unspecified,
+            "{identity_behavior:?}"
+        );
+        {
+            let stored = recorded.lock().unwrap();
+            assert_eq!(stored.update_metadata_requests.len(), 2);
+            for req in &stored.update_metadata_requests {
+                assert_eq!(
+                    req.uri,
+                    target().resolved_address.as_str(),
+                    "{identity_behavior:?}: inline write must fall back to destination address",
+                );
+            }
+        }
+
+        let (backend, recorded) = spawn_fake_server(WriteServerBehavior::SingleRedirect).await;
+        recorded.lock().unwrap().commit_identity_behavior = identity_behavior;
+        let step = drive_single_redirect(&backend, Some(metadata_map(&[("label", "hero")])))
+            .await
+            .expect("single-redirect completion without identity must succeed");
+        match step {
+            WriteStep::Done(res) => {
+                assert_eq!(res.info.etag, None, "{identity_behavior:?}");
+                assert_eq!(
+                    res.info.etag_strength,
+                    EtagStrength::Unspecified,
+                    "{identity_behavior:?}"
+                );
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert_eq!(
+            recorded.lock().unwrap().update_metadata_requests[0].uri,
+            target().resolved_address.as_str(),
+            "{identity_behavior:?}: single-redirect completion must fall back to destination address",
+        );
+
+        let (backend, recorded) =
+            spawn_fake_server(WriteServerBehavior::Multipart { parts: 2 }).await;
+        recorded.lock().unwrap().commit_identity_behavior = identity_behavior;
+        let batch = backend
+            .write_redirect(
+                target(),
+                WriteOptions {
+                    size_hint: Some(1024),
+                    user_metadata: Some(metadata_map(&[("label", "hero")])),
+                    message: Some("mp-msg".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("write_redirect ok");
+        let results = RedirectResultBatch {
+            results: batch
+                .redirects
+                .iter()
+                .enumerate()
+                .map(|(idx, _)| RedirectResult {
+                    status_code: 200,
+                    captured_headers: vec![("etag".into(), format!("part-{idx}"))],
+                    captured_body: Vec::new(),
+                })
+                .collect(),
+        };
+        let step = backend
+            .continue_write(target(), batch, results, None, None)
+            .await
+            .expect("multipart completion without identity must succeed");
+        match step {
+            WriteStep::Done(res) => {
+                assert_eq!(res.info.etag, None, "{identity_behavior:?}");
+                assert_eq!(
+                    res.info.etag_strength,
+                    EtagStrength::Unspecified,
+                    "{identity_behavior:?}"
+                );
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        for req in &recorded.lock().unwrap().update_metadata_requests {
+            assert_eq!(
+                req.uri,
+                target().resolved_address.as_str(),
+                "{identity_behavior:?}: multipart completion must fall back to destination address",
+            );
+        }
+
+        let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+        recorded.lock().unwrap().commit_identity_behavior = identity_behavior;
+        let dest = ResolvedTarget {
+            backend_id: BackendId("test".into()),
+            resolved_address: Url::parse("omni://server/copied").unwrap(),
+        };
+        let copy_step = backend
+            .copy(
+                target(),
+                dest.clone(),
+                CopyOptions {
+                    message: Some("copy-msg".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("copy without commit identity must succeed");
+        match copy_step {
+            WriteStep::Done(res) => {
+                assert_eq!(res.info.etag, None, "{identity_behavior:?}");
+                assert_eq!(
+                    res.info.etag_strength,
+                    EtagStrength::Unspecified,
+                    "{identity_behavior:?}"
+                );
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert_eq!(
+            recorded.lock().unwrap().update_metadata_requests[0].uri,
+            dest.resolved_address.as_str(),
+            "{identity_behavior:?}: copy must fall back to destination address",
+        );
+
+        let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+        recorded.lock().unwrap().commit_identity_behavior = identity_behavior;
+        let moved = ResolvedTarget {
+            backend_id: BackendId("test".into()),
+            resolved_address: Url::parse("omni://server/moved").unwrap(),
+        };
+        backend
+            .rename(
+                target(),
+                moved.clone(),
+                RenameOptions {
+                    message: Some("move-msg".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("rename without commit identity must succeed");
+        assert_eq!(
+            recorded.lock().unwrap().update_metadata_requests[0].uri,
+            moved.resolved_address.as_str(),
+            "{identity_behavior:?}: rename must fall back to destination address (never empty)",
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_metadata_forwards_the_callers_address_verbatim_including_version_selectors() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    let pinned = ResolvedTarget {
+        backend_id: BackendId("test".into()),
+        resolved_address: Url::parse("omni://server/path?version=v1").unwrap(),
+    };
+    let mut opts = UpdateMetadataOptions {
+        message: Some("annotated-version".into()),
+        ..Default::default()
+    };
+    opts.user_metadata_set.insert("label".into(), "hero".into());
+    opts.user_metadata_remove.push("obsolete".into());
+
+    let info = backend
+        .update_metadata(pinned.clone(), opts, None)
+        .await
+        .expect("update_metadata must forward a version-selected address to the service");
+    assert_eq!(
+        info.etag.as_deref(),
+        Some("identity:omni://server/path?version=v1")
+    );
+
+    let stored = recorded.lock().unwrap();
+    assert_eq!(stored.update_metadata_requests.len(), 2);
+    for req in &stored.update_metadata_requests {
+        assert_eq!(req.uri, pinned.resolved_address.as_str());
+    }
+    assert_eq!(stored.delete_metadata_requests.len(), 1);
+    assert_eq!(
+        stored.delete_metadata_requests[0].uri,
+        pinned.resolved_address.as_str()
+    );
+    assert_eq!(stored.get_metadata_requests.len(), 1);
+    assert_eq!(
+        stored.get_metadata_requests[0].uri,
+        pinned.resolved_address.as_str()
+    );
+}
+
+fn metadata_uris(recorded: &Arc<Mutex<Recorded>>) -> Vec<String> {
+    let mut uris: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .get_metadata_requests
+        .iter()
+        .map(|request| request.uri.clone())
+        .collect();
+    uris.sort();
+    uris
+}
+
+fn seed_address_and_identity_metadata(
+    recorded: &Arc<Mutex<Recorded>>,
+    address: &str,
+    identity: &str,
+) {
+    let keys = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect::<Vec<_>>()
+    };
+    recorded.lock().unwrap().metadata_by_uri = vec![
+        (
+            address.to_string(),
+            keys(&[
+                ("origin", "versionless"),
+                ("label", "versionless"),
+                ("modified_by", "address@example"),
+            ]),
+        ),
+        (
+            identity.to_string(),
+            keys(&[("label", "per-version"), ("modified_by", "version@example")]),
+        ),
+    ];
+}
+
+fn assert_layered_metadata(info: &ObjectInfo) {
+    let user = info.user_metadata.as_ref().expect("user metadata merged");
+    assert_eq!(
+        user.get("label").map(String::as_str),
+        Some("per-version"),
+        "{}: the identity's key wins on a duplicate",
+        info.address
+    );
+    assert_eq!(
+        user.get("origin").map(String::as_str),
+        Some("versionless"),
+        "{}: a key only at the address is kept",
+        info.address
+    );
+    assert_eq!(
+        info.modified_by.as_deref(),
+        Some("version@example"),
+        "{}: modified_by follows the identity",
+        info.address
+    );
+    let sys = info
+        .system_metadata
+        .as_ref()
+        .expect("system metadata merged");
+    assert_eq!(
+        sys.get("modified_by").map(String::as_str),
+        Some("version@example")
+    );
+}
+
+/// Stat requesting all fields reads the caller's address and the identity Stat
+/// returned, and layers the identity's keys over the address's.
+#[tokio::test]
+async fn stat_standard_metadata_layers_identity_metadata_over_address_metadata() {
+    let (backend, recorded) = spawn_fake_server(WriteServerBehavior::Inline).await;
+    seed_address_and_identity_metadata(
+        &recorded,
+        "omni://server/path",
+        "identity:omni://server/path",
+    );
+    let info = backend
+        .stat(
+            target(),
+            StatOptions {
+                fields: InfoFields::all(),
+                versioned_address: false,
+            },
+            None,
+        )
+        .await
+        .expect("stat ok");
+    assert_layered_metadata(&info);
+    assert_eq!(
+        metadata_uris(&recorded),
+        ["identity:omni://server/path", "omni://server/path"]
+    );
+}
+
+/// `list` and `list_stream` read each file entry's address and identity and
+/// layer them the same way stat does.
+#[tokio::test]
+async fn list_standard_metadata_layers_identity_metadata_over_address_metadata() {
+    for streamed in [false, true] {
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        frame_tx
+            .send(Ok(listing_frame()))
+            .await
+            .expect("send listing response");
+        drop(frame_tx);
+        let (backend, recorded) = spawn_fake_server_with_list(frame_rx).await;
+        let mut seeded = Vec::new();
+        for name in ["a", "b"] {
+            seed_address_and_identity_metadata(
+                &recorded,
+                &format!("omni://server/path/{name}.usd"),
+                &format!("{name}-etag"),
+            );
+            seeded.append(&mut recorded.lock().unwrap().metadata_by_uri);
+        }
+        recorded.lock().unwrap().metadata_by_uri = seeded;
+        let opts = ListOptions {
+            fields: InfoFields::all(),
+            ..ListOptions::default()
+        };
+        let items = if streamed {
+            let stream = backend
+                .list_stream(target(), opts, None)
+                .await
+                .expect("list stream opens");
+            ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX)
+                .await
+                .expect("list stream ok")
+        } else {
+            backend.list(target(), opts, None).await.expect("list ok")
+        };
+        assert_eq!(items.len(), 3, "streamed={streamed}");
+        assert!(items[0].user_metadata.is_none(), "subfolder reads nothing");
+        for item in &items[1..] {
+            assert_layered_metadata(item);
+        }
+        assert_eq!(
+            metadata_uris(&recorded),
+            [
+                "a-etag",
+                "b-etag",
+                "omni://server/path/a.usd",
+                "omni://server/path/b.usd"
+            ],
+            "streamed={streamed}"
+        );
+    }
 }

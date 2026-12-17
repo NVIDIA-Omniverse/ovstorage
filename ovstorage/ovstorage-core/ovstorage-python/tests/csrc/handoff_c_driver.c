@@ -374,7 +374,7 @@ int ovsx_drive_exported_handle(const OvStoragePlugin_LayerHandle *handle)
         req.extensions = NULL;
         req.address = ovsx_str(OVSX_OBJECT);
         req.options.struct_size = sizeof(req.options);
-        req.options.full_metadata = false;
+        req.options.fields = 0;
 
         struct ovsx_completion c;
         ovsx_completion_init(&c);
@@ -464,7 +464,7 @@ int ovsx_drive_exported_handle(const OvStoragePlugin_LayerHandle *handle)
         OvStoragePlugin_Error chunk_err;
         memset(&chunk, 0, sizeof(chunk));
         memset(&chunk_err, 0, sizeof(chunk_err));
-        OvStoragePlugin_StreamStep step = body.next_fn(body.state, &chunk, &chunk_err);
+        uint32_t step = body.next_fn(body.state, &chunk, &chunk_err);
         if (step == OvStoragePlugin_StreamStep_Yielded) {
             ovsx_stream_chunk_len_value = (unsigned long)chunk.len;
         } else if (step == OvStoragePlugin_StreamStep_Failed) {
@@ -522,7 +522,7 @@ int ovsx_drive_exported_handle(const OvStoragePlugin_LayerHandle *handle)
 
         struct ovsx_completion c;
         ovsx_completion_init(&c);
-        vt->list(state, &req, &live, ovsx_on_complete, &c);
+        vt->list_stream(state, &req, &live, ovsx_on_complete, &c);
         ovsx_completion_wait(&c);
         if (c.status != 0 || c.result == NULL) {
             ovsx_fail_from_error(6, c.error);
@@ -530,9 +530,41 @@ int ovsx_drive_exported_handle(const OvStoragePlugin_LayerHandle *handle)
             rc = -6;
             goto done;
         }
-        OvStoragePlugin_ListPage *page = (OvStoragePlugin_ListPage *)c.result;
-        ovsx_list_count_value = (unsigned long)page->items.len;
+        /* The listing is a pull stream: drain it entry by entry until it
+         * ends. */
+        OvStoragePlugin_ListEntryStream *stream =
+            (OvStoragePlugin_ListEntryStream *)c.result;
+        unsigned long listed = 0;
+        int list_failed = 0;
+        for (;;) {
+            OvStoragePlugin_ObjectInfo item;
+            OvStoragePlugin_Error item_err;
+            memset(&item, 0, sizeof(item));
+            memset(&item_err, 0, sizeof(item_err));
+            uint32_t step =
+                stream->next_fn(stream->state, &item, &item_err);
+            if (step == OvStoragePlugin_StreamStep_Yielded) {
+                /* Counted only; like the other stages, this probe keeps no
+                 * payloads and releases nothing but the stream itself. */
+                ++listed;
+                continue;
+            }
+            if (step == OvStoragePlugin_StreamStep_Failed) {
+                ovsx_fail_from_error(6, &item_err);
+                list_failed = 1;
+            }
+            break;
+        }
+        /* This probe links no ovstorage library, so it drives the stream's
+         * own `drop_fn` to release the walk and leaves the shell to the
+         * process, as it does with every other result it receives. */
+        stream->drop_fn(stream->state);
         ovsx_completion_destroy(&c);
+        if (list_failed) {
+            rc = -6;
+            goto done;
+        }
+        ovsx_list_count_value = listed;
     }
 
     /* --- stage 7: list_connections (async runtime-state introspection slot) --- */

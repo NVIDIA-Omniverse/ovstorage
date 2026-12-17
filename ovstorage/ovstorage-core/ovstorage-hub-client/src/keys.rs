@@ -37,7 +37,20 @@
 //! surfaces a digest: a backend whose stat carries none falls to the URL
 //! tier where omni.client may have keyed on the hash, and the compat key
 //! then misses and duplicates — a tier 1 key is a bare hash and cannot be
-//! mistaken for a tier 2 URL, so the cost is never a wrong hit.
+//! mistaken for a tier 2 URL, so this tier mismatch costs a miss, never a
+//! wrong hit through tier confusion.
+//!
+//! The digest tier widens identity itself: the key is the origin-reported
+//! content digest alone, with neither URL nor partition in it. The bytes
+//! are checked against that digest before they are served, but the entry
+//! is not tied to a URL, so a second URL whose stat declares the same
+//! digest is served the first URL's cached bytes when the extension matches.
+//! The extension is still URL-derived: the same digest under `scene.usd`
+//! and `scene.usda` shares a key but names two files. After filling `.usd`,
+//! the hub cache layer serves `.usda` from the origin on every read while
+//! the hub retains the `.usd` entry, without refilling it. After eviction,
+//! the next fill selects the stored extension, and the other extension
+//! misses. This per-address miss is the price of omni.client key compatibility.
 //!
 //! The modified-time tier is forbidden outright: RFC-0066 bans synthesized
 //! weak validators, and a timestamp is exactly that. An object with no
@@ -168,10 +181,18 @@ pub fn hub_key(
             // generateKey checks it: omni.client's HTTP and Azure providers
             // key on `md5;` + the `Content-MD5` value when the source sends
             // one. The header carries the canonical base64 of the raw
-            // digest, so encoding the raw bytes reproduces it exactly. A
-            // content digest is the strongest byte-identity validator there
-            // is; the partition deliberately stays out, as it does for
-            // tier 2.
+            // digest, so encoding the raw bytes reproduces it exactly. The
+            // key is the origin-reported content digest alone, with neither
+            // URL nor partition in it. The hub cache layer checks the bytes
+            // against that digest before serving, but the entry is not tied
+            // to a URL. The extension is still URL-derived while the key is
+            // not: one digest under `scene.usd` and `scene.usda` shares a key
+            // but names two files. After filling `.usd`, the layer serves
+            // `.usda` from the origin on every read while the hub retains
+            // the `.usd` entry, without refilling it. After eviction, the
+            // next fill selects the stored extension, and the other
+            // extension misses. This per-address miss is the price of
+            // omni.client key compatibility.
             if let Some(digest) = md5.filter(|digest| !digest.is_empty()) {
                 use base64::Engine as _;
                 return Some(HubKey {
@@ -485,17 +506,19 @@ fn get_extension(path: &[u8]) -> String {
 /// the time this crate is handed a `Url`, raw and typed are one string. The
 /// key does not care, because both pipelines escape the byte again on the
 /// way out. The extension does, and an extension that differs under a key
-/// that matches is the one failure this module cannot afford: both clients
+/// that matches is the one failure the URL tier cannot afford: both clients
 /// hit the same key, the bytes sit under one client's file name, and the
 /// other is handed a path that does not exist. Hub keys are write-once, so
-/// no refill repairs it.
+/// no refill repairs it while that entry remains cached. The digest tier
+/// knowingly accepts this case for different URL endings; see the tier-1
+/// arm in [`hub_key`].
 ///
 /// Decoding therefore follows the raw spelling, which is the one a user
 /// types. An escape is decoded exactly when `url` could have produced it
 /// from a raw byte: the WHATWG path percent-encode set — the C0 controls,
-/// DEL, space, `"`, `#`, `<`, `>`, `?`, `` ` ``, `{`, `}` and every
-/// non-ASCII byte — less the five of those that never reach a parsed path
-/// raw, which the match below names. An escape for
+/// DEL, space, `"`, `#`, `<`, `>`, `?`, `^`, `` ` ``, `{`, `}` and every
+/// non-ASCII byte (`^` since `url` 2.5.9) — less the five of those that
+/// never reach a parsed path raw, which the match below names. An escape for
 /// anything outside that, `%2F` first among them, can only have been typed,
 /// and omni.client keeps a typed escape exactly as written.
 ///
@@ -512,7 +535,8 @@ fn escaped_from_raw(byte: u8) -> bool {
         // stripped out of the input before the path is parsed at all. An
         // escape for one of these was typed.
         b'?' | b'#' | b'\t' | b'\n' | b'\r' => false,
-        b' ' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}' => true,
+        // `^` since `url` 2.5.9, which follows the URL Standard's path set.
+        b' ' | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}' => true,
         // The rest of the C0 controls, DEL, and every non-ASCII byte.
         _ => !(0x20..0x7f).contains(&byte),
     }
@@ -1137,6 +1161,18 @@ mod tests {
         let typed = compat("https://server/a.usd%C3%A9", "\"abc123\"");
         assert_eq!(raw, typed);
         assert_eq!(raw.extension, "usdé");
+    }
+
+    /// A raw `^` keys and extends as omni.client does on either side of the
+    /// `url` 2.5.9 bump, which added `^` to the path percent-encode set: the
+    /// key escapes it, as `kRFC3986_PATH_ALLOWED` does, and the extension
+    /// keeps it raw. Before the bump `url` handed it over raw; after, as
+    /// `%5E`, which `escaped_from_raw` has to decode for the extension.
+    #[test]
+    fn a_raw_caret_keys_and_extends_as_omni_client_does() {
+        let raw = compat("https://server/a^b.us^d", "\"abc123\"");
+        assert_eq!(raw.key, "https://server/a%5Eb.us%5Ed@abc123");
+        assert_eq!(raw.extension, "us^d");
     }
 
     /// The apostrophe repair belongs to the query of a special scheme and

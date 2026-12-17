@@ -36,14 +36,11 @@ crates in this workspace plus the `omni1` IDL compiled by
   `session.rs` holds `NucleusShared` (the live per-connection
   session cell, refresh-lock, cred-epoch) and the handshake
   install/refresh machinery.
-- **`src/convert.rs`** — SPI option translation, including the
-  `require_etag_only_if_match` helper that refuses any
-  unenforceable `if_match` precondition.
+- **`src/convert.rs`** — SPI precondition helpers: `check_read_pin`, which checks a read's `if_match` against the etag of the answer the read returns (omni1 has no read precondition: `read_asset_version`'s `etag` argument is a history cursor), and the no-op `require_etag_only_if_match` call site kept for uniformity with the other plugins.
 - **`src/ops.rs`** — `NucleusOps` trait (async façade over the
   omni1 surface) and `RuntimeOps<T: Transport>` production adapter.
 - **`src/trace.rs`** — tracing field setup.
-- **`src/test_support.rs`** — `MockTransport` fixtures for unit
-  and SPI tests.
+- **`src/test_support.rs`** — `MockTransport` fixtures for unit and SPI tests. `enqueue_read_answer` answers `read_asset_version` as the server does: a content frame and then `Latest`, or `Latest` alone for a history cursor at or past the asset's etag.
 
 ## Operational notes
 

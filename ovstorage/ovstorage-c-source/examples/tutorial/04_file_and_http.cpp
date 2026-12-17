@@ -64,11 +64,15 @@ int main(int argc, char** argv)
     // Capabilities belong to the selected backend. Filesystems can list a
     // directory, while this HTTP backend models individual objects and reports
     // Unsupported instead of inventing directory semantics.
-    auto file_list =
-        ovstorage::sync_wait(storage.list(tutorial::file_root(directory)));
+    auto file_list = ovstorage::sync_wait(storage.list_stream(
+        tutorial::file_root(directory), {}, nullptr,
+        [](const ovstorage::InfoView& info) {
+            std::cout << "file list: " << info.address() << '\n';
+        }));
     if (!tutorial::ok("file list", file_list)) return 1;
-    auto http_list = ovstorage::sync_wait(storage.list(tutorial::origin(url)));
-    if (http_list || http_list.error().code() != OvStorage_Status_Unsupported) {
+    auto http_list = ovstorage::sync_wait(storage.list_stream(
+        tutorial::origin(url), {}, nullptr, {}));
+    if (http_list || http_list.error().code() != OVSTORAGE_STATUS_UNSUPPORTED) {
         std::cerr << "HTTP list should return Unsupported\n";
         return 1;
     }

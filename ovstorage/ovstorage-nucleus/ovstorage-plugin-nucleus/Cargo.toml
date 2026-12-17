@@ -9,7 +9,8 @@ description = "Native Omniverse Nucleus ovstorage backend crate."
 license = "Apache-2.0"
 
 [dependencies]
-url = "2.5.8"
+url = "2.5.9"
+percent-encoding = "2.3.2"
 ovstorage-plugin = { workspace = true }
 nucleus-transport = { workspace = true }
 nucleus-auth = { workspace = true }
@@ -41,12 +42,25 @@ tracing = "0.1.44"
 _test_support = []
 
 [dev-dependencies]
+ovstorage-test-log = { workspace = true }
 # Self-reference activates the `_test_support` feature for the
 # integration tests under `tests/` (conformance + precondition), which
 # need the hidden `__test_only_*` builders. The workspace dependency
 # supplies the registry version and local path.
 ovstorage-plugin-nucleus = { workspace = true, features = ["_test_support"] }
+# `test-seams` lets the recovery tests hold a refresh until every concurrent
+# recovery has queued on the connection's single-flight lock.
+ovstorage-plugin = { workspace = true, features = ["test-seams"] }
+# The byte-cache tests drive the content cache over this backend's own stat
+# and read answers, so the etags it fills and hits on are the ones this plugin
+# reports.
+ovstorage-plugin-cache = { workspace = true }
+ovstorage-plugin-http = { workspace = true }
 ovstorage-plugin-test = { workspace = true }
+# A temporary cache root for the byte-cache tests.
+tempfile = "3.27.0"
+# The unit-test LFT client resolves host names through a refusing resolver.
+reqwest = { workspace = true }
 tokio = { version = "1.52.3", features = [
     "fs",
     "io-util",

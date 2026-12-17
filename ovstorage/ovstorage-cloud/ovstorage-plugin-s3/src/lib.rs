@@ -10,6 +10,7 @@
 #![doc = include_str!("../README.md")]
 
 mod backend;
+mod cache_http;
 mod client;
 mod config;
 mod convert;
@@ -51,8 +52,9 @@ mod tests {
     use super::*;
     use ovstorage_plugin::BackendFactory;
     use ovstorage_plugin::{
-        BackendId, ConnectionAuthState, ConnectionRequest, ErrorCode, LayerConnectionRequest,
-        Request, ResolvedTarget, SecretBundle, SecretBytes, SecretValue, StatOptions, address,
+        BackendId, Capabilities, ConnectionAuthState, ConnectionRequest, ErrorCode, InfoFields,
+        LayerConnectionRequest, Request, ResolvedTarget, SecretBundle, SecretBytes, SecretValue,
+        StatOptions, address,
     };
 
     #[test]
@@ -81,6 +83,8 @@ mod tests {
                 "sqs_max_messages",
                 "sqs_wait_seconds",
                 "sqs_visibility_timeout",
+                "content_cache_url",
+                "content_cache_tls_verify",
             ]
         );
         assert!(descriptor.config_schema[0].required);
@@ -121,6 +125,15 @@ mod tests {
             .await
             .unwrap();
         (layer, connection)
+    }
+
+    fn assert_s3_info_fields(caps: &Capabilities) {
+        let listing = InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG;
+        assert_eq!(caps.list_entry_fields, listing);
+        assert_eq!(
+            caps.stat_fields,
+            listing | InfoFields::VERSION | InfoFields::USER_METADATA | InfoFields::CONTENT_TYPE
+        );
     }
 
     #[tokio::test]
@@ -180,6 +193,7 @@ mod tests {
         assert!(root.capabilities.supports_list);
         assert!(!root.capabilities.supports_watch_directory);
         assert!(root.capabilities.wants_list_backed_stat);
+        assert_s3_info_fields(&root.capabilities);
         assert!(root.capabilities.supports_version_listing);
         assert_eq!(
             root.capabilities.version_list_order,
@@ -222,6 +236,7 @@ mod tests {
         assert!(caps.supports_list, "a public bucket is listable unsigned");
         assert!(caps.supports_recursive_list);
         assert!(caps.wants_list_backed_stat);
+        assert_s3_info_fields(caps);
         assert!(!caps.supports_server_side_copy);
         assert!(!caps.supports_server_side_rename);
         assert!(caps.supports_version_listing);
@@ -254,7 +269,6 @@ mod tests {
             .unwrap();
         let capabilities = &root.capabilities;
         assert!(capabilities.supports_watch_directory);
-        assert!(!capabilities.watch_directory_resumable);
         assert_eq!(
             capabilities.watch_directory_max_lag,
             Some(std::time::Duration::from_secs(60))
@@ -270,10 +284,16 @@ mod tests {
         // `address::parse` canonicalises the URL: RFC 3986 dot-segments are
         // resolved and the authority (bucket) is lowercased. Bucket matching is
         // case-insensitive, so the mixed-case configured bucket still matches.
-        let address = address::parse("s3://Bucket/a//../c.?versionId=null#fragment").unwrap();
+        let address = address::parse("s3://Bucket/a/x/../c.?versionId=null#fragment").unwrap();
         let parts = config::parse_s3_address(&address, "Bucket").unwrap();
         assert_eq!(parts.bucket, "bucket");
         assert_eq!(parts.key, "a/c.");
+        // An empty segment is a segment, so the `..` spends itself on it.
+        let address = address::parse("s3://Bucket/a//../c.?versionId=null#fragment").unwrap();
+        assert_eq!(
+            config::parse_s3_address(&address, "Bucket").unwrap().key,
+            "a/c."
+        );
     }
 
     /// The backend's second-line bucket defense (behind the layer's routing).
@@ -397,32 +417,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identical_empty_credential_configs_produce_distinct_connections() {
-        // Per-layer counter must keep byte-identical empty-credential
-        // connections on distinct ConnectionIds and both routable.
+    async fn duplicate_runtime_root_is_rejected_without_registration() {
         let layer = S3LayerFactory::default()
             .create_backend("s3", &ovstorage_plugin::LayerConfig::new(), None)
             .await
             .unwrap();
-        let mut ids = Vec::new();
-        for _ in 0..2 {
-            let connection = layer
-                .add_connection(
-                    Request::new(LayerConnectionRequest {
-                        target: "s3".into(),
-                        connection: request_with_bucket("shared"),
-                    }),
-                    None,
-                )
-                .await
-                .unwrap();
-            ids.push(connection.id);
-        }
-        assert_ne!(ids[0], ids[1]);
+        let add = |bucket: &str| {
+            Request::new(LayerConnectionRequest {
+                target: "s3".into(),
+                connection: request_with_bucket(bucket),
+            })
+        };
+        let first = layer.add_connection(add("shared"), None).await.unwrap();
+        let err = layer.add_connection(add("shared"), None).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        let mut invalid_credentials = request_with_bucket("shared");
+        invalid_credentials.credentials.fields.insert(
+            "aws_access_key_id".into(),
+            SecretValue::Bytes(SecretBytes(vec![0xff])),
+        );
+        let err = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: invalid_credentials,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
         let (snapshot, _) = layer
             .list_connections(&ovstorage_plugin::Extensions::new(), None)
             .await
             .unwrap();
-        assert_eq!(snapshot.connections.len(), 2);
+        assert_eq!(snapshot.connections.len(), 1);
+        assert_eq!(snapshot.connections[0].id, first.id);
+        let (roots, _) = layer
+            .list_address_roots(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(roots.roots.len(), 1);
+        assert_eq!(roots.roots[0].connection_id.as_ref(), Some(&first.id));
+        layer.add_connection(add("other"), None).await.unwrap();
+        layer
+            .remove_connection(
+                Request::new(ovstorage_plugin::ConnectionKey {
+                    target: "s3".into(),
+                    id: first.id,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        layer.add_connection(add("shared"), None).await.unwrap();
+    }
+
+    /// Request validation (`InvalidArgument`) runs before the root reservation
+    /// (`RouteConflict`), so a malformed second add for an already-served root
+    /// reports the malformed request rather than the conflict. This is the
+    /// error precedence `validate_connection_config` centralizes for both the
+    /// `add_connection` and `instantiate_connection` entry points.
+    #[tokio::test]
+    async fn invalid_argument_precedes_route_conflict_on_duplicate_root() {
+        let layer = S3LayerFactory::default()
+            .create_backend("s3", &ovstorage_plugin::LayerConfig::new(), None)
+            .await
+            .unwrap();
+        layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: request_with_bucket("shared"),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        // Second add for the same root, but with a mismatched backend_kind: the
+        // validation guard must win over the duplicate-root reservation.
+        let mut mismatched = request_with_bucket("shared");
+        mismatched.backend_kind = "not-s3".into();
+        let err = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: mismatched,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
 }

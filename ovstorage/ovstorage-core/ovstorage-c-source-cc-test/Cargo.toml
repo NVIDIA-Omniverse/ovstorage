@@ -15,13 +15,60 @@ name = "roundtrip"
 path = "tests/roundtrip.rs"
 
 [[test]]
+name = "native_watch"
+path = "tests/native_watch.rs"
+
+[[test]]
 name = "plugin_log"
 path = "tests/plugin_log.rs"
+
+[[test]]
+name = "plugin_metrics"
+path = "tests/plugin_metrics.rs"
+
+[[test]]
+name = "router_collision"
+path = "tests/router_collision.rs"
+
+[[test]]
+name = "layer_config_keys"
+path = "tests/layer_config_keys.rs"
+
+[[test]]
+name = "two_copy"
+path = "tests/two_copy.rs"
+
+[[test]]
+name = "cxx17"
+path = "tests/cxx17.rs"
+
+[[test]]
+name = "checkpoint_message"
+path = "tests/checkpoint_message.rs"
+
+[[test]]
+name = "mapped_read"
+path = "tests/mapped_read.rs"
+
+[[test]]
+name = "credential_authority"
+path = "tests/credential_authority.rs"
+
+[[test]]
+name = "credential_authority_auto_init"
+path = "tests/credential_authority_auto_init.rs"
+
+[[test]]
+name = "runtime_suite"
+path = "tests/runtime_suite.rs"
 
 [dev-dependencies]
 # The permissions-sync test compares the shipped C EffectivePermissions
 # macros against the Rust definitions they must stay in lock-step with.
 ovstorage-layer = { workspace = true }
+# The mapped-read test reads the byte cache's lease counts from its index.
+rusqlite = { workspace = true }
+tempfile = "3.27.0"
 
 [build-dependencies]
 cc = "1.2.63"

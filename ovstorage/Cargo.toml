@@ -10,6 +10,7 @@ members = [
     "ovstorage-core/ovstorage-cli",
     "ovstorage-core/ovstorage-envelope",
     "ovstorage-core/ovstorage-hub-client",
+    "ovstorage-core/ovstorage-http",
     "ovstorage-core/ovstorage-layer",
     "ovstorage-core/ovstorage-mcp",
     "ovstorage-core/ovstorage-plugin",
@@ -28,6 +29,7 @@ members = [
     "ovstorage-core/ovstorage-plugin-test-incompatible-abi",
     "ovstorage-core/ovstorage-plugin-test-layer",
     "ovstorage-core/ovstorage-retry",
+    "ovstorage-core/ovstorage-test-log",
     "ovstorage-core/ovstorage-python",
     "ovstorage-core/examples/plugin-rust",
     "ovstorage-core/tools/check-plugin-deps",
@@ -57,42 +59,51 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.96.0"
 
 [workspace.dependencies]
-nucleus-auth = { version = "0.3.0", path = "ovstorage-nucleus/nucleus-auth" }
-nucleus-client = { version = "0.3.0", path = "ovstorage-nucleus/nucleus-client" }
-nucleus-codegen = { version = "0.3.0", path = "ovstorage-nucleus/nucleus-codegen" }
-nucleus-discovery = { version = "0.3.0", path = "ovstorage-nucleus/nucleus-discovery" }
-nucleus-transport = { version = "0.3.0", path = "ovstorage-nucleus/nucleus-transport" }
-ovstorage = { version = "0.3.0", path = "ovstorage-core/ovstorage" }
-ovstorage-authz = { version = "0.3.0", path = "ovstorage-remote/ovstorage-authz" }
-ovstorage-authz-context = { version = "0.3.0", path = "ovstorage-remote/ovstorage-authz-context" }
-ovstorage-authz-layer = { version = "0.3.0", path = "ovstorage-remote/ovstorage-authz-layer" }
-ovstorage-authz-policy = { version = "0.3.0", path = "ovstorage-remote/ovstorage-authz-policy" }
-ovstorage-broker-protocol = { version = "0.3.0", path = "ovstorage-remote/ovstorage-broker-protocol" }
-ovstorage-cache = { version = "0.3.0", path = "ovstorage-core/ovstorage-cache" }
-ovstorage-cli = { version = "0.3.0", path = "ovstorage-core/ovstorage-cli" }
-ovstorage-envelope = { version = "0.3.0", path = "ovstorage-core/ovstorage-envelope" }
-ovstorage-hub-client = { version = "0.3.0", path = "ovstorage-core/ovstorage-hub-client" }
-ovstorage-integration-tests = { version = "0.3.0", path = "ovstorage-integration-tests" }
-ovstorage-layer = { version = "0.3.0", path = "ovstorage-core/ovstorage-layer" }
-ovstorage-plugin = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin" }
-ovstorage-plugin-broker = { version = "0.3.0", path = "ovstorage-remote/ovstorage-plugin-broker" }
-ovstorage-plugin-cache = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-cache" }
-ovstorage-plugin-core = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-core" }
-ovstorage-plugin-http = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-http" }
-ovstorage-plugin-hub-cache = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-hub-cache" }
-ovstorage-plugin-hub-cache-abi = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-hub-cache-abi" }
-ovstorage-plugin-macros = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-macros" }
-ovstorage-plugin-nucleus = { version = "0.3.0", path = "ovstorage-nucleus/ovstorage-plugin-nucleus" }
-ovstorage-plugin-test = { version = "0.3.0", path = "ovstorage-core/ovstorage-plugin-test" }
-ovstorage-retry = { version = "0.3.0", path = "ovstorage-core/ovstorage-retry" }
-ovstorage-rust = { package = "ovstorage", version = "0.3.0", path = "ovstorage-core/ovstorage" }
-ovstorage-services-protos = { version = "0.3.0", path = "ovstorage-services-client/ovstorage-services-protos" }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+# One declaration: rusqlite links the native `sqlite3` library, so every crate
+# in the graph must resolve the same libsqlite3-sys and move together.
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+nucleus-auth = { version = "0.5.0", path = "ovstorage-nucleus/nucleus-auth" }
+nucleus-client = { version = "0.5.0", path = "ovstorage-nucleus/nucleus-client" }
+nucleus-codegen = { version = "0.5.0", path = "ovstorage-nucleus/nucleus-codegen" }
+nucleus-discovery = { version = "0.5.0", path = "ovstorage-nucleus/nucleus-discovery" }
+nucleus-transport = { version = "0.5.0", path = "ovstorage-nucleus/nucleus-transport" }
+ovstorage = { version = "0.5.0", path = "ovstorage-core/ovstorage" }
+ovstorage-authz = { version = "0.5.0", path = "ovstorage-remote/ovstorage-authz" }
+ovstorage-authz-context = { version = "0.5.0", path = "ovstorage-remote/ovstorage-authz-context" }
+ovstorage-authz-layer = { version = "0.5.0", path = "ovstorage-remote/ovstorage-authz-layer" }
+ovstorage-authz-policy = { version = "0.5.0", path = "ovstorage-remote/ovstorage-authz-policy" }
+ovstorage-broker-protocol = { version = "0.5.0", path = "ovstorage-remote/ovstorage-broker-protocol" }
+ovstorage-cache = { version = "0.5.0", path = "ovstorage-core/ovstorage-cache" }
+ovstorage-cli = { version = "0.5.0", path = "ovstorage-core/ovstorage-cli" }
+ovstorage-envelope = { version = "0.5.0", path = "ovstorage-core/ovstorage-envelope" }
+ovstorage-http = { version = "0.5.0", path = "ovstorage-core/ovstorage-http" }
+ovstorage-hub-client = { version = "0.5.0", path = "ovstorage-core/ovstorage-hub-client" }
+ovstorage-integration-tests = { version = "0.5.0", path = "ovstorage-integration-tests" }
+ovstorage-layer = { version = "0.5.0", path = "ovstorage-core/ovstorage-layer" }
+ovstorage-plugin = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin" }
+ovstorage-plugin-azure = { version = "0.5.0", path = "ovstorage-cloud/ovstorage-plugin-azure" }
+ovstorage-plugin-broker = { version = "0.5.0", path = "ovstorage-remote/ovstorage-plugin-broker" }
+ovstorage-plugin-cache = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-cache" }
+ovstorage-plugin-core = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-core" }
+ovstorage-plugin-gcs = { version = "0.5.0", path = "ovstorage-cloud/ovstorage-plugin-gcs" }
+ovstorage-plugin-http = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-http" }
+ovstorage-plugin-hub-cache = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-hub-cache" }
+ovstorage-plugin-hub-cache-abi = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-hub-cache-abi" }
+ovstorage-plugin-macros = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-macros" }
+ovstorage-plugin-nucleus = { version = "0.5.0", path = "ovstorage-nucleus/ovstorage-plugin-nucleus" }
+ovstorage-plugin-services-client = { version = "0.5.0", path = "ovstorage-services-client/ovstorage-plugin-services-client" }
+ovstorage-plugin-test = { version = "0.5.0", path = "ovstorage-core/ovstorage-plugin-test" }
+ovstorage-retry = { version = "0.5.0", path = "ovstorage-core/ovstorage-retry" }
+ovstorage-rust = { package = "ovstorage", version = "0.5.0", path = "ovstorage-core/ovstorage" }
+ovstorage-services-protos = { version = "0.5.0", path = "ovstorage-services-client/ovstorage-services-protos" }
+ovstorage-test-log = { version = "0.5.0", path = "ovstorage-core/ovstorage-test-log" }
 
 [profile.release]
 lto = "thin"

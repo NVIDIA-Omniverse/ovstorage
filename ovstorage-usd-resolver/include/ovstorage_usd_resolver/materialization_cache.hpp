@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Materialized-asset lease type used by the resolver runtime.
+// Materialized-asset lease type used by the resolver storage.
 //
 // The resolver does not own a materialization cache. Every
-// `ResolverRuntime::materialize` call routes through the storage
+// `ResolverStorage::materialize` call routes through the storage
 // bridge, which returns an opaque `LocalLeaseHandle` alongside a
 // local filesystem path. `MaterializedAsset` bundles the two into a
 // move-only value: dropping it releases the file back to the bridge's
@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "ovstorage_usd_resolver/export.hpp"
 #include "ovstorage_usd_resolver/storage_bridge.hpp"
 
 #include <filesystem>
@@ -55,10 +56,11 @@ public:
     // Construct from a bridge result. The path and lease come out of
     // the same `StorageMaterializeResult` and are kept together for
     // the caller's convenience — dropping the asset drops both.
-    MaterializedAsset(std::filesystem::path path, std::unique_ptr<LocalLeaseHandle> lease);
+    OVS_USD_RESOLVER_CORE_API MaterializedAsset(
+        std::filesystem::path path, std::unique_ptr<LocalLeaseHandle> lease);
 
-    bool valid() const;
-    const std::filesystem::path& path() const;
+    OVS_USD_RESOLVER_CORE_API bool valid() const;
+    OVS_USD_RESOLVER_CORE_API const std::filesystem::path& path() const;
 
 private:
     std::filesystem::path m_path;
@@ -71,7 +73,7 @@ struct MaterializationResult
     MaterializedAsset asset;
     std::optional<StorageObjectMetadata> metadata;
 
-    bool ok() const;
+    OVS_USD_RESOLVER_CORE_API bool ok() const;
 };
 
 } // namespace ovstorage::usd_resolver

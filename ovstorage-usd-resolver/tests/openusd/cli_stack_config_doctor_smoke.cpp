@@ -91,7 +91,7 @@ int runDoctorWithDefaultConfig(
         output, workingDirectory);
 }
 
-void requireRedactedDiagnostics(const std::string& output, const std::string& label)
+void requireNoSecrets(const std::string& output, const std::string& label)
 {
     require(output.find("doctor-secret") == std::string::npos,
         label + " hides generic query values");
@@ -99,6 +99,11 @@ void requireRedactedDiagnostics(const std::string& output, const std::string& la
         label + " hides signed-URL-shaped query values");
     require(output.find("fragment-secret") == std::string::npos,
         label + " hides fragment values");
+}
+
+void requireRedactedDiagnostics(const std::string& output, const std::string& label)
+{
+    requireNoSecrets(output, label);
     require(output.find("<redacted>") != std::string::npos,
         label + " retains an explicit redaction marker");
 }
@@ -186,6 +191,8 @@ int main(int argc, char** argv)
         routedJson.find("ovstorage stat probe succeeded") != std::string::npos,
         "routed doctor reaches the configured HTTP backend");
     requireRedactedDiagnostics(routedJson, "doctor JSON");
+    require(routedJson.find("\"range_read\": \"native\"") != std::string::npos,
+        "routed doctor JSON reports native range reads for the HTTP route");
 
     const auto routedTextOutput = root / "routed.txt";
     const int routedTextExit = runDoctor(
@@ -194,6 +201,8 @@ int main(int argc, char** argv)
     require(routedTextExit == 0,
         "routed doctor text probe exits zero; output: " + routedText);
     requireRedactedDiagnostics(routedText, "doctor text");
+    require(routedText.find("range read: native") != std::string::npos,
+        "routed doctor text reports native range reads for the HTTP route");
 
     const auto materialized = root / "materialized-root.usda";
     const auto materializeOutput = root / "materialize.json";
@@ -253,7 +262,17 @@ int main(int argc, char** argv)
     const std::string failedTraceJson = readText(failedTraceOutput);
     require(failedTraceExit == 1,
         "failed trace reports operation failure; output: " + failedTraceJson);
-    requireRedactedDiagnostics(failedTraceJson, "failed OpenUSD trace JSON");
+    // Without OpenUSD, trace materializes the asset directly. RC10's HTTP
+    // backend can report NotFound without including the URI at all.
+    if (failedTraceJson.find("\"code\": \"not_found\"") != std::string::npos
+        && failedTraceJson.find("missing.usda") == std::string::npos)
+    {
+        requireNoSecrets(failedTraceJson, "failed materialize trace JSON");
+    }
+    else
+    {
+        requireRedactedDiagnostics(failedTraceJson, "failed trace JSON");
+    }
 
     const auto defaultOutput = root / "default.json";
     const int defaultExit = runDoctorWithDefaultConfig(

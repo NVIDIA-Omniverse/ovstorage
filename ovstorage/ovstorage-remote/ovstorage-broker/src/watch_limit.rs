@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ovstorage::wrappers::ext;
 use ovstorage::{
-    CancellationToken, ChangeEvent, ChangeStream, ConfigValue, Error, ErrorCode, Layer,
-    LayerConfig, LayerHandle, LayerKindDescriptor, LayerType, ListRequest, ListStream, Request,
-    Result, WatchDirectoryRequest, WrapperFactory,
+    CancellationToken, ChangeEvent, ChangeStream, ConfigField, ConfigFieldKind, ConfigValue, Error,
+    ErrorCode, Layer, LayerConfig, LayerHandle, LayerKindDescriptor, LayerType, ListRequest,
+    ListStream, Request, Result, WatchDirectoryRequest, WrapperFactory,
 };
 
 use crate::trace::RedactedUrl;
@@ -87,7 +87,7 @@ impl WrapperFactory for WatchLimitWrapperFactory {
             layer_type: LayerType::Wrapper,
             display_name: WATCH_LIMIT_KIND.to_string(),
             description: Some("Broker-wide directory-watch admission limits".to_string()),
-            config_schema: Vec::new(),
+            config_schema: watch_limit_config_fields(),
             credential_schema: Vec::new(),
             credential_methods: Vec::new(),
             icon: None,
@@ -113,6 +113,41 @@ impl WrapperFactory for WatchLimitWrapperFactory {
             budget: self.budget.clone(),
         }))
     }
+}
+
+/// The [`ConfigField`]s for the two keys [`watch_limits_from`] reads.
+fn watch_limit_config_fields() -> Vec<ConfigField> {
+    let defaults = WatchLimits::default();
+    let field = |key: &str, display_name: &str, help: String| ConfigField {
+        key: key.to_string(),
+        display_name: display_name.to_string(),
+        kind: ConfigFieldKind::Integer,
+        required: false,
+        default: None,
+        help: Some(help),
+        example: None,
+        group: None,
+        advanced: false,
+    };
+    vec![
+        field(
+            "max_watches_per_principal",
+            "Max watches per principal",
+            format!(
+                "Live directory watches one principal may hold; must be positive (default {})",
+                defaults.per_principal
+            ),
+        ),
+        field(
+            "max_watches_total",
+            "Max watches total",
+            format!(
+                "Live directory watches the broker admits across all principals; must be \
+                 positive (default {})",
+                defaults.total
+            ),
+        ),
+    ]
 }
 
 fn watch_limits_from(config: &LayerConfig) -> Result<WatchLimits> {
@@ -248,7 +283,7 @@ impl Layer for WatchLimitWrapper {
     ) -> Result<ChangeStream> {
         let lease = self.admit(Self::principal(&request), &request.input)?;
         let stream = self.inner.watch_directory(request, cancel).await?;
-        Ok(Box::new(LimitedChangeStream {
+        Ok(ChangeStream::from_iter(LimitedChangeStream {
             inner: stream,
             _lease: lease,
         }))
@@ -371,12 +406,12 @@ mod tests {
                 return Err(Error::new(ErrorCode::Transient, "watch setup failed"));
             }
             if self.terminal_error {
-                return Ok(Box::new(std::iter::once(Err(Error::new(
+                return Ok(ChangeStream::from_iter(std::iter::once(Err(Error::new(
                     ErrorCode::Transient,
                     "watch stream failed",
                 )))));
             }
-            Ok(Box::new(std::iter::empty()))
+            Ok(ChangeStream::from_iter(std::iter::empty()))
         }
     }
 
@@ -424,6 +459,61 @@ mod tests {
             Ok(_) => panic!("watch admission unexpectedly succeeded"),
             Err(error) => error,
         }
+    }
+
+    /// Build a stack whose root is one `watch_limit` layer with `config`, the
+    /// way the broker's stack builder composes it.
+    async fn build_stack(config: LayerConfig) -> Result<ovstorage::Stack> {
+        let mut spec = ovstorage::LayerSpec::wrapper("watch-limit", WATCH_LIMIT_KIND, "inner");
+        spec.config = config;
+        ovstorage::Stack::builder("watch-limit")
+            .wrapper_factory(Arc::new(WatchLimitWrapperFactory::default()))
+            .attach("inner", Arc::new(RecordingInner::new()))
+            .layer(spec)
+            .build()
+            .await
+    }
+
+    /// The stack builder refuses a layer key the kind does not declare, so
+    /// both keys `watch_limits_from` reads must be in the schema: each builds,
+    /// and a misspelling of one fails the build by name instead of leaving the
+    /// default limit in force.
+    #[tokio::test]
+    async fn stack_build_accepts_each_declared_key_and_refuses_an_undeclared_one() {
+        let declared: Vec<String> = WatchLimitWrapperFactory::default()
+            .descriptor()
+            .config_schema
+            .into_iter()
+            .map(|field| field.key)
+            .collect();
+        assert_eq!(
+            declared,
+            ["max_watches_per_principal", "max_watches_total"],
+            "a key added to the schema needs a build below"
+        );
+        for key in &declared {
+            build_stack(HashMap::from([(key.clone(), ConfigValue::Int(2))]))
+                .await
+                .unwrap_or_else(|error| panic!("`{key}` is declared and must build: {error}"));
+        }
+        build_stack(config(2, 4))
+            .await
+            .expect("both declared keys build together");
+
+        let error = match build_stack(HashMap::from([
+            ("max_watches_total".to_string(), ConfigValue::Int(4)),
+            ("max_watch_total".to_string(), ConfigValue::Int(4)),
+        ]))
+        .await
+        {
+            Ok(_) => panic!("a misspelled watch_limit key must fail the build"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "layer `watch-limit` (kind `watch_limit`) sets unknown config key `max_watch_total`"
+        );
     }
 
     #[test]

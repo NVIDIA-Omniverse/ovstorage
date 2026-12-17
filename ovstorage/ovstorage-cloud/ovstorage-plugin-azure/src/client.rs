@@ -3,7 +3,8 @@
 
 //! Async Azure REST client used by `backend.rs`.
 //!
-//! Owns one async `reqwest::Client` per backend and applies whichever
+//! Owns a content-cache client for cache-routed storage reads and a direct
+//! async `reqwest::Client` for everything else, and applies whichever
 //! credential the connection resolved to: Shared Key signing, Bearer header
 //! from Entra OAuth2, or a SAS token appended to the URL. Requests outside the
 //! data path (single-shot `Put Blob`, `Get Blob Properties`, `Set Blob
@@ -18,11 +19,15 @@ use std::time::Duration;
 // Re-exported so the rest of the crate names it through `crate::client`.
 pub(crate) use ovstorage_plugin::connection::promotion::OperationEvidence;
 use ovstorage_plugin::connection::promotion::{self, EvidenceScope, RefusalEpoch};
-use ovstorage_plugin::{ConnectionId, Error, ErrorCode, ErrorContext, Result};
+use ovstorage_plugin::content_cache::{
+    CacheStatus, ContentCache, RequestClass, Route, route_label,
+};
+use ovstorage_plugin::{ConnectionId, Error, ErrorCode, ErrorContext, RedactedUrl, Result};
 use reqwest::header::{HeaderMap as ReqHeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method, RequestBuilder, Response};
 
 use crate::auth::{AuthSource, AzureAuth};
+use crate::content_cache;
 use crate::parse::HeaderMap;
 use crate::signing::{
     DEFAULT_SAS_VERSION, SharedKeyRequest, shared_key_authorization_value, shared_key_signature,
@@ -233,6 +238,16 @@ pub(crate) fn is_credential_rejection(status: u16, error_code: Option<&str>) -> 
 
 pub(crate) struct AzureRequest<'a> {
     pub method: Method,
+    /// How the content cache treats this request, named by the call site.
+    ///
+    /// Never derived from `method` or `url`. The URL shapes that could stand
+    /// in for it — a `dfs` host label, a `comp=` or `restype=` query key —
+    /// belong to the public cloud's hostnames rather than to the request, and
+    /// a private-link `dfs_endpoint`, an emulator, or a loopback override has
+    /// none of them; a change-feed chunk read has exactly the URL shape of a
+    /// blob body. Only the code that builds the request knows whether it is
+    /// a listing, a property probe, a write, or a body it wants cached.
+    pub class: RequestClass,
     pub url: String,
     pub canonical_path: &'a str,
     pub canonical_query: Vec<(String, String)>,
@@ -249,6 +264,20 @@ pub(crate) struct AzureResponse {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    /// Whether a redirect led the request to another origin, which gave
+    /// this answer. Such an origin's URL is its own: nothing about the
+    /// request that was asked for (a version pin, say) is known to hold for
+    /// it, so a caller that needs it to hold checks the answer.
+    pub answered_elsewhere: bool,
+    /// The version the request was pinned to as it went on the wire: the
+    /// `versionid` of the first request's URL, with a SAS that names one
+    /// already applied. `None` means the request carried no version
+    /// selector. Repeated selectors with one value (the address's and the
+    /// SAS's) are `Some` of that value; selectors that disagree never get
+    /// this far, because the request is refused before it is sent. This is
+    /// the pin a redirect hop is held to ([`keeps_version_pin`]), so an
+    /// answer is held to the same one.
+    pub pinned_version: Option<String>,
 }
 
 impl AzureResponse {
@@ -268,9 +297,18 @@ impl AzureResponse {
 
 #[derive(Clone)]
 pub(crate) struct AzureClient {
-    http: Client,
+    /// The content-cache route, when one is configured.
+    cache_http: Option<content_cache::CacheClient>,
+    /// The direct client. It builds every request and carries every one that
+    /// does not take the content cache.
+    control_http: Client,
     auth: Arc<AzureAuth>,
     account: String,
+    /// The containers this connection addresses, each as the URL its
+    /// requests start with (`{endpoint}/{container}`, the endpoint's own
+    /// path included). A redirected Shared Key read is signed again only
+    /// inside the one it started in ([`Self::shared_key_hop_in_scope`]).
+    shared_key_scopes: Vec<reqwest::Url>,
     /// Bumped when the service refuses this connection's credential on a
     /// request this process made. Shared across clones, because a clone — the
     /// change-feed client — signs with the same credential.
@@ -327,13 +365,18 @@ enum RefusalScope {
 /// canonical path and query, and `AuthSource::Sas` puts the credential IN the
 /// query string. A hop of ANY kind therefore invalidates the credential — a
 /// same-origin path rewrite re-sends a `SharedKey` signature that does not cover
-/// the resource it landed on, and a cross-origin hop drops the header outright.
+/// the resource it landed on, and a cross-origin hop is sent without the header.
 /// (A SAS survives a cross-origin hop verbatim, being in the query rather than a
 /// header, which is another way of saying the header is not what decides this.)
 ///
 /// It is recorded per hop rather than inferred from the final URL, and that is
 /// the whole point: a chain that leaves and comes back ENDS on the URL we
-/// signed while having been answered to a request that carried nothing.
+/// signed, and is sent its credential again there (the `Authorization`
+/// header, or the SAS, which [`reapply_sas`] adds to a hop on the account's
+/// origin, and a `SharedKey` signature computed again for the hop), but
+/// the resource that hop names is the redirecting server's choice, not the
+/// one the operation asked about, so its answer is not evidence about the
+/// operation's request.
 fn note_redirected() {
     let _ = REDIRECTED.try_with(|redirected| redirected.set(true));
 }
@@ -352,7 +395,7 @@ async fn watching_redirects<T>(future: impl std::future::Future<Output = T>) -> 
 }
 
 tokio::task_local! {
-    /// Set by the redirect policy on every hop it follows.
+    /// Set by the redirect chain on every hop it follows.
     static REDIRECTED: std::cell::Cell<bool>;
 
     /// The evidence sink belonging to the operation running on this task.
@@ -406,31 +449,52 @@ fn credit_operation_acceptance() {
     promotion::credit_operation_acceptance::<AzureEvidence>();
 }
 
+/// Total time the data-path and control clients allow one request, from
+/// sending it to the end of its body.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl AzureClient {
-    pub fn new(account: String, auth: AzureAuth) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(60))
-            // Redirects are followed; the policy only
-            // OBSERVES them, recording that a hop happened so the promotion
-            // rule declines to judge an answer the credential did not reach.
-            // The limit matches `Policy::limited(10)`, the default this
-            // replaces: ten hops followed, and the eleventh fails rather than
-            // handing the caller an unfollowed `3xx`.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                note_redirected();
-                if attempt.previous().len() > 10 {
-                    attempt.error("too many redirects")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::Internal,
-                    format!("failed to build Azure HTTP client: {e}"),
+    pub fn new(
+        account: String,
+        auth: AzureAuth,
+        product_token: Option<&str>,
+        cache: Option<ContentCache>,
+        cache_connect_timeout: Duration,
+    ) -> Result<Self> {
+        fn builder(product_token: Option<&str>) -> reqwest::ClientBuilder {
+            let mut builder = ovstorage_http::client_builder()
+                .timeout(REQUEST_TIMEOUT)
+                // The client follows nothing by itself. `send_following_redirects`
+                // follows under the shared rule
+                // (`ovstorage_plugin::redirect_chain`), which decides hop by hop
+                // what a request carries: reqwest's own following drops
+                // `Authorization` only when host or port changes, forwards
+                // every `x-ms-*` header wherever the chain goes, and never
+                // restores a credential when the chain returns.
+                .redirect(reqwest::redirect::Policy::none());
+            if let Some(token) = product_token {
+                builder = builder.user_agent(token);
+            }
+            builder
+        }
+
+        let control_http = builder(product_token).http1_only().build().map_err(|e| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("failed to build Azure HTTP client: {e}"),
+            )
+        })?;
+        // Without a cache every request is direct, on the control client.
+        let cache_http = cache
+            .as_ref()
+            .map(|cache| {
+                content_cache::CacheClient::with_connect_timeout(
+                    builder(product_token),
+                    cache,
+                    cache_connect_timeout,
                 )
-            })?;
+            })
+            .transpose()?;
         let auth = Arc::new(auth);
         let refusal_epoch = RefusalEpoch::default();
         // Proactively refresh OAuth bearers at ~90% of TTL so
@@ -440,11 +504,35 @@ impl AzureClient {
         // on `Drop` of the last `Arc`.
         auth.install_background_refresh(AzureAuth::DEFAULT_REFRESH_INTERVAL);
         Ok(Self {
-            http,
+            cache_http,
+            control_http,
             auth,
             account,
+            shared_key_scopes: Vec::new(),
             refusal_epoch,
         })
+    }
+
+    /// The same client, told which containers its connection addresses:
+    /// each scope is `{endpoint}/{container}` as the request builders write
+    /// it. Without any, a redirected Shared Key request is signed again only
+    /// for the exact path and query it started with.
+    pub(crate) fn with_shared_key_scopes(
+        mut self,
+        scopes: impl IntoIterator<Item = String>,
+    ) -> Result<Self> {
+        self.shared_key_scopes = scopes
+            .into_iter()
+            .map(|scope| {
+                reqwest::Url::parse(&scope).map_err(|error| {
+                    Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("Azure container URL does not parse: {error}"),
+                    )
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(self)
     }
 
     pub fn auth(&self) -> &AzureAuth {
@@ -482,7 +570,7 @@ impl AzureClient {
     /// died. Routing the acquisition through one place is what stops the next
     /// call site from having to know that.
     pub async fn bearer_token(&self) -> Result<String> {
-        match self.auth.bearer_token(&self.http).await {
+        match self.auth.bearer_token().await {
             Ok(bearer) => Ok(bearer),
             Err(error) => {
                 let reason = match error.context() {
@@ -640,7 +728,7 @@ impl AzureClient {
             AuthSource::Anonymous => {}
         }
 
-        let mut builder: RequestBuilder = self.http.request(req.method.clone(), &url);
+        let mut builder: RequestBuilder = self.control_http.request(req.method.clone(), &url);
         if let Some(content_type) = req.content_type.as_deref() {
             builder = builder.header("Content-Type", content_type);
         }
@@ -689,21 +777,34 @@ impl AzureClient {
         // observed as it happens rather than inferred from the final URL.
         //
         // Built rather than sent through the builder so the watch can wrap the
-        // execution; `RequestBuilder::send` is `client.execute(self.build()?)`,
-        // so nothing else changes.
+        // whole redirect chain.
         let request = builder.build().map_err(|e| {
             Error::new(
                 ErrorCode::Internal,
                 format!("Azure request could not be built for {}: {e}", req.url),
             )
         })?;
-        let (outcome, unredirected) = watching_redirects(self.http.execute(request)).await;
-        let response: Response = outcome.map_err(|e| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("Azure request failed for {}: {e}", req.url),
-            )
-        })?;
+        let class = req.class;
+        // Writes stay direct by policy, so a mutating method carrying a
+        // cache-routed class is a mislabelled call site rather than a request
+        // shape. Caught once here instead of trusted at every literal.
+        let mutating = matches!(
+            req.method,
+            Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+        );
+        debug_assert!(
+            !(mutating && class.route() == Route::ContentCache),
+            "azure: mutating request {} {} carries cache-routed class {class:?}",
+            req.method,
+            req.url
+        );
+        // Before anything is sent: a request that names two versions is
+        // answered for neither, and a redirect could carry it to an origin
+        // that answers for one of them.
+        let pinned_version = pinned_version(request.url())?;
+        let (outcome, unredirected) =
+            watching_redirects(self.send_following_redirects(request, class, &req.url)).await;
+        let (response, cache_status, answered_elsewhere) = outcome?;
         let status = response.status().as_u16();
         let mut header_map = HeaderMap::new();
         for (name, value) in response.headers() {
@@ -723,6 +824,15 @@ impl AzureClient {
         // One judgment, two scopes: a refusal condemns the credential for the
         // whole connection, while an acceptance vindicates only the operation
         // that earned it.
+        //
+        // Neither is recorded for an answer the content cache served from its
+        // store. A HIT was filled by whoever asked first and is replayed to
+        // everyone who asks next, credential or no credential; the origin never
+        // saw THIS request, so the status says nothing about this connection —
+        // see `content_cache::is_origin_verdict`. Promoting on one would latch
+        // `Authenticated` on a credential the service never checked, and the
+        // refusal half is the same trap in reverse: nginx keeps a 403 for a
+        // second, so a cached refusal is someone else's.
         let error_code = header_map.first("x-ms-error-code");
         // Each arm names its own rule outright. Writing this as
         // `vetoes_promotion(..) && is_credential_rejection(..)` would mean the
@@ -737,6 +847,14 @@ impl AzureClient {
                 plugin = "azure",
                 status,
                 "azure: response was redirected away from the signed URL; \
+                 recording no evidence in either direction"
+            );
+        } else if !content_cache::is_origin_verdict(&cache_status) {
+            tracing::debug!(
+                plugin = "azure",
+                status,
+                content_cache.status = %cache_status.status.as_deref().unwrap_or("none"),
+                "azure: response was served by the content cache rather than the origin; \
                  recording no evidence in either direction"
             );
         } else if refused {
@@ -754,8 +872,434 @@ impl AzureClient {
             status,
             headers: header_map,
             body: body.to_vec(),
+            answered_elsewhere,
+            pinned_version,
         })
     }
+
+    /// Send `request` and follow every redirect under the shared rule
+    /// (`ovstorage_plugin::redirect_chain`): a hop to another origin carries
+    /// neither `Authorization` nor any `x-ms-*` header, and a hop back to the
+    /// origin the request started on carries them again.
+    ///
+    /// Every hop is routed for itself. A hop the shared rule sends through
+    /// the content cache keeps its logical HTTPS URL until immediately before
+    /// the proxy transmission. Anything else goes direct: a payload authorized
+    /// by its headers (an Entra bearer, a Shared Key signature), a plain-`http`
+    /// hop, and every request when no cache is configured. Every Azure payload
+    /// read today is a redirect the follower fetches, so the header rule holds
+    /// for a Data call site added here later.
+    ///
+    /// Returns the cache's account of the final hop alongside the response, so
+    /// the caller can tell an answer the origin gave from one the cache served.
+    /// A direct answer is the origin's by construction.
+    async fn send_following_redirects(
+        &self,
+        mut request: reqwest::Request,
+        class: RequestClass,
+        original_url: &str,
+    ) -> Result<(Response, CacheStatus, bool)> {
+        use ovstorage_plugin::redirect_chain::{FollowOptions, RedirectChain};
+        // One deadline for the chain, as when the client followed by itself:
+        // its timeout bounded every hop together.
+        let mut chain = RedirectChain::with_options(
+            &request,
+            FollowOptions {
+                client_timeout: Some(REQUEST_TIMEOUT),
+                ..FollowOptions::default()
+            },
+        );
+        // What the operation asked for, which every hop is held to.
+        let (first_method, first_url) = (request.method().clone(), request.url().clone());
+        // Whether the request now being sent goes to another origin.
+        let mut elsewhere = false;
+        loop {
+            let replay = request.try_clone();
+            let cache_http = self
+                .cache_http
+                .as_ref()
+                .filter(|_| content_cache::route(&request, class, false) == Route::ContentCache);
+            let (response, cache_status) = if let Some(cache_http) = cache_http {
+                let logical = replay.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Azure cache-routed read request body is not replayable",
+                    )
+                })?;
+                let response = cache_http
+                    .send(request, class)
+                    .await?
+                    .map_err(|error| request_failed(original_url, error))?;
+                let cache_status = self.log_content_cache_status(&response, logical);
+                (response, cache_status)
+            } else {
+                let response = self
+                    .control_http
+                    .execute(request)
+                    .await
+                    .map_err(|error| request_failed(original_url, error))?;
+                (response, CacheStatus::default())
+            };
+            match chain.next(&response, replay) {
+                Ok(Some(mut next)) => {
+                    note_redirected();
+                    // A `303`, or a `301`/`302` answered to a `POST`, turns
+                    // the request into a `GET`. Followed, a `DELETE` or a
+                    // `PUT` would end as a read of the same resource, and
+                    // the read's `200` would be reported as the mutation
+                    // having happened. No Azure operation is answered that
+                    // way, so the operation fails instead.
+                    //
+                    // The failure is final. A server may answer `303` after
+                    // it applied the request, so sending the mutation again
+                    // could delete a blob written since, or add a version.
+                    // The message names no URL: the physical one may carry
+                    // a gateway's capability in its path.
+                    if next.method() != first_method {
+                        return Err(Error::new(
+                            ErrorCode::Unsupported,
+                            format!(
+                                "Azure answered {first_method} with an HTTP {} redirect that \
+                                 continues as {}, which is not the operation that was asked \
+                                 for; whether the service applied the {first_method} is not \
+                                 known",
+                                response.status().as_u16(),
+                                next.method(),
+                            ),
+                        ));
+                    }
+                    // A SAS is the one credential that travels in the URL,
+                    // so the chain's header rule does not carry it. A hop
+                    // the chain credentials (one on the origin the request
+                    // started on) gets it back; any other hop is sent the
+                    // `Location` as written. It goes back before the hop is
+                    // judged below, so that what is judged is the URL that
+                    // goes on the wire: a SAS may itself name the version.
+                    let credentialed = chain.hop_is_credentialed();
+                    if credentialed && let AuthSource::Sas { sas_token } = self.auth.source() {
+                        reapply_sas(next.url_mut(), sas_token);
+                    }
+                    // A request pinned to a version names that version and
+                    // no other. A hop on the account's origin that drops or
+                    // changes the pin names the current blob, or another
+                    // version, and its answer would be reported under the
+                    // pin the caller gave: a `stat` of version A returning
+                    // the current blob's properties. Sending such a hop
+                    // without a credential is not enough, because a public
+                    // container answers it all the same, so the operation
+                    // fails, for good: the same redirect would answer a
+                    // retry. Another origin's query is its own and is not
+                    // judged.
+                    if ovstorage_plugin::redirect_chain::same_origin(&first_url, next.url())
+                        && !keeps_version_pin(&first_url, next.url())
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Unsupported,
+                            format!(
+                                "Azure answered a request pinned to a version with an HTTP {} \
+                                 redirect to a URL that does not name that version",
+                                response.status().as_u16(),
+                            ),
+                        ));
+                    }
+                    // A Shared Key signature does travel in a header, so the
+                    // chain returns it, but it is an HMAC over the method,
+                    // path and query of the request it was computed for. A
+                    // hop the chain credentials names a different resource,
+                    // so it is signed again for what it actually sends.
+                    if credentialed
+                        && let AuthSource::SharedKey { account_key_bytes } = self.auth.source()
+                    {
+                        // The account key can sign anything on the account,
+                        // so the hop is signed only while it is still the
+                        // operation that was asked for. Otherwise it goes
+                        // out as a hop to another origin does, with no
+                        // credential.
+                        if self.shared_key_hop_in_scope(&first_url, &next) {
+                            self.sign_shared_key_hop(&mut next, account_key_bytes)?;
+                        } else {
+                            ovstorage_plugin::redirect_chain::retain_cross_origin_headers(
+                                next.headers_mut(),
+                            );
+                        }
+                    }
+                    elsewhere =
+                        !ovstorage_plugin::redirect_chain::same_origin(&first_url, next.url());
+                    request = next;
+                }
+                Ok(None) => return Ok((response, cache_status, elsewhere)),
+                // Fails rather than handing the caller an unfollowed `3xx`.
+                Err(error) => {
+                    return Err(Error::new(
+                        ErrorCode::Transient,
+                        format!("Azure request failed for {original_url}: {error}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Whether a redirect hop on the account's origin is still the operation
+    /// the first request asked for, so that the account key may sign it. The
+    /// hop has the first request's method: a redirect that changes it ends
+    /// the operation.
+    ///
+    /// A hop that names exactly the first request's path and query is. A
+    /// request that changes something (anything but `GET` and `HEAD`) must:
+    /// a hop to another blob names a different thing to delete. A hop that
+    /// drops or changes a version pin never gets here, for a read or a
+    /// mutation: it ends the operation ([`keeps_version_pin`]). A read may
+    /// also move inside the container it started
+    /// in, which is one of the connection's own
+    /// ([`Self::with_shared_key_scopes`]): the endpoint's path and the
+    /// container, matched on whole path segments. The container is never
+    /// guessed from the path, because an endpoint may carry a path of its
+    /// own (`https://host/gateway/{container}`) and a container may be named
+    /// as its account is.
+    fn shared_key_hop_in_scope(&self, first_url: &reqwest::Url, hop: &reqwest::Request) -> bool {
+        use ovstorage_plugin::redirect_chain::same_origin;
+        if hop.url().path() == first_url.path() && hop.url().query() == first_url.query() {
+            return true;
+        }
+        if !matches!(*hop.method(), Method::GET | Method::HEAD) {
+            return false;
+        }
+        let within = |path: &str, scope: &str| {
+            let scope = scope.trim_end_matches('/');
+            path.strip_prefix(scope)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.shared_key_scopes.iter().any(|scope| {
+            same_origin(scope, first_url)
+                && within(first_url.path(), scope.path())
+                && within(hop.url().path(), scope.path())
+        })
+    }
+
+    /// Replace a hop's `Authorization` with a Shared Key signature computed
+    /// from the hop itself: its method, the path and query of its URL, the
+    /// `x-ms-*` and conditional headers it carries and the length of its
+    /// body. The canonical path is the request URL's path byte for byte, as
+    /// it is for the first request.
+    fn sign_shared_key_hop(
+        &self,
+        request: &mut reqwest::Request,
+        account_key_bytes: &[u8],
+    ) -> Result<()> {
+        let header = |name: &str| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let ms_headers: Vec<(String, String)> = request
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("x-ms-"))
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_string(), value.to_string()))
+            })
+            .collect();
+        let canonical_query: Vec<(String, String)> = request
+            .url()
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        let body_len = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .map_or(0, |body| body.len() as u64);
+        let (content_type, content_md5) = (header("content-type"), header("content-md5"));
+        let (if_match, if_none_match) = (header("if-match"), header("if-none-match"));
+        let range = header("range");
+        let canonical = shared_key_string_to_sign(&SharedKeyRequest {
+            method: request.method().as_str(),
+            account: &self.account,
+            canonical_path: request.url().path(),
+            canonical_query: &canonical_query,
+            headers: &ms_headers,
+            content_length: (body_len != 0).then_some(body_len),
+            content_type: content_type.as_deref(),
+            content_md5: content_md5.as_deref(),
+            if_match: if_match.as_deref(),
+            if_none_match: if_none_match.as_deref(),
+            range: range.as_deref(),
+        });
+        let signature = shared_key_signature(account_key_bytes, &canonical)?;
+        let value =
+            HeaderValue::from_str(&shared_key_authorization_value(&self.account, &signature))
+                .map_err(|error| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("Azure Shared Key signature is not a header value: {error}"),
+                    )
+                })?;
+        request
+            .headers_mut()
+            .insert(reqwest::header::AUTHORIZATION, value);
+        Ok(())
+    }
+
+    /// Record which cache served a cache-routed response, and hand the
+    /// extracted status back so the evidence rule reads the same headers the
+    /// operator sees logged. `request` is the logical request for this hop,
+    /// its URL still `https` and still carrying any SAS token, so the event
+    /// names the origin through [`RedactedUrl`] and never the transmit form.
+    fn log_content_cache_status(
+        &self,
+        response: &Response,
+        request: &reqwest::Request,
+    ) -> CacheStatus {
+        let cache_status =
+            CacheStatus::from_headers(response.headers().iter().filter_map(|(name, value)| {
+                value.to_str().ok().map(|value| (name.as_str(), value))
+            }));
+        tracing::debug!(
+            plugin = "azure",
+            content_cache.status = %cache_status.status_or_none(),
+            content_cache.via = %cache_status.via_or_none(),
+            content_cache.age = %cache_status.age_or_none(),
+            http.method = %request.method(),
+            http.version = ?response.version(),
+            url = %RedactedUrl(request.url()),
+            "azure: content-cache response"
+        );
+        cache_status.record_metric_for(route_label::AZURE);
+        cache_status
+    }
+}
+
+/// The one version `url` names, if it names any: the value every version
+/// selector on it ([`crate::backend::PINNED_VERSION_KEYS`]) agrees on. A
+/// URL may carry the selector twice with one value, from the address and
+/// from a SAS.
+///
+/// # Errors
+///
+/// `InvalidArgument` when the selectors disagree, wherever they came from:
+/// the address and the connection's SAS, or the SAS alone. The message
+/// names no value, since any of them may be part of the SAS.
+fn pinned_version(url: &reqwest::Url) -> Result<Option<String>> {
+    let mut values = url
+        .query_pairs()
+        .filter(|(name, _)| {
+            crate::backend::PINNED_VERSION_KEYS
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+        })
+        .map(|(_, value)| value.into_owned());
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.all(|value| value == first) {
+        Ok(Some(first))
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Azure request contains conflicting `versionid` values, so it names no one version",
+        ))
+    }
+}
+
+/// Whether `hop` names the version `first` is pinned to. For every version
+/// selector `first` carries ([`crate::backend::PINNED_VERSION_KEYS`]), `hop`
+/// either carries it exactly as `first` did, or names the one version
+/// `first` named exactly once. A request that pins nothing is kept by any
+/// hop.
+///
+/// `first` may carry the selector twice with one value: an address pinned
+/// to a version on a connection whose SAS names that version too. A hop
+/// that names the version once is that same version ([`reapply_sas`] leaves
+/// the SAS's copy out where the `Location` wrote it). A hop with another
+/// value, with none, or with the selector repeated in any other way is not.
+fn keeps_version_pin(first: &reqwest::Url, hop: &reqwest::Url) -> bool {
+    let values = |url: &reqwest::Url, key: &str| -> Vec<String> {
+        url.query_pairs()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.into_owned())
+            .collect()
+    };
+    crate::backend::PINNED_VERSION_KEYS.iter().all(|key| {
+        let pinned = values(first, key);
+        if pinned.is_empty() {
+            return true;
+        }
+        let named = values(hop, key);
+        named == pinned
+            || matches!(named.as_slice(), [once] if pinned.iter().all(|value| value == once))
+    })
+}
+
+/// Append the connection's SAS to a redirect hop on the account's origin,
+/// keeping the query the `Location` named. A hop that already carries a
+/// signature (`sig`) is left as written: it is either the server's own grant
+/// for the URL it named or this SAS echoed back, and a second set of grant
+/// parameters would make the request ambiguous.
+///
+/// A SAS may itself name a version ([`crate::backend::PINNED_VERSION_KEYS`]),
+/// and a `Location` may repeat that selector while leaving the rest of the
+/// SAS out. Where the `Location` names the selector exactly once, with the
+/// SAS's own value, the SAS's copy is left out, so the hop names the version
+/// once. Any other combination (another value, or the selector repeated) is
+/// appended as it is and left for [`keeps_version_pin`] to refuse.
+fn reapply_sas(hop: &mut reqwest::Url, sas_token: &str) {
+    if hop.query_pairs().any(|(name, _)| name == "sig") {
+        return;
+    }
+    // One segment of the SAS, decoded as the hop's own query is.
+    let decoded = |segment: &str| {
+        url::form_urlencoded::parse(segment.as_bytes())
+            .next()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+    };
+    let already_named = |segment: &str| {
+        let Some((name, value)) = decoded(segment) else {
+            return false;
+        };
+        if !crate::backend::PINNED_VERSION_KEYS
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            return false;
+        }
+        let mut named = hop
+            .query_pairs()
+            .filter(|(hop_name, _)| hop_name.eq_ignore_ascii_case(&name));
+        matches!((named.next(), named.next()), (Some((_, hop_value)), None) if hop_value == value)
+    };
+    // The SAS's own segments, byte for byte: its signature covers them.
+    let sas: Vec<&str> = sas_token
+        .split('&')
+        .filter(|segment| !segment.is_empty() && !already_named(segment))
+        .collect();
+    let query = match hop.query() {
+        Some(query) if !query.is_empty() => format!("{query}&{}", sas.join("&")),
+        _ => sas.join("&"),
+    };
+    hop.set_query(Some(&query));
+}
+
+/// The `Transient` error for a request that produced no response at all.
+///
+/// `reqwest::Error`'s `Display` names only the phase — "error sending request"
+/// — and keeps the cause in `source()`. The cause is the part an operator
+/// needs here: this client holds two connection pools that trust different
+/// certificates, and "connection refused", "invalid peer certificate" and a
+/// reset mid-handshake each point at a different hop. So the chain is
+/// flattened into the message. The URL reqwest attaches is dropped in favour
+/// of `url`, the logical origin URL before any SAS token was appended, so the
+/// message names the resource without carrying a credential.
+fn request_failed(url: &str, error: reqwest::Error) -> Error {
+    let detail =
+        ovstorage_plugin::content_cache::reqwest::describe_transport_error(&error.without_url());
+    Error::new(
+        ErrorCode::Transient,
+        format!("Azure request failed for {url}: {detail}"),
+    )
 }
 
 fn to_reqwest_headers(headers: &[(String, String)]) -> Result<ReqHeaderMap> {
@@ -818,7 +1362,7 @@ pub(crate) fn map_status_to_error(response: &AzureResponse, operation: &str) -> 
         408 | 504 => ErrorCode::DeadlineExceeded,
         429 | 503 => ErrorCode::ResourceExhausted,
         500..=599 => ErrorCode::Transient,
-        _ => ErrorCode::Transient,
+        status => ovstorage_plugin::http_status_error_code(status),
     };
     Error::new(
         code,
@@ -829,6 +1373,7 @@ pub(crate) fn map_status_to_error(response: &AzureResponse, operation: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ovstorage_plugin::content_cache::CONNECT_TIMEOUT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// What azure answers a `SharedKey` signature that does not cover the
@@ -842,6 +1387,8 @@ mod tests {
             status,
             headers: HeaderMap::default(),
             body: body.to_vec(),
+            answered_elsewhere: false,
+            pinned_version: None,
         }
     }
 
@@ -861,7 +1408,8 @@ mod tests {
         );
         let auth = AzureAuth::resolve(&bundle).expect("shared key auth resolves");
         (
-            AzureClient::new("acct".into(), auth).expect("client builds"),
+            AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+                .expect("client builds"),
             account_key_bytes,
         )
     }
@@ -916,6 +1464,7 @@ mod tests {
             client
                 .send(AzureRequest {
                     method: Method::PUT,
+                    class: RequestClass::Write,
                     url: format!("{url}/bkt/obj.txt"),
                     canonical_path,
                     canonical_query: vec![],
@@ -979,6 +1528,7 @@ mod tests {
             client
                 .send(AzureRequest {
                     method: Method::PUT,
+                    class: RequestClass::Write,
                     url: format!("{url}/bkt/obj.txt"),
                     canonical_path,
                     canonical_query: vec![],
@@ -1038,6 +1588,7 @@ mod tests {
         client
             .send(AzureRequest {
                 method: Method::PUT,
+                class: RequestClass::Write,
                 url: format!("{url}/bkt/copied.bin"),
                 canonical_path,
                 canonical_query: vec![],
@@ -1158,6 +1709,8 @@ mod tests {
                 ("x-ms-version", "2023-11-03"),
             ]),
             body: b"<Error><Code>BlobNotFound</Code></Error>".to_vec(),
+            answered_elsewhere: false,
+            pinned_version: None,
         };
         let err = map_status_to_error(&response, "GetBlob");
         assert_eq!(err.code(), ErrorCode::NotFound);
@@ -1289,11 +1842,15 @@ mod tests {
         );
     }
 
-    /// Unknown non-5xx still surfaces as Transient (proxy/gateway weirdness),
-    /// never Internal — Internal is reserved for plugin-detected logic bugs.
+    /// Unknown 4xx refusals are non-retryable; non-4xx status gaps stay transient.
     #[test]
-    fn map_status_to_error_unknown_non_5xx_is_transient() {
+    fn map_status_to_error_unknown_4xx_is_invalid_argument() {
         let r = response_with_status(418, b"");
+        assert_eq!(
+            map_status_to_error(&r, "GetBlob").code(),
+            ErrorCode::InvalidArgument
+        );
+        let r = response_with_status(302, b"");
         assert_eq!(
             map_status_to_error(&r, "GetBlob").code(),
             ErrorCode::Transient
@@ -1386,15 +1943,479 @@ mod tests {
         }
     }
 
+    /// A hop back onto the account's origin gets the connection's SAS after
+    /// whatever query its `Location` named, and a hop that already carries a
+    /// signature is left as the server wrote it.
+    #[test]
+    fn a_sas_is_reapplied_once_and_never_beside_another_signature() {
+        const SAS: &str = "sv=2022-11-02&sr=c&sp=r&se=2030-01-01T00%3A00%3A00Z&sig=abc%2Bdef";
+        for (location, expected) in [
+            (
+                "https://acct.blob.core.windows.net/bkt/obj.txt",
+                format!("https://acct.blob.core.windows.net/bkt/obj.txt?{SAS}"),
+            ),
+            (
+                "https://acct.blob.core.windows.net/bkt/obj.txt?versionid=7",
+                format!("https://acct.blob.core.windows.net/bkt/obj.txt?versionid=7&{SAS}"),
+            ),
+            // The server's own grant, or this SAS echoed back.
+            (
+                "https://acct.blob.core.windows.net/bkt/obj.txt?sv=2020&sig=server",
+                "https://acct.blob.core.windows.net/bkt/obj.txt?sv=2020&sig=server".to_string(),
+            ),
+        ] {
+            let mut url = reqwest::Url::parse(location).unwrap();
+            reapply_sas(&mut url, SAS);
+            assert_eq!(url.as_str(), expected, "{location}");
+        }
+    }
+
+    /// A Shared Key client for `home`, whose connection addresses the
+    /// container at `scope` (the endpoint's path and the container).
+    fn scoped_shared_key_client(home: &str, scope: &str) -> AzureClient {
+        use base64::Engine as _;
+        use ovstorage_plugin::{SecretBundle, SecretBytes, SecretValue};
+
+        let mut bundle = SecretBundle::default();
+        bundle.fields.insert(
+            "account_key".into(),
+            SecretValue::Bytes(SecretBytes(
+                base64::engine::general_purpose::STANDARD
+                    .encode(b"0123456789abcdef")
+                    .into_bytes(),
+            )),
+        );
+        let auth = AzureAuth::resolve(&bundle).expect("shared key auth resolves");
+        AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+            .expect("client builds")
+            .with_shared_key_scopes([format!("{home}{scope}")])
+            .expect("the scope parses")
+    }
+
+    /// `method` on `first` (a path and optional `name=value` query) at
+    /// `endpoint`, as a request builder writes it.
+    fn request_for<'a>(
+        method: &Method,
+        endpoint: &str,
+        first: &str,
+        canonical_path: &'a str,
+    ) -> AzureRequest<'a> {
+        let query = first.split_once('?').map_or("", |(_, query)| query);
+        AzureRequest {
+            method: method.clone(),
+            class: if matches!(*method, Method::GET | Method::HEAD) {
+                RequestClass::Metadata
+            } else {
+                RequestClass::Write
+            },
+            url: format!("{endpoint}{first}"),
+            canonical_path,
+            canonical_query: query
+                .split_once('=')
+                .map(|(name, value)| vec![(name.to_string(), value.to_string())])
+                .unwrap_or_default(),
+            extra_headers: vec![],
+            content_type: None,
+            content_md5: None,
+            if_match: None,
+            if_none_match: None,
+            range: None,
+            body: None,
+        }
+    }
+
+    /// The account key can sign any request on the account, so a redirected
+    /// hop is signed only while it is still the operation that was asked for:
+    /// a mutation at exactly the same path and query, a read in the same
+    /// container. Any other hop on the account's origin is sent without the
+    /// signature or the `x-ms-*` headers.
+    ///
+    /// The container is the connection's own, endpoint path included, and
+    /// is matched on whole segments: an endpoint under `/gateway` does not
+    /// make `gateway` the container, and a container named as the account is
+    /// does not make the blob's first segment part of it.
+    #[tokio::test]
+    async fn a_shared_key_hop_is_signed_only_for_the_operation_that_was_asked_for() {
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+
+        const VERSION: &str = "2024-01-01T00:00:00.0000000Z";
+        let pinned = format!("/bkt/obj.txt?versionid={VERSION}");
+        let pinned_moved = format!("/bkt/moved.txt?versionid={VERSION}");
+        for (scope, method, first, location, signed) in [
+            // A pinned request stays pinned, and may move with its pin.
+            (
+                "/bkt",
+                Method::DELETE,
+                pinned.as_str(),
+                pinned.as_str(),
+                true,
+            ),
+            (
+                "/bkt",
+                Method::HEAD,
+                pinned.as_str(),
+                pinned_moved.as_str(),
+                true,
+            ),
+            (
+                "/bkt",
+                Method::DELETE,
+                "/bkt/obj.txt",
+                "/bkt/other.txt",
+                false,
+            ),
+            ("/bkt", Method::DELETE, "/bkt/obj.txt", "/bkt/obj.txt", true),
+            // A read may move within its container and nowhere else.
+            ("/bkt", Method::HEAD, "/bkt/obj.txt", "/bkt/moved.txt", true),
+            (
+                "/bkt",
+                Method::HEAD,
+                "/bkt/obj.txt",
+                "/other/obj.txt",
+                false,
+            ),
+            // A container whose name merely starts as this one's does.
+            ("/bkt", Method::HEAD, "/bkt/obj.txt", "/bkt2/obj.txt", false),
+            // An endpoint with a path of its own: the container is the
+            // segment after it, and a sibling container is another one.
+            (
+                "/gateway/bkt",
+                Method::HEAD,
+                "/gateway/bkt/obj.txt",
+                "/gateway/bkt/moved.txt",
+                true,
+            ),
+            (
+                "/gateway/bkt",
+                Method::HEAD,
+                "/gateway/bkt/obj.txt",
+                "/gateway/other/obj.txt",
+                false,
+            ),
+            // Path-style addressing: the account, then the container.
+            (
+                "/acct/bkt",
+                Method::HEAD,
+                "/acct/bkt/obj.txt",
+                "/acct/other/obj.txt",
+                false,
+            ),
+            // Host-style addressing of a container named as the account is.
+            (
+                "/acct",
+                Method::HEAD,
+                "/acct/obj.txt",
+                "/acct/moved.txt",
+                true,
+            ),
+            (
+                "/acct",
+                Method::HEAD,
+                "/acct/obj.txt",
+                "/other/obj.txt",
+                false,
+            ),
+            // A request outside every container the connection addresses is
+            // signed again only for exactly what it asked for.
+            ("/bkt", Method::GET, "/?comp=list", "/?comp=list", true),
+            (
+                "/bkt",
+                Method::GET,
+                "/?comp=list",
+                "/other?comp=list",
+                false,
+            ),
+        ] {
+            let case = format!("{method} {first} -> {location} (container at {scope})");
+            let home = ScriptedHttpServer::spawn_sequence(vec![
+                Some(
+                    CannedHttpResponse::new("307 Temporary Redirect", "")
+                        .with_header("Location", location),
+                ),
+                Some(
+                    CannedHttpResponse::new("202 Accepted", "")
+                        .with_header("x-ms-request-id", "req-1"),
+                ),
+            ]);
+            let client = scoped_shared_key_client(home.endpoint(), scope);
+            let canonical_path = first.split_once('?').map_or(first, |(path, _)| path);
+            client
+                .send(request_for(&method, home.endpoint(), first, canonical_path))
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+
+            let requests = home.requests();
+            assert_eq!(requests.len(), 2, "{case}");
+            let (sent, hop) = (requests[0].to_lowercase(), requests[1].to_lowercase());
+            assert!(sent.contains("authorization: sharedkey acct:"), "{sent}");
+            assert_eq!(
+                hop.contains("authorization: sharedkey acct:"),
+                signed,
+                "{case}: {hop}"
+            );
+            if !signed {
+                assert!(
+                    !hop.contains("x-ms-"),
+                    "{case}: an unsigned hop carries nothing the account signed with: {hop}"
+                );
+            }
+        }
+    }
+
+    /// A request pinned to a version is answered for that version or not at
+    /// all. A hop on the account's origin that drops the pin names the
+    /// current blob, and one that changes it names another version; either
+    /// answer would be reported under the pin the caller gave. Leaving the
+    /// hop unsigned would not prevent that where the container is public,
+    /// so the operation fails and the hop is never sent.
+    #[tokio::test]
+    async fn a_redirect_that_drops_or_changes_a_version_pin_fails_the_request() {
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+
+        const VERSION: &str = "2024-01-01T00:00:00.0000000Z";
+        let pinned = format!("/bkt/obj.txt?versionid={VERSION}");
+        for method in [Method::HEAD, Method::GET, Method::DELETE] {
+            for location in [
+                "/bkt/obj.txt",
+                "/bkt/obj.txt?versionid=2025-06-06T00:00:00.0000000Z",
+                "/bkt/obj.txt?comp=metadata",
+                "/bkt/moved.txt",
+                // The pin beside a second value is not the pin.
+                "/bkt/obj.txt?versionid=2024-01-01T00:00:00.0000000Z&versionid=other",
+            ] {
+                let home = ScriptedHttpServer::spawn_sequence(vec![
+                    Some(
+                        CannedHttpResponse::new("307 Temporary Redirect", "")
+                            .with_header("Location", location),
+                    ),
+                    // What a public container would answer the hop, signed
+                    // or not: the current blob.
+                    Some(
+                        CannedHttpResponse::new("200 OK", "")
+                            .with_header("x-ms-request-id", "req-1"),
+                    ),
+                ]);
+                let client = scoped_shared_key_client(home.endpoint(), "/bkt");
+                let sent = client
+                    .send(request_for(
+                        &method,
+                        home.endpoint(),
+                        &pinned,
+                        "/bkt/obj.txt",
+                    ))
+                    .await;
+                let Err(error) = sent else {
+                    panic!("{method} -> {location}: another version is not the one asked for");
+                };
+                assert_eq!(
+                    error.code(),
+                    ErrorCode::Unsupported,
+                    "{method} -> {location}: the same redirect would answer a retry"
+                );
+                assert!(
+                    error.message().contains("pinned to a version")
+                        && !error.message().contains(home.endpoint())
+                        && !error.message().contains("/bkt"),
+                    "{method} -> {location}: the refusal names no URL: {}",
+                    error.message()
+                );
+                assert_eq!(
+                    home.hits(),
+                    1,
+                    "{method} -> {location}: the hop is never sent"
+                );
+            }
+        }
+    }
+
+    /// A SAS may itself name the version (`versionid` among its
+    /// parameters), and a `Location` does not have to repeat the SAS. The
+    /// hop is judged as it goes on the wire, with the SAS back on it: the
+    /// version is still named, once, so the hop is followed. That holds
+    /// however the `Location` spells the value, and when the address pins
+    /// the same version the SAS names. A `Location` that names another
+    /// version, or repeats the selector, is refused.
+    #[tokio::test]
+    async fn a_version_named_by_the_sas_is_judged_after_the_sas_is_reapplied() {
+        use ovstorage_plugin::{SecretBundle, SecretBytes, SecretValue};
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer, request_target};
+
+        const VERSIONED_SAS: &str =
+            "versionid=2024-01-01T00%3A00%3A00.0000000Z&sv=2022-11-02&sr=bv&sp=r&sig=fixture";
+        const REST_OF_SAS: &str = "sv=2022-11-02&sr=bv&sp=r&sig=fixture";
+        const PIN: &str = "versionid=2024-01-01T00%3A00%3A00.0000000Z";
+        // The same version, written with literal colons.
+        const PIN_UNESCAPED: &str = "versionid=2024-01-01T00:00:00.0000000Z";
+        let unpinned = "/bkt/obj.txt";
+        // The address pins the version the SAS names as well.
+        let pinned = format!("/bkt/obj.txt?{PIN}");
+        let with_whole_sas = format!("/bkt/moved.txt?{VERSIONED_SAS}");
+        // The pin as the `Location` wrote it, then the SAS without its own
+        // copy.
+        let with_pin_once = format!("/bkt/moved.txt?{PIN}&{REST_OF_SAS}");
+        let with_unescaped_pin_once = format!("/bkt/moved.txt?{PIN_UNESCAPED}&{REST_OF_SAS}");
+        let echoes_pin = format!("/bkt/moved.txt?{PIN}");
+        let echoes_pin_unescaped = format!("/bkt/moved.txt?{PIN_UNESCAPED}");
+        let repeats_pin = format!("/bkt/moved.txt?{PIN}&{PIN}");
+        for (first, location, hop) in [
+            // The `Location` leaves the SAS out: it goes back whole.
+            (unpinned, "/bkt/moved.txt", Some(with_whole_sas.as_str())),
+            // The `Location` repeats the version and leaves the rest out:
+            // the hop names the version once and carries one signature.
+            (unpinned, echoes_pin.as_str(), Some(with_pin_once.as_str())),
+            // The same, spelled differently from the SAS: the values are
+            // compared decoded, and the hop keeps the redirect's spelling.
+            (
+                unpinned,
+                echoes_pin_unescaped.as_str(),
+                Some(with_unescaped_pin_once.as_str()),
+            ),
+            // The address, the SAS and the `Location` all name the version:
+            // the first request carries it twice, the hop once.
+            (
+                pinned.as_str(),
+                echoes_pin.as_str(),
+                Some(with_pin_once.as_str()),
+            ),
+            (
+                pinned.as_str(),
+                "/bkt/moved.txt",
+                Some(with_whole_sas.as_str()),
+            ),
+            // Another version, or the version twice, is not the one pinned.
+            (
+                unpinned,
+                "/bkt/moved.txt?versionid=2025-06-06T00%3A00%3A00.0000000Z",
+                None,
+            ),
+            (unpinned, repeats_pin.as_str(), None),
+            (
+                pinned.as_str(),
+                "/bkt/moved.txt?versionid=2025-06-06T00%3A00%3A00.0000000Z",
+                None,
+            ),
+        ] {
+            let location_case = location;
+            let location = format!("{first} -> {location_case}");
+            let location = location.as_str();
+            let home = ScriptedHttpServer::spawn_sequence(vec![
+                Some(
+                    CannedHttpResponse::new("307 Temporary Redirect", "")
+                        .with_header("Location", location_case),
+                ),
+                Some(CannedHttpResponse::new("200 OK", "").with_header("x-ms-request-id", "req-1")),
+            ]);
+            let mut bundle = SecretBundle::default();
+            bundle.fields.insert(
+                "sas_token".into(),
+                SecretValue::Bytes(SecretBytes(VERSIONED_SAS.as_bytes().to_vec())),
+            );
+            let auth = AzureAuth::resolve(&bundle).expect("SAS auth resolves");
+            let client = AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+                .expect("client builds");
+            let sent = client
+                .send(request_for(
+                    &Method::HEAD,
+                    home.endpoint(),
+                    first,
+                    "/bkt/obj.txt",
+                ))
+                .await;
+            let requests = home.requests();
+            // The SAS follows whatever query the address has.
+            let joined = if first.contains('?') { '&' } else { '?' };
+            assert_eq!(
+                request_target(&requests[0]),
+                Some(format!("{first}{joined}{VERSIONED_SAS}").as_str())
+            );
+            match hop {
+                Some(hop) => {
+                    assert!(sent.is_ok(), "{location}: the hop names the pinned version");
+                    assert_eq!(requests.len(), 2, "{location}");
+                    assert_eq!(
+                        request_target(&requests[1]),
+                        Some(hop),
+                        "{location}: the hop names the version once, beside one signature"
+                    );
+                    assert_eq!(requests[1].matches("versionid=").count(), 1, "{location}");
+                    assert_eq!(requests[1].matches("sig=").count(), 1, "{location}");
+                }
+                None => {
+                    let Err(error) = sent else {
+                        panic!("{location}: two versions are not the one asked for");
+                    };
+                    assert_eq!(error.code(), ErrorCode::Unsupported, "{location}");
+                    assert_eq!(requests.len(), 1, "{location}: the hop is never sent");
+                }
+            }
+        }
+    }
+
+    /// A `303`, or a `301`/`302` answered to a `POST`, turns the request
+    /// into a `GET`. Following it would end a `DELETE` as a signed read of
+    /// the blob it was to delete, and report the read's success as the
+    /// delete's. The operation fails instead, and nothing is sent after the
+    /// redirect.
+    #[tokio::test]
+    async fn a_redirect_that_changes_the_method_of_a_mutation_fails_it() {
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+
+        for (method, status) in [
+            (Method::DELETE, "303 See Other"),
+            (Method::PUT, "303 See Other"),
+            (Method::POST, "301 Moved Permanently"),
+            (Method::POST, "302 Found"),
+        ] {
+            let home = ScriptedHttpServer::spawn_sequence(vec![
+                Some(CannedHttpResponse::new(status, "").with_header("Location", "/bkt/obj.txt")),
+                // What a followed hop would be answered: the blob, read.
+                Some(
+                    CannedHttpResponse::new("200 OK", "nine byte")
+                        .with_header("x-ms-request-id", "req-1"),
+                ),
+            ]);
+            let client = scoped_shared_key_client(home.endpoint(), "/bkt");
+            let sent = client
+                .send(request_for(
+                    &method,
+                    home.endpoint(),
+                    "/bkt/obj.txt",
+                    "/bkt/obj.txt",
+                ))
+                .await;
+            let Err(error) = sent else {
+                panic!("{method} {status}: a mutation redirected into a read has not happened");
+            };
+            assert_eq!(
+                error.code(),
+                ErrorCode::Unsupported,
+                "{method} {status}: a mutation that may have been applied is not sent again"
+            );
+            assert!(
+                error.message().contains(method.as_str())
+                    && error.message().contains("GET")
+                    && !error.message().contains(home.endpoint())
+                    && !error.message().contains("/bkt"),
+                "{method} {status}: the refusal names no URL: {}",
+                error.message()
+            );
+            assert_eq!(
+                home.hits(),
+                1,
+                "{method} {status}: nothing follows the redirect"
+            );
+        }
+    }
+
     /// A chain that leaves the origin and COMES BACK records no evidence.
     ///
     /// This is the case a final-URL comparison cannot see, and the reason the
     /// hop is observed as it happens: the chain ends on exactly the URL that was
-    /// signed, so the URLs match — while reqwest dropped the `Authorization`
-    /// header on the outbound cross-origin hop and never restored it, so the
-    /// answer belongs to a request that carried nothing. Against an anonymously
-    /// readable container that answer is a stamped `200`, which would promote
-    /// the connection on a credential the service never saw.
+    /// signed, so the URLs match. The other origin is sent no `Authorization`
+    /// header, and the hop that returns carries it again, as the shared
+    /// redirect rule has it. The answer is still not evidence: azure withholds
+    /// it for any redirect ([`note_redirected`]), because a credential bound
+    /// to the URL does not have to survive a hop the way the header does.
     #[tokio::test]
     async fn a_redirect_that_returns_to_the_signed_url_records_no_evidence() {
         use base64::Engine as _;
@@ -1422,6 +2443,8 @@ mod tests {
 
         let carried_auth_on_final_leg = Arc::new(std::sync::Mutex::new(None::<bool>));
         let observed = Arc::clone(&carried_auth_on_final_leg);
+        let carried_auth_away = Arc::new(std::sync::Mutex::new(None::<bool>));
+        let observed_away = Arc::clone(&carried_auth_away);
         tokio::spawn(async move {
             for (index, reply) in [bounce_out.as_str(), PUBLIC_OK].into_iter().enumerate() {
                 let Ok((mut stream, _)) = home.accept().await else {
@@ -1459,8 +2482,25 @@ mod tests {
         });
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = away.accept().await {
+                // Read until the head is complete, as on the home side.
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_lowercase();
+                if head.contains("\r\n\r\n") {
+                    *observed_away.lock().expect("poisoned") =
+                        Some(head.contains("authorization:") || head.contains("x-ms-"));
+                }
                 let _ = stream.write_all(bounce_back.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
@@ -1476,7 +2516,8 @@ mod tests {
             )),
         );
         let auth = AzureAuth::resolve(&bundle).expect("shared key auth resolves");
-        let client = AzureClient::new("acct".into(), auth).expect("client builds");
+        let client = AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+            .expect("client builds");
 
         let evidence = Arc::new(OperationEvidence::default());
         let canonical_path = "/acct/bkt/obj.txt".to_string();
@@ -1484,6 +2525,7 @@ mod tests {
             client
                 .send(AzureRequest {
                     method: Method::HEAD,
+                    class: RequestClass::Metadata,
                     url: format!("{home_url}/bkt/obj.txt"),
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -1501,18 +2543,24 @@ mod tests {
         .expect("the chain is followed and answered");
 
         // Controls — the chain really did return to the signed URL with a
-        // stamped 200, and really did lose the credential on the way. Without
-        // both, the absent acceptance would prove nothing.
+        // stamped 200, the other origin received neither the signature nor an
+        // `x-ms-*` header, and the returning hop carried the signature again.
+        // Without them the absent acceptance would prove nothing.
         assert_eq!(response.status, 200, "control: the final leg is served");
         assert_eq!(
-            carried_auth_on_final_leg.lock().expect("poisoned").take(),
+            carried_auth_away.lock().expect("poisoned").take(),
             Some(false),
-            "control: reqwest must have dropped the credential on the outbound hop"
+            "control: a hop to another origin carries nothing the client signed with"
+        );
+        assert_eq!(
+            carried_auth_on_final_leg.lock().expect("poisoned").take(),
+            Some(true),
+            "control: the hop back to the signed origin is credentialed again"
         );
 
         assert!(
             !evidence.saw_acceptance(),
-            "an answer to a request that carried no credential is not proof of one"
+            "a redirected answer is not proof of the credential, whatever it carried"
         );
     }
 
@@ -1566,13 +2614,15 @@ mod tests {
             )),
         );
         let auth = AzureAuth::resolve(&bundle).expect("shared key auth resolves");
-        let client = AzureClient::new("acct".into(), auth).expect("client builds");
+        let client = AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+            .expect("client builds");
         let epoch_before = client.refusal_epoch();
 
         let canonical_path = "/acct/bkt/obj.txt".to_string();
         let response = client
             .send(AzureRequest {
                 method: Method::HEAD,
+                class: RequestClass::Metadata,
                 url: format!("{url}/bkt/obj.txt"),
                 canonical_path: &canonical_path,
                 canonical_query: vec![],
@@ -1666,7 +2716,10 @@ mod tests {
             )),
         );
         let auth = AzureAuth::resolve(&bundle).expect("shared key auth resolves");
-        let client = Arc::new(AzureClient::new("acct".into(), auth).expect("client builds"));
+        let client = Arc::new(
+            AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+                .expect("client builds"),
+        );
 
         async fn one(client: Arc<AzureClient>, url: String) -> Arc<OperationEvidence> {
             let evidence = Arc::new(OperationEvidence::default());
@@ -1675,6 +2728,7 @@ mod tests {
                 let _ = client
                     .send(AzureRequest {
                         method: Method::HEAD,
+                        class: RequestClass::Metadata,
                         url: format!("{url}/bkt/obj.txt"),
                         canonical_path: &canonical_path,
                         canonical_query: vec![],
@@ -1758,7 +2812,8 @@ mod tests {
         }
         let mut auth = AzureAuth::resolve(&bundle).expect("oauth auth resolves");
         auth.set_entra_host_for_test(entra_host);
-        let client = AzureClient::new("acct".into(), auth).expect("client builds");
+        let client = AzureClient::new("acct".into(), auth, None, None, CONNECT_TIMEOUT)
+            .expect("client builds");
 
         let canonical_path = "/acct/bkt/obj.txt".to_string();
         let evidence = Arc::new(OperationEvidence::default());
@@ -1767,6 +2822,7 @@ mod tests {
             client
                 .send(AzureRequest {
                     method: Method::HEAD,
+                    class: RequestClass::Metadata,
                     url: "http://127.0.0.1:1/bkt/obj.txt".into(),
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -1793,6 +2849,142 @@ mod tests {
         assert!(
             !evidence.saw_acceptance(),
             "nothing was accepted; the grant never produced a request"
+        );
+    }
+
+    #[tokio::test]
+    async fn entra_and_bearer_payloads_go_direct_while_bearer_metadata_uses_the_cache_client() {
+        use ovstorage_plugin::{SecretBundle, SecretBytes, SecretValue};
+        use ovstorage_plugin_test::{
+            CannedHttpResponse, ProxyMode, ScriptedForwardProxy, ScriptedHttpServer,
+            request_has_header,
+        };
+
+        let entra = ScriptedHttpServer::spawn(CannedHttpResponse::json(
+            "200 OK",
+            r#"{"access_token":"direct-token","expires_in":3600}"#,
+        ));
+        let proxy = ScriptedForwardProxy::spawn(ProxyMode::Canned(
+            CannedHttpResponse::new("200 OK", "")
+                .with_header("x-ms-request-id", "cache-request")
+                .with_header("x-cache-status", "HIT"),
+        ));
+        let origin = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("200 OK", "usd-bytes")
+                .with_header("x-ms-request-id", "origin-request"),
+        );
+
+        let mut bundle = SecretBundle::default();
+        for (key, value) in [
+            ("tenant_id", "tenant-uuid"),
+            ("client_id", "client-uuid"),
+            ("client_secret", "secret-value"),
+        ] {
+            bundle.fields.insert(
+                key.into(),
+                SecretValue::Bytes(SecretBytes(value.as_bytes().to_vec())),
+            );
+        }
+        let mut auth = AzureAuth::resolve(&bundle).expect("oauth auth resolves");
+        auth.set_entra_host_for_test(entra.endpoint().to_string());
+        let cache = ContentCache::parse(proxy.endpoint(), true).expect("cache config parses");
+        let client = AzureClient::new("acct".into(), auth, None, Some(cache), CONNECT_TIMEOUT)
+            .expect("client builds");
+
+        assert_eq!(client.bearer_token().await.unwrap(), "direct-token");
+        assert_eq!(
+            entra.hits(),
+            1,
+            "the direct Entra endpoint receives the grant"
+        );
+        assert_eq!(
+            proxy.hits(),
+            0,
+            "the content cache never receives the grant"
+        );
+
+        let canonical_path = "/acct/assets/a.usd".to_string();
+        let request = |class, url: String| AzureRequest {
+            method: Method::GET,
+            class,
+            url,
+            canonical_path: &canonical_path,
+            canonical_query: vec![],
+            extra_headers: vec![],
+            content_type: None,
+            content_md5: None,
+            if_match: None,
+            if_none_match: None,
+            range: None,
+            body: None,
+        };
+        let response = client
+            .send(request(
+                RequestClass::Metadata,
+                "https://acct.blob.core.windows.net/assets/a.usd".into(),
+            ))
+            .await
+            .expect("storage metadata is answered through the cache");
+        assert_eq!(response.status, 200);
+        assert_eq!(entra.hits(), 1, "the cached bearer avoids another grant");
+        assert_eq!(
+            proxy.hits(),
+            1,
+            "the storage metadata read reaches the content cache"
+        );
+        let requests = proxy.requests();
+        assert!(
+            requests[0]
+                .starts_with("GET http://acct.blob.core.windows.net/assets/a.usd HTTP/1.1\r\n"),
+            "the signed HTTPS origin is flipped only on the proxy transmit: {}",
+            requests[0]
+        );
+        assert!(request_has_header(
+            &requests[0],
+            "Authorization",
+            "Bearer direct-token"
+        ));
+        assert!(request_has_header(
+            &requests[0],
+            "Cache-Control",
+            "no-cache, no-store"
+        ));
+
+        // The bearer authorizes the account and the cache key leaves it out,
+        // so no cache could ever store a bearer-authorized body: it goes
+        // direct to the origin and the bearer never crosses the proxy hop.
+        let response = client
+            .send(request(
+                RequestClass::Data,
+                format!("{}/assets/a.usd", origin.endpoint()),
+            ))
+            .await
+            .expect("bearer payload read is answered by the origin");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"usd-bytes");
+        assert_eq!(
+            proxy.hits(),
+            1,
+            "the bearer payload never reaches the cache"
+        );
+        let direct = origin.requests();
+        assert_eq!(direct.len(), 1, "got {direct:?}");
+        assert!(
+            direct[0].starts_with("GET /assets/a.usd HTTP/1.1\r\n"),
+            "the origin receives the read directly: {}",
+            direct[0]
+        );
+        assert!(request_has_header(
+            &direct[0],
+            "Authorization",
+            "Bearer direct-token"
+        ));
+        assert!(
+            !direct[0]
+                .to_ascii_lowercase()
+                .contains("\r\ncache-control:"),
+            "a direct read carries no cache directive: {}",
+            direct[0]
         );
     }
 

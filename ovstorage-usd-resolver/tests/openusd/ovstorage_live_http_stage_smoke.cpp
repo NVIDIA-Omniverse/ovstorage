@@ -8,7 +8,7 @@
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/stage_acceptance.hpp"
 #include "support/host_stack_builder.hpp"
 
@@ -101,10 +101,14 @@ int main(int argc, char** argv)
     // The resolver no longer composes an ovstorage Stack. The test
     // process is the host: it builds the Stack via
     // `test_support::buildHostHttpStack` and hands the resulting
-    // `LayerHandle` to the bridge through `layerHandle`.
-    ::ovstorage::Registry registry;
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> pinnedPlugins;
+    // `Stack` to the bridge through `layerHandle`.
     std::string buildMessage;
+    auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(buildMessage);
+    if (!registry.valid())
+    {
+        std::cerr << "host registry creation failed: " << buildMessage << '\n';
+        return EXIT_FAILURE;
+    }
     std::set<std::string> routeRoots{ routePrefix.value() };
     const auto additionalRoots =
         ovstorage::usd_resolver::test_support::environmentList(
@@ -113,8 +117,8 @@ int main(int argc, char** argv)
     auto handle = ovstorage::usd_resolver::test_support::buildHostHttpStack(
         registry, ovstoragePluginDirectory,
         std::vector<std::string>(routeRoots.begin(), routeRoots.end()),
-        pinnedPlugins, buildMessage);
-    if (handle.get() == nullptr)
+        buildMessage);
+    if (!handle.valid())
     {
         std::cerr << "host http stack build failed: " << buildMessage << '\n';
         return EXIT_FAILURE;
@@ -127,15 +131,15 @@ int main(int argc, char** argv)
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
     resolverOptions.traceSink = trace.sink();
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        std::cerr << "failed to create resolver runtime: " << runtime.status.message << '\n';
+        std::cerr << "failed to create resolver storage: " << storage.status.message << '\n';
         return EXIT_FAILURE;
     }
 
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "live-http-stage-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "live-http-stage-smoke");
 
     auto stage = UsdStage::Open(stageUrl, context, UsdStage::LoadAll);
     if (!stage)

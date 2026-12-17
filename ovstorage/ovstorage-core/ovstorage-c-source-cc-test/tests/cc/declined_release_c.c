@@ -32,7 +32,7 @@
  * returned early -- before releasing AND before completing -- would look
  * identical to a slot that did both.
  *
- * All 27 slots are driven. Six of them are what `file_backend.c` leaves at
+ * All 29 slots are driven. Six of them are what `file_backend.c` leaves at
  * the default, so those are the leak as it ships -- `probe` most of all,
  * since its request carries the connection's whole `SecretBundle`. The rest
  * are covered because a slot a future backend declines leaks identically,
@@ -408,9 +408,42 @@ static void ovc_declined_authenticate(
     }
 }
 
+/* Both owning `ConfigValue` arms, so a release that drops `key` or only one
+ * value arm leaks under the sanitized gate. */
+static void ovc_declined_update_layer_config(
+    const OvStoragePlugin_LayerVTableV1 *vtable)
+{
+    OvStoragePlugin_UpdateLayerConfigRequest request;
+    unsigned before;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.target = ovc_declined_str("retry");
+    request.key = ovc_declined_str("max_attempts");
+    request.value.tag = OvStoragePlugin_ConfigValueTag_String;
+    request.value.string_value = ovc_declined_str("3");
+    before = g_completions;
+    vtable->update_layer_config(
+        NULL, &request, NULL, ovc_declined_complete, NULL);
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.target = ovc_declined_str("retry");
+    request.key = ovc_declined_str("max_delay_ms");
+    request.value.tag = OvStoragePlugin_ConfigValueTag_Toml;
+    request.value.toml_value = ovc_declined_str("50");
+    vtable->update_layer_config(
+        NULL, &request, NULL, ovc_declined_complete, NULL);
+    if (g_completions != before + 2u) {
+        fprintf(stderr,
+                "update_layer_config did not complete exactly once per call\n");
+        exit(1);
+    }
+}
+
 
 /* ---------------------------------------------------------------------- */
-/* The remaining slots. Every one of the 27 is driven, because the six above
+/* The remaining slots. Every one of the 29 is driven, because the six above
  * are only the ones the file backend happens to inherit today: a slot a
  * future backend leaves at the default leaks exactly the same way, and the
  * macro's release argument is only checked by the compiler for slots that
@@ -449,10 +482,6 @@ static void ovc_declined_authenticate(
     request.options.if_match.present = true;                                 \
     request.options.if_match.value = ovc_declined_str("an-etag");
 
-#define OVC_PAGE_TOKEN                                                       \
-    request.options.page_token.present = true;                               \
-    request.options.page_token.value = ovc_declined_str("a-page-token");
-
 OVC_ADDRESSED_CASE(stat, OvStoragePlugin_StatRequest, address, stat, )
 OVC_ADDRESSED_CASE(read, OvStoragePlugin_ReadRequest, address, read, OVC_IF_MATCH)
 OVC_ADDRESSED_CASE(materialize,
@@ -485,20 +514,15 @@ OVC_ADDRESSED_CASE(update_metadata,
 OVC_ADDRESSED_CASE(list_versions,
                    OvStoragePlugin_ListVersionsRequest,
                    address,
-                   list_versions,
-                   OVC_PAGE_TOKEN)
+                   list_versions, )
 OVC_ADDRESSED_CASE(list_objects,
                    OvStoragePlugin_ListRequest,
                    prefix,
-                   list,
-                   OVC_PAGE_TOKEN)
+                   list_stream, )
 OVC_ADDRESSED_CASE(watch_directory,
                    OvStoragePlugin_WatchDirectoryRequest,
                    prefix,
-                   watch_directory,
-                   request.options.since.present = true;
-                   request.options.since.value.bytes =
-                       ovc_declined_bytes(16u);)
+                   watch_directory, )
 OVC_ADDRESSED_CASE(create_directory,
                    OvStoragePlugin_CreateDirectoryRequest,
                    address,
@@ -772,6 +796,42 @@ static void ovc_declined_add_connection(
     }
 }
 
+static void ovc_declined_replace_connection(
+    const OvStoragePlugin_LayerVTableV1 *vtable)
+{
+    OvStoragePlugin_ReplaceConnectionRequest request;
+    OvStoragePlugin_ConnectionConfigEntry *config;
+    unsigned before;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.key.target = ovc_declined_str("files");
+    request.key.id = ovc_declined_str("declined-replace");
+    request.connection.backend_kind = ovc_declined_str("file");
+    config = (OvStoragePlugin_ConnectionConfigEntry *)ovc_abi_alloc(
+        2u * sizeof(*config));
+    if (config == NULL) {
+        fprintf(stderr, "failed to allocate the replacement config\n");
+        exit(1);
+    }
+    memset(config, 0, 2u * sizeof(*config));
+    config[0].key = ovc_declined_str("root");
+    config[0].value.tag = OvStoragePlugin_ConfigValueTag_String;
+    config[0].value.string_value = ovc_declined_str("mem:///successor");
+    config[1].key = ovc_declined_str("tuning");
+    config[1].value.tag = OvStoragePlugin_ConfigValueTag_Toml;
+    config[1].value.toml_value = ovc_declined_str("[a]\nb = 1\n");
+    request.connection.config.ptr = config;
+    request.connection.config.len = 2u;
+
+    before = g_completions;
+    vtable->replace_connection(NULL, &request, NULL, ovc_declined_complete, NULL);
+    if (g_completions != before + 1u) {
+        fprintf(stderr, "replace_connection did not complete exactly once\n");
+        exit(1);
+    }
+}
+
 static void ovc_declined_write_redirect(
     const OvStoragePlugin_LayerVTableV1 *vtable)
 {
@@ -904,6 +964,47 @@ static void ovc_declined_short_struct(const OvStoragePlugin_LayerVTableV1 *vtabl
 
 int ovstorage_c_source_declined_release_contract(void);
 
+static void ovc_declined_push_event(void *context,
+                                    OvStoragePlugin_BackendChangeEvent event)
+{
+    (void)context;
+    (void)event;
+    fprintf(stderr, "declined push open called the sink event callback\n");
+    exit(1);
+}
+
+static void ovc_declined_push_terminal(void *context,
+                                       uint32_t step,
+                                       OvStoragePlugin_Error *error)
+{
+    (void)context;
+    (void)step;
+    (void)error;
+    fprintf(stderr, "declined push open called the sink terminal callback\n");
+    exit(1);
+}
+
+static void ovc_declined_watch_directory_push(
+    const OvStoragePlugin_LayerVTableV1 *vtable)
+{
+    OvStoragePlugin_LayerHandle owner = {NULL, vtable};
+    OvStoragePlugin_WatchDirectoryRequest request = {0};
+    OvStoragePlugin_ChangeSink sink = {0};
+    unsigned before = g_completions;
+    request.struct_size = sizeof(request);
+    request.prefix = ovc_declined_str("mem:///declined/watch-push/");
+    request.options.struct_size = sizeof(request.options);
+    sink.struct_size = sizeof(sink);
+    sink.on_event = ovc_declined_push_event;
+    sink.on_terminal = ovc_declined_push_terminal;
+    vtable->watch_directory_push(&owner, &request, NULL, &sink,
+                                 ovc_declined_complete, NULL);
+    if (g_completions != before + 1u) {
+        fprintf(stderr, "watch_directory_push did not complete exactly once\n");
+        exit(1);
+    }
+}
+
 int ovstorage_c_source_declined_release_contract(void)
 {
     const OvStoragePlugin_LayerVTableV1 *vtable;
@@ -924,6 +1025,7 @@ int ovstorage_c_source_declined_release_contract(void)
         ovc_declined_continue_write(vtable);
         ovc_declined_update_attributes(vtable);
         ovc_declined_authenticate(vtable);
+        ovc_declined_update_layer_config(vtable);
         ovc_declined_stat(vtable);
         ovc_declined_read(vtable);
         ovc_declined_materialize(vtable);
@@ -933,6 +1035,7 @@ int ovstorage_c_source_declined_release_contract(void)
         ovc_declined_list_versions(vtable);
         ovc_declined_list_objects(vtable);
         ovc_declined_watch_directory(vtable);
+        ovc_declined_watch_directory_push(vtable);
         ovc_declined_create_directory(vtable);
         ovc_declined_delete_directory(vtable);
         ovc_declined_check_access(vtable);
@@ -940,6 +1043,7 @@ int ovstorage_c_source_declined_release_contract(void)
         ovc_declined_copy_like(vtable);
         ovc_declined_connection_rest(vtable);
         ovc_declined_add_connection(vtable);
+        ovc_declined_replace_connection(vtable);
         ovc_declined_write_redirect(vtable);
         ovc_declined_short_struct(vtable);
         /* `write_stream` and `write_redirect` take the same request type as
@@ -976,10 +1080,10 @@ int ovstorage_c_source_declined_release_contract(void)
                 g_stream_drops);
         return EXIT_FAILURE;
     }
-    if (g_completions != 16u * 33u) {
+    if (g_completions != 16u * 37u) {
         fprintf(stderr,
                 "expected %u completions, saw %u\n",
-                16u * 33u,
+                16u * 37u,
                 g_completions);
         return EXIT_FAILURE;
     }

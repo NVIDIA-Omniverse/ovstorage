@@ -1,21 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The scheme-fallback contract between a backend layer, the shared route
-//! table, and the hosts that grant an anonymous fallback.
+//! The read-only scheme-fallback contract between backend layers, the
+//! shared route table, and the hosts that grant a fallback.
 //!
-//! An address such as `s3://bucket/key` that no configured connection serves
-//! has nowhere to go: the longest-prefix route scan misses and the caller sees
-//! `NoRoute`. A **scheme fallback root** is the opt-in answer. A backend layer
-//! whose operator granted `anonymous_fallback = ["s3"]` publishes one extra
-//! [`RootInfo`] whose address is the bare scheme (`s3:///`), whose
-//! `user_metadata` carries [`SCHEME_FALLBACK_METADATA_KEY`] valued
-//! [`SCHEME_FALLBACK_ANONYMOUS`], and whose capabilities are read-only. The
-//! root says: *an address on this scheme that nothing else routes may be
-//! attempted here, anonymously.* Anonymously is the whole of the promise —
-//! the backend builds the client with no credential source at all, so the
-//! process's ambient identity can never be spent on an address the operator
-//! did not configure.
+//! A **scheme fallback root** is a hidden [`RootInfo`] that can serve reads
+//! when no configured connection routes an address. Its `user_metadata`
+//! carries [`SCHEME_FALLBACK_METADATA_KEY`] with one of two values:
+//!
+//! - [`SCHEME_FALLBACK_ANONYMOUS`] serves cloud addresses with no credential
+//!   source. For example, `anonymous_fallback = ["s3"]` grants `s3:///`.
+//! - [`SCHEME_FALLBACK_SIGNED_IN`] serves Nucleus addresses through a per-host
+//!   session that the host signs in through [`Layer::authenticate_connection`](crate::Layer::authenticate_connection).
+//!   The layer grant is `signed_in_fallback = ["omniverse"]` for `omniverse:///`.
 //!
 //! # The two-tier route-table contract
 //!
@@ -25,22 +22,24 @@
 //! tiers:
 //!
 //! 1. the longest-prefix scan over every root; and
-//! 2. only on a miss, and only for an address whose query carries no
-//!    credential — [`generated_rule_may_answer`](crate::generated_rule_may_answer)
-//!    is the gate, because an S3 presigned or Azure SAS URL authenticates
-//!    itself and an anonymous attempt would silently discard the authority the
-//!    caller presented — the marked scheme root registered for `url.scheme()`.
+//! 2. only on a miss, the marked scheme root registered for `url.scheme()`,
+//!    if [`scheme_fallback_accepts_query`] admits the address's query.
+//!    Cloud-scheme roots admit only the carried version selectors. Anonymous
+//!    HTTP and HTTPS roots treat the query as opaque because the address is
+//!    the wire URL. The backend requests it from the origin it names and
+//!    never forwards its query to another origin. Signed-in roots also admit
+//!    Nucleus checkpoint selectors.
 //!
 //! A tier-2 hit is not a prefix hit: `relative_suffix(url, root)` is `None`,
 //! because the address is not under the root in the prefix sense. A consumer
 //! that computes a suffix after a lookup must not do so for a scheme root; the
-//! backend derives the bucket, account or container from the address itself.
+//! backend derives the bucket, account, container or host from the address itself.
 //!
 //! # What is, and is not, a fallback root
 //!
 //! [`is_scheme_fallback_root`] is both marker-based and structural: the exact
-//! key and value, a path of `/`, no query, and either a hostless authority or
-//! the reserved placeholder host [`SCHEME_FALLBACK_PLACEHOLDER_HOST`]. The
+//! key and a recognized value, a path of `/`, no query, and either a hostless
+//! authority or the reserved placeholder host [`SCHEME_FALLBACK_PLACEHOLDER_HOST`]. The
 //! placeholder exists because the `url` crate refuses an empty host on its
 //! special schemes (`http`, `https`), so those schemes spell their root
 //! through a name under the `.invalid` TLD, which RFC 6761 guarantees never
@@ -78,6 +77,10 @@ use crate::{
 /// address. Absent or empty means off, which is the default everywhere.
 pub const ANONYMOUS_FALLBACK_KEY: &str = "anonymous_fallback";
 
+/// Layer-config key granting per-host sign-in for the listed schemes when
+/// no connection routes an address. An absent or empty grant is off.
+pub const SIGNED_IN_FALLBACK_KEY: &str = "signed_in_fallback";
+
 /// Prefix of every layer-config key that tunes the fallback rather than a
 /// connection (`anonymous_fallback_region`, `anonymous_fallback_endpoint`, …).
 /// [`split_anonymous_fallback_keys`] uses it to keep these keys away from the
@@ -85,16 +88,26 @@ pub const ANONYMOUS_FALLBACK_KEY: &str = "anonymous_fallback";
 /// connection to instantiate.
 pub const ANONYMOUS_FALLBACK_KEY_PREFIX: &str = "anonymous_fallback_";
 
+/// Prefix for layer-config keys that tune the signed-in fallback.
+pub const SIGNED_IN_FALLBACK_KEY_PREFIX: &str = "signed_in_fallback_";
+
 /// The closed set of schemes a grant may name. Closed rather than open so a
 /// typo (`"S3"`, `"gcs"`) is refused at config load instead of silently
 /// granting nothing, and so a scheme nobody has reasoned about cannot be
 /// switched on by spelling it.
 pub const ANONYMOUS_FALLBACK_SCHEMES: &[&str] = &["s3", "gs", "azure", "http", "https"];
 
-/// The subset of [`ANONYMOUS_FALLBACK_SCHEMES`] a backend layer serves in this
-/// release. `http` and `https` are in the closed set so their switch exists
-/// and parses, and outside this set so a host refuses to grant them until the
-/// per-origin tier that would honour the grant exists.
+/// The closed set of schemes accepted by [`SIGNED_IN_FALLBACK_KEY`].
+pub const SIGNED_IN_FALLBACK_SCHEMES: &[&str] = &["omniverse"];
+
+/// The subset of [`ANONYMOUS_FALLBACK_SCHEMES`] a deputy host — the broker
+/// and the REST gateway — may grant in this release, and so the subset a
+/// brokered client may honour. `http` and `https` are outside it: the `http`
+/// backend layer serves their per-origin tier for a direct library host that
+/// sets `anonymous_fallback` on its layer table, but on a deputy host an
+/// arbitrary origin would be fetched from the deputy's network position on a
+/// remote caller's behalf, and that grant stays refused until it is decided
+/// on its own.
 pub const ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES: &[&str] = &["s3", "gs", "azure"];
 
 /// Which backend kind owns which schemes, for a host that stamps a top-level
@@ -107,16 +120,19 @@ pub const ANONYMOUS_FALLBACK_KINDS: &[(&str, &[&str])] = &[
     ("http", &["http", "https"]),
 ];
 
+/// The backend kinds that own the schemes in [`SIGNED_IN_FALLBACK_SCHEMES`].
+pub const SIGNED_IN_FALLBACK_KINDS: &[(&str, &[&str])] = &[("nucleus", &["omniverse"])];
+
 /// Reserved `RootInfo.user_metadata` key marking a scheme fallback root. Read
 /// by the route table's second tier and by a brokered client deciding whether
 /// to honour a wire-delivered root; a presentation patch may not set it.
 pub const SCHEME_FALLBACK_METADATA_KEY: &str = "org.omniverse.ovstorage/scheme-fallback";
 
-/// The one value [`SCHEME_FALLBACK_METADATA_KEY`] takes. Matched exactly: a
-/// root marked with any other value is not a fallback root, so a future
-/// flavour of fallback cannot be mistaken for the anonymous one by code that
-/// predates it.
+/// Value of [`SCHEME_FALLBACK_METADATA_KEY`] for a credential-free fallback.
 pub const SCHEME_FALLBACK_ANONYMOUS: &str = "anonymous";
+
+/// Value of [`SCHEME_FALLBACK_METADATA_KEY`] for a fallback with per-host sign-in.
+pub const SCHEME_FALLBACK_SIGNED_IN: &str = "signed-in";
 
 /// Host a scheme fallback root uses when the scheme cannot be spelled hostless.
 /// The `url` crate refuses an empty host on `http` and `https`, so their root
@@ -127,7 +143,16 @@ pub const SCHEME_FALLBACK_PLACEHOLDER_HOST: &str = "anonymous-fallback.invalid";
 /// The schemes the backend kind `kind` serves through a fallback, per
 /// [`ANONYMOUS_FALLBACK_KINDS`]; empty for a kind that owns no tier.
 pub fn schemes_for_kind(kind: &str) -> &'static [&'static str] {
-    ANONYMOUS_FALLBACK_KINDS
+    owned_schemes(kind, ANONYMOUS_FALLBACK_KINDS)
+}
+
+/// The schemes `kind` serves through a signed-in fallback, or empty if none.
+pub fn signed_in_schemes_for_kind(kind: &str) -> &'static [&'static str] {
+    owned_schemes(kind, SIGNED_IN_FALLBACK_KINDS)
+}
+
+fn owned_schemes(kind: &str, kinds: &[(&str, &'static [&'static str])]) -> &'static [&'static str] {
+    kinds
         .iter()
         .find(|(owner, _)| *owner == kind)
         .map_or(&[], |(_, schemes)| schemes)
@@ -142,12 +167,9 @@ pub fn is_anonymous_fallback_key(key: &str) -> bool {
     key == ANONYMOUS_FALLBACK_KEY || key.starts_with(ANONYMOUS_FALLBACK_KEY_PREFIX)
 }
 
-/// The wrapper shape the host produces for an array-valued layer key: the
-/// array reserialized under its own key, so the TOML text for
-/// `anonymous_fallback = ["s3"]` is literally that line.
-#[derive(Deserialize)]
-struct AnonymousFallbackGrant {
-    anonymous_fallback: Vec<String>,
+/// Whether `key` is the signed-in grant or a key under [`SIGNED_IN_FALLBACK_KEY_PREFIX`].
+pub fn is_signed_in_fallback_key(key: &str) -> bool {
+    key == SIGNED_IN_FALLBACK_KEY || key.starts_with(SIGNED_IN_FALLBACK_KEY_PREFIX)
 }
 
 /// Decode the operator's grant from a layer table.
@@ -165,28 +187,44 @@ struct AnonymousFallbackGrant {
 /// - [`ErrorCode::InvalidArgument`] — the value is not a TOML array of
 ///   strings, or names a scheme outside the closed set.
 pub fn decode_anonymous_fallback(config: &LayerConfig) -> Result<BTreeSet<String>> {
-    let Some(value) = config.get(ANONYMOUS_FALLBACK_KEY) else {
+    decode_grant(config, ANONYMOUS_FALLBACK_KEY, ANONYMOUS_FALLBACK_SCHEMES)
+}
+
+/// Decode the signed-in grant, collapsing duplicates. An absent key grants no schemes.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] unless a present grant wraps a TOML
+/// array of strings from [`SIGNED_IN_FALLBACK_SCHEMES`].
+pub fn decode_signed_in_fallback(config: &LayerConfig) -> Result<BTreeSet<String>> {
+    decode_grant(config, SIGNED_IN_FALLBACK_KEY, SIGNED_IN_FALLBACK_SCHEMES)
+}
+
+fn decode_grant(config: &LayerConfig, key: &str, accepted: &[&str]) -> Result<BTreeSet<String>> {
+    let Some(value) = config.get(key) else {
         return Ok(BTreeSet::new());
     };
     let shape_error = || {
         Error::new(
             ErrorCode::InvalidArgument,
-            format!("`{ANONYMOUS_FALLBACK_KEY}` must be a TOML array of scheme strings"),
+            format!("`{key}` must be a TOML array of scheme strings"),
         )
     };
     let ConfigValue::Toml(text) = value else {
         return Err(shape_error());
     };
-    let grant: AnonymousFallbackGrant = toml::from_str(text).map_err(|_| shape_error())?;
+    let mut table: toml::Table = toml::from_str(text).map_err(|_| shape_error())?;
+    let value = table.remove(key).ok_or_else(shape_error)?;
+    let grant = Vec::<String>::deserialize(value).map_err(|_| shape_error())?;
     let mut schemes = BTreeSet::new();
-    for scheme in grant.anonymous_fallback {
-        if !ANONYMOUS_FALLBACK_SCHEMES.contains(&scheme.as_str()) {
+    for scheme in grant {
+        if !accepted.contains(&scheme.as_str()) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!(
-                    "`{ANONYMOUS_FALLBACK_KEY}` names `{scheme}`, which is not a fallback \
+                    "`{key}` names `{scheme}`, which is not a fallback \
                      scheme; the accepted schemes are {}",
-                    ANONYMOUS_FALLBACK_SCHEMES.join(", ")
+                    accepted.join(", ")
                 ),
             ));
         }
@@ -204,10 +242,19 @@ pub fn decode_anonymous_fallback(config: &LayerConfig) -> Result<BTreeSet<String
 /// startup. Splitting first keeps the seed check honest: it sees only the
 /// keys that describe a connection.
 pub fn split_anonymous_fallback_keys(config: &LayerConfig) -> (LayerConfig, LayerConfig) {
+    split_keys(config, is_anonymous_fallback_key)
+}
+
+/// Split a layer table into signed-in fallback policy and static connection config.
+pub fn split_signed_in_fallback_keys(config: &LayerConfig) -> (LayerConfig, LayerConfig) {
+    split_keys(config, is_signed_in_fallback_key)
+}
+
+fn split_keys(config: &LayerConfig, is_policy_key: fn(&str) -> bool) -> (LayerConfig, LayerConfig) {
     let mut policy = LayerConfig::new();
     let mut connection = LayerConfig::new();
     for (key, value) in config {
-        if is_anonymous_fallback_key(key) {
+        if is_policy_key(key) {
             policy.insert(key.clone(), value.clone());
         } else {
             connection.insert(key.clone(), value.clone());
@@ -219,13 +266,13 @@ pub fn split_anonymous_fallback_keys(config: &LayerConfig) -> (LayerConfig, Laye
 /// The root address of the fallback for `scheme`: the bare scheme when the
 /// `url` crate accepts an empty authority (`s3:///`), the placeholder host
 /// when it does not (`http://anonymous-fallback.invalid/`).
-fn scheme_fallback_root_url(scheme: &str) -> Result<Url> {
-    if !ANONYMOUS_FALLBACK_SCHEMES.contains(&scheme) {
+fn scheme_fallback_root_url(scheme: &str, accepted: &[&str]) -> Result<Url> {
+    if !accepted.contains(&scheme) {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             format!(
                 "`{scheme}` is not a fallback scheme; the accepted schemes are {}",
-                ANONYMOUS_FALLBACK_SCHEMES.join(", ")
+                accepted.join(", ")
             ),
         ));
     }
@@ -246,7 +293,7 @@ fn scheme_fallback_root_url(scheme: &str) -> Result<Url> {
 }
 
 /// Build the hidden, read-only, marked [`RootInfo`] a backend layer of kind
-/// `layer_kind` publishes for its `scheme` fallback.
+/// `layer_kind` publishes for its anonymous `scheme` fallback.
 ///
 /// The root is `Hidden` and `visible: false` because it is a routing fact,
 /// not a place a user browses to; it has no `connection_id` and no
@@ -256,7 +303,7 @@ fn scheme_fallback_root_url(scheme: &str) -> Result<Url> {
 /// connection anyone added. `capabilities` are lowered through
 /// [`read_only_capabilities`] whatever the caller passes, so a fallback root
 /// can never advertise a mutation; the caller adds nothing but read-side
-/// bits on top (`supports_list_stream`, say). `range_read_strategy` is left
+/// bits on top (`supports_recursive_list`, say). `range_read_strategy` is left
 /// at its default here because the constructor does not know the backend: a
 /// caller whose connection roots advertise `Native` ranged reads sets the
 /// same on the returned root, so `root_info_for` answers the same strategy
@@ -272,18 +319,58 @@ pub fn scheme_fallback_root(
     capabilities: Capabilities,
     icon: Option<Vec<u8>>,
 ) -> Result<RootInfo> {
-    let root = scheme_fallback_root_url(scheme)?;
+    Ok(marked_scheme_fallback_root(
+        scheme_fallback_root_url(scheme, ANONYMOUS_FALLBACK_SCHEMES)?,
+        SCHEME_FALLBACK_ANONYMOUS,
+        format!("anonymous {scheme}:// fallback"),
+        layer_kind,
+        capabilities,
+        icon,
+    ))
+}
+
+/// Build the hidden, read-only root for a signed-in scheme fallback.
+/// The root has no connection ID because sign-in belongs to the per-host session.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] for schemes outside [`SIGNED_IN_FALLBACK_SCHEMES`].
+pub fn signed_in_scheme_fallback_root(
+    scheme: &str,
+    layer_kind: &str,
+    capabilities: Capabilities,
+    icon: Option<Vec<u8>>,
+) -> Result<RootInfo> {
+    Ok(marked_scheme_fallback_root(
+        scheme_fallback_root_url(scheme, SIGNED_IN_FALLBACK_SCHEMES)?,
+        SCHEME_FALLBACK_SIGNED_IN,
+        format!("signed-in {scheme}:// fallback"),
+        layer_kind,
+        capabilities,
+        icon,
+    ))
+}
+
+fn marked_scheme_fallback_root(
+    root: Url,
+    marker: &str,
+    display_name: String,
+    layer_kind: &str,
+    capabilities: Capabilities,
+    icon: Option<Vec<u8>>,
+) -> RootInfo {
     let mut user_metadata = UserMetadata::new();
-    user_metadata.insert(
-        SCHEME_FALLBACK_METADATA_KEY.to_string(),
-        SCHEME_FALLBACK_ANONYMOUS.to_string(),
-    );
-    Ok(RootInfo {
+    user_metadata.insert(SCHEME_FALLBACK_METADATA_KEY.to_string(), marker.to_string());
+    RootInfo {
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
         root,
-        display_name: Some(format!("anonymous {scheme}:// fallback")),
+        display_name: Some(display_name),
         layer_kind: layer_kind.to_string(),
         connection_id: None,
         owning_target: None,
+        reads_in_place: false,
+        case_insensitive: false,
         capabilities: read_only_capabilities(capabilities),
         range_read_strategy: RangeReadStrategy::default(),
         source: RouteSource::Static {
@@ -294,22 +381,28 @@ pub fn scheme_fallback_root(
         alias_state: None,
         icon,
         user_metadata,
-    })
+    }
 }
 
-/// Whether `root` is a scheme fallback root: marked with the exact key and
-/// value, and shaped like one — path `/`, no query, and a hostless authority
-/// or the reserved placeholder host.
+/// Whether `root` is a read-only scheme fallback for the second routing tier.
+/// Both the credential-free [`SCHEME_FALLBACK_ANONYMOUS`] marker and the
+/// per-host [`SCHEME_FALLBACK_SIGNED_IN`] marker require a path of `/`, no
+/// query, and a hostless authority or the reserved placeholder host.
 ///
 /// Both tests are required. Without the structural half a marked bucket root
 /// (`s3://bucket/`) would become a catch-all for every bucket; without the
 /// marker every hostless root (`file:///`, `mem:///`) would become one, and
 /// those are ordinary prefix roots that must keep behaving as such.
 pub fn is_scheme_fallback_root(root: &RootInfo) -> bool {
-    let marked = root
+    let marked = match root
         .user_metadata
         .get(SCHEME_FALLBACK_METADATA_KEY)
-        .is_some_and(|value| value == SCHEME_FALLBACK_ANONYMOUS);
+        .map(String::as_str)
+    {
+        Some(SCHEME_FALLBACK_ANONYMOUS) => true,
+        Some(SCHEME_FALLBACK_SIGNED_IN) => SIGNED_IN_FALLBACK_SCHEMES.contains(&root.root.scheme()),
+        _ => false,
+    };
     if !marked {
         return false;
     }
@@ -324,12 +417,60 @@ pub fn is_scheme_fallback_root(root: &RootInfo) -> bool {
     hostless_or_placeholder && url.path() == "/" && url.query().is_none()
 }
 
-/// Lower a capability set to what an anonymous, read-only fallback may
-/// advertise.
+/// Whether `root` is a scheme fallback root that answers WITHOUT a credential:
+/// [`is_scheme_fallback_root`] with the [`SCHEME_FALLBACK_ANONYMOUS`] marker.
+///
+/// A host Router reads this to tell an anonymous answer from every other route.
+/// An address whose only route is such a root may be one a connection still
+/// being added, or parked awaiting authentication, is about to publish, so
+/// the Router holds it until that connection settles rather than answering
+/// it anonymously. A [`SCHEME_FALLBACK_SIGNED_IN`] root carries the host's own
+/// sign-in and is not one of these.
+pub fn is_anonymous_scheme_fallback_root(root: &RootInfo) -> bool {
+    is_scheme_fallback_root(root)
+        && root
+            .user_metadata
+            .get(SCHEME_FALLBACK_METADATA_KEY)
+            .is_some_and(|marker| marker == SCHEME_FALLBACK_ANONYMOUS)
+}
+
+/// Whether the scheme fallback root selected for `url` accepts its query.
+/// Cloud-scheme roots admit only the version selectors carried by
+/// [`crate::generated_rule_may_answer`]. Signed-in roots also accept Nucleus
+/// checkpoints. Anonymous HTTP and HTTPS roots treat the query as opaque:
+/// the backend requests the wire URL from the origin the address names and
+/// never forwards its query to another origin.
+pub fn scheme_fallback_accepts_query(root: &RootInfo, url: &Url) -> bool {
+    if crate::generated_rule_may_answer(url) {
+        return true;
+    }
+    match root
+        .user_metadata
+        .get(SCHEME_FALLBACK_METADATA_KEY)
+        .map(String::as_str)
+    {
+        Some(SCHEME_FALLBACK_ANONYMOUS) => matches!(root.root.scheme(), "http" | "https"),
+        Some(SCHEME_FALLBACK_SIGNED_IN) => url.query().is_some_and(is_nucleus_checkpoint),
+        _ => false,
+    }
+}
+
+/// Nucleus spells a checkpoint as `?&N`, `?branch&N`, `?checkpoint=N` or `?N`.
+/// A key/value pair in the branch position could carry a credential.
+fn is_nucleus_checkpoint(query: &str) -> bool {
+    let number = match query.split_once('&') {
+        Some((branch, number)) if !branch.contains('=') => number,
+        Some(_) => return false,
+        None => query.strip_prefix("checkpoint=").unwrap_or(query),
+    };
+    number.bytes().all(|b| b.is_ascii_digit()) && number.parse::<u64>().is_ok()
+}
+
+/// Lower a capability set to what a read-only scheme fallback may advertise.
 ///
 /// Every mutation bit is cleared — write, delete, copy, rename, directory
 /// mutation, metadata patch — along with watch, whose subscription is a
-/// standing server-side registration the fallback has no identity to hold.
+/// standing server-side registration outside the read-only grant.
 /// The read side survives untouched: list, stat, versions, access check, and
 /// the shape facts (`has_real_directories`, `populates_*`) that describe what
 /// a read returns. Destructured field by field, with no `..`, so a new
@@ -353,9 +494,11 @@ pub fn read_only_capabilities(caps: Capabilities) -> Capabilities {
         supports_write_stream: _,
         supports_write_redirect: _,
         supports_delete: _,
+        supports_if_match_delete: _,
         supports_list,
-        supports_list_stream,
         wants_list_backed_stat,
+        list_entry_fields,
+        stat_fields,
         supports_recursive_list,
         populates_subdirectory_metadata,
         supports_create_directory: _,
@@ -366,7 +509,6 @@ pub fn read_only_capabilities(caps: Capabilities) -> Capabilities {
         supports_access_check,
         supports_watch_directory: _,
         watch_directory_kinds: _,
-        watch_directory_resumable: _,
         watch_directory_max_lag: _,
         redirect_size_threshold: _,
     } = caps;
@@ -386,9 +528,11 @@ pub fn read_only_capabilities(caps: Capabilities) -> Capabilities {
         supports_write_stream: false,
         supports_write_redirect: false,
         supports_delete: false,
+        supports_if_match_delete: false,
         supports_list,
-        supports_list_stream,
         wants_list_backed_stat,
+        list_entry_fields,
+        stat_fields,
         supports_recursive_list,
         populates_subdirectory_metadata,
         supports_create_directory: false,
@@ -399,7 +543,6 @@ pub fn read_only_capabilities(caps: Capabilities) -> Capabilities {
         supports_access_check,
         supports_watch_directory: false,
         watch_directory_kinds: ChangeKindSet::empty(),
-        watch_directory_resumable: false,
         watch_directory_max_lag: None,
         redirect_size_threshold: None,
     }
@@ -423,12 +566,24 @@ pub fn fallback_mutation_refused(scheme: &str, root: &Url) -> Error {
     ))
 }
 
+/// Refuse a mutation through a signed-in fallback and name the host root
+/// for which the operator can add a connection.
+pub fn signed_in_fallback_mutation_refused(scheme: &str, root: &Url) -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        format!(
+            "this address is reached through the signed-in {scheme}:// fallback, which is read-only"
+        ),
+    )
+    .with_next_action(format!("add a connection for {root} to modify it"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::VersionListOrder;
+    use crate::{InfoFields, VersionListOrder};
 
     fn wrapped(text: &str) -> LayerConfig {
         LayerConfig::from([(
@@ -458,9 +613,11 @@ mod tests {
             supports_write_stream: true,
             supports_write_redirect: true,
             supports_delete: true,
+            supports_if_match_delete: true,
             supports_list: true,
-            supports_list_stream: true,
             wants_list_backed_stat: true,
+            list_entry_fields: InfoFields::SIZE,
+            stat_fields: InfoFields::all(),
             supports_recursive_list: true,
             populates_subdirectory_metadata: true,
             supports_create_directory: true,
@@ -476,7 +633,6 @@ mod tests {
                 deleted: true,
                 metadata_changed: true,
             },
-            watch_directory_resumable: true,
             watch_directory_max_lag: Some(Duration::from_secs(5)),
             redirect_size_threshold: Some(1 << 20),
         }
@@ -689,6 +845,73 @@ mod tests {
     }
 
     #[test]
+    fn only_an_anonymous_marker_answers_without_a_credential() {
+        let anonymous = scheme_fallback_root("https", "http", Capabilities::empty(), None).unwrap();
+        assert!(is_anonymous_scheme_fallback_root(&anonymous));
+        let signed_in =
+            signed_in_scheme_fallback_root("omniverse", "nucleus", Capabilities::empty(), None)
+                .unwrap();
+        assert!(is_scheme_fallback_root(&signed_in));
+        assert!(!is_anonymous_scheme_fallback_root(&signed_in));
+        // The marker on a root that names a bucket is inert, as it is for the
+        // second tier itself.
+        let mut bucket = anonymous;
+        bucket.root = Url::parse("https://bucket.example/").unwrap();
+        assert!(!is_anonymous_scheme_fallback_root(&bucket));
+    }
+
+    #[test]
+    fn anonymous_fallback_query_policy_depends_on_the_granted_scheme() {
+        for (scheme, accepts_opaque) in [
+            ("http", true),
+            ("https", true),
+            ("s3", false),
+            ("gs", false),
+            ("azure", false),
+        ] {
+            let root = root_for(scheme);
+            for (suffix, expected) in [
+                ("", true),
+                ("?versionId=1", true),
+                ("?X-Amz-Signature=value", accepts_opaque),
+                ("?sv=2023-11-03&sig=value", accepts_opaque),
+                ("?X-Goog-Signature=value", accepts_opaque),
+                ("?hdnts=value", accepts_opaque),
+            ] {
+                let url = Url::parse(&format!("{scheme}://host/object{suffix}")).unwrap();
+                assert_eq!(
+                    scheme_fallback_accepts_query(&root, &url),
+                    expected,
+                    "{url}"
+                );
+            }
+        }
+
+        let url = Url::parse("https://host/object?X-Amz-Signature=value").unwrap();
+        assert!(!scheme_fallback_accepts_query(&root_for("s3"), &url));
+    }
+
+    #[test]
+    fn signed_in_fallback_accepts_checkpoints_and_refuses_a_signature_in_the_branch() {
+        let root =
+            signed_in_scheme_fallback_root("omniverse", "nucleus", Capabilities::empty(), None)
+                .unwrap();
+        let checkpoint = Url::parse("omniverse://host/object?&7").unwrap();
+        let signed = Url::parse("omniverse://host/object?sig=value&7").unwrap();
+        assert!(scheme_fallback_accepts_query(&root, &checkpoint));
+        assert!(!scheme_fallback_accepts_query(&root, &signed));
+    }
+
+    #[test]
+    fn an_unknown_fallback_marker_refuses_a_signed_http_query() {
+        let mut root = root_for("https");
+        root.user_metadata
+            .insert(SCHEME_FALLBACK_METADATA_KEY.into(), "unknown".into());
+        let url = Url::parse("https://host/object?sig=value").unwrap();
+        assert!(!scheme_fallback_accepts_query(&root, &url));
+    }
+
+    #[test]
     fn a_scheme_outside_the_closed_set_has_no_root() {
         for scheme in ["ftp", "file", "mem", "S3"] {
             let error =
@@ -761,10 +984,10 @@ mod tests {
         assert!(!lowered.supports_write_stream);
         assert!(!lowered.supports_write_redirect);
         assert!(!lowered.supports_delete);
+        assert!(!lowered.supports_if_match_delete);
         assert!(!lowered.supports_create_directory);
         assert!(!lowered.supports_delete_directory);
         assert!(!lowered.supports_watch_directory);
-        assert!(!lowered.watch_directory_resumable);
         assert_eq!(lowered.watch_directory_kinds, ChangeKindSet::empty());
         assert_eq!(lowered.watch_directory_max_lag, None);
         assert_eq!(lowered.redirect_size_threshold, None);
@@ -772,8 +995,9 @@ mod tests {
         // Kept: everything a read consults.
         assert!(lowered.has_real_directories);
         assert!(lowered.supports_list);
-        assert!(lowered.supports_list_stream);
         assert!(lowered.wants_list_backed_stat);
+        assert_eq!(lowered.list_entry_fields, InfoFields::SIZE);
+        assert_eq!(lowered.stat_fields, InfoFields::all());
         assert!(lowered.supports_recursive_list);
         assert!(lowered.populates_subdirectory_metadata);
         assert!(lowered.supports_version_listing);
@@ -843,5 +1067,149 @@ mod tests {
         assert!(!is_anonymous_fallback_key("anonymous"));
         assert!(!is_anonymous_fallback_key("anonymous_fallbacks"));
         assert!(!is_anonymous_fallback_key("region"));
+    }
+
+    #[test]
+    fn signed_in_grant_is_opt_in_and_collapses_duplicates() {
+        assert!(
+            decode_signed_in_fallback(&LayerConfig::new())
+                .unwrap()
+                .is_empty()
+        );
+        for (array, expected) in [
+            ("[]", BTreeSet::new()),
+            (
+                r#"["omniverse"]"#,
+                BTreeSet::from(["omniverse".to_string()]),
+            ),
+            (
+                r#"["omniverse", "omniverse"]"#,
+                BTreeSet::from(["omniverse".to_string()]),
+            ),
+        ] {
+            let config = LayerConfig::from([(
+                SIGNED_IN_FALLBACK_KEY.to_string(),
+                ConfigValue::Toml(format!("signed_in_fallback = {array}")),
+            )]);
+            assert_eq!(decode_signed_in_fallback(&config).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn signed_in_grant_refuses_unknown_schemes_and_malformed_values() {
+        for value in [
+            ConfigValue::Toml(r#"signed_in_fallback = ["omni"]"#.into()),
+            ConfigValue::Toml(r#"signed_in_fallback = ["s3"]"#.into()),
+            ConfigValue::String("omniverse".into()),
+            ConfigValue::Toml(r#"signed_in_fallback = "omniverse""#.into()),
+            ConfigValue::Toml("signed_in_fallback = [1]".into()),
+            ConfigValue::Toml(r#"anonymous_fallback = ["omniverse"]"#.into()),
+        ] {
+            let config = LayerConfig::from([(SIGNED_IN_FALLBACK_KEY.to_string(), value)]);
+            let error = decode_signed_in_fallback(&config).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn signed_in_policy_keys_are_separate_from_connection_config() {
+        assert!(is_signed_in_fallback_key("signed_in_fallback"));
+        assert!(is_signed_in_fallback_key("signed_in_fallback_"));
+        assert!(is_signed_in_fallback_key("signed_in_fallback_max_sessions"));
+        assert!(!is_signed_in_fallback_key("signed_in_fallbacks"));
+        assert!(!is_signed_in_fallback_key("anonymous_fallback"));
+
+        let policy = LayerConfig::from([
+            (
+                SIGNED_IN_FALLBACK_KEY.into(),
+                ConfigValue::Toml(r#"signed_in_fallback = ["omniverse"]"#.into()),
+            ),
+            (
+                "signed_in_fallback_max_sessions".into(),
+                ConfigValue::Int(4),
+            ),
+        ]);
+        let connection = LayerConfig::from([
+            ("server".into(), ConfigValue::String("host".into())),
+            ("prefix".into(), ConfigValue::String("/folder".into())),
+        ]);
+        let mut config = connection.clone();
+        config.extend(policy.clone());
+        assert_eq!(split_signed_in_fallback_keys(&config), (policy, connection));
+    }
+
+    #[test]
+    fn omniverse_belongs_to_the_signed_in_flavour_only() {
+        assert_eq!(signed_in_schemes_for_kind("nucleus"), ["omniverse"]);
+        assert!(signed_in_schemes_for_kind("s3").is_empty());
+        let error =
+            scheme_fallback_root("omniverse", "nucleus", Capabilities::empty(), None).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        let error =
+            signed_in_scheme_fallback_root("s3", "s3", Capabilities::empty(), None).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn signed_in_scheme_root_is_hidden_read_only_and_marked() {
+        let root = signed_in_scheme_fallback_root(
+            "omniverse",
+            "nucleus",
+            every_bit_set(),
+            Some(vec![1, 2]),
+        )
+        .unwrap();
+        assert_eq!(root.root.as_str(), "omniverse:///");
+        assert_eq!(
+            root.display_name.as_deref(),
+            Some("signed-in omniverse:// fallback")
+        );
+        assert_eq!(root.layer_kind, "nucleus");
+        assert!(!root.visible);
+        assert_eq!(root.visibility, AddressVisibility::Hidden);
+        assert_eq!(root.connection_id, None);
+        assert_eq!(root.owning_target, None);
+        assert_eq!(root.icon, Some(vec![1, 2]));
+        assert_eq!(root.capabilities, read_only_capabilities(every_bit_set()));
+        assert_eq!(root.range_read_strategy, RangeReadStrategy::default());
+        assert_eq!(
+            root.user_metadata
+                .get(SCHEME_FALLBACK_METADATA_KEY)
+                .map(String::as_str),
+            Some("signed-in")
+        );
+        assert!(is_scheme_fallback_root(&root));
+    }
+
+    #[test]
+    fn signed_in_fallback_requires_both_the_scheme_root_and_the_exact_marker() {
+        let mut root =
+            signed_in_scheme_fallback_root("omniverse", "nucleus", Capabilities::empty(), None)
+                .unwrap();
+        root.root = Url::parse("omniverse://host/").unwrap();
+        assert!(!is_scheme_fallback_root(&root));
+        root.root = Url::parse("s3:///").unwrap();
+        assert!(!is_scheme_fallback_root(&root));
+        root.root = Url::parse("omniverse:///").unwrap();
+        for marker in ["Signed-In", "interactive"] {
+            root.user_metadata
+                .insert(SCHEME_FALLBACK_METADATA_KEY.into(), marker.into());
+            assert!(!is_scheme_fallback_root(&root), "{marker}");
+        }
+    }
+
+    #[test]
+    fn signed_in_mutation_refusal_names_the_host_root() {
+        let root = Url::parse("omniverse://host/").unwrap();
+        let error = signed_in_fallback_mutation_refused("omniverse", &root);
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        assert_eq!(
+            error.message(),
+            "this address is reached through the signed-in omniverse:// fallback, which is read-only"
+        );
+        assert_eq!(
+            error.next_action(),
+            Some("add a connection for omniverse://host/ to modify it")
+        );
     }
 }

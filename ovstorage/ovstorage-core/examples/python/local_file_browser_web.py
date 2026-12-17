@@ -348,9 +348,9 @@ class StorageApp:
     async def list(self, prefix: str) -> dict[str, Any]:
         if self.storage is None:
             raise RuntimeError("storage not initialized")
-        page = await self.storage.list(prefix, max_results=200)
+        listing = await self.storage.list(prefix, max_results=200)
         items = []
-        for item in page.items:
+        for item in listing.items:
             address = getattr(item, "address")
             size = getattr(item, "size", None)
             items.append(
@@ -366,7 +366,7 @@ class StorageApp:
         return {
             "prefix": prefix,
             "items": items,
-            "next_page_token": page.next_page_token,
+            "truncated": listing.truncated,
         }
 
     async def preview(self, address: str, max_bytes: int) -> dict[str, Any]:

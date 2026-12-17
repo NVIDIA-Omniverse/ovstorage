@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the ignored live tests dial the server named by NUCLEUS_HOSTS"
+)]
+
 use nucleus_auth::AuthClient;
 use nucleus_auth::generated::{Credentials, Profiles, Tokens, credentials as cred_meta};
 use nucleus_auth::types::AuthStatus;

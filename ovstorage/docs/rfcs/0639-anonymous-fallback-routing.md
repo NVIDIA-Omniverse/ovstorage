@@ -173,6 +173,8 @@ reaches the fallback and generated alias rules answer the pinned spelling; a
 query outside the set is treated as the caller's authority and keeps the
 address out of both.
 
+**Amendment, 1 Dec 2026.** The anonymous `http` and `https` roots admit any query so a direct library host can load presigned S3, GCS V4 and Azure SAS URLs. The client sends the canonical query to the URL's named origin and bypasses the host content cache on every hop that carries a query. The version-selector gate still applies to cloud-scheme roots and generated aliases.
+
 `is_scheme_fallback_root` is structural **and** marker-based: the exact key and
 value, a path of `/`, no query, and either a hostless authority or the reserved
 placeholder host `anonymous-fallback.invalid`. The placeholder exists because
@@ -479,6 +481,33 @@ before the client is built; and the
 OAuth credential can never attach to a fallback fetch. Open for that follow-up
 is whether to refuse non-public address ranges by default as well.
 
+**Landed for direct library hosts.** The follow-up shipped for library hosts
+in the shape above, granted by the layer key on the `http` layer
+(`anonymous_fallback = ["http", "https"]`), with these refinements:
+
+- on a direct fetch the instance-metadata predicate also judges what a name
+  resolves to: every minted client resolves through a resolver that refuses
+  a name if any address is a metadata address, and the connector dials only
+  the addresses it judged;
+- a query-free fallback fetch honours the content cache and an ambient `HTTP_PROXY` as
+  any connection does; a proxy resolves the origin on its own side, so on
+  that route the host is judged as written only — a direct library host
+  gains nothing from the gap, and refusing proxies would leave the tier
+  unusable on a network that reaches the internet only through one;
+- installing a connection evicts no fallback client, because an `http`
+  connection serves a path prefix rather than an origin and the origin's
+  client may still serve the paths outside it; the first tier answers the
+  prefix regardless;
+- every mutating slot and `watch_directory` answers
+  `fallback_mutation_refused` naming the origin's root, the refusal the cloud
+  tiers give.
+
+The broker and the REST gateway still refuse the grant
+(`anonymous_http_fallback = "allow"`, and a hand-set layer key on their
+`http` layer), and `http`/`https` stay outside
+`ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES`, which now names the set a deputy host
+may grant. The non-public-range question above stays open for that grant.
+
 ## Consequences
 
 **Plugin C ABI: unchanged.** No new `RouteSource` variant, no new struct field,
@@ -565,18 +594,23 @@ Every built client is bounded by the LRU and the budget.
 
 **Follow-ups**, recorded here so the decision record is complete:
 
-- the `http`/`https` per-origin tier, in the shape recorded above, which moves
-  those schemes into the available set;
+- the `http`/`https` grant on the broker and the REST gateway, which moves
+  those schemes into the available set (the direct-library tier has landed;
+  see "The http tier's recorded shape");
 - a `file:` tier (issue #491), as a future entry in the closed scheme set;
 - DNS rebinding — a name resolving to a link-local address passes the predicate;
   closing it needs a resolve-then-check connector in the reqwest (`plugin-http`)
-  and smithy (`plugin-s3`) clients;
+  and smithy (`plugin-s3`) clients. The `http` fallback's own clients have one
+  on a direct fetch; a proxied fallback fetch, configured `http` connections,
+  their redirects and the cloud tiers do not;
 - the `https://` spellings of GCS and Azure objects reaching the cloud tier,
   which needs an inverse of `alternate_url_prefixes`;
 - refusing an operator-configured instance-metadata endpoint (`endpoint`,
   `blob_endpoint`, `root_url`) rather than warning;
 - `install()` `RouteConflict` hardening for the S3, GCS and Azure layers, on the
-  model of the http plugin's `install`;
+  model of the http plugin's `install`: their runtime `add_connection` refuses
+  a duplicate root, but the build-time seed path still installs without that
+  check;
 - read-only capabilities for every configured anonymous GCS and Azure
   connection, a capability-shape change;
 - a layer-name grant form for two layers of one kind on stamped hosts, and an

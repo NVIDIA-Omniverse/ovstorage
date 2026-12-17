@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The local usd-content-cache stand-in: the nginx forward proxy storage-core's
+# CI runs its integration suite through, built from this directory instead of
+# pulled from a registry. The repository's entry point is
+#
+#   make content-cache-proxy-up      (python tools/ovtasks/content_cache_proxy.py start)
+#
+# which builds this same image with plain `docker build` / `docker run`, waits
+# for it to answer, and prints the OVSTORAGE_CONTENT_CACHE_* pair to export.
+# This file exists for `docker compose up --build` users and has to publish the
+# same two loopback ports under the same container name, so that
+# `make content-cache-proxy-down` and `content_cache_proxy.py check-logs` find
+# it either way; the module's `verify` command holds the two in step.
+name: ovstorage-content-cache-proxy
+
+services:
+  content-cache-proxy:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: ovstorage-content-cache-proxy:local
+    container_name: ovstorage-content-cache-proxy
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8443:8443"

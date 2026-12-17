@@ -21,7 +21,7 @@ use url::Url;
 
 use crate::address;
 use crate::layers::{FILE_BACKEND_KIND, descriptor};
-use crate::routing::{fresh_id, paginate_list_items};
+use crate::routing::fresh_id;
 use crate::*;
 
 mod errors;
@@ -71,14 +71,18 @@ fn root_url_from_config_key(raw: &str, key: &str) -> Result<Url> {
                 ));
             }
             // A `file:` URL whose first path segment reads as a Windows drive
-            // letter parses with NO HOST: measured, `file://server/C:/data/`
-            // becomes `file:///C:/data/`. `file_path` refuses an authority that
-            // is not empty or `localhost`, but by the time it looks there is
-            // none — so a root spelling a remote share installs and serves the
-            // LOCAL disk of the same name, and on Windows a write or delete
-            // beneath it lands on `C:\data`. Nothing later can reconstruct the
-            // authority the parse destroyed, which is what makes this the
-            // direction that cannot be undone.
+            // letter parsed with NO HOST under `url` 2.5.8: measured,
+            // `file://server/C:/data/` became `file:///C:/data/`. `file_path`
+            // refuses an authority that is not empty or `localhost`, but by the
+            // time it looked there was none — so a root spelling a remote share
+            // installed and served the LOCAL disk of the same name, and on
+            // Windows a write or delete beneath it landed on `C:\data`. `url`
+            // 2.5.9 keeps the host, and the spelling still means the local disk
+            // to every parser that follows the older URL Standard text, so it is
+            // refused on its shape with a diagnostic of its own, below. Under
+            // 2.5.8 nothing later could reconstruct the authority the parse
+            // destroyed, which is what made this the direction that cannot be
+            // undone.
             //
             // **Only the authority is asked about**, not the whole returned-
             // address contract. Normalizing a config address's PATH is what
@@ -97,21 +101,29 @@ fn root_url_from_config_key(raw: &str, key: &str) -> Result<Url> {
             // and a host being moved as well as one being destroyed, and
             // `https:///h/x` or `file:\\server\share\x` never spelled an
             // authority to lose.
+            if ovstorage_layer::file_share_names_drive_letter(&url) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "file connection '{key}' names a Windows drive letter under a host \
+                         (it parses to `{url}`); URL parsers disagree about whether that is \
+                         the share or the local disk, so it cannot be loaded. Write a local \
+                         drive with no host, as `file:///C:/...`; the file backend serves only \
+                         local paths, so a remote share is not a file connection in any spelling"
+                    ),
+                ));
+            }
             if !ovstorage_layer::parsing_preserves_authority(raw) {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     format!(
                         "file connection '{key}' does not resolve to the authority its \
-                         spelling names: {}. Write the address as it resolves, or correct \
-                         it if that is not the node you meant",
-                        address::parse(raw).map_or_else(
-                            |_| "it does not parse as an address".to_string(),
-                            |url| format!("it resolves to `{url}`"),
-                        )
+                         spelling names: it resolves to `{url}`. Write the address as it \
+                         resolves, or correct it if that is not the node you meant"
                     ),
                 ));
             }
-            address::parse(raw)
+            address::ConfigAddress::scope(raw).map(address::ConfigAddress::into_url)
         }
         // A Windows drive path (`C:\data`, `C:/data`) parses as scheme `c`.
         Ok(_) if is_windows_drive_path(raw) => root_url_from_filesystem_path(raw),
@@ -140,16 +152,25 @@ fn route_address_from_config(config: &LayerConfig, root: &Url) -> Result<Url> {
         None => Ok(root.clone()),
         Some(ConfigValue::String(raw)) => {
             let prefix = root_url_from_config_key(raw, "prefix")?;
-            let prefix_path = file_path(&prefix)?;
-            let root_path = file_path(root)?;
-            let canonical_root = canonicalize_scope_root(&root_path)?;
-            ensure_path_within_root(&prefix_path, &canonical_root).map_err(|error| {
+            let prefix_extent = LocalExtent::of(&prefix)?;
+            let root_extent = LocalExtent::of(root)?;
+            let contained = match (&root_extent, &prefix_extent) {
+                (LocalExtent::Machine, _) => Ok(()),
+                (LocalExtent::Directory(_), LocalExtent::Machine) => Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "the file scheme root contains every local path",
+                )),
+                (LocalExtent::Directory(root_path), LocalExtent::Directory(prefix_path)) => {
+                    let canonical_root = canonicalize_scope_root(root_path)?;
+                    ensure_path_within_root(prefix_path, &canonical_root)
+                }
+            };
+            contained.map_err(|error| {
                 Error::new(
                     ErrorCode::InvalidArgument,
                     format!(
                         "file connection 'prefix' ({raw}) must resolve under the configured \
-                         root ({}); cross-root rewriting is not supported: {}",
-                        root_path.display(),
+                         root ({root_extent}); cross-root rewriting is not supported: {}",
                         error.message()
                     ),
                 )
@@ -160,6 +181,38 @@ fn route_address_from_config(config: &LayerConfig, root: &Url) -> Result<Url> {
             ErrorCode::InvalidArgument,
             "file connection 'prefix' must be a file: URL string",
         )),
+    }
+}
+
+/// The local filesystem a `file:` address covers: one native directory, or,
+/// for the scheme root on Windows, every local path. The scheme root names no
+/// native directory there, so it has no path to canonicalize; containment
+/// under it holds for every address that names a local path. On POSIX the
+/// scheme root is the directory `/`.
+enum LocalExtent {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Machine,
+    Directory(PathBuf),
+}
+
+impl LocalExtent {
+    /// Refuses an address that names neither a native path nor the scheme
+    /// root, with `file_path`'s `InvalidArgument`.
+    fn of(url: &Url) -> Result<Self> {
+        #[cfg(windows)]
+        if is_file_scheme_root(url) {
+            return Ok(Self::Machine);
+        }
+        file_path(url).map(Self::Directory)
+    }
+}
+
+impl std::fmt::Display for LocalExtent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Machine => f.write_str("the file scheme root"),
+            Self::Directory(path) => write!(f, "{}", path.display()),
+        }
     }
 }
 
@@ -221,7 +274,7 @@ fn root_url_from_filesystem_path(raw: &str) -> Result<Url> {
     if !path.ends_with('/') {
         path.push('/');
     }
-    address::parse(&format!("file:{path}"))
+    address::ConfigAddress::scope(&format!("file:{path}")).map(address::ConfigAddress::into_url)
 }
 
 #[async_trait]
@@ -263,16 +316,22 @@ impl BackendFactory for FileBackendFactory {
         // (virtual-tree model). `add_connection` parses the same key from each
         // connection's own config, so the policy is per root, not backend-wide.
         let confine_to_root = confine_to_root_from_config(config)?;
+        let unscoped_case_configured = config.get("case_insensitive").is_some();
+        let case_insensitive = case_insensitive_from_config(config)?;
         let roots = roots
             .into_iter()
             .map(|url| RootScope {
                 url,
                 confine_to_root,
+                case_insensitive,
+                unscoped: false,
             })
             .collect();
         Ok(Arc::new(FileBackend {
             name: name.to_string(),
             roots: RwLock::new(roots),
+            unscoped_case_insensitive: case_insensitive,
+            unscoped_case_configured,
             connections: RwLock::new(Vec::new()),
             target_locks: std::sync::Mutex::new(HashMap::new()),
         }))
@@ -292,6 +351,19 @@ fn confine_to_root_from_config(config: &LayerConfig) -> Result<bool> {
         Some(_) => Err(Error::new(
             ErrorCode::InvalidArgument,
             "file backend 'confine_to_root' must be a boolean",
+        )),
+    }
+}
+
+/// Parse the root's lexical matching rule for static and connection config.
+/// The platform default can be overridden for mounts with different case rules.
+fn case_insensitive_from_config(config: &LayerConfig) -> Result<bool> {
+    match config.get("case_insensitive") {
+        None => Ok(cfg!(windows)),
+        Some(ConfigValue::Bool(value)) => Ok(*value),
+        Some(_) => Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "file backend 'case_insensitive' must be a boolean",
         )),
     }
 }
@@ -318,14 +390,21 @@ fn confine_to_root_from_config(config: &LayerConfig) -> Result<bool> {
 struct RootScope {
     url: Url,
     confine_to_root: bool,
+    case_insensitive: bool,
+    unscoped: bool,
 }
 
 type SelectedRootScope<'a> = Option<(&'a RootScope, PathBuf)>;
 type ScopeResolution<'a> = (SelectedRootScope<'a>, Option<PathBuf>);
+/// A resolved address: its native path, the canonical root of the tightest
+/// enclosing `confine_to_root` jail, and the configured root that owns it.
+type CheckedScope = (PathBuf, Option<PathBuf>, Option<RootScope>);
 
 struct FileBackend {
     name: String,
     roots: RwLock<Vec<RootScope>>,
+    unscoped_case_insensitive: bool,
+    unscoped_case_configured: bool,
     connections: RwLock<Vec<Connection>>,
     /// Per-path async locks, interned on first use (see
     /// [`FileBackend::target_lock`]). Each mutex is held across a check-then-act
@@ -356,24 +435,33 @@ impl Layer for FileBackend {
         cancel: Option<CancellationToken>,
     ) -> Result<RootInfo> {
         bail_if_cancelled(&cancel)?;
-        #[cfg(windows)]
-        if self.roots.read().is_empty() {
-            if !is_file_scheme_root(url) {
-                self.checked_path_for(url)?;
+        // The async lookup canonicalizes paths for enclosing confine_to_root
+        // roots. Cancellation is checked at entry, before that filesystem work.
+        let scope = self.root_info_scope(url, &self.roots.read())?;
+        Ok(self.root_info(&scope, &self.connections.read()))
+    }
+
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let roots = self.roots.try_read()?;
+        // A confine_to_root jail that encloses the address needs
+        // `canonicalize` syscalls, so the sync lookup declines it unless the
+        // kernel's path cache alone shows the address stays inside. Roots
+        // that do not enclose the address need no I/O.
+        if jail_may_enclose(url, &roots) {
+            match Self::cached_jail_check(url, &roots) {
+                CachedJail::NoneApplies => {}
+                CachedJail::Holds(scope) => {
+                    let connections = self.connections.try_read()?;
+                    return Some(Ok(self.root_info(&scope, &connections)));
+                }
+                CachedJail::Unknown => return None,
             }
-            return Ok(self.root_info(file_scheme_root()));
         }
-        // NOT unconditionally no-I/O: the scope scan itself is an in-memory
-        // read, but `checked_path_for` performs bounded `canonicalize`
-        // syscalls for any root configured with `confine_to_root` (see
-        // `checked_scope_for`). That is inline blocking work on an executor
-        // thread — the same shape every other slot in this backend has, not
-        // something this slot does differently — so `cancel` is honoured at
-        // entry only, and cannot interrupt a walk already under way.
-        let (_, _, selected_root) = self.checked_scope_for_root(url)?;
-        selected_root
-            .map(|root| self.root_info(root))
-            .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no file root matches address"))
+        let connections = self.connections.try_read()?;
+        Some(
+            self.root_info_scope(url, &roots)
+                .map(|scope| self.root_info(&scope, &connections)),
+        )
     }
 
     async fn list_address_roots(
@@ -388,7 +476,10 @@ impl Layer for FileBackend {
         if self.roots.read().is_empty() {
             return Ok((
                 RootInfoSnapshot {
-                    roots: vec![self.root_info(file_scheme_root())],
+                    roots: vec![self.root_info(
+                        &file_scheme_root_scope(self.unscoped_case_insensitive),
+                        &self.connections.read(),
+                    )],
                     updates: false,
                 },
                 None,
@@ -400,7 +491,7 @@ impl Layer for FileBackend {
                     .roots
                     .read()
                     .iter()
-                    .map(|scope| self.root_info(scope.url.clone()))
+                    .map(|scope| self.root_info(scope, &self.connections.read()))
                     .collect(),
                 updates: false,
             },
@@ -414,23 +505,26 @@ impl Layer for FileBackend {
         _cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         #[cfg(windows)]
-        if self.roots.read().is_empty() && is_file_scheme_root(&request.input.address) {
+        if is_file_scheme_root(&request.input.address)
+            && self.scheme_root_scope(&self.roots.read()).is_some()
+        {
             return Ok(synthetic_directory_info(file_scheme_root()));
         }
         let path = self.checked_path_for(&request.input.address)?;
-        stat_path(
-            &request.input.address,
-            &path,
-            request.input.options.full_metadata,
-        )
-        .await
+        let include_modified_by = request
+            .input
+            .options
+            .fields
+            .contains(InfoFields::MODIFIED_BY);
+        stat_path(&request.input.address, &path, include_modified_by).await
     }
 
     async fn read(
         &self,
         request: Request<ReadRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<ReadResult> {
+        bail_if_cancelled(&cancel)?;
         let path = self.checked_path_for(&request.input.address)?;
         // Single stat: feed the same metadata to special-file rejection and the
         // info/etag/owner computation so the read path never stats twice.
@@ -445,24 +539,22 @@ impl Layer for FileBackend {
         reject_directory_target(&metadata, "read target is a directory; use list()")?;
         let len = metadata.len();
         let info = stat_path_with_meta(&request.input.address, &path, metadata, true).await?;
-        if request
-            .input
-            .options
-            .if_match
-            .as_ref()
-            .zip(info.etag.as_ref())
-            .is_some_and(|(expected, actual)| expected != actual)
-        {
-            return Err(Error::new(ErrorCode::ObjectModified, "etag mismatch"));
-        }
+        check_read_precondition(request.input.options.if_match.as_deref(), &info)?;
         // A ranged read streams ONLY the requested window off disk via
         // `open_ranged_stream` (matching the cdylib), never materializing the
         // whole object. A whole-object read returns a `LocalDelegate`, which
         // the broker's raw-read path streams directly (it
         // streams the delegate itself; buffering callers like `read_bytes`
         // are bulk-buffered by the byte-cache wrapper instead).
+        // Cancellation is honoured at entry and forwarded onto the ranged
+        // stream, which yields one terminal Cancelled error and then ends.
+        // The delegate arm has no stream; the host (`LayerExt::read_stream`)
+        // binds the token when it opens the delegate.
         if let Some(range) = request.input.options.range {
-            let stream = open_ranged_stream(&path, len, range).await?;
+            let stream = crate::read_helpers::cancel_read_stream(
+                open_ranged_stream(&path, len, range).await?,
+                cancel,
+            );
             return Ok(ReadResult::Stream { stream, info });
         }
         Ok(ReadResult::LocalDelegate(LocalDelegate {
@@ -475,8 +567,18 @@ impl Layer for FileBackend {
     async fn materialize(
         &self,
         request: Request<ReadRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<LocalDelegate> {
+        bail_if_cancelled(&cancel)?;
+        // The delegate is the whole file, so no path it could return holds only
+        // a window. Refused ahead of every filesystem call, the address
+        // resolution included.
+        if request.input.options.range.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "materialize does not accept a byte range",
+            ));
+        }
         let path = self.checked_path_for(&request.input.address)?;
         // Mirror `read`'s guard: a host that opens the returned delegate would
         // otherwise block on a FIFO/device. One stat feeds both the special-
@@ -484,9 +586,13 @@ impl Layer for FileBackend {
         let metadata = tokio::fs::metadata(&path).await.map_err(map_io)?;
         owner::reject_special_file(&metadata)?;
         reject_directory_target(&metadata, "materialize target is a directory; use list()")?;
+        let info = stat_path_with_meta(&request.input.address, &path, metadata, true).await?;
+        // The delegate is the file itself, so the precondition is checked here,
+        // as `read` checks it, before the path is handed out.
+        check_read_precondition(request.input.options.if_match.as_deref(), &info)?;
         Ok(LocalDelegate {
             path: path.clone(),
-            info: stat_path_with_meta(&request.input.address, &path, metadata, true).await?,
+            info,
             guard: None,
         })
     }
@@ -494,14 +600,16 @@ impl Layer for FileBackend {
     async fn write(
         &self,
         request: Request<WriteRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
+        bail_if_cancelled(&cancel)?;
         let path = self.checked_path_for(&request.input.address)?;
         self.write_atomic(
             &request.input.address,
             &path,
             request.input.options,
             request.input.body,
+            &cancel,
         )
         .await
     }
@@ -517,14 +625,17 @@ impl Layer for FileBackend {
     async fn delete(
         &self,
         request: Request<DeleteRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()> {
+        bail_if_cancelled(&cancel)?;
         let path = self.checked_path_for(&request.input.address)?;
         // Hold the target lock across the if_match check and the unlink so a
         // concurrent write/rename can't slip between the etag check and the
         // remove (the same check-then-act class write_atomic closes).
         let lock = self.target_lock(&path);
         let _guard_lock = lock.lock().await;
+        // A call cancelled while it waited for the lock removes nothing.
+        bail_if_cancelled_during("delete", &cancel)?;
         // delete is idempotent: a missing target is success, and a
         // precondition on a missing target is satisfied vacuously.
         let mut target_missing = false;
@@ -533,7 +644,7 @@ impl Layer for FileBackend {
                 Ok(_) => {
                     let info = stat_path(&request.input.address, &path, false).await?;
                     if info.etag.as_ref() != Some(expected) {
-                        return Err(Error::new(ErrorCode::PreconditionFailed, "etag mismatch"));
+                        return Err(etag_mismatch(info.etag));
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => target_missing = true,
@@ -561,79 +672,35 @@ impl Layer for FileBackend {
         Ok(())
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        #[cfg(windows)]
-        if self.roots.read().is_empty() && is_file_scheme_root(&request.input.prefix) {
-            reject_recursive_synthetic_root_list(&request.input.options)?;
-            return paginate_list_items(
-                windows_drive_roots()?,
-                request.input.options.max_results,
-                request.input.options.page_token,
-            );
-        }
-        let mut items = Vec::new();
-        let (prefix_path, confine_root) = self.checked_scope_for(&request.input.prefix)?;
-        if let Err(err) = collect_file_list(
-            prefix_path.clone(),
-            request.input.options.recursive,
-            request.input.options.full_metadata,
-            confine_root.as_deref(),
-            &mut items,
-        )
-        .await
-        {
-            // Only the prefix itself is probed: a wrong-shaped component
-            // deeper in a recursive descent still surfaces the mapped error.
-            if let Some(mismatch) =
-                leaf_type_mismatch(&prefix_path, true, "list prefix is a file, not a directory")
-                    .await
-            {
-                return Err(mismatch);
-            }
-            return Err(err);
-        }
-        items.sort_by(|left, right| left.address.as_str().cmp(right.address.as_str()));
-        paginate_list_items(
-            items,
-            request.input.options.max_results,
-            request.input.options.page_token,
-        )
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
         #[cfg(windows)]
-        if self.roots.read().is_empty()
-            && is_file_scheme_root(&request.input.prefix)
-            && request.input.options.recursive
-        {
+        let synthetic_root = is_file_scheme_root(&request.input.prefix)
+            && self.scheme_root_scope(&self.roots.read()).is_some();
+        #[cfg(windows)]
+        if synthetic_root {
             reject_recursive_synthetic_root_list(&request.input.options)?;
-        }
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
         }
         bail_if_cancelled(&cancel)?;
 
         #[cfg(windows)]
-        if self.roots.read().is_empty() && is_file_scheme_root(&request.input.prefix) {
+        if synthetic_root {
             let stream = futures::stream::iter(windows_drive_roots()?.into_iter().map(Ok));
             return Ok(cancel_list_stream(Box::pin(stream), cancel));
         }
 
         let (prefix_path, confine_root) = self.checked_scope_for(&request.input.prefix)?;
+        let physical_prefix = path_to_file_url(&prefix_path)?;
+        let visible_prefix = request.input.prefix;
         let recursive = request.input.options.recursive;
-        let full_metadata = request.input.options.full_metadata;
+        let include_modified_by = request
+            .input
+            .options
+            .fields
+            .contains(InfoFields::MODIFIED_BY);
         let stream_cancel = cancel.clone();
         let stream = async_stream::try_stream! {
             // Keep one live cursor per active DFS level. `ReadDir` performs a
@@ -644,8 +711,9 @@ impl Layer for FileBackend {
             let root_directory = match tokio::fs::read_dir(&prefix_path).await {
                 Ok(directory) => directory,
                 Err(err) => {
-                    // Match buffered `list`'s leaf diagnostic while leaving
-                    // failures discovered below the prefix untouched.
+                    // Only the prefix itself is probed: a wrong-shaped
+                    // component deeper in a recursive descent still surfaces
+                    // the mapped error.
                     if let Some(mismatch) = leaf_type_mismatch(
                         &prefix_path,
                         true,
@@ -668,8 +736,12 @@ impl Layer for FileBackend {
             .await?
             {
                 bail_if_cancelled(&stream_cancel)?;
-                let address = path_to_file_url(&entry_path)?;
-                let info = stat_path(&address, &entry_path, full_metadata).await?;
+                let address = address::replace_prefix(
+                    &path_to_file_url(&entry_path)?,
+                    &physical_prefix,
+                    &visible_prefix,
+                )?;
+                let info = stat_path(&address, &entry_path, include_modified_by).await?;
                 bail_if_cancelled(&stream_cancel)?;
                 let is_directory = info.kind.is_directory();
 
@@ -709,7 +781,7 @@ impl Layer for FileBackend {
                 format!("watch_directory initial scan task: {join_err}"),
             )
         })??;
-        Ok(Box::new(stream))
+        Ok(ChangeStream::from_iter(stream))
     }
 
     async fn get_latest_version(
@@ -718,19 +790,26 @@ impl Layer for FileBackend {
         _cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         let path = self.checked_path_for(&request.input.address)?;
-        stat_path(&request.input.address, &path, true).await
+        let info = stat_path(&request.input.address, &path, true).await?;
+        // The live state is the only version, so the one stat that answers the
+        // call is also what `if_match` is checked against, as `read` checks it.
+        check_read_precondition(request.input.options.if_match.as_deref(), &info)?;
+        Ok(info)
     }
 
     async fn create_directory(
         &self,
         request: Request<CreateDirectoryRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
+        bail_if_cancelled(&cancel)?;
         let path = self.checked_path_for(&request.input.address)?;
         // A directory address shares the per-path lock with `delete_directory`
         // so a recreate cannot interleave with a removal of the same path.
         let lock = self.target_lock(&path);
         let _guard_lock = lock.lock().await;
+        // A call cancelled while it waited for the lock creates nothing.
+        bail_if_cancelled_during("create_directory", &cancel)?;
         tokio::fs::create_dir_all(&path).await.map_err(map_io)?;
         Ok(stat_path(&request.input.address, &path, true).await?.into())
     }
@@ -738,14 +817,17 @@ impl Layer for FileBackend {
     async fn delete_directory(
         &self,
         request: Request<DeleteDirectoryRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()> {
+        bail_if_cancelled(&cancel)?;
         let path = self.checked_path_for(&request.input.address)?;
         // Hold the per-path lock across the empty check and the dir removal so
         // a concurrent `create_directory` on the same address serializes with
         // the removal instead of interleaving with it.
         let lock = self.target_lock(&path);
         let _guard_lock = lock.lock().await;
+        // A call cancelled while it waited for the lock removes nothing.
+        bail_if_cancelled_during("delete_directory", &cancel)?;
         // `rmdir` on a link fails with ENOTDIR, which `map_io` maps to NotFound.
         // Refuse rather than unlink: no API can create this operator-configured
         // state, so the link is not this backend's to remove or follow.
@@ -819,7 +901,7 @@ impl Layer for FileBackend {
         if let Some(expected) = &request.input.options.if_source {
             let info = stat_path(&request.input.source, &source, false).await?;
             if info.etag.as_ref() != Some(expected) {
-                return Err(Error::new(ErrorCode::PreconditionFailed, "etag mismatch"));
+                return Err(etag_mismatch(info.etag));
             }
         }
         apply_destination_precondition(&destination, &request.input.options.if_dest).await?;
@@ -849,7 +931,7 @@ impl Layer for FileBackend {
         // is cancelled (the armed guard removes the partial temp file).
         let (tmp, tmp_file) = create_new_temp_sibling(&destination).await?;
         let guard = TempFileGuard::arm(tmp.clone());
-        let stage_future = write_body(tmp_file, Body::LocalFile(source.clone()));
+        let stage_future = write_body(tmp_file, Body::LocalFile(source.clone()), &cancel);
         let staged = match &cancel {
             Some(token) => {
                 tokio::select! {
@@ -902,8 +984,9 @@ impl Layer for FileBackend {
     async fn rename(
         &self,
         request: Request<RenameRequest>,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()> {
+        bail_if_cancelled(&cancel)?;
         let source = self.checked_path_for(&request.input.source)?;
         let destination = self.checked_path_for(&request.input.destination)?;
         // Hold BOTH the source and destination locks across the whole operation,
@@ -914,10 +997,12 @@ impl Layer for FileBackend {
         let _guards = self
             .lock_source_and_destination(&source, &destination)
             .await;
+        // A call cancelled while it waited for the locks moves nothing.
+        bail_if_cancelled_during("rename", &cancel)?;
         if let Some(expected) = &request.input.options.if_source {
             let info = stat_path(&request.input.source, &source, false).await?;
             if info.etag.as_ref() != Some(expected) {
-                return Err(Error::new(ErrorCode::PreconditionFailed, "etag mismatch"));
+                return Err(etag_mismatch(info.etag));
             }
         }
         apply_destination_precondition(&destination, &request.input.options.if_dest).await?;
@@ -958,28 +1043,28 @@ impl Layer for FileBackend {
         }
         let ops = request.input.operations;
         let mut denied_ops = AccessOps::default();
-        let readonly = tokio::fs::metadata(&path)
-            .await
-            .map_err(map_io)?
-            .permissions()
-            .readonly();
-        // Delete unlinks the dentry from the PARENT directory, so a read-only
-        // parent denies delete even when the file itself is writable.
-        let parent_readonly = match path.parent() {
-            Some(parent) => tokio::fs::metadata(parent)
-                .await
-                .map_err(map_io)?
-                .permissions()
-                .readonly(),
+        let metadata = tokio::fs::metadata(&path).await.map_err(map_io)?;
+        let readonly = metadata.permissions().readonly();
+        let denies_writes = metadata_denies_writes(&metadata);
+        // Delete unlinks the dentry from the PARENT directory, so a parent
+        // that denies writes denies delete even when the file itself is
+        // writable.
+        let parent_denies_writes = match path.parent() {
+            Some(parent) => {
+                metadata_denies_writes(&tokio::fs::metadata(parent).await.map_err(map_io)?)
+            }
             None => false,
         };
-        if ops.write && readonly {
+        if ops.write && denies_writes {
             denied_ops.write = true;
         }
-        if ops.delete && (readonly || parent_readonly) {
+        // The target's own read-only flag still denies its delete: Windows
+        // refuses to remove a directory that carries the attribute, even
+        // though it does not refuse creating entries in it.
+        if ops.delete && (readonly || parent_denies_writes) {
             denied_ops.delete = true;
         }
-        if ops.update_metadata && readonly {
+        if ops.update_metadata && denies_writes {
             denied_ops.update_metadata = true;
         }
         let allowed = denied_ops == AccessOps::default();
@@ -1026,6 +1111,7 @@ impl Layer for FileBackend {
         // path all connection-driven compositions take (the backend is built
         // with an empty config, then this contributes the root + its policy).
         let confine_to_root = confine_to_root_from_config(&request.input.connection.config)?;
+        let case_insensitive = case_insensitive_from_config(&request.input.connection.config)?;
         let connection = Connection {
             id: ConnectionId(fresh_id("file")),
             backend_kind: FILE_BACKEND_KIND.to_string(),
@@ -1048,11 +1134,16 @@ impl Layer for FileBackend {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            access_mode: None,
+            visible: None,
+            realm: None,
         };
         self.connections.write().push(connection.clone());
         self.roots.write().push(RootScope {
             url: route,
             confine_to_root,
+            case_insensitive,
+            unscoped: false,
         });
         Ok(connection)
     }
@@ -1080,25 +1171,18 @@ impl FileBackend {
         Ok(self.checked_scope_for(url)?.0)
     }
 
-    fn scopes_for_path<'a>(path: &Path, roots: &'a [RootScope]) -> Result<ScopeResolution<'a>> {
+    /// The configured root that serves `path`, with the path under that
+    /// root's own spelling. A scheme-root scope names no native directory, so
+    /// it is never selected here.
+    fn selected_scope<'a>(path: &Path, roots: &'a [RootScope]) -> Option<(&'a RootScope, PathBuf)> {
         let mut selected = None;
-        let mut tightest_confine = None;
         for scope in roots {
             // A root URL that cannot name a native path is unroutable. It must
             // not make every otherwise valid root fail to resolve.
             let Ok(root_path) = file_path(&scope.url).map(|path| normalize_path(&path)) else {
                 continue;
             };
-            if path.starts_with(&root_path) {
-                if scope.confine_to_root {
-                    let canonical_root = canonicalize_scope_root(&root_path)?;
-                    ensure_path_within_root(path, &canonical_root)?;
-                    if tightest_confine.as_ref().is_none_or(|existing: &PathBuf| {
-                        canonical_root.components().count() > existing.components().count()
-                    }) {
-                        tightest_confine = Some(canonical_root);
-                    }
-                }
+            if path_within_scope(path, &root_path, scope.case_insensitive) {
                 let is_longer = selected.as_ref().is_none_or(
                     |(existing_scope, existing_root): &(&RootScope, PathBuf)| {
                         let depth = root_path.components().count();
@@ -1114,7 +1198,101 @@ impl FileBackend {
                 }
             }
         }
-        Ok((selected, tightest_confine))
+        let (scope, root_path) = selected?;
+        // A folded spelling selects this configured scope, not a sibling
+        // with a different case on a case-sensitive filesystem. Preserve the
+        // request's suffix and retain its URL separately for returned metadata.
+        let suffix: PathBuf = path
+            .components()
+            .skip(root_path.components().count())
+            .collect();
+        // Joining an empty suffix adds a separator, which is invalid when the
+        // configured prefix names a file rather than a directory.
+        let resolved_path = if suffix.as_os_str().is_empty() {
+            root_path
+        } else {
+            root_path.join(suffix)
+        };
+        Some((scope, resolved_path))
+    }
+
+    fn scopes_for_path<'a>(path: &Path, roots: &'a [RootScope]) -> Result<ScopeResolution<'a>> {
+        let Some((scope, resolved_path)) = Self::selected_scope(path, roots) else {
+            // A scheme-root scope names no native directory, so the selection
+            // skips it; it owns every local path no narrower root claims. No
+            // jail encloses such a path, since an enclosing root would have
+            // been selected.
+            #[cfg(windows)]
+            if let Some(scope) = roots.iter().find(|scope| is_file_scheme_root(&scope.url)) {
+                return Ok((Some((scope, path.to_path_buf())), None));
+            }
+            return Ok((None, None));
+        };
+        let mut tightest_confine = None;
+        for enclosing in roots.iter().filter(|root| root.confine_to_root) {
+            let Ok(root_path) = file_path(&enclosing.url).map(|path| normalize_path(&path)) else {
+                continue;
+            };
+            if path_within_scope(path, &root_path, enclosing.case_insensitive)
+                || path_within_scope(&resolved_path, &root_path, enclosing.case_insensitive)
+            {
+                // Every enclosing jail applies to the selected physical path,
+                // including when a nested root supplies its own spelling.
+                let canonical_root = canonicalize_scope_root(&root_path)?;
+                ensure_path_within_root(&resolved_path, &canonical_root)?;
+                if tightest_confine.as_ref().is_none_or(|existing: &PathBuf| {
+                    canonical_root.components().count() > existing.components().count()
+                }) {
+                    tightest_confine = Some(canonical_root);
+                }
+            }
+        }
+        Ok((Some((scope, resolved_path)), tightest_confine))
+    }
+
+    /// What can be said without file-system work about the
+    /// `confine_to_root` jails around `url`, applying each jail as
+    /// [`FileBackend::scopes_for_path`] does. A jail holds when the address
+    /// exists under that jail's root as the root is spelled, with no symbolic
+    /// link on the way: its canonical path is then the path itself, so the
+    /// jail check would pass.
+    fn cached_jail_check(url: &Url, roots: &[RootScope]) -> CachedJail {
+        // An address the scope resolver refuses or leaves unrouted meets no
+        // jail on the way to that answer. That includes an address of
+        // another scheme, which can still name a local path.
+        if url.scheme() != "file" {
+            return CachedJail::NoneApplies;
+        }
+        let Ok(path) = file_path(url).map(|path| normalize_path(&path)) else {
+            return CachedJail::NoneApplies;
+        };
+        if is_atomic_write_temp_sibling(&path) {
+            return CachedJail::NoneApplies;
+        }
+        let Some((scope, resolved_path)) = Self::selected_scope(&path, roots) else {
+            return CachedJail::NoneApplies;
+        };
+        let mut applies = false;
+        for enclosing in roots.iter().filter(|root| root.confine_to_root) {
+            let Ok(root_path) = file_path(&enclosing.url).map(|path| normalize_path(&path)) else {
+                continue;
+            };
+            if path_within_scope(&path, &root_path, enclosing.case_insensitive)
+                || path_within_scope(&resolved_path, &root_path, enclosing.case_insensitive)
+            {
+                if !resolved_path.starts_with(&root_path) {
+                    return CachedJail::Unknown;
+                }
+                applies = true;
+            }
+        }
+        if !applies {
+            CachedJail::NoneApplies
+        } else if cached_without_symlinks(&resolved_path) {
+            CachedJail::Holds(scope.clone())
+        } else {
+            CachedJail::Unknown
+        }
     }
 
     /// Resolve and namespace-check `url`, returning the native path and — when
@@ -1127,7 +1305,20 @@ impl FileBackend {
         Ok((path, confine_root))
     }
 
-    fn checked_scope_for_root(&self, url: &Url) -> Result<(PathBuf, Option<PathBuf>, Option<Url>)> {
+    fn checked_scope_for_root(&self, url: &Url) -> Result<CheckedScope> {
+        Self::scope_for_root(url, &self.roots.read())?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                "file URL is outside the configured roots",
+            )
+        })
+    }
+
+    /// [`FileBackend::checked_scope_for_root`] with the out-of-root case left
+    /// to the caller: `Ok(None)` when roots are configured and none owns the
+    /// address. Every other refusal (a URL that names no local path, a
+    /// backend-internal address, a `confine_to_root` jail) is still an error.
+    fn scope_for_root(url: &Url, roots: &[RootScope]) -> Result<Option<CheckedScope>> {
         let path = normalize_path(&file_path(url)?);
         // An atomic-write temp sibling is backend-internal: it is a write in
         // flight, not an object, so a caller cannot address one directly.
@@ -1137,30 +1328,78 @@ impl FileBackend {
                 "file URL addresses backend-internal storage",
             ));
         }
-        let roots = self.roots.read();
         if roots.is_empty() {
-            return Ok((path, None, None));
+            return Ok(Some((path, None, None)));
         }
-        let (selected, confine_root) = Self::scopes_for_path(&path, &roots)?;
-        let Some((scope, _)) = selected else {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "file URL is outside the configured roots",
-            ));
-        };
-        Ok((path, confine_root, Some(scope.url.clone())))
+        let (selected, confine_root) = Self::scopes_for_path(&path, roots)?;
+        Ok(selected.map(|(scope, path)| (path, confine_root, Some(scope.clone()))))
     }
 
-    fn root_info(&self, root: Url) -> RootInfo {
-        let connection_id = self
-            .connections
-            .read()
+    /// The scope that owns the synthetic `file:///` directory on Windows, if
+    /// this backend serves it: the unscoped scope when no root is configured,
+    /// else the first configured root whose address is the scheme root.
+    #[cfg(windows)]
+    fn scheme_root_scope(&self, roots: &[RootScope]) -> Option<RootScope> {
+        if roots.is_empty() {
+            return Some(file_scheme_root_scope(self.unscoped_case_insensitive));
+        }
+        roots
             .iter()
-            .find(|connection| connection.current_addresses.contains(&root))
+            .find(|scope| is_file_scheme_root(&scope.url))
+            .cloned()
+    }
+
+    /// The scope whose root answers `root_info_for(url)`.
+    ///
+    /// An address no configured root owns is a routing miss, not a bad
+    /// argument: `NoRoute` tells a caller that asks which stack serves an
+    /// address to try elsewhere. The data operations keep refusing such an
+    /// address through `checked_scope_for_root`. With no configured root, the
+    /// unscoped scheme root owns every local path.
+    fn root_info_scope(&self, url: &Url, roots: &[RootScope]) -> Result<RootScope> {
+        if url.scheme() != "file" {
+            return Err(Error::new(ErrorCode::NoRoute, "not a file address"));
+        }
+        #[cfg(windows)]
+        if is_file_scheme_root(url)
+            && let Some(scope) = self.scheme_root_scope(roots)
+        {
+            return Ok(scope);
+        }
+        let (_, _, selected_root) = Self::scope_for_root(url, roots)?
+            .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no file root matches address"))?;
+        Ok(selected_root.unwrap_or_else(|| file_scheme_root_scope(self.unscoped_case_insensitive)))
+    }
+
+    fn root_info(&self, scope: &RootScope, connections: &[Connection]) -> RootInfo {
+        let connection_id = connections
+            .iter()
+            .find(|connection| connection.current_addresses.contains(&scope.url))
             .map(|connection| connection.id.clone());
         let capabilities = file_capabilities();
+        let mut user_metadata = UserMetadata::new();
+        if scope.unscoped {
+            let marker = if cfg!(windows) || self.unscoped_case_configured {
+                ovstorage_layer::UNSCOPED_FILE_ROOT_CONFIGURED_CASE
+            } else {
+                ovstorage_layer::UNSCOPED_FILE_ROOT_UNKNOWN_CASE
+            };
+            user_metadata.insert(
+                ovstorage_layer::UNSCOPED_FILE_ROOT_METADATA_KEY.to_string(),
+                marker.to_string(),
+            );
+        }
         RootInfo {
-            root,
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            case_insensitive: scope.case_insensitive,
+            // A whole-object read of a file root hands back the stored file
+            // itself (a `LocalDelegate` on the resolved path, and `materialize`
+            // answers the same path), so caching its bytes above this backend
+            // would copy local content into the cache. Both the scheme root and
+            // every scoped root of this backend read in place.
+            reads_in_place: true,
+            root: scope.url.clone(),
             display_name: None,
             layer_kind: FILE_BACKEND_KIND.to_string(),
             source: root_source(connection_id.clone()),
@@ -1174,7 +1413,7 @@ impl FileBackend {
             visibility: AddressVisibility::Visible,
             alias_state: None,
             icon: None,
-            user_metadata: UserMetadata::new(),
+            user_metadata,
         }
     }
 
@@ -1242,6 +1481,7 @@ impl FileBackend {
         path: &Path,
         options: WriteOptions,
         body: Body,
+        cancel: &Option<CancellationToken>,
     ) -> Result<WriteResult> {
         reject_user_metadata(&options)?;
         // A write creates its path: missing ancestors are created before the commit.
@@ -1261,9 +1501,12 @@ impl FileBackend {
         // reopening by path, so a same-dir writer cannot swap the entry between
         // create and write and have us truncate through to whatever now sits
         // there.
-        let staged = write_body(tmp_file, body).await?;
+        let staged = write_body(tmp_file, body, cancel).await?;
         let lock = self.target_lock(path);
         let _guard_lock = lock.lock().await;
+        // A write cancelled while it staged or waited for the lock publishes
+        // nothing; the armed guard removes the temp.
+        bail_if_cancelled_during("write", cancel)?;
         apply_destination_precondition(path, &options.if_dest).await?;
         tokio::fs::rename(&tmp, path).await.map_err(map_io)?;
         // The handle, and the lock it carries, close once the rename has
@@ -1278,6 +1521,18 @@ impl FileBackend {
     }
 }
 
+/// `Cancelled` for a `verb` whose token fired after its entry check: while it
+/// waited for a lock, or while it staged a body.
+fn bail_if_cancelled_during(verb: &str, cancel: &Option<CancellationToken>) -> Result<()> {
+    match cancel {
+        Some(token) if token.is_cancelled() => Err(Error::new(
+            ErrorCode::Cancelled,
+            format!("{verb} cancelled by caller"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Fill the open, O_EXCL temp-sibling handle (from [`create_new_temp_sibling`])
 /// with `body` bytes and fsync them to disk so the subsequent rename commits
 /// durable content. Writing through the handle the create-new call returned —
@@ -1287,8 +1542,14 @@ impl FileBackend {
 /// the advisory lock that marks the write live to a directory removal probing
 /// the name; the caller drops it once the rename has published the bytes.
 /// Rust opens with `FILE_SHARE_DELETE` on Windows, so the rename does not
-/// contend with the open handle.
-async fn write_body(mut file: tokio::fs::File, body: Body) -> Result<tokio::fs::File> {
+/// contend with the open handle. A streamed body checks `cancel` before each
+/// chunk it pulls, so a token that has fired ends it with `Cancelled` without
+/// waiting on the producer again.
+async fn write_body(
+    mut file: tokio::fs::File,
+    body: Body,
+    cancel: &Option<CancellationToken>,
+) -> Result<tokio::fs::File> {
     match body {
         Body::Bytes(bytes) => {
             file.write_all(&bytes).await.map_err(map_io)?;
@@ -1299,11 +1560,13 @@ async fn write_body(mut file: tokio::fs::File, body: Body) -> Result<tokio::fs::
                 .await
                 .map_err(map_io)?;
         }
-        Body::Stream(mut stream) => {
-            while let Some(chunk) = stream.next_chunk() {
-                file.write_all(&chunk?).await.map_err(map_io)?;
-            }
-        }
+        Body::Stream(mut stream) => loop {
+            bail_if_cancelled_during("write", cancel)?;
+            let Some(chunk) = stream.next_chunk() else {
+                break;
+            };
+            file.write_all(&chunk?).await.map_err(map_io)?;
+        },
     }
     file.sync_all().await.map_err(map_io)?;
     Ok(file)
@@ -1424,52 +1687,10 @@ async fn apply_destination_precondition(path: &Path, if_dest: &IfDestExists) -> 
             if info.etag.as_ref() == Some(expected) {
                 Ok(())
             } else {
-                Err(Error::new(ErrorCode::PreconditionFailed, "etag mismatch"))
+                Err(etag_mismatch(info.etag))
             }
         }
     }
-}
-
-async fn collect_file_list(
-    path: PathBuf,
-    recursive: bool,
-    full_metadata: bool,
-    confine_root: Option<&Path>,
-    out: &mut Vec<ObjectInfo>,
-) -> Result<()> {
-    let mut entries = tokio::fs::read_dir(&path).await.map_err(map_io)?;
-    while let Some(entry) = entries.next_entry().await.map_err(map_io)? {
-        let entry_path = entry.path();
-        if is_atomic_write_temp_sibling(&entry_path) {
-            continue;
-        }
-        // In `confine_to_root` mode re-apply the realpath jail to every entry
-        // so a recursive walk cannot enumerate the target of an escaping
-        // in-root symlink (`root/escape -> /outside`): omit an entry that
-        // resolves outside the root entirely, mirroring `checked_scope_for`
-        // (which would deny a direct stat/read of the same address). Off by
-        // default, so the virtual-tree walk is unaffected.
-        if let Some(canonical_root) = confine_root
-            && ensure_path_within_root(&entry_path, canonical_root).is_err()
-        {
-            continue;
-        }
-        let address = path_to_file_url(&entry_path)?;
-        let info = stat_path(&address, &entry_path, full_metadata).await?;
-        let is_directory = info.kind.is_directory();
-        out.push(info);
-        if recursive && is_directory {
-            Box::pin(collect_file_list(
-                entry_path,
-                recursive,
-                full_metadata,
-                confine_root,
-                out,
-            ))
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 /// Pull the next visible path from a live directory DFS.
@@ -1503,6 +1724,27 @@ async fn next_file_list_path(
         }
         return Ok(Some(entry_path));
     }
+}
+
+/// The refusal of a caller's etag precondition on any verb:
+/// `PreconditionFailed` carrying `observed`, the current etag of the object the
+/// precondition names.
+fn etag_mismatch(observed: Option<String>) -> Error {
+    Error::new(ErrorCode::PreconditionFailed, "etag mismatch")
+        .with_context(ErrorContext::Identity { new_etag: observed })
+}
+
+/// Refuse a read-side `if_match` that names another state than the file's
+/// `info`: `PreconditionFailed` carrying the file's current etag, as every
+/// read path reports a stale read precondition.
+fn check_read_precondition(if_match: Option<&str>, info: &ObjectInfo) -> Result<()> {
+    if if_match
+        .zip(info.etag.as_deref())
+        .is_some_and(|(expected, actual)| expected != actual)
+    {
+        return Err(etag_mismatch(info.etag.clone()));
+    }
+    Ok(())
 }
 
 /// Open an [`AsyncRead`](tokio::io::AsyncRead) over only the bytes in `range`
@@ -1539,11 +1781,8 @@ async fn open_ranged_stream(path: &Path, len: u64, range: ByteRange) -> Result<R
     Ok(stream)
 }
 
-/// `include_modified_by` gates the per-platform owner resolve (Unix uid lookup,
-/// Windows DACL probe) so a stat/list that does not ask for full metadata skips
-/// it; public callers wire it from `StatOptions`/`ListOptions::full_metadata`,
-/// while internal callers that only need identity/etag for a precondition check
-/// pass `false`. Mirrors the legacy cdylib's `info_for_path(.., include_modified_by)`.
+/// Stat and list request the platform owner lookup when their fields include
+/// [`InfoFields::MODIFIED_BY`]. Internal precondition checks skip the lookup.
 async fn stat_path(address: &Url, path: &Path, include_modified_by: bool) -> Result<ObjectInfo> {
     let metadata = tokio::fs::metadata(path).await.map_err(map_io)?;
     stat_path_with_meta(address, path, metadata, include_modified_by).await
@@ -1593,17 +1832,58 @@ async fn stat_path_with_meta(
     })
 }
 
-/// Approximate effective permissions from the filesystem read-only bit, matching
-/// the legacy cdylib: a read-only entry advertises `READ`, an otherwise-writable
-/// entry the full set. This honors the descriptor's
-/// `populates_effective_permissions_on_stat = true` rather than hardcoding the
-/// full set on every entry.
+/// Approximate effective permissions from the filesystem read-only flag. This
+/// honors the descriptor's `populates_effective_permissions_on_stat = true`
+/// rather than hardcoding the full set on every entry.
 fn effective_permissions_from_metadata(metadata: &std::fs::Metadata) -> EffectivePermissions {
-    if metadata.permissions().readonly() {
+    effective_permissions_for(
+        metadata.is_dir(),
+        metadata.permissions().readonly(),
+        cfg!(windows),
+    )
+}
+
+/// The platform-explicit form of [`effective_permissions_from_metadata`]: an
+/// entry whose read-only flag is clear advertises the full set, and a read-only
+/// entry advertises `READ`. The exception is a directory on Windows, where the
+/// flag does not deny writes (see [`readonly_flag_denies_writes`]): it
+/// advertises everything except `DELETE`, because Windows does refuse to
+/// remove the directory itself.
+fn effective_permissions_for(is_dir: bool, readonly: bool, windows: bool) -> EffectivePermissions {
+    if !readonly {
+        EffectivePermissions::all()
+    } else if readonly_flag_denies_writes(is_dir, readonly, windows) {
         EffectivePermissions::READ
     } else {
-        EffectivePermissions::all()
+        EffectivePermissions::READ
+            | EffectivePermissions::WRITE
+            | EffectivePermissions::UPDATE_METADATA
     }
+}
+
+/// Whether `metadata`'s read-only flag denies writing the entry and, for a
+/// directory, creating or deleting entries in it, on the host platform.
+fn metadata_denies_writes(metadata: &std::fs::Metadata) -> bool {
+    readonly_flag_denies_writes(
+        metadata.is_dir(),
+        metadata.permissions().readonly(),
+        cfg!(windows),
+    )
+}
+
+/// Whether the read-only flag `std::fs::Permissions::readonly()` reports denies
+/// writes, given the platform it was read on.
+///
+/// On POSIX the flag means no write permission bit is set, which the kernel
+/// enforces on files and directories alike. On Windows it is
+/// `FILE_ATTRIBUTE_READONLY`, which Windows enforces on a file's contents but
+/// not on a directory's entries: the shell sets it on special folders
+/// (Documents, Desktop, Downloads) and on any folder customized with a
+/// `desktop.ini`, and creating, writing and deleting entries in such a folder
+/// succeeds. A Windows directory's write access is its ACL's to decide, and an
+/// operation the ACL refuses fails with `PermissionDenied`.
+fn readonly_flag_denies_writes(is_dir: bool, readonly: bool, windows: bool) -> bool {
+    readonly && !(windows && is_dir)
 }
 
 fn file_etag(metadata: &std::fs::Metadata) -> String {
@@ -1643,9 +1923,17 @@ fn file_path(url: &Url) -> Result<PathBuf> {
         .map_err(|_| Error::new(ErrorCode::InvalidArgument, "URL is not a valid file path"))
 }
 
-#[cfg(windows)]
 fn file_scheme_root() -> Url {
     Url::parse("file:/").expect("the file scheme root is a valid URL")
+}
+
+fn file_scheme_root_scope(case_insensitive: bool) -> RootScope {
+    RootScope {
+        url: file_scheme_root(),
+        confine_to_root: false,
+        case_insensitive,
+        unscoped: true,
+    }
 }
 
 #[cfg(windows)]
@@ -1742,6 +2030,103 @@ fn ensure_path_within_root(path: &Path, canonical_root: &Path) -> Result<()> {
     ))
 }
 
+/// The outcome of [`FileBackend::cached_jail_check`].
+enum CachedJail {
+    /// No jail encloses the address: resolving it needs no file-system work.
+    NoneApplies,
+    /// Every enclosing jail holds, and this root answers the address.
+    Holds(RootScope),
+    /// A jail encloses the address and only the file system can settle it.
+    Unknown,
+}
+
+/// Whether `path` exists with no symbolic link on the way, judged from the
+/// kernel's path cache alone. The kernel refuses a cache-only walk that
+/// would need a revalidation (a network file system), an automount or a
+/// cache fill, so this never waits on the file system; a kernel without the
+/// call, or a sandbox that denies it, reads as "not known".
+#[cfg(target_os = "linux")]
+fn cached_without_symlinks(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    /// `struct open_how` of `openat2(2)`.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_CACHED: u64 = 0x20;
+
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_CACHED | RESOLVE_NO_SYMLINKS,
+    };
+    // SAFETY: `path` is a NUL-terminated string and `how` a live `open_how`
+    // of the size passed; the kernel reads both and keeps neither.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` is the descriptor the call above opened, owned here alone.
+    unsafe { libc::close(fd as libc::c_int) };
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cached_without_symlinks(_path: &Path) -> bool {
+    false
+}
+
+/// Whether a `confine_to_root` root may enclose `url`, so that resolving it
+/// would canonicalize that root. The comparison folds case, so it also covers
+/// a path that a case-insensitive nested root respells before the jail check.
+/// An address that names no local path is left to the scope resolver's error.
+fn jail_may_enclose(url: &Url, roots: &[RootScope]) -> bool {
+    let Ok(path) = file_path(url).map(|path| normalize_path(&path)) else {
+        return false;
+    };
+    roots
+        .iter()
+        .filter(|root| root.confine_to_root)
+        .any(|root| {
+            file_path(&root.url)
+                .map(|root_path| path_within_scope(&path, &normalize_path(&root_path), true))
+                .unwrap_or(false)
+        })
+}
+
+/// Compare lexical components to select a configured root for filesystem I/O.
+/// The optional realpath jail compares canonical paths exactly, independently
+/// of this root's matching rule, so folding cannot widen its containment check.
+fn path_within_scope(path: &Path, root_path: &Path, case_insensitive: bool) -> bool {
+    let mut components = path.components();
+    root_path.components().all(|root_component| {
+        components.next().is_some_and(|component| {
+            if case_insensitive {
+                component
+                    .as_os_str()
+                    .eq_ignore_ascii_case(root_component.as_os_str())
+            } else {
+                component == root_component
+            }
+        })
+    })
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -1766,8 +2151,12 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// is emitted as `file:///C|/x` while the canonical spelling of that node is
 /// `file:///C%7C/x`. An entry address that differs from the root's spelling is
 /// an entry no comparison downstream — the router's prefix test, the metadata
-/// cache's key, an authorization scope — will match, so the conversion ends in
-/// [`ovstorage_layer::canonicalize`] rather than at the crate's escape set.
+/// cache's key, an authorization scope, or the backend's own scope selection —
+/// will match, so the conversion ends in [`ovstorage_layer::canonicalize`]
+/// rather than at the crate's escape set. A folded match resolves beneath the
+/// configured root's native path; callers retain their address spelling in
+/// metadata and in the prefixes of listing entries. The realpath jail stays
+/// exact, comparing canonical filesystem paths independently of lexical case.
 ///
 /// The remaining work canonicalization does is a no-op on the paths that reach
 /// here: a `read_dir` entry carries no dot segment, no separator run and no
@@ -1790,7 +2179,8 @@ fn path_to_file_url(path: &Path) -> Result<Url> {
 /// Reject the one recursive-list request that the root-level capability cannot
 /// describe precisely.
 ///
-/// An unscoped Windows backend publishes `file:/` as the container for drive
+/// A Windows backend that serves the scheme root (with no root configured, or
+/// with `file:///` as a root) publishes `file:/` as the container for drive
 /// roots, while [`Layer::root_info_for`] returns that same owning root for real
 /// drive descendants. Those descendants do support recursive listing, so the
 /// root consistently advertises the backend capability; only a recursive walk
@@ -1822,9 +2212,11 @@ fn file_capabilities() -> Capabilities {
         supports_write_stream: true,
         supports_write_redirect: false,
         supports_delete: true,
+        supports_if_match_delete: true,
         supports_list: true,
-        supports_list_stream: true,
         wants_list_backed_stat: false,
+        list_entry_fields: InfoFields::empty(),
+        stat_fields: InfoFields::empty(),
         supports_recursive_list: true,
         populates_subdirectory_metadata: true,
         supports_create_directory: true,
@@ -1835,16 +2227,15 @@ fn file_capabilities() -> Capabilities {
         supports_access_check: true,
         supports_watch_directory: false,
         watch_directory_kinds: ChangeKindSet::empty(),
-        watch_directory_resumable: false,
         watch_directory_max_lag: None,
         redirect_size_threshold: None,
     }
 }
 
 fn file_descriptor() -> LayerKindDescriptor {
-    // The backend stores no user metadata, so it declares none: a host then
-    // composes no attribution layer over a `file` branch rather than stamping a
-    // key this backend must refuse.
+    // The backend stores no user metadata, so it declines the host's stamp.
+    // Broker and REST hosts compose a sanitize-only attribution layer over a
+    // `file` branch to strip reserved keys without adding a stamp.
     let mut descriptor = descriptor(FILE_BACKEND_KIND, LayerType::Backend, true, false);
     descriptor.display_name = "Local files".to_string();
     descriptor.description = Some("Read and write local file:// URLs".to_string());
@@ -1876,6 +2267,23 @@ fn file_descriptor() -> LayerKindDescriptor {
                     .to_string(),
             ),
             example: Some("file:///tmp/ovstorage/public/".to_string()),
+            group: None,
+            advanced: true,
+        },
+        ConfigField {
+            key: "case_insensitive".to_string(),
+            display_name: "Case insensitive".to_string(),
+            kind: ConfigFieldKind::Bool,
+            required: false,
+            default: Some(ConfigValue::Bool(cfg!(windows))),
+            help: Some(
+                "Match requests to this root with an ASCII case fold of the path. \
+                 Defaults on for Windows and off elsewhere. \
+                 Turn off for a case-sensitive NTFS directory or WSL mount; turn on for a \
+                 case-insensitive POSIX mount. The realpath jail is unaffected."
+                    .to_string(),
+            ),
+            example: Some("true".to_string()),
             group: None,
             advanced: true,
         },
@@ -2020,6 +2428,201 @@ mod tests {
         assert_eq!(info.size, Some(5));
     }
 
+    /// Route discovery reports an address no configured root owns as a
+    /// routing miss, so a caller can try another provider; the data operations
+    /// still refuse it as a bad argument. The refusals that are about the
+    /// address itself keep their codes on `root_info_for`.
+    #[tokio::test]
+    async fn root_info_for_answers_no_route_outside_configured_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path().join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = Url::from_directory_path(&root_dir).unwrap();
+        let outside = Url::from_file_path(tmp.path().join("outside.mdl")).unwrap();
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(root.to_string()));
+        let backend = FileBackendFactory
+            .create_backend("files", &config, None)
+            .await
+            .unwrap();
+        let root_info_for = |url: Url| {
+            let backend = backend.clone();
+            async move {
+                let cx = Extensions::new();
+                let answer = backend.root_info_for(&url, &cx, None).await;
+                assert_eq!(backend.root_info_for_cached(&url, &cx).unwrap(), answer);
+                answer
+            }
+        };
+
+        assert_eq!(root_info_for(root.clone()).await.unwrap().root, root);
+        let inside = root_info_for(root.join("inside.mdl").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(inside.root, root);
+
+        let err = root_info_for(outside.clone()).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoRoute);
+        assert_eq!(err.message(), "no file root matches address");
+
+        let err = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: outside,
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("outside the configured roots"));
+
+        let remote = Url::parse("file://server/share/outside.mdl").unwrap();
+        let err = root_info_for(remote).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("authority"));
+
+        // A staging name is refused before the roots are consulted, so it is
+        // never a routing miss, outside the configured roots included.
+        let staging = Url::from_file_path(tmp.path().join(".asset.1.2.3.tmp")).unwrap();
+        assert!(is_atomic_write_temp_sibling(
+            &staging.to_file_path().unwrap()
+        ));
+        let err = root_info_for(staging).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("backend-internal storage"));
+    }
+
+    #[tokio::test]
+    async fn root_info_for_cached_declines_only_where_a_jail_may_enclose() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("jailed")).unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        backend.roots.write().push(RootScope {
+            url: root.join("jailed/").unwrap(),
+            confine_to_root: true,
+            case_insensitive: cfg!(windows),
+            unscoped: false,
+        });
+        let cx = Extensions::new();
+        // An address the jail encloses needs `canonicalize` unless the
+        // kernel's path cache shows it exists with no link on the way: a
+        // missing entry declines.
+        let missing = root.join("jailed/child").unwrap();
+        assert!(backend.root_info_for_cached(&missing, &cx).is_none());
+        // A spelling in another case is inside a case-insensitive jail, and
+        // beside a case-sensitive one, where it needs no check at all.
+        let recased = root.join("JAILED/child").unwrap();
+        let sync = backend.root_info_for_cached(&recased, &cx);
+        if cfg!(windows) {
+            assert!(sync.is_none());
+        } else {
+            let settled = backend.root_info_for(&recased, &cx, None).await;
+            assert_eq!(sync.unwrap(), settled);
+            assert_eq!(settled.unwrap().root, root);
+        }
+        // A sibling the jail cannot enclose answers synchronously, the same as
+        // the async lookup.
+        for address in ["plain", "jailed-sibling/child"] {
+            let url = root.join(address).unwrap();
+            let sync = backend
+                .root_info_for_cached(&url, &cx)
+                .unwrap_or_else(|| panic!("{address} answers synchronously"));
+            assert_eq!(
+                sync,
+                backend.root_info_for(&url, &cx, None).await,
+                "{address}"
+            );
+            assert_eq!(sync.unwrap().root, root);
+        }
+    }
+
+    /// Inside a `confine_to_root` root, the cached lookup answers an entry
+    /// the kernel has cached with no symbolic link on the way, as the async
+    /// lookup does, and leaves a link and a missing entry to the async
+    /// lookup, which follows the link to decide.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn root_info_for_cached_answers_a_cached_linkless_path_in_a_jail() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The jail check compares canonical paths, so the fixture names its
+        // directory by one.
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(base.join("jailed/dir")).unwrap();
+        std::fs::write(base.join("jailed/dir/scene.usd"), b"scene").unwrap();
+        std::fs::write(base.join("outside.usd"), b"outside").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.usd"), base.join("jailed/escape.usd"))
+            .unwrap();
+        std::os::unix::fs::symlink(base.join("jailed/dir"), base.join("jailed/inner")).unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let root = Url::from_directory_path(&base).unwrap();
+        let jail = root.join("jailed/").unwrap();
+        backend.roots.write().push(RootScope {
+            url: jail.clone(),
+            confine_to_root: true,
+            case_insensitive: false,
+            unscoped: false,
+        });
+        let cx = Extensions::new();
+        // A kernel without the cache-only walk, or a sandbox that denies it,
+        // leaves every jailed address to the async lookup.
+        let walk_available = cached_without_symlinks(&base);
+        for address in [
+            "jailed/",
+            "jailed/dir/scene.usd",
+            "jailed/dir/../dir/scene.usd",
+        ] {
+            let url = root.join(address).unwrap();
+            // The async lookup stats the path, which leaves it in the cache.
+            let settled = backend.root_info_for(&url, &cx, None).await;
+            assert_eq!(settled.as_ref().unwrap().root, jail, "{address}");
+            match backend.root_info_for_cached(&url, &cx) {
+                Some(cached) => assert_eq!(cached, settled, "{address}"),
+                None => assert!(!walk_available, "{address} answers from the path cache"),
+            }
+        }
+        for address in [
+            "jailed/escape.usd",
+            "jailed/inner/scene.usd",
+            "jailed/missing.usd",
+        ] {
+            let url = root.join(address).unwrap();
+            assert!(
+                backend.root_info_for_cached(&url, &cx).is_none(),
+                "{address}"
+            );
+        }
+        let escape = root.join("jailed/escape.usd").unwrap();
+        let refused = backend.root_info_for(&escape, &cx, None).await.unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::PermissionDenied);
+
+        // An address of another scheme can name the same local path; it is
+        // no file address, cached or not.
+        let mut foreign = root.join("jailed/dir/scene.usd").unwrap();
+        foreign.set_host(Some("localhost")).unwrap();
+        foreign.set_scheme("https").unwrap();
+        assert!(foreign.to_file_path().is_ok());
+        let settled = backend.root_info_for(&foreign, &cx, None).await;
+        assert_eq!(settled.as_ref().unwrap_err().code(), ErrorCode::NoRoute);
+        assert_eq!(backend.root_info_for_cached(&foreign, &cx), Some(settled));
+    }
+
+    #[test]
+    fn root_info_for_cached_declines_under_lock_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let cx = Extensions::new();
+        {
+            let _held = backend.roots.write();
+            assert!(backend.root_info_for_cached(&root, &cx).is_none());
+        }
+        let _held = backend.connections.write();
+        assert!(backend.root_info_for_cached(&root, &cx).is_none());
+    }
+
     #[tokio::test]
     async fn file_backend_rejects_urls_outside_configured_root() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2122,23 +2725,254 @@ mod tests {
             .await
             .unwrap();
 
-        let err = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: root.join("plain.txt").unwrap(),
-                    options: ListOptions::default(),
+        let err = list_stream_items(
+            &backend,
+            &root.join("plain.txt").unwrap(),
+            ListOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("not a directory"), "{err}");
+    }
+
+    // The Windows-only drive-case tests below run in the Windows CI leg, which
+    // runs this crate's whole lib suite; the case_insensitive override tests
+    // exercise folding on the other platforms.
+    #[cfg(windows)]
+    fn lowercase_drive_address(address: &Url) -> Url {
+        let path = address.path();
+        assert!(path.as_bytes()[1].is_ascii_uppercase());
+        assert_eq!(&path[2..3], ":");
+        let mut lowercase = address.clone();
+        lowercase.set_path(&format!(
+            "/{}{}",
+            path[1..2].to_ascii_lowercase(),
+            &path[2..]
+        ));
+        assert_ne!(&lowercase, address);
+        lowercase
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_scheme_root_lowercase_drive_stat_hits_uppercase_enumerated_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let drives = windows_drive_roots().unwrap();
+        assert!(
+            drives
+                .iter()
+                .any(|drive| root.path().starts_with(drive.address.path()))
+        );
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(root.to_string()));
+        let backend = FileBackendFactory
+            .create_backend("files", &config, None)
+            .await
+            .unwrap();
+        let uppercase = root.join("hello.txt").unwrap();
+        let lowercase = lowercase_drive_address(&uppercase);
+        backend
+            .write(
+                Request::new(WriteRequest {
+                    address: uppercase.clone(),
+                    body: Body::Bytes(b"hello".to_vec()),
+                    options: WriteOptions::default(),
                 }),
                 None,
             )
             .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidArgument);
-        assert!(err.message().contains("not a directory"), "{err}");
+            .unwrap();
+        let upper_stat = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: uppercase,
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let lower_stat = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: lowercase.clone(),
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(upper_stat.etag.is_some());
+        assert_eq!(upper_stat.size, Some(5));
+        assert_eq!(lower_stat.etag, upper_stat.etag);
+        assert_eq!(lower_stat.size, upper_stat.size);
+        assert_eq!(lower_stat.address, lowercase);
+        let read = backend
+            .read(
+                Request::new(ReadRequest {
+                    address: lowercase.clone(),
+                    options: ReadOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let (bytes, info) = read_content(read).await;
+        assert_eq!(bytes, b"hello");
+        assert_eq!(info.etag, upper_stat.etag);
+        assert_eq!(info.size, upper_stat.size);
+        assert_eq!(info.address, lowercase);
+        let info = backend
+            .root_info_for(&lowercase, &Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(info.root, root);
+        assert!(info.case_insensitive);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_scheme_root_lowercase_drive_request_routes_to_uppercase_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let lowercase = lowercase_drive_address(&root.join("hello.txt").unwrap());
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(root.to_string()));
+        let backend = FileBackendFactory
+            .create_backend("files", &config, None)
+            .await
+            .unwrap();
+        let published = backend
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap()
+            .0
+            .roots;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].root, root);
+        assert!(published[0].case_insensitive);
+        let routes = ovstorage_plugin::routing::RouteTable::build(vec![(published[0].clone(), ())]);
+        let (matched, ()) = routes.lookup(&lowercase).unwrap();
+        assert_eq!(matched, &published[0]);
+        assert_eq!(
+            ovstorage_plugin::address::root_relative_suffix(&lowercase, matched),
+            Some("hello.txt")
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unscoped_file_scheme_root_answers_lowercase_drive_root_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let temp_root = Url::from_directory_path(tmp.path()).unwrap();
+        // Select the temp directory's drive: another enumerated drive may be
+        // removable media without a mounted filesystem to stat.
+        let drive = windows_drive_roots()
+            .unwrap()
+            .into_iter()
+            .find(|drive| temp_root.path().starts_with(drive.address.path()))
+            .unwrap();
+        let lowercase = lowercase_drive_address(&drive.address);
+        let backend = FileBackendFactory
+            .create_backend("files", &LayerConfig::new(), None)
+            .await
+            .unwrap();
+        let info = backend
+            .root_info_for(&lowercase, &Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(info.root, file_scheme_root());
+        assert!(info.case_insensitive);
+        let stat = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: lowercase.clone(),
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stat.address, lowercase);
+        assert_eq!(stat.kind, ObjectKind::Directory);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unscoped_file_scheme_root_exact_override_keeps_separate_cache_rows() {
+        use ovstorage_cache::{MetadataCache, MetadataCacheConfig};
+        use ovstorage_plugin_cache::MetadataCacheWrapperFactory;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cached.txt");
+        std::fs::write(&path, b"one").unwrap();
+        let uppercase = Url::from_file_path(&path).unwrap();
+        let lowercase = lowercase_drive_address(&uppercase);
+        let cache = Arc::new(MetadataCache::new(&MetadataCacheConfig::default()));
+        let mut file = LayerSpec::backend("files", "file");
+        file.config
+            .insert("case_insensitive".into(), ConfigValue::Bool(false));
+        let stack = Stack::builder("cache")
+            .backend_factory(Arc::new(FileBackendFactory))
+            .wrapper_factory(Arc::new(MetadataCacheWrapperFactory::with_cache(
+                cache.clone(),
+            )))
+            .layer(LayerSpec::wrapper(
+                "cache",
+                crate::layers::METADATA_CACHE_KIND,
+                "files",
+            ))
+            .layer(file)
+            .build()
+            .await
+            .unwrap();
+        let published = stack
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap()
+            .0
+            .roots;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].root, file_scheme_root());
+        assert!(!published[0].case_insensitive);
+        for address in [&file_scheme_root(), &uppercase, &lowercase] {
+            let root = stack
+                .root_info_for(address, &Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(root, published[0]);
+        }
+
+        for (address, expected_size, expected_rows) in
+            [(&uppercase, 3, 1), (&lowercase, 8, 2), (&uppercase, 3, 2)]
+        {
+            let info = stack
+                .stat(
+                    Request::new(StatRequest {
+                        address: address.clone(),
+                        options: StatOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(&info.address, address);
+            assert_eq!(info.size, Some(expected_size));
+            assert_eq!(cache.len(), expected_rows);
+            // A differently spelled exact key must observe the changed file,
+            // while the first spelling keeps its own cached metadata.
+            std::fs::write(&path, b"two-more").unwrap();
+        }
     }
 
     #[cfg(windows)]
     #[tokio::test]
     async fn unscoped_file_scheme_root_lists_available_drive_roots() {
+        use futures::TryStreamExt as _;
+
         let backend = FileBackendFactory
             .create_backend("files", &LayerConfig::new(), None)
             .await
@@ -2154,8 +2988,8 @@ mod tests {
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].root, scheme_root);
 
-        let page = backend
-            .list(
+        let items: Vec<_> = backend
+            .list_stream(
                 Request::new(ListRequest {
                     prefix: scheme_root,
                     options: ListOptions::default(),
@@ -2163,13 +2997,16 @@ mod tests {
                 None,
             )
             .await
+            .unwrap()
+            .try_collect()
+            .await
             .unwrap();
         let expected: Vec<_> = windows_drive_roots()
             .unwrap()
             .into_iter()
             .map(|info| info.address)
             .collect();
-        let actual: Vec<_> = page.items.into_iter().map(|info| info.address).collect();
+        let actual: Vec<_> = items.into_iter().map(|info| info.address).collect();
         assert_eq!(actual, expected);
         assert!(actual.iter().all(|address| {
             let path = address.path().as_bytes();
@@ -2209,7 +3046,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn configured_file_scheme_root_does_not_expose_machine_drive_listing() {
+    async fn file_scheme_root_is_refused_by_a_narrower_root() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Url::from_directory_path(tmp.path()).unwrap();
         let mut config = LayerConfig::new();
@@ -2219,18 +3056,331 @@ mod tests {
             .await
             .unwrap();
 
-        let error = backend
-            .list(
+        let result = backend
+            .list_stream(
                 Request::new(ListRequest {
                     prefix: file_scheme_root(),
                     options: ListOptions::default(),
                 }),
                 None,
             )
-            .await
-            .expect_err("an explicit root must keep the machine root out of scope");
+            .await;
+        let error = match result {
+            Ok(_) => panic!("a narrower root must refuse the scheme root"),
+            Err(error) => error,
+        };
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
         assert!(error.message().contains("URL is not a valid file path"));
+    }
+
+    /// The three spellings of the file scheme root, as a connection root and
+    /// as an address.
+    const FILE_SCHEME_ROOT_SPELLINGS: [&str; 3] = ["file:", "file:/", "file:///"];
+
+    /// Every spelling of the scheme root loads as one connection root, on
+    /// every platform: on POSIX that root is `/`, on Windows the synthetic
+    /// drive container.
+    #[test]
+    fn file_scheme_root_config_spellings_name_one_root() {
+        let expected = Url::parse("file:///").unwrap();
+        for spelling in FILE_SCHEME_ROOT_SPELLINGS {
+            assert_eq!(
+                root_url_from_config(spelling).unwrap(),
+                expected,
+                "{spelling}"
+            );
+            assert_eq!(Url::parse(spelling).unwrap(), expected, "{spelling}");
+        }
+    }
+
+    /// A Windows layer whose root is the scheme root, contributed either by
+    /// static config or by `add_connection`, with the connection's id when it
+    /// has one.
+    #[cfg(windows)]
+    async fn file_scheme_root_backend(
+        spelling: &str,
+        via_connection: bool,
+    ) -> (LayerHandle, Option<ConnectionId>) {
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(spelling.to_string()));
+        if !via_connection {
+            let backend = FileBackendFactory
+                .create_backend("files", &config, None)
+                .await
+                .unwrap();
+            return (backend, None);
+        }
+        let backend = FileBackendFactory
+            .create_backend("files", &LayerConfig::new(), None)
+            .await
+            .unwrap();
+        let connection = backend
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "files".to_string(),
+                    connection: ConnectionRequest {
+                        backend_kind: FILE_BACKEND_KIND.to_string(),
+                        config,
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: None,
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(connection.current_addresses, vec![file_scheme_root()]);
+        (backend, Some(connection.id))
+    }
+
+    /// A layer whose root is `file:///` answers as the connection-less layer
+    /// does at the scheme root: the drive listing, the synthetic directory,
+    /// and the scheme-root scope, now owned by the connection. Drive paths
+    /// resolve through it, and operations that need a native path at the root
+    /// itself are refused.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn configured_file_scheme_root_serves_drive_listing_for_every_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = Url::from_file_path(tmp.path().join("configured.txt")).unwrap();
+        let drives: Vec<_> = windows_drive_roots()
+            .unwrap()
+            .into_iter()
+            .map(|info| info.address)
+            .collect();
+        let temp_drive = drives
+            .iter()
+            .find(|drive| child.path().starts_with(drive.path()))
+            .unwrap()
+            .clone();
+        for spelling in FILE_SCHEME_ROOT_SPELLINGS {
+            for via_connection in [false, true] {
+                let context = format!("root {spelling}, via_connection {via_connection}");
+                let (backend, connection_id) =
+                    file_scheme_root_backend(spelling, via_connection).await;
+                let published = backend
+                    .list_address_roots(&Extensions::new(), None)
+                    .await
+                    .unwrap()
+                    .0
+                    .roots;
+                assert_eq!(published.len(), 1, "{context}");
+                assert_eq!(published[0].root, file_scheme_root(), "{context}");
+                assert_eq!(published[0].connection_id, connection_id, "{context}");
+                assert!(published[0].capabilities.supports_recursive_list);
+
+                for address in FILE_SCHEME_ROOT_SPELLINGS {
+                    let address = Url::parse(address).unwrap();
+                    let listed: Vec<_> =
+                        list_stream_items(&backend, &address, ListOptions::default(), None)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .map(|info| info.address)
+                            .collect();
+                    assert_eq!(listed, drives, "{context}");
+                    let root_stat = stat(&backend, &address).await;
+                    assert_eq!(root_stat.address, file_scheme_root(), "{context}");
+                    assert_eq!(root_stat.kind, ObjectKind::Directory, "{context}");
+                    assert_eq!(root_stat.size, None, "{context}");
+                    let info = backend
+                        .root_info_for(&address, &Extensions::new(), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(info, published[0], "{context}");
+                }
+
+                for address in [&temp_drive, &child] {
+                    let info = backend
+                        .root_info_for(address, &Extensions::new(), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(info, published[0], "{context}: {address}");
+                }
+                write_file(&backend, &child, b"configured").await;
+                assert_eq!(stat(&backend, &child).await.size, Some(10), "{context}");
+                let read = backend
+                    .read(
+                        Request::new(ReadRequest {
+                            address: child.clone(),
+                            options: ReadOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(read_content(read).await.0, b"configured", "{context}");
+                std::fs::remove_file(tmp.path().join("configured.txt")).unwrap();
+
+                let error = list_stream_items(
+                    &backend,
+                    &file_scheme_root(),
+                    ListOptions {
+                        recursive: true,
+                        ..ListOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.code(), ErrorCode::Unsupported, "{context}");
+
+                assert_file_scheme_root_refuses_native_operations(&backend, &context).await;
+            }
+        }
+    }
+
+    /// `read`, `write`, `delete`, `create_directory` and `watch_directory` at
+    /// the scheme root need a native path it does not name.
+    #[cfg(windows)]
+    async fn assert_file_scheme_root_refuses_native_operations(
+        backend: &LayerHandle,
+        context: &str,
+    ) {
+        for spelling in FILE_SCHEME_ROOT_SPELLINGS {
+            let address = Url::parse(spelling).unwrap();
+            let errors = [
+                (
+                    "read",
+                    backend
+                        .read(
+                            Request::new(ReadRequest {
+                                address: address.clone(),
+                                options: ReadOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .err(),
+                ),
+                (
+                    "write",
+                    backend
+                        .write(
+                            Request::new(WriteRequest {
+                                address: address.clone(),
+                                body: Body::Bytes(b"x".to_vec()),
+                                options: WriteOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .err(),
+                ),
+                (
+                    "delete",
+                    backend
+                        .delete(
+                            Request::new(DeleteRequest {
+                                address: address.clone(),
+                                options: DeleteOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .err(),
+                ),
+                (
+                    "create_directory",
+                    backend
+                        .create_directory(
+                            Request::new(CreateDirectoryRequest {
+                                address: address.clone(),
+                                options: CreateDirectoryOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .err(),
+                ),
+                (
+                    "watch_directory",
+                    backend
+                        .watch_directory(
+                            Request::new(WatchDirectoryRequest {
+                                prefix: address.clone(),
+                                options: WatchDirectoryOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .err(),
+                ),
+            ];
+            for (operation, error) in errors {
+                let error = error.unwrap_or_else(|| {
+                    panic!("{context}: {operation} at {spelling} must be refused")
+                });
+                assert_eq!(
+                    error.code(),
+                    ErrorCode::InvalidArgument,
+                    "{context}: {operation} at {spelling}: {error}"
+                );
+                assert!(
+                    error.message().contains("URL is not a valid file path"),
+                    "{context}: {operation} at {spelling}: {error}"
+                );
+            }
+        }
+    }
+
+    /// The connection-less layer refuses the same operations at the scheme
+    /// root, with the same answer.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unscoped_file_scheme_root_refuses_native_operations() {
+        let backend = FileBackendFactory
+            .create_backend("files", &LayerConfig::new(), None)
+            .await
+            .unwrap();
+        assert_file_scheme_root_refuses_native_operations(&backend, "unscoped").await;
+    }
+
+    /// A narrower root beside a `file:///` root keeps its own scope; the
+    /// scheme root owns what no narrower root claims.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn configured_file_scheme_root_yields_to_a_narrower_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let narrower = Url::from_directory_path(tmp.path()).unwrap();
+        let (backend, scheme_connection) = file_scheme_root_backend("file:///", true).await;
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(narrower.to_string()));
+        let narrower_connection = backend
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "files".to_string(),
+                    connection: ConnectionRequest {
+                        backend_kind: FILE_BACKEND_KIND.to_string(),
+                        config,
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: None,
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let inside = backend
+            .root_info_for(&narrower.join("a.txt").unwrap(), &Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(inside.root, narrower);
+        assert_eq!(inside.connection_id, Some(narrower_connection.id));
+        let parent = Url::from_directory_path(tmp.path().parent().unwrap()).unwrap();
+        let outside = backend
+            .root_info_for(&parent, &Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(outside.root, file_scheme_root());
+        assert_eq!(outside.connection_id, scheme_connection);
+        let root = backend
+            .root_info_for(&file_scheme_root(), &Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(root, outside);
     }
 
     #[cfg(windows)]
@@ -2243,16 +3393,6 @@ mod tests {
             .await
             .unwrap();
         let scheme_root = file_scheme_root();
-        let buffered = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: scheme_root.clone(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .unwrap();
         let streamed: Vec<_> = backend
             .list_stream(
                 Request::new(ListRequest {
@@ -2271,8 +3411,8 @@ mod tests {
                 .into_iter()
                 .map(|item| item.address)
                 .collect::<Vec<_>>(),
-            buffered
-                .items
+            windows_drive_roots()
+                .unwrap()
                 .into_iter()
                 .map(|item| item.address)
                 .collect::<Vec<_>>(),
@@ -2297,33 +3437,6 @@ mod tests {
             .expect_err("cancelled list stream must not yield a drive");
         assert_eq!(error.code(), ErrorCode::Cancelled);
         assert!(cancelled_stream.next().await.is_none());
-
-        for options in [
-            ListOptions {
-                max_results: Some(1),
-                ..ListOptions::default()
-            },
-            ListOptions {
-                page_token: Some("not-a-page-token".to_string()),
-                ..ListOptions::default()
-            },
-        ] {
-            let result = backend
-                .list_stream(
-                    Request::new(ListRequest {
-                        prefix: scheme_root.clone(),
-                        options,
-                    }),
-                    None,
-                )
-                .await;
-            let error = match result {
-                Ok(_) => panic!("list_stream must reject pagination options"),
-                Err(error) => error,
-            };
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
-            assert!(error.message().contains("max_results or page_token"));
-        }
     }
 
     #[cfg(windows)]
@@ -2350,18 +3463,6 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.roots.len(), 1);
         assert_eq!(snapshot.roots[0].capabilities, root_info.capabilities);
-
-        let error = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: scheme_root.clone(),
-                    options: options.clone(),
-                }),
-                None,
-            )
-            .await
-            .expect_err("the synthetic drive root must reject recursive buffered lists");
-        assert_eq!(error.code(), ErrorCode::Unsupported);
 
         let result = backend
             .list_stream(
@@ -2403,17 +3504,9 @@ mod tests {
             recursive: true,
             ..ListOptions::default()
         };
-        let buffered = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: root.clone(),
-                    options: options.clone(),
-                }),
-                None,
-            )
+        let buffered = list_stream_items(&backend, &root, options.clone(), None)
             .await
-            .unwrap()
-            .items;
+            .unwrap();
         let streamed = list_stream_items(&backend, &root, options, None)
             .await
             .unwrap();
@@ -2482,24 +3575,14 @@ mod tests {
                 recursive,
                 ..ListOptions::default()
             };
-            let buffered = backend
-                .list(
-                    Request::new(ListRequest {
-                        prefix: root.clone(),
-                        options: options.clone(),
-                    }),
-                    None,
-                )
+            let buffered = list_stream_items(&backend, &root, options.clone(), None)
                 .await
                 .unwrap();
             let streamed = list_stream_items(&backend, &root, options, None)
                 .await
                 .unwrap();
-            let buffered_addresses: std::collections::BTreeSet<_> = buffered
-                .items
-                .iter()
-                .map(|item| item.address.as_str())
-                .collect();
+            let buffered_addresses: std::collections::BTreeSet<_> =
+                buffered.iter().map(|item| item.address.as_str()).collect();
             let streamed_addresses: std::collections::BTreeSet<_> =
                 streamed.iter().map(|item| item.address.as_str()).collect();
             assert_eq!(
@@ -2599,16 +3682,16 @@ mod tests {
         let root = Url::from_directory_path(tmp.path()).unwrap();
         std::os::unix::fs::symlink(tmp.path().join("missing"), tmp.path().join("broken")).unwrap();
         let backend = backend_over_tempdir(&tmp).await;
-        let buffered_error = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: root.clone(),
-                    options: ListOptions::default(),
+        let expected_error = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: root.join("broken").unwrap(),
+                    options: StatOptions::default(),
                 }),
                 None,
             )
             .await
-            .expect_err("buffered list must reject the broken entry");
+            .expect_err("stat must reject the broken entry");
         let mut stream = backend
             .list_stream(
                 Request::new(ListRequest {
@@ -2625,7 +3708,7 @@ mod tests {
             .expect("stream must surface the stat failure")
             .expect_err("broken entry must not produce ObjectInfo");
 
-        assert_eq!(streamed_error.code(), buffered_error.code());
+        assert_eq!(streamed_error.code(), expected_error.code());
         assert!(
             stream.next().await.is_none(),
             "an entry error must terminate the stream"
@@ -2746,16 +3829,14 @@ mod tests {
             .await
             .unwrap();
 
-        let err = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: root.join("plain.txt/child").unwrap(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .unwrap_err();
+        let err = list_stream_items(
+            &backend,
+            &root.join("plain.txt/child").unwrap(),
+            ListOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound, "{err}");
     }
 
@@ -3031,6 +4112,937 @@ mod tests {
         assert!(err.message().contains("confine_to_root"));
     }
 
+    // Both construction paths must publish the same per-root matching rule.
+    // Keeping the config intact also exercises type rejection at each boundary.
+    async fn case_matching_backend(
+        config: &LayerConfig,
+        via_connection: bool,
+    ) -> Result<LayerHandle> {
+        if !via_connection {
+            return FileBackendFactory
+                .create_backend("files", config, None)
+                .await;
+        }
+        let backend = FileBackendFactory
+            .create_backend("files", &LayerConfig::new(), None)
+            .await?;
+        backend
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "files".into(),
+                    connection: ConnectionRequest {
+                        backend_kind: FILE_BACKEND_KIND.into(),
+                        config: config.clone(),
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: None,
+                    },
+                }),
+                None,
+            )
+            .await?;
+        Ok(backend)
+    }
+
+    #[tokio::test]
+    async fn file_backend_file_prefix_preserves_native_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let prefix = root.join("Single.txt").unwrap();
+        std::fs::write(prefix.to_file_path().unwrap(), b"single file").unwrap();
+        for via_connection in [false, true] {
+            for case_insensitive in [None, Some(false), Some(true)] {
+                for confine_to_root in [false, true] {
+                    let mut config = LayerConfig::new();
+                    config.insert("root".into(), ConfigValue::String(root.to_string()));
+                    config.insert("prefix".into(), ConfigValue::String(prefix.to_string()));
+                    config.insert("confine_to_root".into(), ConfigValue::Bool(confine_to_root));
+                    if let Some(fold) = case_insensitive {
+                        config.insert("case_insensitive".into(), ConfigValue::Bool(fold));
+                    }
+                    let backend = case_matching_backend(&config, via_connection)
+                        .await
+                        .unwrap();
+                    let mut addresses = vec![prefix.clone()];
+                    if case_insensitive.unwrap_or(cfg!(windows)) {
+                        addresses.push(root.join("single.txt").unwrap());
+                    }
+                    for address in addresses {
+                        let stat = backend
+                            .stat(
+                                Request::new(StatRequest {
+                                    address: address.clone(),
+                                    options: StatOptions::default(),
+                                }),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(stat.address, address);
+                        assert_eq!(stat.size, Some(11));
+                        let read = backend
+                            .read(
+                                Request::new(ReadRequest {
+                                    address: address.clone(),
+                                    options: ReadOptions::default(),
+                                }),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        let (bytes, info) = read_content(read).await;
+                        assert_eq!(bytes, b"single file");
+                        assert_eq!(info.address, address);
+                    }
+                }
+            }
+        }
+    }
+
+    // Distinct siblings on a case-sensitive filesystem prove that a folded
+    // request accesses the configured root rather than the requested sibling.
+    fn case_variant_file_fixture() -> (tempfile::TempDir, Url, Url, LayerConfig) {
+        let tmp = tempfile::tempdir().unwrap();
+        let upper = tmp.path().join("Data");
+        let lower = tmp.path().join("data");
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(lower.join("x.txt"), b"sibling").unwrap();
+        std::fs::write(upper.join("x.txt"), b"configured").unwrap();
+        let root = Url::from_directory_path(upper).unwrap();
+        let prefix = Url::from_directory_path(lower).unwrap();
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(root.to_string()));
+        (tmp, root, prefix, config)
+    }
+
+    #[test]
+    fn file_backend_case_insensitive_from_config_values() {
+        let mut config = LayerConfig::new();
+        assert_eq!(
+            case_insensitive_from_config(&config).unwrap(),
+            cfg!(windows)
+        );
+        for value in [true, false] {
+            config.insert("case_insensitive".into(), ConfigValue::Bool(value));
+            assert_eq!(case_insensitive_from_config(&config).unwrap(), value);
+        }
+        config.insert("case_insensitive".into(), ConfigValue::String("yes".into()));
+        let err = case_insensitive_from_config(&config).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("case_insensitive"));
+    }
+
+    #[tokio::test]
+    async fn file_backend_case_insensitive_defaults_to_platform() {
+        let (_tmp, root, prefix, config) = case_variant_file_fixture();
+        for via_connection in [false, true] {
+            let backend = case_matching_backend(&config, via_connection)
+                .await
+                .unwrap();
+            let published = backend
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap()
+                .0
+                .roots;
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].root, root);
+            assert_eq!(published[0].case_insensitive, cfg!(windows));
+            let info = backend
+                .root_info_for(&root.join("x.txt").unwrap(), &Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(info, published[0]);
+            let request = prefix.join("x.txt").unwrap();
+            let result = backend
+                .root_info_for(&request, &Extensions::new(), None)
+                .await;
+            if cfg!(windows) {
+                assert_eq!(result.unwrap(), published[0]);
+            } else {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::NoRoute);
+                let err = backend
+                    .stat(
+                        Request::new(StatRequest {
+                            address: request,
+                            options: StatOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidArgument);
+                assert!(err.message().contains("outside the configured roots"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_root_bypasses_byte_cache_from_the_first_access() {
+        use ovstorage_layer::WrapperFactory;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Observer(AtomicUsize);
+        impl ovstorage_cache::Observer for Observer {
+            fn on_lookup(&self, _: ovstorage_cache::LookupOutcome) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct CountStats {
+            inner: LayerHandle,
+            stats: AtomicUsize,
+        }
+        #[async_trait]
+        impl Layer for CountStats {
+            fn name(&self) -> &str {
+                "count-file-stats"
+            }
+            fn descriptor(&self) -> LayerKindDescriptor {
+                self.inner.descriptor()
+            }
+            fn inner_layer(&self) -> Option<&LayerHandle> {
+                Some(&self.inner)
+            }
+            async fn stat(
+                &self,
+                request: Request<StatRequest>,
+                cancel: Option<CancellationToken>,
+            ) -> Result<ObjectInfo> {
+                self.stats.fetch_add(1, Ordering::SeqCst);
+                self.inner.stat(request, cancel).await
+            }
+        }
+        let (tmp, root, _, config) = case_variant_file_fixture();
+        for config in [config, LayerConfig::new()] {
+            let backend = FileBackendFactory
+                .create_backend("files", &config, None)
+                .await
+                .unwrap();
+            let counted = Arc::new(CountStats {
+                inner: backend,
+                stats: AtomicUsize::new(0),
+            });
+            let observer = Arc::new(Observer::default());
+            let cache = Arc::new(
+                ovstorage_cache::Cache::open_with_options(
+                    ovstorage_cache::CacheConfig {
+                        cache_root: tmp.path().join("cache"),
+                    },
+                    ovstorage_cache::CacheOptions {
+                        observer: Some(observer.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let wrapper =
+                ovstorage_plugin_cache::ByteCacheWrapperFactory::with_cache(cache.clone())
+                    .create_wrapper("bytes", &LayerConfig::new(), counted.clone(), None)
+                    .await
+                    .unwrap();
+            let index_before = cache.index_acquisitions();
+            for _ in 0..2 {
+                let request = Request::new(ReadRequest {
+                    address: root.join("x.txt").unwrap(),
+                    options: ReadOptions::default(),
+                });
+                let ReadResult::LocalDelegate(read) =
+                    wrapper.read(request.clone(), None).await.unwrap()
+                else {
+                    panic!("file delegate")
+                };
+                let local = wrapper.materialize(request, None).await.unwrap();
+                assert_eq!(local.path, read.path);
+                assert_eq!(local.path, tmp.path().join("Data/x.txt"));
+                assert!(read.guard.is_none() && local.guard.is_none());
+            }
+            assert_eq!(counted.stats.load(Ordering::SeqCst), 0);
+            assert_eq!(observer.0.load(Ordering::SeqCst), 0);
+            assert_eq!(cache.index_acquisitions() - index_before, 0);
+            assert_eq!(cache.status().unwrap().entries, 0);
+            // Control: index probes (`has_any_with_prefix`, `entry`) bypass
+            // `Observer::on_lookup` while incrementing `index_acquisitions`.
+            let probe_before = cache.index_acquisitions();
+            assert!(!cache.has_any_with_prefix("file:").unwrap());
+            assert!(cache.entry("file:///x").unwrap().is_none());
+            assert_eq!(cache.index_acquisitions() - probe_before, 2);
+            assert_eq!(observer.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unscoped_file_stat_does_not_outlive_first_connection_scope() {
+        use ovstorage_cache::{MetadataCache, MetadataCacheConfig};
+        use ovstorage_plugin_cache::MetadataCacheWrapperFactory;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside");
+        let inside_dir = tmp.path().join("inside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&inside_dir).unwrap();
+        let outside_file = outside_dir.join("a");
+        let inside_file = inside_dir.join("b");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        std::fs::write(&inside_file, b"inside").unwrap();
+        let outside_url = Url::from_file_path(&outside_file).unwrap();
+        let inside_url = Url::from_file_path(&inside_file).unwrap();
+        let alias_to = Url::from_directory_path(tmp.path()).unwrap();
+        let aliased_outside_url = Url::parse("omni://mount/outside/a").unwrap();
+        let aliased_inside_url = Url::parse("omni://mount/inside/b").unwrap();
+
+        for via_alias in [false, true] {
+            for configured_case in [None, Some(false), Some(true)] {
+                let cache = Arc::new(MetadataCache::new(&MetadataCacheConfig::default()));
+                let mut file_spec = LayerSpec::backend("files", "file");
+                if let Some(fold) = configured_case {
+                    file_spec
+                        .config
+                        .insert("case_insensitive".into(), ConfigValue::Bool(fold));
+                }
+                let stack = if via_alias {
+                    let stack = Stack::builder("cache")
+                        .backend_factory(Arc::new(FileBackendFactory))
+                        .wrapper_factory(Arc::new(MetadataCacheWrapperFactory::with_cache(
+                            cache.clone(),
+                        )))
+                        .wrapper_factory(Arc::new(
+                            ovstorage_plugin_core::AliasWrapperFactory::default(),
+                        ))
+                        .layer(LayerSpec::wrapper(
+                            "cache",
+                            crate::layers::METADATA_CACHE_KIND,
+                            "alias",
+                        ))
+                        .layer(LayerSpec::wrapper(
+                            "alias",
+                            crate::layers::ALIAS_KIND,
+                            "files",
+                        ))
+                        .layer(file_spec)
+                        .build()
+                        .await
+                        .unwrap();
+                    let mut alias_config = LayerConfig::new();
+                    alias_config.insert(
+                        "from".into(),
+                        ConfigValue::String("omni://mount/".to_string()),
+                    );
+                    alias_config.insert(
+                        "to".into(),
+                        ConfigValue::String(alias_to.as_str().to_string()),
+                    );
+                    stack
+                        .add_connection(
+                            Request::new(LayerConnectionRequest {
+                                target: "alias".into(),
+                                connection: ConnectionRequest {
+                                    backend_kind: crate::layers::ALIAS_KIND.into(),
+                                    config: alias_config,
+                                    credentials: SecretBundle::default(),
+                                    persist: false,
+                                    display_name: None,
+                                },
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    stack
+                } else {
+                    Stack::builder("cache")
+                        .backend_factory(Arc::new(FileBackendFactory))
+                        .wrapper_factory(Arc::new(MetadataCacheWrapperFactory::with_cache(
+                            cache.clone(),
+                        )))
+                        .layer(LayerSpec::wrapper(
+                            "cache",
+                            crate::layers::METADATA_CACHE_KIND,
+                            "files",
+                        ))
+                        .layer(file_spec)
+                        .build()
+                        .await
+                        .unwrap()
+                };
+
+                let (probe_outside, probe_inside) = if via_alias {
+                    (&aliased_outside_url, &aliased_inside_url)
+                } else {
+                    (&outside_url, &inside_url)
+                };
+
+                let before = stack
+                    .stat(
+                        Request::new(StatRequest {
+                            address: probe_outside.clone(),
+                            options: StatOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(before.size, Some(7));
+                if !via_alias && (cfg!(windows) || configured_case.is_some()) {
+                    assert_eq!(cache.len(), 1);
+                } else {
+                    assert_eq!(cache.len(), 0);
+                }
+
+                let mut conn_config = LayerConfig::new();
+                conn_config.insert(
+                    "root".into(),
+                    ConfigValue::String(inside_dir.to_string_lossy().into_owned()),
+                );
+                stack
+                    .add_connection(
+                        Request::new(LayerConnectionRequest {
+                            target: "files".into(),
+                            connection: ConnectionRequest {
+                                backend_kind: FILE_BACKEND_KIND.into(),
+                                config: conn_config,
+                                credentials: SecretBundle::default(),
+                                persist: false,
+                                display_name: None,
+                            },
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+
+                let err = stack
+                    .stat(
+                        Request::new(StatRequest {
+                            address: probe_outside.clone(),
+                            options: StatOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidArgument);
+
+                let inside = stack
+                    .stat(
+                        Request::new(StatRequest {
+                            address: probe_inside.clone(),
+                            options: StatOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(inside.size, Some(6));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aliased_unscoped_metadata_does_not_survive_retargeting_the_same_prefix() {
+        use futures::TryStreamExt as _;
+        use ovstorage_cache::{MetadataCache, MetadataCacheConfig};
+        use ovstorage_plugin_cache::MetadataCacheWrapperFactory;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("changed"), b"old").unwrap();
+        std::fs::write(first.join("removed"), b"only old").unwrap();
+        std::fs::write(second.join("changed"), b"new bytes").unwrap();
+        std::fs::write(second.join("added"), b"new").unwrap();
+        let prefix = Url::parse("omni://retarget/").unwrap();
+        for folded in [false, true] {
+            for from_listing in [false, true] {
+                let cache = Arc::new(MetadataCache::new(&MetadataCacheConfig::default()));
+                let mut files = LayerSpec::backend("files", "file");
+                files
+                    .config
+                    .insert("case_insensitive".into(), ConfigValue::Bool(folded));
+                let mut caching =
+                    LayerSpec::wrapper("cache", crate::layers::METADATA_CACHE_KIND, "alias");
+                caching
+                    .config
+                    .insert("watch_invalidation".into(), ConfigValue::Bool(false));
+                let stack = Stack::builder("cache")
+                    .backend_factory(Arc::new(FileBackendFactory))
+                    .wrapper_factory(Arc::new(MetadataCacheWrapperFactory::with_cache(
+                        cache.clone(),
+                    )))
+                    .wrapper_factory(Arc::new(
+                        ovstorage_plugin_core::AliasWrapperFactory::default(),
+                    ))
+                    .layer(caching)
+                    .layer(LayerSpec::wrapper(
+                        "alias",
+                        crate::layers::ALIAS_KIND,
+                        "files",
+                    ))
+                    .layer(files)
+                    .build()
+                    .await
+                    .unwrap();
+                let connection = |target: &std::path::Path| {
+                    Request::new(LayerConnectionRequest {
+                        target: "alias".into(),
+                        connection: ConnectionRequest {
+                            backend_kind: crate::layers::ALIAS_KIND.into(),
+                            config: LayerConfig::from([
+                                ("from".into(), ConfigValue::String(prefix.to_string())),
+                                (
+                                    "to".into(),
+                                    ConfigValue::String(
+                                        Url::from_directory_path(target).unwrap().to_string(),
+                                    ),
+                                ),
+                            ]),
+                            credentials: SecretBundle::default(),
+                            persist: false,
+                            display_name: None,
+                        },
+                    })
+                };
+                let old = stack
+                    .add_connection(connection(&first), None)
+                    .await
+                    .unwrap();
+                let stat = |name: &str| {
+                    Request::new(StatRequest {
+                        address: prefix.join(name).unwrap(),
+                        options: StatOptions::default(),
+                    })
+                };
+                if from_listing {
+                    let listed = stack
+                        .list_stream(
+                            Request::new(ListRequest {
+                                prefix: prefix.clone(),
+                                options: ListOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .unwrap();
+                    assert_eq!(listed.len(), 2);
+                } else {
+                    assert_eq!(
+                        stack.stat(stat("changed"), None).await.unwrap().size,
+                        Some(3)
+                    );
+                    stack.stat(stat("removed"), None).await.unwrap();
+                }
+                assert_eq!(
+                    cache.len(),
+                    0,
+                    "aliased unscoped stats and listings are not retained"
+                );
+                stack
+                    .remove_connection(
+                        Request::new(ConnectionKey {
+                            target: "alias".into(),
+                            id: old.id,
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                stack
+                    .add_connection(connection(&second), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    stack.stat(stat("changed"), None).await.unwrap().size,
+                    Some(9)
+                );
+                assert_eq!(
+                    stack.stat(stat("removed"), None).await.unwrap_err().code(),
+                    ErrorCode::NotFound
+                );
+                assert_eq!(stack.stat(stat("added"), None).await.unwrap().size, Some(3));
+                assert_eq!(cache.len(), 0);
+            }
+        }
+    }
+
+    // Scoped roots and runtime connections share the in-place property.
+    #[tokio::test]
+    async fn file_backend_roots_read_in_place() {
+        let (_tmp, root, _prefix, config) = case_variant_file_fixture();
+        for via_connection in [false, true] {
+            let backend = case_matching_backend(&config, via_connection)
+                .await
+                .unwrap();
+            let published = backend
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap()
+                .0
+                .roots;
+            assert_eq!(published.len(), 1);
+            assert!(
+                published[0].reads_in_place,
+                "via_connection={via_connection}: a whole-object read of a file root \
+                 hands back the stored file itself, so the root must say so"
+            );
+            let info = backend
+                .root_info_for(&root.join("x.txt").unwrap(), &Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(info, published[0]);
+            assert!(info.reads_in_place);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_backend_scheme_root_reads_in_place() {
+        let backend = FileBackendFactory
+            .create_backend("files", &LayerConfig::new(), None)
+            .await
+            .unwrap();
+        let scheme_root = file_scheme_root();
+        let roots = backend
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap()
+            .0
+            .roots;
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].root, scheme_root);
+        assert!(roots[0].reads_in_place);
+        let temp = tempfile::tempdir().unwrap();
+        let address = Url::from_file_path(temp.path().join("object")).unwrap();
+        let drive_info = backend
+            .root_info_for(&address, &Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(drive_info.root, scheme_root);
+        assert!(drive_info.reads_in_place);
+    }
+
+    async fn assert_case_insensitive_overrides(via_connection: bool) {
+        let (_tmp, root, prefix, mut config) = case_variant_file_fixture();
+        let request = prefix.join("x.txt").unwrap();
+        for fold in [true, false] {
+            config.insert("case_insensitive".into(), ConfigValue::Bool(fold));
+            let backend = case_matching_backend(&config, via_connection)
+                .await
+                .unwrap();
+            let published = backend
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap()
+                .0
+                .roots;
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].root, root);
+            assert_eq!(published[0].case_insensitive, fold);
+            assert_eq!(
+                backend
+                    .root_info_for(&root, &Extensions::new(), None)
+                    .await
+                    .unwrap(),
+                published[0]
+            );
+            let routes =
+                ovstorage_plugin::routing::RouteTable::build(vec![(published[0].clone(), ())]);
+            let info = backend
+                .root_info_for(&request, &Extensions::new(), None)
+                .await;
+            let stat = backend
+                .stat(
+                    Request::new(StatRequest {
+                        address: request.clone(),
+                        options: StatOptions::default(),
+                    }),
+                    None,
+                )
+                .await;
+            if !fold {
+                assert_eq!(info.unwrap_err().code(), ErrorCode::NoRoute);
+                assert_eq!(stat.unwrap_err().code(), ErrorCode::InvalidArgument);
+                assert!(routes.lookup(&request).is_none());
+                continue;
+            }
+            assert_eq!(info.unwrap(), published[0]);
+            let (routed_root, ()) = routes.lookup(&request).unwrap();
+            assert_eq!(routed_root, &published[0]);
+            assert_eq!(
+                ovstorage_plugin::address::root_relative_suffix(&request, routed_root),
+                Some("x.txt")
+            );
+            let stat = stat.unwrap();
+            assert_eq!(stat.address, request);
+            assert_eq!(stat.size, Some(10));
+            let read = backend
+                .read(
+                    Request::new(ReadRequest {
+                        address: request.clone(),
+                        options: ReadOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let (bytes, info) = read_content(read).await;
+            assert_eq!(bytes, b"configured");
+            assert_eq!(info.address, request);
+            let entries = list_stream_items(&backend, &prefix, ListOptions::default(), None)
+                .await
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].address, request);
+            assert_eq!(entries[0].size, Some(10));
+
+            let root_path = root.to_file_path().unwrap();
+            let sibling_path = prefix.to_file_path().unwrap();
+            let distinct = std::fs::canonicalize(&root_path).unwrap()
+                != std::fs::canonicalize(&sibling_path).unwrap();
+            let written = backend
+                .write(
+                    Request::new(WriteRequest {
+                        address: request.clone(),
+                        body: Body::Bytes(b"updated".to_vec()),
+                        options: WriteOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(written.info.address, request);
+            assert_eq!(std::fs::read(root_path.join("x.txt")).unwrap(), b"updated");
+            if distinct {
+                assert_eq!(
+                    std::fs::read(sibling_path.join("x.txt")).unwrap(),
+                    b"sibling"
+                );
+            }
+            let created = prefix.join("created.txt").unwrap();
+            let written = backend
+                .write(
+                    Request::new(WriteRequest {
+                        address: created.clone(),
+                        body: Body::Bytes(b"new".to_vec()),
+                        options: WriteOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(written.info.address, created);
+            assert_eq!(
+                std::fs::read(root_path.join("created.txt")).unwrap(),
+                b"new"
+            );
+            if distinct {
+                assert!(!sibling_path.join("created.txt").exists());
+            }
+            backend
+                .delete(
+                    Request::new(DeleteRequest {
+                        address: request.clone(),
+                        options: DeleteOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!root_path.join("x.txt").exists());
+            if distinct {
+                assert_eq!(
+                    std::fs::read(sibling_path.join("x.txt")).unwrap(),
+                    b"sibling"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_backend_case_insensitive_static_overrides_preserve_spelling() {
+        assert_case_insensitive_overrides(false).await;
+    }
+
+    #[tokio::test]
+    async fn file_backend_case_insensitive_add_connection_overrides_preserve_spelling() {
+        assert_case_insensitive_overrides(true).await;
+    }
+
+    #[tokio::test]
+    async fn file_backend_case_insensitive_rejects_non_bool() {
+        let (_tmp, _root, _prefix, mut config) = case_variant_file_fixture();
+        config.insert("case_insensitive".into(), ConfigValue::String("yes".into()));
+        for via_connection in [false, true] {
+            let err = match case_matching_backend(&config, via_connection).await {
+                Ok(_) => panic!("wrong-typed case_insensitive must be rejected"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert!(err.message().contains("case_insensitive"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_backend_case_insensitive_confine_to_root_stays_exact() {
+        let (_tmp, root, prefix, mut config) = case_variant_file_fixture();
+        // A case-insensitive mount has only one directory here; the escape
+        // exists only when the two spellings resolve to distinct directories.
+        if std::fs::canonicalize(root.to_file_path().unwrap()).unwrap()
+            == std::fs::canonicalize(prefix.to_file_path().unwrap()).unwrap()
+        {
+            return;
+        }
+        config.insert("case_insensitive".into(), ConfigValue::Bool(true));
+        config.insert("confine_to_root".into(), ConfigValue::Bool(true));
+        std::os::unix::fs::symlink(
+            prefix.to_file_path().unwrap(),
+            root.to_file_path().unwrap().join("escape"),
+        )
+        .unwrap();
+        let request = prefix.join("x.txt").unwrap();
+        for via_connection in [false, true] {
+            let backend = case_matching_backend(&config, via_connection)
+                .await
+                .unwrap();
+            let info = backend
+                .root_info_for(&request, &Extensions::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(info.root, root);
+            let info = backend
+                .stat(
+                    Request::new(StatRequest {
+                        address: request.clone(),
+                        options: StatOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(info.address, request);
+            assert_eq!(info.size, Some(10));
+            let escaped = prefix.join("escape/x.txt").unwrap();
+            assert_eq!(
+                backend
+                    .root_info_for(&escaped, &Extensions::new(), None)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::PermissionDenied,
+            );
+            let err = backend
+                .stat(
+                    Request::new(StatRequest {
+                        address: escaped,
+                        options: StatOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::PermissionDenied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_backend_case_insensitive_projection_honors_exact_enclosing_jail() {
+        let (tmp, root, prefix, mut config) = case_variant_file_fixture();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"private").unwrap();
+        std::os::unix::fs::symlink(&outside, root.to_file_path().unwrap().join("escape")).unwrap();
+        config.insert("case_insensitive".into(), ConfigValue::Bool(true));
+        let backend = FileBackendFactory
+            .create_backend("files", &config, None)
+            .await
+            .unwrap();
+        config.insert("case_insensitive".into(), ConfigValue::Bool(false));
+        config.insert("confine_to_root".into(), ConfigValue::Bool(true));
+        backend
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "files".into(),
+                    connection: ConnectionRequest {
+                        backend_kind: "file".into(),
+                        display_name: None,
+                        config,
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let err = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: prefix.join("escape/secret").unwrap(),
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn file_backend_case_insensitive_watch_uses_configured_root_and_request_spelling() {
+        for via_connection in [false, true] {
+            let (_tmp, root, prefix, mut config) = case_variant_file_fixture();
+            config.insert("case_insensitive".into(), ConfigValue::Bool(true));
+            let backend = case_matching_backend(&config, via_connection)
+                .await
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let stream = start_watch(&backend, &prefix, true, Some(cancel.clone())).await;
+            let (event, stream) = next_change(stream).await;
+            assert_eq!(event, ChangeEvent::Opened);
+            let root_path = root.to_file_path().unwrap();
+            let sibling_path = prefix.to_file_path().unwrap();
+            if std::fs::canonicalize(&root_path).unwrap()
+                != std::fs::canonicalize(&sibling_path).unwrap()
+            {
+                std::fs::write(sibling_path.join("outside.txt"), b"outside").unwrap();
+            }
+            std::fs::create_dir(root_path.join("nested")).unwrap();
+            std::fs::write(root_path.join("nested/created.txt"), b"new").unwrap();
+            let (event, _stream) = next_change(stream).await;
+            cancel.cancel();
+            assert_eq!(change_kind(&event), ChangeKind::Created);
+            let created = prefix.join("nested/created.txt").unwrap();
+            assert_eq!(change_address(&event), &created);
+            let entries = list_stream_items(
+                &backend,
+                &prefix,
+                ListOptions {
+                    recursive: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.address == created && entry.size == Some(3))
+            );
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.address.path().ends_with("/outside.txt"))
+            );
+        }
+    }
+
     // Recursive `list` must honor `confine_to_root` during
     // TRAVERSAL, not just for the addressed prefix — otherwise a walk through an
     // escaping directory symlink (`root/escape -> /outside`) enumerates the
@@ -3061,21 +5073,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            let page = backend
-                .list(
-                    Request::new(ListRequest {
-                        prefix: root.clone(),
-                        options: ListOptions {
-                            recursive: true,
-                            ..ListOptions::default()
-                        },
-                    }),
-                    None,
-                )
-                .await
-                .unwrap();
+            let page = list_stream_items(
+                &backend,
+                &root,
+                ListOptions {
+                    recursive: true,
+                    ..ListOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
             let leaked = page
-                .items
                 .iter()
                 .any(|info| info.address.as_str().contains("secret.txt"));
             if confine {
@@ -3102,9 +5111,15 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert!(err.message().contains("authority"));
 
-        // Empty and localhost authorities remain valid.
-        assert!(file_path(&Url::parse("file:///tmp/ok.txt").unwrap()).is_ok());
-        assert!(file_path(&Url::parse("file://localhost/tmp/ok.txt").unwrap()).is_ok());
+        // Empty and localhost authorities remain valid. A local path needs a
+        // drive on Windows, where a driveless one names no native path.
+        let local = if cfg!(windows) {
+            "/C:/tmp/ok.txt"
+        } else {
+            "/tmp/ok.txt"
+        };
+        assert!(file_path(&Url::parse(&format!("file://{local}")).unwrap()).is_ok());
+        assert!(file_path(&Url::parse(&format!("file://localhost{local}")).unwrap()).is_ok());
     }
 
     // N12 regression: copying from a special filesystem object (here a unix
@@ -3112,16 +5127,350 @@ mod tests {
     // branch) is rejected before `tokio::fs::copy` would open and block on it.
     // Bounded by a timeout so a regression that reintroduces the blocking open
     // fails loudly instead of hanging the suite.
-    /// Write-side etag preconditions refuse before committing anything, so
-    /// they report `PreconditionFailed` rather than `ObjectModified`. Pins all
-    /// four mutating slots at once: five sites were retagged and no existing
-    /// test noticed, which is what makes this worth having.
+    /// Read-side etag preconditions refuse before returning content and report
+    /// `PreconditionFailed` with the observed identity for whole and ranged reads.
     #[tokio::test]
-    async fn write_side_precondition_mismatches_report_precondition_failed() {
+    async fn read_side_precondition_mismatch_reports_precondition_failed() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Url::from_directory_path(tmp.path()).unwrap();
         let backend = backend_over_tempdir(&tmp).await;
         let address = root.join("object").unwrap();
+        write_file(&backend, &address, b"original").await;
+        let info = backend
+            .stat(
+                Request::new(StatRequest {
+                    address: address.clone(),
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let etag = info.etag.expect("file has an etag");
+
+        for range in [
+            None,
+            Some(ByteRange {
+                start: 1,
+                end_inclusive: Some(3),
+            }),
+        ] {
+            let error = backend
+                .read(
+                    Request::new(ReadRequest {
+                        address: address.clone(),
+                        options: ReadOptions {
+                            if_match: Some(format!("stale-{etag}")),
+                            range: range.clone(),
+                            ..ReadOptions::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::PreconditionFailed);
+            assert_eq!(
+                error.context(),
+                Some(&ErrorContext::Identity {
+                    new_etag: Some(etag.clone()),
+                })
+            );
+
+            let read = backend
+                .read(
+                    Request::new(ReadRequest {
+                        address: address.clone(),
+                        options: ReadOptions {
+                            if_match: Some(etag.clone()),
+                            range: range.clone(),
+                            ..ReadOptions::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let (bytes, info) = read_content(read).await;
+            let expected: &[u8] = if range.is_some() { b"rig" } else { b"original" };
+            assert_eq!(bytes, expected);
+            assert_eq!(info.etag.as_ref(), Some(&etag));
+        }
+    }
+
+    /// `materialize` hands out the file itself, so it checks `if_match` as
+    /// `read` does: a file changed since the caller's etag is
+    /// `PreconditionFailed` with the current etag, never the changed file.
+    #[tokio::test]
+    async fn materialize_checks_if_match_like_read() {
+        async fn current_etag(backend: &LayerHandle, address: &Url) -> String {
+            backend
+                .stat(
+                    Request::new(StatRequest {
+                        address: address.clone(),
+                        options: StatOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap()
+                .etag
+                .expect("file has an etag")
+        }
+        async fn materialize(
+            backend: &LayerHandle,
+            address: &Url,
+            if_match: Option<String>,
+        ) -> Result<LocalDelegate> {
+            backend
+                .materialize(
+                    Request::new(ReadRequest {
+                        address: address.clone(),
+                        options: ReadOptions {
+                            if_match,
+                            ..ReadOptions::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let address = root.join("object").unwrap();
+        write_file(&backend, &address, b"original").await;
+        let etag = current_etag(&backend, &address).await;
+        let delegate = materialize(&backend, &address, Some(etag.clone()))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&delegate.path).unwrap(), b"original");
+        assert_eq!(delegate.info.etag.as_ref(), Some(&etag));
+
+        write_file(&backend, &address, b"changed behind the back").await;
+        let changed = current_etag(&backend, &address).await;
+        assert_ne!(changed, etag);
+        let error = materialize(&backend, &address, Some(etag.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PreconditionFailed, "{error}");
+        assert_eq!(
+            error.context(),
+            Some(&ErrorContext::Identity {
+                new_etag: Some(changed.clone()),
+            })
+        );
+        // Without a precondition, or with the current etag, it materializes.
+        assert!(materialize(&backend, &address, None).await.is_ok());
+        assert!(materialize(&backend, &address, Some(changed)).await.is_ok());
+    }
+
+    /// The delegate is the whole file, so `materialize` refuses a byte range
+    /// with `InvalidArgument` before it resolves the address or stats the
+    /// file: a missing file, an address outside the root and a stale
+    /// `if_match` all report the range. Without a range it hands out the file.
+    #[tokio::test]
+    async fn materialize_refuses_a_byte_range() {
+        async fn materialize(
+            backend: &LayerHandle,
+            address: &Url,
+            options: ReadOptions,
+        ) -> Result<LocalDelegate> {
+            backend
+                .materialize(
+                    Request::new(ReadRequest {
+                        address: address.clone(),
+                        options,
+                    }),
+                    None,
+                )
+                .await
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let address = root.join("object").unwrap();
+        write_file(&backend, &address, b"original").await;
+        let missing = root.join("missing").unwrap();
+        let unrouted = Url::from_file_path(outside.path().join("object")).unwrap();
+
+        let window = ByteRange {
+            start: 1,
+            end_inclusive: Some(3),
+        };
+        let open_ended = ByteRange {
+            start: 0,
+            end_inclusive: None,
+        };
+        for (target, range, if_match) in [
+            (&address, window.clone(), None),
+            (&address, open_ended, None),
+            (&address, window.clone(), Some("stale".to_string())),
+            (&missing, window.clone(), None),
+            (&unrouted, window, None),
+        ] {
+            let error = materialize(
+                &backend,
+                target,
+                ReadOptions {
+                    if_match,
+                    range: Some(range),
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.code(),
+                ErrorCode::InvalidArgument,
+                "{target}: {error}"
+            );
+            assert_eq!(
+                error.message(),
+                "materialize does not accept a byte range",
+                "{target}"
+            );
+        }
+
+        // The refusals above are the range's: unranged, each address answers
+        // for itself.
+        let delegate = materialize(&backend, &address, ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&delegate.path).unwrap(), b"original");
+        let error = materialize(&backend, &missing, ReadOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound, "{error}");
+        let error = materialize(&backend, &unrouted, ReadOptions::default())
+            .await
+            .unwrap_err();
+        assert!(!error.message().contains("byte range"), "{error}");
+    }
+
+    /// `get_latest_version` answers with the live file, the only version a
+    /// filesystem has, so it checks `if_match` as `read` does: a file changed
+    /// since the caller's etag is `PreconditionFailed` with the current etag.
+    /// An empty `if_match` is a precondition no etag satisfies, and a missing
+    /// file is `NotFound` whatever `if_match` says.
+    #[tokio::test]
+    async fn get_latest_version_checks_if_match_like_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let address = root.join("object").unwrap();
+        write_file(&backend, &address, b"original").await;
+        let etag = stat(&backend, &address).await.etag.expect("an etag");
+        let info = latest_version(&backend, &address, Some(etag.clone()))
+            .await
+            .unwrap();
+        assert_eq!(info.etag.as_ref(), Some(&etag));
+        assert_eq!(info.size, Some(8));
+
+        write_file(&backend, &address, b"changed behind the back").await;
+        let changed = stat(&backend, &address).await.etag.expect("an etag");
+        assert_ne!(changed, etag);
+        let error = latest_version(&backend, &address, Some(etag))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PreconditionFailed, "{error}");
+        assert_eq!(
+            error.context(),
+            Some(&ErrorContext::Identity {
+                new_etag: Some(changed.clone()),
+            })
+        );
+        // Without a precondition, or with the current etag, it answers.
+        for if_match in [None, Some(changed.clone())] {
+            let info = latest_version(&backend, &address, if_match).await.unwrap();
+            assert_eq!(info.etag.as_ref(), Some(&changed));
+            assert_eq!(info.size, Some(23));
+        }
+
+        // An empty etag is compared like any other, not read as "no
+        // precondition".
+        let error = latest_version(&backend, &address, Some(String::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PreconditionFailed, "{error}");
+        assert_eq!(
+            error.context(),
+            Some(&ErrorContext::Identity {
+                new_etag: Some(changed),
+            })
+        );
+        // The stat comes first, so there is no etag to compare for a missing
+        // file.
+        let missing = root.join("missing").unwrap();
+        let error = latest_version(&backend, &missing, Some("stale".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound, "{error}");
+    }
+
+    /// A directory is answered like a file: `get_latest_version` returns its
+    /// info and checks `if_match` against the directory's own etag.
+    #[tokio::test]
+    async fn get_latest_version_checks_if_match_on_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("subdir")).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let address = root.join("subdir").unwrap();
+
+        let info = latest_version(&backend, &address, None).await.unwrap();
+        assert!(info.kind.is_directory());
+        let etag = info.etag.expect("an etag");
+        let error = latest_version(&backend, &address, Some(format!("stale-{etag}")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PreconditionFailed, "{error}");
+        assert_eq!(
+            error.context(),
+            Some(&ErrorContext::Identity {
+                new_etag: Some(etag.clone()),
+            })
+        );
+        let matched = latest_version(&backend, &address, Some(etag.clone()))
+            .await
+            .unwrap();
+        assert!(matched.kind.is_directory());
+        assert_eq!(matched.etag, Some(etag));
+    }
+
+    /// Write-side etag preconditions report `PreconditionFailed` when refused
+    /// before committing anything, the same code as a stale read precondition.
+    /// The refusal carries the current etag of the object the precondition
+    /// names: the target or source for `if_match` and `if_source`, the
+    /// destination for `IfDestExists::MatchEtag`. Pins write, delete, copy,
+    /// and rename refusals, and that each verb honours the current etag.
+    #[tokio::test]
+    async fn write_side_precondition_mismatches_report_precondition_failed() {
+        fn assert_refused(error: &Error, current: &str, verb: &str) {
+            assert_eq!(
+                error.code(),
+                ErrorCode::PreconditionFailed,
+                "{verb}: {error}"
+            );
+            assert_eq!(
+                error.context(),
+                Some(&ErrorContext::Identity {
+                    new_etag: Some(current.to_string()),
+                }),
+                "{verb}: {error}"
+            );
+        }
+        async fn etag(backend: &LayerHandle, address: &Url) -> String {
+            stat(backend, address).await.etag.expect("file has an etag")
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let address = root.join("object").unwrap();
+        // An existing destination of another size: its etag differs from the
+        // source's, so a refusal shows which of the two objects it reports.
+        let occupied = root.join("occupied").unwrap();
 
         backend
             .write(
@@ -3134,6 +5483,10 @@ mod tests {
             )
             .await
             .unwrap();
+        write_file(&backend, &occupied, b"occupied destination").await;
+        let current = etag(&backend, &address).await;
+        let occupied_etag = etag(&backend, &occupied).await;
+        assert_ne!(current, occupied_etag);
         let stale = "size:0,mtime:0";
 
         // write, via the destination precondition
@@ -3151,11 +5504,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.code(),
-            ErrorCode::PreconditionFailed,
-            "write: {error}"
-        );
+        assert_refused(&error, &current, "write");
 
         // delete
         let error = backend
@@ -3170,11 +5519,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.code(),
-            ErrorCode::PreconditionFailed,
-            "delete: {error}"
-        );
+        assert_refused(&error, &current, "delete");
 
         // copy, on the pre-read check
         let error = backend
@@ -3191,7 +5536,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.code(), ErrorCode::PreconditionFailed, "copy: {error}");
+        assert_refused(&error, &current, "copy");
 
         // rename
         let error = backend
@@ -3208,15 +5553,63 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.code(),
-            ErrorCode::PreconditionFailed,
-            "rename: {error}"
-        );
+        assert_refused(&error, &current, "rename");
+
+        // copy and rename, via the destination precondition
+        let error = backend
+            .copy(
+                Request::new(CopyRequest {
+                    source: address.clone(),
+                    destination: occupied.clone(),
+                    options: CopyOptions {
+                        if_dest: IfDestExists::MatchEtag(stale.to_string()),
+                        ..CopyOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_refused(&error, &occupied_etag, "copy onto a destination");
+        let error = backend
+            .rename(
+                Request::new(RenameRequest {
+                    source: address.clone(),
+                    destination: occupied.clone(),
+                    options: RenameOptions {
+                        if_dest: IfDestExists::MatchEtag(stale.to_string()),
+                        ..RenameOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_refused(&error, &occupied_etag, "rename onto a destination");
+
+        // `MatchEtag` against a missing destination is `NotFound`, not a
+        // refused precondition: no object is there to report an etag for.
+        let error = backend
+            .write(
+                Request::new(WriteRequest {
+                    address: root.join("missing").unwrap(),
+                    body: Body::Bytes(b"clobber".to_vec()),
+                    options: WriteOptions {
+                        if_dest: IfDestExists::MatchEtag(stale.to_string()),
+                        ..WriteOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound, "{error}");
+        assert_eq!(error.context(), None);
 
         // Nothing was committed by any of them.
         assert!(!tmp.path().join("copied").exists());
         assert!(!tmp.path().join("renamed").exists());
+        assert!(!tmp.path().join("missing").exists());
         let info = backend
             .stat(
                 Request::new(StatRequest {
@@ -3228,6 +5621,383 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.size, Some(8), "the original object is untouched");
+        assert_eq!(
+            std::fs::read(tmp.path().join("occupied")).unwrap(),
+            b"occupied destination",
+            "the occupied destination is untouched"
+        );
+
+        // Each verb honours a precondition that names the current etag.
+        backend
+            .copy(
+                Request::new(CopyRequest {
+                    source: address.clone(),
+                    destination: occupied.clone(),
+                    options: CopyOptions {
+                        if_source: Some(current.clone()),
+                        if_dest: IfDestExists::MatchEtag(occupied_etag),
+                        ..CopyOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .expect("copy with current etags");
+        assert_eq!(
+            std::fs::read(tmp.path().join("occupied")).unwrap(),
+            b"original"
+        );
+        backend
+            .write(
+                Request::new(WriteRequest {
+                    address: address.clone(),
+                    body: Body::Bytes(b"rewritten!".to_vec()),
+                    options: WriteOptions {
+                        if_dest: IfDestExists::MatchEtag(current),
+                        ..WriteOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .expect("write with the current etag");
+        backend
+            .rename(
+                Request::new(RenameRequest {
+                    source: address.clone(),
+                    destination: occupied.clone(),
+                    options: RenameOptions {
+                        if_source: Some(etag(&backend, &address).await),
+                        if_dest: IfDestExists::MatchEtag(etag(&backend, &occupied).await),
+                        ..RenameOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .expect("rename with current etags");
+        assert!(!tmp.path().join("object").exists());
+        assert_eq!(
+            std::fs::read(tmp.path().join("occupied")).unwrap(),
+            b"rewritten!"
+        );
+        backend
+            .delete(
+                Request::new(DeleteRequest {
+                    address: occupied.clone(),
+                    options: DeleteOptions {
+                        if_match: Some(etag(&backend, &occupied).await),
+                    },
+                }),
+                None,
+            )
+            .await
+            .expect("delete with the current etag");
+        assert!(!tmp.path().join("occupied").exists());
+    }
+
+    /// The order `copy` answers its preconditions in, which the C host's file
+    /// backend follows (`ovc_file_copy_regular_staged`). A set `if_source`
+    /// answers first: a missing source is `NotFound` and a stale etag
+    /// `PreconditionFailed` carrying the source's etag, whatever the
+    /// destination holds. The destination precondition answers only once
+    /// `if_source` passes, and is the first check of a copy without one. The
+    /// first three refused calls fail both checks, so each error names the one
+    /// that ran first.
+    #[tokio::test]
+    async fn copy_answers_if_source_before_the_destination_precondition() {
+        async fn copy(
+            backend: &LayerHandle,
+            source: &Url,
+            destination: &Url,
+            if_source: Option<&str>,
+            if_dest: IfDestExists,
+        ) -> Result<WriteStep> {
+            backend
+                .copy(
+                    Request::new(CopyRequest {
+                        source: source.clone(),
+                        destination: destination.clone(),
+                        options: CopyOptions {
+                            if_source: if_source.map(str::to_string),
+                            if_dest,
+                            ..CopyOptions::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+        }
+        fn assert_etag_refusal(error: &Error, current: &str, call: &str) {
+            assert_eq!(
+                error.code(),
+                ErrorCode::PreconditionFailed,
+                "{call}: {error}"
+            );
+            assert_eq!(
+                error.context(),
+                Some(&ErrorContext::Identity {
+                    new_etag: Some(current.to_string()),
+                }),
+                "{call}: {error}"
+            );
+        }
+        fn assert_plain_refusal(error: &Error, code: ErrorCode, call: &str) {
+            assert_eq!(error.code(), code, "{call}: {error}");
+            assert_eq!(error.context(), None, "{call}: {error}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let source = root.join("source").unwrap();
+        let missing = root.join("missing").unwrap();
+        // An existing destination of another size: its etag differs from the
+        // source's, so a refusal shows which of the two objects it reports.
+        let occupied = root.join("occupied").unwrap();
+        write_file(&backend, &source, b"source").await;
+        write_file(&backend, &occupied, b"occupied destination").await;
+        let source_etag = stat(&backend, &source).await.etag.expect("file etag");
+        let occupied_etag = stat(&backend, &occupied).await.etag.expect("file etag");
+        assert_ne!(source_etag, occupied_etag);
+        let stale = "size:0,mtime:0";
+
+        // A stale `if_source` answers before `Fail` finds the destination.
+        let error = copy(
+            &backend,
+            &source,
+            &occupied,
+            Some(stale),
+            IfDestExists::Fail,
+        )
+        .await
+        .unwrap_err();
+        assert_etag_refusal(&error, &source_etag, "stale if_source, Fail");
+
+        // So does a missing source, once `if_source` is set.
+        let error = copy(
+            &backend,
+            &missing,
+            &occupied,
+            Some(stale),
+            IfDestExists::Fail,
+        )
+        .await
+        .unwrap_err();
+        assert_plain_refusal(&error, ErrorCode::NotFound, "missing source, Fail");
+
+        // With both etags stale the refusal is the source's and carries the
+        // source's etag, not the destination's.
+        let error = copy(
+            &backend,
+            &source,
+            &occupied,
+            Some(stale),
+            IfDestExists::MatchEtag(stale.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert_etag_refusal(&error, &source_etag, "stale if_source, stale MatchEtag");
+
+        // A satisfied `if_source` leaves the destination precondition to answer.
+        let error = copy(
+            &backend,
+            &source,
+            &occupied,
+            Some(&source_etag),
+            IfDestExists::Fail,
+        )
+        .await
+        .unwrap_err();
+        assert_plain_refusal(&error, ErrorCode::AlreadyExists, "current if_source, Fail");
+        let error = copy(
+            &backend,
+            &source,
+            &occupied,
+            Some(&source_etag),
+            IfDestExists::MatchEtag(stale.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert_etag_refusal(&error, &occupied_etag, "current if_source, stale MatchEtag");
+
+        // Both preconditions answer ahead of the refusal of a source that
+        // cannot be copied. A directory, here the root, is such a source on
+        // every platform.
+        let root_etag = stat(&backend, &root).await.etag.expect("directory etag");
+        let error = copy(&backend, &root, &occupied, Some(stale), IfDestExists::Fail)
+            .await
+            .unwrap_err();
+        assert_etag_refusal(
+            &error,
+            &root_etag,
+            "directory source, stale if_source, Fail",
+        );
+        let error = copy(
+            &backend,
+            &root,
+            &occupied,
+            Some(&root_etag),
+            IfDestExists::Fail,
+        )
+        .await
+        .unwrap_err();
+        assert_plain_refusal(
+            &error,
+            ErrorCode::AlreadyExists,
+            "directory source, current if_source, Fail",
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // `if_source` is answered from the source's name, without opening
+            // it. A source that cannot be opened gets both answers above, and
+            // neither is the `PermissionDenied` its open reports. Root can open
+            // anything, so the premise is checked rather than assumed, and a
+            // run that cannot hold it says the rows did not run. A mode change
+            // leaves the size and mtime the etag is made of.
+            let sealed = tmp.path().join("source");
+            let readable = std::fs::metadata(&sealed).unwrap().permissions();
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&sealed).is_err() {
+                let error = copy(
+                    &backend,
+                    &source,
+                    &occupied,
+                    Some(stale),
+                    IfDestExists::Fail,
+                )
+                .await
+                .unwrap_err();
+                assert_etag_refusal(
+                    &error,
+                    &source_etag,
+                    "unopenable source, stale if_source, Fail",
+                );
+                let error = copy(
+                    &backend,
+                    &source,
+                    &occupied,
+                    Some(&source_etag),
+                    IfDestExists::Fail,
+                )
+                .await
+                .unwrap_err();
+                assert_plain_refusal(
+                    &error,
+                    ErrorCode::AlreadyExists,
+                    "unopenable source, current if_source, Fail",
+                );
+            } else {
+                eprintln!("skipping the unopenable-source rows: this process opens a mode-0 file");
+            }
+            std::fs::set_permissions(&sealed, readable).unwrap();
+
+            // The name is followed, as a read follows it: a link to nothing
+            // is a missing source, not an object with an etag of its own.
+            let link = tmp.path().join("dangling");
+            std::os::unix::fs::symlink("nowhere", &link).unwrap();
+            let dangling = root.join("dangling").unwrap();
+            let error = copy(
+                &backend,
+                &dangling,
+                &occupied,
+                Some(stale),
+                IfDestExists::Fail,
+            )
+            .await
+            .unwrap_err();
+            assert_plain_refusal(
+                &error,
+                ErrorCode::NotFound,
+                "dangling link source, stale if_source, Fail",
+            );
+            std::fs::remove_file(&link).unwrap();
+
+            // A link to the source answers with the source's etag, not with
+            // one made of the link's own size and mtime.
+            let link = tmp.path().join("linked");
+            std::os::unix::fs::symlink("source", &link).unwrap();
+            let linked = root.join("linked").unwrap();
+            let error = copy(
+                &backend,
+                &linked,
+                &occupied,
+                Some(stale),
+                IfDestExists::Fail,
+            )
+            .await
+            .unwrap_err();
+            assert_etag_refusal(
+                &error,
+                &source_etag,
+                "link to the source, stale if_source, Fail",
+            );
+            let error = copy(
+                &backend,
+                &linked,
+                &occupied,
+                Some(&source_etag),
+                IfDestExists::Fail,
+            )
+            .await
+            .unwrap_err();
+            assert_plain_refusal(
+                &error,
+                ErrorCode::AlreadyExists,
+                "link to the source, current if_source, Fail",
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // Without `if_source` the destination precondition is the first check:
+        // it answers even though the source is missing.
+        let error = copy(&backend, &missing, &occupied, None, IfDestExists::Fail)
+            .await
+            .unwrap_err();
+        assert_plain_refusal(
+            &error,
+            ErrorCode::AlreadyExists,
+            "no if_source, missing source, Fail",
+        );
+        let error = copy(
+            &backend,
+            &missing,
+            &occupied,
+            None,
+            IfDestExists::MatchEtag(stale.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert_etag_refusal(
+            &error,
+            &occupied_etag,
+            "no if_source, missing source, stale MatchEtag",
+        );
+
+        // Nothing was committed by any of them.
+        assert!(!tmp.path().join("missing").exists());
+        assert_eq!(
+            std::fs::read(tmp.path().join("occupied")).unwrap(),
+            b"occupied destination",
+            "the occupied destination is untouched"
+        );
+
+        // Naming both current etags copies.
+        copy(
+            &backend,
+            &source,
+            &occupied,
+            Some(&source_etag),
+            IfDestExists::MatchEtag(occupied_etag),
+        )
+        .await
+        .expect("copy with current etags");
+        assert_eq!(
+            std::fs::read(tmp.path().join("occupied")).unwrap(),
+            b"source"
+        );
     }
 
     #[cfg(unix)]
@@ -3510,6 +6280,564 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Cancelled);
     }
 
+    /// A token that fired before the call was made.
+    fn fired_token() -> CancellationToken {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        cancel
+    }
+
+    /// The concrete backend over `tmp`, so a test can hold a per-path lock
+    /// that a verb waits for.
+    fn file_backend_over_tempdir(tmp: &tempfile::TempDir) -> FileBackend {
+        FileBackend {
+            name: "files".to_string(),
+            roots: RwLock::new(vec![RootScope {
+                url: Url::from_directory_path(tmp.path()).unwrap(),
+                confine_to_root: false,
+                case_insensitive: cfg!(windows),
+                unscoped: false,
+            }]),
+            unscoped_case_insensitive: cfg!(windows),
+            unscoped_case_configured: false,
+            connections: RwLock::new(Vec::new()),
+            target_locks: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The answer `call` gives while the test holds the per-path lock on
+    /// `locked`: a pre-cancelled call must not queue behind a busy path.
+    async fn answer_under_held_lock<T>(
+        backend: &FileBackend,
+        locked: &Url,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let lock = backend.target_lock(&backend.checked_path_for(locked).unwrap());
+        let _held = lock.lock().await;
+        match futures::poll!(std::pin::pin!(call)) {
+            std::task::Poll::Ready(answer) => answer,
+            std::task::Poll::Pending => panic!("the call must not wait for the lock"),
+        }
+    }
+
+    /// Hold the per-path lock on `locked`, drive `call` until it waits for
+    /// that lock, fire `cancel`, release the lock and return the call's answer.
+    async fn cancelled_while_waiting_for_lock<T>(
+        backend: &FileBackend,
+        locked: &Url,
+        cancel: &CancellationToken,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let lock = backend.target_lock(&backend.checked_path_for(locked).unwrap());
+        let held = lock.lock().await;
+        let mut call = std::pin::pin!(call);
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "the call must wait for the lock the test holds"
+        );
+        cancel.cancel();
+        drop(held);
+        call.await
+    }
+
+    /// The token is checked before the filesystem is consulted: a missing
+    /// object answers `Cancelled`, not `NotFound`.
+    #[tokio::test]
+    async fn materialize_honors_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let file = root.join("local.bin").unwrap();
+        write_file(&backend, &file, b"payload").await;
+        let request = |address: &Url| {
+            Request::new(ReadRequest {
+                address: address.clone(),
+                options: ReadOptions::default(),
+            })
+        };
+
+        for address in [&file, &root.join("missing.bin").unwrap()] {
+            let err = backend
+                .materialize(request(address), Some(fired_token()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Cancelled, "{address}");
+        }
+        assert_eq!(
+            std::fs::read(tmp.path().join("local.bin")).unwrap(),
+            b"payload"
+        );
+
+        let delegate = backend
+            .materialize(request(&file), Some(CancellationToken::new()))
+            .await
+            .expect("a live token materializes");
+        assert_eq!(std::fs::read(&delegate.path).unwrap(), b"payload");
+    }
+
+    #[tokio::test]
+    async fn write_honors_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let file = root.join("fresh/out.bin").unwrap();
+        let request = || {
+            Request::new(WriteRequest {
+                address: file.clone(),
+                body: Body::Bytes(b"payload".to_vec()),
+                options: WriteOptions::default(),
+            })
+        };
+
+        let err = backend
+            .write(request(), Some(fired_token()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            !tmp.path().join("fresh").exists(),
+            "a pre-cancelled write must create nothing, ancestors included"
+        );
+
+        backend
+            .write(request(), Some(CancellationToken::new()))
+            .await
+            .expect("a live token writes");
+        assert_eq!(
+            std::fs::read(tmp.path().join("fresh/out.bin")).unwrap(),
+            b"payload"
+        );
+    }
+
+    /// A streamed write whose token fires while a chunk is produced stops
+    /// there: no later chunk is pulled and nothing is published.
+    #[tokio::test]
+    async fn write_stream_stops_staging_at_the_chunk_where_its_token_fires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let cancel = CancellationToken::new();
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let (token, pulled) = (cancel.clone(), pulls.clone());
+        let body = Body::Stream(BodyStream::from_iter(std::iter::from_fn(move || {
+            let index = pulled.fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                token.cancel();
+            }
+            (index < 3).then(|| Ok(b"chunk".to_vec()))
+        })));
+
+        let err = backend
+            .write_stream(
+                Request::new(WriteRequest {
+                    address: root.join("stream.bin").unwrap(),
+                    body,
+                    options: WriteOptions::default(),
+                }),
+                Some(cancel),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert_eq!(
+            pulls.load(Ordering::SeqCst),
+            1,
+            "no chunk is pulled after the token fires"
+        );
+        assert!(!tmp.path().join("stream.bin").exists());
+        assert_eq!(temp_sibling_count(tmp.path()), 0);
+    }
+
+    /// A token that fires between `write`'s entry check and staging is seen
+    /// before the first chunk is pulled: the producer is never asked for one.
+    #[tokio::test]
+    async fn write_body_pulls_no_chunk_once_its_token_has_fired() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join("staged.tmp");
+        let file = tokio::fs::File::create(&staged).await.unwrap();
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let pulled = pulls.clone();
+        let body = Body::Stream(BodyStream::from_iter(std::iter::from_fn(move || {
+            let index = pulled.fetch_add(1, Ordering::SeqCst);
+            (index < 3).then(|| Ok(b"chunk".to_vec()))
+        })));
+
+        let err = write_body(file, body, &Some(fired_token()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert_eq!(
+            pulls.load(Ordering::SeqCst),
+            0,
+            "a fired token must not pull a chunk"
+        );
+        assert_eq!(std::fs::metadata(&staged).unwrap().len(), 0);
+    }
+
+    /// A write whose token fires after its last chunk is staged publishes
+    /// nothing: the destination keeps its bytes and the temp is removed.
+    #[tokio::test]
+    async fn write_cancelled_after_staging_publishes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let path = tmp.path().join("kept.bin");
+        std::fs::write(&path, b"old").unwrap();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let mut chunks = vec![b"new".to_vec()].into_iter();
+        let body = Body::Stream(BodyStream::from_iter(std::iter::from_fn(move || {
+            let chunk = chunks.next();
+            if chunk.is_none() {
+                token.cancel();
+            }
+            chunk.map(Ok)
+        })));
+
+        let err = backend
+            .write(
+                Request::new(WriteRequest {
+                    address: root.join("kept.bin").unwrap(),
+                    body,
+                    options: WriteOptions::default(),
+                }),
+                Some(cancel),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(err.message().contains("write cancelled by caller"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(temp_sibling_count(tmp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_honors_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let address = root.join("keep.bin").unwrap();
+        let path = tmp.path().join("keep.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let request = || {
+            Request::new(DeleteRequest {
+                address: address.clone(),
+                options: DeleteOptions::default(),
+            })
+        };
+
+        let err = answer_under_held_lock(
+            &backend,
+            &address,
+            backend.delete(request(), Some(fired_token())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(path.exists(), "a pre-cancelled delete must remove nothing");
+
+        let cancel = CancellationToken::new();
+        let err = cancelled_while_waiting_for_lock(
+            &backend,
+            &address,
+            &cancel,
+            backend.delete(request(), Some(cancel.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            err.message().contains("delete cancelled by caller"),
+            "{err}"
+        );
+        assert!(
+            path.exists(),
+            "a delete cancelled at the lock must remove nothing"
+        );
+
+        backend
+            .delete(request(), Some(CancellationToken::new()))
+            .await
+            .expect("a live token deletes");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn create_directory_honors_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let address = root.join("made/nested/").unwrap();
+        let path = tmp.path().join("made");
+        let request = || {
+            Request::new(CreateDirectoryRequest {
+                address: address.clone(),
+                options: CreateDirectoryOptions::default(),
+            })
+        };
+
+        let err = answer_under_held_lock(
+            &backend,
+            &address,
+            backend.create_directory(request(), Some(fired_token())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            !path.exists(),
+            "a pre-cancelled create_directory must create nothing"
+        );
+
+        let cancel = CancellationToken::new();
+        let err = cancelled_while_waiting_for_lock(
+            &backend,
+            &address,
+            &cancel,
+            backend.create_directory(request(), Some(cancel.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            err.message()
+                .contains("create_directory cancelled by caller"),
+            "{err}"
+        );
+        assert!(
+            !path.exists(),
+            "a create_directory cancelled at the lock must create nothing"
+        );
+
+        backend
+            .create_directory(request(), Some(CancellationToken::new()))
+            .await
+            .expect("a live token creates the directory");
+        assert!(path.join("nested").is_dir());
+    }
+
+    #[tokio::test]
+    async fn delete_directory_honors_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let address = root.join("empty/").unwrap();
+        let path = tmp.path().join("empty");
+        std::fs::create_dir(&path).unwrap();
+        let request = || {
+            Request::new(DeleteDirectoryRequest {
+                address: address.clone(),
+                options: DeleteDirectoryOptions,
+            })
+        };
+
+        let err = answer_under_held_lock(
+            &backend,
+            &address,
+            backend.delete_directory(request(), Some(fired_token())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            path.is_dir(),
+            "a pre-cancelled delete_directory must remove nothing"
+        );
+
+        let cancel = CancellationToken::new();
+        let err = cancelled_while_waiting_for_lock(
+            &backend,
+            &address,
+            &cancel,
+            backend.delete_directory(request(), Some(cancel.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            err.message()
+                .contains("delete_directory cancelled by caller"),
+            "{err}"
+        );
+        assert!(
+            path.is_dir(),
+            "a delete_directory cancelled at the lock must remove nothing"
+        );
+
+        backend
+            .delete_directory(request(), Some(CancellationToken::new()))
+            .await
+            .expect("a live token removes the directory");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn rename_honors_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = file_backend_over_tempdir(&tmp);
+        let source = root.join("src.bin").unwrap();
+        let source_path = tmp.path().join("src.bin");
+        std::fs::write(&source_path, b"payload").unwrap();
+        let request = || {
+            Request::new(RenameRequest {
+                source: source.clone(),
+                destination: root.join("moved/dst.bin").unwrap(),
+                options: RenameOptions::default(),
+            })
+        };
+
+        let err = answer_under_held_lock(
+            &backend,
+            &source,
+            backend.rename(request(), Some(fired_token())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            source_path.exists() && !tmp.path().join("moved").exists(),
+            "a pre-cancelled rename must move and create nothing"
+        );
+
+        let cancel = CancellationToken::new();
+        let err = cancelled_while_waiting_for_lock(
+            &backend,
+            &source,
+            &cancel,
+            backend.rename(request(), Some(cancel.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            err.message().contains("rename cancelled by caller"),
+            "{err}"
+        );
+        assert!(
+            source_path.exists() && !tmp.path().join("moved").exists(),
+            "a rename cancelled at the lock must move and create nothing"
+        );
+
+        backend
+            .rename(request(), Some(CancellationToken::new()))
+            .await
+            .expect("a live token renames");
+        assert!(!source_path.exists());
+        assert_eq!(
+            std::fs::read(tmp.path().join("moved/dst.bin")).unwrap(),
+            b"payload"
+        );
+    }
+
+    /// The error code `materialize`, `write`, `delete` and `rename` give for
+    /// `object`, and `create_directory` and `delete_directory` for `directory`,
+    /// each under a token `cancel` builds for that call.
+    async fn refusal_codes(
+        backend: &LayerHandle,
+        object: &Url,
+        directory: &Url,
+        cancel: impl Fn() -> CancellationToken,
+    ) -> Vec<(&'static str, ErrorCode)> {
+        let materialize = backend
+            .materialize(
+                Request::new(ReadRequest {
+                    address: object.clone(),
+                    options: ReadOptions::default(),
+                }),
+                Some(cancel()),
+            )
+            .await
+            .unwrap_err();
+        let write = backend
+            .write(
+                Request::new(WriteRequest {
+                    address: object.clone(),
+                    body: Body::Bytes(b"payload".to_vec()),
+                    options: WriteOptions::default(),
+                }),
+                Some(cancel()),
+            )
+            .await
+            .unwrap_err();
+        let delete = backend
+            .delete(
+                Request::new(DeleteRequest {
+                    address: object.clone(),
+                    options: DeleteOptions::default(),
+                }),
+                Some(cancel()),
+            )
+            .await
+            .unwrap_err();
+        let create_directory = backend
+            .create_directory(
+                Request::new(CreateDirectoryRequest {
+                    address: directory.clone(),
+                    options: CreateDirectoryOptions::default(),
+                }),
+                Some(cancel()),
+            )
+            .await
+            .unwrap_err();
+        let delete_directory = backend
+            .delete_directory(
+                Request::new(DeleteDirectoryRequest {
+                    address: directory.clone(),
+                    options: DeleteDirectoryOptions,
+                }),
+                Some(cancel()),
+            )
+            .await
+            .unwrap_err();
+        let rename = backend
+            .rename(
+                Request::new(RenameRequest {
+                    source: object.clone(),
+                    destination: directory.join("moved.bin").unwrap(),
+                    options: RenameOptions::default(),
+                }),
+                Some(cancel()),
+            )
+            .await
+            .unwrap_err();
+        vec![
+            ("materialize", materialize.code()),
+            ("write", write.code()),
+            ("delete", delete.code()),
+            ("create_directory", create_directory.code()),
+            ("delete_directory", delete_directory.code()),
+            ("rename", rename.code()),
+        ]
+    }
+
+    /// The entry check runs ahead of address resolution, which consults the
+    /// filesystem for a confined root: an address outside the root answers
+    /// `Cancelled` under a fired token, and the routing refusal under a live one.
+    #[tokio::test]
+    async fn cancellation_is_checked_before_the_address_is_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let outside = Url::from_directory_path(elsewhere.path()).unwrap();
+        let object = outside.join("x.bin").unwrap();
+        let directory = outside.join("d/").unwrap();
+
+        for (verb, code) in
+            refusal_codes(&backend, &object, &directory, CancellationToken::new).await
+        {
+            assert_eq!(code, ErrorCode::InvalidArgument, "{verb}, live token");
+        }
+        for (verb, code) in refusal_codes(&backend, &object, &directory, fired_token).await {
+            assert_eq!(code, ErrorCode::Cancelled, "{verb}, fired token");
+        }
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
     // N2 regression: `root=<tmp>, prefix=<tmp>/public/` exposes ONLY the
     // prefix as the route — an object under the prefix is reachable while a
     // sibling directly under root (outside the prefix) is not routable.
@@ -3602,6 +6930,109 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert!(err.message().contains("prefix"));
+    }
+
+    /// Load a static file backend from `root` and `prefix`.
+    async fn backend_with_root_and_prefix(root: &str, prefix: &str) -> Result<LayerHandle> {
+        let mut config = LayerConfig::new();
+        config.insert("root".into(), ConfigValue::String(root.to_string()));
+        config.insert("prefix".into(), ConfigValue::String(prefix.to_string()));
+        FileBackendFactory
+            .create_backend("files", &config, None)
+            .await
+    }
+
+    async fn published_roots(backend: &LayerHandle) -> Vec<Url> {
+        backend
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .unwrap()
+            .0
+            .roots
+            .into_iter()
+            .map(|info| info.root)
+            .collect()
+    }
+
+    /// The scheme root contains every local path, so under a scheme-root
+    /// `root` the `prefix` containment check accepts the scheme root itself
+    /// and any native path, which becomes the route, and still refuses a
+    /// prefix that names no local path. On POSIX the scheme root is `/` and
+    /// the ordinary containment check gives the same answers.
+    #[tokio::test]
+    async fn file_scheme_root_accepts_a_prefix_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let native = Url::from_directory_path(tmp.path()).unwrap();
+        let scheme_root = Url::parse("file:///").unwrap();
+        for root in FILE_SCHEME_ROOT_SPELLINGS {
+            for prefix in FILE_SCHEME_ROOT_SPELLINGS {
+                let context = format!("root {root}, prefix {prefix}");
+                let backend = backend_with_root_and_prefix(root, prefix)
+                    .await
+                    .unwrap_or_else(|error| panic!("{context}: {}", error.message()));
+                assert_eq!(
+                    published_roots(&backend).await,
+                    vec![scheme_root.clone()],
+                    "{context}"
+                );
+            }
+
+            let backend = backend_with_root_and_prefix(root, native.as_str())
+                .await
+                .unwrap_or_else(|error| panic!("root {root}: {}", error.message()));
+            assert_eq!(
+                published_roots(&backend).await,
+                vec![native.clone()],
+                "root {root}"
+            );
+            assert!(
+                backend
+                    .root_info_for(&native.join("ok.txt").unwrap(), &Extensions::new(), None)
+                    .await
+                    .is_ok(),
+                "root {root}: an object under the prefix routes"
+            );
+
+            let mut not_paths = vec!["file://server/share/"];
+            // A driveless path names no native path on Windows.
+            if cfg!(windows) {
+                not_paths.push("file:///no-drive/");
+            }
+            for prefix in not_paths {
+                let context = format!("root {root}, prefix {prefix}");
+                let Err(error) = backend_with_root_and_prefix(root, prefix).await else {
+                    panic!("{context}: a prefix that names no local path must be refused");
+                };
+                assert_eq!(error.code(), ErrorCode::InvalidArgument, "{context}");
+                assert!(
+                    error.message().contains("URL is not a valid file path")
+                        || error.message().contains("UNC paths"),
+                    "{context}: {}",
+                    error.message()
+                );
+            }
+        }
+    }
+
+    /// A narrower root does not contain the scheme root, so it refuses it as
+    /// a `prefix` in every spelling.
+    #[tokio::test]
+    async fn file_scheme_root_is_refused_as_prefix_of_a_narrower_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        for prefix in FILE_SCHEME_ROOT_SPELLINGS {
+            let Err(error) = backend_with_root_and_prefix(root.as_str(), prefix).await else {
+                panic!("prefix {prefix} must be refused under {root}");
+            };
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "prefix {prefix}");
+            assert!(
+                error
+                    .message()
+                    .contains("must resolve under the configured root"),
+                "prefix {prefix}: {}",
+                error.message()
+            );
+        }
     }
 
     // N9: the projected descriptor matches the connection contract — `root`
@@ -3747,6 +7178,25 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    async fn latest_version(
+        backend: &LayerHandle,
+        address: &Url,
+        if_match: Option<String>,
+    ) -> Result<ObjectInfo> {
+        backend
+            .get_latest_version(
+                Request::new(ReadRequest {
+                    address: address.clone(),
+                    options: ReadOptions {
+                        if_match,
+                        ..ReadOptions::default()
+                    },
+                }),
+                None,
+            )
+            .await
     }
 
     fn set_one(key: &str, value: &str) -> UpdateMetadataOptions {
@@ -3975,18 +7425,10 @@ mod tests {
         std::fs::create_dir_all(&leftover).unwrap();
         std::fs::write(leftover.join("deadbeef.meta"), b"6b=76\n").unwrap();
 
-        let page = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: dir.clone(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
+        let page = list_stream_items(&backend, &dir, ListOptions::default(), None)
             .await
             .unwrap();
         let addresses: Vec<_> = page
-            .items
             .iter()
             .map(|item| item.address.as_str().to_owned())
             .collect();
@@ -4033,22 +7475,11 @@ mod tests {
         std::fs::write(&staged, b"partial").unwrap();
         assert!(is_atomic_write_temp_sibling(&staged));
 
-        let page = backend
-            .list(
-                Request::new(ListRequest {
-                    prefix: root.clone(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
+        let page = list_stream_items(&backend, &root, ListOptions::default(), None)
             .await
             .unwrap();
 
-        let addresses: Vec<_> = page
-            .items
-            .iter()
-            .map(|item| item.address.as_str())
-            .collect();
+        let addresses: Vec<_> = page.iter().map(|item| item.address.as_str()).collect();
         assert!(
             addresses.contains(&file.as_str()),
             "expected the user file in {addresses:?}"
@@ -4059,7 +7490,6 @@ mod tests {
         );
         // Every listed object reports an empty user-metadata map.
         let listed = page
-            .items
             .iter()
             .find(|item| item.address == file)
             .expect("listed file");
@@ -4244,9 +7674,9 @@ mod tests {
         );
     }
 
-    /// A directory holding an in-flight atomic-write staging temp is not empty:
-    /// the kernel counts that entry, so `remove_dir` cannot succeed. The refusal
-    /// must be reported as `DirectoryNotEmpty` — a retryable code would have a
+    /// A writer parked while streaming holds its staging lock, so a directory
+    /// removal must leave the live temp in place and refuse. The refusal must
+    /// be reported as `DirectoryNotEmpty` — a retryable code would have a
     /// caller spin for the whole duration of the upload.
     ///
     /// The multi-threaded flavour is a correctness requirement, not a taste
@@ -4268,12 +7698,15 @@ mod tests {
         // The body yields one chunk, then parks until the test releases it, so
         // the staging temp sits in the directory for a window the test controls.
         let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (ready, writer_ready) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
         let mut chunk = 0;
         let body = Body::Stream(BodyStream::from_iter(std::iter::from_fn(move || {
             chunk += 1;
             match chunk {
                 1 => Some(Ok(b"first-".to_vec())),
                 2 => {
+                    ready.take().unwrap().send(()).unwrap();
                     parked.recv().expect("release channel");
                     Some(Ok(b"last".to_vec()))
                 }
@@ -4299,14 +7732,12 @@ mod tests {
         });
 
         let dir_path = dir.to_file_path().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while temp_sibling_count(&dir_path) == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for the staging temp sibling in {dir_path:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        // The name is visible before the writer takes its staging lock. The
+        // second body chunk proves the locked handle is held until release.
+        tokio::time::timeout(std::time::Duration::from_secs(30), writer_ready)
+            .await
+            .expect("timed out waiting for the writer to hold its staging lock")
+            .expect("writer ended before polling its second chunk");
 
         let err = backend
             .delete_directory(
@@ -4822,7 +8253,15 @@ mod tests {
         let dir_path = dir.to_file_path().unwrap();
 
         let object = dir_path.join(std::ffi::OsStr::from_bytes(b".\xff.1.2.3.tmp"));
-        std::fs::write(&object, b"served").unwrap();
+        match std::fs::write(&object, b"served") {
+            // APFS refuses names that are not UTF-8, so no such object can
+            // exist there to keep.
+            Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("skipping: the filesystem refuses a non-UTF-8 name");
+                return;
+            }
+            result => result.unwrap(),
+        }
         assert!(!temp::is_clearable_staging_temp(&object));
         assert!(!temp::is_atomic_write_temp_sibling(&object));
 
@@ -5025,7 +8464,6 @@ mod tests {
                     options: WatchDirectoryOptions {
                         recursive,
                         include_metadata_changes: true,
-                        since: None,
                         poll_interval: WATCH_POLL,
                     },
                 }),
@@ -5035,11 +8473,9 @@ mod tests {
             .unwrap()
     }
 
-    /// Pull the next change event from the (blocking) stream off the async
-    /// executor, failing if no event arrives inside [`WATCH_TIMEOUT`]. Returns
-    /// the event and the stream so the caller can keep polling. `next()` blocks
-    /// for one poll interval internally, so the outer timeout — not a busy spin
-    /// — bounds the wait.
+    /// Poll the blocking iterator off the async executor, failing if no event
+    /// arrives inside [`WATCH_TIMEOUT`]. Returns the event and stream so the
+    /// caller can keep polling; the outer timeout bounds the wait.
     async fn next_change(mut stream: ChangeStream) -> (ChangeEvent, ChangeStream) {
         let join = tokio::task::spawn_blocking(move || {
             let event = match stream.next() {
@@ -5062,6 +8498,7 @@ mod tests {
     fn change_address(event: &ChangeEvent) -> &Url {
         match event {
             ChangeEvent::Object { address, .. } => address,
+            ChangeEvent::Opened => panic!("expected an Object change, got Opened"),
             ChangeEvent::Lapsed { .. } => panic!("expected an Object change, got Lapsed"),
         }
     }
@@ -5069,8 +8506,22 @@ mod tests {
     fn change_kind(event: &ChangeEvent) -> ChangeKind {
         match event {
             ChangeEvent::Object { kind, .. } => *kind,
+            ChangeEvent::Opened => panic!("expected an Object change, got Opened"),
             ChangeEvent::Lapsed { .. } => panic!("expected an Object change, got Lapsed"),
         }
+    }
+
+    #[tokio::test]
+    async fn watch_directory_reports_opened_before_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+
+        let stream = start_watch(&backend, &root, false, None).await;
+        assert!(!stream.is_push(), "native file watches use the Pull bridge");
+        let (event, _stream) = next_change(stream).await;
+
+        assert_eq!(event, ChangeEvent::Opened);
     }
 
     #[tokio::test]
@@ -5082,6 +8533,8 @@ mod tests {
         let backend = backend_over_tempdir(&tmp).await;
 
         let stream = start_watch(&backend, &root, false, None).await;
+        let (event, stream) = next_change(stream).await;
+        assert_eq!(event, ChangeEvent::Opened);
 
         // Created.
         std::fs::write(&path, b"v1").unwrap();
@@ -5113,10 +8566,13 @@ mod tests {
         let backend = backend_over_tempdir(&tmp).await;
 
         let stream = start_watch(&backend, &root, false, None).await;
+        let (event, stream) = next_change(stream).await;
+        assert_eq!(event, ChangeEvent::Opened);
         std::fs::write(&path, b"payload").unwrap();
         let (event, _stream) = next_change(stream).await;
         let watch_etag = match event {
             ChangeEvent::Object { etag, .. } => etag,
+            ChangeEvent::Opened => panic!("expected an Object change"),
             ChangeEvent::Lapsed { .. } => panic!("expected an Object change"),
         };
         // The etag carried on the change event must round-trip against stat so a
@@ -5159,6 +8615,8 @@ mod tests {
         let backend = backend_over_tempdir(&tmp).await;
 
         let stream = start_watch(&backend, &root, true, None).await;
+        let (event, stream) = next_change(stream).await;
+        assert_eq!(event, ChangeEvent::Opened);
         std::fs::write(&nested_path, b"deep").unwrap();
         let (event, _stream) = next_change(stream).await;
         assert_eq!(change_kind(&event), ChangeKind::Created);
@@ -5182,7 +8640,6 @@ mod tests {
                     options: WatchDirectoryOptions {
                         recursive: false,
                         include_metadata_changes: true,
-                        since: None,
                         poll_interval: WATCH_POLL,
                     },
                 }),
@@ -5211,53 +8668,53 @@ mod tests {
         assert_eq!(absent, format!("uid:{absent_uid}"));
     }
 
-    /// Stat `address` requesting full metadata, so the owner-resolve path runs.
-    #[cfg(unix)]
-    async fn stat_full(backend: &LayerHandle, address: &Url) -> ObjectInfo {
-        backend
-            .stat(
-                Request::new(StatRequest {
-                    address: address.clone(),
-                    options: StatOptions {
-                        full_metadata: true,
-                        versioned_address: false,
-                    },
-                }),
-                None,
-            )
-            .await
-            .unwrap()
-    }
-
-    // A full-metadata `stat` on a real file surfaces a non-empty `modified_by`
-    // (the file's owning user, or the `uid:N` fallback). The owner resolve is
-    // gated on `full_metadata` (matching the legacy cdylib), so a default stat
-    // omits it — costly DACL/uid work is skipped when the caller doesn't ask.
     #[cfg(unix)]
     #[tokio::test]
-    async fn stat_populates_modified_by_with_owning_user() {
+    async fn stat_and_list_resolve_owner_only_when_requested() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Url::from_directory_path(tmp.path()).unwrap();
         let file = root.join("owned.txt").unwrap();
         let backend = backend_over_tempdir(&tmp).await;
         write_file(&backend, &file, b"hi").await;
 
-        let info = stat_full(&backend, &file).await;
-        let modified_by = info
-            .modified_by
-            .expect("a full-metadata stat must surface a best-effort modified_by on Unix");
-        assert!(!modified_by.is_empty(), "modified_by must not be empty");
-        // The file is owned by the running process's uid, so it resolves to
-        // exactly what `resolve_uid` returns for that uid.
-        let my_uid = unsafe { libc::getuid() };
-        assert_eq!(modified_by, owner::resolve_uid(my_uid));
+        let owner = owner::resolve_uid(unsafe { libc::getuid() });
+        for (fields, expected_owner) in [
+            (InfoFields::empty(), None),
+            (InfoFields::SIZE, None),
+            (InfoFields::MODIFIED_BY, Some(owner.as_str())),
+        ] {
+            let info = backend
+                .stat(
+                    Request::new(StatRequest {
+                        address: file.clone(),
+                        options: StatOptions {
+                            fields,
+                            ..Default::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(info.modified_by.as_deref(), expected_owner);
 
-        // The cheap default stat skips the owner resolve.
-        let cheap = stat(&backend, &file).await;
-        assert_eq!(
-            cheap.modified_by, None,
-            "a stat without full_metadata must skip owner resolution"
-        );
+            let entries = list_stream_items(
+                &backend,
+                &root,
+                ListOptions {
+                    fields,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let [entry] = entries.as_slice() else {
+                panic!("expected one directory entry");
+            };
+            assert_eq!(entry.address, file);
+            assert_eq!(entry.modified_by.as_deref(), expected_owner);
+        }
     }
 
     // `read` must refuse special filesystem objects (a fifo here) without
@@ -5442,6 +8899,172 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
 
+    #[tokio::test]
+    async fn read_refuses_an_already_cancelled_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let file = root.join("cancelled.bin").unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        write_file(&backend, &file, b"0123456789").await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        for options in [
+            ReadOptions {
+                range: Some(ByteRange {
+                    start: 0,
+                    end_inclusive: None,
+                }),
+                ..ReadOptions::default()
+            },
+            ReadOptions::default(),
+        ] {
+            let err = backend
+                .read(
+                    Request::new(ReadRequest {
+                        address: file.clone(),
+                        options,
+                    }),
+                    Some(cancel.clone()),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Cancelled);
+        }
+    }
+
+    #[tokio::test]
+    async fn ranged_read_stream_cancellation_is_a_single_terminal_error() {
+        use futures::StreamExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let file = root.join("cancel-mid-stream.bin").unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let body = vec![42; 128 * 1024];
+        write_file(&backend, &file, &body).await;
+        let cancel = CancellationToken::new();
+
+        let result = backend
+            .read(
+                Request::new(ReadRequest {
+                    address: file,
+                    options: ReadOptions {
+                        range: Some(ByteRange {
+                            start: 0,
+                            end_inclusive: None,
+                        }),
+                        ..ReadOptions::default()
+                    },
+                }),
+                Some(cancel.clone()),
+            )
+            .await
+            .unwrap();
+        let ReadResult::Stream { mut stream, .. } = result else {
+            panic!("expected a Stream, got {result:?}");
+        };
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(!first.is_empty());
+        assert!(first.len() < body.len());
+
+        cancel.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("cancelled read stream did not stop promptly")
+            .expect("cancelled read stream must report cancellation")
+            .expect_err("cancelled read stream yielded another chunk");
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ranged_read_stream_cancelled_before_first_poll_yields_one_error() {
+        use futures::StreamExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let file = root.join("cancel-before-poll.bin").unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        write_file(&backend, &file, b"0123456789").await;
+        let cancel = CancellationToken::new();
+
+        let result = backend
+            .read(
+                Request::new(ReadRequest {
+                    address: file,
+                    options: ReadOptions {
+                        range: Some(ByteRange {
+                            start: 0,
+                            end_inclusive: None,
+                        }),
+                        ..ReadOptions::default()
+                    },
+                }),
+                Some(cancel.clone()),
+            )
+            .await
+            .unwrap();
+        let ReadResult::Stream { mut stream, .. } = result else {
+            panic!("expected a Stream, got {result:?}");
+        };
+
+        cancel.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("cancelled read stream did not stop promptly")
+            .expect("cancelled read stream must report cancellation")
+            .expect_err("cancelled read stream yielded a chunk");
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ranged_and_whole_reads_with_a_live_token_behave_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let file = root.join("live-token.bin").unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+        let body: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        write_file(&backend, &file, &body).await;
+        let cancel = CancellationToken::new();
+
+        let result = backend
+            .read(
+                Request::new(ReadRequest {
+                    address: file.clone(),
+                    options: ReadOptions {
+                        range: Some(ByteRange {
+                            start: 10,
+                            end_inclusive: Some(19),
+                        }),
+                        ..ReadOptions::default()
+                    },
+                }),
+                Some(cancel.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(drain_stream(result).await, &body[10..20]);
+
+        let result = backend
+            .read(
+                Request::new(ReadRequest {
+                    address: file,
+                    options: ReadOptions::default(),
+                }),
+                Some(cancel),
+            )
+            .await
+            .unwrap();
+        let ReadResult::LocalDelegate(local) = result else {
+            panic!("expected LocalDelegate, got {result:?}");
+        };
+        assert_eq!(local.info.size, Some(body.len() as u64));
+        assert_eq!(tokio::fs::read(&local.path).await.unwrap(), body);
+    }
+
     // ----- check_access ------------------------------------------------------
 
     fn all_ops() -> AccessOps {
@@ -5615,6 +9238,158 @@ mod tests {
             Some(EffectivePermissions::READ),
             "a read-only entry advertises READ only"
         );
+    }
+
+    // The read-only flag's meaning per platform: a POSIX read-only entry (no
+    // write bit) denies writes whether it is a file or a directory; a Windows
+    // FILE_ATTRIBUTE_READONLY denies writes on a file only.
+    #[test]
+    fn readonly_flag_denies_writes_except_on_a_windows_directory() {
+        for windows in [false, true] {
+            for is_dir in [false, true] {
+                assert!(
+                    !readonly_flag_denies_writes(is_dir, false, windows),
+                    "a clear flag never denies (windows={windows}, is_dir={is_dir})"
+                );
+            }
+            assert!(
+                readonly_flag_denies_writes(false, true, windows),
+                "a read-only file denies writes (windows={windows})"
+            );
+        }
+        assert!(
+            readonly_flag_denies_writes(true, true, false),
+            "a POSIX read-only directory denies writes"
+        );
+        assert!(
+            !readonly_flag_denies_writes(true, true, true),
+            "a Windows directory's read-only attribute does not deny writes"
+        );
+    }
+
+    #[test]
+    fn effective_permissions_for_readonly_entries_per_platform() {
+        let windows_dir = EffectivePermissions::READ
+            | EffectivePermissions::WRITE
+            | EffectivePermissions::UPDATE_METADATA;
+        let cases = [
+            // (is_dir, readonly, windows, expected)
+            (false, false, false, EffectivePermissions::all()),
+            (true, false, false, EffectivePermissions::all()),
+            (false, false, true, EffectivePermissions::all()),
+            (true, false, true, EffectivePermissions::all()),
+            (false, true, false, EffectivePermissions::READ),
+            (true, true, false, EffectivePermissions::READ),
+            (false, true, true, EffectivePermissions::READ),
+            (true, true, true, windows_dir),
+        ];
+        for (is_dir, readonly, windows, expected) in cases {
+            assert_eq!(
+                effective_permissions_for(is_dir, readonly, windows),
+                expected,
+                "is_dir={is_dir}, readonly={readonly}, windows={windows}"
+            );
+        }
+    }
+
+    // On Windows a directory carrying FILE_ATTRIBUTE_READONLY (as Documents
+    // and Desktop do) stays writable: stat advertises WRITE, check_access
+    // allows writing into it, a new child can be created and deleted, and the
+    // child's delete is not denied for the parent's attribute. A file with the
+    // attribute is still denied write.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_readonly_directory_attribute_does_not_deny_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let backend = backend_over_tempdir(&tmp).await;
+
+        let dir_path = tmp.path().join("marked");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let ro_file_path = dir_path.join("locked.txt");
+        std::fs::write(&ro_file_path, b"body").unwrap();
+        let mut file_permissions = std::fs::metadata(&ro_file_path).unwrap().permissions();
+        file_permissions.set_readonly(true);
+        std::fs::set_permissions(&ro_file_path, file_permissions).unwrap();
+        let mut dir_permissions = std::fs::metadata(&dir_path).unwrap().permissions();
+        dir_permissions.set_readonly(true);
+        std::fs::set_permissions(&dir_path, dir_permissions).unwrap();
+
+        let outcome = async {
+            assert!(
+                std::fs::metadata(&dir_path)
+                    .unwrap()
+                    .permissions()
+                    .readonly(),
+                "set_permissions must set FILE_ATTRIBUTE_READONLY on the directory"
+            );
+            let dir = root.join("marked/").unwrap();
+            let dir_permissions = stat(&backend, &dir).await.effective_permissions.unwrap();
+            assert!(
+                dir_permissions.contains(EffectivePermissions::WRITE),
+                "a read-only-attributed directory advertises WRITE, got {dir_permissions:?}"
+            );
+            let decision = check_access(
+                &backend,
+                &dir,
+                AccessOps {
+                    read: true,
+                    write: true,
+                    delete: false,
+                    update_metadata: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                decision.allowed && !decision.denied_ops.write,
+                "writing into a read-only-attributed directory is allowed: {decision:?}"
+            );
+
+            let child = dir.join("new.txt").unwrap();
+            write_file(&backend, &child, b"created").await;
+            let child_decision = check_access(&backend, &child, all_ops()).await.unwrap();
+            assert!(
+                child_decision.allowed,
+                "a writable child of a read-only-attributed directory allows every \
+                 op, delete included: {child_decision:?}"
+            );
+            backend
+                .delete(
+                    Request::new(DeleteRequest {
+                        address: child,
+                        options: DeleteOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .expect("deleting a child of a read-only-attributed directory succeeds");
+
+            let ro_file = dir.join("locked.txt").unwrap();
+            assert_eq!(
+                stat(&backend, &ro_file).await.effective_permissions,
+                Some(EffectivePermissions::READ),
+                "a read-only file advertises READ only"
+            );
+            let file_decision = check_access(&backend, &ro_file, all_ops()).await.unwrap();
+            assert!(
+                file_decision.denied_ops.write && file_decision.denied_ops.delete,
+                "a read-only file is denied write and delete: {file_decision:?}"
+            );
+        };
+        let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+
+        // Clear both attributes so the tempdir can clean up regardless of the
+        // assertions.
+        for path in [&dir_path, &ro_file_path] {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     // ----- Body::LocalFile write ---------------------------------------------
@@ -5841,15 +9616,29 @@ mod tests {
     /// would pass with the call deleted.
     #[test]
     fn a_listing_entry_is_spelled_the_way_its_root_is() {
-        for path in [
-            "/C:/data/x",
-            "/C|/x",
-            "/srv/assets/a%b",
-            "/srv/assets/a b",
-            "/srv/assets/a\\b",
-            "/srv/assets/a:b",
-            "/srv/assets/plain.usd",
-        ] {
+        // `Url::from_file_path` takes a native absolute path, which on Windows
+        // starts at a drive; there `\` is a separator rather than a name byte.
+        let paths: &[&str] = if cfg!(windows) {
+            &[
+                r"C:\data\x",
+                r"C:\x|y",
+                r"C:\srv\assets\a%b",
+                r"C:\srv\assets\a b",
+                r"C:\srv\assets\a:b",
+                r"C:\srv\assets\plain.usd",
+            ]
+        } else {
+            &[
+                "/C:/data/x",
+                "/C|/x",
+                "/srv/assets/a%b",
+                "/srv/assets/a b",
+                "/srv/assets/a\\b",
+                "/srv/assets/a:b",
+                "/srv/assets/plain.usd",
+            ]
+        };
+        for path in paths {
             let entry = path_to_file_url(Path::new(path)).unwrap();
             assert_eq!(
                 ovstorage_layer::canonicalize(entry.clone()),
@@ -5861,7 +9650,12 @@ mod tests {
         // The whole point, end to end: a Windows root and an entry beneath it
         // are spelled the same way, so the entry is inside the root's node.
         let root = root_url_from_config("C:\\data").unwrap();
-        let entry = path_to_file_url(Path::new("/C:/data/x")).unwrap();
+        let entry = path_to_file_url(Path::new(if cfg!(windows) {
+            r"C:\data\x"
+        } else {
+            "/C:/data/x"
+        }))
+        .unwrap();
         assert_eq!(root.as_str(), "file:///C:/data/");
         assert!(
             entry.as_str().starts_with(root.as_str()),
@@ -5875,11 +9669,15 @@ mod tests {
     /// load error, because the one that matters destroys an authority nothing
     /// downstream can rebuild.
     ///
-    /// `file://server/C:/data/` parses to `file:///C:/data/` with no host at
-    /// all, so `FileBackend::file_path`'s refusal of a non-local authority has
-    /// nothing left to refuse: an operator naming a remote share installs a
-    /// connection over the local disk of the same name, and on Windows a write
-    /// or a delete beneath it lands on `C:\data`.
+    /// `file://server/C:/data/` parsed to `file:///C:/data/` with no host at
+    /// all under `url` 2.5.8, so `FileBackend::file_path`'s refusal of a
+    /// non-local authority had nothing left to refuse: an operator naming a
+    /// remote share installed a connection over the local disk of the same
+    /// name, and on Windows a write or a delete beneath it landed on
+    /// `C:\data`. `url` 2.5.9 keeps the host, but the spelling is still that
+    /// local disk to any parser following the older URL Standard text, so the
+    /// drive-letter rows are refused on their shape, with a diagnostic that
+    /// says so rather than claiming the parse moved them.
     ///
     /// Only the authority is asked about. Normalizing a config address's PATH
     /// is what `address::parse` is for, so the accept half carries the
@@ -5891,24 +9689,40 @@ mod tests {
     #[test]
     fn a_root_whose_parse_moves_it_is_refused() {
         for (spelling, resolved) in [
-            ("file://server/C:/data/", "file:///C:/data/"),
-            ("file://server/C|/data/", "file:///C:/data/"),
+            ("file://server/C:/data/", "file://server/C:/data/"),
+            ("file://server/C|/data/", "file://server/C:/data/"),
+            // `%43` is an unreserved `C`, so this is the same shape once
+            // normalized, though no parser reads it as a drive letter itself.
+            ("file://server/%43:/data/", "file://server/%43:/data/"),
             // The UNC spelling a Windows operator actually writes. It contains
             // no `//` at all, so a raw scan for `scheme://` reports no
-            // authority — while the parser folds the separators, finds one, and
-            // then discards it for the drive letter.
-            (r#"file:\\server\C:\data\"#, "file:///C:/data/"),
+            // authority — while the parser folds the separators and finds one.
+            (r#"file:\\server\C:\data\"#, "file://server/C:/data/"),
         ] {
             let Err(err) = root_url_from_config(spelling) else {
                 panic!("{spelling} must be refused: it parses to {resolved}");
             };
             assert_eq!(err.code(), ErrorCode::InvalidArgument, "{spelling}");
             assert!(
-                err.message().contains(resolved),
-                "{spelling}: the refusal must name what it resolves to, got {}",
+                err.message().contains(resolved)
+                    && err.message().contains("drive letter")
+                    && err.message().contains("serves only local paths"),
+                "{spelling}: the refusal must name the drive letter and what it parses to, got {}",
                 err.message()
             );
         }
+
+        // A move with no drive letter keeps the generic diagnostic, which
+        // names the authority the parse produced.
+        let Err(err) = root_url_from_config(r#"file:\\server\share\data\"#) else {
+            panic!("a backslash UNC spelling creates an authority and must be refused");
+        };
+        assert!(
+            err.message()
+                .contains("does not resolve to the authority its spelling names"),
+            "{}",
+            err.message()
+        );
 
         for spelling in [
             "file:///data/assets/",
@@ -5967,22 +9781,22 @@ mod tests {
         // `FileBackend::path_to_file_url` produces for an entry under that
         // root, so a listing entry and its root agree byte for byte.
         //
-        // What is NOT tested here is that `Url::to_file_path` reads a `C:` first
-        // segment back as a drive, and pretending otherwise was the previous
-        // problem. That decode lives in the `url` crate behind
-        // `#[cfg(windows)]`; the POSIX implementation is a different function
-        // that yields a path to a directory literally named `C:`, and it
-        // returns the same result either way. So no assertion runnable on this
-        // host can distinguish the claim being true from it being false, and a
-        // `cfg!(windows)` arm could not either — the Windows CI leg runs only
-        // the C-source and Python suites, so this test never executes there.
-        //
-        // Stated rather than asserted, because it is load bearing: if that
-        // decode did not hold, every Windows `file:` root would be
-        // unresolvable and no leg would report it. Verified by reading
-        // `url-2.5.8/src/lib.rs:3142-3165`, whose Windows branch accepts
-        // exactly a two-byte `X:` or a four-byte `X%3A` first segment — so both
-        // the canonical spelling and the escaped one it replaces resolve.
+        // The decode is load bearing: if `Url::to_file_path` did not read a
+        // `C:` first segment back as a drive, every Windows `file:` root would
+        // be unresolvable. It lives in the `url` crate behind
+        // `#[cfg(windows)]`; the POSIX implementation yields a path to a
+        // directory literally named `C:`, so only a Windows host can assert it.
+        // The Windows CI leg runs this crate's lib suite, which includes this
+        // test. Both the canonical spelling and the escaped `C%3A` one decode.
+        if cfg!(windows) {
+            for spelling in ["file:///C:/data/", "file:///C%3A/data/"] {
+                assert_eq!(
+                    Url::parse(spelling).unwrap().to_file_path().unwrap(),
+                    Path::new(r"C:\data"),
+                    "{spelling}"
+                );
+            }
+        }
         let err = root_url_from_config("s3://bucket/").unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
@@ -6027,7 +9841,13 @@ mod tests {
         // the resolved filesystem path are asserted for every row: asserting
         // the serialization alone would stay green if the escape were correct
         // and the decode back to a path were not, which is the frame the loss
-        // would move to.
+        // would move to. On Windows each row is put under a drive, since a
+        // driveless root names no native path there.
+        let (drive, url_drive) = if cfg!(windows) {
+            ("C:", "/C:")
+        } else {
+            ("", "")
+        };
         for (path, serialized, resolved) in [
             ("/srv/da#ta", "file:///srv/da%23ta/", "/srv/da#ta/"),
             ("/srv/da?ta", "file:///srv/da%3Fta/", "/srv/da?ta/"),
@@ -6039,7 +9859,15 @@ mod tests {
             ("/srv/a\nb", "file:///srv/a%0Ab/", "/srv/a\nb/"),
             ("/srv/a\rb", "file:///srv/a%0Db/", "/srv/a\rb/"),
         ] {
-            let root = root_url_from_config(path).unwrap();
+            let path = format!("{drive}{path}");
+            let serialized = format!("file://{url_drive}{}", &serialized["file://".len()..]);
+            let resolved = format!("{drive}{resolved}");
+            let resolved = if cfg!(windows) {
+                resolved.replace('/', "\\")
+            } else {
+                resolved
+            };
+            let root = root_url_from_config(&path).unwrap();
             assert_eq!(root.as_str(), serialized, "plain path {path}");
             assert_eq!(
                 file_path(&root).unwrap().to_string_lossy(),

@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The timeout-minutes of verify.yml's jobs, for the ci_budget tests.
+jobs:
+  verify:
+    timeout-minutes: 45
+  test:
+    timeout-minutes: 45
+  integration:
+    timeout-minutes: 45
+  tsan-plugins:
+    timeout-minutes: 90
+  ovtasks:
+    timeout-minutes: 45
+  broker-proto-breaking:
+    timeout-minutes: 45
+  c-source-linux:
+    timeout-minutes: 45
+  c-source-windows:
+    timeout-minutes: 90
+  test-macos:
+    timeout-minutes: 120
+  c-source-macos:
+    timeout-minutes: 90
+  test-python-macos:
+    timeout-minutes: 90
+  test-python-interpreter:
+    timeout-minutes: 45
+  test-python:
+    timeout-minutes: 45
+  dist:
+    timeout-minutes: 45
+  ci-budget:
+    timeout-minutes: 10

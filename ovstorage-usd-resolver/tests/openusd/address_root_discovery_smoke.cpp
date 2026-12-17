@@ -22,8 +22,18 @@
 //   Empty `list_address_roots()` keeps aggregate capabilities all-false but
 //     does not trigger a resolver-owned operational error.
 //
-//   Non-regression: no scheme branch, `unroutedGuard`, or
-//     `findLongestPrefixRoot` remains in the concrete bridge.
+//   Range-read reporting comes from each root's `range_read_strategy`. A
+//     file root is native for `capabilities()`, `rangeReadModeForRoute`, and
+//     stat/read/range/materialize metadata; two file roots each route to
+//     their own native strategy; unrouted identifiers and empty discovery
+//     report `Unavailable`. With the HTTP plugin, a 206 range read through
+//     the loopback server reports native metadata.
+//
+//   Non-regression: no scheme branch, `layer_kind` check, `unroutedGuard`,
+//     or `findLongestPrefixRoot` remains in the concrete bridge.
+//
+//   Route ownership: `routesIdentifier` is true exactly when ovstorage's
+//     live route (`root_info_for`) claims the identifier.
 //
 //   Composite-plugin `owning_target` plumbing. This test has no composite
 //     fixture, so it exercises the
@@ -33,17 +43,18 @@
 //     the identifier→root routing shape composite dispatch will rely
 //     on. A dedicated composite fixture smoke lives separately.
 //
-// The smoke is SDK-on only. It calls `::ovstorage::Stack` directly to
-// build test-only LayerHandles the same way `host_layer_handle_smoke`
+// The smoke is SDK-on only. It calls `ovstorage_cxx17::StackBuilder` directly to
+// build test-only Stacks the same way `host_layer_handle_smoke`
 // does — the two smokes share the "host builds its own Stack" shape.
 
 #include "../support/platform.hpp"
 
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
 #include "ovstorage_usd_resolver/storage_bridge.hpp"
+#include "support/host_stack_builder.hpp"
 #include "support/local_http_server.hpp"
 
-#include "ovstorage.hpp"
+#include "ovstorage_cxx17.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -77,154 +88,131 @@ void writeTextFile(const std::filesystem::path& path, const std::string& text)
     stream << text;
 }
 
-// Build a LayerHandle whose only root is a `file://` connection under
+// Build a Stack whose only root is a `file://` connection under
 // `fileRoot`. Mirrors the shape used by `host_layer_handle_smoke` — the
 // "host builds its own Stack" scenario.
-::ovstorage::LayerHandle buildFileLayer(
-    ::ovstorage::Registry& registry,
+ovstorage_cxx17::Stack buildFileLayer(
+    ovstorage_cxx17::Registry& registry,
     const std::filesystem::path& fileRoot,
     std::string& outMessage)
 {
-    ::ovstorage::Stack stack;
-    auto addLayer = stack.add_layer(registry, "files", "file");
-    if (!addLayer)
-    {
-        outMessage = "add_layer(file) failed: " + addLayer.error().message();
-        return {};
-    }
-
+    ovstorage_cxx17::StackBuilder builder;
+    builder.add_layer(registry, "files", "file");
     const std::string rootUrl =
         ovstorage::usd_resolver::test_support::fileRootUrl(fileRoot);
-
-    ::ovstorage::ConnectionRequest request("file");
-    if (!request.add_config("root", ::ovstorage::ConfigValue::string_(rootUrl)))
-    {
-        outMessage = "add_config(root) rejected " + rootUrl;
-        return {};
-    }
-    auto addConn = stack.add_connection("files", std::move(request));
-    if (!addConn)
-    {
-        outMessage = "add_connection failed: " + addConn.error().message();
-        return {};
-    }
-
-    auto setRoot = stack.set_root("files");
-    if (!setRoot)
-    {
-        outMessage = "set_root failed: " + setRoot.error().message();
-        return {};
-    }
-
-    auto built = ::ovstorage::sync_wait(stack.build());
+    builder.add_connection("files", ovstorage_cxx17::ConnectionRequest("file").config("root", rootUrl));
+    builder.set_root("files");
+    auto built = builder.build();
     if (!built)
     {
-        outMessage = "build failed: " + built.error().message();
+        outMessage = "build failed: " + built.status().to_string();
         return {};
     }
     return std::move(built).value();
 }
 
-// Build a LayerHandle whose Stack has an HTTP layer only. The shipped
+// Build a Stack whose single `file` layer has one connection per
+// directory in `fileRoots`, so `list_address_roots()` reports one root each.
+ovstorage_cxx17::Stack buildMultiRootFileLayer(
+    ovstorage_cxx17::Registry& registry,
+    const std::vector<std::filesystem::path>& fileRoots,
+    std::string& outMessage)
+{
+    ovstorage_cxx17::StackBuilder builder;
+    builder.add_layer(registry, "files", "file");
+    for (const auto& fileRoot : fileRoots)
+    {
+        const std::string rootUrl =
+            ovstorage::usd_resolver::test_support::fileRootUrl(fileRoot);
+        builder.add_connection("files", ovstorage_cxx17::ConnectionRequest("file").config("root", rootUrl));
+    }
+    builder.set_root("files");
+    auto built = builder.build();
+    if (!built)
+    {
+        outMessage = "build failed: " + built.status().to_string();
+        return {};
+    }
+    return std::move(built).value();
+}
+
+// Per-result range metadata must name the expected mode and keep
+// `supportsRangeRead` consistent with it.
+void requireRangeMetadata(
+    const std::optional<ovstorage::usd_resolver::StorageObjectMetadata>& metadata,
+    ovstorage::usd_resolver::StorageRangeReadMode expected,
+    const std::string& label)
+{
+    require(metadata.has_value(), label + ": result carries metadata");
+    if (!metadata.has_value())
+    {
+        return;
+    }
+    require(metadata->rangeReadMode == expected,
+        label + ": rangeReadMode is " + std::string(ovstorage::usd_resolver::toString(expected)) + ", got "
+            + std::string(ovstorage::usd_resolver::toString(metadata->rangeReadMode)));
+    require(metadata->supportsRangeRead
+            == (expected != ovstorage::usd_resolver::StorageRangeReadMode::Unavailable),
+        label + ": supportsRangeRead matches rangeReadMode");
+}
+
+// Build a Stack that has an HTTP layer only. The shipped
 // HTTP plugin advertises `Capabilities::empty()`
 // (ovstorage-plugin-http/src/lib.rs), so its address roots have
 // `supports_write=false` — a read-only route by construction. Requires
 // the plugin dir so we can load libovstorage_plugin_http.so.
-::ovstorage::LayerHandle buildHttpLayer(
-    ::ovstorage::Registry& registry,
+ovstorage_cxx17::Stack buildHttpLayer(
+    ovstorage_cxx17::Registry& registry,
     const std::filesystem::path& pluginDir,
-    std::vector<std::shared_ptr<::ovstorage::Plugin>>& outPins,
     std::string& outMessage,
     std::string rootUrl = "http://127.0.0.1/read-only-fixture/")
 {
     const auto path = (pluginDir / ovstorage::usd_resolver::test_support::providerLibraryName("http")).string();
-    auto loaded = ::ovstorage::Plugin::load(path);
-    if (!loaded)
+    const auto loaded = registry.load_plugin(path);
+    if (!loaded.ok())
     {
-        outMessage = "plugin load(http) failed: " + loaded.error().message();
+        outMessage = "plugin load(http) failed: " + loaded.to_string();
         return {};
     }
-    auto pinned = std::make_shared<::ovstorage::Plugin>(std::move(loaded).value());
-    auto reg = registry.add_plugin(*pinned);
-    if (!reg)
-    {
-        outMessage = "registry.add_plugin(http) failed: " + reg.error().message();
-        return {};
-    }
-    outPins.push_back(std::move(pinned));
 
-    ::ovstorage::Stack stack;
-    auto addLayer = stack.add_layer(registry, "web", "http");
-    if (!addLayer)
-    {
-        outMessage = "add_layer(http) failed: " + addLayer.error().message();
-        return {};
-    }
-    // A syntactically-valid HTTP root URL. The plugin's connection
-    // build validates URL shape but does not probe the host, so
-    // `127.0.0.1/read-only-fixture/` is a safe stand-in for a real
-    // read-only origin. This fixture only reads capabilities off the
-    // built stack — no I/O — so a live server is not required.
-    ::ovstorage::ConnectionRequest request("http");
-    if (!request.add_config(
-            "root_url",
-            ::ovstorage::ConfigValue::string_(std::move(rootUrl))))
-    {
-        outMessage = "add_config(root_url) rejected";
-        return {};
-    }
-    auto addConn = stack.add_connection("web", std::move(request));
-    if (!addConn)
-    {
-        outMessage = "add_connection(http) failed: " + addConn.error().message();
-        return {};
-    }
-    auto setRoot = stack.set_root("web");
-    if (!setRoot)
-    {
-        outMessage = "set_root(web) failed: " + setRoot.error().message();
-        return {};
-    }
-    auto built = ::ovstorage::sync_wait(stack.build());
+    ovstorage_cxx17::StackBuilder builder;
+    builder.add_layer(registry, "web", "http")
+        .add_connection("web", ovstorage_cxx17::ConnectionRequest("http").config("root_url", rootUrl))
+        .set_root("web");
+    auto built = builder.build();
     if (!built)
     {
-        outMessage = "build(http) failed: " + built.error().message();
+        outMessage = "build failed: " + built.status().to_string();
         return {};
     }
     return std::move(built).value();
 }
 
-// Build a LayerHandle whose Stack has a valid "file" layer registration
-// but zero `add_connection` calls — i.e. no address roots at all. Used
-// as the empty-address-roots fixture below.
-::ovstorage::LayerHandle buildEmptyRootsLayer(
-    ::ovstorage::Registry& registry,
+// Build a Stack that has a valid "file" layer registration but zero
+// `add_connection` calls. On POSIX such a layer publishes no address roots,
+// so it is the empty-address-roots fixture below. On Windows ovstorage's file
+// backend serves the whole local filesystem from a connection-less layer
+// (one synthetic `file:///` root; plugin-file.md, "Serving the whole
+// filesystem"), and the smoke checks that contract instead.
+ovstorage_cxx17::Stack buildEmptyRootsLayer(
+    ovstorage_cxx17::Registry& registry,
     std::string& outMessage)
 {
-    ::ovstorage::Stack stack;
-    auto addLayer = stack.add_layer(registry, "files", "file");
-    if (!addLayer)
-    {
-        outMessage = "empty-roots add_layer(file) failed: " + addLayer.error().message();
-        return {};
-    }
-    auto setRoot = stack.set_root("files");
-    if (!setRoot)
-    {
-        outMessage = "empty-roots set_root failed: " + setRoot.error().message();
-        return {};
-    }
-    auto built = ::ovstorage::sync_wait(stack.build());
+    ovstorage_cxx17::StackBuilder builder;
+    builder.add_layer(registry, "files", "file");
+    builder.set_root("files");
+    auto built = builder.build();
     if (!built)
     {
-        outMessage = "empty-roots build failed: " + built.error().message();
+        outMessage = "build failed: " + built.status().to_string();
         return {};
     }
     return std::move(built).value();
 }
 
 // Routing-duplication guard. A regression that reintroduces a scheme branch,
-// raw-prefix matcher, or operational root guard trips without touching CI.
+// provider-kind (`layer_kind`) check, raw-prefix matcher, or operational root
+// guard trips without touching CI.
 // Falls back
 // to "not found on disk → skip" if the smoke happens to run from an
 // install tree without the source (e.g. binary-only rerun).
@@ -254,6 +242,7 @@ bool runRoutingDuplicationGate()
     contents << stream.rdbuf();
     const std::string text = contents.str();
     return text.find("scheme ==") == std::string::npos &&
+        text.find("layer_kind") == std::string::npos &&
         text.find("unroutedGuard") == std::string::npos &&
         text.find("findLongestPrefixRoot") == std::string::npos;
 }
@@ -286,8 +275,8 @@ int main(int argc, char** argv)
     // -------- Scheme-grep guard (static) --------
     // Run first so a regression trips before any dynamic setup.
     require(runRoutingDuplicationGate(),
-        "routing duplication guard: scheme branches and raw-prefix guards are absent from "
-        "src/ovstorage_stack_bridge.cpp");
+        "routing duplication guard: scheme branches, layer_kind checks, and raw-prefix guards are "
+        "absent from src/ovstorage_stack_bridge.cpp");
 
     // -------- Canonical route parity --------
     // The published root does not byte-prefix the encoded spelling below, but
@@ -307,17 +296,19 @@ int main(int argc, char** argv)
             const std::string encodedAddress =
                 authority + "/a/%2e%2e/b/root.usda";
 
-            ::ovstorage::Registry registry;
-            std::vector<std::shared_ptr<::ovstorage::Plugin>> pins;
             std::string message;
+            auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+            require(registry.valid(), "host registry creates: " + message);
             auto handle = buildHttpLayer(
-                registry, *pluginDir, pins, message, rootUrl);
-            require(handle.get() != nullptr,
+                registry, *pluginDir, message, rootUrl);
+            require(handle.valid(),
                 "canonical-route: HTTP stack builds: " + message);
-            if (handle.get() != nullptr)
+            if (handle.valid())
             {
-                const auto direct = ::ovstorage::sync_wait(
-                    handle.stat(encodedAddress, true));
+                ovstorage_cxx17::StatOptions statOptions;
+                statOptions.fields = ovstorage_cxx17::InfoFields::size |
+                    ovstorage_cxx17::InfoFields::etag | ovstorage_cxx17::InfoFields::mtime;
+                const auto direct = handle.stat(encodedAddress, statOptions);
                 require(static_cast<bool>(direct),
                     "canonical-route: direct LayerHandle stat accepts encoded spelling");
 
@@ -354,6 +345,61 @@ int main(int argc, char** argv)
         }
     }
 
+    // -------- HTTP root serves native range reads --------
+    // The HTTP plugin reports a native range-read strategy; a window read
+    // reaches the loopback server as a Range request and returns exactly the
+    // requested bytes with native metadata.
+    if (pluginDir.has_value())
+    {
+        using ovstorage::usd_resolver::test_support::LocalHttpServer;
+        LocalHttpServer server(LocalHttpServer::ExtraObjects{
+            { "/range/root.usda", payload }
+        });
+        require(server.ok(), "http-range: loopback HTTP server starts: " + server.error());
+        if (server.ok())
+        {
+            const std::string rootUrl =
+                "http://127.0.0.1:" + std::to_string(server.port()) + "/range/";
+            const std::string httpAddress = rootUrl + "root.usda";
+
+            std::string message;
+            auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+            require(registry.valid(), "host registry creates: " + message);
+            auto handle = buildHttpLayer(registry, *pluginDir, message, rootUrl);
+            require(handle.valid(), "http-range: HTTP stack builds: " + message);
+            if (handle.valid())
+            {
+                ovstorage::usd_resolver::OvStorageBridgeOptions options;
+                options.layerHandle = std::move(handle);
+                auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
+                require(static_cast<bool>(bridge), "http-range: bridge constructed");
+                if (bridge)
+                {
+                    require(bridge->capabilities().canReadRange,
+                        "http-range: HTTP-only bridge advertises canReadRange");
+                    require(bridge->rangeReadModeForRoute(httpAddress)
+                            == ovstorage::usd_resolver::StorageRangeReadMode::Native,
+                        "http-range: HTTP route reports native range reads");
+
+                    const auto window = bridge->read(
+                        ovstorage::usd_resolver::StorageReadRequest::range(httpAddress, 1, 4));
+                    require(window.status.ok(),
+                        "http-range: range read succeeds: " + window.status.message);
+                    require(std::string(window.bytes.begin(), window.bytes.end()) == payload.substr(1, 4),
+                        "http-range: range read returns exactly the requested window");
+                    requireRangeMetadata(window.metadata,
+                        ovstorage::usd_resolver::StorageRangeReadMode::Native, "http-range: range read");
+                }
+                require(server.extraRequestCount("/range/root.usda") > 0,
+                    "http-range: range read reached the server");
+            }
+        }
+    }
+    else
+    {
+        std::cerr << "http-range: plugin dir not provided; skipping HTTP native range-read fixture\n";
+    }
+
     // -------- canWriteRoute reads capability, not scheme --------
     // Fixture: a bridge with a single HTTP root. The shipped HTTP plugin
     // advertises `supports_write=false`; the bridge must report
@@ -361,13 +407,13 @@ int main(int argc, char** argv)
     // scheme-inferred hint.
     if (pluginDir.has_value())
     {
-        ::ovstorage::Registry registry;
-        std::vector<std::shared_ptr<::ovstorage::Plugin>> pins;
         std::string message;
-        auto handle = buildHttpLayer(registry, *pluginDir, pins, message);
-        require(handle.get() != nullptr,
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
+        auto handle = buildHttpLayer(registry, *pluginDir, message);
+        require(handle.valid(),
             "canWriteRoute-from-capability: HTTP-only host stack builds: " + message);
-        if (handle.get() != nullptr)
+        if (handle.valid())
         {
             ovstorage::usd_resolver::OvStorageBridgeOptions options;
             options.layerHandle = std::move(handle);
@@ -383,6 +429,9 @@ int main(int argc, char** argv)
                 require(!bridge->canWriteRoute(routed),
                     "canWriteRoute-from-capability: canWriteRoute reads Capabilities::supports_write, "
                     "not scheme — HTTP root advertises supports_write=false");
+                require(!bridge->canWriteNoOverwriteRoute(routed),
+                    "canWriteRoute-from-capability: canWriteNoOverwriteRoute reads "
+                    "Capabilities::supports_no_overwrite_write — HTTP root advertises none");
             }
         }
     }
@@ -397,12 +446,13 @@ int main(int argc, char** argv)
     // Case (a): a single file root (write-capable) → all three write bits
     // are true.
     {
-        ::ovstorage::Registry registry;
         std::string message;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
         auto handle = buildFileLayer(registry, root, message);
-        require(handle.get() != nullptr,
+        require(handle.valid(),
             "capabilities any-reduction (write-capable): file host stack builds: " + message);
-        if (handle.get() != nullptr)
+        if (handle.valid())
         {
             ovstorage::usd_resolver::OvStorageBridgeOptions options;
             options.layerHandle = std::move(handle);
@@ -440,16 +490,139 @@ int main(int argc, char** argv)
         }
     }
 
+    // -------- File root serves native range reads --------
+    // The file backend reports a native `range_read_strategy`. The aggregate,
+    // the per-route query, and every per-result metadata block agree, and a
+    // successful whole-object read carries the route's mode rather than
+    // implying it.
+    {
+        std::string message;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
+        auto handle = buildFileLayer(registry, root, message);
+        require(handle.valid(), "file-native-range: file host stack builds: " + message);
+        if (handle.valid())
+        {
+            ovstorage::usd_resolver::OvStorageBridgeOptions options;
+            options.layerHandle = std::move(handle);
+            auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
+            require(static_cast<bool>(bridge), "file-native-range: bridge constructed");
+            if (bridge)
+            {
+                using ovstorage::usd_resolver::StorageRangeReadMode;
+                using ovstorage::usd_resolver::StorageReadRequest;
+                require(bridge->capabilities().canReadRange,
+                    "file-native-range: bridge advertises canReadRange from the root's strategy");
+                require(bridge->rangeReadModeForRoute(fileAddress) == StorageRangeReadMode::Native,
+                    "file-native-range: file route reports native range reads");
+                require(bridge->canWriteRoute(fileAddress),
+                    "file-native-range: file route advertises supports_write");
+                require(bridge->canWriteNoOverwriteRoute(fileAddress),
+                    "file-native-range: file route advertises supports_no_overwrite_write, "
+                    "so a missing-target Update may close create-only");
+                require(bridge->canWriteIfMatchRoute(fileAddress),
+                    "file-native-range: file route advertises supports_if_match_write");
+                require(bridge->routesIdentifier(fileAddress),
+                    "file-native-range: a live route claims an identifier under the file root");
+
+                const auto stated = bridge->stat(fileAddress);
+                require(stated.status.ok(), "file-native-range: stat succeeds: " + stated.status.message);
+                requireRangeMetadata(stated.metadata, StorageRangeReadMode::Native, "file-native-range: stat");
+
+                const auto whole = bridge->read(StorageReadRequest::all(fileAddress));
+                require(whole.status.ok() && std::string(whole.bytes.begin(), whole.bytes.end()) == payload,
+                    "file-native-range: whole-object read returns the payload");
+                requireRangeMetadata(whole.metadata, StorageRangeReadMode::Native,
+                    "file-native-range: whole-object read");
+
+                const auto window = bridge->read(StorageReadRequest::range(fileAddress, 1, 4));
+                require(window.status.ok(), "file-native-range: range read succeeds: " + window.status.message);
+                require(std::string(window.bytes.begin(), window.bytes.end()) == payload.substr(1, 4),
+                    "file-native-range: range read returns exactly the requested window");
+                requireRangeMetadata(window.metadata, StorageRangeReadMode::Native, "file-native-range: range read");
+
+                const auto materialized = bridge->materialize(fileAddress);
+                require(materialized.status.ok() && materialized.lease != nullptr,
+                    "file-native-range: materialize succeeds: " + materialized.status.message);
+                requireRangeMetadata(materialized.metadata, StorageRangeReadMode::Native,
+                    "file-native-range: materialize");
+            }
+        }
+    }
+
+    // -------- Multiple roots report range reads per route --------
+    // One file layer with two connections publishes two address roots. Each
+    // identifier routes to its own root's strategy; an identifier outside
+    // both roots has no range-read route even though the aggregate is true.
+    {
+        const auto alphaRoot = root / "alpha";
+        const auto betaRoot = root / "beta";
+        std::filesystem::create_directories(alphaRoot);
+        std::filesystem::create_directories(betaRoot);
+        writeTextFile(alphaRoot / "root.usda", payload);
+        writeTextFile(betaRoot / "root.usda", payload);
+        const std::string alphaAddress =
+            ovstorage::usd_resolver::test_support::fileUrl(alphaRoot / "root.usda");
+        const std::string betaAddress =
+            ovstorage::usd_resolver::test_support::fileUrl(betaRoot / "root.usda");
+
+        std::string message;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
+        auto handle = buildMultiRootFileLayer(registry, { alphaRoot, betaRoot }, message);
+        require(handle.valid(), "multi-root-range: two-root file stack builds: " + message);
+        if (handle.valid())
+        {
+            const auto discovered = handle.list_address_roots();
+            require(discovered && discovered.value().size() == 2,
+                "multi-root-range: stack publishes two address roots");
+
+            ovstorage::usd_resolver::OvStorageBridgeOptions options;
+            options.layerHandle = std::move(handle);
+            auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
+            require(static_cast<bool>(bridge), "multi-root-range: bridge constructed");
+            if (bridge)
+            {
+                using ovstorage::usd_resolver::StorageRangeReadMode;
+                require(bridge->capabilities().canReadRange,
+                    "multi-root-range: bridge advertises canReadRange");
+                require(bridge->rangeReadModeForRoute(alphaAddress) == StorageRangeReadMode::Native,
+                    "multi-root-range: first root's route reports native range reads");
+                require(bridge->rangeReadModeForRoute(betaAddress) == StorageRangeReadMode::Native,
+                    "multi-root-range: second root's route reports native range reads");
+                require(bridge->rangeReadModeForRoute(fileAddress) == StorageRangeReadMode::Unavailable,
+                    "multi-root-range: identifier outside both roots has no range-read route");
+                require(bridge->routesIdentifier(alphaAddress) && bridge->routesIdentifier(betaAddress),
+                    "multi-root-range: each root's live route claims its own identifier");
+                require(!bridge->routesIdentifier(fileAddress),
+                    "multi-root-range: no live route claims an identifier outside both roots");
+
+                const auto alphaWindow = bridge->read(
+                    ovstorage::usd_resolver::StorageReadRequest::range(alphaAddress, 1, 4));
+                require(alphaWindow.status.ok()
+                        && std::string(alphaWindow.bytes.begin(), alphaWindow.bytes.end()) == payload.substr(1, 4),
+                    "multi-root-range: range read through the first root returns the window");
+                requireRangeMetadata(alphaWindow.metadata, StorageRangeReadMode::Native,
+                    "multi-root-range: first root range read");
+
+                const auto betaStat = bridge->stat(betaAddress);
+                require(betaStat.status.ok(), "multi-root-range: stat through the second root succeeds");
+                requireRangeMetadata(betaStat.metadata, StorageRangeReadMode::Native,
+                    "multi-root-range: second root stat");
+            }
+        }
+    }
+
     // Case (b): HTTP-only bridge (read-only) → all three write bits false.
     if (pluginDir.has_value())
     {
-        ::ovstorage::Registry registry;
-        std::vector<std::shared_ptr<::ovstorage::Plugin>> pins;
         std::string message;
-        auto handle = buildHttpLayer(registry, *pluginDir, pins, message);
-        require(handle.get() != nullptr,
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
+        auto handle = buildHttpLayer(registry, *pluginDir, message);
+        require(handle.valid(),
             "capabilities any-reduction (read-only): HTTP-only host stack builds: " + message);
-        if (handle.get() != nullptr)
+        if (handle.valid())
         {
             ovstorage::usd_resolver::OvStorageBridgeOptions options;
             options.layerHandle = std::move(handle);
@@ -479,12 +652,13 @@ int main(int argc, char** argv)
     // outside that namespace. The bridge maps ovstorage's authoritative
     // NoRoute result; it does not emit a resolver-owned raw-prefix refusal.
     {
-        ::ovstorage::Registry registry;
         std::string message;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
         auto handle = buildFileLayer(registry, root, message);
-        require(handle.get() != nullptr,
+        require(handle.valid(),
             "unrouted-identifier: file-only host stack builds: " + message);
-        if (handle.get() != nullptr)
+        if (handle.valid())
         {
             ovstorage::usd_resolver::OvStorageBridgeOptions options;
             options.layerHandle = std::move(handle);
@@ -500,6 +674,13 @@ int main(int argc, char** argv)
                     root.parent_path() / "ovstorage-usd-resolver-unrouted" / "root.usda");
                 require(!bridge->canWriteRoute(unrouted),
                     "unrouted-identifier: canWriteRoute on unrouted identifier is false");
+                require(!bridge->canWriteNoOverwriteRoute(unrouted),
+                    "unrouted-identifier: canWriteNoOverwriteRoute on unrouted identifier is false");
+                require(!bridge->routesIdentifier(unrouted),
+                    "unrouted-identifier: no live route claims the unrouted identifier");
+                require(bridge->rangeReadModeForRoute(unrouted)
+                        == ovstorage::usd_resolver::StorageRangeReadMode::Unavailable,
+                    "unrouted-identifier: unrouted identifier has no range-read route");
 
                 const auto statResult = bridge->stat(unrouted);
                 require(statResult.status.code
@@ -534,19 +715,25 @@ int main(int argc, char** argv)
 
     // -------- Empty address-root discovery --------
     {
-        ::ovstorage::Registry registry;
+#if defined(_WIN32)
+        constexpr bool connectionLessFileLayerServesFilesystem = true;
+#else
+        constexpr bool connectionLessFileLayerServesFilesystem = false;
+#endif
         std::string message;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
         auto handle = buildEmptyRootsLayer(registry, message);
-        require(handle.get() != nullptr,
+        require(handle.valid(),
             "empty-roots: host stack builds: " + message);
-        if (handle.get() != nullptr)
+        if (handle.valid())
         {
             ovstorage::usd_resolver::OvStorageBridgeOptions options;
             options.layerHandle = std::move(handle);
             auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
             require(static_cast<bool>(bridge),
                 "empty-roots: bridge constructed");
-            if (bridge)
+            if (bridge && !connectionLessFileLayerServesFilesystem)
             {
                 const auto caps = bridge->capabilities();
                 require(!caps.canStat,
@@ -566,6 +753,11 @@ int main(int argc, char** argv)
 
                 require(!bridge->canWriteRoute(fileAddress),
                     "empty-roots: canWriteRoute is false on empty-roots bridge");
+                require(!bridge->canWriteNoOverwriteRoute(fileAddress),
+                    "empty-roots: canWriteNoOverwriteRoute is false on empty-roots bridge");
+                require(bridge->rangeReadModeForRoute(fileAddress)
+                        == ovstorage::usd_resolver::StorageRangeReadMode::Unavailable,
+                    "empty-roots: no range-read route on empty-roots bridge");
 
                 const auto statResult = bridge->stat(fileAddress);
                 require(statResult.status.code
@@ -588,6 +780,32 @@ int main(int argc, char** argv)
                     "empty-roots: materialize reports Unsupported");
                 require(matResult.status.message != "bridge has no address roots",
                     "empty-roots: materialize is delegated to ovstorage");
+            }
+            if (bridge && connectionLessFileLayerServesFilesystem)
+            {
+                // The synthetic `file:///` root routes every drive path, so
+                // the bridge derives full file capabilities from it and the
+                // payload is served through ovstorage.
+                const auto caps = bridge->capabilities();
+                require(caps.canStat && caps.canRead && caps.canReadRange && caps.canMaterialize,
+                    "connection-less file layer (Windows): bridge advertises read capabilities");
+                require(caps.canWrite && caps.canWriteNoOverwrite && caps.canWriteIfMatch,
+                    "connection-less file layer (Windows): bridge advertises write capabilities");
+                require(bridge->canWriteRoute(fileAddress) && bridge->canWriteNoOverwriteRoute(fileAddress),
+                    "connection-less file layer (Windows): the payload address has a write route");
+                require(bridge->rangeReadModeForRoute(fileAddress)
+                        != ovstorage::usd_resolver::StorageRangeReadMode::Unavailable,
+                    "connection-less file layer (Windows): the payload address has a range-read route");
+                const auto statResult = bridge->stat(fileAddress);
+                require(statResult.status.ok(),
+                    "connection-less file layer (Windows): stat succeeds: " + statResult.status.message);
+                const auto readResult = bridge->read(
+                    ovstorage::usd_resolver::StorageReadRequest::all(fileAddress));
+                require(readResult.status.ok(),
+                    "connection-less file layer (Windows): read succeeds: " + readResult.status.message);
+                const auto matResult = bridge->materialize(fileAddress);
+                require(matResult.status.code != ovstorage::usd_resolver::StorageErrorCode::Unsupported,
+                    "connection-less file layer (Windows): materialize is routed: " + matResult.status.message);
             }
         }
     }
@@ -617,12 +835,13 @@ int main(int argc, char** argv)
     // This test has no composite-plugin fixture for a non-null owning target.
     // It covers the plumbing and its "unrouted → nullopt" hard guard.
     {
-        ::ovstorage::Registry registry;
         std::string message;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(message);
+        require(registry.valid(), "host registry creates: " + message);
         auto handle = buildFileLayer(registry, root, message);
-        require(handle.get() != nullptr,
+        require(handle.valid(),
             "resolveOwningTargetForIdentifier: file host stack builds: " + message);
-        if (handle.get() != nullptr)
+        if (handle.valid())
         {
             ovstorage::usd_resolver::OvStorageBridgeOptions options;
             options.layerHandle = std::move(handle);

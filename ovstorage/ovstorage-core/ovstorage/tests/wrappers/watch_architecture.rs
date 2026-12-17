@@ -7,21 +7,55 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ovstorage::layers::{BYTE_CACHE_KIND, METADATA_CACHE_KIND};
 use ovstorage::{
     CancellationToken, ChangeEvent, ChangeKind, ChangeStream, ConfigValue, ConnectionId, ErrorCode,
-    Layer, LayerConfig, LayerHandle, LayerKindDescriptor, LayerSpec, ListOptions, ListPage,
-    ListRequest, ObjectInfo, ObjectKind, ReadRequest, ReadResult, Request, Result, RootInfo,
-    RootInfoChange, RootInfoSnapshot, RootInfoUpdateStream, Stack, StatOptions, StatRequest, Url,
-    WatchDirectoryCursor, WatchDirectoryOptions, WatchDirectoryRequest,
+    InfoFields, Layer, LayerConfig, LayerHandle, LayerKindDescriptor, LayerSpec, ListOptions,
+    ListRequest, ListStream, ObjectInfo, ObjectKind, ReadRequest, ReadResult, Request, Result,
+    RootInfo, RootInfoChange, RootInfoSnapshot, RootInfoUpdateStream, Stack, StatOptions,
+    StatRequest, Url, WatchDirectoryOptions, WatchDirectoryRequest,
 };
 use ovstorage_plugin_cache::{ByteCacheWrapperFactory, MetadataCacheWrapperFactory};
 
 use crate::common::*;
+
+/// Serializes every test in this module against the process-global watch
+/// drain seam slot (see [`arm_activation_sweep`]). There is only one slot: if
+/// two of this module's tests installed a closure concurrently, the second
+/// install would silently replace the first's, leaving the first test's
+/// `wait` with no closure watching for its phase. `arm_activation_sweep`'s
+/// closure additionally filters on the target prefix, which is what rules out
+/// an unrelated drain — including one in a different, concurrently running
+/// test binary, such as `byte_cache::direct_stack_watch_invalidation_drives_invalidation`'s
+/// — satisfying a wait meant for this test's own drain; the prefix filter
+/// does not need this lock's help for that. Holding this permit for a whole
+/// test's body, not just inside `arm_activation_sweep`, is what keeps this
+/// module's own tests from stomping each other's install.
+static WATCH_ARCHITECTURE_TEST_LOCK: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+async fn serialize_watch_architecture_test() -> tokio::sync::OwnedSemaphorePermit {
+    WATCH_ARCHITECTURE_TEST_LOCK
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("watch architecture test lock was closed")
+}
+
+struct WatchDrainSeamGuard {
+    backend: Arc<CacheProbe>,
+}
+
+impl Drop for WatchDrainSeamGuard {
+    fn drop(&mut self) {
+        ovstorage_plugin_cache::clear_watch_drain_seam();
+        self.backend.set_stat_error(None);
+    }
+}
 
 #[derive(Default)]
 struct WatchQueue {
@@ -89,6 +123,11 @@ enum WatchOpen {
         /// An open on exactly this prefix never returns, modelling a watch that
         /// is selected but whose stream has not come up yet.
         stall: Option<Url>,
+        /// Hold the open on exactly this prefix until released, unlike `stall`,
+        /// which never returns. Lets a test arm the activation-sweep seam while
+        /// the open is still parked here, so the drain cannot reach
+        /// `BeforeStream` before the seam is installed.
+        stall_at: Option<(Url, Arc<std::sync::atomic::AtomicBool>)>,
     },
 }
 
@@ -269,6 +308,17 @@ impl Layer for CountingWatchBackend {
         self.inner.descriptor()
     }
 
+    async fn root_info_for(
+        &self,
+        _url: &Url,
+        _cx: &ovstorage::Extensions,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<RootInfo> {
+        let mut root = test_root("mem:///");
+        root.capabilities.supports_watch_directory = self.supports_watch;
+        Ok(root)
+    }
+
     async fn list_address_roots(
         &self,
         _cx: &ovstorage::Extensions,
@@ -313,12 +363,12 @@ impl Layer for CountingWatchBackend {
         self.inner.read(request, cancel).await
     }
 
-    async fn list(
+    async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        self.inner.list(request, cancel).await
+    ) -> Result<ListStream> {
+        self.inner.list_stream(request, cancel).await
     }
 
     async fn watch_directory(
@@ -353,7 +403,7 @@ impl Layer for CountingWatchBackend {
             WatchOpen::Error(code) => {
                 return Err(ovstorage::Error::new(*code, "scripted watch-open error"));
             }
-            WatchOpen::Finite => return Ok(Box::new(std::iter::empty())),
+            WatchOpen::Finite => return Ok(ChangeStream::from_iter(std::iter::empty())),
             WatchOpen::Park => {}
             WatchOpen::Blocked(release) => {
                 while !release.load(Ordering::SeqCst) {
@@ -379,6 +429,7 @@ impl Layer for CountingWatchBackend {
                 allowed,
                 code,
                 stall,
+                stall_at,
             } => {
                 if !request.input.prefix.as_str().starts_with(allowed.as_str()) {
                     return Err(ovstorage::Error::new(*code, "scripted prefix refusal"));
@@ -386,13 +437,20 @@ impl Layer for CountingWatchBackend {
                 if stall.as_ref().is_some_and(|at| *at == request.input.prefix) {
                     std::future::pending::<()>().await;
                 }
+                if let Some((prefix, release)) = stall_at
+                    && request.input.prefix == *prefix
+                {
+                    while !release.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
             }
             WatchOpen::FiniteThenBlocked(release) => {
                 // `opens` was already incremented above: the first open ends
                 // empty to drive a reconnect; the second (and later) open blocks
                 // until released, then parks.
                 if self.queue.opens.load(Ordering::SeqCst) == 1 {
-                    return Ok(Box::new(std::iter::empty()));
+                    return Ok(ChangeStream::from_iter(std::iter::empty()));
                 }
                 while !release.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -400,7 +458,7 @@ impl Layer for CountingWatchBackend {
             }
         }
         self.queue.active.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(CountingWatchStream {
+        Ok(ChangeStream::from_iter(CountingWatchStream {
             queue: self.queue.clone(),
             cancel: cancel.unwrap_or_default(),
         }))
@@ -409,15 +467,10 @@ impl Layer for CountingWatchBackend {
 
 fn byte_config(dir: &std::path::Path) -> LayerConfig {
     std::fs::create_dir_all(dir.join("cache")).unwrap();
-    std::fs::create_dir_all(dir.join("state")).unwrap();
     let mut config = LayerConfig::new();
     config.insert(
         "cache_root".into(),
         ConfigValue::String(dir.join("cache").to_string_lossy().into_owned()),
-    );
-    config.insert(
-        "state_root".into(),
-        ConfigValue::String(dir.join("state").to_string_lossy().into_owned()),
     );
     config.insert("watch_invalidation".into(), ConfigValue::Bool(true));
     config
@@ -472,7 +525,6 @@ fn modified(address: &str) -> ChangeEvent {
         size: None,
         mtime: None,
         at: std::time::SystemTime::now(),
-        cursor: WatchDirectoryCursor::default(),
     }
 }
 
@@ -511,40 +563,79 @@ async fn wait_for(counter: &AtomicUsize, expected: usize, what: &str) {
     );
 }
 
-/// Block until the drain's activation sweep for `address`'s scope has run, then
-/// leave the cache empty for the caller to fill.
+/// A seam armed by [`arm_activation_sweep`], waiting to be released.
+struct ActivationSweepArm {
+    _seam_guard: WatchDrainSeamGuard,
+    reached: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl ActivationSweepArm {
+    /// Blocks until the armed seam fires, then lets the drain proceed. Must
+    /// run after whatever this test held open to reach the seam has been
+    /// released — that release is what lets the drain advance to
+    /// `BeforeStream` at all.
+    async fn wait(self) {
+        let reached = tokio::time::timeout(Duration::from_secs(5), self.reached).await;
+        let _ = self.release.send(());
+        reached
+            .expect("activation sweep seam was not reached within 5 seconds")
+            .expect("watch drain ended before reaching the activation sweep seam");
+    }
+}
+
+/// Installs the process-global watch drain seam and returns a handle the
+/// caller waits on once whatever it is holding open has been released, so the
+/// caller can then leave the cache empty for a fill it knows is ordered after
+/// the drain's activation sweep.
 ///
 /// `wait_for(&backend.queue.active, 1, ..)` is NOT that barrier: the backend
 /// bumps `active` inside its own `watch_directory`, while the cache layer
 /// dispatches the sweep after that call returns and runs it on the blocking
 /// pool. A fill placed on the strength of `active` can therefore be wiped
-/// hundreds of milliseconds later — which is a flake where the test then asserts
-/// the entry survives, and a FALSE GREEN where it asserts the entry is gone,
-/// because a sweep is indistinguishable from the event-driven invalidation those
-/// tests mean to observe.
+/// hundreds of milliseconds later — which is a flake where the test then
+/// asserts the entry survives, and a FALSE GREEN where it asserts the entry is
+/// gone, because a sweep is indistinguishable from the event-driven
+/// invalidation those tests mean to observe.
 ///
-/// The sweep is observable, though: it wipes the entry. The caller's first
-/// `stat` fills the cache *before* the watch opens, so the sweep that open
-/// dispatches is ordered after that fill — and polling until the entry is gone
-/// is an observation that happens-after the sweep. Everything the caller does
-/// next is therefore deterministically post-sweep, with no sleep and no retry
-/// budget. `reopen_re_arms_activation_sweep` uses the same idea against a held
-/// open.
-async fn await_activation_sweep(stack: &Stack, backend: &CountingWatchBackend, address: &Url) {
+/// `target` is the prefix this test's own drain watches. The seam is a single
+/// process-global slot with no notion of which drain fired it, so the closure
+/// filters on `target` and ignores `BeforeStream` from any other drain in the
+/// process — including a root drain some unrelated, concurrently running test
+/// binary target opened, which would otherwise be able to satisfy this wait
+/// for the wrong sweep. `serialize_watch_architecture_test` still serializes
+/// the tests in this module against EACH OTHER's seam installs, since only
+/// one closure can be installed at a time; the `target` filter is what also
+/// makes this robust to drains outside this module's serialization, such as
+/// `byte_cache::direct_stack_watch_invalidation_drives_invalidation`'s.
+///
+/// Must be called, and its `wait` awaited, around the release of whatever
+/// held the target watch's open — arming AFTER release is exactly the race
+/// this exists to remove, because nothing then stops the drain reaching
+/// `BeforeStream` before the seam is installed.
+fn arm_activation_sweep(backend: &CountingWatchBackend, target: &Url) -> ActivationSweepArm {
+    let seam_guard = WatchDrainSeamGuard {
+        backend: backend.inner.clone(),
+    };
     backend.inner.set_stat_error(Some(ErrorCode::Transient));
-    for _ in 0..500 {
-        if stack.stat(stat_request(address), None).await.is_err() {
-            backend.inner.set_stat_error(None);
-            return;
+    let (reached_notice, reached) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let reached_notice = std::sync::Mutex::new(Some(reached_notice));
+    let wait = std::sync::Mutex::new(wait);
+    let target = target.clone();
+    ovstorage_plugin_cache::set_watch_drain_seam(std::sync::Arc::new(move |phase, prefix| {
+        if phase == ovstorage_plugin_cache::WatchDrainPhase::BeforeStream && *prefix == target {
+            if let Some(notice) = reached_notice.lock().unwrap().take() {
+                let _ = notice.send(());
+            }
+            let _ = wait.lock().unwrap().recv();
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    }));
+    ActivationSweepArm {
+        _seam_guard: seam_guard,
+        reached,
+        release,
     }
-    backend.inner.set_stat_error(None);
-    panic!(
-        "the entry primed before the watch opened was never invalidated, so the \
-         activation sweep cannot be ordered against: the caller's fill would \
-         race it"
-    );
 }
 
 async fn prime_caches(stack: &Stack, backend: &CountingWatchBackend) -> (usize, usize) {
@@ -584,6 +675,7 @@ async fn assert_both_caches_invalidated(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cache_drain_invalidates_and_rebuild_hands_over_cleanly() {
+    let _serialize = serialize_watch_architecture_test().await;
     let inner = CacheProbe::new(b"payload", Vec::new());
     let backend = CountingWatchBackend::new(inner);
     let first_dir = tempfile::tempdir().unwrap();
@@ -619,10 +711,11 @@ async fn cache_drain_invalidates_and_rebuild_hands_over_cleanly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_cache_direct_stack_notification_drain_invalidates() {
+    let _serialize = serialize_watch_architecture_test().await;
     let inner = CacheProbe::new(b"payload", Vec::new());
     // The open is HELD, which is what makes the activation sweep orderable.
     // This root drain opens during stack construction, so unlike the scoped
-    // tests there is no pre-open fill for `await_activation_sweep` to watch
+    // tests there is no pre-open fill for `arm_activation_sweep` to watch
     // disappear. Holding the open supplies one: fill while it is blocked, let
     // it through, and the sweep it dispatches is ordered after that fill.
     //
@@ -696,6 +789,7 @@ async fn metadata_cache_direct_stack_notification_drain_invalidates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_invalidation_is_opt_in_and_capability_gated() {
+    let _serialize = serialize_watch_architecture_test().await;
     let enabled_backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -719,6 +813,7 @@ async fn watch_invalidation_is_opt_in_and_capability_gated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_unsupported_watch_falls_back_without_retrying() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -737,6 +832,7 @@ async fn runtime_unsupported_watch_falls_back_without_retrying() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quick_empty_finite_watches_reconnect_with_backoff() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -768,6 +864,7 @@ async fn quick_empty_finite_watches_reconnect_with_backoff() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn root_capability_updates_start_and_stop_drains() {
+    let _serialize = serialize_watch_architecture_test().await;
     let (backend, updates) =
         CountingWatchBackend::with_root_updates(CacheProbe::new(b"payload", Vec::new()));
     let stack = metadata_stack(backend.clone()).await;
@@ -808,6 +905,7 @@ async fn root_capability_updates_start_and_stop_drains() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn root_update_error_resyncs_and_keeps_processing_updates() {
+    let _serialize = serialize_watch_architecture_test().await;
     // The initial update stream errors; the drain manager must resnapshot AND
     // adopt the replacement stream the resnapshot returns. The watch-capable
     // root is announced only on that *replacement* stream (no follow-up delta on
@@ -843,6 +941,7 @@ async fn root_update_error_resyncs_and_keeps_processing_updates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_updated_resync_nudge_resnapshots_and_starts_drain() {
+    let _serialize = serialize_watch_architecture_test().await;
     // An empty `Updated` is a resync nudge (the alias wrapper emits one when its
     // inner `list_address_roots` fails transiently and it cannot compute a precise
     // delta). The drain manager must treat it like a stream error/EOF: resnapshot
@@ -877,6 +976,7 @@ async fn empty_updated_resync_nudge_resnapshots_and_starts_drain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_root_update_eof_resubscribes_and_starts_drain() {
+    let _serialize = serialize_watch_architecture_test().await;
     // The initial update stream ends CLEANLY (its sender is dropped, not an
     // error). A clean EOF is recoverable, not a shutdown: the drain manager must
     // resnapshot AND adopt the replacement stream the resnapshot returns. The
@@ -909,6 +1009,7 @@ async fn clean_root_update_eof_resubscribes_and_starts_drain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retryable_initial_discovery_failure_retries_and_opens_drain() {
+    let _serialize = serialize_watch_architecture_test().await;
     // The FIRST `list_address_roots` fails with a retryable error (backend/broker
     // not ready at startup); the SECOND returns a watch-capable snapshot. The
     // drain manager must NOT give up permanently: it must retry discovery under
@@ -935,6 +1036,7 @@ async fn retryable_initial_discovery_failure_retries_and_opens_drain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nonretryable_initial_discovery_failure_stays_ttl_only() {
+    let _serialize = serialize_watch_architecture_test().await;
     // A non-retryable initial `list_address_roots` failure is terminal: the
     // backend cannot support root discovery, so permanent TTL-only invalidation
     // is correct. The manager must NOT retry and must open no drain.
@@ -967,6 +1069,7 @@ async fn nonretryable_initial_discovery_failure_stays_ttl_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_start_terminal_after_retryable_gives_up_to_ttl_only() {
+    let _serialize = serialize_watch_architecture_test().await;
     // Cold start: the initial discovery fails retryably (Transient), so the
     // manager enters the resubscribe backoff loop. The very next resnapshot then
     // fails with a genuinely terminal error (Internal) while discovery has NEVER
@@ -1008,6 +1111,7 @@ async fn cold_start_terminal_after_retryable_gives_up_to_ttl_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn was_live_then_terminal_resnapshot_keeps_retrying() {
+    let _serialize = serialize_watch_architecture_test().await;
     // Discovery SUCCEEDS once (a live update stream), so the manager has been
     // live. The stream then errors, forcing a resnapshot that fails with a
     // terminal error. Because discovery previously succeeded, a terminal blip is
@@ -1051,6 +1155,7 @@ async fn was_live_then_terminal_resnapshot_keeps_retrying() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn root_removal_sweeps_cached_subtree() {
+    let _serialize = serialize_watch_architecture_test().await;
     let (backend, updates) =
         CountingWatchBackend::with_root_updates(CacheProbe::new(b"payload", Vec::new()));
     let stack = metadata_stack(backend.clone()).await;
@@ -1093,6 +1198,7 @@ async fn root_removal_sweeps_cached_subtree() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_url_route_rebind_reopens_drain() {
+    let _serialize = serialize_watch_architecture_test().await;
     let (backend, updates) =
         CountingWatchBackend::with_root_updates(CacheProbe::new(b"payload", Vec::new()));
     let stack = metadata_stack(backend.clone()).await;
@@ -1142,6 +1248,7 @@ async fn same_url_route_rebind_reopens_drain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reopen_re_arms_activation_sweep() {
+    let _serialize = serialize_watch_architecture_test().await;
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let address = Url::parse("mem:///obj").unwrap();
     let backend = CountingWatchBackend::with_watch_behavior(
@@ -1188,6 +1295,7 @@ async fn reopen_re_arms_activation_sweep() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_drain_stays_bounded_across_principals() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::new(CacheProbe::new(b"payload", Vec::new()));
     let stack = metadata_stack(backend.clone()).await;
     let address = Url::parse("mem:///obj").unwrap();
@@ -1239,6 +1347,7 @@ async fn shared_drain_stays_bounded_across_principals() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn newly_watchable_root_sweeps_only_after_watch_open_succeeds() {
+    let _serialize = serialize_watch_architecture_test().await;
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (updates, root_updates) = futures::channel::mpsc::unbounded();
     let address = Url::parse("mem:///obj").unwrap();
@@ -1256,16 +1365,14 @@ async fn newly_watchable_root_sweeps_only_after_watch_open_succeeds() {
     });
     let stack = metadata_stack(backend.clone()).await;
 
-    stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("mem:///").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    list_request_items(
+        &stack,
+        Request::new(ListRequest {
+            prefix: Url::parse("mem:///").unwrap(),
+            options: ListOptions::default(),
+        }),
+    )
+    .await;
     stack.stat(stat_request(&address), None).await.unwrap();
     let stats_after_fill = backend.inner.stats.load(Ordering::SeqCst);
     assert_eq!(
@@ -1326,6 +1433,7 @@ async fn read_dirs(stack: &Stack, addresses: &[&str]) {
 /// entirely would fail here rather than pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_granted_root_watch_stays_one_watch_however_much_is_read() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::new(CacheProbe::new(b"payload", Vec::new()));
     let dir = tempfile::tempdir().unwrap();
     let stack = cache_stack(backend.clone(), dir.path()).await;
@@ -1359,13 +1467,19 @@ async fn a_granted_root_watch_stays_one_watch_however_much_is_read() {
 /// is what this reddens against.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_root_watches_the_directory_the_cache_reads() {
+    let _serialize = serialize_watch_architecture_test().await;
+    let folder = Url::parse("mem:///folder/").unwrap();
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
         WatchOpen::RefuseUnlessUnder {
-            allowed: Url::parse("mem:///folder/").unwrap(),
+            allowed: folder.clone(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            // Held so the activation-sweep seam can be armed before this open
+            // is allowed to succeed; see `arm_activation_sweep`.
+            stall_at: Some((folder.clone(), Arc::clone(&release))),
         },
     );
     let stack = metadata_stack(backend.clone()).await;
@@ -1374,12 +1488,9 @@ async fn a_refused_root_watches_the_directory_the_cache_reads() {
     let address = Url::parse("mem:///folder/obj").unwrap();
     stack.stat(stat_request(&address), None).await.unwrap();
     stack.stat(stat_request(&address), None).await.unwrap();
-    wait_for(
-        &backend.queue.active,
-        1,
-        "scoped watch on the read directory",
-    )
-    .await;
+    // The scoped open on the read directory is held above, so this counts the
+    // open ATTEMPT, not a live watch: `active` only bumps once it is released.
+    wait_for(&backend.queue.opens, 2, "the held scoped watch open").await;
 
     let prefixes = watched_prefixes(&backend);
     assert_eq!(prefixes[0], "mem:///", "the root is still tried first");
@@ -1394,11 +1505,11 @@ async fn a_refused_root_watches_the_directory_the_cache_reads() {
     // stats above ran before it opened, and every successful open sweeps its
     // prefix before any event is consumed — but `active` does not order against
     // that sweep, so filling on it alone lets the sweep land later and clear the
-    // entry. The polling loop below would then see exactly what an invalidated
-    // entry looks like, with scoped events never processed at all: a false
-    // green, not a flake. Waiting for the earlier entry to disappear is the
-    // barrier, since that observation happens-after the sweep.
-    await_activation_sweep(&stack, &backend, &address).await;
+    // entry. Arming the seam while the open is still held, then releasing it,
+    // orders the fill after the sweep with no race.
+    let sweep = arm_activation_sweep(&backend, &folder);
+    release.store(true, Ordering::SeqCst);
+    sweep.wait().await;
     stack.stat(stat_request(&address), None).await.unwrap();
     stack.stat(stat_request(&address), None).await.unwrap();
     let stats_before = backend.inner.stats.load(Ordering::SeqCst);
@@ -1434,6 +1545,7 @@ async fn a_refused_root_watches_the_directory_the_cache_reads() {
 /// cached below and left unwatched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_drain_owning_layer_registers_a_listing_it_does_not_cache() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -1441,6 +1553,7 @@ async fn the_drain_owning_layer_registers_a_listing_it_does_not_cache() {
             allowed: Url::parse("mem:///folder/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            stall_at: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1448,16 +1561,14 @@ async fn the_drain_owning_layer_registers_a_listing_it_does_not_cache() {
     wait_for(&backend.queue.opens, 1, "refused root watch").await;
 
     let prefix = Url::parse("mem:///folder/").unwrap();
-    stack
-        .list(
-            Request::new(ListRequest {
-                prefix: prefix.clone(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    list_request_items(
+        &stack,
+        Request::new(ListRequest {
+            prefix: prefix.clone(),
+            options: ListOptions::default(),
+        }),
+    )
+    .await;
     wait_for(
         &backend.queue.active,
         1,
@@ -1495,6 +1606,7 @@ async fn the_drain_owning_layer_registers_a_listing_it_does_not_cache() {
 /// the loaded-plugin composition, which is a stated bound on the PR.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_byte_layer_lifecycle_sweep_reaches_the_metadata_cache() {
+    let _serialize = serialize_watch_architecture_test().await;
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
@@ -1552,6 +1664,7 @@ async fn a_byte_layer_lifecycle_sweep_reaches_the_metadata_cache() {
 /// purpose — see `ByteCacheWrapper::list`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_directory_only_listing_registers_no_candidate() {
+    let _serialize = serialize_watch_architecture_test().await;
     let items: Vec<ObjectInfo> = (0..64)
         .map(|i| {
             let mut info = object_info(Url::parse(&format!("mem:///d/sub{i}/")).unwrap(), 0);
@@ -1581,16 +1694,14 @@ async fn an_oversized_directory_only_listing_registers_no_candidate() {
         .unwrap();
     wait_for(&backend.queue.opens, 1, "refused root watch").await;
 
-    stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("mem:///d/").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    list_request_items(
+        &stack,
+        Request::new(ListRequest {
+            prefix: Url::parse("mem:///d/").unwrap(),
+            options: ListOptions::default(),
+        }),
+    )
+    .await;
 
     // The root's watch is refused, so any scoped probe would be this listing's.
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1616,6 +1727,7 @@ async fn an_oversized_directory_only_listing_registers_no_candidate() {
 /// the common path was already covered, which is why the gate survived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_etagless_read_still_registers_its_directory() {
+    let _serialize = serialize_watch_architecture_test().await;
     let probe = CacheProbe::new(b"payload", Vec::new());
     probe.stat_omits_validator.store(true, Ordering::SeqCst);
     let backend = CountingWatchBackend::with_watch_behavior(
@@ -1670,6 +1782,7 @@ async fn an_etagless_read_still_registers_its_directory() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_drain_owning_layer_registers_where_a_body_commits() {
+    let _serialize = serialize_watch_architecture_test().await;
     let probe = CacheProbe::new(b"payload", Vec::new());
     probe.omit_stat_validator();
     let backend = CountingWatchBackend::with_watch_behavior(
@@ -1679,6 +1792,7 @@ async fn the_drain_owning_layer_registers_where_a_body_commits() {
             allowed: Url::parse("mem:///folder/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            stall_at: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1726,6 +1840,7 @@ async fn the_drain_owning_layer_registers_where_a_body_commits() {
             allowed: Url::parse("mem:///streamed/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            stall_at: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1757,11 +1872,11 @@ async fn the_drain_owning_layer_registers_where_a_body_commits() {
     drop(stack);
 }
 
-/// A `full_metadata` stat is a cache entry too: the metadata layer below
-/// stores it under the flags it was fetched with, so the drain-owning layer
-/// registers its directory exactly as it does for a default stat.
+/// The metadata layer caches a stat requesting all fields, so the drain-owning
+/// layer registers its directory just as it does for a default stat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_drain_owning_layer_registers_a_full_metadata_stat() {
+async fn the_drain_owning_layer_registers_a_stat_requesting_all_fields() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -1769,6 +1884,7 @@ async fn the_drain_owning_layer_registers_a_full_metadata_stat() {
             allowed: Url::parse("mem:///folder/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            stall_at: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1780,23 +1896,23 @@ async fn the_drain_owning_layer_registers_a_full_metadata_stat() {
             Request::new(StatRequest {
                 address: Url::parse("mem:///folder/full").unwrap(),
                 options: StatOptions {
-                    full_metadata: true,
+                    fields: InfoFields::all(),
                     versioned_address: false,
                 },
             }),
             None,
         )
         .await
-        .expect("the probe answers a full_metadata stat");
+        .expect("the probe answers a stat requesting all fields");
     wait_for(
         &backend.queue.active,
         1,
-        "scoped watch from a full_metadata stat",
+        "scoped watch from a stat requesting all fields",
     )
     .await;
     assert!(
         watched_prefixes(&backend).contains(&"mem:///folder/".to_string()),
-        "a full_metadata stat fills a row below, so its directory is watched, got {:?}",
+        "a stat requesting all fields fills a row below, so its directory is watched, got {:?}",
         watched_prefixes(&backend)
     );
     drop(stack);
@@ -1815,6 +1931,7 @@ async fn the_drain_owning_layer_registers_a_full_metadata_stat() {
 /// scoped test on that build goes through `read` or `list`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_drain_owning_layer_registers_a_stat_that_answers_not_found() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -1822,6 +1939,7 @@ async fn the_drain_owning_layer_registers_a_stat_that_answers_not_found() {
             allowed: Url::parse("mem:///folder/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            stall_at: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1857,16 +1975,14 @@ async fn the_drain_owning_layer_registers_a_stat_that_answers_not_found() {
         )
         .await
         .expect_err("the scripted stat error still applies");
-    stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("mem:///other/?page=2").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    list_request_items(
+        &stack,
+        Request::new(ListRequest {
+            prefix: Url::parse("mem:///other/?page=2").unwrap(),
+            options: ListOptions::default(),
+        }),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         backend.queue.opens.load(Ordering::SeqCst),
@@ -1898,6 +2014,7 @@ async fn the_drain_owning_layer_registers_a_stat_that_answers_not_found() {
 /// control "proves" being the one the refusal opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_read_registers_no_watch_candidate() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -1905,6 +2022,7 @@ async fn a_refused_read_registers_no_watch_candidate() {
             allowed: Url::parse("mem:///folder/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: None,
+            stall_at: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1957,6 +2075,7 @@ async fn a_refused_read_registers_no_watch_candidate() {
 /// others would spend the probe budget on a guess.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_refusal_narrows_the_watch() {
+    let _serialize = serialize_watch_architecture_test().await;
     for code in [ErrorCode::Unsupported, ErrorCode::Internal] {
         let backend = CountingWatchBackend::with_watch_behavior(
             CacheProbe::new(b"payload", Vec::new()),
@@ -2007,6 +2126,7 @@ async fn only_a_refusal_narrows_the_watch() {
 /// flip, not a property.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deployment_that_grants_no_watch_probes_a_bounded_number_of_times() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -2055,6 +2175,9 @@ async fn a_deployment_that_grants_no_watch_probes_a_bounded_number_of_times() {
 /// the rule: nothing but the narrower drain can be reporting this subtree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_narrower_watch_is_kept_until_its_cover_actually_opens() {
+    let _serialize = serialize_watch_architecture_test().await;
+    let scope = Url::parse("mem:///a/b/").unwrap();
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -2062,6 +2185,9 @@ async fn a_narrower_watch_is_kept_until_its_cover_actually_opens() {
             allowed: Url::parse("mem:///a/").unwrap(),
             code: ErrorCode::PermissionDenied,
             stall: Some(Url::parse("mem:///a/").unwrap()),
+            // Held so the activation-sweep seam can be armed before this open
+            // is allowed to succeed; see `arm_activation_sweep`.
+            stall_at: Some((scope.clone(), Arc::clone(&release))),
         },
     );
     let stack = metadata_stack(backend.clone()).await;
@@ -2069,13 +2195,18 @@ async fn a_narrower_watch_is_kept_until_its_cover_actually_opens() {
 
     let address = Url::parse("mem:///a/b/obj").unwrap();
     stack.stat(stat_request(&address), None).await.unwrap();
-    wait_for(&backend.queue.active, 1, "scoped watch on mem:///a/b/").await;
+    // The scoped open on mem:///a/b/ is held above, so this counts the open
+    // ATTEMPT, not a live watch: `active` only bumps once it is released.
+    wait_for(&backend.queue.opens, 2, "the held scoped watch open").await;
 
     // Fill AFTER the watch is live AND after the activation sweep that open
     // dispatches has run. Filling on `active` alone proves nothing: the sweep
     // is dispatched after the backend returns the stream, so it can land later
-    // and wipe the entry.
-    await_activation_sweep(&stack, &backend, &address).await;
+    // and wipe the entry. Arming the seam while the open is still held, then
+    // releasing it, orders the fill after the sweep with no race.
+    let sweep = arm_activation_sweep(&backend, &scope);
+    release.store(true, Ordering::SeqCst);
+    sweep.wait().await;
     stack.stat(stat_request(&address), None).await.unwrap();
     backend.inner.set_stat_error(Some(ErrorCode::Transient));
     stack
@@ -2086,16 +2217,14 @@ async fn a_narrower_watch_is_kept_until_its_cover_actually_opens() {
 
     // A listing of the parent registers a candidate that would cover the scope
     // above — but its own watch stalls and never opens.
-    stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("mem:///a/").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    list_request_items(
+        &stack,
+        Request::new(ListRequest {
+            prefix: Url::parse("mem:///a/").unwrap(),
+            options: ListOptions::default(),
+        }),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         backend.queue.active.load(Ordering::SeqCst),
@@ -2123,6 +2252,7 @@ async fn a_narrower_watch_is_kept_until_its_cover_actually_opens() {
 /// it switched off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retiring_a_scope_that_never_opened_does_not_sweep() {
+    let _serialize = serialize_watch_architecture_test().await;
     let backend = CountingWatchBackend::with_watch_behavior(
         CacheProbe::new(b"payload", Vec::new()),
         true,
@@ -2168,6 +2298,7 @@ async fn retiring_a_scope_that_never_opened_does_not_sweep() {
 /// grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_recursive_scope_is_watched_narrowly_rather_than_denied() {
+    let _serialize = serialize_watch_architecture_test().await;
     let address = Url::parse("mem:///folder/obj").unwrap();
     let folder = Url::parse("mem:///folder/").unwrap();
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2207,14 +2338,20 @@ async fn a_refused_recursive_scope_is_watched_narrowly_rather_than_denied() {
         opens.contains(&("mem:///folder/".to_string(), false)),
         "and the refusal must be retried with the smaller ask, got {opens:?}"
     );
-    release.store(true, Ordering::SeqCst);
 
     // And the narrowed watch is a real invalidation path, not just an open
     // stream. Fill AFTER it is live AND after its activation sweep: the stats
     // above ran while the successful open was held, whose sweep removes their
     // entry before any event is consumed. Waiting for that entry to disappear
     // is the barrier.
-    await_activation_sweep(&stack, &backend, &address).await;
+    //
+    // The seam must be armed before the hold is released: the open still
+    // parked inside the backend is what guarantees the drain cannot reach
+    // `BeforeStream` before the seam is installed. Releasing first would race
+    // the seam exactly as the deleted polling helper raced the sweep.
+    let sweep = arm_activation_sweep(&backend, &folder);
+    release.store(true, Ordering::SeqCst);
+    sweep.wait().await;
     stack.stat(stat_request(&address), None).await.unwrap();
     stack.stat(stat_request(&address), None).await.unwrap();
     let stats_before = backend.inner.stats.load(Ordering::SeqCst);

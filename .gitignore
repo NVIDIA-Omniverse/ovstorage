@@ -69,3 +69,7 @@ swarmtools/
 /.deps/
 /.venv/
 /docs/_build/
+/build/
+/.deps/
+/.venv/
+/docs/_build/

@@ -224,9 +224,8 @@ pub async fn gather_contested_roots(stack: &Stack) -> ovstorage::Result<Vec<Cont
 /// they do. There is no runtime alias-introspection slot on the `Layer` API, so
 /// the rules are read back from the built stack's spec — the same
 /// `ConfigValue::Toml` fragment the alias factory parses. Each rule's reported
-/// visibility is the longest-prefix match over the layer's `visibility`
-/// overrides applied to its `from` prefix (default `Visible`), mirroring how the
-/// alias layer advertises its synthesized roots.
+/// visibility is always `Visible`: presentation belongs to a separate `hide`
+/// layer and is reflected by the address-root report rather than alias rules.
 pub fn gather_aliases(stack: &Stack) -> ovstorage::Result<Vec<AliasEntry>> {
     let mut entries = Vec::new();
     for layer in stack
@@ -236,14 +235,12 @@ pub fn gather_aliases(stack: &Stack) -> ovstorage::Result<Vec<AliasEntry>> {
         .filter(|l| l.kind == ovstorage::layers::ALIAS_KIND)
     {
         let rules = parse_toml_config::<AliasRuleSet>(layer.config.get("aliases"))?;
-        let visibility = parse_toml_config::<VisibilityRuleSet>(layer.config.get("visibility"))?;
         for (index, rule) in rules.aliases.into_iter().enumerate() {
-            let vis = visibility_for(&rule.from, &visibility.visibility);
             entries.push(AliasEntry {
                 id: format!("{}[{}]", layer.name, index),
                 from: redact_message(&rule.from).into_owned(),
                 to: redact_message(&rule.to).into_owned(),
-                visibility: vis,
+                visibility: "Visible".to_string(),
             });
         }
     }
@@ -262,18 +259,6 @@ struct AliasRuleToml {
     to: String,
 }
 
-#[derive(Default, Deserialize)]
-struct VisibilityRuleSet {
-    #[serde(default, alias = "entry")]
-    visibility: Vec<VisibilityRuleToml>,
-}
-
-#[derive(Deserialize)]
-struct VisibilityRuleToml {
-    address: String,
-    visibility: String,
-}
-
 /// Parse an alias-layer `ConfigValue::Toml` config fragment into `T`. Absent or
 /// non-Toml config yields the default (empty rule set) so a partially-configured
 /// alias layer still reports whatever rules it does declare.
@@ -288,37 +273,6 @@ fn parse_toml_config<T: Default + serde::de::DeserializeOwned>(
             )
         }),
         _ => Ok(T::default()),
-    }
-}
-
-/// Longest-prefix visibility override covering `from` (default `Visible`).
-fn visibility_for(from: &str, rules: &[VisibilityRuleToml]) -> String {
-    let Ok(from_url) = ovstorage::address::parse(from) else {
-        return "Visible".to_string();
-    };
-    let matched = rules
-        .iter()
-        .filter_map(|rule| {
-            let prefix = ovstorage::address::parse(&rule.address).ok()?;
-            ovstorage::address::is_ancestor_or_self(&prefix, &from_url)
-                .then(|| (prefix.as_str().len(), rule.visibility.as_str()))
-        })
-        .max_by_key(|(len, _)| *len);
-    match matched {
-        Some((_, vis)) => normalize_visibility(vis),
-        None => "Visible".to_string(),
-    }
-}
-
-/// Render a snake_case config visibility value in the same casing the rest of
-/// the doctor report uses for `AddressVisibility` (`Visible`/`Hidden`/
-/// `Suppressed`), passing anything unrecognized through verbatim.
-fn normalize_visibility(value: &str) -> String {
-    match value {
-        "visible" => "Visible".to_string(),
-        "hidden" => "Hidden".to_string(),
-        "suppressed" => "Suppressed".to_string(),
-        other => other.to_string(),
     }
 }
 
@@ -438,10 +392,6 @@ inner = "file"
 from = "ov:///pub/"
 to = "{root}"
 
-[[ovstorage.layers.alias.visibility]]
-address = "{root}"
-visibility = "suppressed"
-
 [ovstorage.layers.file]
 kind = "file"
 
@@ -470,8 +420,6 @@ root = "{root}"
             "rewrite target should be the physical root: {}",
             aliases[0].to
         );
-        // The suppressed override targets the physical `to`, which does not
-        // prefix the virtual `from`, so the advertised alias root is Visible.
         assert_eq!(aliases[0].visibility, "Visible");
     }
 
@@ -513,6 +461,10 @@ root = "{root}"
     #[test]
     fn doctor_address_root_entry_carries_the_owning_connection_id() {
         let root = ovstorage::RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: ovstorage::address::parse("s3://bucket/").unwrap(),
             display_name: Some("bucket".into()),
             layer_kind: "s3".into(),
@@ -533,22 +485,5 @@ root = "{root}"
 
         assert_eq!(json["connection_id"], "c1");
         assert_eq!(json["user_metadata"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn visibility_for_uses_longest_prefix_match() {
-        let rules = vec![
-            VisibilityRuleToml {
-                address: "ov:///a/".into(),
-                visibility: "hidden".into(),
-            },
-            VisibilityRuleToml {
-                address: "ov:///a/b/".into(),
-                visibility: "suppressed".into(),
-            },
-        ];
-        assert_eq!(visibility_for("ov:///a/b/c/", &rules), "Suppressed");
-        assert_eq!(visibility_for("ov:///a/x/", &rules), "Hidden");
-        assert_eq!(visibility_for("ov:///z/", &rules), "Visible");
     }
 }

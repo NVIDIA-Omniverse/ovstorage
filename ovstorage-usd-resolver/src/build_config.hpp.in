@@ -3,10 +3,9 @@
 //
 // Generated from src/build_config.hpp.in by CMake.
 //
-// The values below are populated from the `OVS_USD_RESOLVER_URI_SCHEMES`
-// CMake cache variable at configure time and shared between the OpenUSD
-// plugInfo advertisement and the compiled claim gate so the two views of
-// what schemes this build handles cannot diverge.
+// The core normalizes identifiers for this fixed set of remote URI schemes.
+// A storage may narrow the set. It is neither a CMake option nor advertised
+// in plugInfo.
 
 #pragma once
 

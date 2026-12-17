@@ -78,6 +78,8 @@ def test_runtime_export_lists_match_the_package_surface() -> None:
         "PluginRegistry",
         "Stack",
         "AsyncChangeEventStream",
+        "AsyncAddressRootSnapshotStream",
+        "AsyncConnectionSnapshotStream",
         "ChangeEvent",
         "file",
         "plugin",
@@ -152,8 +154,19 @@ def test_built_layer_result_shapes_type_check_strictly() -> None:
             data, info = await built.read("memory://typing/object")
             assert isinstance(data, bytes)
             assert isinstance(info, ovstorage.Info)
-            stream = await built.watch_directory("memory://typing/")
+            stream, info = await built.read_stream(
+                "memory://typing/object",
+                if_match=None,
+                range_start=0,
+                range_end_inclusive=3,
+                max_bytes=4,
+            )
+            assert isinstance(info, ovstorage.Info)
+            async for chunk in stream:
+                assert isinstance(chunk, bytes)
             await stream.aclose()
+            watch = await built.watch_directory("memory://typing/")
+            await watch.aclose()
             # `create_task` takes a `Coroutine`, so this only type-checks while
             # the stubs declare `async def` — the static half of the contract
             # that tests/test_coroutine_contract.py pins at runtime.
@@ -161,6 +174,27 @@ def test_built_layer_result_shapes_type_check_strictly() -> None:
                 built.stat("memory://typing/object")
             )
             assert isinstance(await task, ovstorage.Info)
+        """
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_layerbase_snapshot_streams_type_check_strictly() -> None:
+    result = _strict_mypy(
+        """
+        import ovstorage
+
+        async def watch(layer: ovstorage.LayerBase) -> None:
+            roots_stream: ovstorage.AsyncAddressRootSnapshotStream = (
+                await layer.watch_address_roots()
+            )
+            roots: list[ovstorage.AddressRoot] = await anext(roots_stream)
+            await roots_stream.aclose()
+            connections_stream: ovstorage.AsyncConnectionSnapshotStream = (
+                await layer.watch_connections()
+            )
+            connections: list[ovstorage.Connection] = await anext(connections_stream)
+            await connections_stream.aclose()
         """
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -174,6 +208,76 @@ def test_layerbase_auth_stream_exposes_aclose_type_check_strictly() -> None:
         async def authenticate(layer: ovstorage.LayerBase) -> None:
             stream = await layer.authenticate_connection("test", "connection-id")
             await stream.aclose()
+        """
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_layerbase_connection_management_type_checks_strictly() -> None:
+    result = _strict_mypy(
+        """
+        from typing_extensions import assert_type
+
+        import ovstorage
+
+        async def manage(
+            layer: ovstorage.LayerBase, request: ovstorage.ConnectionRequest
+        ) -> None:
+            conn = await layer.add_connection(target="test", request=request)
+            assert_type(conn, ovstorage.Connection)
+            updated = await layer.update_connection_attributes(
+                "test",
+                conn.id,
+                display_name="Renamed",
+                user_metadata={"k": "v"},
+            )
+            assert_type(updated, ovstorage.Connection)
+            assert_type(
+                await layer.update_connection_attributes(
+                    target="test", connection_id=conn.id, user_metadata={"k": None}
+                ),
+                ovstorage.Connection,
+            )
+            await layer.update_connection_attributes("test", conn.id)
+            await layer.update_connection_attributes(
+                "test", conn.id,
+                display_name=None, user_metadata=None,
+            )
+            assert_type(
+                await layer.remove_connection(target="test", connection_id=conn.id),
+                None,
+            )
+
+        async def use(stack: ovstorage.Stack) -> None:
+            built = await stack.build()
+            await manage(built, ovstorage.ConnectionRequest("test"))
+            imported = ovstorage.LayerBase.import_handle(built.export_handle(capsule=True))
+            await manage(imported, ovstorage.ConnectionRequest("test"))
+        """
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_python_layer_list_stream_override_type_checks_strictly() -> None:
+    result = _strict_mypy(
+        """
+        from collections.abc import AsyncIterator
+
+        import ovstorage
+
+        class NativeLayer(ovstorage.LayerBase):
+            async def list_stream(
+                self,
+                prefix: str,
+                recursive: bool = False,
+                fields: int = 0,
+                versioned_address: bool = False,
+            ) -> AsyncIterator[ovstorage.Info]:
+                del prefix, recursive, fields, versioned_address
+                async def entries() -> AsyncIterator[ovstorage.Info]:
+                    if False:
+                        yield await self.stat("memory://typing/unreachable")
+                return entries()
         """
     )
     assert result.returncode == 0, result.stdout + result.stderr

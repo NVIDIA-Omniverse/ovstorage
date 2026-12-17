@@ -4,6 +4,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod connlib;
+pub mod dial;
 pub mod error;
 pub mod redact;
 pub mod runtime;

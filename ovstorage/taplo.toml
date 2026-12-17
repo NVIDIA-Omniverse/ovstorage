@@ -7,10 +7,9 @@
 
 include = ["**/*.toml"]
 # `target/`, `dist/`, and `_archive/` are build/output trees, not source.
-# `ovstorage-services/` is vendored source-of-truth and must not be reformatted
-# in place. Everything else — root TOMLs, `.cargo/config.toml`, every crate
+# Everything else — root TOMLs, `.cargo/config.toml`, every crate
 # `Cargo.toml`, and the Python crate's `pyproject.toml` — gets formatted.
-exclude = ["**/target/**", "dist/**", "_archive/**", "ovstorage-services/**"]
+exclude = ["**/target/**", "dist/**", "_archive/**"]
 
 [formatting]
 # Modest knobs that read well on a 100-col terminal and keep

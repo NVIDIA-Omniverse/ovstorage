@@ -19,10 +19,10 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use types::{DiscoverInterfaceQuery, ServiceInterface, SupportedTransport, TransportSettings};
 
 pub fn discovery_url(host: &str) -> String {
-    let scheme = match parse_authority(host) {
-        Some(auth) if is_local_cleartext(&auth) => "ws",
-        Some(_) => "wss",
-        None => "wss",
+    let scheme = if is_local_cleartext(host) {
+        "ws"
+    } else {
+        "wss"
     };
     let rendered = parse_authority(host)
         .map(|a| a.render())
@@ -146,7 +146,11 @@ fn is_valid_dns_name(s: &str) -> bool {
     !s.starts_with('.') && !s.ends_with('.')
 }
 
-fn is_local_cleartext(auth: &Authority) -> bool {
+/// Whether a server authority qualifies for a local cleartext connection.
+pub fn is_local_cleartext(authority: &str) -> bool {
+    let Some(auth) = parse_authority(authority) else {
+        return false;
+    };
     match &auth.host {
         HostPart::Name(n) => n == "localhost" || n.ends_with(".local"),
         HostPart::V4(a) => {
@@ -293,13 +297,12 @@ fn url_from_transport_inner(transport: &TransportSettings) -> Option<String> {
 pub fn url_from_transport(transport: &TransportSettings) -> Option<String> {
     match url_from_transport_inner(transport) {
         Some(url) => {
-            tracing::debug!(transport_name = %transport.name, %url, "nucleus discovery: transport URL resolved");
+            tracing::debug!(transport_name = %transport.name, "nucleus discovery: transport URL resolved");
             Some(url)
         }
         None => {
             tracing::warn!(
                 transport_name = %transport.name,
-                params = %transport.params,
                 "nucleus discovery: transport params invalid or missing host/port"
             );
             None
@@ -536,6 +539,37 @@ mod tests {
             meta: HashMap::new(),
         };
         assert!(url_from_transport(&transport).is_none());
+    }
+
+    #[test]
+    fn transport_diagnostics_keep_credentials_out_of_logs() {
+        const SECRET: &str = "discovery-test-secret";
+        let logs = ovstorage_test_log::ThreadLogs::start();
+        let url = format!("wss://services.invalid/tokens?access_token={SECRET}");
+        let mut transport = TransportSettings {
+            name: "websocket".into(),
+            params: serde_json::json!({ "url": url }).to_string(),
+            meta: HashMap::new(),
+        };
+        assert_eq!(
+            url_from_transport(&transport).as_deref(),
+            Some(url.as_str())
+        );
+
+        transport.params = serde_json::json!({ "access_token": SECRET }).to_string();
+        assert!(url_from_transport(&transport).is_none());
+
+        assert_eq!(
+            logs.matching(tracing::Level::DEBUG, "transport URL resolved")
+                .len(),
+            1
+        );
+        assert_eq!(
+            logs.matching(tracing::Level::WARN, "transport params invalid")
+                .len(),
+            1
+        );
+        assert!(logs.lines().iter().all(|line| !line.contains(SECRET)));
     }
 
     #[test]

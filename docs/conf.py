@@ -41,6 +41,7 @@ extensions = [
     "sphinx_design",
     "sphinxcontrib.mermaid",
     "github_links",
+    "site_metadata",
 ]
 
 root_doc = "docs/index"
@@ -79,6 +80,9 @@ github_links_branch = os.environ.get("DOCS_GITHUB_REF", "main")
 # -- Options for HTML output -------------------------------------------------
 html_theme = "nvidia_sphinx_theme"
 html_title = "ovstorage"
+# The published site's address. Each page's canonical link uses it, and so do
+# the sitemap.xml, robots.txt and llms.txt that _ext/site_metadata.py writes.
+html_baseurl = os.environ.get("DOCS_BASE_URL", "https://nvidia-omniverse.github.io/ovstorage/")
 
 html_theme_options = {
     "collapse_navigation": False,

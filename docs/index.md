@@ -1,7 +1,15 @@
+---
+description: >-
+  ovstorage is one storage API for local files, HTTP, S3, Azure Blob Storage,
+  Google Cloud Storage, Hugging Face Hub and Omniverse Nucleus, from Python,
+  Rust, C, C++, a CLI and MCP, with an OpenUSD resolver that opens and saves
+  remote USD stages.
+---
+
 # NVIDIA ovstorage
 
-The storage library publishes packages. No resolver wheels are published for
-this release; build the resolver for the supported host SDK as described in
+The storage library publishes packages. No native resolver wheels are published
+(only the pure-Python resolver front wheel is on PyPI); build the resolver for the supported host SDK as described in
 [getting started](getting-started.md).
 
 **ovstorage** gives an application one API for reading and writing content across local, HTTP, cloud, and service-backed storage, without binding its code to a single storage SDK. This repository also includes the source of **ovstorage-usd-resolver**, an OpenUSD `ArResolver` plugin built on that library, so a host can open and save remote USD stages through ordinary OpenUSD calls.

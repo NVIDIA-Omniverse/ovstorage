@@ -48,6 +48,7 @@ fn owned_root() -> ffi::RootInfo {
     root.root = str_ref_to_ffi("envelope://accounting/root/");
     root.layer_kind = str_ref_to_ffi("envelope-accounting-kind");
     root.display_name = ffi::Optional::some(str_ref_to_ffi("Envelope accounting root"));
+    root.case_insensitive = false;
     root.owning_target = ffi::Optional::some(str_ref_to_ffi("envelope-accounting-owner"));
     root
 }

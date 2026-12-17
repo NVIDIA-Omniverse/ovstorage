@@ -18,8 +18,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+/* The push slot borrows its owner before LayerHandle's full definition. */
+typedef struct OvStoragePlugin_LayerHandle OvStoragePlugin_LayerHandle;
+
 /** Well-known extension keys shared by hosts and auth Layer plugins. */
 #define OVSTORAGE_EXT_AUTH_CREDENTIAL "org.omniverse.ovstorage/auth-credential@1"
+#define OVSTORAGE_EXT_TRACE_PARENT "org.omniverse.ovstorage/traceparent@1"
+#define OVSTORAGE_EXT_TRACE_STATE "org.omniverse.ovstorage/tracestate@1"
 #define OVSTORAGE_EXT_PRINCIPAL_ID "org.omniverse.ovstorage/principal@1"
 #define OVSTORAGE_EXT_PRINCIPAL_DISPLAY_NAME "org.omniverse.ovstorage/principal-display-name@1"
 
@@ -28,6 +33,23 @@
 #define OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_TCP 0u
 #define OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_UDS 1u
 #define OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_NAMED_PIPE 2u
+
+/**
+ * Metadata field masks for stat and list options and capability declarations.
+ * Keep these values in lock-step with InfoFields in ovstorage-layer/src/types.rs.
+ * SYSTEM_METADATA includes CONTENT_TYPE.
+ */
+#define OvStoragePlugin_InfoFields_SIZE_BITS 0x1u
+#define OvStoragePlugin_InfoFields_MTIME_BITS 0x2u
+#define OvStoragePlugin_InfoFields_ETAG_BITS 0x4u
+#define OvStoragePlugin_InfoFields_VERSION_BITS 0x8u
+#define OvStoragePlugin_InfoFields_CONTENT_TYPE_BITS 0x10u
+#define OvStoragePlugin_InfoFields_PERMISSIONS_BITS 0x20u
+#define OvStoragePlugin_InfoFields_USER_METADATA_BITS 0x40u
+#define OvStoragePlugin_InfoFields_SYSTEM_METADATA_BITS 0x90u
+#define OvStoragePlugin_InfoFields_CHECKSUMS_BITS 0x100u
+#define OvStoragePlugin_InfoFields_MODIFIED_BY_BITS 0x200u
+#define OvStoragePlugin_InfoFields_ALL_BITS 0x3ffu
 
 /**
  * `OvStoragePlugin_EffectivePermissions` bit values, mirroring the Rust
@@ -248,14 +270,13 @@
  *   the fail-safe, untrusted reading for a producer that made no declaration.
  * - v19: [`ObjectInfo`] and [`BackendItemInfo`] each gained a tail-appended
  *   `versioned_address: Optional<Str>`, the address that names the served
- *   version of the object (`present == false` when the backend does not
- *   version it or was not asked), and [`StatOptions`] and [`ListOptions`]
+ *   version of the object, and [`StatOptions`] and [`ListOptions`]
  *   each gained a tail-appended `versioned_address: bool`, the caller's
  *   declaration that it will pay for that pin. Neither info struct has a
  *   `struct_size` prefix, and both are embedded by value: `ObjectInfo` in
  *   [`WriteResult`], [`ReadResultBytes`], [`ReadResultStream`] and
  *   [`LocalDelegate`], and as the element behind `List<ObjectInfo>` in
- *   [`ListPage`], [`VersionPage`] and every `list_stream` entry, whose
+ *   the two paged results of the time and every `list_stream` entry, whose
  *   stride grows by one `Optional<Str>` while the `List` itself stays a
  *   pointer and a length. The two options structs do carry `struct_size`,
  *   but the new `bool` lands in padding both already had, so neither changes
@@ -265,6 +286,9 @@
  *   structs, and the loader rejects every pre-v19 cdylib at load.
  *   `present == false` is the zero value, so a producer that never writes
  *   the field answers "no pin" rather than a dangling pointer.
+ *   `LayerVTableV1` also consumes the next reserved slot for the runtime
+ *   `update_layer_config` operation; older v19 vtables leave that slot NULL
+ *   and hosts report `Unsupported` for the operation.
  *   v19 also respells the reserved user-metadata namespace and the
  *   attribution key as `ovstorage_` and `ovstorage_modified_by`, and names the
  *   per-operation annotation key `MESSAGE_METADATA_KEY`, spelled
@@ -276,8 +300,100 @@
  *   writer. The same exact-match check that guards the grown layouts refuses
  *   such a cdylib, so an attributing host never runs over a plugin that
  *   spells the namespace differently.
+ * - v21: listing and watching lost every caller-visible cursor. The buffered
+ *   listing slot is gone; `list_stream` moved into the vacated operational
+ *   position (after `materialize`) so the vtable keeps one listing slot, and
+ *   `list_versions` returns the same [`ListEntryStream`]. Listing options no
+ *   longer carry a collection limit or continuation position; version-listing
+ *   options carry only a reserved word. Watch options no longer carry a
+ *   starting position, and change events expose no resume state.
+ *   [`Capabilities`] retains `supports_list` as the listing gate. A plugin
+ *   that pages natively or holds a reconnect token keeps it inside its stream
+ *   state; a watch that cannot maintain continuity yields `Lapsed`. Every one
+ *   of these is a layout change without a `struct_size` signal, so the
+ *   exact-match `abi_version` check rejects every pre-v21 cdylib at load.
+ * - v22: [`Capabilities`] gained tail-appended `supports_if_match_delete`,
+ *   and [`ResponseParsing`] gained tail-appended
+ *   `user_metadata_header_prefixes` so redirected reads can carry
+ *   caller-owned metadata. Both structs are embedded by value across the ABI
+ *   and have no `struct_size` prefix, so the exact-match `abi_version` check
+ *   rejects every pre-v22 cdylib at load.
+ * - v23: the terminal Layer vtable gained the synchronous
+ *   `invalidate_cached_metadata_subtree` hook, so a metadata cache loaded
+ *   from a cdylib is reached by a caller's subtree invalidation. The
+ *   exact-match check rejects pre-v23 cdylibs because a v22 vtable has no
+ *   such slot.
+ * - v24: `ErrorCode` includes `ReadCapExceeded = 41`. Rust consumers use a
+ *   `#[repr(C)]` enum, so a discriminant absent from their enum is invalid
+ *   even when the layout is unchanged. The exact-match `abi_version` check
+ *   keeps this code from reaching a pre-v24 consumer.
+ * - v25: [`Connection`] carries tail-appended `access_mode: Optional<Str>`
+ *   and `visible: Optional<u8>` stored attributes. Present visibility is
+ *   encoded as 0 for false or 1 for true. The byte payload lets the decoder
+ *   reject other values before constructing a Rust `bool`. This validation
+ *   covers only the payload: `Optional.present` and other ABI `bool` fields
+ *   require valid 0/1 encodings from the producer. The two attributes grow
+ *   the struct, its by-value embeddings in `Optional<Connection>` and
+ *   `AuthEventSucceeded`, and the element stride of `List<Connection>`.
+ *   No `struct_size` covers this layout, so the exact-match `abi_version`
+ *   check refuses every pre-v25 cdylib.
+ * - v26: [`LayerVTableV1`] gains the additive terminal `replace_connection`
+ *   slot, consuming one reserved slot (15 -> 14), taking
+ *   [`ReplaceConnectionRequest`] and returning [`Connection`]. It is a named
+ *   required slot rather than a nullable reserved read for the same reason
+ *   as v23: a NULL read from a v25 cdylib would mean "cannot replace", and a
+ *   host would fall back to remove-then-add, reopening the visibility gap
+ *   the slot exists to close. The exact-match `abi_version` check refuses
+ *   pre-v26 cdylibs at load.
+ * - 2026-10-23 (no version bump): [`RootInfo::case_insensitive`] occupies one
+ *   reserved tail slot, satisfying all four exemption conditions in
+ *   `docs/public/plugin-development/README.md`: size and prior offsets stay
+ *   fixed, the slot satisfies bool alignment, zero decodes as exact matching,
+ *   and the value imposes no release obligation on an older consumer. Unlike
+ *   the owning [`RootInfo::owning_target`] string, this bool needs no cleanup
+ *   that an older consumer cannot perform.
+ * - v27: [`LayerVTableV1`] appends the required `watch_directory_push`
+ *   slot with [`ChangeSink`] for owner-driven event and terminal callbacks,
+ *   consuming one reserved slot (14 -> 13). The exact-match `abi_version`
+ *   check refuses pre-v27 cdylibs; loaders must also refuse a NULL push
+ *   slot. The default-table pull-to-push bridge marker is realized by the
+ *   C runtime's per-layer proxies, so push consumers reach the wrapped
+ *   layer's own, possibly decorated, `watch_directory` slot.
+ * - v28: [`RootInfo`] carries `services`, an owned [`List`] of
+ *   [`ServiceEntry`], and `services_refreshed_at_unix_nanos`, taking three of
+ *   its four reserved tail slots; size and prior offsets stay fixed. The bump
+ *   is required because the list owns its entries: a pre-v28 consumer frees
+ *   a `RootInfo` without reading those slots and leaks every entry; the
+ *   list rides on what `root_info_for` and `list_address_roots` already
+ *   deliver. [`LayerVTableV1`] appends the required `current_access_token`
+ *   slot ([`CurrentAccessTokenRequest`] in, [`AccessToken`] out), consuming
+ *   one reserved slot (13 -> 12); loaders refuse a NULL slot.
+ *   [`HostCallbacks`] appends `token_rotated`
+ *   (grown by `struct_size`), and [`Connection`]
+ *   grows by the tail `realm: Optional<Str>`, which changes the stride of
+ *   `List<Connection>`. The exact-match `abi_version` check refuses pre-v28
+ *   cdylibs.
+ * - 2026-11-06 (no version bump): every enum field a plugin writes and the
+ *   host reads is declared as the integer it already occupied (`u32`, or
+ *   `u8` for the `#[repr(u8)]` object enums), as are the [`StreamStep`]
+ *   returned by every `next_fn` and passed to `ChangeSink::on_terminal`; see
+ *   [`AbiDiscriminant`]. A C enum and a `#[repr(C)]` Rust enum are both
+ *   `int`-sized, so every size, offset and calling convention is unchanged
+ *   and binaries on either side of the change interoperate. The enum
+ *   declarations and their values are unchanged.
+ * - v29: [`ResponseParsing`] gains tail-appended `declared_etag`. It is
+ *   embedded by value with no `struct_size` prefix, so the exact-match
+ *   `abi_version` check refuses pre-v29 cdylibs.
+ * - v30: [`StatOptions`] and [`ListOptions`] replace the full-metadata
+ *   boolean with `fields: u32` (`InfoFields` bits). [`Capabilities`] appends
+ *   `list_entry_fields` and `stat_fields` at the tail. The exact-match
+ *   `abi_version` check refuses pre-v30 cdylibs.
+ * - v30 (reserved-tail addition): [`RootInfo::flags`] occupies the last
+ *   reserved pointer slot. Bit 0 advertises local content read in place.
+ *   Size and offsets are unchanged on supported 64-bit platforms; zero means
+ *   not advertised and adds no ownership obligation to older consumers.
  */
-#define OVSTORAGE_PLUGIN_ABI_VERSION 19
+#define OVSTORAGE_PLUGIN_ABI_VERSION 30
 
 /**
  * The v2 (Layer) **family floor**: the first `abi_version` ever assigned
@@ -292,77 +408,251 @@
 #define OvStoragePlugin_OVSTORAGE_PLUGIN_ABI_V2_FLOOR 5
 
 /**
- * Tag for [`BackendChangeEvent`].
+ * Tag for [`Body`].
  */
 typedef enum {
-  OvStoragePlugin_BackendChangeEventTag_Object = 0,
-  OvStoragePlugin_BackendChangeEventTag_Lapsed = 1,
-} OvStoragePlugin_BackendChangeEventTag;
+  OvStoragePlugin_BodyTag_Bytes = 0,
+  OvStoragePlugin_BodyTag_LocalFile = 1,
+  OvStoragePlugin_BodyTag_Stream = 2,
+} OvStoragePlugin_BodyTag;
 
 /**
- * `ChangeKind` discriminant.
+ * Tag selecting the active payload in [`AuthCredentialTransport`]. Values
+ * match the transport tags in the canonical flat wire format.
  */
 typedef enum {
-  OvStoragePlugin_ChangeKind_Created = 0,
-  OvStoragePlugin_ChangeKind_Modified = 1,
-  OvStoragePlugin_ChangeKind_Deleted = 2,
-  OvStoragePlugin_ChangeKind_MetadataChanged = 3,
-} OvStoragePlugin_ChangeKind;
+  OvStoragePlugin_AuthCredentialTransportTag_Tcp = 0,
+  OvStoragePlugin_AuthCredentialTransportTag_Uds = 1,
+  OvStoragePlugin_AuthCredentialTransportTag_NamedPipe = 2,
+} OvStoragePlugin_AuthCredentialTransportTag;
 
 /**
- * Status returned by a stream's `next_fn`.
+ * Typed shadow of span kind bytes. Unknown values map to `Internal` host-side.
+ */
+enum OvStoragePlugin_SpanKindV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  OvStoragePlugin_SpanKindV1_Internal = 0,
+  OvStoragePlugin_SpanKindV1_Server = 1,
+  OvStoragePlugin_SpanKindV1_Client = 2,
+  OvStoragePlugin_SpanKindV1_Producer = 3,
+  OvStoragePlugin_SpanKindV1_Consumer = 4,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_SpanKindV1 OvStoragePlugin_SpanKindV1;
+#else
+typedef uint8_t OvStoragePlugin_SpanKindV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Typed shadow of span status bytes. Unknown values map to `Unset` host-side.
+ */
+enum OvStoragePlugin_SpanStatusV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  OvStoragePlugin_SpanStatusV1_Unset = 0,
+  OvStoragePlugin_SpanStatusV1_Ok = 1,
+  OvStoragePlugin_SpanStatusV1_Error = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_SpanStatusV1 OvStoragePlugin_SpanStatusV1;
+#else
+typedef uint8_t OvStoragePlugin_SpanStatusV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Typed shadow of attribute kind bytes. The host drops attributes with unknown kinds.
+ */
+enum OvStoragePlugin_SpanAttributeKindV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  OvStoragePlugin_SpanAttributeKindV1_Str = 0,
+  OvStoragePlugin_SpanAttributeKindV1_Int = 1,
+  OvStoragePlugin_SpanAttributeKindV1_Bool = 2,
+  OvStoragePlugin_SpanAttributeKindV1_Float = 3,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_SpanAttributeKindV1 OvStoragePlugin_SpanAttributeKindV1;
+#else
+typedef uint8_t OvStoragePlugin_SpanAttributeKindV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Kind of a synchronous metric instrument registered through
+ * [`HostMetricsSinkV1::register_instrument`]. Carried as `u32` on the
+ * wire; hosts reject values they do not recognize.
+ */
+enum OvStoragePlugin_InstrumentKindV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * Monotonic sum; `add` rejects negative values.
+   */
+  OvStoragePlugin_InstrumentKindV1_Counter = 0,
+  /**
+   * Sum that may move in either direction; `add` takes any sign.
+   */
+  OvStoragePlugin_InstrumentKindV1_UpDownCounter = 1,
+  /**
+   * Distribution fed by `observe`.
+   */
+  OvStoragePlugin_InstrumentKindV1_Histogram = 2,
+  /**
+   * Last-value instrument fed by `set`.
+   */
+  OvStoragePlugin_InstrumentKindV1_Gauge = 3,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_InstrumentKindV1 OvStoragePlugin_InstrumentKindV1;
+#else
+typedef uint32_t OvStoragePlugin_InstrumentKindV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * How a client secures the channel to a service endpoint. Mirrors
+ * `ovstorage_layer::TransportSecurity`. Zero is `Default`: TLS except on a
+ * loopback endpoint.
+ */
+typedef enum {
+  OvStoragePlugin_TransportSecurity_Default = 0,
+  OvStoragePlugin_TransportSecurity_Required = 1,
+  OvStoragePlugin_TransportSecurity_Plaintext = 2,
+} OvStoragePlugin_TransportSecurity;
+
+/**
+ * Where a service entry comes from; provenance only. Mirrors
+ * `ovstorage_layer::ServiceSource`. Discriminant 1 is unassigned and stays
+ * unused.
+ */
+typedef enum {
+  OvStoragePlugin_ServiceSource_Discovered = 0,
+  OvStoragePlugin_ServiceSource_Declared = 2,
+} OvStoragePlugin_ServiceSource;
+
+/**
+ * Tag for [`IfDestExistsV1`].
+ */
+typedef enum {
+  OvStoragePlugin_IfDestExistsTag_Overwrite = 0,
+  OvStoragePlugin_IfDestExistsTag_Fail = 1,
+  OvStoragePlugin_IfDestExistsTag_MatchEtag = 2,
+} OvStoragePlugin_IfDestExistsTag;
+
+/**
+ * Host-declared interactive-auth capability. Discriminants are the
+ * ABI contract; adding a variant is a breaking change.
+ */
+enum OvStoragePlugin_InteractiveAuthCapabilityV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  OvStoragePlugin_InteractiveAuthCapabilityV1_None = 0,
+  OvStoragePlugin_InteractiveAuthCapabilityV1_Headless = 1,
+  OvStoragePlugin_InteractiveAuthCapabilityV1_Browser = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_InteractiveAuthCapabilityV1 OvStoragePlugin_InteractiveAuthCapabilityV1;
+#else
+typedef uint8_t OvStoragePlugin_InteractiveAuthCapabilityV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Typed shadow of the `reason` argument of `HostCallbacks::token_rotated`.
+ * Carried as `u32`; hosts treat an unknown value as `Revoked`.
+ */
+enum OvStoragePlugin_TokenChangeReasonV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * The connection holds a new access token.
+   */
+  OvStoragePlugin_TokenChangeReasonV1_Rotated = 0,
+  /**
+   * The connection no longer holds an access token.
+   */
+  OvStoragePlugin_TokenChangeReasonV1_Revoked = 1,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_TokenChangeReasonV1 OvStoragePlugin_TokenChangeReasonV1;
+#else
+typedef uint32_t OvStoragePlugin_TokenChangeReasonV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * File / directory discriminator. Numeric values are the ABI contract.
  *
- * Two error variants distinguish stream lifetime: [`Failed`](Self::Failed)
- * is terminal (the stream is exhausted, like a panic or unrecoverable
- * fault), while [`TransientError`](Self::TransientError) is non-terminal —
- * the error is a recoverable signal (e.g. an update-stream resync) and the
- * stream keeps producing. Terminal-on-error streams (the auth-event stream)
- * use only `Failed`; recoverable streams (the v2 update streams) use
- * `TransientError` for per-item errors.
+ * - `File`: a regular object.
+ * - `Directory`: native directory inode (POSIX file plugins, Nucleus,
+ *   Azure ADLS Gen2 HNS).
+ * - `DirectoryMarker`: zero-byte marker object on a flat-namespace
+ *   backend (S3/GCS `dir/`-keyed objects).
+ * - `DirectoryInferred`: directory inferred from descendant common
+ *   prefixes by the dispatcher's marker-folding pass; no backing
+ *   storage object.
  */
-typedef enum {
-  /**
-   * `out_item` has been written; continue calling `next_fn`.
-   */
-  OvStoragePlugin_StreamStep_Yielded = 0,
-  /**
-   * Stream is exhausted; neither out-pointer is written. Subsequent
-   * calls are no-ops.
-   */
-  OvStoragePlugin_StreamStep_Ended = 1,
-  /**
-   * `out_error` written; the stream is now exhausted (terminal error).
-   * Subsequent calls are no-ops.
-   */
-  OvStoragePlugin_StreamStep_Failed = 2,
-  /**
-   * `out_error` written; the stream is NOT exhausted — the error is a
-   * recoverable signal and `next_fn` may be called again for further
-   * items.
-   */
-  OvStoragePlugin_StreamStep_TransientError = 3,
-} OvStoragePlugin_StreamStep;
+enum OvStoragePlugin_ObjectKindV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  OvStoragePlugin_ObjectKindV1_File = 0,
+  OvStoragePlugin_ObjectKindV1_Directory = 1,
+  OvStoragePlugin_ObjectKindV1_DirectoryMarker = 2,
+  OvStoragePlugin_ObjectKindV1_DirectoryInferred = 3,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_ObjectKindV1 OvStoragePlugin_ObjectKindV1;
+#else
+typedef uint8_t OvStoragePlugin_ObjectKindV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
 
 /**
- * Tag for [`AuthEvent`].
+ * Strength declaration for an etag. Numeric values are the ABI contract.
+ * The zero value is deliberately `Unspecified`, so zero-initialized storage
+ * and producers that do not write the field receive the fail-safe,
+ * untrusted interpretation rather than promising a strong validator.
  */
-typedef enum {
-  OvStoragePlugin_AuthEventTag_OpenBrowser = 0,
-  OvStoragePlugin_AuthEventTag_DeviceCode = 1,
-  OvStoragePlugin_AuthEventTag_Progress = 2,
-  OvStoragePlugin_AuthEventTag_Succeeded = 3,
-  OvStoragePlugin_AuthEventTag_Failed = 4,
-  OvStoragePlugin_AuthEventTag_Cancelled = 5,
-} OvStoragePlugin_AuthEventTag;
-
-/**
- * Tag for [`ConnectionSource`].
- */
-typedef enum {
-  OvStoragePlugin_ConnectionSourceTag_Static = 0,
-  OvStoragePlugin_ConnectionSourceTag_Runtime = 1,
-  OvStoragePlugin_ConnectionSourceTag_BrokerDelivered = 2,
-} OvStoragePlugin_ConnectionSourceTag;
+enum OvStoragePlugin_EtagStrengthV1
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  OvStoragePlugin_EtagStrengthV1_Unspecified = 0,
+  OvStoragePlugin_EtagStrengthV1_Strong = 1,
+  OvStoragePlugin_EtagStrengthV1_Weak = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum OvStoragePlugin_EtagStrengthV1 OvStoragePlugin_EtagStrengthV1;
+#else
+typedef uint8_t OvStoragePlugin_EtagStrengthV1;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
 
 /**
  * Configuration source layer.
@@ -376,36 +666,145 @@ typedef enum {
 } OvStoragePlugin_ConfigLayer;
 
 /**
- * `VersionListOrder` discriminant.
+ * Tag for [`ConnectionSource`].
  */
 typedef enum {
-  OvStoragePlugin_VersionListOrder_Newest = 0,
-  OvStoragePlugin_VersionListOrder_Oldest = 1,
-  OvStoragePlugin_VersionListOrder_Unordered = 2,
-} OvStoragePlugin_VersionListOrder;
+  OvStoragePlugin_ConnectionSourceTag_Static = 0,
+  OvStoragePlugin_ConnectionSourceTag_Runtime = 1,
+  OvStoragePlugin_ConnectionSourceTag_BrokerDelivered = 2,
+} OvStoragePlugin_ConnectionSourceTag;
 
 /**
- * Tag for [`ConnectionAuthState`].
+ * Tag for [`ConfigValue`].
  */
 typedef enum {
-  OvStoragePlugin_ConnectionAuthStateTag_Authenticated = 0,
-  OvStoragePlugin_ConnectionAuthStateTag_AwaitingAuth = 1,
-  OvStoragePlugin_ConnectionAuthStateTag_AuthFailed = 2,
-  OvStoragePlugin_ConnectionAuthStateTag_Anonymous = 3,
-} OvStoragePlugin_ConnectionAuthStateTag;
+  OvStoragePlugin_ConfigValueTag_String = 0,
+  OvStoragePlugin_ConfigValueTag_Int = 1,
+  OvStoragePlugin_ConfigValueTag_Bool = 2,
+  /**
+   * Reserialized TOML payload (nested table or array of tables).
+   * Distinct from `String` so callers can round-trip nested
+   * values without ambiguity.
+   */
+  OvStoragePlugin_ConfigValueTag_Toml = 3,
+} OvStoragePlugin_ConfigValueTag;
 
 /**
- * Tag for [`AuthReason`].
+ * Tag for [`EnumSource`].
  */
 typedef enum {
-  OvStoragePlugin_AuthReasonTag_NeverAuthenticated = 0,
-  OvStoragePlugin_AuthReasonTag_RefreshTokenExpired = 1,
-  OvStoragePlugin_AuthReasonTag_RefreshTokenRevoked = 2,
-  OvStoragePlugin_AuthReasonTag_CredentialsRotated = 3,
-  OvStoragePlugin_AuthReasonTag_ManuallyRequested = 4,
-  OvStoragePlugin_AuthReasonTag_BackendUnreachable = 5,
-  OvStoragePlugin_AuthReasonTag_Unknown = 6,
-} OvStoragePlugin_AuthReasonTag;
+  OvStoragePlugin_EnumSourceTag_Static = 0,
+  OvStoragePlugin_EnumSourceTag_Discovered = 1,
+} OvStoragePlugin_EnumSourceTag;
+
+/**
+ * Tag for [`ConfigFieldKind`].
+ */
+typedef enum {
+  OvStoragePlugin_ConfigFieldKindTag_Url = 0,
+  OvStoragePlugin_ConfigFieldKindTag_Text = 1,
+  OvStoragePlugin_ConfigFieldKindTag_Integer = 2,
+  OvStoragePlugin_ConfigFieldKindTag_Bool = 3,
+  OvStoragePlugin_ConfigFieldKindTag_Enum = 4,
+  OvStoragePlugin_ConfigFieldKindTag_Path = 5,
+} OvStoragePlugin_ConfigFieldKindTag;
+
+/**
+ * Layer type produced by a factory. Selects the `create_*` entry point
+ * and validates config shape: backend has no edge, wrapper has one
+ * `inner`, router has `children`. Mirrors `ovstorage_layer::LayerType`.
+ */
+typedef enum {
+  OvStoragePlugin_LayerType_Backend = 0,
+  OvStoragePlugin_LayerType_Wrapper = 1,
+  OvStoragePlugin_LayerType_Router = 2,
+} OvStoragePlugin_LayerType;
+
+/**
+ * Format hint for an `mtime` header parsed out of an HTTP response.
+ */
+typedef enum {
+  OvStoragePlugin_MtimeFormat_Rfc1123 = 0,
+  OvStoragePlugin_MtimeFormat_Iso8601 = 1,
+  OvStoragePlugin_MtimeFormat_UnixSeconds = 2,
+} OvStoragePlugin_MtimeFormat;
+
+/**
+ * What a redirect's credential authorizes, declared by the backend that
+ * minted it. See `RedirectCredential` in the layer types for the full
+ * rationale; in short, a host cannot recover this by inspecting the redirect,
+ * because a blob-scoped signature and an account-wide one are the same shape.
+ *
+ * **The discriminant range is checked, not demoted.** The field crosses as a
+ * raw `u32` (see [`AbiDiscriminant`]); a value outside `0..=3` fails the
+ * redirect's decode with an `Internal` error in the Rust host and the C
+ * runtime, rather than a fail-safe demotion to `Unspecified`. The wire
+ * protocol validates too, because there the peer is genuinely untrusted.
+ */
+typedef enum {
+  /**
+   * The minting backend does not know — it forwards an opaque credential it
+   * did not construct. A host treats this as [`RedirectCredential::Connection`].
+   */
+  OvStoragePlugin_RedirectCredential_Unspecified = 0,
+  /**
+   * No credential; the target is fetchable by anyone holding the URL.
+   */
+  OvStoragePlugin_RedirectCredential_None = 1,
+  /**
+   * Authorizes this request only, and expires with the redirect.
+   */
+  OvStoragePlugin_RedirectCredential_Request = 2,
+  /**
+   * Authorizes the connection at large — other objects, and time beyond this
+   * redirect's expiry.
+   */
+  OvStoragePlugin_RedirectCredential_Connection = 3,
+} OvStoragePlugin_RedirectCredential;
+
+/**
+ * Tag for [`RedirectBodySource`].
+ */
+typedef enum {
+  OvStoragePlugin_RedirectBodySourceTag_Empty = 0,
+  OvStoragePlugin_RedirectBodySourceTag_UserBytes = 1,
+  OvStoragePlugin_RedirectBodySourceTag_Inline = 2,
+} OvStoragePlugin_RedirectBodySourceTag;
+
+/**
+ * Tag for [`ReadResult`].
+ */
+typedef enum {
+  OvStoragePlugin_ReadResultTag_Bytes = 0,
+  OvStoragePlugin_ReadResultTag_LocalDelegate = 1,
+  OvStoragePlugin_ReadResultTag_Redirect = 2,
+  OvStoragePlugin_ReadResultTag_Stream = 3,
+} OvStoragePlugin_ReadResultTag;
+
+/**
+ * Tag for [`WriteStep`].
+ *
+ * `Redirects` carries a contract: **no part of the object may be observable
+ * at the backend while a write is in a redirect step.** Stage the transfer
+ * somewhere a reader cannot reach — a multipart upload id, an uncommitted
+ * block list — and make the object visible only in the transition to `Done`.
+ * Abandoning a write mid-flight must leave the address exactly as it was.
+ *
+ * Hosts rely on this to keep their own state coherent: a mid-flight step
+ * means the address still holds what it held before, so anything a host
+ * derived from it is still valid. A plugin that published partial content
+ * there would silently invalidate those derivations.
+ *
+ * The byte cache does not depend on it for safety — it invalidates
+ * write-ahead, before `continue_write` runs, so a plugin that breaks this
+ * contract cannot make it serve stale bytes. That is belt-and-braces, not a
+ * reason to relax the contract: it costs that cache its fallback for the
+ * duration of the write, and it says nothing about other hosts.
+ */
+typedef enum {
+  OvStoragePlugin_WriteStepTag_Done = 0,
+  OvStoragePlugin_WriteStepTag_Redirects = 1,
+} OvStoragePlugin_WriteStepTag;
 
 /**
  * Stable error classification carried by every fallible call.
@@ -453,18 +852,8 @@ typedef enum {
   OvStoragePlugin_ErrorCode_ContentChecksumMismatch = 38,
   OvStoragePlugin_ErrorCode_PluginRejected = 39,
   OvStoragePlugin_ErrorCode_PartialCompletion = 40,
+  OvStoragePlugin_ErrorCode_ReadCapExceeded = 41,
 } OvStoragePlugin_ErrorCode;
-
-/**
- * Tag for [`SecretValue`].
- */
-typedef enum {
-  OvStoragePlugin_SecretValueTag_Bytes = 0,
-  OvStoragePlugin_SecretValueTag_OAuthToken = 1,
-  OvStoragePlugin_SecretValueTag_File = 2,
-  OvStoragePlugin_SecretValueTag_MtlsCertPair = 3,
-  OvStoragePlugin_SecretValueTag_SystemIdentity = 4,
-} OvStoragePlugin_SecretValueTag;
 
 /**
  * Discriminant for [`ErrorContextV1`]. New variants append; an
@@ -557,6 +946,33 @@ typedef enum {
 } OvStoragePlugin_RollbackEffectV1;
 
 /**
+ * `ChangeKind` discriminant.
+ */
+typedef enum {
+  OvStoragePlugin_ChangeKind_Created = 0,
+  OvStoragePlugin_ChangeKind_Modified = 1,
+  OvStoragePlugin_ChangeKind_Deleted = 2,
+  OvStoragePlugin_ChangeKind_MetadataChanged = 3,
+} OvStoragePlugin_ChangeKind;
+
+/**
+ * `VersionListOrder` discriminant.
+ */
+typedef enum {
+  OvStoragePlugin_VersionListOrder_Newest = 0,
+  OvStoragePlugin_VersionListOrder_Oldest = 1,
+  OvStoragePlugin_VersionListOrder_Unordered = 2,
+} OvStoragePlugin_VersionListOrder;
+
+/**
+ * Tag for [`BackendChangeEvent`].
+ */
+typedef enum {
+  OvStoragePlugin_BackendChangeEventTag_Object = 0,
+  OvStoragePlugin_BackendChangeEventTag_Lapsed = 1,
+} OvStoragePlugin_BackendChangeEventTag;
+
+/**
  * Tag for [`BackendAddressRootsChange`]. Mirrors the variants of the
  * crate-root `AddressRootsChange` enum.
  */
@@ -567,201 +983,84 @@ typedef enum {
 } OvStoragePlugin_BackendAddressRootsChangeTag;
 
 /**
- * File / directory discriminator. Numeric values are the ABI contract.
+ * Status returned by a stream's `next_fn`, as a `u32` discriminant (see
+ * [`AbiDiscriminant`]).
  *
- * - `File`: a regular object.
- * - `Directory`: native directory inode (POSIX file plugins, Nucleus,
- *   Azure ADLS Gen2 HNS).
- * - `DirectoryMarker`: zero-byte marker object on a flat-namespace
- *   backend (S3/GCS `dir/`-keyed objects).
- * - `DirectoryInferred`: directory inferred from descendant common
- *   prefixes by the dispatcher's marker-folding pass; no backing
- *   storage object.
- */
-enum OvStoragePlugin_ObjectKindV1
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
-  : uint8_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
- {
-  OvStoragePlugin_ObjectKindV1_File = 0,
-  OvStoragePlugin_ObjectKindV1_Directory = 1,
-  OvStoragePlugin_ObjectKindV1_DirectoryMarker = 2,
-  OvStoragePlugin_ObjectKindV1_DirectoryInferred = 3,
-};
-#ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum OvStoragePlugin_ObjectKindV1 OvStoragePlugin_ObjectKindV1;
-#else
-typedef uint8_t OvStoragePlugin_ObjectKindV1;
-#endif // __STDC_VERSION__ >= 202311L
-#endif // __cplusplus
-
-/**
- * Strength declaration for an etag. Numeric values are the ABI contract.
- * The zero value is deliberately `Unspecified`, so zero-initialized storage
- * and producers that do not write the field receive the fail-safe,
- * untrusted interpretation rather than promising a strong validator.
- */
-enum OvStoragePlugin_EtagStrengthV1
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
-  : uint8_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
- {
-  OvStoragePlugin_EtagStrengthV1_Unspecified = 0,
-  OvStoragePlugin_EtagStrengthV1_Strong = 1,
-  OvStoragePlugin_EtagStrengthV1_Weak = 2,
-};
-#ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum OvStoragePlugin_EtagStrengthV1 OvStoragePlugin_EtagStrengthV1;
-#else
-typedef uint8_t OvStoragePlugin_EtagStrengthV1;
-#endif // __STDC_VERSION__ >= 202311L
-#endif // __cplusplus
-
-/**
- * Tag for [`Body`].
- */
-typedef enum {
-  OvStoragePlugin_BodyTag_Bytes = 0,
-  OvStoragePlugin_BodyTag_LocalFile = 1,
-  OvStoragePlugin_BodyTag_Stream = 2,
-} OvStoragePlugin_BodyTag;
-
-/**
- * Tag for [`ReadResult`].
- */
-typedef enum {
-  OvStoragePlugin_ReadResultTag_Bytes = 0,
-  OvStoragePlugin_ReadResultTag_LocalDelegate = 1,
-  OvStoragePlugin_ReadResultTag_Redirect = 2,
-  OvStoragePlugin_ReadResultTag_Stream = 3,
-} OvStoragePlugin_ReadResultTag;
-
-/**
- * Format hint for an `mtime` header parsed out of an HTTP response.
- */
-typedef enum {
-  OvStoragePlugin_MtimeFormat_Rfc1123 = 0,
-  OvStoragePlugin_MtimeFormat_Iso8601 = 1,
-  OvStoragePlugin_MtimeFormat_UnixSeconds = 2,
-} OvStoragePlugin_MtimeFormat;
-
-/**
- * What a redirect's credential authorizes, declared by the backend that
- * minted it. See `RedirectCredential` in the layer types for the full
- * rationale; in short, a host cannot recover this by inspecting the redirect,
- * because a blob-scoped signature and an account-wide one are the same shape.
- *
- * **The discriminant range is part of the ABI contract, not something the
- * host revalidates.** Like every other `#[repr(C)]` enum crossing this
- * boundary, a plugin writing a value outside `0..=3` here is undefined
- * behaviour rather than a fail-safe demotion to `Unspecified`. Two other
- * layers do validate and are the reason this is a contract rather than a
- * hazard: the loader admits only an exact ABI-version match, and the pure-C
- * application shim rejects an out-of-range discriminant in both directions
- * before it reaches this struct. The wire protocol validates too, because
- * there the peer is genuinely untrusted.
+ * Two error variants distinguish stream lifetime: [`Failed`](Self::Failed)
+ * is terminal (the stream is exhausted, like a panic or unrecoverable
+ * fault), while [`TransientError`](Self::TransientError) is non-terminal —
+ * the error is a recoverable signal (e.g. an update-stream resync) and the
+ * stream keeps producing. Terminal-on-error streams (the auth-event stream)
+ * use only `Failed`; recoverable streams (the v2 update streams) use
+ * `TransientError` for per-item errors.
  */
 typedef enum {
   /**
-   * The minting backend does not know — it forwards an opaque credential it
-   * did not construct. A host treats this as [`RedirectCredential::Connection`].
+   * `out_item` has been written; continue calling `next_fn`.
    */
-  OvStoragePlugin_RedirectCredential_Unspecified = 0,
+  OvStoragePlugin_StreamStep_Yielded = 0,
   /**
-   * No credential; the target is fetchable by anyone holding the URL.
+   * Stream is exhausted; neither out-pointer is written. Subsequent
+   * calls are no-ops.
    */
-  OvStoragePlugin_RedirectCredential_None = 1,
+  OvStoragePlugin_StreamStep_Ended = 1,
   /**
-   * Authorizes this request only, and expires with the redirect.
+   * `out_error` written; the stream is now exhausted (terminal error).
+   * Subsequent calls are no-ops.
    */
-  OvStoragePlugin_RedirectCredential_Request = 2,
+  OvStoragePlugin_StreamStep_Failed = 2,
   /**
-   * Authorizes the connection at large — other objects, and time beyond this
-   * redirect's expiry.
+   * `out_error` written; the stream is NOT exhausted — the error is a
+   * recoverable signal and `next_fn` may be called again for further
+   * items.
    */
-  OvStoragePlugin_RedirectCredential_Connection = 3,
-} OvStoragePlugin_RedirectCredential;
+  OvStoragePlugin_StreamStep_TransientError = 3,
+} OvStoragePlugin_StreamStep;
 
 /**
- * Tag for [`WriteStep`].
- *
- * `Redirects` carries a contract: **no part of the object may be observable
- * at the backend while a write is in a redirect step.** Stage the transfer
- * somewhere a reader cannot reach — a multipart upload id, an uncommitted
- * block list — and make the object visible only in the transition to `Done`.
- * Abandoning a write mid-flight must leave the address exactly as it was.
- *
- * Hosts rely on this to keep their own state coherent: a mid-flight step
- * means the address still holds what it held before, so anything a host
- * derived from it is still valid. A plugin that published partial content
- * there would silently invalidate those derivations.
- *
- * The byte cache does not depend on it for safety — it invalidates
- * write-ahead, before `continue_write` runs, so a plugin that breaks this
- * contract cannot make it serve stale bytes. That is belt-and-braces, not a
- * reason to relax the contract: it costs that cache its fallback for the
- * duration of the write, and it says nothing about other hosts.
+ * Tag for [`AuthReason`].
  */
 typedef enum {
-  OvStoragePlugin_WriteStepTag_Done = 0,
-  OvStoragePlugin_WriteStepTag_Redirects = 1,
-} OvStoragePlugin_WriteStepTag;
+  OvStoragePlugin_AuthReasonTag_NeverAuthenticated = 0,
+  OvStoragePlugin_AuthReasonTag_RefreshTokenExpired = 1,
+  OvStoragePlugin_AuthReasonTag_RefreshTokenRevoked = 2,
+  OvStoragePlugin_AuthReasonTag_CredentialsRotated = 3,
+  OvStoragePlugin_AuthReasonTag_ManuallyRequested = 4,
+  OvStoragePlugin_AuthReasonTag_BackendUnreachable = 5,
+  OvStoragePlugin_AuthReasonTag_Unknown = 6,
+} OvStoragePlugin_AuthReasonTag;
 
 /**
- * Tag for [`RedirectBodySource`].
+ * Tag for [`ConnectionAuthState`].
  */
 typedef enum {
-  OvStoragePlugin_RedirectBodySourceTag_Empty = 0,
-  OvStoragePlugin_RedirectBodySourceTag_UserBytes = 1,
-  OvStoragePlugin_RedirectBodySourceTag_Inline = 2,
-} OvStoragePlugin_RedirectBodySourceTag;
+  OvStoragePlugin_ConnectionAuthStateTag_Authenticated = 0,
+  OvStoragePlugin_ConnectionAuthStateTag_AwaitingAuth = 1,
+  OvStoragePlugin_ConnectionAuthStateTag_AuthFailed = 2,
+  OvStoragePlugin_ConnectionAuthStateTag_Anonymous = 3,
+} OvStoragePlugin_ConnectionAuthStateTag;
 
 /**
- * Tag for [`ConfigFieldKind`].
+ * Tag for [`AuthEvent`].
  */
 typedef enum {
-  OvStoragePlugin_ConfigFieldKindTag_Url = 0,
-  OvStoragePlugin_ConfigFieldKindTag_Text = 1,
-  OvStoragePlugin_ConfigFieldKindTag_Integer = 2,
-  OvStoragePlugin_ConfigFieldKindTag_Bool = 3,
-  OvStoragePlugin_ConfigFieldKindTag_Enum = 4,
-  OvStoragePlugin_ConfigFieldKindTag_Path = 5,
-} OvStoragePlugin_ConfigFieldKindTag;
+  OvStoragePlugin_AuthEventTag_OpenBrowser = 0,
+  OvStoragePlugin_AuthEventTag_DeviceCode = 1,
+  OvStoragePlugin_AuthEventTag_Progress = 2,
+  OvStoragePlugin_AuthEventTag_Succeeded = 3,
+  OvStoragePlugin_AuthEventTag_Failed = 4,
+  OvStoragePlugin_AuthEventTag_Cancelled = 5,
+} OvStoragePlugin_AuthEventTag;
 
 /**
- * Tag for [`EnumSource`].
+ * Whether a root is presented to listings. Mirrors
+ * `ovstorage_layer::AddressVisibility`.
  */
 typedef enum {
-  OvStoragePlugin_EnumSourceTag_Static = 0,
-  OvStoragePlugin_EnumSourceTag_Discovered = 1,
-} OvStoragePlugin_EnumSourceTag;
-
-/**
- * Tag for [`ConfigValue`].
- */
-typedef enum {
-  OvStoragePlugin_ConfigValueTag_String = 0,
-  OvStoragePlugin_ConfigValueTag_Int = 1,
-  OvStoragePlugin_ConfigValueTag_Bool = 2,
-  /**
-   * Reserialized TOML payload (nested table or array of tables).
-   * Distinct from `String` so callers can round-trip nested
-   * values without ambiguity.
-   */
-  OvStoragePlugin_ConfigValueTag_Toml = 3,
-} OvStoragePlugin_ConfigValueTag;
-
-/**
- * Tag selecting the active payload in [`AuthCredentialTransport`]. Values
- * match the transport tags in the canonical flat wire format.
- */
-typedef enum {
-  OvStoragePlugin_AuthCredentialTransportTag_Tcp = 0,
-  OvStoragePlugin_AuthCredentialTransportTag_Uds = 1,
-  OvStoragePlugin_AuthCredentialTransportTag_NamedPipe = 2,
-} OvStoragePlugin_AuthCredentialTransportTag;
+  OvStoragePlugin_AddressVisibility_Visible = 0,
+  OvStoragePlugin_AddressVisibility_Hidden = 1,
+  OvStoragePlugin_AddressVisibility_Suppressed = 2,
+} OvStoragePlugin_AddressVisibility;
 
 /**
  * Whether a root can serve efficient random-access range reads.
@@ -775,16 +1074,6 @@ typedef enum {
 } OvStoragePlugin_RangeReadStrategy;
 
 /**
- * Tag for [`RouteSource`].
- */
-typedef enum {
-  OvStoragePlugin_RouteSourceTag_Static = 0,
-  OvStoragePlugin_RouteSourceTag_ConnectionContributed = 1,
-  OvStoragePlugin_RouteSourceTag_BrokerDelivered = 2,
-  OvStoragePlugin_RouteSourceTag_Alias = 3,
-} OvStoragePlugin_RouteSourceTag;
-
-/**
  * Tag for [`AliasSource`].
  */
 typedef enum {
@@ -794,16 +1083,6 @@ typedef enum {
 } OvStoragePlugin_AliasSourceTag;
 
 /**
- * Whether a root is presented to listings. Mirrors
- * `ovstorage_layer::AddressVisibility`.
- */
-typedef enum {
-  OvStoragePlugin_AddressVisibility_Visible = 0,
-  OvStoragePlugin_AddressVisibility_Hidden = 1,
-  OvStoragePlugin_AddressVisibility_Suppressed = 2,
-} OvStoragePlugin_AddressVisibility;
-
-/**
  * Tag for [`AliasState`].
  */
 typedef enum {
@@ -811,6 +1090,16 @@ typedef enum {
   OvStoragePlugin_AliasStateTag_Dangling = 1,
   OvStoragePlugin_AliasStateTag_ChainTooLong = 2,
 } OvStoragePlugin_AliasStateTag;
+
+/**
+ * Tag for [`RouteSource`].
+ */
+typedef enum {
+  OvStoragePlugin_RouteSourceTag_Static = 0,
+  OvStoragePlugin_RouteSourceTag_ConnectionContributed = 1,
+  OvStoragePlugin_RouteSourceTag_BrokerDelivered = 2,
+  OvStoragePlugin_RouteSourceTag_Alias = 3,
+} OvStoragePlugin_RouteSourceTag;
 
 /**
  * Tag for [`RootInfoChange`]. Mirrors `ovstorage_layer::RootInfoChange`.
@@ -834,51 +1123,32 @@ typedef enum {
 } OvStoragePlugin_ConnectionChangeTag;
 
 /**
- * Layer type produced by a factory. Selects the `create_*` entry point
- * and validates config shape: backend has no edge, wrapper has one
- * `inner`, router has `children`. Mirrors `ovstorage_layer::LayerType`.
+ * Tag for [`SecretValue`].
  */
 typedef enum {
-  OvStoragePlugin_LayerType_Backend = 0,
-  OvStoragePlugin_LayerType_Wrapper = 1,
-  OvStoragePlugin_LayerType_Router = 2,
-} OvStoragePlugin_LayerType;
-
-/**
- * Tag for [`IfDestExistsV1`].
- */
-typedef enum {
-  OvStoragePlugin_IfDestExistsTag_Overwrite = 0,
-  OvStoragePlugin_IfDestExistsTag_Fail = 1,
-  OvStoragePlugin_IfDestExistsTag_MatchEtag = 2,
-} OvStoragePlugin_IfDestExistsTag;
-
-/**
- * Host-declared interactive-auth capability. Discriminants are the
- * ABI contract; adding a variant is a breaking change.
- */
-enum OvStoragePlugin_InteractiveAuthCapabilityV1
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
-  : uint8_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
- {
-  OvStoragePlugin_InteractiveAuthCapabilityV1_None = 0,
-  OvStoragePlugin_InteractiveAuthCapabilityV1_Headless = 1,
-  OvStoragePlugin_InteractiveAuthCapabilityV1_Browser = 2,
-};
-#ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum OvStoragePlugin_InteractiveAuthCapabilityV1 OvStoragePlugin_InteractiveAuthCapabilityV1;
-#else
-typedef uint8_t OvStoragePlugin_InteractiveAuthCapabilityV1;
-#endif // __STDC_VERSION__ >= 202311L
-#endif // __cplusplus
+  OvStoragePlugin_SecretValueTag_Bytes = 0,
+  OvStoragePlugin_SecretValueTag_OAuthToken = 1,
+  OvStoragePlugin_SecretValueTag_File = 2,
+  OvStoragePlugin_SecretValueTag_MtlsCertPair = 3,
+  OvStoragePlugin_SecretValueTag_SystemIdentity = 4,
+} OvStoragePlugin_SecretValueTag;
 
 /**
  * Shared state behind a [`CancelTokenFFI`]. Opaque to foreign code;
  * access exclusively via the vtable's function pointers.
  */
 typedef struct OvStoragePlugin_AtomicCancelState OvStoragePlugin_AtomicCancelState;
+
+/**
+ * Opaque host-owned context. Release with `trace_context_destroy`.
+ */
+typedef struct OvStoragePlugin_TraceContext OvStoragePlugin_TraceContext;
+
+/**
+ * Opaque host-owned span. Release with `span_end`. Span handles are not
+ * thread-safe; the plugin serializes all calls using a given handle.
+ */
+typedef struct OvStoragePlugin_TraceSpan OvStoragePlugin_TraceSpan;
 
 /**
  * Owned UTF-8 string buffer. A well-formed producer never leaves `ptr`
@@ -926,24 +1196,6 @@ typedef struct {
 } OvStoragePlugin_Optional_i64;
 
 /**
- * Owned byte buffer. Same allocator convention as [`Str`]; no UTF-8
- * requirement.
- */
-typedef struct {
-  uint8_t *ptr;
-  size_t len;
-} OvStoragePlugin_Bytes;
-
-/**
- * Opaque watch-directory cursor. Bytes are plugin-defined; hosts
- * pass them back via `WatchDirectoryOptions::since` and MUST NOT
- * inspect, hash, or split them.
- */
-typedef struct {
-  OvStoragePlugin_Bytes bytes;
-} OvStoragePlugin_WatchDirectoryCursor;
-
-/**
  * `BackendChangeEvent::Object` payload.
  *
  * `mtime_unix_ms` is Unix milliseconds; ms precision is the
@@ -951,7 +1203,10 @@ typedef struct {
  */
 typedef struct {
   OvStoragePlugin_Str address;
-  OvStoragePlugin_ChangeKind kind;
+  /**
+   * A [`ChangeKind`] discriminant.
+   */
+  uint32_t kind;
   /**
    * Etag of the object after the change. Opaque precondition token.
    */
@@ -971,22 +1226,25 @@ typedef struct {
    */
   OvStoragePlugin_Optional_i64 mtime_unix_ms;
   int64_t at_unix_ms;
-  OvStoragePlugin_WatchDirectoryCursor cursor;
 } OvStoragePlugin_BackendChangeEventObject;
 
 /**
- * `BackendChangeEvent::Lapsed` payload.
+ * `BackendChangeEvent::Lapsed` payload: continuity was lost and changes
+ * may have gone unobserved since `since_unix_ms` (absent when the gap
+ * started at subscription open). The host relists to rebuild state.
  */
 typedef struct {
   OvStoragePlugin_Optional_i64 since_unix_ms;
-  OvStoragePlugin_WatchDirectoryCursor cursor;
 } OvStoragePlugin_BackendChangeEventLapsed;
 
 /**
  * One change event yielded by a [`BackendChangeStream`].
  */
 typedef struct {
-  OvStoragePlugin_BackendChangeEventTag tag;
+  /**
+   * A [`BackendChangeEventTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_BackendChangeEventObject object;
   OvStoragePlugin_BackendChangeEventLapsed lapsed;
 } OvStoragePlugin_BackendChangeEvent;
@@ -1027,7 +1285,10 @@ typedef struct {
  * `ConnectionSource::Static` payload.
  */
 typedef struct {
-  OvStoragePlugin_ConfigLayer layer;
+  /**
+   * A [`ConfigLayer`] discriminant.
+   */
+  uint32_t layer;
 } OvStoragePlugin_ConnectionSourceStatic;
 
 /**
@@ -1048,7 +1309,10 @@ typedef struct {
  * Where a connection came from.
  */
 typedef struct {
-  OvStoragePlugin_ConnectionSourceTag tag;
+  /**
+   * A [`ConnectionSourceTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_ConnectionSourceStatic static_;
   OvStoragePlugin_ConnectionSourceRuntime runtime;
   OvStoragePlugin_ConnectionSourceBrokerDelivered broker_delivered;
@@ -1061,8 +1325,8 @@ typedef struct {
  */
 typedef struct {
   bool present;
-  OvStoragePlugin_VersionListOrder value;
-} OvStoragePlugin_Optional_VersionListOrder;
+  uint32_t value;
+} OvStoragePlugin_Optional_u32;
 
 /**
  * `ChangeKindSet` bitset-style flag struct.
@@ -1101,21 +1365,34 @@ typedef struct {
   bool supports_write_redirect;
   bool supports_delete;
   bool supports_list;
-  bool supports_list_stream;
   bool wants_list_backed_stat;
   bool supports_recursive_list;
   bool populates_subdirectory_metadata;
   bool supports_create_directory;
   bool supports_delete_directory;
   bool supports_version_listing;
-  OvStoragePlugin_Optional_VersionListOrder version_list_order;
+  /**
+   * A [`VersionListOrder`] discriminant.
+   */
+  OvStoragePlugin_Optional_u32 version_list_order;
   bool populates_effective_permissions_on_stat;
   bool supports_access_check;
   bool supports_watch_directory;
   OvStoragePlugin_ChangeKindSet watch_directory_kinds;
-  bool watch_directory_resumable;
   OvStoragePlugin_Optional_u64 watch_directory_max_lag_ms;
   OvStoragePlugin_Optional_u64 redirect_size_threshold;
+  /**
+   * Tail-appended in ABI v22.
+   */
+  bool supports_if_match_delete;
+  /**
+   * `InfoFields` bits carried by listing entries. Tail-appended in ABI v30.
+   */
+  uint32_t list_entry_fields;
+  /**
+   * `InfoFields` bits carried by direct stat results. Tail-appended in ABI v30.
+   */
+  uint32_t stat_fields;
 } OvStoragePlugin_Capabilities;
 
 /**
@@ -1142,7 +1419,10 @@ typedef struct {
  * free-form details string.
  */
 typedef struct {
-  OvStoragePlugin_AuthReasonTag tag;
+  /**
+   * An [`AuthReasonTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_Str unknown_details;
 } OvStoragePlugin_AuthReason;
 
@@ -1151,7 +1431,10 @@ typedef struct {
  * owning `Error` cannot be used (it is return-shaped).
  */
 typedef struct {
-  OvStoragePlugin_ErrorCode code;
+  /**
+   * An [`ErrorCode`] discriminant.
+   */
+  uint32_t code;
   OvStoragePlugin_Str message;
 } OvStoragePlugin_AuthAttemptError;
 
@@ -1195,7 +1478,10 @@ typedef struct {
  * `ConnectionAuthState::AuthFailed` payload (inline error).
  */
 typedef struct {
-  OvStoragePlugin_ErrorCode error_code;
+  /**
+   * An [`ErrorCode`] discriminant.
+   */
+  uint32_t error_code;
   OvStoragePlugin_Str error_message;
   uint32_t attempts;
 } OvStoragePlugin_ConnectionAuthStateAuthFailed;
@@ -1204,7 +1490,10 @@ typedef struct {
  * Persisted auth state of a connection.
  */
 typedef struct {
-  OvStoragePlugin_ConnectionAuthStateTag tag;
+  /**
+   * A [`ConnectionAuthStateTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_ConnectionAuthStateAuthenticated authenticated;
   OvStoragePlugin_ConnectionAuthStateAwaitingAuth awaiting_auth;
   OvStoragePlugin_ConnectionAuthStateAuthFailed auth_failed;
@@ -1235,7 +1524,23 @@ typedef struct {
 typedef OvStoragePlugin_List_KeyValuePair OvStoragePlugin_KeyValueList;
 
 /**
+ * Optional `T`. `present == true` means `value` is initialized;
+ * otherwise `value` carries unspecified bytes and must not be read.
+ * cbindgen emits a distinct C type per concrete `T`.
+ */
+typedef struct {
+  bool present;
+  uint8_t value;
+} OvStoragePlugin_Optional_u8;
+
+/**
  * Connection — a configured backend instance plus its auth state.
+ *
+ * Tail-appended fields grow this struct and its by-value embeddings in
+ * `Optional<Connection>`, `List<Connection>`, and `AuthEventSucceeded`.
+ * In particular, the element stride of `List<Connection>` changes. There is
+ * no `struct_size` prefix or `_reserved` tail; an exact `abi_version` match
+ * is the only guard against reading a producer with a different layout.
  */
 typedef struct {
   OvStoragePlugin_ConnectionId id;
@@ -1255,19 +1560,38 @@ typedef struct {
    * composite sets the INTERNAL child's name, never its outer host name.
    * Absent means the plugin declines to attribute the row, and the host fills
    * it from the sole `owned_targets` entry where there is one.
-   *
-   * APPENDED AT THE TAIL, so every prior field keeps its offset. Unlike
-   * `RootInfo`, this struct carries no `struct_size` prefix and no
-   * `_reserved` tail, so the `Optional<Str>` GROWS it by 24 bytes — and it is
-   * embedded BY VALUE in `Optional<Connection>`, `List<Connection>` and
-   * `AuthEventSucceeded`, so the snapshot, the change stream and the
-   * auth-event stream grow with it and a connection list's element stride
-   * changes. No `struct_size` check anywhere covers that; the exact
-   * `abi_version` match is what rejects a producer built against the earlier
-   * layout. The `layout_is_frozen` assertion below pins the tail position.
    */
   OvStoragePlugin_Optional_Str owning_target;
+  /**
+   * Stored value of `AttributePatch.access_mode`, never a proxy default.
+   * `present == false` means the plugin reports no stored value; it does
+   * not say whether the plugin accepts this patch field.
+   */
+  OvStoragePlugin_Optional_Str access_mode;
+  /**
+   * Stored value of `AttributePatch.visible`, never a proxy default.
+   * `present == false` means the plugin reports no stored value; it does
+   * not say whether the plugin accepts this patch field.
+   * A present value is 0 for false or 1 for true; other bytes are rejected.
+   */
+  OvStoragePlugin_Optional_u8 visible;
+  /**
+   * The normalized credential realm the connection signs in to
+   * (`discovery:<root>/`, `nucleus:<server>/`, `oidc:<issuer>/`).
+   * `present == false` means the connection names no realm. Hosts answer
+   * a token request by realm from this field.
+   */
+  OvStoragePlugin_Optional_Str realm;
 } OvStoragePlugin_Connection;
+
+/**
+ * Owned byte buffer. Same allocator convention as [`Str`]; no UTF-8
+ * requirement.
+ */
+typedef struct {
+  uint8_t *ptr;
+  size_t len;
+} OvStoragePlugin_Bytes;
 
 /**
  * Secret bytes carrier. Dropping one zeroizes the buffer before the ABI
@@ -1315,7 +1639,12 @@ typedef struct {
  * One credential value in a [`SecretBundle`].
  */
 typedef struct {
-  OvStoragePlugin_SecretValueTag tag;
+  /**
+   * A [`SecretValueTag`] discriminant. A plugin writes it in the
+   * credentials of `AuthEvent::Succeeded`; the host writes it in a
+   * `SecretBundle`.
+   */
+  uint32_t tag;
   OvStoragePlugin_SecretBytes bytes;
   OvStoragePlugin_SecretValueOAuthToken oauth_token;
   OvStoragePlugin_SecretBytes file;
@@ -1371,7 +1700,10 @@ typedef struct {
  * `AuthEvent::Failed` payload (inline error).
  */
 typedef struct {
-  OvStoragePlugin_ErrorCode error_code;
+  /**
+   * An [`ErrorCode`] discriminant.
+   */
+  uint32_t error_code;
   OvStoragePlugin_Str error_message;
 } OvStoragePlugin_AuthEventFailed;
 
@@ -1379,7 +1711,10 @@ typedef struct {
  * One auth-flow event yielded by an [`AuthEventStream`].
  */
 typedef struct {
-  OvStoragePlugin_AuthEventTag tag;
+  /**
+   * An [`AuthEventTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_AuthEventOpenBrowser open_browser;
   OvStoragePlugin_AuthEventDeviceCode device_code;
   OvStoragePlugin_AuthEventProgress progress;
@@ -1427,10 +1762,22 @@ typedef struct {
  * statement about every shipped host.
  */
 typedef struct {
-  OvStoragePlugin_PartialStageV1 completed;
-  OvStoragePlugin_PartialStageV1 failed;
-  OvStoragePlugin_StageOutcomeV1 failed_outcome;
-  OvStoragePlugin_RollbackEffectV1 rollback;
+  /**
+   * A [`PartialStageV1`] discriminant.
+   */
+  uint32_t completed;
+  /**
+   * A [`PartialStageV1`] discriminant.
+   */
+  uint32_t failed;
+  /**
+   * A [`StageOutcomeV1`] discriminant.
+   */
+  uint32_t failed_outcome;
+  /**
+   * A [`RollbackEffectV1`] discriminant.
+   */
+  uint32_t rollback;
 } OvStoragePlugin_PartialErrorContextV1;
 
 /**
@@ -1443,7 +1790,10 @@ typedef struct {
  * `ovstorage_plugin_error_context_free`.
  */
 typedef struct {
-  OvStoragePlugin_ErrorContextKindV1 kind;
+  /**
+   * An [`ErrorContextKindV1`] discriminant.
+   */
+  uint32_t kind;
   OvStoragePlugin_IdentityErrorContextV1 identity;
   OvStoragePlugin_AuthErrorContextV1 auth;
   OvStoragePlugin_PartialErrorContextV1 partial;
@@ -1469,7 +1819,10 @@ typedef struct {
  * side is invisible on the other.
  */
 typedef struct {
-  OvStoragePlugin_ErrorCode code;
+  /**
+   * An [`ErrorCode`] discriminant.
+   */
+  uint32_t code;
   char *message_ptr;
   size_t message_len;
   OvStoragePlugin_ErrorContextV1 *context;
@@ -1484,9 +1837,9 @@ typedef struct {
 /**
  * `next_fn` signature for [`AuthEventStream`].
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_AuthEventNextFn)(void *state,
-                                                                      OvStoragePlugin_AuthEvent *out_item,
-                                                                      OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_AuthEventNextFn)(void *state,
+                                                    OvStoragePlugin_AuthEvent *out_item,
+                                                    OvStoragePlugin_Error *out_error);
 
 /**
  * `drop_fn` signature shared by every stream type.
@@ -1506,9 +1859,9 @@ typedef struct {
 /**
  * `next_fn` signature for [`BackendChangeStream`].
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_BackendChangeNextFn)(void *state,
-                                                                          OvStoragePlugin_BackendChangeEvent *out_item,
-                                                                          OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_BackendChangeNextFn)(void *state,
+                                                        OvStoragePlugin_BackendChangeEvent *out_item,
+                                                        OvStoragePlugin_Error *out_error);
 
 /**
  * Plugin-emitted iterator over `Result<BackendChangeEvent>`.
@@ -1556,16 +1909,19 @@ typedef struct {
  * so a single discriminated struct (no MaybeUninit union) suffices.
  */
 typedef struct {
-  OvStoragePlugin_BackendAddressRootsChangeTag tag;
+  /**
+   * A [`BackendAddressRootsChangeTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_List_AddressRootEntry roots;
 } OvStoragePlugin_BackendAddressRootsChange;
 
 /**
  * `next_fn` signature for [`BackendAddressRootsStream`].
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_BackendAddressRootsNextFn)(void *state,
-                                                                                OvStoragePlugin_BackendAddressRootsChange *out_item,
-                                                                                OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_BackendAddressRootsNextFn)(void *state,
+                                                              OvStoragePlugin_BackendAddressRootsChange *out_item,
+                                                              OvStoragePlugin_Error *out_error);
 
 /**
  * Plugin-emitted iterator over `Result<BackendAddressRootsChange>`.
@@ -1681,7 +2037,10 @@ typedef struct {
  */
 typedef struct {
   OvStoragePlugin_Str address;
-  OvStoragePlugin_ObjectKindV1 kind;
+  /**
+   * An [`ObjectKindV1`] discriminant.
+   */
+  uint8_t kind;
   OvStoragePlugin_Optional_Str etag;
   OvStoragePlugin_Optional_Str version;
   OvStoragePlugin_Optional_u64 size;
@@ -1691,11 +2050,19 @@ typedef struct {
   OvStoragePlugin_Optional_SystemMetadata system_metadata;
   OvStoragePlugin_Optional_UserMetadata user_metadata;
   OvStoragePlugin_Optional_Str modified_by;
-  OvStoragePlugin_EtagStrengthV1 etag_strength;
   /**
-   * The address that names this version of the object; `present == false`
-   * when the backend does not version it or was not asked. Tail-appended
-   * in ABI v19.
+   * An [`EtagStrengthV1`] discriminant.
+   */
+  uint8_t etag_strength;
+  /**
+   * The address that names this version of the object. On a `stat` or
+   * `list` answer, `present == false` means the backend does not version
+   * it, or the caller did not ask and the answer was not free. A `write`
+   * or `copy` result may carry the pin of the version that operation
+   * created; `present == false` there means only that the result supplies
+   * no known pin, and does not establish that the object is unversioned.
+   * See `ovstorage_layer::ObjectInfo::versioned_address`. Tail-appended in
+   * ABI v19.
    */
   OvStoragePlugin_Optional_Str versioned_address;
 } OvStoragePlugin_ObjectInfo;
@@ -1705,9 +2072,9 @@ typedef struct {
  * `Yielded` writes `out_chunk` (caller owns); `Failed` writes
  * `out_error` (caller owns); `Ended` writes neither.
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_BodyStreamNextFn)(void *state,
-                                                                       OvStoragePlugin_Bytes *out_chunk,
-                                                                       OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_BodyStreamNextFn)(void *state,
+                                                     OvStoragePlugin_Bytes *out_chunk,
+                                                     OvStoragePlugin_Error *out_error);
 
 /**
  * Plugin-consumable chunk iterator. `state` is opaque to the
@@ -1750,12 +2117,20 @@ typedef struct {
 /**
  * Optional RAII lease pinning a delegate's backing file against
  * reclamation (e.g. cache eviction) for as long as the delegate — or
- * any clone of it — is held. It crosses the ABI so a host-minted lease
- * survives an `export_handle` / `import_handle` boundary instead of
- * being dropped at encode.
+ * any clone of it — is held. It crosses the ABI so a lease survives an
+ * `export_handle` / `import_handle` boundary, and a plugin's delegate
+ * (the byte cache's and hub cache's hits, for example) reaches the host,
+ * instead of being dropped at encode.
  *
- * `state == NULL` encodes "no lease": every plugin-produced delegate,
- * and any host delegate without an eviction pin. When `state` is
+ * A producer that attaches a lease makes the delegate *pinned*, and
+ * must keep the guarantee `ovstorage.h` states on
+ * `OvStorage_LocalDelegate`: until the lease is released it never
+ * unlinks, renames over, truncates or writes the file at the path, and
+ * the file's bytes match the delegate's info.
+ *
+ * `state == NULL` encodes "no lease": an unpinned delegate, which names
+ * the live source file (a file backend's, or a cache passing an inner
+ * delegate through). When `state` is
  * non-null the consumer owns it and drives `drop_fn(state)` exactly once
  * — when the last clone of the delegate is dropped — releasing the
  * producer-side pin. `drop_fn` is `NULL` iff `state` is `NULL`; both the
@@ -1828,7 +2203,10 @@ typedef struct {
   OvStoragePlugin_Optional_Str version_header;
   OvStoragePlugin_Optional_Str size_header;
   OvStoragePlugin_Optional_Str mtime_header;
-  OvStoragePlugin_MtimeFormat mtime_format;
+  /**
+   * A [`MtimeFormat`] discriminant.
+   */
+  uint32_t mtime_format;
   OvStoragePlugin_List_Str system_metadata_headers;
   /**
    * See `crate::ResponseParsing::content_checksum_header`.
@@ -1844,8 +2222,18 @@ typedef struct {
   OvStoragePlugin_List_ChecksumHeaderBinding checksum_headers;
   /**
    * See `crate::ResponseParsing::etag_strength`. Tail-appended in ABI v18.
+   * An [`EtagStrengthV1`] discriminant.
    */
-  OvStoragePlugin_EtagStrengthV1 etag_strength;
+  uint8_t etag_strength;
+  /**
+   * See `crate::ResponseParsing::user_metadata_header_prefixes`.
+   * Tail-appended in ABI v22.
+   */
+  OvStoragePlugin_List_Str user_metadata_header_prefixes;
+  /**
+   * See `crate::ResponseParsing::declared_etag`. Tail-appended in ABI v29.
+   */
+  OvStoragePlugin_Optional_Str declared_etag;
 } OvStoragePlugin_ResponseParsing;
 
 /**
@@ -1866,7 +2254,10 @@ typedef struct {
   OvStoragePlugin_Str physical_url_prefix;
   OvStoragePlugin_AccessOps operations;
   int64_t expires_at_unix_ms;
-  OvStoragePlugin_RedirectCredential credential;
+  /**
+   * A [`RedirectCredential`] discriminant.
+   */
+  uint32_t credential;
 } OvStoragePlugin_RedirectScope;
 
 /**
@@ -1896,7 +2287,10 @@ typedef struct {
  * What the plugin's `read` returned.
  */
 typedef struct {
-  OvStoragePlugin_ReadResultTag tag;
+  /**
+   * A [`ReadResultTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_ReadResultBytes bytes;
   OvStoragePlugin_LocalDelegate local_delegate;
   OvStoragePlugin_ReadRedirect redirect;
@@ -1917,7 +2311,10 @@ typedef struct {
  * struct frees at most one allocation.
  */
 typedef struct {
-  OvStoragePlugin_RedirectBodySourceTag tag;
+  /**
+   * A [`RedirectBodySourceTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_RedirectBodyUserBytes user_bytes;
   OvStoragePlugin_Bytes inline_;
 } OvStoragePlugin_RedirectBodySource;
@@ -1969,7 +2366,10 @@ typedef struct {
  * What the plugin's `write` / `continue_write` returned this turn.
  */
 typedef struct {
-  OvStoragePlugin_WriteStepTag tag;
+  /**
+   * A [`WriteStepTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_WriteResult done;
   OvStoragePlugin_WriteRedirectBatch redirects;
 } OvStoragePlugin_WriteStep;
@@ -1987,7 +2387,10 @@ typedef struct {
  * Enum-field choice list source.
  */
 typedef struct {
-  OvStoragePlugin_EnumSourceTag tag;
+  /**
+   * An [`EnumSourceTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_List_Str static_choices;
 } OvStoragePlugin_EnumSource;
 
@@ -1995,7 +2398,10 @@ typedef struct {
  * `ConfigField`'s kind. The `Enum` variant carries an [`EnumSource`].
  */
 typedef struct {
-  OvStoragePlugin_ConfigFieldKindTag tag;
+  /**
+   * A [`ConfigFieldKindTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_EnumSource enum_source;
 } OvStoragePlugin_ConfigFieldKind;
 
@@ -2005,7 +2411,10 @@ typedef struct {
  * arrays arrive as `Toml` (reserialized to a TOML string).
  */
 typedef struct {
-  OvStoragePlugin_ConfigValueTag tag;
+  /**
+   * A [`ConfigValueTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_Str string_value;
   int64_t int_value;
   bool bool_value;
@@ -2290,11 +2699,15 @@ typedef struct {
  * Provenance of an alias edge. Mirrors `ovstorage_layer::AliasSource`.
  */
 typedef struct {
-  OvStoragePlugin_AliasSourceTag tag;
+  /**
+   * An [`AliasSourceTag`] discriminant.
+   */
+  uint32_t tag;
   /**
    * `Static` payload: the config layer that declared the alias.
+   * A [`ConfigLayer`] discriminant.
    */
-  OvStoragePlugin_ConfigLayer layer;
+  uint32_t layer;
   /**
    * `Runtime` payload: whether the runtime alias is persisted.
    */
@@ -2322,11 +2735,15 @@ typedef struct {
  * the fields named by `tag` carry meaning.
  */
 typedef struct {
-  OvStoragePlugin_RouteSourceTag tag;
+  /**
+   * A [`RouteSourceTag`] discriminant.
+   */
+  uint32_t tag;
   /**
    * `Static` payload: declaring config layer.
+   * A [`ConfigLayer`] discriminant.
    */
-  OvStoragePlugin_ConfigLayer layer;
+  uint32_t layer;
   /**
    * `ConnectionContributed` / `BrokerDelivered` payload.
    */
@@ -2350,7 +2767,10 @@ typedef struct {
  * `ovstorage_layer::AliasState`.
  */
 typedef struct {
-  OvStoragePlugin_AliasStateTag tag;
+  /**
+   * An [`AliasStateTag`] discriminant.
+   */
+  uint32_t tag;
   /**
    * `ChainTooLong` payload: human-readable reason.
    */
@@ -2368,6 +2788,52 @@ typedef struct {
 } OvStoragePlugin_Optional_AliasState;
 
 /**
+ * One service a provider associates with a root, carried in
+ * [`RootInfo::services`]. Mirrors the provider-set fields of
+ * `ovstorage_layer::ServiceEntry`.
+ *
+ * The host stamps the realm, the auth connection and the provider name when
+ * it converts the root to its public form; a provider states at most the
+ * realm it expects in `requested_realm`, and the host drops the entry when
+ * that differs from the realm it stamps. `kind` is the transport-defined
+ * identifier: for `grpc`, the fully-qualified service name.
+ *
+ * `tls` and `source` cross as raw `u32` discriminants (see
+ * [`AbiDiscriminant`]). The host drops an entry whose value it does not
+ * know, with a WARN.
+ */
+typedef struct {
+  OvStoragePlugin_Str kind;
+  OvStoragePlugin_Str endpoint;
+  OvStoragePlugin_Str transport;
+  /**
+   * A [`TransportSecurity`] discriminant.
+   */
+  uint32_t tls;
+  /**
+   * A [`ServiceSource`] discriminant.
+   */
+  uint32_t source;
+  OvStoragePlugin_Optional_Str requested_realm;
+  OvStoragePlugin_UserMetadata metadata;
+  /**
+   * Zero. Room for later fields without changing the element stride.
+   */
+  void *_reserved[4];
+} OvStoragePlugin_ServiceEntry;
+
+/**
+ * Owned homogeneous list of `T`. `ptr` points at exactly `len`
+ * elements (capacity == len). Empty lists use a one-element
+ * sentinel allocation. cbindgen emits a distinct C type per
+ * concrete `T` (e.g. `OvStorageListObjectInfo`).
+ */
+typedef struct {
+  OvStoragePlugin_ServiceEntry *ptr;
+  size_t len;
+} OvStoragePlugin_List_ServiceEntry;
+
+/**
  * Per-root introspection answer. Mirrors `ovstorage_layer::RootInfo`.
  * Returned by the `root_info_for` vtable slot and carried in
  * [`RootInfoSnapshot`] / [`RootInfoChange`].
@@ -2382,10 +2848,16 @@ typedef struct {
   OvStoragePlugin_Str layer_kind;
   OvStoragePlugin_Optional_ConnectionId connection_id;
   OvStoragePlugin_Capabilities capabilities;
-  OvStoragePlugin_RangeReadStrategy range_read_strategy;
+  /**
+   * A [`RangeReadStrategy`] discriminant.
+   */
+  uint32_t range_read_strategy;
   OvStoragePlugin_RouteSource source;
   bool visible;
-  OvStoragePlugin_AddressVisibility visibility;
+  /**
+   * An [`AddressVisibility`] discriminant.
+   */
+  uint32_t visibility;
   OvStoragePlugin_Optional_AliasState alias_state;
   OvStoragePlugin_Optional_Bytes icon;
   OvStoragePlugin_UserMetadata user_metadata;
@@ -2404,8 +2876,46 @@ typedef struct {
    * stay memory-safe. The `layout_is_frozen` assertion below pins this.
    */
   OvStoragePlugin_Optional_Str owning_target;
-  void *_reserved[5];
+  /**
+   * Requests match this root with an ASCII fold of the canonical path.
+   * Folding is for comparison only; addresses keep the caller's spelling.
+   *
+   * APPENDED AT THE TAIL, consuming one reserved pointer slot with seven
+   * padding bytes. The total size and every prior field offset stay fixed.
+   * An older producer zeroes this slot, which decodes as `false` (exact
+   * matching). A bool imposes no release obligation on an older consumer,
+   * so no `OVSTORAGE_PLUGIN_ABI_V2_VERSION` bump is required.
+   */
+  bool case_insensitive;
+  /**
+   * Services associated with this root, set by the Layer that originates
+   * each entry. Consumers filter the list by `(transport, kind)`.
+   *
+   * Takes two reserved pointer slots (a `List` is a pointer and a length),
+   * so the struct size and every prior offset stay fixed. The list owns its
+   * entries, which a host built before it would leak, so it rides
+   * `OVSTORAGE_PLUGIN_ABI_V2_VERSION` 28.
+   */
+  OvStoragePlugin_List_ServiceEntry services;
+  /**
+   * When the provider last obtained `services`, in nanoseconds since the
+   * Unix epoch; 0 when it never did. Takes one reserved pointer slot.
+   */
+  uint64_t services_refreshed_at_unix_nanos;
+  /**
+   * Route-property flags in the last reserved tail slot. On supported
+   * 64-bit platforms this preserves size, alignment and preceding offsets.
+   * Bit 0 (`READS_IN_PLACE`) advertises local content read in place. Zero
+   * means not advertised; other bits are reserved. Producers zero unknown
+   * bits and consumers ignore them. This word carries no ownership.
+   */
+  uint64_t flags;
 } OvStoragePlugin_RootInfo;
+/**
+ * [`RootInfo::flags`] bit 0: the root's content is local and read in
+ * place. Mirrors `ovstorage_layer::RootInfo::reads_in_place`.
+ */
+#define OvStoragePlugin_RootInfo_READS_IN_PLACE (1 << 0)
 
 /**
  * Owned homogeneous list of `T`. `ptr` points at exactly `len`
@@ -2435,16 +2945,19 @@ typedef struct {
  * suffices.
  */
 typedef struct {
-  OvStoragePlugin_RootInfoChangeTag tag;
+  /**
+   * A [`RootInfoChangeTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_List_RootInfo roots;
 } OvStoragePlugin_RootInfoChange;
 
 /**
  * `next_fn` signature for [`RootInfoChangeStream`].
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_RootInfoChangeNextFn)(void *state,
-                                                                           OvStoragePlugin_RootInfoChange *out_item,
-                                                                           OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_RootInfoChangeNextFn)(void *state,
+                                                         OvStoragePlugin_RootInfoChange *out_item,
+                                                         OvStoragePlugin_Error *out_error);
 
 /**
  * Plugin-emitted iterator over `Result<RootInfoChange>` — the
@@ -2493,7 +3006,10 @@ typedef struct {
  * in `connections`; `Removed` carries only `removed_id`.
  */
 typedef struct {
-  OvStoragePlugin_ConnectionChangeTag tag;
+  /**
+   * A [`ConnectionChangeTag`] discriminant.
+   */
+  uint32_t tag;
   OvStoragePlugin_Optional_Connection connection;
   OvStoragePlugin_List_Connection connections;
   OvStoragePlugin_Optional_ConnectionId removed_id;
@@ -2502,9 +3018,9 @@ typedef struct {
 /**
  * `next_fn` signature for [`ConnectionChangeStream`].
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_ConnectionChangeNextFn)(void *state,
-                                                                             OvStoragePlugin_ConnectionChange *out_item,
-                                                                             OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_ConnectionChangeNextFn)(void *state,
+                                                           OvStoragePlugin_ConnectionChange *out_item,
+                                                           OvStoragePlugin_Error *out_error);
 
 /**
  * Plugin-emitted iterator over `Result<ConnectionChange>` — the
@@ -2519,12 +3035,15 @@ typedef struct {
 /**
  * `next_fn` signature for [`ListEntryStream`].
  */
-typedef OvStoragePlugin_StreamStep (*OvStoragePlugin_ListEntryNextFn)(void *state,
-                                                                      OvStoragePlugin_ObjectInfo *out_item,
-                                                                      OvStoragePlugin_Error *out_error);
+typedef uint32_t (*OvStoragePlugin_ListEntryNextFn)(void *state,
+                                                    OvStoragePlugin_ObjectInfo *out_item,
+                                                    OvStoragePlugin_Error *out_error);
 
 /**
- * Plugin-emitted iterator over `Result<ObjectInfo>` from `list_stream`.
+ * Plugin-emitted iterator over `Result<ObjectInfo>` from `list_stream` and
+ * `list_versions`. No continuation token crosses this surface: a plugin that
+ * enumerates in pages fetches the next page inside `next_fn` when the
+ * current one is exhausted.
  *
  * **Cancellation contract:** `next_fn` takes no cancel argument by
  * design — cancellation flows through the token the host passed to
@@ -2544,34 +3063,23 @@ typedef struct {
 } OvStoragePlugin_ListEntryStream;
 
 /**
- * Owned homogeneous list of `T`. `ptr` points at exactly `len`
- * elements (capacity == len). Empty lists use a one-element
- * sentinel allocation. cbindgen emits a distinct C type per
- * concrete `T` (e.g. `OvStorageListObjectInfo`).
+ * Result payload of the `current_access_token` slot. Mirrors
+ * `ovstorage_layer::AccessToken`.
+ *
+ * `access_token` is secret: the receiver never logs it and releases the
+ * payload with [`ovstorage_plugin_access_token_free`], which zeroes the
+ * token bytes before freeing them. `expires_at_unix_nanos` is 0 when the
+ * token does not expire. `generation` is the connection's token generation
+ * (see `HostCallbacks::token_rotated`). Readers check `struct_size` before
+ * reading a field appended later.
  */
 typedef struct {
-  OvStoragePlugin_ObjectInfo *ptr;
-  size_t len;
-} OvStoragePlugin_List_ObjectInfo;
-
-/**
- * One page of objects returned by `list`, including the in-band continuation
- * token. Mirrors `ovstorage_layer::ListPage`.
- */
-typedef struct {
-  OvStoragePlugin_List_ObjectInfo items;
-  OvStoragePlugin_Optional_Str next_page_token;
-} OvStoragePlugin_ListPage;
-
-/**
- * One page of versions, returned by `list_versions`. Mirrors
- * `ovstorage_layer::VersionPage` (identical shape to [`ListPage`]; kept
- * distinct so the two slots' result types are unambiguous).
- */
-typedef struct {
-  OvStoragePlugin_List_ObjectInfo items;
-  OvStoragePlugin_Optional_Str next_page_token;
-} OvStoragePlugin_VersionPage;
+  size_t struct_size;
+  OvStoragePlugin_Str access_token;
+  uint64_t expires_at_unix_nanos;
+  uint64_t generation;
+  void *_reserved[4];
+} OvStoragePlugin_AccessToken;
 
 /**
  * Success payload for the `list_address_roots` slot: the complete
@@ -2608,7 +3116,10 @@ typedef struct {
  */
 typedef struct {
   size_t struct_size;
-  OvStoragePlugin_LayerType layer_type;
+  /**
+   * A [`LayerType`] discriminant.
+   */
+  uint32_t layer_type;
   /**
    * True for backend layers and connection-owning wrapper layers
    * (e.g. `alias`); false for pure wrappers and routers. Surfaced
@@ -2691,9 +3202,8 @@ typedef OvStoragePlugin_Error *(*OvStoragePlugin_HostSecretDeleteFn)(void *host_
                                                                      const OvStoragePlugin_SecretKey *key);
 
 /**
- * Function the host calls (at most once) inside
- * `auth_refresh_lock_with_refresh` while holding the per-
- * `(backend_kind, connection_id)` file lock.
+ * Function the host calls (at most once) under the per-
+ * `(backend_kind, connection_id)` lock inside either auth-refresh callback.
  */
 typedef OvStoragePlugin_Error *(*OvStoragePlugin_HostRefreshFn)(void *refresh_state);
 
@@ -2701,7 +3211,11 @@ typedef OvStoragePlugin_Error *(*OvStoragePlugin_HostRefreshFn)(void *refresh_st
  * `auth_refresh_lock_with_refresh` callback. The host acquires the
  * per-`(backend_kind, connection_id)` lock, re-checks freshness
  * against `freshness_window_ms`, and invokes `refresh_fn` only when
- * the snapshot is stale.
+ * the snapshot is stale. This legacy callback preserves serialization and
+ * may wait indefinitely; its ABI guarantees no acquisition bound. The Rust
+ * wrapper prefers `auth_refresh_lock_try_with_refresh` when present and
+ * otherwise delegates to this serialized callback. The acquisition timeout
+ * applies only when the bounded slot is present.
  */
 typedef OvStoragePlugin_Error *(*OvStoragePlugin_HostAuthRefreshLockFn)(void *host_state,
                                                                         const OvStoragePlugin_Str *backend_kind,
@@ -2721,6 +3235,298 @@ typedef void (*OvStoragePlugin_HostLogFn)(void *host_state,
                                           uint8_t level,
                                           const OvStoragePlugin_Str *target,
                                           const OvStoragePlugin_Str *message);
+
+/**
+ * One counter label. Both strings are borrowed for the callback's duration.
+ * Used by the legacy [`HostCounterFn`] counter sink; the RFC-0066 metrics
+ * sink carries [`MetricLabelV1`] instead.
+ */
+typedef struct {
+  OvStoragePlugin_Str key;
+  OvStoragePlugin_Str value;
+} OvStoragePlugin_MetricLabel;
+
+/**
+ * One span attribute. Strings are borrowed for the callback's duration; the
+ * host copies any data it retains. Only the value selected by `kind` is read.
+ * The layout and array stride are frozen. New kinds must use the existing
+ * payload fields; additional fields require new versioned types and callbacks.
+ */
+typedef struct {
+  OvStoragePlugin_Str key;
+  /**
+   * A `SpanAttributeKindV1` value, carried as a byte for forward compatibility.
+   */
+  uint8_t kind;
+  OvStoragePlugin_Str str_value;
+  int64_t int_value;
+  double float_value;
+  bool bool_value;
+} OvStoragePlugin_SpanAttribute;
+
+/**
+ * Link to a related context. All pointed-at data is borrowed for the call.
+ * `attrs` may be null only when `attr_count` is zero.
+ */
+typedef struct {
+  size_t struct_size;
+  const OvStoragePlugin_TraceContext *context;
+  const OvStoragePlugin_SpanAttribute *attrs;
+  size_t attr_count;
+} OvStoragePlugin_SpanLinkV1;
+
+/**
+ * Span creation parameters, borrowed for the call. A null `parent` creates
+ * a root span. `attrs` and `links` may be null only when their counts are zero.
+ */
+typedef struct {
+  size_t struct_size;
+  OvStoragePlugin_Str name;
+  /**
+   * A `SpanKindV1` value, carried as a byte for forward compatibility.
+   */
+  uint8_t kind;
+  const OvStoragePlugin_TraceContext *parent;
+  const OvStoragePlugin_SpanAttribute *attrs;
+  size_t attr_count;
+  const OvStoragePlugin_SpanLinkV1 *links;
+  size_t link_count;
+} OvStoragePlugin_SpanStartRequestV1;
+
+/**
+ * Start a span, copying any retained request data. May return null when tracing
+ * is disabled. A non-null result must be released exactly once by `span_end`.
+ */
+typedef OvStoragePlugin_TraceSpan *(*OvStoragePlugin_HostSpanStartFn)(void *host_state,
+                                                                      const OvStoragePlugin_SpanStartRequestV1 *request);
+
+/**
+ * Capture a span's context. A non-null result is owned by the caller and must
+ * be released with `trace_context_destroy`; it may outlive the span.
+ */
+typedef OvStoragePlugin_TraceContext *(*OvStoragePlugin_HostSpanContextFn)(void *host_state,
+                                                                           OvStoragePlugin_TraceSpan *span);
+
+/**
+ * Capture the host's current context, or return null if none is active.
+ * Release a non-null result with `trace_context_destroy`.
+ */
+typedef OvStoragePlugin_TraceContext *(*OvStoragePlugin_HostCurrentContextFn)(void *host_state);
+
+/**
+ * Add an event. Name and attributes are borrowed for the call; `attrs` may be
+ * null only when `attr_count` is zero. The host copies any retained data.
+ */
+typedef void (*OvStoragePlugin_HostSpanAddEventFn)(void *host_state,
+                                                   OvStoragePlugin_TraceSpan *span,
+                                                   const OvStoragePlugin_Str *name,
+                                                   const OvStoragePlugin_SpanAttribute *attrs,
+                                                   size_t attr_count);
+
+/**
+ * Set one attribute, borrowed for the call. The host copies any retained data.
+ */
+typedef void (*OvStoragePlugin_HostSpanSetAttributeFn)(void *host_state,
+                                                       OvStoragePlugin_TraceSpan *span,
+                                                       const OvStoragePlugin_SpanAttribute *attr);
+
+/**
+ * Set the outcome at most once before `span_end`. The description is borrowed
+ * for the call; null or empty means no description. `status` carries a
+ * `SpanStatusV1` value as a byte for forward compatibility.
+ */
+typedef void (*OvStoragePlugin_HostSpanSetStatusFn)(void *host_state,
+                                                    OvStoragePlugin_TraceSpan *span,
+                                                    uint8_t status,
+                                                    const OvStoragePlugin_Str *description);
+
+/**
+ * End and release a span. Subsequent use of the handle is invalid.
+ */
+typedef void (*OvStoragePlugin_HostSpanEndFn)(void *host_state, OvStoragePlugin_TraceSpan *span);
+
+/**
+ * W3C trace-context headers. The strings are host-owned borrowed views valid
+ * until `trace_context_destroy` releases the source context. Callers must not
+ * free the backing buffers; copy the bytes to retain them beyond that lifetime.
+ */
+typedef struct {
+  size_t struct_size;
+  OvStoragePlugin_Str traceparent;
+  OvStoragePlugin_Str tracestate;
+} OvStoragePlugin_TraceHeadersV1;
+
+/**
+ * Write borrowed header views into a caller-provided output whose `struct_size`
+ * is initialized. Returns false when no valid trace context can be injected.
+ */
+typedef bool (*OvStoragePlugin_HostInjectTraceContextFn)(void *host_state,
+                                                         const OvStoragePlugin_TraceContext *context,
+                                                         OvStoragePlugin_TraceHeadersV1 *headers);
+
+/**
+ * Extract W3C headers borrowed for the call. Null header pointers mean absent
+ * headers. Returns null for an invalid or absent context; release a non-null
+ * result with `trace_context_destroy`.
+ */
+typedef OvStoragePlugin_TraceContext *(*OvStoragePlugin_HostExtractTraceContextFn)(void *host_state,
+                                                                                   const OvStoragePlugin_Str *traceparent,
+                                                                                   const OvStoragePlugin_Str *tracestate);
+
+/**
+ * Release a context and invalidate its borrowed header views.
+ */
+typedef void (*OvStoragePlugin_HostTraceContextDestroyFn)(void *host_state,
+                                                          OvStoragePlugin_TraceContext *context);
+
+/**
+ * Optional host tracing sink. The table is immutable and lives as long as the
+ * host callbacks. Every slot receives `HostCallbacks::host_state`; callbacks
+ * must not unwind. Read slots only when covered by `struct_size`.
+ * Span handles are not thread-safe: plugins serialize calls on each handle.
+ */
+typedef struct {
+  size_t struct_size;
+  OvStoragePlugin_HostSpanStartFn span_start;
+  OvStoragePlugin_HostSpanContextFn span_context;
+  OvStoragePlugin_HostCurrentContextFn current_context;
+  OvStoragePlugin_HostSpanAddEventFn span_add_event;
+  OvStoragePlugin_HostSpanSetAttributeFn span_set_attribute;
+  OvStoragePlugin_HostSpanSetStatusFn span_set_status;
+  OvStoragePlugin_HostSpanEndFn span_end;
+  OvStoragePlugin_HostInjectTraceContextFn inject_trace_context;
+  OvStoragePlugin_HostExtractTraceContextFn extract_trace_context;
+  OvStoragePlugin_HostTraceContextDestroyFn trace_context_destroy;
+} OvStoragePlugin_HostTracerV1;
+
+/**
+ * Bucket-boundary advice for a histogram instrument: `count` ascending,
+ * finite boundaries producing `count + 1` buckets. Per RFC-0066 the
+ * advice is the default schema and a View the host configured for the
+ * instrument overrides it.
+ *
+ * `struct_size` is the size the emitter built against; hosts read only
+ * the fields it covers, so later versions can append fields.
+ */
+typedef struct {
+  size_t struct_size;
+  const double *boundaries;
+  size_t count;
+} OvStoragePlugin_HistogramAdviceV1;
+
+/**
+ * Instrument description passed to
+ * [`HostMetricsSinkV1::register_instrument`]. Every pointer-backed field
+ * is borrowed for the call; the host copies what it keeps.
+ *
+ * `name` follows the emitting crate's metric naming; `unit` is a UCUM
+ * code (`s`, `By`, `{request}`) or empty; `description` is the
+ * human-readable help text. `histogram_advice` is ignored for
+ * non-histogram kinds and may be null.
+ */
+typedef struct {
+  size_t struct_size;
+  OvStoragePlugin_Str name;
+  /**
+   * [`InstrumentKindV1`] discriminant.
+   */
+  uint32_t kind;
+  OvStoragePlugin_Str unit;
+  OvStoragePlugin_Str description;
+  const OvStoragePlugin_HistogramAdviceV1 *histogram_advice;
+} OvStoragePlugin_InstrumentDescriptorV1;
+
+/**
+ * One `key=value` metric label, borrowed for the call that carries it.
+ * Label cardinality is the emitter's responsibility.
+ */
+typedef struct {
+  OvStoragePlugin_Str key;
+  OvStoragePlugin_Str value;
+} OvStoragePlugin_MetricLabelV1;
+
+/**
+ * Plugin-to-host metrics sink. Plugins register each instrument once,
+ * then emit against the returned handle: `add` for counter and
+ * up-down-counter handles, `observe` for histograms, `set` for gauges.
+ * A null slot means the host does not accept metrics; plugins then drop
+ * them.
+ *
+ * Every pointer argument is borrowed for the call: the host copies what
+ * it keeps (including descriptor strings and histogram advice) before
+ * returning, so plugins may build arguments on the stack.
+ *
+ * [`HostCallbacks`] points to this immutable table, which lives as long
+ * as the callbacks. Its own `struct_size` gates slots independently of
+ * the host table, so appending sink slots preserves host field offsets.
+ *
+ * `add` and `observe` take an optional `trace_context` so an
+ * observation can carry the span it belongs to as an OTel exemplar
+ * (RFC-0066). The metrics recorder passes null and the host metrics
+ * adapter ignores this argument; exemplar export is not implemented.
+ */
+typedef struct {
+  /**
+   * Size of the table the host built against; plugins read only the
+   * slots it covers.
+   */
+  size_t struct_size;
+  /**
+   * Register a synchronous instrument. On success writes a non-zero
+   * handle to `out_instrument` and returns null. Idempotent on
+   * `(name, kind)`: a matching repeat returns the same handle; a
+   * repeat whose kind, unit, description, or effective boundaries differ
+   * returns an error.
+   */
+  OvStoragePlugin_Error *(*register_instrument)(void *host_state,
+                                                const OvStoragePlugin_InstrumentDescriptorV1 *descriptor,
+                                                uint64_t *out_instrument);
+  /**
+   * Counter and up-down-counter add: record `value` against a handle
+   * from `register_instrument`, with `label_count` labels at `labels`
+   * (null when zero). The host ignores unknown handles, handles of
+   * another kind, and negative values for counter handles. Counter
+   * totals are integral: the host keeps the fraction of the adds so far
+   * that is not yet a whole number and records whole units as they
+   * accumulate, so four adds of 0.25 record one unit. Up-down counters
+   * keep the full `f64` sum per label set. `trace_context` is the optional exemplar
+   * context; pass null.
+   */
+  void (*add)(void *host_state,
+              uint64_t instrument,
+              double value,
+              const OvStoragePlugin_MetricLabelV1 *labels,
+              size_t label_count,
+              const void *trace_context);
+  /**
+   * Histogram observation; same argument contract as `add`, including
+   * the optional exemplar `trace_context`.
+   */
+  void (*observe)(void *host_state,
+                  uint64_t instrument,
+                  double value,
+                  const OvStoragePlugin_MetricLabelV1 *labels,
+                  size_t label_count,
+                  const void *trace_context);
+  /**
+   * Gauge set; same argument contract as `add`, without a trace
+   * context (gauges carry no exemplars).
+   */
+  void (*set)(void *host_state,
+              uint64_t instrument,
+              double value,
+              const OvStoragePlugin_MetricLabelV1 *labels,
+              size_t label_count);
+} OvStoragePlugin_HostMetricsSinkV1;
+
+/**
+ * `(target, id)` connection identity. `target` names the owning Layer;
+ * `id` is unique within it. Mirrors `ovstorage_layer::ConnectionKey`.
+ */
+typedef struct {
+  OvStoragePlugin_Str target;
+  OvStoragePlugin_Str id;
+} OvStoragePlugin_ConnectionKey;
 
 /**
  * Function-pointer table the host hands the plugin once at load
@@ -2754,7 +3560,97 @@ typedef struct {
    * reading it.
    */
   OvStoragePlugin_HostLogFn log;
+  /**
+   * Optional plugin-to-host counter forwarding, predating the
+   * [`HostMetricsSinkV1`] below; plugins use it only when the host's
+   * metrics sink cannot accept counter increments (no sink, or no `add`
+   * slot). Read this field only when `struct_size` covers it; null means
+   * the host has no counter sink.
+   */
+  void (*counter)(void *host_state,
+                  const OvStoragePlugin_Str *name,
+                  const OvStoragePlugin_MetricLabel *labels,
+                  size_t label_count,
+                  uint64_t value);
+  /**
+   * Optional plugin-to-host tracing. Read this field only when `struct_size`
+   * covers it; null means the host has no tracer.
+   */
+  const OvStoragePlugin_HostTracerV1 *tracer;
+  /**
+   * Optional bounded auth-refresh lock attempt. Read this field only when
+   * `struct_size` covers it; a missing or null slot provides no bounded attempt.
+   * The Rust wrapper delegates to the serialized legacy callback when this
+   * slot is absent and reports acquisition on success. The legacy wait is
+   * not bounded by the requested timeout.
+   */
+  OvStoragePlugin_Error *(*auth_refresh_lock_try_with_refresh)(void *host_state,
+                                                               const OvStoragePlugin_Str *backend_kind,
+                                                               const OvStoragePlugin_ConnectionId *connection_id,
+                                                               uint64_t freshness_window_ms,
+                                                               uint64_t lock_timeout_ms,
+                                                               void *refresh_state,
+                                                               OvStoragePlugin_HostRefreshFn refresh_fn,
+                                                               bool *out_acquired);
+  /**
+   * Forwards plugin-emitted metrics into the host's metrics pipeline.
+   * Appended after `auth_refresh_lock_try_with_refresh` so every earlier
+   * field keeps its offset.
+   * Plugins check `struct_size` before reading it, so they still load
+   * against hosts built before this field existed. Null disables metrics.
+   * The immutable table lives as long as the host callbacks and carries
+   * its own `struct_size`, so slots appended to it later are gated
+   * individually instead of growing this field as a whole.
+   */
+  const OvStoragePlugin_HostMetricsSinkV1 *metrics;
+  /**
+   * Reports that the access token of connection `key` changed. Appended
+   * after `metrics`; plugins read it only when `struct_size` covers it,
+   * and null means the host does not watch tokens.
+   *
+   * Carries no token bytes. `generation` is the connection's token
+   * generation after the change: per connection key and process lifetime,
+   * 1 for the first token, plus one for every later rotation or revocation,
+   * continuing across a re-add of the same key and from an incumbent to its
+   * `replace_connection` successor. `expires_at_unix_nanos` is the new
+   * token's expiry (0 when it does not expire, and for a revocation).
+   * `reason` is a [`TokenChangeReasonV1`] value. `realm` is the normalized
+   * realm of the connection the change belongs to (the incumbent's for its
+   * revocation), or NULL when it names none: a host attributes the change
+   * with it rather than with a later listing, which may already show a
+   * successor. A connection's realm is fixed for its id; a connection that
+   * signs in to another realm is another connection, with a fresh id, and
+   * reports under its own key. `key` and `realm` are borrowed
+   * for the call. The plugin calls it outside its own locks; the host fans
+   * it out to its token watchers and must not call back into the plugin
+   * from it.
+   */
+  void (*token_rotated)(void *host_state,
+                        const OvStoragePlugin_ConnectionKey *key,
+                        const OvStoragePlugin_Str *realm,
+                        uint64_t generation,
+                        uint64_t expires_at_unix_nanos,
+                        uint32_t reason);
 } OvStoragePlugin_HostCallbacks;
+
+/**
+ * `auth_refresh_lock_try_with_refresh` callback. The host waits at most
+ * `lock_timeout_ms` for the per-`(backend_kind, connection_id)` lock.
+ * If it is still held elsewhere, the host writes false to `out_acquired`,
+ * does not call `refresh_fn`, and returns null. Otherwise it writes true
+ * and behaves like `auth_refresh_lock_with_refresh`: it re-checks freshness
+ * against `freshness_window_ms` and invokes `refresh_fn` at most once.
+ * `out_acquired` is meaningful only when the callback returns null; on
+ * failure the returned `Error` takes precedence over the output value.
+ */
+typedef OvStoragePlugin_Error *(*OvStoragePlugin_HostAuthRefreshTryLockFn)(void *host_state,
+                                                                           const OvStoragePlugin_Str *backend_kind,
+                                                                           const OvStoragePlugin_ConnectionId *connection_id,
+                                                                           uint64_t freshness_window_ms,
+                                                                           uint64_t lock_timeout_ms,
+                                                                           void *refresh_state,
+                                                                           OvStoragePlugin_HostRefreshFn refresh_fn,
+                                                                           bool *out_acquired);
 
 /**
  * Synchronous lifecycle slot shared by Layer handles and plugin factories.
@@ -2897,16 +3793,16 @@ typedef void (*OvStoragePlugin_LayerListAddressRootsFn)(void *state,
                                                         void *user_data);
 
 /**
- * `StatOptions` shadow shape. Every options struct starts with a
- * `struct_size` prefix; receivers validate `>= size_of::<T>()`
- * before reading tail fields. The trailing `versioned_address` occupies
- * padding the struct already carried, so `struct_size` is unchanged across
- * the ABI bump that added it and the exact-match `abi_version` check is
- * what keeps a producer from leaving it uninitialized.
+ * ABI v30 places the `fields` mask immediately after `struct_size`,
+ * followed by `versioned_address`. The exact-match `abi_version` check
+ * identifies the layout even on platforms where its total size is unchanged.
  */
 typedef struct {
   size_t struct_size;
-  bool full_metadata;
+  /**
+   * Requested `InfoFields` bits.
+   */
+  uint32_t fields;
   bool versioned_address;
 } OvStoragePlugin_StatOptions;
 
@@ -3259,26 +4155,17 @@ typedef void (*OvStoragePlugin_LayerCheckAccessFn)(void *state,
                                                    void *user_data);
 
 /**
- * Optional `T`. `present == true` means `value` is initialized;
- * otherwise `value` carries unspecified bytes and must not be read.
- * cbindgen emits a distinct C type per concrete `T`.
- */
-typedef struct {
-  bool present;
-  uint32_t value;
-} OvStoragePlugin_Optional_u32;
-
-/**
- * `ListOptions` shadow shape. The trailing `versioned_address` occupies
- * padding the struct already carried, so `struct_size` is unchanged across
- * the ABI bump that added it.
+ * `ListOptions` shadow shape. There is no page window: `list_stream`
+ * yields every entry and a plugin that pages natively follows its own
+ * continuation tokens inside the stream.
  */
 typedef struct {
   size_t struct_size;
   bool recursive;
-  OvStoragePlugin_Optional_u32 max_results;
-  OvStoragePlugin_Optional_Str page_token;
-  bool full_metadata;
+  /**
+   * Requested `InfoFields` bits for each listing entry.
+   */
+  uint32_t fields;
   bool versioned_address;
 } OvStoragePlugin_ListOptions;
 
@@ -3294,21 +4181,25 @@ typedef struct {
 } OvStoragePlugin_ListRequest;
 
 /**
- * `list` (`result`: [`ListPage`]).
+ * `list_stream` (`result`: [`ListEntryStream`]).
+ *
+ * The `CancelTokenFFI` passed when opening the stream stays live for the
+ * stream's whole lifetime. `ListEntryStream::next_fn` takes no separate
+ * cancel argument and polls that open-time token.
  */
-typedef void (*OvStoragePlugin_LayerListFn)(void *state,
-                                            const OvStoragePlugin_ListRequest *request,
-                                            const OvStoragePlugin_CancelTokenFFI *cancel,
-                                            OvStoragePlugin_OnComplete on_complete,
-                                            void *user_data);
+typedef void (*OvStoragePlugin_LayerListStreamFn)(void *state,
+                                                  const OvStoragePlugin_ListRequest *request,
+                                                  const OvStoragePlugin_CancelTokenFFI *cancel,
+                                                  OvStoragePlugin_OnComplete on_complete,
+                                                  void *user_data);
 
 /**
- * `ListVersionsOptions` shadow shape.
+ * `ListVersionsOptions` shadow shape. `_reserved` keeps the struct
+ * non-zero-size today; set to `0`.
  */
 typedef struct {
   size_t struct_size;
-  OvStoragePlugin_Optional_u32 max_results;
-  OvStoragePlugin_Optional_Str page_token;
+  uint32_t _reserved;
 } OvStoragePlugin_ListVersionsOptions;
 
 /**
@@ -3324,7 +4215,10 @@ typedef struct {
 } OvStoragePlugin_ListVersionsRequest;
 
 /**
- * `list_versions` (`result`: [`VersionPage`]).
+ * `list_versions` (`result`: [`ListEntryStream`]).
+ *
+ * The `CancelTokenFFI` passed when opening the stream stays live for the
+ * stream's whole lifetime, as for `list_stream`.
  */
 typedef void (*OvStoragePlugin_LayerListVersionsFn)(void *state,
                                                     const OvStoragePlugin_ListVersionsRequest *request,
@@ -3333,23 +4227,15 @@ typedef void (*OvStoragePlugin_LayerListVersionsFn)(void *state,
                                                     void *user_data);
 
 /**
- * Optional `T`. `present == true` means `value` is initialized;
- * otherwise `value` carries unspecified bytes and must not be read.
- * cbindgen emits a distinct C type per concrete `T`.
- */
-typedef struct {
-  bool present;
-  OvStoragePlugin_WatchDirectoryCursor value;
-} OvStoragePlugin_Optional_WatchDirectoryCursor;
-
-/**
- * `WatchDirectoryOptions` shadow shape.
+ * `WatchDirectoryOptions` shadow shape. A subscription always starts from
+ * "now"; there is no resume position on this surface. A plugin that needs a
+ * reconnect token to keep one subscription alive holds it privately and
+ * yields `Lapsed` when continuity cannot be maintained.
  */
 typedef struct {
   size_t struct_size;
   bool recursive;
   bool include_metadata_changes;
-  OvStoragePlugin_Optional_WatchDirectoryCursor since;
   uint64_t poll_interval_ms;
 } OvStoragePlugin_WatchDirectoryOptions;
 
@@ -3456,15 +4342,6 @@ typedef void (*OvStoragePlugin_LayerConnectionOpFn)(void *state,
                                                     const OvStoragePlugin_CancelTokenFFI *cancel,
                                                     OvStoragePlugin_OnComplete on_complete,
                                                     void *user_data);
-
-/**
- * `(target, id)` connection identity. `target` names the owning Layer;
- * `id` is unique within it. Mirrors `ovstorage_layer::ConnectionKey`.
- */
-typedef struct {
-  OvStoragePlugin_Str target;
-  OvStoragePlugin_Str id;
-} OvStoragePlugin_ConnectionKey;
 
 /**
  * Request payload for the `remove_connection` slot: the standard
@@ -3606,28 +4483,126 @@ typedef void (*OvStoragePlugin_LayerAuthenticateFn)(void *state,
                                                     void *user_data);
 
 /**
- * `list_stream` (`result`: [`ListEntryStream`]).
- *
- * The `CancelTokenFFI` passed when opening the stream stays live for the
- * stream's whole lifetime. `ListEntryStream::next_fn` takes no separate
- * cancel argument and polls that open-time token.
+ * Runtime configuration update for a named Layer instance.
  */
-typedef void (*OvStoragePlugin_LayerListStreamFn)(void *state,
-                                                  const OvStoragePlugin_ListRequest *request,
-                                                  const OvStoragePlugin_CancelTokenFFI *cancel,
-                                                  OvStoragePlugin_OnComplete on_complete,
-                                                  void *user_data);
+typedef struct {
+  size_t struct_size;
+  const OvStoragePlugin_Extensions *extensions;
+  OvStoragePlugin_Str target;
+  OvStoragePlugin_Str key;
+  OvStoragePlugin_ConfigValue value;
+  void *_reserved[8];
+} OvStoragePlugin_UpdateLayerConfigRequest;
+
+/**
+ * `invalidate_cached_metadata_subtree`: synchronously clear every cached
+ * metadata entry at and below `prefix` — the same scope `ovstorage.h` and
+ * the Layer trait state, so the entry for the prefix's own node goes too.
+ * The Layer trait hook is infallible; the ABI return value reports
+ * malformed input or a producer-side failure for this vtable entry. Failures
+ * from lower layers reached through an infallible Rust wrapper are logged by
+ * that wrapper rather than propagated through the ABI return value.
+ */
+typedef OvStoragePlugin_Error *(*OvStoragePlugin_LayerInvalidateCachedMetadataSubtreeFn)(void *state,
+                                                                                         const OvStoragePlugin_Str *prefix);
+
+/**
+ * Request payload for the `replace_connection` slot. Mirrors
+ * `ovstorage_layer::ReplaceConnectionRequest`.
+ */
+typedef struct {
+  size_t struct_size;
+  const OvStoragePlugin_Extensions *extensions;
+  /**
+   * Identity of the incumbent connection.
+   */
+  OvStoragePlugin_ConnectionKey key;
+  /**
+   * Configuration and credentials for the successor connection.
+   */
+  OvStoragePlugin_ConnectionRequest connection;
+  void *_reserved[8];
+} OvStoragePlugin_ReplaceConnectionRequest;
+
+/**
+ * `replace_connection` (`result`: [`Connection`]).
+ */
+typedef void (*OvStoragePlugin_LayerReplaceConnectionFn)(void *state,
+                                                         const OvStoragePlugin_ReplaceConnectionRequest *request,
+                                                         const OvStoragePlugin_CancelTokenFFI *cancel,
+                                                         OvStoragePlugin_OnComplete on_complete,
+                                                         void *user_data);
+
+/**
+ * Receive a change event by value, transferring ownership to the sink.
+ * The consumer must return promptly and never call back into the producer.
+ */
+typedef void (*OvStoragePlugin_ChangeSinkOnEventFn)(void *context,
+                                                    OvStoragePlugin_BackendChangeEvent event);
+
+/**
+ * Finish a push watch: `Ended` carries a NULL error; `Failed` carries an
+ * owned heap [`Error`] that the sink reclaims via `abi_unbox`.
+ * No other [`StreamStep`] value is valid here.
+ */
+typedef void (*OvStoragePlugin_ChangeSinkOnTerminalFn)(void *context,
+                                                       uint32_t step,
+                                                       OvStoragePlugin_Error *error);
+
+/**
+ * Consumer callbacks for an owner-driven directory watch.
+ *
+ * The producer copies this value during the open's synchronous prologue,
+ * before `on_complete` returns. No `on_event` may run before the open's
+ * `on_complete` returns. Events are serialized and ordered per sink, and
+ * each event is transferred by value to `on_event`, which owns it.
+ * Exactly one `on_terminal` follows the last event of a successful open:
+ * `Ended` with a NULL error, or `Failed` with an owned heap [`Error`] that
+ * the sink reclaims via `abi_unbox`. Cancellation triggers `on_terminal`
+ * promptly. The consumer's `on_event` returns promptly and never calls
+ * back into the producer.
+ *
+ * The consumer keeps `context` and both callbacks valid until
+ * `on_terminal` returns. Callbacks may run on producer threads, subject
+ * to the per-sink serialization above. Set `struct_size` to
+ * `sizeof(ChangeSink)` and initialize every reserved pointer to NULL.
+ */
+typedef struct {
+  size_t struct_size;
+  void *context;
+  OvStoragePlugin_ChangeSinkOnEventFn on_event;
+  OvStoragePlugin_ChangeSinkOnTerminalFn on_terminal;
+  void *_reserved[4];
+} OvStoragePlugin_ChangeSink;
+
+/**
+ * Request payload for the `current_access_token` slot: the standard
+ * `{struct_size, extensions}` request prefix around the `(target, id)`
+ * [`ConnectionKey`]. Mirrors `Request<ovstorage_layer::ConnectionKey>`.
+ */
+typedef struct {
+  size_t struct_size;
+  const OvStoragePlugin_Extensions *extensions;
+  OvStoragePlugin_ConnectionKey key;
+  void *_reserved[8];
+} OvStoragePlugin_CurrentAccessTokenRequest;
 
 /**
  * The operational Layer vtable. **Slot order is the freeze**: it
  * mirrors the original `ovstorage_layer::Layer` trait method order
- * (`{drop}` is the only C-only lifecycle slot, ahead of the 32 trait
+ * (`{drop}` is the only C-only lifecycle slot, ahead of the 34 trait
  * slots), enforced by the `slot_order` test. Existing slots retain their
- * frozen order and additive methods are appended. Every slot is always
- * populated — pure wrappers install `OVSTORAGE_PASSTHROUGH_VTABLE`
- * thunks and backends install `OVSTORAGE_UNSUPPORTED_VTABLE` thunks
- * rather than leaving NULLs (see `thunks_v2`). The trailing 15
- * `_reserved` slots grow the ABI additively pre-2.0.
+ * frozen order and additive methods are appended. Current vtables populate
+ * every slot — pure wrappers install `OVSTORAGE_PASSTHROUGH_VTABLE` thunks
+ * and backends install `OVSTORAGE_UNSUPPORTED_VTABLE` thunks (see
+ * `thunks_v2`). The additive `update_layer_config` slot may be NULL in an
+ * older v19 vtable. The named `invalidate_cached_metadata_subtree` hook follows it,
+ * and v26 appends `replace_connection` after that terminal sync hook.
+ * v27 appends `watch_directory_push`, a required slot validated non-NULL
+ * at load. This vtable-only slot uses the Rust Layer's `watch_directory`
+ * method through the exporter. v28 appends `current_access_token`, a
+ * required slot validated non-NULL at load.
+ * The trailing 10 `_reserved` slots grow the ABI additively pre-2.0.
  */
 typedef struct {
   size_t struct_size;
@@ -3663,7 +4638,7 @@ typedef struct {
   OvStoragePlugin_LayerUpdateMetadataFn update_metadata;
   OvStoragePlugin_LayerCheckAccessFn check_access;
   OvStoragePlugin_LayerReadFn materialize;
-  OvStoragePlugin_LayerListFn list;
+  OvStoragePlugin_LayerListStreamFn list_stream;
   OvStoragePlugin_LayerListVersionsFn list_versions;
   OvStoragePlugin_LayerReadFn get_latest_version;
   OvStoragePlugin_LayerWatchDirectoryFn watch_directory;
@@ -3680,13 +4655,50 @@ typedef struct {
   OvStoragePlugin_LayerUpdateAttributesFn update_connection_attributes;
   OvStoragePlugin_LayerAuthenticateFn authenticate_connection;
   /**
-   * Additive operational slots retain append-only ABI order.
+   * Nullable for v19 vtables produced before this slot was assigned.
    */
-  OvStoragePlugin_LayerListStreamFn list_stream;
+  void (*update_layer_config)(void *state,
+                              const OvStoragePlugin_UpdateLayerConfigRequest *request,
+                              const OvStoragePlugin_CancelTokenFFI *cancel,
+                              OvStoragePlugin_OnComplete on_complete,
+                              void *user_data);
+  /**
+   * Cache invalidation hook. This is a named terminal slot rather than a
+   * normal operation because it is host-side cache maintenance.
+   */
+  OvStoragePlugin_LayerInvalidateCachedMetadataSubtreeFn invalidate_cached_metadata_subtree;
+  OvStoragePlugin_LayerReplaceConnectionFn replace_connection;
+  void (*watch_directory_push)(const OvStoragePlugin_LayerHandle *owner,
+                               const OvStoragePlugin_WatchDirectoryRequest *request,
+                               const OvStoragePlugin_CancelTokenFFI *cancel,
+                               const OvStoragePlugin_ChangeSink *sink,
+                               OvStoragePlugin_OnComplete on_complete,
+                               void *user_data);
+  void (*current_access_token)(void *state,
+                               const OvStoragePlugin_CurrentAccessTokenRequest *request,
+                               const OvStoragePlugin_CancelTokenFFI *cancel,
+                               OvStoragePlugin_OnComplete on_complete,
+                               void *user_data);
+  /**
+   * Optional immutable build-time diagnostic. NULL reports no retained
+   * failure. This consumes one reserved slot without changing the layout.
+   */
+  OvStoragePlugin_Error *(*byte_cache_failure)(void *state,
+                                               const OvStoragePlugin_Str *target,
+                                               OvStoragePlugin_Error **out);
+  /**
+   * Optional cached routing query, answered from published in-memory state
+   * without waiting; its answer MAY NOT BE CURRENT. NULL uses the async
+   * slot.
+   */
+  bool (*root_info_for_cached)(void *state,
+                               const OvStoragePlugin_RootInfoForRequest *request,
+                               OvStoragePlugin_RootInfo **out,
+                               OvStoragePlugin_Error **out_error);
   /**
    * Reserved padding for additive growth pre-2.0.
    */
-  OvStoragePlugin_Error *(*_reserved[15])(void*);
+  OvStoragePlugin_Error *(*_reserved[10])(void*);
 } OvStoragePlugin_LayerVTableV1;
 
 /**
@@ -3704,10 +4716,10 @@ typedef struct {
  * counted reference -- and the producer runtime must outlive every live
  * derived handle, not just this one.
  */
-typedef struct {
+struct OvStoragePlugin_LayerHandle {
   void *state;
   const OvStoragePlugin_LayerVTableV1 *vtable;
-} OvStoragePlugin_LayerHandle;
+};
 
 /**
  * `create_backend` slot signature. Returns [`FfiStatus`] (0 on success)
@@ -3834,7 +4846,10 @@ typedef struct {
  * precision is the FFI-boundary clock contract.
  */
 typedef struct {
-  OvStoragePlugin_ObjectKindV1 kind;
+  /**
+   * An [`ObjectKindV1`] discriminant.
+   */
+  uint8_t kind;
   OvStoragePlugin_Optional_Str etag;
   OvStoragePlugin_Optional_Str version;
   OvStoragePlugin_Optional_u64 size;
@@ -3844,13 +4859,80 @@ typedef struct {
   OvStoragePlugin_Optional_SystemMetadata system_metadata;
   OvStoragePlugin_Optional_UserMetadata user_metadata;
   OvStoragePlugin_Optional_Str modified_by;
-  OvStoragePlugin_EtagStrengthV1 etag_strength;
+  /**
+   * An [`EtagStrengthV1`] discriminant.
+   */
+  uint8_t etag_strength;
   /**
    * See `crate::BackendItemInfo::versioned_address`. Tail-appended in ABI
    * v19.
    */
   OvStoragePlugin_Optional_Str versioned_address;
 } OvStoragePlugin_BackendItemInfo;
+
+/**
+ * `watch_directory_push` (unit `result`: NULL on success).
+ *
+ * `owner` is a non-NULL borrowed handle identifying the invoked Layer, including
+ * its own vtable. The producer must not retain the handle pointer. This lets
+ * default slots bridge that same Layer's pull watch across independently linked
+ * images and host implementations. Forwarders pass the inner Layer's handle.
+ *
+ * `sink` is non-NULL and borrowed for the synchronous prologue. The
+ * producer must copy `*sink` by value before `on_complete` returns;
+ * it must not retain the borrowed pointer. Delivery follows [`ChangeSink`]'s
+ * ownership, ordering, completion, and cancellation contract. The open-time
+ * cancellation token stays live for the subscription's lifetime.
+ */
+typedef void (*OvStoragePlugin_LayerWatchDirectoryPushFn)(const OvStoragePlugin_LayerHandle *owner,
+                                                          const OvStoragePlugin_WatchDirectoryRequest *request,
+                                                          const OvStoragePlugin_CancelTokenFFI *cancel,
+                                                          const OvStoragePlugin_ChangeSink *sink,
+                                                          OvStoragePlugin_OnComplete on_complete,
+                                                          void *user_data);
+
+/**
+ * `current_access_token` (`result`: [`AccessToken`], released with
+ * `ovstorage_plugin_access_token_free`). Errors: `AuthRequired` (the
+ * connection is parked), `Unsupported` (its credential is not an access
+ * token), `NotFound` (unknown target or connection). Routed by
+ * `request.key.target`.
+ */
+typedef void (*OvStoragePlugin_LayerCurrentAccessTokenFn)(void *state,
+                                                          const OvStoragePlugin_CurrentAccessTokenRequest *request,
+                                                          const OvStoragePlugin_CancelTokenFFI *cancel,
+                                                          OvStoragePlugin_OnComplete on_complete,
+                                                          void *user_data);
+
+/**
+ * Query the named byte cache's immutable build-time failure, without I/O.
+ * `target` is borrowed for the call. On success, writes an owned error into
+ * `out` for a pass-through cache, or NULL when no failure is reported. The
+ * return value is a separate owned transport error, NULL on success. The
+ * caller reclaims every non-NULL error with the ABI allocator.
+ */
+typedef OvStoragePlugin_Error *(*OvStoragePlugin_LayerByteCacheFailureFn)(void *state,
+                                                                          const OvStoragePlugin_Str *target,
+                                                                          OvStoragePlugin_Error **out);
+
+/**
+ * Optional cached equivalent of `LayerRootInfoForFn`: it answers from the
+ * state the layer has already published in memory, without waiting. The
+ * answer MAY NOT BE CURRENT; a caller that needs current information uses
+ * the async `root_info_for` slot, which waits for settled state. The caller
+ * retains the request and all its fields. `false` leaves both outputs untouched and
+ * asks the caller to use the async slot. `true` transfers one ABI-heap result
+ * or error to the caller through the corresponding output (both initially
+ * NULL). The slot must not perform network or backend I/O, enter an async
+ * runtime, wait on a lock, or spawn a task. Cache-only path resolution
+ * is allowed; decline if resolution could need filesystem I/O. The foreign
+ * ABI bridge may briefly lock its teardown counter on release; no producer
+ * code runs under that lock.
+ */
+typedef bool (*OvStoragePlugin_LayerRootInfoForCachedFn)(void *state,
+                                                         const OvStoragePlugin_RootInfoForRequest *request,
+                                                         OvStoragePlugin_RootInfo **out,
+                                                         OvStoragePlugin_Error **out_error);
 
 #define OvStoragePlugin_FFI_STATUS_OK 0
 
@@ -4287,24 +5369,15 @@ void ovstorage_plugin_connection_change_stream_free(OvStoragePlugin_ConnectionCh
 void ovstorage_plugin_list_entry_stream_free(OvStoragePlugin_ListEntryStream *value);
 
 /**
- * Reclaim a heap-allocated [`ListPage`]. Safe with NULL.
+ * Zero and release an [`AccessToken`] result payload: the token bytes, then
+ * the envelope. Safe with NULL.
  *
  * # Safety
  *
- * `value`, when non-null, must be a heap pointer produced by an
- * ovstorage call.
+ * `value`, when non-null, must be an [`AccessToken`] envelope minted through
+ * the ABI allocator by a `current_access_token` slot and not yet released.
  */
-void ovstorage_plugin_list_page_free(OvStoragePlugin_ListPage *value);
-
-/**
- * Reclaim a heap-allocated [`VersionPage`]. Safe with NULL.
- *
- * # Safety
- *
- * `value`, when non-null, must be a heap pointer produced by an
- * ovstorage call.
- */
-void ovstorage_plugin_version_page_free(OvStoragePlugin_VersionPage *value);
+void ovstorage_plugin_access_token_free(OvStoragePlugin_AccessToken *value);
 
 /**
  * Reclaim a heap-allocated [`ListAddressRootsResult`], freeing the

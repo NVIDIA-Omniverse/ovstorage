@@ -18,11 +18,13 @@
 #include <pxr/usd/usd/stage.h>
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
+#include "ovstorage_usd_resolver/openusd_host.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/host_stack_builder.hpp"
 #include "support/stage_acceptance.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
@@ -158,13 +160,17 @@ int main(int argc, char** argv)
         "/RootFromRootLayer/Reference/RefLeaf",
     };
 
-    ::ovstorage::Registry registry;
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> pinnedPlugins;
     std::string buildMessage;
+    auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(buildMessage);
+    if (!registry.valid())
+    {
+        std::cerr << "host registry creation failed: " << buildMessage << '\n';
+        return EXIT_FAILURE;
+    }
     auto handle = ovstorage::usd_resolver::test_support::buildHostHttpStack(
         registry, ovstoragePluginDirectory, { rootUrl, dependencyRootUrl },
-        pinnedPlugins, buildMessage);
-    if (handle.get() == nullptr)
+        buildMessage);
+    if (!handle.valid())
     {
         std::cerr << "host http stack build failed: " << buildMessage << '\n';
         return EXIT_FAILURE;
@@ -179,20 +185,23 @@ int main(int argc, char** argv)
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
     resolverOptions.traceSink = trace.sink();
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    require(runtime.ok(), "resolver runtime creation succeeds with concrete ovstorage bridge");
-    require(static_cast<bool>(runtime.runtime), "resolver runtime handle is populated");
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    require(storage.ok(), "resolver storage creation succeeds with concrete ovstorage bridge");
+    require(static_cast<bool>(storage.storage), "resolver storage handle is populated");
 
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
+    ArSetPreferredResolver(ovstorage::usd_resolver::kPrimaryResolverTypeName);
     ArResolver& resolver = ArGetResolver();
 
-    const ArResolvedPath resolved = resolver.Resolve(rootAssetUrl);
-    require(resolved.GetPathString() == rootAssetUrl, "loopback HTTP root asset resolves");
-    require(!resolver.OpenAsset(resolved), "remote HTTP asset fails closed without ovstorage context");
+    const auto unboundResolved = resolver.Resolve(rootAssetUrl);
+    require(unboundResolved == ArResolvedPath(rootAssetUrl), "unbound HTTP root retains its URL for open");
+    require(!resolver.OpenAsset(unboundResolved), "unbound HTTP root asset cannot be opened directly");
 
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "ovstorage-http-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "ovstorage-http-smoke");
     ArResolverContextBinder binder(context);
 
+    const ArResolvedPath resolved = resolver.Resolve(rootAssetUrl);
+    require(resolved.GetPathString() == rootAssetUrl, "bound HTTP root asset resolves through its route");
     auto asset = resolver.OpenAsset(resolved);
     require(static_cast<bool>(asset), "remote HTTP asset opens through concrete ovstorage bridge");
     if (asset)
@@ -273,32 +282,37 @@ int main(int argc, char** argv)
     // Negative control: the root and sublayer remain routed, but the second
     // authority is absent. OpenUSD is allowed to return a partial stage; the
     // strict product acceptance must still reject it.
-    ::ovstorage::Registry incompleteRegistry;
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> incompletePinnedPlugins;
     std::string incompleteBuildMessage;
+    auto incompleteRegistry = ovstorage::usd_resolver::test_support::createHostRegistry(incompleteBuildMessage);
+    if (!incompleteRegistry.valid())
+    {
+        std::cerr << "host registry creation failed: " << incompleteBuildMessage << '\n';
+        return EXIT_FAILURE;
+    }
     auto incompleteHandle = ovstorage::usd_resolver::test_support::buildHostHttpStack(
         incompleteRegistry, ovstoragePluginDirectory, { rootUrl },
-        incompletePinnedPlugins, incompleteBuildMessage);
-    require(incompleteHandle.get() != nullptr,
+        incompleteBuildMessage);
+    require(incompleteHandle.valid(),
         "incomplete host stack builds for the negative control: " + incompleteBuildMessage);
-    if (incompleteHandle.get() != nullptr)
+    if (incompleteHandle.valid())
     {
         ovstorage::usd_resolver::OvStorageBridgeOptions incompleteBridgeOptions;
         incompleteBridgeOptions.layerHandle = std::move(incompleteHandle);
         ovstorage::usd_resolver::test_support::StageTraceRecorder incompleteTrace;
         auto incompleteOptions = ovstorage::usd_resolver::defaultResolverOptions();
+        incompleteOptions.resolveVerifiesExistence = true;
         incompleteOptions.storageBridgeFactory =
             ovstorage::usd_resolver::ovStorageBridgeFactory(
                 std::move(incompleteBridgeOptions));
         incompleteOptions.traceSink = incompleteTrace.sink();
-        auto incompleteRuntime =
-            ovstorage::usd_resolver::createResolverRuntime(std::move(incompleteOptions));
-        require(incompleteRuntime.ok() && static_cast<bool>(incompleteRuntime.runtime),
-            "negative-control resolver runtime builds");
-        if (incompleteRuntime.ok() && incompleteRuntime.runtime)
+        auto incompleteStorage =
+            ovstorage::usd_resolver::createResolverStorage(std::move(incompleteOptions));
+        require(incompleteStorage.ok() && static_cast<bool>(incompleteStorage.storage),
+            "negative-control resolver storage builds");
+        if (incompleteStorage.ok() && incompleteStorage.storage)
         {
             auto incompleteContext = ovstorage::usd_resolver::makeOpenUsdResolverContext(
-                incompleteRuntime.runtime, "ovstorage-http-incomplete-smoke");
+                incompleteStorage.storage, "ovstorage-http-incomplete-smoke");
             auto incompleteStage =
                 UsdStage::Open(rootAssetUrl, incompleteContext, UsdStage::LoadAll);
             require(static_cast<bool>(incompleteStage),
@@ -317,13 +331,19 @@ int main(int argc, char** argv)
                           expectedLayerIdentifiers,
                           expectedLayerIdentifiers }),
                     "strict acceptance rejects the partial stage despite non-null OpenUSD result");
+                require(std::any_of(incompleteObservation.compositionErrors.begin(),
+                        incompleteObservation.compositionErrors.end(), [&](const std::string& error) {
+                            return error.find("no storage route serves") != std::string::npos &&
+                                error.find(dependencyRootUrl) != std::string::npos;
+                        }),
+                    "with existence verification on, composition reports the missing dependency route");
             }
         }
     }
 
     {
-        // A concrete setup failure must not hide assets from OpenUSD or enter
-        // the existence cache. No provider requests are needed for this case.
+        // A bridge that failed setup has no route. Resolve stops before the
+        // existence probe, while direct storage calls report the setup error.
         ovstorage::usd_resolver::OvStorageBridgeOptions brokenBridge;
         brokenBridge.configPath = root / "missing-storage-config.toml";
         auto options = ovstorage::usd_resolver::defaultResolverOptions();
@@ -336,21 +356,20 @@ int main(int argc, char** argv)
             if (event.operation == "resolve_existence_cache.miss") ++misses;
             if (event.operation == "resolve_existence_cache.hit") ++hits;
         };
-        auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(options));
-        require(runtime.ok(), "runtime retains actionable setup failure");
-        if (runtime.ok())
+        auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(options));
+        require(storage.ok(), "storage retains actionable setup failure");
+        if (storage.ok())
         {
             const auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(
-                runtime.runtime, "missing-config");
+                storage.storage, "missing-config");
             ArResolverContextBinder binder(context);
             const std::string identifier = rootUrl + "config-failure.usda";
-            require(ArGetResolver().Resolve(identifier).GetPathString() == identifier,
-                "missing configuration does not become empty Resolve");
-            require(ArGetResolver().Resolve(identifier).GetPathString() == identifier,
-                "repeated configuration failure preserves claimed identifier");
-            require(misses == 2 && hits == 0,
-                "configuration failure is probed twice and never negative-cached");
-            require(runtime.runtime->stat(identifier).status.code ==
+            require(resolver.Resolve(identifier) == ArResolvedPath(identifier),
+                "missing configuration preserves the HTTP URL for the diagnostic on open");
+            require(resolver.Resolve(identifier) == ArResolvedPath(identifier),
+                "repeated resolve of the unrouted HTTP URL returns the same identifier");
+            require(misses == 0 && hits == 0, "unrouted HTTP resolves bypass the existence cache");
+            require(storage.storage->stat(identifier).status.code ==
                 ovstorage::usd_resolver::StorageErrorCode::Unsupported,
                 "configuration failure remains an actionable setup error");
         }

@@ -3,8 +3,9 @@
 > "I'm writing an ovstorage plugin and want to know how the ABI works
 > and how to test my plugin."
 
-This directory is the entry point for plugin authors. The active
-overlay is `plugin-storage`. This README is the canonical reference for
+This directory is the entry point for writing an ovstorage plugin that adds
+a storage backend or a Layer. The active overlay is `plugin-storage`. This
+README is the canonical reference for
 the foreign interface every plugin crosses, the Layer contract every plugin
 implements, the type vocabulary every plugin speaks in, the conformance
 harness every plugin is tested against, the build-and-load loop every
@@ -25,9 +26,9 @@ machinery.
 The C ABI is the canonical foreign interface every plugin crosses.
 Even a Rust-authored plugin loaded by a Rust-authored host crosses it,
 because the Rust ABI is unstable and a `cdylib` is the only shape that
-survives independent compilation. The generated `ovstorage.h` /
-`ovstorage.hpp`, the `OvStorage_*` type prefix convention, the
-always-async callback shape, the `OvStorage_Bytes` / `OvStorage_Error`
+survives independent compilation. The application headers `ovstorage.h` and
+`ovstorage.hpp`, the `ovstorage_*_t` type names, asynchronous callbacks,
+the `ovstorage_bytes_t` / `ovstorage_error_t`
 ownership rules, and the `catch_unwind` panic-discipline contract
 live in [library-cpp](../library-cpp/README.md).
 (`catch_unwind` is the Rust standard-library guard wrapping every FFI
@@ -101,20 +102,43 @@ contract between a host process and a loaded Layer plugin.
 
 **A directory-facing Layer method receives the address the caller wrote,
 and must derive its own directory key.** `Layer::create_directory`,
-`Layer::delete_directory`, `Layer::list` and `Layer::watch_directory` do
+`Layer::delete_directory`, `Layer::list_stream` and `Layer::watch_directory` do
 *not* get a trailing slash added for them. `docs` and `docs/` name one
 node and every host-side comparison knows that, but on a flat namespace
 they may be two distinct objects — so choosing a spelling for you would
 be choosing which object a `delete_directory` destroys. Use
 `address::directory_key` on the decoded key; a backend that lists on the
 key verbatim returns the contents of `docsx` for a listing of `docs`,
-which is a disclosure and cannot be undone. Public `stat` is input-guided, but the host may answer an
-unversioned exact-object `stat` with both cost flags clear from a
-cached or freshly fetched one-level parent `Layer::list` entry when
-the route supports one-level list and sets `wants_list_backed_stat`
-(a `stat` with a cost flag set is answered only from a cached listing
-whose recorded flags cover it). If that
-list-backed path is unavailable or does not contain the object,
+which is a disclosure and cannot be undone.
+
+Public `stat` is input-guided. For an exact object at an unpinned address,
+the host may answer from a cached one-level parent `Layer::list_stream`
+entry only when the listing and the stat have the same `versioned_address`
+value and the row covers every field the stat names. An empty field set requests
+a plain stat. The backend declares the fields every file entry in a one-level
+listing carries in `Capabilities::list_entry_fields` and those every direct stat
+carries in `Capabilities::stat_fields`. A cached file entry covers the declared
+listing fields and requested fields whose values the entry supplies. For
+example, if a listing requested user metadata, an entry with a user map can
+answer a stat for that map. If the map is absent, only a declaration of
+`USER_METADATA` makes that absence authoritative. A `content-type` entry
+can supply `CONTENT_TYPE` even when the backend lists only part of the
+system metadata. Only a declaration of `SYSTEM_METADATA` guarantees the
+complete map. Likewise, a file can carry an individual digest even when
+its listing does not resolve the whole checksum set. A checksum stat can
+reuse that entry only if the root declares `CHECKSUMS` in `list_entry_fields`.
+On a miss, a stat with `versioned_address` clear may fetch a
+fresh parent listing if the declared listing fields cover the request and
+the route supports one-level list and sets `wants_list_backed_stat`.
+
+For a direct stat, the cache requests the caller's fields, the root's
+`stat_fields`, and fields the matching row already holds. If the cached
+row adds any fields and the backend returns `PermissionDenied` or
+`Unsupported`, the cache retries once with the caller's fields and the root's
+`stat_fields`. A successful direct stat resolves every field in its request.
+The backend returns an error if it cannot determine a requested value.
+
+If the list-backed path is unavailable,
 `stat("foo")` dispatches `Layer::stat` for exact `foo`, and only
 if that returns `NotFound` does the host issue `Layer::stat` for
 `foo/`; `stat("foo/")` arrives only as `Layer::stat` for `foo/`.
@@ -150,9 +174,9 @@ exposes free helpers (`parse`, `key`, `is_directory`, `to_directory`,
 `parent_and_name`, `replace_prefix`, `is_prefix_of`,
 `join_relative`) that operate directly on `Url`. Version pins are part
 of the address itself; the dispatcher does not expose a separate
-version-selection value. URL canonicalization is whatever
-`url::Url::parse` produces; the per-address invariants below still
-apply.
+version-selection value. `address::parse` and the `Stack` boundary
+canonicalize every address (see `## URL canonicalization` below); the
+per-address invariants below still apply.
 
 ```text
 pub struct ObjectInfo {
@@ -161,7 +185,7 @@ pub struct ObjectInfo {
     pub etag:                  Option<String>,
     pub etag_strength:         EtagStrength,
     pub version:               Option<String>,
-    pub versioned_address:     Option<Url>,                // this version's pin; None when unversioned or not asked
+    pub versioned_address:     Option<Url>,                // this version's pin; None when unversioned, not asked or not known
     pub size:                  Option<u64>,                // None for directories
     pub mtime:                 Option<SystemTime>,         // None for DirectoryInferred
     pub checksums:             ChecksumSet,
@@ -314,7 +338,7 @@ The full vocabulary:
 
 ```text
 pub struct StatOptions {
-    pub full_metadata:     bool,
+    pub fields:            InfoFields,
     pub versioned_address: bool,                            // cost knob: return the pinned address even if it costs a lookup
 }
 
@@ -352,16 +376,11 @@ pub struct RenameOptions {
 
 pub struct ListOptions {
     pub recursive:     bool,                            // false: one level; true: full subtree
-    pub max_results:   Option<u32>,
-    pub page_token:    Option<String>,
-    pub full_metadata: bool,
+    pub fields:        InfoFields,
     pub versioned_address: bool,                        // cost knob: return the pinned address even if it costs a lookup
-}
+}                                                       // no page window: the listing is a stream
 
-pub struct ListVersionsOptions {
-    pub max_results: Option<u32>,
-    pub page_token:  Option<String>,
-}
+pub struct ListVersionsOptions {}                       // the version stream follows native markers internally
 
 pub struct CreateDirectoryOptions {}
 
@@ -371,9 +390,8 @@ pub struct DeleteDirectoryOptions;                      // unit struct; the Laye
 pub struct WatchDirectoryOptions {
     pub recursive:                bool,                 // default false
     pub include_metadata_changes: bool,                 // default true
-    pub since:                    Option<WatchDirectoryCursor>,
     pub poll_interval:            Duration,             // default 1s
-}
+}                                                       // a subscription starts from "now"; reconnection is the backend's
 ```
 
 #### Enforcement contract
@@ -390,12 +408,12 @@ different directory-rollup events when recursion is enabled.
 
 | Field | Op | Plugin contract |
 |---|---|---|
-| `if_match` | read / delete / update_metadata | If `Some(etag)`, only operate on bytes that match the caller's opaque etag token for that same address. The token is opaque to the Layer; `ObjectInfo.etag_strength` separately declares whether equality proves byte identity. The `file` plugin synthesizes `"size:N,mtime:T"` and declares it `Weak`; cloud plugins use the backend-supplied ETag or equivalent validator; the Omniverse Storage Service uses `ResourceIdentity.encoded_identity`. Producers of HTTP-derived etags use `normalize_wire_etag` to remove quotes and `W/` from the token. An explicit `W/` declares `Weak`; only a nonempty, syntactically valid quoted entity-tag declares `Strong`; and a bare or malformed unmarked value declares `Unspecified`. Consumers treat `Unspecified` as `Weak` for trust decisions. Version IDs/generations stay in `ObjectInfo.version` and version-pinned addresses, not in precondition fields. For reads, prefer a server-side precondition when the wire can enforce that validator; otherwise fetch metadata and compare normalized tokens client-side. The byte cache keys content only on `Strong`. |
+| `if_match` | read / delete / update_metadata | If `Some(etag)`, only operate on bytes that match the caller's opaque etag token for that same address. The token is opaque to the Layer; `ObjectInfo.etag_strength` separately declares whether equality proves byte identity. The `file` plugin synthesizes `"size:N,mtime:T"` and declares it `Weak`; cloud plugins use the backend-supplied ETag or equivalent validator; the Omniverse Storage Service uses `ResourceIdentity.encoded_identity`. Producers of HTTP-derived etags use `normalize_wire_etag` to remove quotes and `W/` from the token. An explicit `W/` declares `Weak`; only a nonempty, syntactically valid quoted entity-tag declares `Strong`; and a bare or malformed unmarked value declares `Unspecified`. Version IDs/generations stay in `ObjectInfo.version` and version-pinned addresses, not in precondition fields. For reads, prefer a server-side precondition when the wire can enforce that validator; otherwise fetch metadata and compare normalized tokens client-side. For whole objects without a pin, the byte cache accepts nonempty `Strong` or `Weak` etags. Only an absent etag permits fallback to size plus mtime rounded down to whole Unix seconds when both are present. A present `Unspecified` etag bypasses the cache. Ranges and pins require `Strong`. |
 | `if_source` | copy / rename | If `Some(etag)`, only copy or rename source bytes matching the caller's opaque etag token for that same source address. Maps to backend source-side conditional headers or identity slots (S3 `x-amz-copy-source-if-match`, Azure `x-ms-source-if-match`, GCS `ifSourceGenerationMatch`, Storage API `source_resource_identity`). |
 | `if_dest` | write / copy / rename | `IfDestExists::Overwrite` replaces any existing destination. `IfDestExists::Fail` refuses when the destination exists; plugins that advertise `Capabilities.supports_no_overwrite_write = true` MUST honor this with `AlreadyExists`, others MUST return `Unsupported`. `IfDestExists::MatchEtag(etag)` refuses unless the destination's current etag matches; plugins that advertise `Capabilities.supports_if_match_write = true` MUST honor this, others MUST return `Unsupported`. The host does not pre-check. |
 | `range` (read) | read | Plugin MUST apply the range. For `ReadResult::Stream` and `ReadResult::Bytes`, slice the bytes the plugin is producing. For `ReadResult::Redirect`, the host injects `Range:` headers on the redirect request before following — plugins return the redirect unchanged. For `ReadResult::LocalDelegate`, the host handles the slice. |
-| `max_bytes` (read) | read | Host-side cap on buffered read size. Plugins MAY ignore it; the host applies it to the returned stream/bytes. |
-| `size_hint` (write) | write | Hint for routing decisions (e.g., inline vs. multipart). Not a contract; backends may treat it as advisory. |
+| `max_bytes` (read) | read | Host-side cap on buffered read size. Plugins MAY ignore it; the host applies it to the returned stream/bytes. An over-cap read surfaces `ReadCapExceeded`. |
+| `size_hint` (write) | write | Hint for routing decisions (e.g., inline vs. multipart). Not a contract: it comes from the caller unchecked, so a backend that buffers a streamed body for an inline upload must stop at its own limit rather than trust the hint. |
 | `user_metadata` (write / update_metadata) | mutating | Plugin MUST persist if its backend supports user metadata, and MUST reject a non-empty map with `Unsupported` when its backend cannot store one — never report success having dropped it, or a caller's `--metadata foo=bar` disappears without notice. Where support is a per-connection property (the OpenDAL adapter's driver capability), decide per call rather than per plugin. If your backend records metadata out of band, after the object commits, that is a second durability stage and CONFORMANCE's *Publish-before-durable* → *Multi-stage durability* governs it: surface a failure of that stage even though the bytes have landed, so the caller knows to re-issue the patch. The Omniverse storage service client is the in-tree backend with such a second stage: it commits the object, then stashes the caller's keys through its metadata service, and surfaces a caller key that does not land as `PartialCompletion` — while discarding a failure confined to the host's reserved keys, a deviation its page records. The built-in `file` backend is an example of the other branch: it stores no user metadata and refuses a non-empty map with `Unsupported`. See CONFORMANCE, `write, write_stream, write_redirect, continue_write` → *Edge cases*, and *Publish-before-durable*. |
 | `message` (write / copy / rename / update_metadata) | mutating | Plugin SHOULD attach as a per-operation annotation if the backend supports one (e.g., a version commit message); otherwise store it as user metadata under the shared `MESSAGE_METADATA_KEY` (`x_ov_message`), or discard it explicitly with a code comment — see CONFORMANCE, *What about `opts.message`?*. |
 
@@ -452,22 +470,25 @@ that pin for the version an `ObjectInfo` describes: `list_versions` and
 already pinned; `stat` and `list` return it when the backend has the id
 in hand or when the caller sets the `versioned_address` cost flag on
 `StatOptions` / `ListOptions`; a `stat` of an address that already
-carries an immutable pin echoes it; every directory kind, every
-non-versioning backend, and every `write` / `update_metadata` /
-`create_directory` result returns `None`. The dispatcher projects the
-route prefix of `address` and `versioned_address` between backend and
-caller namespaces and does not interpret the pin. A pin is not an
-identity: it is refused as a mutation target
-(`reject_pinned_for_mutation`), grants no capability, and resolves only
-as long as the backend's retention and the stack's alias rules keep it
-addressable.
+carries an immutable pin echoes it; a `write` or `copy` result may
+carry it when the backend's response to that operation names the version
+it created; every directory kind, every non-versioning backend, and
+every `update_metadata` / `create_directory` result returns `None`.
+`None` on a `write` or `copy` result means that the result supplies no
+known pin. It does not establish that the object is unversioned or that
+versioning is off, and a later `stat` reports the version that is
+current at that time, which does not establish which version the
+operation created. The dispatcher projects the route prefix of `address`
+and `versioned_address` between backend and caller namespaces and does
+not interpret the pin. A pin is not an identity: it is refused as a
+mutation target (`reject_pinned_for_mutation`), grants no capability,
+and resolves only as long as the backend's retention and the stack's
+alias rules keep it addressable.
 
-### `ChangeKind` and `WatchDirectoryCursor`
+### `ChangeKind`
 
 ```text
 pub enum ChangeKind { Created, Modified, Deleted, MetadataChanged }
-
-pub struct WatchDirectoryCursor(pub Vec<u8>);
 ```
 
 `ChangeKind` is shared between the Layer's `BackendChangeEvent`
@@ -483,9 +504,13 @@ pub struct StorageBackendKindDescriptor {
     pub display_name:           String,
     pub description:            Option<String>,
     pub config_schema:          Vec<ConfigField>,
+    /// Fields for the per-field walk when `credential_methods` is empty.
+    /// Default mode skips advanced fields; `--advanced` includes them.
     pub credential_schema:      Vec<CredentialField>,
-    /// Named credential entry-points referencing `credential_schema` keys;
-    /// empty means the host walks every credential field individually.
+    /// Named credential entry-points referencing `credential_schema` keys.
+    /// Declared methods remain the host's interaction model; `--advanced`
+    /// expands method visibility. Only an empty list selects the per-field
+    /// walk, and no visible applicable method produces an empty bundle.
     pub credential_methods:     Vec<CredentialMethod>,
     pub icon:                   Option<Vec<u8>>,
     pub supports_runtime_add:   bool,
@@ -512,8 +537,9 @@ pub enum EnumSource     { Static(Vec<String>), Discovered }
 pub struct CredentialField {
     pub key:          String,
     pub display_name: String,
-    /// Literal text, or a `${NAME}` reference resolved from the process
-    /// environment at TOML-load time.
+    /// Suggested credential text. Not injected into connections automatically.
+    /// Configured TOML/session `${NAME}` credentials are resolved when the host
+    /// constructs a ConnectionRequest; see the storage guide's env rules.
     pub default:      Option<String>,
     pub help:         Option<String>,
     /// Hidden from flows that only surface common fields.
@@ -567,6 +593,8 @@ pub struct Connection {
     pub last_probed:       Option<SystemTime>,
     pub user_metadata:     UserMetadata,
     pub owning_target:     Option<String>,
+    pub access_mode:       Option<String>,
+    pub visible:           Option<bool>,
 }
 
 pub enum ConnectionSource {
@@ -731,22 +759,49 @@ first).
 pub struct LocalDelegate {
     pub path: PathBuf,
     pub info: ObjectInfo,
+    pub guard: Option<Arc<dyn Send + Sync>>,
 }
 ```
 
 `materialize` returns a path to an existing file on local disk —
 either a cache entry the library already materialized, or, for the
 `file` plugin, the source file itself. The caller opens the file
-directly: `File::open(&local.path)`, `mmap` for random access, hand
-the path to a child process. No bytes flow through the `Stack`
-API.
+directly: `File::open(&local.path)`, hand the path to a child process.
+No bytes flow through the `Stack` API.
 
-Cache leasing (the RAII handle that pins the file in place against
-GC eviction) and time-bounded delegate expiry are not modelled on
-the plugin-facing struct. The struct carries only the path and
-`ObjectInfo`; the cache layer keeps lease bookkeeping out of band.
-Plugins that hand back a path to a file with finite lifetime encode
-that out of band; there is no typed lease/`expires_at` extension.
+`guard` is the delegate's optional lease, an RAII value its producer
+releases when the last clone of the delegate drops. It crosses the
+plugin ABI as `LeaseHandle`, so a plugin's lease reaches the host
+intact. A delegate with a guard is **pinned**; one without is
+**unpinned**:
+
+- **Pinned.** For as long as the delegate, or any clone of it, is
+  held, ovstorage never unlinks, renames over, truncates or writes the
+  file at `path`, and the file's bytes match `info` (size, etag). The
+  `info` describes the object the file copies, so its `mtime`, when
+  present, is the object's, not the file's own. The
+  caller may `mmap` the file read-only for that whole lifetime. The
+  `byte_cache` and `hub_cache` layers hand back pinned delegates on a
+  hit.
+- **Unpinned.** `path` names the live source file (the `file`
+  plugin's, or an inner delegate a cache passes through). It is valid
+  when handed out, but other writers may replace or modify it.
+  ovstorage's own writes replace it atomically by rename. A mapping of
+  it risks `SIGBUS` if the file is truncated underneath it, and on
+  Windows a live mapping makes ovstorage's own replace of the file fail
+  until it is unmapped.
+
+A plugin that sets `guard` takes on the pinned guarantee for the file
+it names: until the guard drops, nothing it controls may remove,
+replace or rewrite that file. A plugin that hands back a file nothing
+else knows the path of (a temp file it staged) may own the file
+through the guard and delete it when the guard drops. Set `guard:
+None` for any file the plugin cannot keep in place. There is no typed
+`expires_at`: a delegate is valid until it drops. The C API reports
+pinning as `ovstorage_is_local_delegate_pinned`; see
+[Configuration](../configuration.md#pinned-cache-delegates) for what
+the cache layers promise and the one case where a `hub_cache` lease can
+lapse.
 
 ### `SecretBytes`
 
@@ -840,7 +895,7 @@ is the thing that must not be duplicated.
 
 ## Connection lifecycle errors
 
-Connection-management methods (`add_connection`, `remove_connection`,
+Connection-management methods (`add_connection`, `replace_connection`, `remove_connection`,
 `update_connection_credentials`, `authenticate_connection`) report errors as the same flat
 `ErrorCode` shape used elsewhere; there is no separate
 `ConnectionError` type. The mapping from lifecycle stage to typical
@@ -909,7 +964,7 @@ the host has nothing to fill from and your rows arrive unattributed unless you
 stamp them.
 
 **What to put in it: the name a connection op must address to reach this row.**
-That is the field's definition, and it is what your `remove_connection`,
+That is the field's definition, and it is what your `replace_connection`, `remove_connection`,
 `update_connection_credentials` and `authenticate_connection` slots gate on.
 Usually it is one of your `owned_targets()` entries; where those two answer
 different questions, as above, the addressable name is the correct one. A
@@ -966,6 +1021,33 @@ typed), ask the graph:
   reading both from the `RootInfo` above is what keeps them consistent: a live
   route change cannot race two lookups into pairing one backend's id with
   another backend's target.
+- **`RootInfo::case_insensitive` selects ASCII path folding for that root.**
+  `false` means exact path matching. The Router's prefix lookup, the alias
+  layer's physical-root coverage checks, the Rust and C file backends' scope
+  selection, and metadata-cache keys and invalidation honour the bit.
+  Comparisons fold the canonical path; returned addresses keep the caller's
+  spelling, and `ResourceIdentity` is unchanged. Both file backends default
+  to folding on Windows and accept a boolean `case_insensitive` override in
+  static config and `add_connection`. Broker discovery preserves the bit
+  through the client route. The built-in auth Layer resolves the selected
+  root for any scheme and widens policy denies with ASCII path folding when
+  the bit is set; it never folds an allow's path names based on the root. On
+  Windows, drive designators compare without case for both effects, while other
+  path components retain the policy's deny-folds/allow-does-not rule.
+- **`RootInfo::reads_in_place` identifies local content read in place.** The
+  producer sets it when whole-object reads return the stored source file, not a
+  temporary file or cache copy. `byte_cache` forwards reads (including ranges
+  and pins) and `materialize` without a stat, index lookup, fill or watch
+  registration. File roots on both hosts set it. Wrappers preserve the selected
+  root's property; a remote/broker route does not inherit server-side locality.
+  Neither etag strength nor an absent delegate guard implies this property.
+  `false` means not advertised and keeps normal caching rules — which include
+  `Weak` etags and eligible `size+mtime` results, so any plugin serving local
+  files in place (including custom C or external local-file plugins) must set
+  the bit to avoid copying local files into `byte_cache` (Python plugins leave
+  it `false` until the Python binding exposes `reads_in_place`). On the plugin
+  ABI it is bit 0 of `RootInfo::flags` (`OvStoragePlugin_RootInfo_READS_IN_PLACE`);
+  unknown bits are ignored. See [ABI version handshake](#abi-version-handshake).
 - [`Layer::owning_target_for(url)`] is the **fallback**, for a backend that
   reports a connection but publishes no `owning_target` on its roots. Do not
   prefer it. It is not the same as `RootInfo::layer_kind`, and where it bottoms
@@ -1073,26 +1155,44 @@ this obligation is checkable.
 ## URL canonicalization
 
 **An address names a node, and the address a plugin receives has already
-been normalized.** Canonicalization runs at parse time and again at the
-`Stack` boundary, so every layer and every plugin sees one spelling of a
-given object.
+been normalized.** Addresses are hierarchical RFC 3986 URLs. Relative
+references resolve per RFC 3986 §5.2 unchanged, with no pin-specific case
+and no per-backend exception: under §5.2.2, a reference with a non-empty
+path drops the base's query, a reference with an explicit query replaces it,
+and a reference with no scheme, no authority, an empty path and no query
+(including `""` and a fragment-only reference such as `"#mesh"`) keeps the
+base's query. A network-path reference (`//other.example`) takes its own
+query, not the base's. Pinning a set of reads is done in the stack rather
+than by address resolution. Canonicalization runs at `address::parse` and
+again at the `Stack` boundary, so callers and plugins do not canonicalize
+addresses themselves, and callers compare addresses ovstorage returned
+rather than ones they computed.
+
+References resolve by the same rule: `%2F` in the base or reference path is a separator, unreserved escapes decode (`%2e` is a dot, `%43` is `C`), and dot segments are removed the way a browser does, so `%2e/../asset` against `s3://bucket/scenes/` resolves to `s3://bucket/asset`, the node the absolute address `s3://bucket/scenes/%2e/../asset` names. A reference is refused with `InvalidArgument` exactly where the absolute address it spells is: `../../c.usd` against `s3://bucket/a/b.usd` climbs above the root, as `/%43:/../asset` against `file:///C:/work/` climbs above the drive. Resolution never adds an authority: `%2Fevil/y` against `broker:/x` resolves to `broker:/evil/y`.
 
 ### What canonicalization does to the path
 
-The path is percent-decoded to bytes, dot segments are resolved, runs of
-`/` are collapsed to one, the fragment is dropped, and the result is
-re-encoded so that no byte can be decoded a second time. A `%2F`
-therefore *becomes* a separator, which is what lets a dot segment hiding
-behind one resolve.
+Canonicalization is RFC 3986 normalization plus a coarser equivalence, departing from RFC 3986 in one deliberate place: `%2F` in a path is a separator, so `a%2F..%2Fb` names `b` where RFC 3986 keeps one opaque segment. The path is percent-decoded to bytes, dot segments are resolved the way a browser resolves them, after `%2F` and `%2e` decode (an empty segment is a segment, so `a//../b` → `a/b`, `a%2F..%2Fb` → `b` and `s3://b/a/b/%2e%2e/c/%2e/d` → `s3://b/a/c/d`), runs of `/` are collapsed to one (`a//b`
+→ `a/b`), `%2F` becomes a separator (`a%2Fb` → `a/b`), the fragment is
+dropped, and the result is re-encoded so that no byte can be decoded a
+second time.
+An address whose dot segments climb above its root once `%2F` is decoded to a separator is refused with `InvalidArgument`, however it is spelled (`s3://b/a/../../x`, `s3://b/a%2F..%2F..%2Fx`, and on `file:` a `..` above a leading drive letter such as `file:///C:/../x`). So is an authority-less path whose dot-segment removal, read the way a URL parser reads it (`%2F` opaque), leaves a leading `//` that parser would take for a host (`file:/work/..//srv/x`). Every other dot segment normalizes rather than being refused. A named `file:` host must also survive parsing and RFC normalization: `file://srv/C:/x` and `file://srv/%43:/x` are refused rather than selecting a local drive.
+
+For non-special hosts, userinfo and queries, escapes normalize per RFC 3986 §6.2.2: unreserved octets (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) decode and remaining escape hex digits uppercase. Userinfo and query letter case, query parameter order, reserved escapes and literal `+` are preserved; `%41lice@` becomes `Alice@`, and `?revision=%41` becomes `?revision=A`. Special-scheme hosts (such as `https:`) use WHATWG domain parsing; raw addresses whose reserved host escapes would be decoded, such as `https://a%2Bb.example/x`, are refused. Malformed percent-escapes in these components are refused with `InvalidArgument`, including `s3://%6%32ucket/key` and `s3://%6%31/key`, so another canonicalization cannot decode a newly manufactured host escape.
+
+The shared test vectors for reference resolution, canonicalization and
+refused inputs ship at `test-vectors/addresses.json` in the repository
+and the release archive.
 
 **The trailing slash is never touched, in either direction.** `x` and
 `x/` name the same node, and every site that compares two addresses
 knows that; but on a flat store they may be two distinct objects, so the
 spelling a caller wrote survives to the backend.
 
-Elsewhere in the URL: the scheme is lowercased, the host is lowercased
-and IDN-punycoded, default ports are stripped, and an empty-authority
-path gains its `/`.
+Elsewhere in the URL: the scheme is lowercased, the host is lowercased (a
+non-ASCII host is IDN-punycoded for `http`, `https`, `ws`, `wss`, `ftp` and
+`file`, and percent-encoded for every other scheme), default ports are
+stripped, and an empty-authority path gains its `/`.
 
 ### Keys that are not expressible as a URI path
 
@@ -1223,6 +1323,30 @@ state and a router fans them out across its children. The one **structural**
 introspection query, `list_kinds`, is synchronous: the reachable kind
 set is fixed manifest/topology metadata.
 
+For continuous connection watches composed by the Router, a child keeps its
+update stream open while its subscription is live. A snapshot-only child
+returns no update stream. Finite child streams are usable for snapshot listings.
+The Router treats child stream EOF as a
+`ResourceExhausted` resnapshot signal: EOF carries no authoritative final rows,
+so silently retaining that child's rows while siblings continue is unsafe.
+`list_connections` lists each child once and does not poll any child's update stream, so a caller that discards the returned stream starts no ABI bridge thread. A child may still register a subscription of its own while it builds its listing. Each child's rows are as of that child's own listing. A child stream that ends, lags or fails reaches watch callers through the returned update stream, and the listing itself still succeeds. The C host responds to the resnapshot signal by re-listing the Router and replacing the stream. A finite stream therefore triggers recovery whenever a watch reaches its end.
+
+For every C connection watch, producer `TransientError` recovery (including
+lag from non-Router Layers) and resyncs after ambiguous Removed events share
+the same backoff policy. The first resync is immediate. Repeated resyncs use
+per-watch, cancellable backoff from 100 ms up to one second between re-list
+attempts, so transient-error recovery can wait up to one second before
+re-listing. Only that watch's pump waits, and cancellation interrupts the wait.
+Individual events do not reset the backoff; one second without a resync
+attempt does. All resyncs share a limit of eight re-list attempts over the
+lifetime of a C watch, including recovery from child EOF or lag and row
+reconciliation after an ambiguous Removed. The next resync request terminates
+the watch with `ResourceExhausted` instead of re-listing or delivering a
+resync Snapshot. Neither elapsed time nor delivered events replenish this
+budget.
+
+A change a child makes after it was listed, including one while a later sibling is still being listed, is not folded into the snapshot. A watch receives it in the update stream instead. A child that subscribes and then lists in two steps can repeat a change its snapshot already reflects. An `Added` or `Updated` repeat overwrites the row, so a watch can briefly see an older value before the newer one arrives again. A `Removed` for a row the Router does not hold ends the frame sequence with a `ResourceExhausted` error that signals a re-list. A C watch re-lists while its retry budget lasts. A consumer that treats the error as terminal, as Python's `watch_connections` does, must open a new watch to resume.
+
 The structural methods — `name`, `descriptor`, `inner_layer`,
 `owned_targets`, and `list_kinds` — are synchronous and bound by a
 **no-I/O contract**: they return bounded, in-memory data and must not
@@ -1254,7 +1378,7 @@ pub trait Layer: Send + Sync {
     async fn stat(&self, request: Request<StatRequest>, cancel: Option<CancellationToken>) -> Result<ObjectInfo>;
     async fn read(&self, request: Request<ReadRequest>, cancel: Option<CancellationToken>) -> Result<ReadResult>;
     async fn write(&self, request: Request<WriteRequest>, cancel: Option<CancellationToken>) -> Result<WriteResult>;
-    async fn list(&self, request: Request<ListRequest>, cancel: Option<CancellationToken>) -> Result<Vec<ObjectInfo>>;
+    async fn list_stream(&self, request: Request<ListRequest>, cancel: Option<CancellationToken>) -> Result<ListStream>;
     // The remaining object and connection operations use the same envelope.
 }
 ```
@@ -1269,6 +1393,24 @@ The complete trait in `ovstorage-layer/src/traits.rs` is authoritative.
 Factories implement `descriptor()` plus exactly one creation method and
 return `LayerHandle` (`Arc<dyn Layer>` in Rust). A `LayerKindDescriptor`
 declares its `layer_type` and whether the kind accepts connections.
+
+`BackendFactory::create_backend` receives the layer's declared settings plus,
+when the host declared a product identity, the reserved keys
+`ovstorage_product_name` and `ovstorage_product_version` (see
+`docs/public/configuration.md`, *Product identity*). Every host stamps them
+into every backend layer config, so a backend factory must not read "the
+config is non-empty" as "there is a static connection to seed": call
+`ovstorage_plugin::product_identity::ProductIdentity::take` on a copy of the
+config first, which removes the keys, refuses a non-string value with
+`InvalidArgument`, and returns the identity to retain for runtime
+connections, probes and anonymous clients. Decide whether to seed from what
+remains. A factory that emits no product token still takes the keys off the
+table so that the empty-config path stays reachable. When a factory refuses a
+config that held only the reserved keys with `InvalidArgument`, or with a
+message naming one of them, the Rust and C hosts name the keys in the build
+error so a plugin built against an SDK without this contract is recognizable
+from the diagnostic. Any other factory failure is reported as the factory
+stated it.
 
 ### `list` shape contract
 
@@ -1330,15 +1472,17 @@ pub struct HttpRequest {
 
 pub struct ResponseParsing {
     pub etag_header:               Option<String>,      // default "etag"
-    pub etag_strength:             EtagStrength,        // declaration for a custom etag_header; default Unspecified
+    pub etag_strength:             EtagStrength,        // validator declaration (see below); default Unspecified
     pub version_header:            Option<String>,      // e.g. "x-amz-version-id", "x-ms-version-id", "x-goog-generation"
     pub size_header:               Option<String>,      // default "content-length"
     pub mtime_header:              Option<String>,      // default "last-modified"
     pub mtime_format:              MtimeFormat,         // RFC 1123 (default), ISO-8601, Unix-seconds
     pub system_metadata_headers:   Vec<String>,
+    pub user_metadata_header_prefixes: Vec<String>,
     pub content_checksum_header:   Option<String>,
     pub content_checksum_algorithm: Option<ChecksumAlgorithm>,
     pub checksum_headers:          HashMap<ChecksumAlgorithm, String>,
+    pub declared_etag:             Option<String>,      // default None
 }
 
 pub struct RedirectScope {
@@ -1393,20 +1537,78 @@ pub struct RedirectResultBatch {
 }
 ```
 
-When `etag_header` names the standard HTTP `ETag` header, the follower derives
-strength from the wire entity-tag and ignores `etag_strength`: a valid
+When no nonempty `declared_etag` is set and `etag_header` names the standard
+HTTP `ETag` header, the follower derives
+`ObjectInfo.etag_strength` from the wire entity-tag: a valid
 nonempty quoted value is `Strong`, an explicit `W/` value is `Weak`, and a bare
-or malformed unmarked value is `Unspecified`. For any other header, the value
-stays opaque and the plugin must set `etag_strength`
-from the backend's actual equality promise. The follower carries a custom
-header value verbatim, including surrounding quotes or a literal `W/` prefix;
-it does not apply HTTP entity-tag normalization to that value. Leave its
-strength `Unspecified` when the backend's promise is unknown. For example, GCS
-declares its numeric `x-goog-generation` header `Strong`.
-Mid-stream resume uses any nonempty projected validator and requires the
-resumed response to repeat the configured header value. `etag_strength` does
-not gate this textual resume check. A standard HTTP `ETag`, when present, is
-captured independently and sent as the resume request's `If-Match`.
+or malformed unmarked value is `Unspecified`. For a pinned read, an
+`etag_strength` declaration of `Unspecified` or `Strong` compares a strong wire
+ETag with the caller's pin before exposing bytes; `Weak` opts out of only that
+comparison. A producer uses this opt-out when it enforces the pin upstream
+and the redirect's HTTP ETag represents a different validator.
+ETag metadata still follows the wire syntax.
+For any other header, the value stays opaque and the plugin must set
+`etag_strength` from the backend's actual equality promise. The follower
+carries a custom header value verbatim, including surrounding quotes or a
+literal `W/` prefix; it does not apply HTTP entity-tag normalization to that
+value. Leave its strength `Unspecified` when the backend's promise is unknown.
+For example, GCS declares its numeric `x-goog-generation` header `Strong`.
+Combining partial responses needs a strong validator (RFC 9110 §15.3.7.3), so
+mid-stream resume of a single stream needs the same evidence as splitting:
+a strong HTTP `ETag` (a syntactically valid, nonempty quoted entity-tag without
+`W/`), a producer-declared `Strong` custom validator or etag, or a
+`Last-Modified` at least 60 seconds before `Date`. The resumed response must
+repeat the selected header value. A weak, bare, or malformed HTTP `ETag` or a
+custom header of unknown strength alone does not qualify; such a stream
+surfaces its interruption. When another validator qualifies the read, each
+part or resumed response must also repeat any configured version header from
+the initial response. A nonempty weak, bare, or malformed HTTP `ETag` must
+also repeat in that case. The follower captures a strong HTTP `ETag`
+independently and sends it as the `If-Match` of each part and resume request.
+
+A producer whose redirect serves bytes from storage whose HTTP `ETag` differs
+from the backend's identity sets `declared_etag` to the identity of the bytes
+the redirect fetches and `etag_strength` to its equality promise. The Storage
+API services client declares `ResourceIdentity.encoded_identity` as `Strong`.
+For an address-based redirect, it obtains an identity-pinned `Read` using the
+identity from that read's `ResourceInfo` before exposing the redirect. The
+original address-based URL can serve a replacement object; an identity-based
+URL serves the requested version. If that version has been discarded, an
+unconditional read follows the original address redirect without declaring an
+identity, leaving it uncacheable. An address read without an identity also
+leaves the redirect undeclared and uncacheable. The follower preserves a nonempty
+declared value verbatim as `ObjectInfo.etag` in place of any response header,
+with the declared `etag_strength`. Whitespace and quotes are part of the
+opaque token. When `Strong`, it compares a caller's read pin against that
+identity by exact string equality before exposing bytes and
+returns `PreconditionFailed` on mismatch. `Weak` and `Unspecified` declarations
+do not perform that comparison or provide a strong byte-cache validator.
+Every replacement redirect used for resume or a parallel part must retain
+the original `Strong` declaration exactly. The follower also checks the
+selected response validator when present. When `etag_header` is unset, a strong
+HTTP `ETag` can guard resume without being reported as the object's identity.
+A wire validator alone guards only the URL that supplied the initial bytes.
+For request-scoped grants, the follower permits signing fields to rotate when
+the HTTPS storage authority and the signing format agree. It recognizes the
+Amazon S3, Cloudflare R2, GCS and Azure Blob storage endpoints. On a custom
+HTTP(S) endpoint, both grants must identify the same signing protocol
+in `ResponseParsing.version_header` and carry its signing fields. The
+headers are `x-amz-version-id` for S3 SigV4, `x-ms-version-id` for Azure Blob
+SAS, and `x-goog-generation` for GCS V4. The S3 credential scope and session
+token can rotate. A custom S3 endpoint requires the same signing access key
+on both grants unless they declare a matching `Strong` etag. Recognized S3
+and R2 endpoints permit access-key rotation. GCS permits a new scope for
+the same signing principal. A change to the origin, path,
+object selectors or signing format requires a matching
+producer-declared `Strong` etag. Other rotating query credentials on custom
+endpoints require that declaration on the initial and replacement grants
+for resume or parallel parts.
+
+The broker wire carries `ResponseParsing.declared_etag` and `etag_strength`,
+so the broker client preserves the producer's identity and strength when
+forwarding the redirect.
+
+Nucleus LFT redirects declare the omni1 etag of the `read_asset_version` frame that carried the redirect, with `EtagStrength::Strong`, so the follower compares a read pin with it and the byte cache can store the bytes. Because omni1 has no read precondition, the plugin also compares the pin itself before returning the redirect. A strong HTTP `ETag` on the LFT response, when it carries one, also guards resumed transfers; it is not the reported identity. A redirect without an omni1 etag reports no etag, and a pin has nothing to be compared with there: the plugin returns the redirect and the follower serves the pinned read unchecked, as it serves an HTTP response without an `ETag`.
 
 A simple S3 PUT collapses into two Layer calls: `write` returns
 `Redirects { state, [put_request] }`, the host runs the request,
@@ -1507,9 +1709,8 @@ pub enum BackendChangeEvent {
         kind:         ChangeKind,
         etag:         Option<String>,
         at:           SystemTime,
-        cursor:       WatchDirectoryCursor,
     },
-    Lapsed { since: Option<SystemTime>, cursor: WatchDirectoryCursor },
+    Lapsed { since: Option<SystemTime> },
 }
 ```
 
@@ -1518,7 +1719,11 @@ the Layer contract does not include a polling mode (callers can drive `list`
 themselves on whatever cadence they choose). Plugins are responsible
 for translating native gap conditions into `Lapsed`: a plugin that
 can't distinguish "everything fine" from "we dropped events" is
-required to emit `Lapsed` defensively on every reconnect.
+required to emit `Lapsed` defensively on every reconnect. Reconnection is
+the plugin's own: a backend that needs a reconnect token to keep one
+subscription alive holds it privately, re-subscribes on a recoverable loss,
+and emits `Lapsed` when continuity could not be kept. No cursor crosses the
+Layer boundary and a subscription always starts from "now".
 
 Every successful concurrent call is an independent logical subscription: from
 the point it returns, it receives every event eligible under its own options.
@@ -1531,33 +1736,36 @@ recursive, metadata-inclusive physical watch and filters each subscriber. It is
 principal-blind: it never interprets a principal itself, and it does not enforce
 admission quotas. An adopter whose physical watch is authorized only when it is
 opened and cannot reauthorize during its lifetime MUST fence coalescing keys at
-credential-identity changes. The broker-client does this by cancelling and
+credential-identity changes, or replace the physical watch under the new
+credential before it delivers anything further. The broker-client fences by cancelling and
 replacing its per-connection registry when that generation changes and by
 keying within the generation by resolved prefix. S3 instead reauthorizes each
 receive request from its shared live credential cell, so its coalescing key may
 remain stable across in-place credential rotation. GCS authenticates each pull
 or acknowledgement through its immutable connection authenticator; an identity
 change requires removing and re-adding the connection, which drops that
-connection's coalescer. Neither provider leaves an authorize-once physical
-watch alive across an identity change.
+connection's coalescer. Hugging Face authorizes its events stream when it
+opens it; when the connection's token is replaced it closes that stream and
+opens another under the new token, resuming from its private cursor while the
+Hub honours it and reporting `Lapsed` otherwise, so the coalescing key stays
+stable, the logical watches stay open, and no stream outlives the token it was
+opened with. It marks each event with the token it was read under and compares
+that with the connection's token up to the hand-off to the coalescer's fan-out,
+and its credential update returns only when no event read under the previous
+token is still on its way there; an event already on a subscriber's own queue
+is the subscriber's. No provider leaves an authorize-once physical watch alive across
+an identity change: the broker-client and GCS drop it with its registry or
+coalescer, and Hugging Face replaces it.
 The broker daemon supplies that central chokepoint with its broker-native
 `watch_limit` Layer, enforcing
 per-principal and process-total limits across all of its connections and
 backends. (The REST gateway's embedded Stack is outside that broker-only
-chokepoint.) A call with a `since` cursor requests replay: a resumable backend may
-serve it from a dedicated seek reader with real replay, while a non-resumable
-competing-consumer backend coalesces onto the live stream and prepends a single
-initial `Lapsed`. Either way a `since` subscription never attaches behind an
-existing live consumer that could truncate its replay.
+chokepoint.)
 
 The broker-client also adopts `WatchCoalescer` as a transport adapter: each
-broker connection coalesces non-resumable subscriptions with the same resolved
-prefix onto one recursive, metadata-inclusive gRPC watch and filters that
-superset for each logical subscriber. A `since` cursor on this non-resumable
-path produces the coalescer's initial `Lapsed`. If the selected broker root
-advertises `watch_directory_resumable = true`, the client bypasses coalescing
-and opens a dedicated gRPC stream with the caller's options and cursor
-unchanged.
+broker connection coalesces subscriptions with the same resolved prefix onto
+one recursive, metadata-inclusive gRPC watch and filters that superset for
+each logical subscriber.
 
 Cache `watch_invalidation` opens one identity-free logical subscription per
 advertised root because cache invalidation is address-wide, independent of any
@@ -1586,7 +1794,7 @@ equivalent URL parsing.
   the caller's request prefix and leaves the rest of the address
   intact.
 - **List-backed `stat`** — when a route sets `wants_list_backed_stat`
-  and the host uses `Layer::list` to satisfy an object `stat`, it
+  and the host uses `Layer::list_stream` to satisfy an object `stat`, it
   reuses only returned `ObjectInfo` values whose `kind.is_file()`.
 - **`list_versions`** — each returned `ObjectInfo.address` is the full
   version-pinned backend address for that version. The library
@@ -1649,11 +1857,7 @@ not a fallback either: it serves its prefix through the first tier and
 the marker on it is inert.
 
 **The two-tier `RouteTable` contract.** `RouteTable::lookup` runs the
-longest-prefix scan first; only on a miss, and only when the address's
-query carries no credential (`generated_rule_may_answer` is the gate: a
-presigned or SAS URL authenticates itself, and an anonymous attempt
-would discard the authority the caller presented), does it return the
-marked root registered for `url.scheme()`. A second-tier hit is **not**
+longest-prefix scan first. On a miss, it returns the marked root registered for `url.scheme()` if `scheme_fallback_accepts_query` accepts the query. Cloud-scheme roots accept version selectors only. Anonymous HTTP(S) roots accept any query. The signed-in root also accepts Nucleus checkpoint queries. A second-tier hit is **not**
 a prefix hit: `relative_suffix(url, &root.root)` is `None` for it, so
 never compute a suffix from a hit — derive the bucket, account or
 container from the address itself. `RouteTable::lookup_prefix` exposes
@@ -1696,6 +1900,24 @@ explicit connection for that node installs.
 single-flight, budgeted cache the in-tree backends hold those clients
 in; its budget answers `ResourceExhausted`.
 
+### Publishing a root's services
+
+A root can carry the services associated with it: the Live Edit service, and whatever else a provider's discovery lists. `RootInfo::services` is a flat list of `ServiceEntry`; `RootInfo::services_refreshed_at_unix_nanos` says when the provider last obtained it (0 when it never did). A root's services are that root's services; consumers filter the list by `(transport, kind)`, comparing a `grpc` kind with `same_grpc_service`, which drops the version segment. A finer-grained association is a finer-grained root, through the existing alias and route machinery, not a field of the entry.
+
+A provider sets these fields on each entry it originates:
+
+- `kind`: the transport-defined identifier. For `grpc`, the fully-qualified service name (`nvidia.omniverse.live.v1alpha.LiveService`); for `http`, the REST API id; for `nucleus`, the Nucleus-defined name. ovstorage defines no vocabulary of its own.
+- `endpoint`, `transport` (`grpc`, `http`, `nucleus`, or another a consumer may ignore) and `tls` (`Default` is TLS except on loopback).
+- `source`: `Discovered` (the backend's own discovery) or `Declared` (the stack owner's configuration). Provenance only; it does not rank entries. On the plugin ABI, `OvStoragePlugin_ServiceSource` value 1 is unassigned and stays unused.
+- `requested_realm`, optionally: the realm the provider expects.
+- `metadata`: free key/value pairs.
+
+The provider does not set the realm. When the host converts a root to its public form (the Rust `Stack`, and the C runtime's plugin-to-public conversion), it stamps `auth_realm`, `auth_owning_target`, `auth_connection_id` and `provider` on every entry from the connection that published the root (the root's `owning_target` and `connection_id`), and drops with a WARN an entry whose `requested_realm` differs from that connection's realm. A connection that reports no realm stamps `"none"` with no auth connection. So no provider, broker or configuration can attach another connection's realm to an endpoint it names.
+
+A connection's realm is fixed for its id, and a plugin must keep it so: a connection that signs in to another realm is another connection, with a fresh id (as `replace_connection` gives its successor), and a plugin never reports a new realm for a connection id it has already listed. The C runtime relies on this to answer `root_info_for` from `root_info_for_cached` for a root with services: it keeps the realms of the latest connection listing it read for a stamp, and stamps a cached answer without listing again when that listing has the row for the answer's `owning_target` and connection id. Because an id is unique only within its owning target, an answer with no `owning_target`, or whose publishing connection it has not listed, takes the async path, which lists the connections. A failed listing clears what the C runtime keeps, so until a listing succeeds every answer for a root with services takes the async path and is stamped `"none"`. A plugin that breaks the rule gets cached answers stamped with the realm of the last listing until the next one, while the async path and the Rust `Stack` stamp the new realm.
+
+On the plugin ABI the list is `OvStoragePlugin_RootInfo::services`, a `List<ServiceEntry>` that owns its entries; the host-stamped fields do not cross it. The broker wire carries no per-root services; the broker client publishes the services of its broker's discovery document as `Discovered` entries (see [Services on roots](../plugin-storage/plugin-broker.md#services-on-roots)).
+
 ## C-ABI surface
 
 From the library's perspective there is one plugin transport: a
@@ -1716,6 +1938,147 @@ through `libloading`. Every plugin binary exports two C-ABI symbols:
   slots; each successful call returns a `LayerHandle` whose
   `LayerVTableV1` contains identity, introspection, object-operation,
   and connection-lifecycle slots.
+
+**Host telemetry callbacks.** `HostCallbacks` is an append-only, size-prefixed
+table. Check `struct_size` before reading an optional trailing field. The
+optional `counter` callback forwards a metric name, borrowed `MetricLabel`
+array, and increment into the host recorder; null means no counter sink.
+The content-cache response counter goes through the `metrics` sink instead
+when the host's sink provides `add`. Otherwise it goes through `counter` when
+the host supplies that callback, and to the plugin's local recorder when it
+supplies neither.
+The host copies retained data and contains recorder panics. Plugins use bounded
+metric names and labels without credentials or object addresses. The Rust
+`marshal::HostCallbacks` wrapper accepts shorter tables and reports absent
+counter support so callers can use their local recorder. The C baseline
+advertises the full `HostCallbacks` size and populates the bounded
+`auth_refresh_lock_try_with_refresh` slot; `counter` and `tracer` are null.
+Plugins check both `struct_size` coverage and non-null callback support before
+use.
+
+The optional trailing `ffi::HostCallbacks::tracer` pointer selects an immutable,
+`struct_size`-prefixed `HostTracerV1` table. Read the pointer only when
+`HostCallbacks.struct_size` covers the entire field; null means no tracer.
+Read table slots only when its own `struct_size` covers them. The Rust
+`marshal::HostCallbacks::tracer()` accessor returns `None` for an absent or
+undersized table; `ovstorage_plugin::tracer` provides the safe bridge to the
+host's OpenTelemetry pipeline. The table's slots are `span_start`,
+`span_context`, `current_context`, `span_add_event`, `span_set_attribute`,
+`span_set_status`, `span_end`, `inject_trace_context`, `extract_trace_context`,
+and `trace_context_destroy`. Each receives `HostCallbacks::host_state`.
+
+The Rust host adapter obtains its tracer from OpenTelemetry's global provider.
+Successful `init_tracing` initialization with OTLP traces enabled registers the
+pipeline's provider automatically. An embedding application that installs its
+own `tracing-opentelemetry` subscriber must also call
+`opentelemetry::global::set_tracer_provider(provider.clone())` with the same
+provider. Installing only the subscriber leaves the default global provider
+disabled, so host spans can export while plugin spans are dropped.
+
+`TraceContext` and `TraceSpan` are opaque, host-owned allocations. Release each
+non-null context exactly once with `trace_context_destroy` and each non-null
+span exactly once with `span_end`; the safe bridge releases them on drop.
+A captured context may outlive its span. The host callback table, tracer table,
+and host state must remain valid for all derived handles. Span handles are not
+thread-safe: serialize all calls on a given handle. The safe `HostSpan` may
+move between threads but cannot be shared for concurrent access. `span_start`
+may return null when tracing is disabled; the safe bridge returns `None`.
+A null parent starts a root span.
+
+Callback arguments, including strings, attribute arrays, and links, are borrowed
+for the call; the host copies any retained data before returning.
+`SpanStartRequestV1.links` points to a contiguous array of fully allocated
+`SpanLinkV1` records with `sizeof(SpanLinkV1)` stride. Each record's `struct_size`
+is a sanity check; it does not change the allocation size or array stride.
+A different link layout requires a new version of the array contract.
+`inject_trace_context` fills `TraceHeadersV1` with host-owned string views that
+remain valid until the source context's `trace_context_destroy`. Do not free
+these views or run `Str::drop` on them; the safe bridge copies them immediately.
+The W3C carrier is a `(traceparent, tracestate)` string pair.
+
+Request extensions carry UTF-8 W3C headers under `OVSTORAGE_EXT_TRACE_PARENT`
+(`org.omniverse.ovstorage/traceparent@1`) and `OVSTORAGE_EXT_TRACE_STATE`
+(`org.omniverse.ovstorage/tracestate@1`), named `ext::TRACE_PARENT` and
+`ext::TRACE_STATE` in Rust. Plugins use `HostTracer::parent_from_extensions`
+to look up and extract the incoming parent. After starting a child span, capture
+its context and call `HostTracer::stamp_extensions` before forwarding the
+request, so the downstream span becomes that child's child. Stamping replaces
+the parent and removes stale state when the new context has no `tracestate`.
+Absent or invalid parents yield no context; `tracestate` alone is not a parent.
+Keep credentials, payload bytes, signed-URL queries, cache keys, and object
+addresses out of span attributes and events.
+
+**Bounded auth-refresh callback.** The optional
+`auth_refresh_lock_try_with_refresh` slot follows `tracer` in `HostCallbacks`
+and waits at most `lock_timeout_ms` for
+the per-`(backend_kind, connection_id)` lock. On a null error return,
+`out_acquired == false` means contention and the host has not called
+`refresh_fn`; true means the lock was acquired and freshness either skipped
+the callback or the callback completed under the lock. A non-null error
+return takes precedence over `out_acquired`, which is meaningful only on
+success. Check `struct_size` before reading this nullable slot. When the
+table is too short or the slot is null, the Rust `marshal::HostCallbacks`
+wrapper delegates to the serialized `auth_refresh_lock_with_refresh` callback
+and returns `RefreshLockAttempt::Acquired` on success; callback errors propagate.
+That compatibility path preserves validation, credential updates, and refresh
+on older hosts, but cannot enforce `lock_timeout_ms` on the legacy callback.
+
+When a bounded attempt times out, `ConnectionSet` logs a warning with the
+acquisition bound. Refresh can continue with the credential this process held
+before the attempt only while it remains valid, without reloading the persisted
+head, redeeming a refresh token, or persisting credential state. If that
+credential has expired, refresh uses at most two bounded acquisition attempts,
+including freshness skips and their zero-window re-entry, then returns a
+retriable refresh-lock contention error. It does not return an expired access
+token. Recoveries queued behind a
+completed bounded attempt share its result rather than each waiting through
+another acquisition bound. Initial validation parks the connection with
+`BackendUnreachable`, records a `Transient` attempt, and applies a retry cooldown;
+an explicit credential update returns `Transient` and keeps the previous
+credential. A completed interactive sign-in keeps its fresh credential in
+memory, runs the authenticated hook, and reports success. Its persistence is
+deferred until the lock can be acquired. Under that lock, the pending interactive
+sign-in checks the durable predecessor captured at its local commit before a
+refresh grant or write. It may replace that predecessor or its rotations using
+the current stored generation as a conditional write expectation. A different
+peer sign-in supersedes the pending intent and is preserved without redeeming
+the pending token. Missing sign-in markers require an exact predecessor storage
+generation match; an empty store permits an absent-record write. Local credential
+and identity generations also fence the operation. A sign-in without a refresh
+token whose commit is contended queues deletion of the previous durable pair
+under the same lock, retaining its local credential while cleanup is pending.
+An uncontended access-only sign-in returns `NotPersistable` and leaves the
+durable pair intact. An uncontended write that fails with a store error retains
+its original generation expectation for retries; a peer rotation wins that
+conditional conflict. Cleanup checks the stored pair against
+the predecessor's sign-in generation captured at the local commit, using the
+exact stored generation when either sign-in marker is unavailable. A different
+peer sign-in is preserved and clears the cleanup intent; a failed store read
+keeps the intent pending for retry. Contention does not trigger a store read,
+write, or refresh grant.
+If immediate interactive reconciliation finds a conflicting peer pair, it returns
+`AuthCancelled` and blocks new requests using the superseded local identity
+before releasing its guards. A deferred wake that discovers supersession also
+blocks dispatch before attempting peer adoption. The authenticated hook does not
+run for the losing commit. Failed or contended adoption keeps the connection
+parked until peer adoption or a new credential commit succeeds; already-started
+requests retain their own lifetime.
+Durable deletion still requires coordination.
+Missing bounded slots use legacy serialization and do not produce
+a contention or missing-capability error merely because the slot is absent.
+
+These lock paths apply when the connection has a stable id. On a current-thread
+runtime, a separate worker holds the synchronous host lock while the async
+transaction runs on the caller runtime. Connections without a stable id keep
+their in-process fallback. A freshness skip after acquiring the lock re-enters
+with a zero window to coordinate the credential transaction.
+
+The Rust host provides the bounded slot and coordinates processes through an
+OS advisory file lock. The in-tree C host also provides the bounded slot for
+its in-process refresh locks. The separately callable legacy
+`auth_refresh_lock_with_refresh` callback preserves serialization for existing
+plugin binaries and hosts without the try slot. Its ABI guarantees no
+acquisition bound: legacy calls may wait indefinitely.
 
 **Async callback `status` convention.** Every async vtable method's
 `on_complete` callback receives `(status: i32, result, error, user_data)`.
@@ -1818,9 +2181,13 @@ is no separate file to drift, lose, or forge.
   forwarding something you did not construct and cannot introspect — and
   only the second stays true on its own if the upstream narrows what it
   returns. The in-tree OpenDAL and Omniverse Storage Service plugins are
-  both `Unspecified` for exactly that reason; Nucleus LFT is
-  `Connection`, because it knows its redirect carries the connection's
-  own auth headers.
+  both `Unspecified` for exactly that reason. Nucleus declares `Connection`
+  for LFT writes and for reads matching the session's LFT scheme, host and
+  effective port. Off-origin reads carry only the configured `User-Agent`
+  and declare `Unspecified` because the server-chosen URL may contain a
+  signature. A cleartext (`ws`) session may use its own HTTP LFT origin for
+  reads. A TLS (`wss`) session refuses that read with `PermissionDenied`,
+  naming the host and asking the operator to serve LFT over HTTPS.
 
   What the host does with the declaration is the **operator's**
   choice, not the plugin's — the deciding question is whether the
@@ -1941,6 +2308,7 @@ The bits, stable across the project:
 - `supports_copy` (availability: `Layer::copy` can be attempted on this root, natively or by emulation above it)
 - `supports_server_side_copy` (the backend can execute `Layer::copy` without the host streaming bytes through itself)
 - `supports_delete` (`delete` is implemented)
+- `supports_if_match_delete` (`delete` honors `DeleteOptions::if_match` before removing the object)
 
 **Naming**
 - `supports_rename` (availability: `Layer::rename` can be attempted on this root, natively or by emulation above it)
@@ -1951,8 +2319,7 @@ The bits, stable across the project:
 - `supports_delete_directory` (`delete_directory` is implemented)
 
 **Listing**
-- `supports_list` (the backend can serve `ListOptions { recursive: false, .. }`)
-- `supports_list_stream` (the layer implements bounded `list_stream` directly rather than using the buffered compatibility adapter)
+- `supports_list` (the backend can serve `list_stream` with `ListOptions { recursive: false, .. }`)
 - `wants_list_backed_stat` (the host may use one-level `list` as an object-`stat` accelerator on this route)
 - `supports_recursive_list` (the backend can serve `ListOptions { recursive: true, .. }`)
 - `populates_subdirectory_metadata` (whether directory-kind `ObjectInfo` metadata fields ever carry useful data on this route)
@@ -1974,7 +2341,6 @@ The bits, stable across the project:
 **Watches**
 - `supports_watch_directory` (the plugin implements `watch_directory` non-trivially)
 - `watch_directory_kinds: ChangeKindSet` (which `ChangeKind` variants the backend's feed can distinguish)
-- `watch_directory_resumable` (whether the plugin honors `WatchDirectoryOptions.since`)
 - `watch_directory_max_lag: Option<Duration>` (advisory upper bound on event lag the plugin expects under normal conditions)
 
 **Redirect dispatch**
@@ -2028,9 +2394,10 @@ emit `Lapsed` and resume, auth flows that cancel.
 The conformance plugin's manifest carries `test_only = true`.
 Production hosts treat `test_only = true` plugins as opt-in: direct
 loading returns `ErrorCode::PluginRejected` against a default-posture
-host, and directory discovery skips the cdylib at debug-log level
-so the bundled conformance fixture in `<archive>/plugins/` doesn't
-crash startup. See "What's not supported" below.
+host, and directory discovery skips the cdylib at debug-log level.
+The bundled conformance fixture ships in `<archive>/test-plugins/`,
+so a default-posture sweep of `plugins/` never sees it.
+See "What's not supported" below.
 
 ### Registry entry shape
 
@@ -2039,7 +2406,7 @@ is the only place where scenario behavior is declared. Each entry
 carries:
 
 - `name`: the stable string used in URLs, reports, and test filters.
-- `vtable_slots`: the `OvStorage_LayerVTable` slots the scenario is
+- `vtable_slots`: the `OvStoragePlugin_LayerVTableV1` slots the scenario is
   expected to exercise.
 - `required_profile` and `required_capabilities`: the capability
   profile and exact capability bits required before the test is
@@ -2087,19 +2454,20 @@ uses the helper. Rows marked `(missing)` indicate a seam that has no
 seam-specific test yet; the marker is about test coverage, not about the
 seam itself.
 
-| Seam                           | Test                                                               |
-|--------------------------------|--------------------------------------------------------------------|
-| host ↔ FFI plugin              | extend the existing host-plugin behaviors test                     |
-| host ↔ nucleus gRPC client     | nucleus transport tests (extend `connlib_test.rs`, `sows_test.rs`) |
-| broker server ↔ plugin         | broker streaming-invariant write test (missing)                    |
-| REST ↔ host                    | REST streaming-invariant objects test (missing)                    |
-| s3 plugin ↔ S3 transport       | s3 plugin streaming-invariant test (missing)                       |
-| gcs plugin ↔ GCS transport     | gcs plugin streaming-invariant test (missing)                      |
-| azure plugin ↔ Azure transport | azure plugin streaming-invariant test (missing)                    |
-| opendal plugin ↔ opendal       | opendal plugin streaming-invariant test (missing)                  |
-| http plugin ↔ HTTP transport   | http plugin streaming-invariant test (missing)                     |
-| file plugin ↔ filesystem       | file plugin streaming-invariant test (missing)                     |
-| broker-client ↔ broker         | broker-client streaming-invariant test (missing)                   |
+| Seam                                   | Test                                                               |
+|----------------------------------------|--------------------------------------------------------------------|
+| host ↔ FFI plugin                      | extend the existing host-plugin behaviors test                     |
+| host ↔ nucleus gRPC client             | nucleus transport tests (extend `connlib_test.rs`, `sows_test.rs`) |
+| broker server ↔ plugin                 | broker streaming-invariant write test (missing)                    |
+| REST ↔ host                            | REST streaming-invariant objects test (missing)                    |
+| s3 plugin ↔ S3 transport               | s3 plugin streaming-invariant test (missing)                       |
+| gcs plugin ↔ GCS transport             | gcs plugin streaming-invariant test (missing)                      |
+| azure plugin ↔ Azure transport         | azure plugin streaming-invariant test (missing)                    |
+| opendal plugin ↔ opendal               | opendal plugin streaming-invariant test (missing)                  |
+| http plugin ↔ HTTP transport           | http plugin streaming-invariant test (missing)                     |
+| file plugin ↔ filesystem               | file plugin streaming-invariant test (missing)                     |
+| broker-client ↔ broker                 | broker-client streaming-invariant test (missing)                   |
+| huggingface plugin ↔ Xet content store | `ovstorage-plugin-huggingface/tests/streaming_invariant.rs`        |
 
 ### Deferred-streaming seams
 
@@ -2109,6 +2477,21 @@ accidental disk-spool half-measure that would silently buffer to disk
 and present as unbounded memory-and-disk growth under a name that says
 "streaming". An honest `Unsupported` is the required answer; a spool is
 not a lesser version of streaming.
+
+`huggingface` is the in-tree example of both halves. Its roots that
+do not write (anonymous, `read_only`, pinned to a commit or a `refs/`
+name) advertise no `supports_write_stream` and answer a streamed body
+with `Unsupported` on `write` and on `write_stream` before pulling a
+chunk; the plugin's streaming-invariant test pins that refusal by
+asserting that zero chunks are pulled. Its roots that write are real
+seams. A Storage Bucket write hands the stream to the `hf-xet` client
+chunk by chunk. A repository write reads ahead a 10 MiB prefix,
+commits a stream that ends within it exactly as it commits bytes, and
+hands a longer one to the same client. The same test file holds an
+invariant test for each, which holds the content store's answers and
+asserts that the stream is pulled no further than the client's upload
+window, and a counter-test for each in which a collected stream fails
+the same assertion.
 
 ### Recorder shapes per seam
 
@@ -2141,7 +2524,7 @@ A plugin is a `cdylib` (`.so` / `.dylib` / `.dll`) loaded via
    through the resulting `LayerVTableV1`.
 
 The loader accepts only an exact match on the Layer ABI version the host was
-built with — 19 in the current source tree and 15 in ovstorage 0.2.1. A direct
+built with — 30 in the current source tree and 15 in ovstorage 0.2.1. A direct
 load of an incompatible manifest or init result returns
 `ErrorCode::IncompatibleType`;
 directory discovery skips that artifact and continues loading compatible
@@ -2161,8 +2544,8 @@ different ABI version does not collide, because it is skipped at the ABI
 gate before its kinds are read.)
 
 A minimum viable Rust plugin is two files. The `Cargo.toml` — note that
-`version` is your *plugin's* version and has nothing to do with the
-`ovstorage-plugin` pin two lines below it:
+`version` is your *plugin's* version, independent of the SDK revision selected
+by the `ovstorage-plugin` dependency:
 
 ```toml
 [package]
@@ -2174,45 +2557,72 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-ovstorage-plugin = "0.3"
+ovstorage-plugin = { path = "../ovstorage/ovstorage-core/ovstorage-plugin" }
 async-trait      = "0.1"
 ```
 
-And `src/lib.rs` (the in-tree
-`ovstorage-core/examples/plugin-rust/` crate is this template, kept
-compiling in CI):
+The workspace SDK crates are not published to crates.io. This manifest assumes
+an ovstorage source checkout at `../ovstorage` relative to the plugin crate;
+adjust the path to your checkout. Use the **same revision as the host**: the
+loader requires an exact Layer ABI match. A git dependency pinned to that
+revision is also suitable; a package-version-only crates.io dependency is not.
 
+And `src/lib.rs`, verbatim from `ovstorage-core/examples/plugin-rust/src/lib.rs`.
+The example's `tests/docs.rs` checks this block against the compiled source
+under `cargo test --workspace` (and therefore `make test`), including every
+required descriptor field. This is an export/factory scaffold: it deliberately
+returns `Unsupported` instead of constructing a working storage backend.
+
+<!-- minimal-plugin-source:start -->
 ```rust
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reference Rust plugin demonstrating the `ovstorage_layer_plugin!` macro.
+//!
+//! Authors implement a factory trait matching their layer type —
+//! [`BackendFactory`] here (plus a `Layer`, omitted for brevity since this
+//! example never creates one; see `ovstorage-core/ovstorage-plugin-test-layer`
+//! for a minimal working backend Layer) — then invoke the macro at module
+//! scope to emit the cdylib symbols the host loader expects:
+//! `ovstorage_plugin_manifest_v1` and `ovstorage_plugin_init_v1`. Those frozen
+//! symbol names carry the current Layer ABI selected by the manifest's
+//! `abi_version`. The plugin's
+//! name/version are taken from this crate's `CARGO_PKG_NAME` /
+//! `CARGO_PKG_VERSION` at macro-expansion time.
+
 use async_trait::async_trait;
 use ovstorage_plugin::{
-    BackendFactory, CancellationToken, Error, ErrorCode, LayerConfig,
-    LayerHandle, LayerKindDescriptor, LayerType, Result,
-    ovstorage_layer_plugin,
+    BackendFactory, CancellationToken, Error, ErrorCode, LayerConfig, LayerHandle,
+    LayerKindDescriptor, LayerType, Result, ovstorage_layer_plugin,
 };
 
+/// Trivial factory. `create_backend` always errors with `Unsupported`.
+/// Real plugins return an `Arc`'d `Layer` implementation bound to the
+/// instance config (root URL, endpoint, credentials schema, …).
 #[derive(Default)]
-pub struct MyFactory;
+struct ExampleFactory;
 
 #[async_trait]
-impl BackendFactory for MyFactory {
+impl BackendFactory for ExampleFactory {
     fn descriptor(&self) -> LayerKindDescriptor {
         LayerKindDescriptor {
-            kind: "my-backend".into(),
+            kind: "example-rust".into(),
             layer_type: LayerType::Backend,
-            display_name: "My Backend".into(),
-            description: None,
+            display_name: "Example Rust Plugin".into(),
+            description: Some("Reference Rust plugin for the ovstorage_layer_plugin! macro".into()),
             config_schema: vec![],
             credential_schema: vec![],
             credential_methods: vec![],
             icon: None,
             accepts_connections: false,
-            // Whether a write's `user_metadata` survives this backend.
-            // This stub creates no backend and stores nothing, so it
-            // declares `false`. Declare `true` only if every write slot
-            // keeps the map: a host that attributes composes its
-            // attribution layer over a declaring kind's branch and, under
-            // the default `user_metadata` strategy, stamps a reserved key
-            // into the writes that reach it.
+            auth_capable: false,
+            // This example creates no backend, so no write's `user_metadata`
+            // survives it and there is nothing to declare support for. A real
+            // plugin answers for its own write paths: declaring support is what
+            // lets an attributing host compose its attribution layer over this
+            // kind's branch and, under the default `user_metadata` strategy,
+            // stamp a reserved key into the writes that reach it.
             supports_user_metadata: false,
         }
     }
@@ -2225,13 +2635,14 @@ impl BackendFactory for MyFactory {
     ) -> Result<LayerHandle> {
         Err(Error::new(
             ErrorCode::Unsupported,
-            "my-backend factory is a stub",
+            "example-rust factory does not create a backend layer",
         ))
     }
 }
 
-ovstorage_layer_plugin!(backend, MyFactory::default);
+ovstorage_layer_plugin!(backend, ExampleFactory::default);
 ```
+<!-- minimal-plugin-source:end -->
 
 A real plugin returns an `Arc`'d `Layer` implementation from
 `create_backend` (see `ovstorage-core/ovstorage-plugin-test-layer` for
@@ -2297,7 +2708,9 @@ The expansion declares the two stable plugin exports:
 - `ovstorage_plugin_init_v1`:
   `unsafe extern "C" fn(*const HostCallbacks) -> PluginInitResultV1`.
   The thunk registers the host callbacks, installs the tracing log
-  layer, invokes the factory constructor, and returns a
+  layer and the `metrics` recorder that forwards through the host's
+  metrics sink (`ovstorage_plugin::metrics_recorder`), invokes the
+  factory constructor, and returns a
   `PluginInitResultV1` carrying the plugin's per-kind factory vtable
   state (`thunks_v2::LayerPlugin`).
 
@@ -2311,10 +2724,15 @@ The generated `PluginInitResultV1` repeats the manifest's
 plugins do not advertise a compatibility band, and a plugin cannot
 declare support for more than one ABI version.
 
-The Layer ABI version is a constant — 19 in the current source tree, the
-version that adds the version-pinned address to object and list metadata and
-the matching cost flags to the stat and list options, and pins the
-reserved-namespace and annotation-key spellings a plugin links. The ovstorage
+The Layer ABI version is a constant — 30 in the current source tree, with
+the typed services list on `RootInfo`, the terminal `watch_directory_push`
+vtable slot for owner-driven watch delivery followed by the required
+`current_access_token` slot, and the `token_rotated` host callback.
+`Connection` reports `access_mode`, `visible`, and `realm`. The ABI keeps
+`list_stream` as the one listing slot, streams `list_versions`, omits the watch
+cursor, and retains the version-pinned address on object and list metadata,
+the requested field masks on the stat and list options, and the reserved-namespace
+and annotation-key spellings a plugin links. The ovstorage
 0.2.1 artifacts use ABI 15. The per-version history in
 the generated `ovstorage_plugin.h` header doc block is authoritative. Read the
 constant rather than a number quoted in prose, including this page's. **The two
@@ -2328,9 +2746,138 @@ turns up both — the `#define` lines are the ones a compiler sees.
 
 Note that the ABI version number, the `v2` in these constant names, and the
 ovstorage package version are three separate things. `v2` names the ABI
-*family*; the current source tree uses version 19 within it, while the 0.2.1
+*family*; the current source tree uses version 30 within it, while the 0.2.1
 release uses version 15. A plugin author reasoning about compatibility cares
 only about the version number.
+
+#### Migrating a host or plugin to v30
+
+1. Rebuild Rust hosts and plugins against the ABI 30 `ovstorage-plugin`
+   crate. Rebuild C and C++ hosts and plugins against `ovstorage_plugin.h`
+   from the same release. In a source checkout, regenerate the header with
+   `make regenerate-headers`. Deploy matching binaries together. An ABI 30
+   host rejects earlier plugins at load with `IncompatibleType`.
+2. Replace `full_metadata` in `StatOptions` and `ListOptions` with `fields`.
+   Use `InfoFields::empty()` for the default request, combine named fields
+   with `|`, or use `InfoFields::all()` to require every named field. At the
+   plugin ABI boundary, `fields` is a `uint32_t` mask. ABI 30 fixes the
+   bit assignments, with `0x3ff` requesting all ten fields. Replace positional
+   C initializers such as `{ true }` with a designated `.fields` initializer:
+   the value `true` requests only size. Use `OvStoragePlugin_InfoFields_ALL_BITS`
+   to request all fields.
+3. Set the two new masks on each root's `Capabilities`. `list_entry_fields`
+   declares the fields covered by every listing entry, and `stat_fields`
+   declares those covered by every direct stat, even for an empty request.
+   Leave either set empty when the backend gives no such guarantee. The
+   metadata cache uses these declarations to decide which requests a row
+   can answer.
+
+The following vtable and ownership requirements also apply when migrating
+from 0.3.x.
+
+- Populate `watch_directory_push` on every Layer vtable. Rust plugin macros
+  and the default C vtables provide it. A custom C table can use
+  `ovstorage_plugin_watch_directory_push_bridge` over its pull slot or
+  `ovstorage_passthrough_watch_directory_push` for a forwarding wrapper.
+  Custom push consumers pass a borrowed owner and a complete `ChangeSink`,
+  retain the Layer and sink context through terminal delivery, and reclaim
+  each transferred event or error.
+- Initialize `RootInfo.services` and `services_refreshed_at_unix_nanos`.
+  C producers can zero both fields for a root without services. Initialize
+  `RootInfo.flags` to zero, or set bit 0 only for a root whose content is
+  local and read in place. Rust producers set `RootInfo::reads_in_place`
+  for such roots. C consumers that free `RootInfo` field by field must also
+  release the services list; the flags carry no ownership.
+- Populate `current_access_token` on every Layer vtable. The Rust macro
+  supplies the thunk. A custom C table implements the slot or uses the
+  appropriate entry from `OVSTORAGE_UNSUPPORTED_VTABLE` or
+  `OVSTORAGE_PASSTHROUGH_VTABLE`. A composite routes the request to the
+  backend that owns the token.
+- Layers that sign in set `Connection.realm` and report token changes through
+  the host's `token_rotated` callback. A Rust layer using `ConnectionSet`
+  calls `bind_token_target` with its instance name and forwards
+  `current_access_token` to the set. Other Rust layers use
+  `ovstorage_plugin::token_events`. Hosts provide `token_rotated`, or leave
+  it NULL to opt out of token notifications.
+
+v29 tail-appends `declared_etag` to `ResponseParsing`. Because `ResponseParsing`
+is embedded by value, this changes the enclosing ABI layouts. An ABI 29 host rejects
+every pre-v29 cdylib at load with `IncompatibleType`.
+
+v28 gives `OvStoragePlugin_RootInfo` a typed services list
+(`OvStoragePlugin_List_ServiceEntry services`, two reserved pointer slots) and
+`services_refreshed_at_unix_nanos` (one slot), leaving one reserved slot. The
+struct size and every prior offset are unchanged, but the list owns its
+entries, so a pre-v28 consumer would leak them; the exact match refuses
+pre-v28 cdylibs. The list needs no vtable slot of its own: it rides on what
+`root_info_for` and `list_address_roots` already deliver. See
+§ Publishing a root's services.
+
+v28 appends the required `current_access_token` slot after `watch_directory_push`, consuming one reserved pointer (13 to 12); the vtable size is unchanged. The slot takes an `OvStoragePlugin_CurrentAccessTokenRequest` (`{struct_size, extensions, key}`) and completes with an `OvStoragePlugin_AccessToken` (`{struct_size, access_token, expires_at_unix_nanos, generation}`), which the receiver releases with `ovstorage_plugin_access_token_free`; that call zeroes the token bytes first. Errors are `AuthRequired` (the connection is parked), `Unsupported` (its credential is not an access token: static keys, IAM, anonymous access), and `NotFound`. The slot refreshes a token inside the owning layer's refresh skew before answering, never returns refresh material, and never starts a sign-in. Loaders refuse a NULL slot and pre-v28 cdylibs with `IncompatibleType`.
+
+`OvStoragePlugin_HostCallbacks` grows by `struct_size` with `token_rotated(host_state, key, realm, generation, expires_at_unix_nanos, reason)`. It carries no token bytes. `realm` (borrowed, NULL when the connection names none) is the realm of the connection the change belongs to, and a revocation carries the realm of the token it ends. A connection's realm is fixed for its id (§ Publishing a root's services): a connection that signs in to another realm is another connection, with a fresh id, so its reports never share a key with the connection it succeeds. `reason` is an `OvStoragePlugin_TokenChangeReasonV1` value: `Rotated` when the connection holds a new token (first sign-in, refresh, re-sign-in, credential update), `Revoked` when it holds none any more (sign-out, removal, replacement, a rejected refresh that parks it). `generation` is per connection key and process lifetime: 1 for the first token, plus one for every rotation or revocation, continuing across a re-add of the same key and from an incumbent to its `replace_connection` successor. Plugins call it outside their own state locks, report one key's changes in generation order, and read it only when `struct_size` covers it; the host must not call back into the plugin from it.
+
+`byte_cache_failure` is an optional synchronous Layer slot following `current_access_token`. It consumes one reserved pointer, leaving eleven, while preserving the ABI version, vtable size, and existing slot offsets. It accepts a layer instance name and returns that byte cache's retained construction failure without I/O. A null slot or null output reason reports no retained failure. The returned error pointer describes a query failure separately from the output reason; callers release every non-null error with `ovstorage_plugin_error_free`. Rust wrapper defaults and the C pass-through vtable forward the query, and routers search their children.
+
+`OvStoragePlugin_Connection` grows by the tail `realm: Optional<Str>`, as v25 grew it, which changes the stride of `List<Connection>`. A realm names the authority the connection signs in to, normalized as `discovery:<root>/`, `nucleus:<server>/`, or `oidc:<issuer>/`: the kind and host lower-cased, a default port, user info, query, and fragment dropped, and the path always ending in `/`. Hosts answer a token request by realm from it.
+
+v27 appends the required
+`watch_directory_push` slot after `replace_connection` and introduces
+`OvStoragePlugin_ChangeSink` (`ChangeSink` in Rust). The reserved tail shrinks
+from 14 pointers to 13; the vtable size is unchanged. The loader refuses a NULL
+push slot and pre-v27 cdylibs with `IncompatibleType`. Macro-built plugins
+receive the generated push thunk. Pull `watch_directory` remains available
+for Rust and other pull consumers.
+
+The producer copies the sink during the synchronous open prologue and starts
+ordered, serialized delivery only after the successful open completion returns.
+Each event transfers ownership by value to the sink. Exactly one terminal follows:
+`Ended` with a NULL error or `Failed` with an owned error. Cancellation prompts
+terminal delivery. A failed open never invokes the sink. The consumer keeps its
+context and callbacks valid through terminal return, reclaims transferred events
+and errors, and returns promptly without calling back into the producer.
+
+The push slot takes a borrowed `const OvStoragePlugin_LayerHandle *owner`
+identifying the invoked layer. Producers must not retain that pointer; forwarding
+slots pass their inner layer's handle. Both C default tables install
+`ovstorage_plugin_watch_directory_push_bridge`, which bridges `owner`'s own,
+possibly decorated, `watch_directory` slot. No function-address comparison or
+host-specific marker realization is needed, including across separately linked
+plugin images and Rust-hosted C layers. Pure forwarding wrappers can install
+`ovstorage_passthrough_watch_directory_push` to forward to the inner push slot.
+The compatibility bridge uses a thread to pull events; native push implementations
+own their scheduling.
+
+v26 appends the required
+`replace_connection` slot after `invalidate_cached_metadata_subtree`, consuming
+one reserved pointer. The host rejects every pre-v26 cdylib at load with
+`IncompatibleType`. Exact version matching prevents a host from treating an
+older plugin's null reserved pointer as an implementation of atomic replacement.
+A plugin built with the `ovstorage-plugin` macros gets the slot filled by the
+generated thunk. A hand-written vtable installs its implementation or
+`OVSTORAGE_UNSUPPORTED_VTABLE`'s entry; a forwarding wrapper can install
+`OVSTORAGE_PASSTHROUGH_VTABLE`'s entry. Unsupported backends fail closed rather
+than emulate replacement with separate remove and add operations.
+
+v25 tail-appends optional
+`access_mode` and `visible` fields to `Connection`. Because `Connection` is
+embedded by value, a pre-v25 cdylib's connection rows would be read at the wrong
+stride. The host rejects every pre-v25 cdylib at load with `IncompatibleType`.
+v24 includes
+`ReadCapExceeded = 41` in `ErrorCode`; a pre-v24 Rust consumer's `#[repr(C)]`
+enum cannot represent that discriminant, so accepting it is undefined behavior.
+The exact-match ABI handshake rejects mixed versions before error delivery.
+The host rejects every pre-v24 cdylib at load with `IncompatibleType`.
+v22 tail-appends `supports_if_match_delete` to `Capabilities` and
+`user_metadata_header_prefixes` to `ResponseParsing`; v23 adds the terminal
+`invalidate_cached_metadata_subtree` vtable hook, so a cache layer loaded from
+a cdylib is reached by a caller's subtree invalidation. Backends whose `delete` honors
+`if_match` set the capability bit, and backends that issue read redirects list
+their user-metadata header prefixes so redirected reads carry caller metadata.
+A plugin built with the `ovstorage-plugin` macros gets the new slot filled by
+the generated thunks; a hand-written vtable installs
+`OVSTORAGE_PASSTHROUGH_VTABLE`'s or `OVSTORAGE_UNSUPPORTED_VTABLE`'s entry
+unless it holds a metadata cache of its own.
 
 **When a change needs a version bump.** The default is that it does. One narrow
 case is exempt, and it is exempt only when *all* of its conditions hold. Check
@@ -2347,7 +2894,23 @@ binary pair with a new one either way round:
   free, unmap, close, or otherwise act on is not exempt, because the older
   binary will do none of those things.
 
-That last condition is the one this repository has already spent. `RootInfo`
+`RootInfo::case_insensitive` consumes one reserved tail pointer slot without
+an ABI version bump and satisfies all four conditions: size and existing
+offsets stay fixed, the slot satisfies a `bool`'s alignment, zero means exact
+matching (the prior behaviour), and a `bool` imposes no ownership or other
+obligation on an older consumer.
+
+`RootInfo::flags` consumes the last reserved pointer slot as a `u64` word.
+On the supported 64-bit platforms, its size and alignment match that slot:
+`flags` occupies the final eight bytes of `RootInfo`, and its size and preceding
+offsets are unchanged by this addition. Layout assertions pin these facts in Rust and the generated C
+header tests. Bit 0 means reads in place; zero means not advertised and retains
+normal caching behavior. Older consumers can ignore the word: it adds no
+ownership or other obligation. Producers zero unknown bits and consumers ignore
+them. Future booleans may use further bits under these same conditions; assigned
+bits retain their meanings.
+
+The `owning_target` append is an exception to the last condition. `RootInfo`
 gained `owning_target` against three of its eight reserved pointers, and it
 satisfies the layout conditions and the zero-decode condition: an older plugin
 zeroes those bytes and a zeroed `Optional` reads as absent, which is the truth.
@@ -2356,8 +2919,8 @@ so a plugin built against the current header can return `Some` to a host built
 against the ABI version before the field existed, and that host — seeing only
 reserved pointers — never runs the release path. The pairing stays
 memory-safe, which is what the in-tree comment claims, but it leaks the string
-on every call. Treat `RootInfo` as an accepted exception rather than the
-pattern to copy. This pairing is reachable only *within* the v2 ABI family.
+on every call. Treat the `owning_target` append as an accepted exception rather
+than the pattern to copy. This pairing is reachable only *within* the v2 ABI family.
 
 Consuming reserved bytes is therefore not by itself a licence to skip the bump.
 A field with no valid zero representation, one whose zero means something false
@@ -2402,7 +2965,7 @@ porting checklist either.
 So the question is not "did the bytes move" but "could a binary built against
 the header one ABI version earlier still be right about this value". Some of
 that is checked
-mechanically — the one reserved-tail append carries a `const` assertion pinning
+mechanically — the reserved-tail appends carry a `const` assertion pinning
 the sizes it spent and its offset relative to the field before it — but the
 assertion is narrower than it looks: it catches a reordering around the appended
 field, not growth somewhere above it, which moves both offsets together and
@@ -2430,6 +2993,36 @@ routes every ABI buffer through `std::alloc::System`, which
 the C header use `malloc`/`free` (or, on Win32, `HeapAlloc`/`HeapFree`
 against `GetProcessHeap()`) for the same buffers, and must not substitute
 a private arena or a statically linked CRT's heap.
+
+**Request buffers are ABI-heap allocations too.** The rule binds the caller
+of a Layer vtable as much as the plugin behind it. That includes a host
+driving a loaded plugin, a wrapper calling its inner handle, and native code
+driving a handle it received from `export_handle` through the raw vtable. A
+slot owns the request it is handed: it adopts every buffer the request owns
+during its synchronous prologue and releases each one through the ABI heap,
+whether it does the work or declines. So everything a request owns, which is
+every `Str`, `Bytes`, and `List` buffer reachable from it (the address, option
+and metadata strings, a buffered `Body`'s bytes, a `local_file` path), comes
+from `malloc` on POSIX or `HeapAlloc(GetProcessHeap(), ...)` on Win32, and
+never from a stack array, a string literal, a C++ container's storage, an
+arena, or the allocator the calling binary installed. The same holds for each
+chunk a streamed `Body`'s `next_fn` yields and each error it writes, because
+the slot receives ownership of those as well, and the slot calls that
+stream's `drop_fn` exactly once.
+
+The caller keeps what the request does not own. The request struct itself
+stays the caller's storage, and may live on the stack because the slot does
+not keep the pointer past the call. `extensions` is borrowed for the call and
+stays the caller's to release. A request the caller built but never handed to
+a slot, for example because its own setup failed partway, is released with the
+release helper for the slot's request type, declared in `ovstorage_defaults.h`
+and implemented by the C sources' `src/plugin_values.c`. The helper frees
+exactly the buffers a slot would have adopted. Helpers are named after the
+request type, not the slot: `materialize` takes an
+`OvStoragePlugin_ReadRequest`, so its request is released with
+`ovstorage_plugin_read_request_release`, and `probe` takes an
+`OvStoragePlugin_LayerConnectionRequest`, released with
+`ovstorage_plugin_layer_connection_request_release`.
 
 Routing a release through an exported `ovstorage_plugin_*_free` symbol is
 **not** a substitute. Those exports ship in the `ovstorage-plugin` rlib,
@@ -2466,7 +3059,7 @@ The plugin C ABI freezes at **ABI 1.0** — a milestone of the ABI's own
 versioning, not the ovstorage 1.0 release — and once that ships, a break is an
 **ABI 2.0**. Neither number tracks the package version.
 Until that freeze, the ABI version simply increments.
-Three layered defenses authors must understand:
+Four layered defenses authors must understand:
 
 - **`struct_size` handshake on every options struct.** Every
   `OvStoragePlugin_*Options` struct (read, write, list, stat, etc.)
@@ -2493,6 +3086,7 @@ Three layered defenses authors must understand:
 - **Exact ABI handshake.** `PluginManifestV1` and
   `PluginInitResultV1` carry `OVSTORAGE_PLUGIN_ABI_V2_VERSION`; the
   host requires exact equality before reading the v2 init result.
+- **Enum fields are integers.** Every field a plugin writes whose value is one of the header's enums (a tag, a kind, a reason, an error code, the `StreamStep` a `next_fn` returns) is declared as `uint32_t`, or `uint8_t` for `ObjectKindV1` and `EtagStrengthV1`; the `typedef enum` beside it names the values. A plugin built against another header revision can write a value the host does not know, so the host never reads one as an enum: it converts each with a checked match. An unknown value fails that value's decode with an `Internal` error naming the enum, ends a stream with that error for a `StreamStep`, decodes as `Internal` for an error code (the error and its message still arrive), and drops a service entry whose `tls` or `source` is unknown, with a WARN. The Rust host and the C runtime apply the same rule. Every stream signature returns `StreamStep` as `uint32_t`, including the body stream the host supplies; other fields the host writes and the plugin reads keep their enum types.
 
 The first two rules are specific to `ovstorage_plugin.h`, which crosses a
 real `dlopen` boundary. The application C API in `ovstorage.h` uses
@@ -2507,9 +3101,12 @@ its public structs carry no `struct_size` and no reserved padding.
   Direct loading surfaces `ErrorCode::PluginRejected`; directory
   discovery skips the cdylib silently at debug-log
   level. The release archive ships the conformance plugin under
-  `<archive>/plugins/` so downstream host authors can opt in to it for
-  testing; default-posture deployments scan the same directory
-  without disruption.
+  `<archive>/test-plugins/`, beside the production `plugins/`.
+  The C API has only by-path `ovstorage_load_plugin(path, allow_test_plugins, …)`
+  and no skip-capable directory scan, so keeping the fixture separate
+  lets C hosts load every file in `plugins/` without encountering it.
+  Downstream host authors opt in for testing by enabling
+  `allow_test_plugins` and loading an explicit path under `test-plugins/`.
 - **No plugin sandboxing.** Plugins run in-process with the host's
   privileges. There is no seccomp filter, no namespace isolation,
   no capability dropping. Operators who need plugin isolation must

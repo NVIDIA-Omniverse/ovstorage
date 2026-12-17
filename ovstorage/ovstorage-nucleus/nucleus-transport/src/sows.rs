@@ -10,9 +10,9 @@ use futures::{SinkExt, StreamExt, stream::SplitSink};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::error::TransportError;
 use crate::redact::{message_kind, message_len, redact_server_text, redact_url};
@@ -25,8 +25,6 @@ const REQUEST_STOP: u8 = 0;
 const RESPONSE_ERROR: u8 = 0;
 const RESPONSE_SEND: u8 = 1;
 const RESPONSE_DONE: u8 = 5;
-
-const STOP_CHANNEL_CAPACITY: usize = 1024;
 
 static CONN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,7 +54,7 @@ pub struct SowsTransport {
     send_tx: mpsc::Sender<Message>,
     pending: PendingMap,
     next_id: AtomicU32,
-    stop_tx: mpsc::Sender<u64>,
+    stop_tx: mpsc::UnboundedSender<u64>,
     cancel: CancellationToken,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -86,8 +84,8 @@ impl SowsTransport {
         let logged_url = redact_url(url);
         info!(conn_id = %conn_id, url = %logged_url, "connecting");
 
-        let (ws, _response) = connect_async(url).await.map_err(|e| {
-            error!(conn_id = %conn_id, url = %logged_url, err = %e, "websocket connection failed");
+        let ws = crate::dial::websocket(url).await.map_err(|e| {
+            warn!(conn_id = %conn_id, url = %logged_url, err = %e, "websocket connection failed");
             TransportError::ConnectionFailed(format!("websocket connect failed: {e}"))
         })?;
 
@@ -98,7 +96,7 @@ impl SowsTransport {
         let cancel = CancellationToken::new();
 
         let (send_tx, send_rx) = mpsc::channel::<Message>(64);
-        let (stop_tx, stop_rx) = mpsc::channel(STOP_CHANNEL_CAPACITY);
+        let (stop_tx, stop_rx) = mpsc::unbounded_channel();
 
         // We're on `io_runtime` (see `connect`); plain `tokio::spawn` lands
         // the loops on the same runtime that owns the websocket's I/O driver.
@@ -346,7 +344,7 @@ impl SowsTransport {
                 msg = send_rx.recv() => match msg {
                     Some(msg) => {
                         if let Err(e) = sink.send(msg).await {
-                            error!(conn_id = %conn_id, err = %e, "websocket send failed, send loop exiting");
+                            warn!(conn_id = %conn_id, err = %e, "websocket send failed, send loop exiting");
                             cancel.cancel();
                             let msg = format!("send half failed: {e}");
                             Self::notify_pending_error(&conn_id, &pending, || {
@@ -363,7 +361,7 @@ impl SowsTransport {
     }
 
     async fn stop_loop(
-        mut stop_rx: mpsc::Receiver<u64>,
+        mut stop_rx: mpsc::UnboundedReceiver<u64>,
         send_tx: mpsc::Sender<Message>,
         pending: PendingMap,
         cancel: CancellationToken,
@@ -509,7 +507,7 @@ impl Transport for SowsTransport {
             );
 
             if let Err(e) = send_tx.send(Message::Binary(frame)).await {
-                error!(conn_id = %conn_id, id, method, "failed to send request (transport disconnected)");
+                warn!(conn_id = %conn_id, id, method, "failed to send request (transport disconnected)");
                 pending.lock().await.remove(&id);
                 return Err(e.into());
             }
@@ -519,8 +517,121 @@ impl Transport for SowsTransport {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the transport's own tests dial loopback fixtures directly"
+)]
 mod tests {
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    async fn bind_mock_server() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    fn spawn_stop_collector(
+        listener: TcpListener,
+        expected_stops: usize,
+    ) -> JoinHandle<(WebSocketStream<TcpStream>, Vec<u32>, Vec<u32>)> {
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut request_ids = Vec::new();
+            let mut stop_ids = Vec::new();
+
+            while stop_ids.len() < expected_stops {
+                let msg = ws
+                    .next()
+                    .await
+                    .expect("socket closed before all stops arrived")
+                    .unwrap();
+                if let Message::Binary(data) = msg {
+                    assert!(data.len() >= 5, "request frame too short");
+                    let id = u32::from_le_bytes(data[1..5].try_into().unwrap());
+                    match data[0] {
+                        REQUEST_SEND => request_ids.push(id),
+                        REQUEST_STOP => stop_ids.push(id),
+                        other => panic!("unexpected request frame type: {other}"),
+                    }
+                }
+            }
+
+            // Keep the socket open so read_loop cannot drain pending on disconnect.
+            (ws, request_ids, stop_ids)
+        })
+    }
+
+    async fn assert_dropped_subscriptions_reach_wire(n: usize) {
+        let (listener, url) = bind_mock_server().await;
+        let server = spawn_stop_collector(listener, n);
+        let transport = SowsTransport::connect(&url).await.unwrap();
+        let mut subs = Vec::with_capacity(n);
+        for _ in 0..n {
+            subs.push(
+                transport
+                    .send("TestIface", "call", json!({}), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        drop(subs);
+
+        let (ws, mut request_ids, mut stop_ids) =
+            tokio::time::timeout(Duration::from_secs(30), server)
+                .await
+                .expect("timed out waiting for stop frames")
+                .unwrap();
+        assert_eq!(request_ids.len(), n);
+        assert_eq!(stop_ids.len(), n);
+        request_ids.sort_unstable();
+        stop_ids.sort_unstable();
+        assert_eq!(stop_ids, request_ids);
+        assert!(transport.pending.lock().await.is_empty());
+        drop(ws);
+    }
+
+    #[tokio::test]
+    async fn dropped_subscriptions_at_legacy_stop_capacity_reach_wire() {
+        assert_dropped_subscriptions_reach_wire(1024).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_subscriptions_past_legacy_stop_capacity_reach_wire() {
+        assert_dropped_subscriptions_reach_wire(1025).await;
+    }
+
+    #[tokio::test]
+    async fn stop_completes_in_one_poll_and_sends_wire_stop() {
+        let (listener, url) = bind_mock_server().await;
+        let server = spawn_stop_collector(listener, 1);
+        let transport = SowsTransport::connect(&url).await.unwrap();
+        let mut sub = transport
+            .send("TestIface", "call", json!({}), None)
+            .await
+            .unwrap();
+        assert!(
+            sub.stop().now_or_never().is_some(),
+            "stop must hand off the subscription ID without suspending"
+        );
+        drop(sub);
+
+        let (ws, request_ids, stop_ids) = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("timed out waiting for stop frame")
+            .unwrap();
+        assert_eq!(request_ids.len(), 1);
+        assert_eq!(stop_ids.len(), 1);
+        assert_eq!(stop_ids, request_ids);
+        assert!(transport.pending.lock().await.is_empty());
+        drop(ws);
+    }
 
     #[test]
     fn remote_error_redacts_credentials_before_display() {

@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use ovstorage_plugin::{
     BackendId, ByteRange, ConfigValue, CopyOptions, DeleteOptions, ErrorCode, ListOptions,
-    ListVersionsOptions, ReadOptions, RenameOptions, ResolvedTarget, Url, WriteOptions, address,
+    ReadOptions, RenameOptions, ResolvedTarget, Url, WriteOptions, address,
 };
 use ovstorage_plugin_nucleus::NucleusBackend;
 
@@ -45,7 +45,7 @@ fn etag_only_if_match() -> String {
 
 async fn nucleus_backend() -> Arc<NucleusBackend> {
     let mut config = HashMap::new();
-    config.insert("server".into(), ConfigValue::String("srv".into()));
+    config.insert("server".into(), ConfigValue::String("srv.invalid".into()));
     Arc::new(
         ovstorage_plugin_nucleus::__test_only_backend(&config)
             .expect("bare backend construction succeeds without auth"),
@@ -54,13 +54,13 @@ async fn nucleus_backend() -> Arc<NucleusBackend> {
 
 fn target(addr: &str) -> ResolvedTarget {
     ResolvedTarget {
-        backend_id: BackendId("nucleus:omniverse://srv/".into()),
+        backend_id: BackendId("nucleus:omniverse://srv.invalid/".into()),
         resolved_address: address::parse(addr).expect("address parses"),
     }
 }
 
 fn obj(path: &str) -> ResolvedTarget {
-    target(&format!("omniverse://srv{path}"))
+    target(&format!("omniverse://srv.invalid{path}"))
 }
 
 // === Conditional precondition enforcement ===
@@ -230,67 +230,6 @@ async fn list_recursive_returns_unsupported() {
         )
         .await
         .expect_err("recursive list must be refused");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
-}
-
-#[tokio::test]
-async fn list_page_token_returns_unsupported() {
-    // omni1 list2 has no continuation cursor; a caller-supplied
-    // page_token cannot be honored, so refuse rather than silently
-    // start from scratch (which would loop the caller forever).
-    let backend = nucleus_backend().await;
-    let err = backend
-        .list(
-            obj("/Users/alice/"),
-            ListOptions {
-                page_token: Some("opaque-cursor".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .expect_err("page_token must be refused");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
-}
-
-// === List versions pagination ===
-
-#[tokio::test]
-async fn list_versions_page_token_returns_unsupported() {
-    // omni1 get_checkpoints returns the full list in a single response.
-    // Silently dropping a caller-supplied page_token would loop them
-    // indefinitely.
-    let backend = nucleus_backend().await;
-    let err = backend
-        .list_versions(
-            obj("/Users/alice/x"),
-            ListVersionsOptions {
-                page_token: Some("opaque".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .expect_err("page_token must be refused");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
-}
-
-#[tokio::test]
-async fn list_versions_max_results_returns_unsupported() {
-    // Silently truncating to max_results would lose checkpoints without
-    // telling the host.
-    let backend = nucleus_backend().await;
-    let err = backend
-        .list_versions(
-            obj("/Users/alice/x"),
-            ListVersionsOptions {
-                max_results: Some(10),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .expect_err("max_results must be refused");
     assert_eq!(err.code(), ErrorCode::Unsupported);
 }
 

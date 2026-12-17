@@ -8,10 +8,25 @@ core Rust library, CLI, MCP server, result-envelope contract, C/C++/Python
 bindings, and first-party `file://` and HTTP(S) plugins live in
 [`ovstorage-core/`](ovstorage-core/). The remote-deployment surface — gRPC
 broker daemon, REST gateway, built-in auth Layer, and TOML policy engine —
-lives in [`ovstorage-remote/`](ovstorage-remote/). Service/API contracts,
-conformance material, Kubernetes deployment guidance, and service-stack
-operator skills live in [`ovstorage-services/`](ovstorage-services/) as
-vendored source of truth.
+lives in [`ovstorage-remote/`](ovstorage-remote/). The client plugin for a
+deployed Omniverse Storage Service lives in
+[`ovstorage-services-client/`](ovstorage-services-client/).
+
+The Omniverse Storage Service itself is not part of this repository. Its
+Storage, Notifications, and Permissions API contracts, conformance suites,
+generated API docs, and deployment guidance are published in the
+[Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html).
+The only service material in the source repository is the set of `.proto`
+contracts the client plugin compiles, vendored in `ovstorage-services-client/ovstorage-services-protos/proto/`
+(release archives carry no `.proto` sources, only the services-client plugin
+compiled from them).
+Using ovstorage as a library needs neither a deployed service nor a broker.
+
+**Working directory.** Commands in this file, the docs it routes to, and the
+root skills run from the *component root*: the directory that contains this
+`AGENTS.md` and the ovstorage `README.md`. In a standalone checkout that is
+the repository root; when ovstorage is nested inside a larger checkout, it is
+that nested directory, not the outer repository root.
 
 **Start here.** For the grounding fact — what ovstorage *is* — read
 [`README.md`](README.md) §1 ("What is ovstorage?") first: ovstorage is a
@@ -43,10 +58,12 @@ is extended to it. Then pick one route from the table below.
 | Operate the broker daemon | [`docs/public/broker-operator/AGENTS.md`](docs/public/broker-operator/AGENTS.md) (not recommended for new deployments) |
 | Operate the REST gateway | [`docs/public/library-web/AGENTS.md`](docs/public/library-web/AGENTS.md) (not recommended for new deployments) |
 | Work on repository maintenance or CI | Source-developer skills under [`skills/`](skills/) |
-| Claim issues or review PRs as an AI harness | The maintainer guide's `CONTRIBUTING.md` (internal) |
+| Claim issues or review PRs as an AI harness | The Protocol section of `MAINTAINERS.md` (internal) |
 | Run or troubleshoot app-level integration tests | [`ovstorage-contributor-run-integration-tests`](skills/ovstorage-contributor-run-integration-tests/SKILL.md) |
 | Use the MCP tools or result-envelope contract | [`docs/public/agent/README.md`](docs/public/agent/README.md) |
-| Work on service/API specs, service-stack deployment, or service operations | [`ovstorage-services/AGENTS.md`](ovstorage-services/AGENTS.md) |
+| Read the Storage, Notifications, or Permissions API contracts | The [Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html); the contracts the client plugin compiles are vendored in the source repository's `ovstorage-services-client/ovstorage-services-protos/proto/` |
+| Check a Storage API service against the contract the services-client plugin depends on | The Storage API conformance suite, documented in the [Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html); in a source checkout, the `ovstorage-contributor-services-client-conformance` skill under `skills/` runs it |
+| Read service implementation or deployment guidance | The [Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html) (external services, not a library setup step) |
 
 ## Personas
 
@@ -71,10 +88,10 @@ Plus three plugin / operator personas:
 ## Invocable Skills
 
 Root [`skills/`](skills/) covers the ovstorage client library, MCP surface,
-plugins, broker, and repo workflows. It does not deploy or operate the heavier
-`ovstorage-services` Kubernetes stack; use
-[`ovstorage-services/AGENTS.md`](ovstorage-services/AGENTS.md) for those
-service-stack routes.
+plugins, broker, and repo workflows; [`skills/README.md`](skills/README.md) is
+the same catalogue grouped by audience. No root skill deploys or operates the
+external Storage, Notifications, or Permissions services. Skill commands run
+from the component root.
 
 User-facing skills:
 
@@ -83,7 +100,7 @@ User-facing skills:
 | [`ovstorage-user-connect-via-mcp`](skills/ovstorage-user-connect-via-mcp/SKILL.md) | Connecting an agent client to the MCP stdio server |
 | [`ovstorage-user-getting-started`](skills/ovstorage-user-getting-started/SKILL.md) | Discovering configured backends and routes |
 | [`ovstorage-user-read-bytes`](skills/ovstorage-user-read-bytes/SKILL.md) | Reading one bounded object into memory |
-| [`ovstorage-user-list-and-paginate`](skills/ovstorage-user-list-and-paginate/SKILL.md) | Listing a prefix with pagination |
+| [`ovstorage-user-list-and-paginate`](skills/ovstorage-user-list-and-paginate/SKILL.md) | Listing a prefix with a bounded collection |
 | [`ovstorage-user-write-safely`](skills/ovstorage-user-write-safely/SKILL.md) | Writing without accidental clobbering |
 | [`ovstorage-user-delete-safely`](skills/ovstorage-user-delete-safely/SKILL.md) | Deleting objects or directories safely |
 | [`ovstorage-user-materialize`](skills/ovstorage-user-materialize/SKILL.md) | Getting a stable local path for large/random-access reads |
@@ -91,11 +108,12 @@ User-facing skills:
 | [`ovstorage-user-authenticate-to-backend`](skills/ovstorage-user-authenticate-to-backend/SKILL.md) | Configuring credentials or auth flows |
 | [`ovstorage-user-choose-a-backend`](skills/ovstorage-user-choose-a-backend/SKILL.md) | Choosing between available backends |
 
-Operator-facing skills:
+Operator-facing skills apply to an existing broker deployment. The broker is
+not recommended for new deployments, and library or MCP use does not need one.
 
 | Skill | Use when |
 |---|---|
-| [`ovstorage-operator-deploy-broker`](skills/ovstorage-operator-deploy-broker/SKILL.md) | Deploying `ovstorage-broker` to production |
+| [`ovstorage-operator-deploy-broker`](skills/ovstorage-operator-deploy-broker/SKILL.md) | Deploying or updating an existing `ovstorage-broker` deployment |
 | [`ovstorage-operator-configure-broker-policy`](skills/ovstorage-operator-configure-broker-policy/SKILL.md) | Authoring or rotating the broker's authz policy |
 | [`ovstorage-operator-monitor-broker`](skills/ovstorage-operator-monitor-broker/SKILL.md) | Wiring Prometheus, tracing, and audit-log surfaces |
 | [`ovstorage-operator-debug-broker`](skills/ovstorage-operator-debug-broker/SKILL.md) | Triaging startup failures, denies, listener mismatches, lifecycle misfires |
@@ -123,7 +141,8 @@ without guesswork:
 2. Choose and configure a storage backend.
 3. Use MCP tools and understand the v=0.1 result envelope.
 4. Author or inspect a storage plugin.
-5. Distinguish the client/runtime workspaces from `ovstorage-services`.
+5. Distinguish the client/runtime workspaces from the Omniverse Storage
+   Service they can connect to.
 6. Find the license and third-party notice that applies to each subtree.
 
 If a route points at an excluded private path or requires unpublished context,
@@ -144,19 +163,10 @@ fix the public doc or skill route before publication.
   numbers. A GitHub issue number appears only as a live pointer to open,
   unfinished work. The maintainer guide carries the full norms under
   "Commenting and file-size norms".
-- Treat `ovstorage-services/` as vendored source-of-truth material. Do not
-  modify it in place. If a feature requires that subtree to change, it's a
-  separate vendor-sync that goes through the upstream repo first. Before
-  committing any consumer-side PR, confirm `git diff --name-only main --
-  ovstorage-services/` is empty. Consumer-side substitutes for would-be
-  vendored edits:
-  - Per-plugin notes about scheme handling, capability deltas, etc. →
-    `docs/public/plugin-storage/<plugin>/README.md` or equivalent under
-    `docs/public/`.
-  - Layer contract clarifications → `docs/public/plugin-development/README.md`.
-  - Crate-local module docs → rustdoc in the relevant crate's source.
-- Keep service-mode wire-contract changes routed through
-  [`ovstorage-services/apis/`](ovstorage-services/apis/).
+- Treat the contracts in `ovstorage-services-client/ovstorage-services-protos/proto/` (source repository)
+  as vendored source-of-truth material. Do not modify them in place: a
+  service-mode wire-contract change goes to the upstream API first and
+  arrives here as a refresh, as that directory's README describes.
 - The broker is single-tenant by design. Separate trust scopes are
   separate `ovstorage-broker` deployments, not in-broker tenancy.
 - Root [`skills/`](skills/) is the agent skill surface for source, user, and

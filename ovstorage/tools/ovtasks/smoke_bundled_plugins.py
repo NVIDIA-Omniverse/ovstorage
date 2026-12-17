@@ -67,7 +67,7 @@ BACKEND_KINDS = (
 WRAPPER_LAYERS = (
     ("retry", retry.Retry, False),
     ("byte_cache", byte_cache.ByteCache, True),
-    ("metadata_cache", metadata_cache.MetadataCache, True),
+    ("metadata_cache", metadata_cache.MetadataCache, False),
     ("alias", alias.Alias, False),
     ("redirect_follower", redirect_follower.RedirectFollower, False),
     ("copy_rename_fallback", copy_rename_fallback.CopyRenameFallback, False),
@@ -136,13 +136,12 @@ async def _build_every_layer(directory: Path, tmp: Path) -> None:
         leaf = f"file-{label}"
         stack = stack.backend(file.FileBackend(leaf))
         if needs_roots:
-            # The cache layers reject an empty config, naming `cache_root` and
-            # then `state_root`.
-            paths = {}
-            for key in ("cache_root", "state_root"):
-                path = tmp / label / key
-                path.mkdir(parents=True, exist_ok=True)
-                paths[key] = ConfigValue.string(str(path))
+            # `byte_cache` rejects an empty config, naming `cache_root`. No
+            # other wrapper here declares that key, and the build refuses a
+            # key a wrapper's kind does not declare.
+            path = tmp / label / "cache_root"
+            path.mkdir(parents=True, exist_ok=True)
+            paths = {"cache_root": ConfigValue.string(str(path))}
             stack = stack.wrapper(layer_cls(label, leaf, paths))
         else:
             stack = stack.wrapper(layer_cls(label, leaf))
@@ -243,7 +242,7 @@ def main() -> int:
     print(f"bundled plugins: {count} at {directory}")
 
     # The built stack includes `byte_cache`, which holds
-    # `state_root/index.sqlite` (plus its `-wal` and `-shm`) open, and a built
+    # `cache_root/ovcache-1/state/index.sqlite` (plus its `-wal` and `-shm`) open, and a built
     # Layer exposes no close slot — release is drop-based. POSIX permits
     # unlinking an open file, so a retained handle is invisible on Linux;
     # Windows refuses, and the directory removal raises

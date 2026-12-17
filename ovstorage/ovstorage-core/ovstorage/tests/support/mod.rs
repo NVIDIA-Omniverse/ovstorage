@@ -28,9 +28,12 @@ pub(crate) fn linear_stack_config(backend_kind: &str, wrappers: &[&str]) -> Stac
         })
         .collect::<HashMap<_, _>>();
     StackConfig {
+        product_name: None,
+        product_version: None,
         root: Some(names[0].to_string()),
         layers,
         connections: Vec::new(),
+        ..Default::default()
     }
 }
 

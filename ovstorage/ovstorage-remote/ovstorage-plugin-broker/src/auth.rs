@@ -27,6 +27,8 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
+
+use crate::plaintext::{Carries, PlaintextPolicy};
 use tonic::{Request, Status};
 
 /// Proactive-refresh window: refresh when the access token has less than
@@ -64,16 +66,6 @@ pub struct OidcConfig {
     pub end_session_endpoint: Option<String>,
 }
 
-/// A test seam marking the generation-compare point inside
-/// [`DiscoveryState::observe_binding_unless_superseded`].
-///
-/// It must stay immediately before that compare: the test asserts the binding
-/// lock is held when it runs, which is how "the compare and the check share one
-/// lock" is checked. Moving the compare without moving this would leave the
-/// test asserting nothing.
-#[cfg(test)]
-pub type BindingObservationGate = std::sync::Arc<dyn Fn(&DiscoveryState) + Send + Sync>;
-
 /// Per-backend auth state. Cheaply cloneable (`Arc` inside).
 #[derive(Clone)]
 pub struct DiscoveryState {
@@ -102,31 +94,17 @@ struct DiscoveryStateInner {
     expires_at: SyncRwLock<Option<SystemTime>>,
     auth_config: RwLock<Option<AuthConfig>>,
     oidc_config: RwLock<Option<OidcConfig>>,
-    /// The identity the LIVE credential belongs to.
-    ///
-    /// It lives here, beside the tokens, rather than on the driver: every
-    /// identity-changing write holds this lock across its `identity_gen` bump,
-    /// so anything that takes the lock sees the binding and the generation
-    /// agree. Kept on the driver they were two independent loads, and a warm
-    /// continuation that had read the previous account's record could restore
-    /// it over a sign-in that had already won — writing the wrong identity into
-    /// durable state and locking the winner out on its next grant.
-    ///
-    /// A `std::sync::Mutex`, not an async one, because the interactive flow's
-    /// persistence callback is synchronous and must be able to take it.
-    binding: std::sync::Mutex<Option<ovstorage_plugin::oauth_secret_store::IdentityBinding>>,
-    /// A [`fingerprint`](ovstorage_plugin::oauth_binding::fingerprint) of the
+    /// Serializes identity generation changes with synchronous lease checks.
+    identity_fence: std::sync::Mutex<()>,
+    /// A [`fingerprint`](ovstorage_plugin::oauth_secret_store::fingerprint) of the
     /// refresh token the connection is serving on,
     /// reassigned by every write that leaves the refresh slot assigned — a
     /// same-identity rotation included, not only an identity change. Written
-    /// inside the same critical section as `binding`, so the two are one
-    /// snapshot.
+    /// inside the identity fence, so it and the generation form one snapshot.
     published_credential: std::sync::Mutex<Option<String>>,
     /// Serializes a durable credential write against an identity-changing
     /// install. See the crate's credential lock order.
     publication: std::sync::Mutex<()>,
-    #[cfg(test)]
-    binding_observation_gate: std::sync::Mutex<Option<BindingObservationGate>>,
     client_name: String,
     /// Cached `(client_id, client_secret)` for the `client_credentials` grant.
     /// Populated by [`DiscoveryState::set_client_credentials`] so the background
@@ -145,6 +123,9 @@ struct DiscoveryStateInner {
     /// Host's declared interactive-auth capability; read per-RPC by the
     /// interceptor to compose the `x-ov-iauth` metadata header.
     capability: std::sync::atomic::AtomicU8,
+    /// Which plaintext endpoints this connection may contact; fixed at
+    /// construction from the connection config.
+    plaintext: PlaintextPolicy,
 }
 
 /// How [`DiscoveryState::write_tokens`] treats the refresh slot.
@@ -167,9 +148,8 @@ enum ClientCredentialsAction {
     Set(Option<(String, String)>),
 }
 
-/// The identity fence is the binding mutex, which every identity-changing
-/// write holds across its generation bump. See the crate's credential lock
-/// order for what may run inside it.
+/// Every identity-changing write holds the identity fence across its generation
+/// bump. See the crate's credential lock order for what may run inside it.
 impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for DiscoveryState {
     fn with_identity_fence(
         &self,
@@ -177,7 +157,7 @@ impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for DiscoveryState {
             ovstorage_plugin::oauth_secret_store::EpochView<'_>,
         ) -> ovstorage_plugin::oauth_secret_store::LeaseVerdict,
     ) -> ovstorage_plugin::oauth_secret_store::LeaseVerdict {
-        let fence = self.binding_slot();
+        let _fence = self.identity_fence();
         let published = self
             .inner
             .published_credential
@@ -185,14 +165,23 @@ impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for DiscoveryState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(ovstorage_plugin::oauth_secret_store::EpochView {
             generation: self.inner.identity_gen.load(Ordering::SeqCst),
-            binding: fence.as_ref(),
             published_credential: published.as_deref(),
         })
     }
 }
 
 impl DiscoveryState {
+    /// A state under the default plaintext policy, which refuses plaintext to
+    /// any non-local host.
     pub fn new(client_name: impl Into<String>) -> Self {
+        Self::with_plaintext_policy(client_name, PlaintextPolicy::default())
+    }
+
+    /// A state whose endpoints are judged by `plaintext`.
+    pub fn with_plaintext_policy(
+        client_name: impl Into<String>,
+        plaintext: PlaintextPolicy,
+    ) -> Self {
         Self {
             inner: Arc::new(DiscoveryStateInner {
                 generation: AtomicU64::new(0),
@@ -202,17 +191,16 @@ impl DiscoveryState {
                 expires_at: SyncRwLock::new(None),
                 auth_config: RwLock::new(None),
                 oidc_config: RwLock::new(None),
-                binding: std::sync::Mutex::new(None),
+                identity_fence: std::sync::Mutex::new(()),
                 published_credential: std::sync::Mutex::new(None),
                 publication: std::sync::Mutex::new(()),
-                #[cfg(test)]
-                binding_observation_gate: std::sync::Mutex::new(None),
                 client_name: client_name.into(),
                 client_credentials: SyncRwLock::new(None),
                 interactive_identity: AtomicBool::new(false),
                 capability: std::sync::atomic::AtomicU8::new(
                     InteractiveAuthCapability::Browser as u8,
                 ),
+                plaintext,
             }),
         }
     }
@@ -270,20 +258,19 @@ impl DiscoveryState {
         // with the lineage/generation not yet recorded — the torn state
         // where the lineage gate would fail to suppress the service grant.
         let mut client_credentials = self.inner.client_credentials.write();
-        let mut binding = self.binding_slot();
+        let fence = self.identity_fence();
         *client_credentials = Some((client_id, client_secret));
         // An explicit M2M credential update restores the service lineage.
         self.inner
             .interactive_identity
             .store(false, Ordering::SeqCst);
-        *binding = None;
         *self
             .inner
             .published_credential
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.inner.identity_gen.fetch_add(1, Ordering::SeqCst);
-        drop((binding, client_credentials));
+        drop((fence, client_credentials));
     }
 
     /// Whether the live identity was established by an interactive sign-in
@@ -356,6 +343,17 @@ impl DiscoveryState {
 
     pub fn client_name(&self) -> &str {
         &self.inner.client_name
+    }
+
+    /// The plaintext policy every endpoint this connection contacts must pass.
+    pub fn plaintext_policy(&self) -> PlaintextPolicy {
+        self.inner.plaintext
+    }
+
+    /// A fresh state for staging a grant: same client name and plaintext
+    /// policy, no tokens or discovered config.
+    pub fn staging(&self) -> Self {
+        Self::with_plaintext_policy(self.client_name().to_string(), self.plaintext_policy())
     }
 
     /// Install a fresh access + refresh token pair. Bumps generation.
@@ -561,7 +559,7 @@ impl DiscoveryState {
     ) -> Option<u64> {
         let expires_at = expires_in.map(|d| SystemTime::now() + d);
         // Publication lock FIRST, before every credential guard and before the
-        // binding mutex, per the crate's credential lock order: a durable write
+        // identity fence, per the crate's credential lock order: a durable write
         // and an identity-changing install must not interleave, the durable
         // write must not run under the identity fence itself, and a reader of
         // the credential cells must never end up queued behind an secret store
@@ -571,19 +569,12 @@ impl DiscoveryState {
         let mut refresh = self.inner.refresh_token.write();
         let mut expires = self.inner.expires_at.write();
         let mut client_credentials = self.inner.client_credentials.write();
-        // Hold the binding lock across the fence compare and the identity
-        // bump. An identity-changing write clears the binding it supersedes, so
-        // an observer taking this lock sees the binding and the generation
-        // agree — never a previous account's record beside a generation that
-        // has already moved on, which is what let a stale warm continuation
-        // restore the wrong identity over a sign-in that had won.
-        let mut binding = self.binding_slot();
+        let identity_fence = self.identity_fence();
         if let Some(expected) = fence
             && self.inner.identity_gen.load(Ordering::SeqCst) != expected
         {
             return None;
         }
-        let published_identity_source = access_token.clone();
         *access = Some(access_token);
         match refresh_policy {
             RefreshPolicy::Merge => {
@@ -609,8 +600,8 @@ impl DiscoveryState {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
         // The refresh token the connection is serving on RIGHT NOW, republished
         // by every write that leaves the slot assigned — a rotation included.
-        // A later durable write proves it carries THIS credential, which the
-        // binding cannot show for an opaque-token deployment.
+        // A later durable write proves it carries THIS credential, including
+        // for an opaque-token deployment.
         //
         // Tracking only identity-CHANGING writes would name the token live at
         // the last sign-in instead: a background refresh commits through the
@@ -625,29 +616,13 @@ impl DiscoveryState {
             .as_deref()
             .map(ovstorage_plugin::oauth_secret_store::fingerprint);
         if bump_identity {
-            // The identity is changing, so publish the one this very write is
-            // installing — derived from the access token being stored, under
-            // the same lock and in the same transaction as the generation bump.
-            //
-            // Leaving publication to the caller was a fenced transaction
-            // followed by an unfenced publish: a superseded flow could still
-            // install ITS binding afterwards, leaving the live token from one
-            // account beside a binding (and then a stored secret) describing
-            // another. Nothing outside this critical section can name the
-            // identity of the credential inside it.
-            *binding = Some(
-                ovstorage_plugin::oauth_secret_store::identity_from_access_token(
-                    &published_identity_source,
-                    &self.inner.client_name,
-                ),
-            );
             self.inner.identity_gen.fetch_add(1, Ordering::SeqCst);
         }
         // The generation this write leaves behind, so the caller can hold a
         // lease on the identity it just established rather than on the one it
         // started at — which its own bump has already moved past.
         let generation = self.inner.identity_gen.load(Ordering::SeqCst);
-        drop((binding, client_credentials, expires, refresh, access));
+        drop((identity_fence, client_credentials, expires, refresh, access));
         Some(generation)
     }
 
@@ -658,26 +633,9 @@ impl DiscoveryState {
         &self.inner.publication
     }
 
-    /// The identity the live credential belongs to.
-    pub fn current_binding(&self) -> Option<ovstorage_plugin::oauth_secret_store::IdentityBinding> {
-        self.binding_slot().clone()
-    }
-
-    /// Record the identity an interactive sign-in established, discarding
-    /// whatever the connection was bound to before. A sign-in establishes an
-    /// identity rather than continuing one.
-    pub fn set_binding(&self, binding: ovstorage_plugin::oauth_secret_store::IdentityBinding) {
-        *self.binding_slot() = Some(binding);
-    }
-
-    /// Forget the binding, for credential removal and purge.
-    pub fn clear_binding(&self) {
-        *self.binding_slot() = None;
-    }
-
     /// Enter the publication critical section — the FIRST lock every write to
     /// the live credential cell takes, ahead of every credential guard and the
-    /// binding mutex, per the crate's credential lock order.
+    /// identity fence, per the crate's credential lock order.
     ///
     /// The guard must be taken BEFORE any credential guard, never after: these
     /// are synchronous, non-reentrant locks, so a single site taking a
@@ -691,93 +649,11 @@ impl DiscoveryState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn binding_slot(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<ovstorage_plugin::oauth_secret_store::IdentityBinding>>
-    {
+    fn identity_fence(&self) -> std::sync::MutexGuard<'_, ()> {
         self.inner
-            .binding
+            .identity_fence
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Seed the expectation from a durable record, unless an identity-changing
-    /// write landed since `expected_identity_gen` was read.
-    ///
-    /// Returns whether the record was adopted. The compare happens under the
-    /// binding lock, which every identity-changing write holds across its
-    /// generation bump, so a sign-in is either wholly visible here or not at
-    /// all — a load that raced one is refused rather than half-applied.
-    pub fn adopt_binding_if_identity_unchanged(
-        &self,
-        binding: ovstorage_plugin::oauth_secret_store::IdentityBinding,
-        expected_identity_gen: u64,
-    ) -> bool {
-        let mut slot = self.binding_slot();
-        if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
-            return false;
-        }
-        *slot = Some(binding);
-        true
-    }
-
-    /// Check a freshly authenticated identity against the binding, unless an
-    /// identity-changing write landed since `expected_identity_gen` was read.
-    ///
-    /// `Ok(false)` means superseded: the caller skips rather than failing, so a
-    /// grant that lost the race is not reported as an impostor against the
-    /// connection that won. `Err` means the session really did authenticate as
-    /// somebody else. Both the generation compare and the check run under the
-    /// binding lock, so an install cannot be observed half-applied — the window
-    /// in which a winner has recorded its identity but not yet bumped the
-    /// generation is not observable from here.
-    pub fn observe_binding_unless_superseded(
-        &self,
-        observed: ovstorage_plugin::oauth_secret_store::IdentityBinding,
-        expected_identity_gen: u64,
-    ) -> Result<bool> {
-        let mut slot = self.binding_slot();
-        #[cfg(test)]
-        {
-            let gate = self
-                .inner
-                .binding_observation_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(gate) = gate {
-                gate(self);
-            }
-        }
-        if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
-            return Ok(false);
-        }
-        match slot.as_ref() {
-            Some(stored) => {
-                stored.verify(&observed)?;
-                *slot = Some(stored.merged(&observed));
-            }
-            None => *slot = Some(observed),
-        }
-        Ok(true)
-    }
-
-    /// Test seam invoked inside the binding-locked section of
-    /// [`Self::observe_binding_unless_superseded`], so a test can assert the
-    /// generation compare really is guarded.
-    #[cfg(test)]
-    pub fn set_binding_observation_gate(&self, gate: Option<BindingObservationGate>) {
-        *self
-            .inner
-            .binding_observation_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
-    }
-
-    /// Whether the binding lock is currently held.
-    #[cfg(test)]
-    pub fn binding_lock_is_held(&self) -> bool {
-        self.inner.binding.try_lock().is_err()
     }
 
     pub async fn install_auth_config(&self, config: AuthConfig) {
@@ -812,11 +688,55 @@ impl DiscoveryState {
 #[derive(Clone)]
 pub struct AuthorizationInterceptor {
     state: DiscoveryState,
+    /// Set when the channel is plaintext to a host the connection's policy
+    /// does not let a credential reach: an RPC that would carry a bearer is
+    /// refused with this message instead of sending it. An RPC with no bearer
+    /// still goes through, so an anonymous connection is unaffected.
+    bearer_refusal: Option<String>,
 }
 
 impl AuthorizationInterceptor {
+    /// An interceptor for a channel that reaches no network (a Unix socket or
+    /// named pipe), so any bearer may ride on it.
     pub fn new(state: DiscoveryState) -> Self {
-        Self { state }
+        Self {
+            state,
+            bearer_refusal: None,
+        }
+    }
+
+    /// An interceptor for a TCP channel to `channel_url`, which attaches a
+    /// bearer only where the credential rule trusts both the channel and,
+    /// when a discovery document named it, the origin `named_by` that served
+    /// the document: a document fetched over an untrusted link chooses who
+    /// receives the bearer, so its choice is untrusted too, even a TLS one.
+    pub fn for_channel(
+        state: DiscoveryState,
+        channel_url: &url::Url,
+        named_by: Option<&url::Url>,
+    ) -> Self {
+        let policy = state.plaintext_policy();
+        let bearer_refusal = if !policy.permits_credentials(channel_url) {
+            Some(crate::plaintext::refusal(
+                channel_url,
+                Carries::Credentials,
+                "broker endpoint",
+            ))
+        } else {
+            named_by
+                .filter(|origin| !policy.permits_credentials(origin))
+                .map(|origin| {
+                    crate::plaintext::refusal(
+                        origin,
+                        Carries::Credentials,
+                        "discovery document, which named the broker endpoint this bearer would go to,",
+                    )
+                })
+        };
+        Self {
+            state,
+            bearer_refusal,
+        }
     }
 }
 
@@ -838,6 +758,11 @@ impl Interceptor for AuthorizationInterceptor {
             None => None,
         };
         if let Some(token) = token {
+            if let Some(refusal) = &self.bearer_refusal {
+                // `Unimplemented` maps to `Unsupported`: the refusal parks this
+                // connection without failing the host.
+                return Err(Status::unimplemented(refusal.clone()));
+            }
             let header = format!("Bearer {token}");
             match MetadataValue::try_from(header.as_str()) {
                 Ok(value) => {
@@ -889,16 +814,25 @@ pub struct TokenResponse {
 }
 
 /// Fetch the broker's `/api/v1/auth-config` and parse into [`AuthConfig`].
+/// The URL must pass `policy`; the client's redirects are its own to bound.
 pub async fn fetch_auth_config(
     client: &reqwest::Client,
     discovery_url: &str,
+    policy: PlaintextPolicy,
 ) -> Result<AuthConfig> {
     let trimmed = discovery_url.trim_end_matches('/');
     let url = format!("{trimmed}/api/v1/auth-config");
+    policy.check_str(&url, Carries::Credentials, "auth-config URL")?;
     let response = client.get(&url).send().await.map_err(|err| {
-        Error::new(
-            ErrorCode::Transient,
-            format!("broker: auth-config fetch failed for {url}: {err}"),
+        crate::bring_up::mark_certificate(
+            Error::new(
+                ErrorCode::Transient,
+                format!(
+                    "broker: auth-config fetch failed for {url}: {}",
+                    crate::plaintext::error_chain(&err)
+                ),
+            ),
+            &err,
         )
     })?;
     if !response.status().is_success() {
@@ -932,30 +866,49 @@ pub async fn fetch_auth_config(
 }
 
 /// Fetch the IDP's OIDC discovery document and parse into [`OidcConfig`].
+///
+/// The document URL must pass `policy`, and so must every endpoint the
+/// document names: a refused endpoint fails the fetch, so no grant ever starts
+/// against it.
 pub async fn fetch_oidc_config(
     client: &reqwest::Client,
     auth_config: &AuthConfig,
+    policy: PlaintextPolicy,
 ) -> Result<OidcConfig> {
     let url = auth_config
         .openid_configuration
         .trim_end_matches('/')
         .to_string();
+    policy.check_str(&url, Carries::Credentials, "OpenID configuration URL")?;
     // OIDC discovery may be served at the configured URL OR at issuer-root
     // + `.well-known/openid-configuration`; try configured first, fall back.
     let response = client.get(&url).send().await.map_err(|err| {
-        Error::new(
-            ErrorCode::Transient,
-            format!("broker: OIDC discovery fetch failed for {url}: {err}"),
+        crate::bring_up::mark_certificate(
+            Error::new(
+                ErrorCode::Transient,
+                format!(
+                    "broker: OIDC discovery fetch failed for {url}: {}",
+                    crate::plaintext::error_chain(&err)
+                ),
+            ),
+            &err,
         )
     })?;
     let response = if response.status().is_success() {
         response
     } else {
         let alt = format!("{url}/.well-known/openid-configuration");
+        policy.check_str(&alt, Carries::Credentials, "OpenID configuration URL")?;
         client.get(&alt).send().await.map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("broker: OIDC discovery fetch failed for {alt}: {err}"),
+            crate::bring_up::mark_certificate(
+                Error::new(
+                    ErrorCode::Transient,
+                    format!(
+                        "broker: OIDC discovery fetch failed for {alt}: {}",
+                        crate::plaintext::error_chain(&err)
+                    ),
+                ),
+                &err,
             )
         })?
     };
@@ -974,23 +927,95 @@ pub async fn fetch_oidc_config(
             format!("broker: OIDC discovery body read failed: {err}"),
         )
     })?;
-    serde_json::from_slice::<OidcConfig>(&body).map_err(|err| {
+    let oidc = serde_json::from_slice::<OidcConfig>(&body).map_err(|err| {
         Error::new(
             ErrorCode::InvalidArgument,
             format!("broker: OIDC discovery JSON parse failed: {err}"),
         )
+    })?;
+    oidc.check_endpoints(policy)?;
+    Ok(oidc)
+}
+
+impl OidcConfig {
+    /// Every endpoint this document names, with its role. A new endpoint field
+    /// belongs here, so [`Self::check_endpoints`] covers it.
+    fn endpoints(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("token endpoint", Some(self.token_endpoint.as_str())),
+            (
+                "authorization endpoint",
+                self.authorization_endpoint.as_deref(),
+            ),
+            (
+                "device authorization endpoint",
+                self.device_authorization_endpoint.as_deref(),
+            ),
+            ("end-session endpoint", self.end_session_endpoint.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(what, url)| url.map(|url| (what, url)))
+    }
+
+    /// The OAuth endpoints for `client`, each copied from its own field of
+    /// this document. Which one a flow starts at is the flow's choice
+    /// ([`ovstorage::OAuthFlow::validate`]), not this plugin's.
+    pub fn oauth_endpoints(&self, client: AuthClientConfig) -> Result<ovstorage::OAuthEndpoints> {
+        ovstorage::OAuthEndpoints::from_urls(
+            "broker",
+            &self.token_endpoint,
+            self.authorization_endpoint.as_deref(),
+            self.device_authorization_endpoint.as_deref(),
+            client.client_id,
+            client.scope,
+        )
+    }
+
+    /// Refuse the document if any endpoint it names fails `policy`.
+    pub fn check_endpoints(&self, policy: PlaintextPolicy) -> Result<()> {
+        for (what, url) in self.endpoints() {
+            policy.check_str(url, Carries::Credentials, what)?;
+        }
+        Ok(())
+    }
+}
+
+/// POST `form` to the IdP's token endpoint after checking it against the
+/// connection's plaintext policy. Every grant this plugin drives goes through
+/// here, so none can send a secret or refresh token where the policy refuses.
+async fn post_token_form(
+    client: &reqwest::Client,
+    state: &DiscoveryState,
+    oidc: &OidcConfig,
+    form: &[(&str, String)],
+) -> Result<reqwest::Response> {
+    let url = state.plaintext_policy().check_str(
+        &oidc.token_endpoint,
+        Carries::Credentials,
+        "token endpoint",
+    )?;
+    client.post(url).form(form).send().await.map_err(|err| {
+        crate::bring_up::mark_certificate(
+            Error::new(
+                ErrorCode::Transient,
+                format!(
+                    "broker: token endpoint POST failed: {}",
+                    crate::plaintext::error_chain(&err)
+                ),
+            ),
+            &err,
+        )
     })
 }
 
-/// Persist the interactively-minted refresh token durably (keyring), invoked in
-/// the flow thread BEFORE the terminal `Succeeded` is forwarded. `None` clears
-/// the stored token. Returns `Err` on a real durable-write failure so the caller
-/// can surface it (the durable store is stranded while the live cell already
-/// holds the token — memory stays authoritative).
-/// Durable-write hook invoked with the freshly minted `(access, refresh)`
-/// pair. The access token carries the identity claims the persisted lineage is
-/// bound to, so the sink records the account alongside the secret.
-pub type PersistRefresh = Arc<dyn Fn(&str, Option<String>, u64) -> Result<()> + Send + Sync>;
+/// Persist the interactively-minted pair before forwarding terminal success.
+/// An absent or empty refresh token clears the stored pair. The callback receives
+/// the access expiry and the identity generation established by this flow's
+/// commit, so the writer can fence persistence with a current lease.
+/// A persistence failure is reported; the in-memory tokens remain usable and
+/// the connection lifecycle retries persistence.
+pub type PersistRefresh =
+    Arc<dyn Fn(&str, Option<String>, Option<SystemTime>, u64) -> Result<()> + Send + Sync>;
 
 /// Drive an interactive OAuth login against the broker's IDP, returning an
 /// `AuthEventStream` the host surfaces to the caller. On the flow's `Succeeded`
@@ -1033,6 +1058,10 @@ pub async fn drive_interactive_login(
             "broker: interactive login requested but OIDC discovery not loaded",
         )
     })?;
+    // The flow posts the code or device grant to the token endpoint and starts
+    // at the authorization or device-authorization endpoint; every endpoint the
+    // document names must pass the policy.
+    oidc.check_endpoints(state.plaintext_policy())?;
     let client = auth_config
         .clients
         .get(state.client_name())
@@ -1046,28 +1075,7 @@ pub async fn drive_interactive_login(
                 ),
             )
         })?;
-    let authorization_endpoint = oidc.authorization_endpoint.as_ref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotConfigured,
-            "broker: IDP discovery missing authorization_endpoint",
-        )
-    })?;
-    let endpoints = ovstorage::OAuthEndpoints {
-        authorization_endpoint: url::Url::parse(authorization_endpoint).map_err(|err| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                format!("broker: malformed authorization_endpoint: {err}"),
-            )
-        })?,
-        token_endpoint: url::Url::parse(&oidc.token_endpoint).map_err(|err| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                format!("broker: malformed token_endpoint: {err}"),
-            )
-        })?,
-        client_id: client.client_id,
-        scope: client.scope,
-    };
+    let endpoints = oidc.oauth_endpoints(client)?;
     let connection_id = connection.id.clone();
     let backend_id = ovstorage_plugin::BackendId(format!("broker:{}", state.client_name()));
     let flow = match capability {
@@ -1086,7 +1094,16 @@ pub async fn drive_interactive_login(
         }
         InteractiveAuthCapability::None => unreachable!("handled above"),
     };
-    let flow = flow.with_endpoints(endpoints);
+    // The flow's code exchange and device polling post to the token
+    // endpoint; they use the connection's guarded client so a redirect cannot
+    // move that form to a host the policy refuses.
+    let flow = flow
+        .with_endpoints(endpoints)
+        .with_http_client(crate::plaintext::http_client(state.plaintext_policy())?);
+    // The flow reads the endpoint it starts at from its own field; checking
+    // here reports a document without that endpoint before the flow thread
+    // starts.
+    flow.validate()?;
     // Clone the shared token cell into the flow thread so a successful sign-in
     // installs the freshly-minted tokens into the *same* `DiscoveryState` the
     // transport's `AuthorizationInterceptor` reads. Capture the IDENTITY
@@ -1111,8 +1128,10 @@ pub async fn drive_interactive_login(
     std::thread::Builder::new()
         .name("ovs-bc-auth".into())
         .spawn(move || {
+            ovstorage_plugin::runtime_thread::mark_runtime_thread();
             use futures::StreamExt;
-            let Ok(runtime) = tokio::runtime::Runtime::new() else {
+            let Ok(runtime) = ovstorage_plugin::runtime_thread::marked_multi_thread_runtime()
+            else {
                 let _ = sender.send(Err(Error::new(
                     ErrorCode::Internal,
                     "broker: failed to create OAuth flow runtime",
@@ -1179,9 +1198,7 @@ pub async fn drive_interactive_login(
                                                             std::str::from_utf8(&r.0).ok()
                                                         })
                                                         .map(str::to_owned),
-                                                    expires_at.and_then(|at| {
-                                                        at.duration_since(SystemTime::now()).ok()
-                                                    }),
+                                                    *expires_at,
                                                 )),
                                                 _ => None,
                                             },
@@ -1206,7 +1223,7 @@ pub async fn drive_interactive_login(
                                                     ),
                                                 })
                                             }
-                                            Some((access, refresh, expires_in)) => {
+                                            Some((access, refresh, expires_at)) => {
                                                 // REPLACE (not merge): interactive
                                                 // auth establishes a new identity,
                                                 // clearing any cached
@@ -1219,7 +1236,10 @@ pub async fn drive_interactive_login(
                                                     .replace_tokens_if_identity_unchanged(
                                                         access.clone(),
                                                         refresh.clone(),
-                                                        expires_in,
+                                                        expires_at.and_then(|at| {
+                                                            at.duration_since(SystemTime::now())
+                                                                .ok()
+                                                        }),
                                                         identity_gen_at_start,
                                                     )
                                                     .await;
@@ -1250,6 +1270,7 @@ pub async fn drive_interactive_login(
                                                     (Some(generation), true) => persist(
                                                         &access,
                                                         refresh.clone(),
+                                                        expires_at,
                                                         generation,
                                                     ),
                                                     _ => Ok(()),
@@ -1385,17 +1406,7 @@ pub async fn drive_refresh_token_grant(
     {
         form.push(("scope", scope));
     }
-    let response = client
-        .post(&oidc.token_endpoint)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("broker: token endpoint POST failed: {err}"),
-            )
-        })?;
+    let response = post_token_form(client, state, &oidc, &form).await?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.bytes().await.unwrap_or_default();
@@ -1517,17 +1528,7 @@ pub async fn drive_client_credentials_grant(
     if let Some(scope) = scope {
         form.push(("scope", scope));
     }
-    let response = client
-        .post(&oidc.token_endpoint)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("broker: token endpoint POST failed: {err}"),
-            )
-        })?;
+    let response = post_token_form(client, state, &oidc, &form).await?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.bytes().await.unwrap_or_default();
@@ -1600,17 +1601,7 @@ pub async fn drive_client_credentials_grant_with_secret(
     if let Some(scope) = scope {
         form.push(("scope", scope));
     }
-    let response = client
-        .post(&oidc.token_endpoint)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("broker: token endpoint POST failed: {err}"),
-            )
-        })?;
+    let response = post_token_form(client, state, &oidc, &form).await?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.bytes().await.unwrap_or_default();
@@ -1710,8 +1701,10 @@ fn bridge_upstream_auth(
     let join = std::thread::Builder::new()
         .name("ovs-bc-upstream".into())
         .spawn(move || {
+            ovstorage_plugin::runtime_thread::mark_runtime_thread();
             use futures::StreamExt;
-            let Ok(runtime) = tokio::runtime::Runtime::new() else {
+            let Ok(runtime) = ovstorage_plugin::runtime_thread::marked_multi_thread_runtime()
+            else {
                 let _ = sender.send(Err(Error::new(
                     ErrorCode::Internal,
                     "broker: failed to create upstream-auth runtime",
@@ -1831,15 +1824,17 @@ mod tests {
                 issuer: "https://idp.invalid".into(),
                 token_endpoint: "https://idp.invalid/token".into(),
                 authorization_endpoint: Some("https://idp.invalid/authorize".into()),
-                device_authorization_endpoint: None,
+                device_authorization_endpoint: Some(
+                    "https://idp.invalid/device_authorization".into(),
+                ),
                 end_session_endpoint: None,
             })
             .await;
         state
     }
 
-    /// Every durable write a flow attempted, as `(access, refresh, generation)`.
-    type PersistLog = Arc<std::sync::Mutex<Vec<(String, Option<String>, u64)>>>;
+    /// Every durable write a flow attempted, as `(access, refresh, expiry, generation)`.
+    type PersistLog = Arc<std::sync::Mutex<Vec<(String, Option<String>, Option<SystemTime>, u64)>>>;
 
     /// A persistence sink that RECORDS rather than discards.
     ///
@@ -1852,10 +1847,10 @@ mod tests {
         let calls: PersistLog = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&calls);
         let persist: PersistRefresh = Arc::new(
-            move |access: &str, refresh: Option<String>, generation: u64| {
+            move |access: &str, refresh: Option<String>, expires_at, generation: u64| {
                 sink.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((access.to_owned(), refresh, generation));
+                    .push((access.to_owned(), refresh, expires_at, generation));
                 Ok(())
             },
         );
@@ -1870,10 +1865,11 @@ mod tests {
     #[test]
     fn recording_persist_observes_a_write() {
         let (persist, persisted) = recording_persist();
-        persist("access", Some("rt".into()), 7).unwrap();
+        let expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        persist("access", Some("rt".into()), expires_at, 7).unwrap();
         assert_eq!(
             persisted.lock().unwrap().as_slice(),
-            [("access".to_string(), Some("rt".to_string()), 7)],
+            [("access".to_string(), Some("rt".to_string()), expires_at, 7)],
         );
     }
 
@@ -1893,6 +1889,9 @@ mod tests {
             last_probed: None,
             user_metadata: ovstorage_plugin::UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -1969,6 +1968,29 @@ mod tests {
         );
         consumer.join().expect("consumer thread");
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn upstream_auth_bridge_runs_delegated_work_on_marked_threads() {
+        use futures::StreamExt as _;
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let record = Arc::clone(&observed);
+        let upstream: ovstorage_broker_protocol::UpstreamAuthStream = Box::pin(
+            futures::stream::once(async move {
+                let spawned = tokio::spawn(async { ovstorage_plugin::is_runtime_thread() })
+                    .await
+                    .unwrap();
+                *record.lock().unwrap() = Some(spawned);
+            })
+            .filter_map(|()| async { None }),
+        );
+        let events: Vec<_> = bridge_upstream_auth(upstream, dummy_connection(), None).collect();
+        assert!(
+            events.is_empty(),
+            "the probe stream yields nothing: {events:?}"
+        );
+        assert_eq!(*observed.lock().unwrap(), Some(true));
+        assert!(!ovstorage_plugin::is_runtime_thread());
     }
 
     #[test]
@@ -2087,6 +2109,10 @@ mod tests {
             Ok(AuthEvent::OpenBrowser { url, .. }) => url,
             other => panic!("first event is the browser prompt: {other:?}"),
         };
+        assert!(
+            authorize.starts_with("https://idp.invalid/authorize?"),
+            "the browser prompt opens the authorization endpoint: {authorize}"
+        );
         assert!(matches!(
             next(&mut rx).await.expect("Progress"),
             Ok(AuthEvent::Progress { .. })
@@ -2627,5 +2653,635 @@ mod tests {
             message.contains("byte body suppressed"),
             "the body length must be reported instead: {message}"
         );
+    }
+
+    /// Names every test below resolves to its local mock server, so the
+    /// plaintext policy sees a host that is not loopback while the traffic
+    /// stays on this machine: a public name, and a `.local` name standing for a
+    /// private host. A credential path refuses both without the opt-in.
+    const NON_LOOPBACK_HOSTS: [&str; 2] = ["idp.example.com", "idp.local"];
+
+    /// A client that resolves `host` to `server`, and the plaintext base URL
+    /// that reaches `server` under that name.
+    fn client_resolving(server: &wiremock::MockServer, host: &str) -> (reqwest::Client, String) {
+        let address = *server.address();
+        let client = reqwest::Client::builder()
+            .resolve(host, address)
+            .build()
+            .unwrap();
+        (client, format!("http://{host}:{}", address.port()))
+    }
+
+    fn policy(opt_in: bool) -> PlaintextPolicy {
+        if opt_in {
+            PlaintextPolicy::allowing_plaintext_credentials()
+        } else {
+            PlaintextPolicy::default()
+        }
+    }
+
+    fn assert_refused(error: &Error) {
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{error}");
+        assert!(
+            error
+                .message()
+                .contains(crate::plaintext::ALLOW_PLAINTEXT_CREDENTIALS_KEY),
+            "{error}"
+        );
+    }
+
+    async fn token_server() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/token"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                r#"{"access_token":"minted","expires_in":3600}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A state whose token endpoint is `token_base/token` under `opt_in`,
+    /// holding a refresh token and an auth-config entry for every grant.
+    async fn grant_state(token_base: &str, opt_in: bool) -> DiscoveryState {
+        let state = DiscoveryState::with_plaintext_policy("default", policy(opt_in));
+        state
+            .install_auth_config(AuthConfig {
+                openid_configuration: format!("{token_base}/.well-known/openid-configuration"),
+                clients: std::collections::BTreeMap::from([(
+                    "default".to_string(),
+                    AuthClientConfig {
+                        client_id: "client-1".into(),
+                        scope: None,
+                    },
+                )]),
+            })
+            .await;
+        state
+            .install_oidc_config(OidcConfig {
+                issuer: token_base.to_string(),
+                token_endpoint: format!("{token_base}/token"),
+                authorization_endpoint: None,
+                device_authorization_endpoint: None,
+                end_session_endpoint: None,
+            })
+            .await;
+        state
+            .install_tokens("stale".into(), Some("refresh-1".into()), None)
+            .await;
+        state
+    }
+
+    /// Run each of the three token grants against `state`.
+    ///
+    /// Each call writes its own secret file: tests run in parallel, and a file
+    /// shared between them is truncated by one writer while another reads it.
+    async fn run_grants(client: &reqwest::Client, state: &DiscoveryState) -> Vec<Result<u64>> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let secret_file = std::env::current_exe().unwrap().with_file_name(format!(
+            "broker-plaintext-policy-client-secret-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&secret_file, "client-secret").unwrap();
+        let results = vec![
+            drive_refresh_token_grant(client, state).await,
+            drive_client_credentials_grant(client, state, &secret_file).await,
+            drive_client_credentials_grant_with_secret(client, state, "client-1", "secret").await,
+        ];
+        let _ = std::fs::remove_file(&secret_file);
+        results
+    }
+
+    /// No grant posts a secret or refresh token to a plaintext token endpoint
+    /// that is not loopback — public or private — unless the connection opted
+    /// in; the refusal comes before any byte is sent.
+    #[tokio::test]
+    async fn token_grants_refuse_a_non_loopback_plaintext_endpoint_without_the_opt_in() {
+        for host in NON_LOOPBACK_HOSTS {
+            let server = token_server().await;
+            let (client, base) = client_resolving(&server, host);
+
+            let state = grant_state(&base, false).await;
+            for result in run_grants(&client, &state).await {
+                assert_refused(&result.expect_err(host));
+            }
+            assert!(
+                server.received_requests().await.unwrap().is_empty(),
+                "a refused grant reached the {host} token endpoint"
+            );
+
+            let state = grant_state(&base, true).await;
+            for result in run_grants(&client, &state).await {
+                result.unwrap_or_else(|e| panic!("{host} with the opt-in: {e}"));
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        }
+
+        // A private address literal, refused before anything is dialled.
+        let state = grant_state("http://10.0.0.5:8080", false).await;
+        for result in run_grants(&reqwest::Client::new(), &state).await {
+            assert_refused(&result.expect_err("a private address needs the opt-in"));
+        }
+    }
+
+    /// A loopback token endpoint needs no opt-in.
+    #[tokio::test]
+    async fn token_grants_reach_a_loopback_plaintext_endpoint_by_default() {
+        let server = token_server().await;
+        let state = grant_state(&server.uri(), false).await;
+        for result in run_grants(&reqwest::Client::new(), &state).await {
+            result.expect("loopback is permitted by default");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_config_fetch_follows_the_credential_policy() {
+        for host in NON_LOOPBACK_HOSTS {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/api/v1/auth-config"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                    r#"{"openid_configuration":"https://idp.example.com/oidc","clients":{}}"#,
+                    "application/json",
+                ))
+                .mount(&server)
+                .await;
+            let (client, base) = client_resolving(&server, host);
+
+            assert_refused(
+                &fetch_auth_config(&client, &base, policy(false))
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+            fetch_auth_config(&client, &base, policy(true))
+                .await
+                .unwrap_or_else(|e| panic!("{host} with the opt-in: {e}"));
+            fetch_auth_config(&client, &server.uri(), policy(false))
+                .await
+                .expect("loopback is permitted by default");
+        }
+    }
+
+    /// A redirect is judged like a configured URL: a loopback auth-config that
+    /// redirects to a plaintext host that is not loopback is refused without
+    /// the opt-in.
+    #[tokio::test]
+    async fn auth_config_redirects_follow_the_credential_policy() {
+        for host in NON_LOOPBACK_HOSTS {
+            let server = wiremock::MockServer::start().await;
+            let (_, base) = client_resolving(&server, host);
+            wiremock::Mock::given(wiremock::matchers::path("/api/v1/auth-config"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(307)
+                        .insert_header("location", format!("{base}/moved/api/v1/auth-config")),
+                )
+                .mount(&server)
+                .await;
+            let client = crate::plaintext::http_client(policy(false)).unwrap();
+            let error = fetch_auth_config(&client, &server.uri(), policy(false))
+                .await
+                .unwrap_err();
+            assert!(
+                error.message().contains("refused redirect"),
+                "{host}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_fetch_follows_the_credential_policy() {
+        for host in NON_LOOPBACK_HOSTS {
+            let server = wiremock::MockServer::start().await;
+            let (client, base) = client_resolving(&server, host);
+            wiremock::Mock::given(wiremock::matchers::path("/oidc"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                    r#"{"issuer":"https://idp.example.com","token_endpoint":"https://idp.example.com/token"}"#,
+                    "application/json",
+                ))
+                .mount(&server)
+                .await;
+            let auth_config = |root: &str| AuthConfig {
+                openid_configuration: format!("{root}/oidc"),
+                clients: Default::default(),
+            };
+
+            assert_refused(
+                &fetch_oidc_config(&client, &auth_config(&base), policy(false))
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+            fetch_oidc_config(&client, &auth_config(&base), policy(true))
+                .await
+                .unwrap_or_else(|e| panic!("{host} with the opt-in: {e}"));
+            fetch_oidc_config(&client, &auth_config(&server.uri()), policy(false))
+                .await
+                .expect("loopback is permitted by default");
+        }
+    }
+
+    /// The endpoints an OpenID document names are judged when it is fetched,
+    /// so a grant never starts against a refused one, interactive flows
+    /// included. A private host is refused like a public one.
+    #[tokio::test]
+    async fn an_oidc_document_naming_a_non_loopback_plaintext_endpoint_is_refused() {
+        for host in ["idp.example.com", "10.0.0.5", "idp.local"] {
+            for field in [
+                "token_endpoint",
+                "authorization_endpoint",
+                "device_authorization_endpoint",
+            ] {
+                let server = wiremock::MockServer::start().await;
+                let mut document = serde_json::json!({
+                    "issuer": "https://idp.example.com",
+                    "token_endpoint": "https://idp.example.com/token",
+                });
+                document[field] = serde_json::Value::String(format!("http://{host}/{field}"));
+                wiremock::Mock::given(wiremock::matchers::path("/oidc"))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&document))
+                    .mount(&server)
+                    .await;
+                let auth_config = AuthConfig {
+                    openid_configuration: format!("{}/oidc", server.uri()),
+                    clients: Default::default(),
+                };
+                let client = reqwest::Client::new();
+                assert_refused(
+                    &fetch_oidc_config(&client, &auth_config, policy(false))
+                        .await
+                        .unwrap_err(),
+                );
+                let oidc = fetch_oidc_config(&client, &auth_config, policy(true))
+                    .await
+                    .expect("the opt-in permits the document");
+                assert_refused(&oidc.check_endpoints(policy(false)).unwrap_err());
+            }
+        }
+    }
+
+    /// A bearer rides a plaintext broker channel only to loopback or with the
+    /// opt-in. The refusal is per RPC and only when a bearer would be sent, so
+    /// an anonymous connection to a private broker still works; it reaches the
+    /// caller as `Unsupported`, which parks the connection.
+    #[tokio::test]
+    async fn a_bearer_rides_a_plaintext_broker_channel_only_to_loopback_or_with_the_opt_in() {
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        let call = |state: &DiscoveryState, channel: &str| {
+            AuthorizationInterceptor::for_channel(state.clone(), &url(channel), None)
+                .call(Request::new(()))
+                .map_err(Box::new)
+        };
+        for channel in ["http://10.0.0.5:50051", "http://broker.local:50051"] {
+            let anonymous = DiscoveryState::with_plaintext_policy("default", policy(false));
+            let request = call(&anonymous, channel).expect("no bearer, nothing to refuse");
+            assert!(request.metadata().get("authorization").is_none());
+
+            let signed_in = DiscoveryState::with_plaintext_policy("default", policy(false));
+            signed_in.install_tokens("t".into(), None, None).await;
+            let status = call(&signed_in, channel).expect_err("bearer refused");
+            let error = ovstorage_broker_protocol::status_to_error(*status);
+            assert_eq!(error.code(), ErrorCode::Unsupported, "{error}");
+            assert!(
+                error
+                    .message()
+                    .contains(crate::plaintext::ALLOW_PLAINTEXT_CREDENTIALS_KEY),
+                "{error}"
+            );
+
+            let opted_in = DiscoveryState::with_plaintext_policy("default", policy(true));
+            opted_in.install_tokens("t".into(), None, None).await;
+            let request = call(&opted_in, channel).expect("the opt-in permits the bearer");
+            assert!(request.metadata().get("authorization").is_some());
+        }
+        for channel in ["http://127.0.0.1:50051", "https://broker.example.com:443"] {
+            let signed_in = DiscoveryState::with_plaintext_policy("default", policy(false));
+            signed_in.install_tokens("t".into(), None, None).await;
+            let request = call(&signed_in, channel).expect("loopback and TLS carry the bearer");
+            assert!(request.metadata().get("authorization").is_some());
+        }
+    }
+
+    /// A state for a device-flow login against `base`, whose OpenID document
+    /// names distinct `base/authorize`, `base/device_authorization` and
+    /// `base/token`, so a flow that starts at the wrong one is caught.
+    async fn device_login_state(base: &str) -> DiscoveryState {
+        let state = DiscoveryState::new("default");
+        state
+            .install_auth_config(AuthConfig {
+                openid_configuration: format!("{base}/oidc"),
+                clients: std::collections::BTreeMap::from([(
+                    "default".to_string(),
+                    AuthClientConfig {
+                        client_id: "client-1".into(),
+                        scope: None,
+                    },
+                )]),
+            })
+            .await;
+        state
+            .install_oidc_config(OidcConfig {
+                issuer: base.to_string(),
+                token_endpoint: format!("{base}/token"),
+                authorization_endpoint: Some(format!("{base}/authorize")),
+                device_authorization_endpoint: Some(format!("{base}/device_authorization")),
+                end_session_endpoint: None,
+            })
+            .await;
+        state
+    }
+
+    /// Interactive login checks the endpoints it is about to use, so a
+    /// plaintext token endpoint that is not loopback never starts a flow.
+    #[tokio::test]
+    async fn interactive_login_refuses_a_non_loopback_plaintext_token_endpoint() {
+        let state = device_login_state("http://10.0.0.5:8080").await;
+        let (persist, _) = recording_persist();
+        let Err(error) = drive_interactive_login(
+            &state,
+            dummy_connection(),
+            InteractiveAuthCapability::Headless,
+            persist,
+            None,
+        )
+        .await
+        else {
+            panic!("the flow started against a refused endpoint");
+        };
+        assert_refused(&error);
+    }
+
+    /// The interactive flow posts through the connection's guarded client: a
+    /// device-code poll that the token endpoint redirects to a plaintext host
+    /// that is not loopback fails, and the redirect target is never asked.
+    /// `0.0.0.0` is the refused target because, were the redirect followed, it
+    /// would reach this machine's mock and be recorded.
+    #[tokio::test]
+    async fn interactive_login_refuses_a_token_redirect_to_a_non_loopback_plaintext_host() {
+        let server = wiremock::MockServer::start().await;
+        let port = server.address().port();
+        mount_authorize_trap(&server).await;
+        wiremock::Mock::given(wiremock::matchers::path("/device_authorization"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "device_code": "dc",
+                    "user_code": "UC",
+                    "verification_uri": "https://idp.example.com/verify",
+                    "expires_in": 60,
+                    "interval": 1,
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(307)
+                    .insert_header("location", format!("http://0.0.0.0:{port}/moved")),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/moved"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                r#"{"access_token":"leaked","expires_in":3600}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let state = device_login_state(&server.uri()).await;
+        let (persist, persisted) = recording_persist();
+        let stream = drive_interactive_login(
+            &state,
+            dummy_connection(),
+            InteractiveAuthCapability::Headless,
+            persist,
+            None,
+        )
+        .await
+        .expect("a loopback IdP starts the flow");
+        let events = tokio::task::spawn_blocking(move || stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(
+            matches!(events.last(), Some(Ok(AuthEvent::Failed { .. }))),
+            "the flow ends failed: {events:?}"
+        );
+        let moved = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/moved")
+            .count();
+        assert_eq!(moved, 0, "the redirected poll reached its target");
+        assert!(persisted.lock().unwrap().is_empty());
+        assert!(state.access_token().await.is_none());
+    }
+
+    /// Mount `/authorize` (the document's `authorization_endpoint`) as a trap:
+    /// the IdP rejects any request there, and the server's drop fails the test
+    /// if one arrived. Only a browser is ever sent there, never a device flow.
+    async fn mount_authorize_trap(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::path("/authorize"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"error": "invalid_request"})),
+            )
+            .expect(0)
+            .named("authorization_endpoint (device flow must not use it)")
+            .mount(server)
+            .await;
+    }
+
+    /// The device-code flow posts its device-authorization request to the
+    /// document's `device_authorization_endpoint` (RFC 8628 section 3.1), not
+    /// its `authorization_endpoint`, and signs in through the token endpoint.
+    #[tokio::test]
+    async fn device_login_posts_to_the_device_authorization_endpoint() {
+        let server = wiremock::MockServer::start().await;
+        mount_authorize_trap(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/device_authorization"))
+            .and(wiremock::matchers::body_string_contains(
+                "client_id=client-1",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "device_code": "dc",
+                    "user_code": "UC",
+                    "verification_uri": "https://idp.example.com/verify",
+                    "expires_in": 60,
+                    "interval": 1,
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/token"))
+            .and(wiremock::matchers::body_string_contains("device_code=dc"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "fresh-access",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                })),
+            )
+            .mount(&server)
+            .await;
+        let state = device_login_state(&server.uri()).await;
+        let (persist, _) = recording_persist();
+        let stream = drive_interactive_login(
+            &state,
+            dummy_connection(),
+            InteractiveAuthCapability::Headless,
+            persist,
+            None,
+        )
+        .await
+        .expect("a loopback IdP starts the flow");
+        let events = tokio::task::spawn_blocking(move || stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(AuthEvent::DeviceCode { .. }))),
+            "the device-authorization response yields the user code: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(Ok(AuthEvent::Succeeded { .. }))),
+            "the flow signs in: {events:?}"
+        );
+        assert_eq!(state.access_token().await.as_deref(), Some("fresh-access"));
+    }
+
+    /// A document without the endpoint a flow starts at leaves that flow
+    /// unavailable before it starts, naming the field; neither flow falls back
+    /// to the other's endpoint.
+    #[tokio::test]
+    async fn login_without_the_flow_endpoint_is_unavailable() {
+        for (capability, field) in [
+            (
+                InteractiveAuthCapability::Headless,
+                "device_authorization_endpoint",
+            ),
+            (InteractiveAuthCapability::Browser, "authorization_endpoint"),
+        ] {
+            let state = state_with_pkce_endpoints().await;
+            let mut oidc = state.oidc_config().await.unwrap();
+            if field == "authorization_endpoint" {
+                oidc.authorization_endpoint = None;
+            } else {
+                oidc.device_authorization_endpoint = None;
+            }
+            state.install_oidc_config(oidc).await;
+            let (persist, _) = recording_persist();
+            let Err(error) =
+                drive_interactive_login(&state, dummy_connection(), capability, persist, None)
+                    .await
+            else {
+                panic!("a flow started without its {field}");
+            };
+            assert_eq!(error.code(), ErrorCode::NotConfigured);
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("no {field} is configured")),
+                "{}",
+                error.message()
+            );
+        }
+    }
+
+    fn oidc_naming(authorization: Option<&str>, device: Option<&str>) -> OidcConfig {
+        OidcConfig {
+            issuer: "https://idp.example".into(),
+            token_endpoint: "https://idp.example/token".into(),
+            authorization_endpoint: authorization.map(str::to_owned),
+            device_authorization_endpoint: device.map(str::to_owned),
+            end_session_endpoint: None,
+        }
+    }
+
+    fn client_1() -> AuthClientConfig {
+        AuthClientConfig {
+            client_id: "client-1".into(),
+            scope: None,
+        }
+    }
+
+    /// Each OpenID endpoint lands in its own `OAuthEndpoints` field, and an
+    /// endpoint the document does not name stays absent.
+    #[test]
+    fn oauth_endpoints_copies_each_endpoint_from_its_own_field() {
+        let both = oidc_naming(
+            Some("https://idp.example/authorize"),
+            Some("https://idp.example/device"),
+        )
+        .oauth_endpoints(client_1())
+        .unwrap();
+        assert_eq!(
+            both.authorization_endpoint.unwrap().as_str(),
+            "https://idp.example/authorize"
+        );
+        assert_eq!(
+            both.device_authorization_endpoint.unwrap().as_str(),
+            "https://idp.example/device"
+        );
+        assert_eq!(both.token_endpoint.as_str(), "https://idp.example/token");
+        assert_eq!(both.client_id, "client-1");
+
+        let browser_only = oidc_naming(Some("https://idp.example/authorize"), None)
+            .oauth_endpoints(client_1())
+            .unwrap();
+        assert!(browser_only.authorization_endpoint.is_some());
+        assert!(browser_only.device_authorization_endpoint.is_none());
+
+        let device_only = oidc_naming(None, Some("https://idp.example/device"))
+            .oauth_endpoints(client_1())
+            .unwrap();
+        assert!(device_only.authorization_endpoint.is_none());
+        assert!(device_only.device_authorization_endpoint.is_some());
+    }
+
+    #[test]
+    fn oauth_endpoints_names_a_malformed_endpoint() {
+        let error = oidc_naming(Some("not a url"), Some("https://idp.example/device"))
+            .oauth_endpoints(client_1())
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("broker: malformed authorization_endpoint"),
+            "{}",
+            error.message()
+        );
+    }
+
+    /// The device authorization endpoint passes the plaintext policy like the
+    /// others: a plaintext one that is not loopback never starts a flow, even
+    /// when every other endpoint is TLS.
+    #[tokio::test]
+    async fn interactive_login_refuses_a_non_loopback_plaintext_device_endpoint() {
+        let state = state_with_pkce_endpoints().await;
+        let mut oidc = state.oidc_config().await.unwrap();
+        oidc.device_authorization_endpoint = Some("http://10.0.0.5/device_authorization".into());
+        state.install_oidc_config(oidc).await;
+        let (persist, _) = recording_persist();
+        let Err(error) = drive_interactive_login(
+            &state,
+            dummy_connection(),
+            InteractiveAuthCapability::Headless,
+            persist,
+            None,
+        )
+        .await
+        else {
+            panic!("the flow started against a refused device endpoint");
+        };
+        assert_refused(&error);
     }
 }

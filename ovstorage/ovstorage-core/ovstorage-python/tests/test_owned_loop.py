@@ -16,10 +16,12 @@ import asyncio
 import pathlib
 import subprocess
 import sys
+import threading
 
 import pytest
 
 import ovstorage
+import ovstorage.ovstorage as _native
 
 pytestmark = pytest.mark.asyncio
 
@@ -55,6 +57,52 @@ async def test_build_on_owned_loop_dispatches_leaf_on_that_loop() -> None:
         assert leaf.observed_loop is not consumer_loop
     finally:
         owned.close()
+
+
+class _RuntimeThreadProbeLeaf(ovstorage.LayerBase):
+    async def read(self, _address: str, **_kwargs: object) -> bytes:
+        self.observed_runtime_thread = ovstorage.is_runtime_thread()
+        return b"probed"
+
+
+async def test_python_layer_on_owned_loop_runs_on_a_runtime_thread() -> None:
+    """Blocking the owned loop would stall every read routed to its Layers."""
+    owned = ovstorage.OwnedLoop()
+    try:
+        leaf = _RuntimeThreadProbeLeaf(
+            name="probe-leaf", layer_type="backend", roots=["memory://probe/"]
+        )
+        stack = await (
+            ovstorage.Stack(root="probe-leaf").backend(leaf).build(loop=owned.loop)
+        )
+        data, _info = await asyncio.wait_for(
+            stack.read("memory://probe/object"), _WATCHDOG_SECONDS
+        )
+        assert data == b"probed"
+        assert leaf.observed_runtime_thread is True
+        assert not ovstorage.is_runtime_thread()
+    finally:
+        owned.close()
+
+
+def test_owned_loop_thread_is_marked_only_while_its_loop_runs() -> None:
+    loop = asyncio.new_event_loop()
+    seen: list[bool] = []
+
+    def probe() -> None:
+        seen.append(ovstorage.is_runtime_thread())
+        loop.stop()
+
+    def run() -> None:
+        loop.call_soon(probe)
+        _native._run_owned_loop(loop)
+        seen.append(ovstorage.is_runtime_thread())
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(_WATCHDOG_SECONDS)
+    loop.close()
+    assert seen == [True, False]
 
 
 async def test_ops_fail_not_configured_after_owned_loop_stops() -> None:

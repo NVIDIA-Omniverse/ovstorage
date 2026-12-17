@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+if(OVS_DUMPBIN)
+    set(command "${OVS_DUMPBIN}" /dependents)
+else()
+    set(command "${OVS_READELF}" -d)
+endif()
+execute_process(COMMAND ${command} "${OVS_LIBRARY}"
+    OUTPUT_VARIABLE table COMMAND_ERROR_IS_FATAL ANY)
+
+string(REPLACE "\r\n" "\n" table "${table}")
+string(REPLACE "\n" ";" lines "${table}")
+set(dependencies "")
+foreach(line IN LISTS lines)
+    if(OVS_DUMPBIN)
+        string(STRIP "${line}" name)
+        if(name MATCHES "^Image has the following .*dependencies:$")
+            set(in_dependencies TRUE)
+        elseif(name STREQUAL "Summary")
+            set(in_dependencies FALSE)
+        elseif(in_dependencies AND NOT name STREQUAL "")
+            list(APPEND dependencies "${name}")
+        endif()
+    elseif(line MATCHES "\\(NEEDED\\)[^[]*\\[([^]]+)\\]")
+        list(APPEND dependencies "${CMAKE_MATCH_1}")
+    endif()
+endforeach()
+
+if(NOT dependencies)
+    message(FATAL_ERROR "No dependencies recognized for ${OVS_LIBRARY}:\n${table}")
+endif()
+string(TOLOWER "${dependencies}" lowercase_dependencies)
+if(lowercase_dependencies MATCHES "usd|ovstorage")
+    list(JOIN dependencies "\n  " listing)
+    message(FATAL_ERROR "Unexpected core dependency in ${OVS_LIBRARY}. Full dependency list:\n  ${listing}")
+endif()

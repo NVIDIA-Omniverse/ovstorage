@@ -18,7 +18,7 @@ use ovstorage_plugin::{
 };
 
 use crate::config::NucleusConfig;
-use crate::handshake::{HandshakeOutput, NucleusSession, refresh_session};
+use crate::handshake::{HandshakeOutput, NucleusSession, refresh_session, try_warm_continue};
 use crate::ops::NucleusOps;
 use tracing::debug;
 
@@ -31,14 +31,6 @@ use super::convert::poisoned_state;
 pub(crate) struct NucleusShared {
     pub config: NucleusConfig,
     pub credentials: Mutex<SecretBundle>,
-    /// The identity this connection's persisted refresh-token lineage belongs
-    /// to: seeded from the durable store on warm continuation, checked against
-    /// every handshake the driver stages, and written back on rotation.
-    ///
-    /// It lives on the shared cell rather than the driver because the
-    /// interactive sign-in flows run against the cell alone, and a sign-in that
-    /// did not record its principal would persist a record naming nobody.
-    pub binding: ovstorage_plugin::oauth_secret_store::BindingCell,
     /// Serializes a durable credential write against an identity-changing
     /// install. See the crate's credential lock order.
     pub publication: std::sync::Mutex<()>,
@@ -73,19 +65,29 @@ pub(crate) struct NucleusShared {
     /// [`install_refreshed_session`], invoked while the session lock is held.
     ///
     /// It must stay immediately before that compare: the test asserts the lock
-    /// is held when it runs, which is how "the compare and the identity check
-    /// share the install's lock" is checked.
+    /// is held when it runs, which is how "the generation compare shares
+    /// the install's lock" is checked.
     #[cfg(test)]
     pub observation_gate: Mutex<Option<ObservationGate>>,
     /// Test seam replacing the SOWS+ConnLib handshake in the driver's
     /// `verify`/`interactive` paths, so connection-lifecycle tests can drive
     /// the real `ConnectionSet` admission gate against a `MockTransport`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "_test_support"))]
     pub handshake_override: Mutex<Option<HandshakeOverride>>,
+    #[cfg(test)]
+    pub interactive_stream_override: Mutex<Option<InteractiveStreamOverride>>,
+    /// Test seam for the refresh-token handshake that builds a first session.
+    #[cfg(test)]
+    pub warm_continue_override: Mutex<Option<WarmContinueOverride>>,
+    #[cfg(test)]
+    warm_continue_request: Mutex<Option<WarmContinueRequest>>,
+    /// Test seam at the existing-session refresh branch, after sign-in classification.
+    #[cfg(test)]
+    pub session_refresh_override: Mutex<Option<SessionRefreshOverride>>,
 }
 
 /// The identity fence is the session lock, which an IDENTITY install holds
-/// across its binding write and its generation bump. See the crate's credential
+/// across its session write and generation bump. See the crate's credential
 /// lock order for what may run inside it.
 impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for NucleusShared {
     fn with_identity_fence(
@@ -97,7 +99,6 @@ impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for NucleusShared {
         let Ok(fence) = self.session.lock() else {
             return ovstorage_plugin::oauth_secret_store::LeaseVerdict::Superseded;
         };
-        let live = self.binding.current();
         // Read off the live session rather than from a field installs have to
         // remember to update. The session IS the credential this connection is
         // serving on, so a rotation advances the proof by construction — a
@@ -110,7 +111,6 @@ impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for NucleusShared {
             .map(ovstorage_plugin::oauth_secret_store::fingerprint);
         f(ovstorage_plugin::oauth_secret_store::EpochView {
             generation: self.identity_gen.load(Ordering::Acquire),
-            binding: live.as_ref(),
             published_credential: published.as_deref(),
         })
     }
@@ -121,7 +121,6 @@ impl NucleusShared {
         Arc::new(Self {
             config,
             credentials: Mutex::new(credentials),
-            binding: ovstorage_plugin::oauth_secret_store::BindingCell::new(),
             publication: std::sync::Mutex::new(()),
             ops: Mutex::new(None),
             lft_client: Mutex::new(None),
@@ -134,16 +133,65 @@ impl NucleusShared {
             observation_gate: Mutex::new(None),
             #[cfg(test)]
             refresh_override: Mutex::new(TEST_REFRESH_OVERRIDE.with(|slot| slot.borrow().clone())),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "_test_support"))]
             handshake_override: Mutex::new(
                 TEST_HANDSHAKE_OVERRIDE.with(|slot| slot.borrow().clone()),
             ),
+            #[cfg(test)]
+            interactive_stream_override: Mutex::new(None),
+            #[cfg(test)]
+            warm_continue_override: Mutex::new(None),
+            #[cfg(test)]
+            warm_continue_request: Mutex::new(
+                TEST_WARM_CONTINUE_REQUEST.with(|slot| slot.borrow_mut().take()),
+            ),
+            #[cfg(test)]
+            session_refresh_override: Mutex::new(None),
         })
     }
 
     /// Whether a session is currently installed (the data path is live).
     pub(crate) fn has_session(&self) -> bool {
         self.ops.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    pub(crate) async fn warm_continue(&self, refresh: String) -> Result<HandshakeOutput> {
+        #[cfg(test)]
+        {
+            let request = self.warm_continue_request.lock().unwrap().take();
+            if let Some(request) = request {
+                let (respond, reply) = tokio::sync::oneshot::channel();
+                assert!(request.send((refresh, respond)).is_ok());
+                return Ok(reply.await.expect("warm-continue server reply"));
+            }
+        }
+        #[cfg(test)]
+        if let Some(callback) = self
+            .warm_continue_override
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            return callback(&refresh);
+        }
+        try_warm_continue(&self.config, refresh).await
+    }
+
+    async fn refresh_session(
+        &self,
+        bundle: &SecretBundle,
+        prior: &NucleusSession,
+    ) -> Result<HandshakeOutput> {
+        #[cfg(test)]
+        if let Some(callback) = self
+            .session_refresh_override
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            return callback(bundle, prior);
+        }
+        refresh_session(&self.config, bundle, prior).await
     }
 }
 
@@ -155,11 +203,26 @@ pub(crate) type RefreshOverride = std::sync::Arc<
 #[cfg(test)]
 pub(crate) type ObservationGate = std::sync::Arc<dyn Fn(&NucleusShared) + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "_test_support"))]
 pub(crate) type HandshakeOverride =
     std::sync::Arc<dyn Fn() -> Result<HandshakeOutput> + Send + Sync>;
 
 #[cfg(test)]
+pub(crate) type InteractiveStreamOverride = fn(Option<CancellationToken>) -> AuthEventStream;
+
+#[cfg(test)]
+pub(crate) type WarmContinueOverride =
+    std::sync::Arc<dyn Fn(&str) -> Result<HandshakeOutput> + Send + Sync>;
+
+#[cfg(test)]
+type WarmContinueRequest =
+    tokio::sync::oneshot::Sender<(String, tokio::sync::oneshot::Sender<HandshakeOutput>)>;
+
+#[cfg(test)]
+pub(crate) type SessionRefreshOverride =
+    Arc<dyn Fn(&SecretBundle, &NucleusSession) -> Result<HandshakeOutput> + Send + Sync>;
+
+#[cfg(any(test, feature = "_test_support"))]
 thread_local! {
     /// Ambient handshake seam for tests that cannot reach the per-cell
     /// override because the cell is constructed INSIDE the code under test
@@ -169,13 +232,21 @@ thread_local! {
     /// the layer construction it drives run on one thread).
     pub(crate) static TEST_HANDSHAKE_OVERRIDE: std::cell::RefCell<Option<HandshakeOverride>> =
         const { std::cell::RefCell::new(None) };
+}
 
+#[cfg(test)]
+thread_local! {
     /// Ambient refresh seam, same pattern as [`TEST_HANDSHAKE_OVERRIDE`]:
     /// copied into each new [`NucleusShared`] so layer-level tests (which
     /// never see the cell) can drive the `with_recovery` →
     /// `NucleusDriver::refresh` → [`refresh_under_epoch`] loop without a
     /// live server.
     pub(crate) static TEST_REFRESH_OVERRIDE: std::cell::RefCell<Option<RefreshOverride>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// The next session sends its warm-continue request to the test and
+    /// awaits the server's rotated credential.
+    pub(crate) static TEST_WARM_CONTINUE_REQUEST: std::cell::RefCell<Option<WarmContinueRequest>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -194,8 +265,8 @@ pub(crate) enum InstallKind {
 
 /// Carry the current session tokens alongside the replayable credential shape.
 /// The generic connection lifecycle persists only the OAuth refresh slot; the
-/// original api-token or username/password fields remain available as a
-/// refresh fallback when a deployment does not issue refresh tokens.
+/// original access-token, api-token, or username/password fields remain
+/// available to the corresponding refresh or replacement path.
 pub(crate) fn credentials_with_session(
     base: &SecretBundle,
     session: &NucleusSession,
@@ -241,49 +312,6 @@ pub(crate) fn refresh_token(bundle: &SecretBundle) -> Result<RefreshToken<'_>> {
     })
 }
 
-impl NucleusShared {
-    /// Seed the binding from a durable record, unless an identity-changing
-    /// install landed since `expected_gen` was read.
-    ///
-    /// The compare and the write happen under the session lock — the lock an
-    /// IDENTITY install holds across its own binding write and generation bump
-    /// — so a sign-in that won while the secret store read was in flight is either
-    /// wholly visible here or not at all. Without this a warm load silently
-    /// reverted a completed sign-in to the previously stored account, and
-    /// advanced nothing, so nothing downstream could tell.
-    pub(crate) fn adopt_binding_if_identity_unchanged(
-        &self,
-        binding: ovstorage_plugin::oauth_secret_store::IdentityBinding,
-        expected_gen: u64,
-    ) -> bool {
-        let Ok(_fence) = self.session.lock() else {
-            return false;
-        };
-        if self.identity_gen.load(Ordering::Acquire) != expected_gen {
-            return false;
-        }
-        self.binding.expect(binding);
-        true
-    }
-}
-
-/// The identity record for a Nucleus principal on this connection's server.
-///
-/// Nucleus reports the authenticated principal directly, so the binding names
-/// the server and that principal rather than reading claims out of a bearer.
-/// Both fields are non-empty for any real session, which is what keeps the
-/// persisted record specific enough to refuse somebody else.
-pub(crate) fn identity_binding(
-    shared: &NucleusShared,
-    principal: &str,
-) -> ovstorage_plugin::oauth_secret_store::IdentityBinding {
-    ovstorage_plugin::oauth_secret_store::IdentityBinding {
-        issuer: shared.config.server.clone(),
-        client_id: String::new(),
-        subject: principal.to_string(),
-    }
-}
-
 /// Atomically publish a complete live session, optionally fenced on the
 /// identity generation captured by `ConnectionSet` at grant start.
 ///
@@ -299,6 +327,28 @@ pub(crate) fn install_handshake_output(
     kind: InstallKind,
     expected_gen: Option<u64>,
 ) -> bool {
+    install_session_if_current(
+        shared,
+        HandshakeOutput { ops, lft, session },
+        credentials,
+        kind,
+        expected_gen,
+        None,
+    )
+}
+
+/// A fallback interactive install checks its flow token and expected generation
+/// under the session lock, which also orders a retry's generation snapshot.
+#[must_use]
+pub(crate) fn install_session_if_current(
+    shared: &NucleusShared,
+    output: HandshakeOutput,
+    credentials: SecretBundle,
+    kind: InstallKind,
+    expected_gen: Option<u64>,
+    cancel: Option<&CancellationToken>,
+) -> bool {
+    let HandshakeOutput { ops, lft, session } = output;
     debug!(plugin = "nucleus", server = %shared.config.server, lft_configured = lft.is_some(), install_kind = ?kind, "installing nucleus handshake output");
     // Install the transport state (ops/lft), session, effective credentials,
     // and generation bump as ONE critical section under the session lock — the same lock the
@@ -317,8 +367,9 @@ pub(crate) fn install_handshake_output(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Ok(mut session_slot) = shared.session.lock() {
-        if expected_gen
-            .is_some_and(|expected| shared.identity_gen.load(Ordering::Acquire) != expected)
+        if cancel.is_some_and(CancellationToken::is_cancelled)
+            || expected_gen
+                .is_some_and(|expected| shared.identity_gen.load(Ordering::Acquire) != expected)
         {
             return false;
         }
@@ -328,7 +379,6 @@ pub(crate) fn install_handshake_output(
         if let Ok(mut slot) = shared.lft_client.lock() {
             *slot = lft;
         }
-        let principal = session.principal.clone();
         // Installing the session is what publishes the credential this
         // connection now serves on: the identity fence reads the refresh token
         // straight off the live session, so a REFRESH install advances the
@@ -338,18 +388,6 @@ pub(crate) fn install_handshake_output(
             *slot = credentials;
         }
         if kind == InstallKind::Identity {
-            // An IDENTITY install is this connection's authoritative statement
-            // of who it is: an interactive sign-in, or a handshake the driver
-            // already checked against the stored record. Either way the
-            // principal the server just authenticated defines the binding any
-            // subsequent persist writes, so the record can never name nobody.
-            //
-            // A REFRESH install leaves the record alone because it was already
-            // checked against it — [`install_refreshed_session`] verifies the
-            // grant's principal before calling here, and refuses rather than
-            // installing when it disagrees. Nothing reaches the live cell
-            // without its identity having been confirmed or established.
-            shared.binding.expect(identity_binding(shared, &principal));
             shared
                 .identity_gen
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -390,6 +428,16 @@ pub(crate) fn clear_session_state_if_identity_unchanged(
     shared: &NucleusShared,
     observed_gen: u64,
 ) -> bool {
+    clear_session_if_current(shared, observed_gen, None)
+}
+
+/// A cancelled fallback flow leaves its generation available to a retry.
+/// The connection set fences dispatch on the previous credentials when parking it.
+pub(crate) fn clear_session_if_current(
+    shared: &NucleusShared,
+    observed_gen: u64,
+    cancel: Option<&CancellationToken>,
+) -> bool {
     let _publishing = shared
         .publication
         .lock()
@@ -397,10 +445,8 @@ pub(crate) fn clear_session_state_if_identity_unchanged(
     let Ok(mut session_slot) = shared.session.lock() else {
         return false;
     };
-    if shared
-        .identity_gen
-        .load(std::sync::atomic::Ordering::Acquire)
-        != observed_gen
+    if cancel.is_some_and(CancellationToken::is_cancelled)
+        || shared.identity_gen.load(Ordering::Acquire) != observed_gen
     {
         return false;
     }
@@ -437,6 +483,8 @@ pub(crate) async fn refresh_under_epoch(
     }
     debug!(plugin = "nucleus", server = %shared.config.server, "nucleus token refresh: refreshing session");
 
+    let (bundle, new_sign_in) = merge_current_oauth(shared, current_credentials)?;
+
     #[cfg(test)]
     if let Some(callback) = shared
         .refresh_override
@@ -445,43 +493,41 @@ pub(crate) async fn refresh_under_epoch(
         .and_then(|guard| guard.clone())
     {
         let (ops, lft, new_session) = callback()?;
-        let base = merge_current_oauth(shared, current_credentials)?;
-        return install_refreshed_session(shared, &base, ops, lft, new_session, expected_gen);
+        return install_refreshed_session(shared, &bundle, ops, lft, new_session, expected_gen);
     }
 
-    let mut prior = shared
-        .session
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::AuthRequired,
-                "Nucleus refresh: no cached session (initial handshake never ran)",
-            )
-        })?;
-    let bundle = merge_current_oauth(shared, current_credentials)?;
-    if let RefreshToken::Present(refresh) = refresh_token(current_credentials)? {
-        prior.refresh_token = Some(refresh.to_string());
-    }
-    let HandshakeOutput { ops, lft, session } =
-        refresh_session(&shared.config, &bundle, &prior).await?;
+    let prior = if new_sign_in {
+        // A peer's new identity needs its own handshake. The previous
+        // session's transport and replayable credentials belong to its owner.
+        None
+    } else {
+        shared.session.lock().map_err(poisoned_state)?.clone()
+    };
+    let HandshakeOutput { ops, lft, session } = match prior {
+        Some(mut prior) => {
+            if let RefreshToken::Present(refresh) = refresh_token(current_credentials)? {
+                prior.refresh_token = Some(refresh.to_string());
+            }
+            shared.refresh_session(&bundle, &prior).await?
+        }
+        None => {
+            // A peer's sign-in can recover a failed initial handshake. The
+            // stored refresh token is sufficient to rediscover the endpoints
+            // and build the first session, or replace another sign-in's session.
+            let RefreshToken::Present(refresh) = refresh_token(current_credentials)? else {
+                return Err(Error::new(
+                    ErrorCode::AuthRequired,
+                    "Nucleus refresh requires a session or a stored refresh token",
+                ));
+            };
+            shared.warm_continue(refresh.to_owned()).await?
+        }
+    };
 
     install_refreshed_session(shared, &bundle, ops, lft, session, expected_gen)
 }
 
-/// Install a session a refresh grant returned, after confirming it
-/// authenticated as the principal this connection's lineage is bound to.
-///
-/// A refresh grant is not trusted to be same-identity just because it was
-/// driven from a same-identity token: that is a statement about the provider,
-/// not something this process observes. A grant that comes back as somebody
-/// else is refused before the session reaches the live cell, so the data path
-/// never serves under an identity the connection is not bound to, and the
-/// rotated token is never persisted beside a record it contradicts.
-///
-/// `Err(AuthRequired)` propagates to the `ConnectionSet`, which purges the
-/// lineage and re-authenticates.
+/// Install a refreshed session only while the captured identity generation is current.
 fn install_refreshed_session(
     shared: &Arc<NucleusShared>,
     base: &SecretBundle,
@@ -490,18 +536,9 @@ fn install_refreshed_session(
     session: NucleusSession,
     expected_gen: u64,
 ) -> Result<Option<SecretBundle>> {
-    // Supersession outranks the identity check: a refresh whose generation has
-    // already moved on is discarded whatever it returned, and reporting its
-    // principal as a mismatch would make the `ConnectionSet` purge the lineage
-    // of the credential winner that superseded it.
-    //
-    // The two are read under the SESSION lock, which is the lock an IDENTITY
-    // install holds while it writes the binding and bumps the generation. A
-    // pair of independent reads would not do: an install that had written its
-    // binding but not yet bumped is visible as "somebody else's principal, same
-    // generation", and this would report an identity failure against the very
-    // connection about to win.
-    let verdict = {
+    // Observe supersession under the session lock used by identity installs.
+    // The final install rechecks the generation under that same lock.
+    {
         let _fence = shared.session.lock().map_err(poisoned_state)?;
         #[cfg(test)]
         {
@@ -515,19 +552,8 @@ fn install_refreshed_session(
             }
         }
         if shared.identity_gen.load(Ordering::Acquire) != expected_gen {
-            None
-        } else {
-            Some(
-                shared
-                    .binding
-                    .observe(identity_binding(shared, &session.principal)),
-            )
+            return Ok(None);
         }
-    };
-    match verdict {
-        None => return Ok(None),
-        Some(Err(err)) => return Err(err),
-        Some(Ok(())) => {}
     }
     let effective = credentials_with_session(base, &session);
     if !install_handshake_output(
@@ -548,13 +574,30 @@ fn install_refreshed_session(
 /// Keep replayable explicit credentials from the live cell while replacing
 /// its OAuth slot with the secret store head `ConnectionSet` loaded under the
 /// cross-process lock. This prevents replaying an in-memory predecessor after
-/// a sibling process rotated the token.
-fn merge_current_oauth(shared: &NucleusShared, current: &SecretBundle) -> Result<SecretBundle> {
+/// a sibling process rotated the token. A new sign-in replaces the whole
+/// credential base so the previous account cannot remain a fallback.
+fn merge_current_oauth(
+    shared: &NucleusShared,
+    current: &SecretBundle,
+) -> Result<(SecretBundle, bool)> {
     let mut base = shared.credentials.lock().map_err(poisoned_state)?.clone();
+    let new_sign_in = ovstorage_plugin::oauth_secret_store::sign_in_generation_of(current)
+        .is_some_and(|generation| {
+            Some(generation) != ovstorage_plugin::oauth_secret_store::sign_in_generation_of(&base)
+        });
+    if new_sign_in {
+        return Ok((current.clone(), true));
+    }
     if let Some(oauth) = current.fields.get("oauth") {
         base.fields.insert("oauth".into(), oauth.clone());
+        if let Some(sign_in) = current.fields.get("oauth_sign_in_generation") {
+            base.fields
+                .insert("oauth_sign_in_generation".into(), sign_in.clone());
+        } else {
+            base.fields.remove("oauth_sign_in_generation");
+        }
     }
-    Ok(base)
+    Ok((base, false))
 }
 
 /// Spawn a worker thread that runs the URL+nonce-poll handshake and pushes
@@ -574,6 +617,10 @@ pub(crate) fn spawn_interactive_auth_stream(
     cancel: Option<CancellationToken>,
     expected_gen: u64,
 ) -> AuthEventStream {
+    #[cfg(test)]
+    if let Some(stream) = shared.interactive_stream_override.lock().unwrap().take() {
+        return stream(cancel);
+    }
     let (tx, rx) = std::sync::mpsc::channel::<Result<ovstorage_plugin::AuthEvent>>();
     // Kept outside the closure so a FAILED spawn (thread exhaustion) can
     // still surface an error event instead of panicking into the FFI
@@ -582,6 +629,7 @@ pub(crate) fn spawn_interactive_auth_stream(
     let pump = std::thread::Builder::new()
         .name("ovs-nuc-auth".into())
         .spawn(move || {
+            ovstorage_plugin::runtime_thread::mark_runtime_thread();
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -596,6 +644,7 @@ pub(crate) fn spawn_interactive_auth_stream(
                 }
             };
             runtime.block_on(async move {
+                let fallback_cancel = cancel.as_ref().filter(|_| shared.config.signed_in_fallback);
                 // The test handshake seam applies here too so lifecycle tests
                 // can drive an interactive success without a live server.
                 #[cfg(test)]
@@ -606,19 +655,18 @@ pub(crate) fn spawn_interactive_auth_stream(
                     .and_then(|guard| guard.clone())
                 {
                     match callback() {
-                        Ok(HandshakeOutput { ops, lft, session }) => {
+                        Ok(output) => {
                             install_and_emit_interactive_success(
                                 &shared,
                                 &tx,
                                 connection,
-                                ops,
-                                lft,
-                                session,
+                                output,
                                 expected_gen,
+                                fallback_cancel,
                             );
                         }
                         Err(error) => {
-                            clear_session_state_if_identity_unchanged(&shared, expected_gen);
+                            clear_session_if_current(&shared, expected_gen, fallback_cancel);
                             let _ = tx.send(Ok(ovstorage_plugin::AuthEvent::Failed { error }));
                         }
                     }
@@ -627,7 +675,7 @@ pub(crate) fn spawn_interactive_auth_stream(
                 let output = crate::handshake::establish_interactive_auth(
                     &shared.config,
                     connection,
-                    cancel,
+                    cancel.clone(),
                     tx.clone(),
                 )
                 .await;
@@ -637,18 +685,17 @@ pub(crate) fn spawn_interactive_auth_stream(
                 // find the session already live, or a completed sign-in
                 // would re-handshake an interactive-marker bundle, fail,
                 // and park an already-successful connection.
-                if let Some((HandshakeOutput { ops, lft, session }, connection)) = output {
+                if let Some((output, connection)) = output {
                     install_and_emit_interactive_success(
                         &shared,
                         &tx,
                         connection,
-                        ops,
-                        lft,
-                        session,
+                        output,
                         expected_gen,
+                        fallback_cancel,
                     );
                 } else {
-                    clear_session_state_if_identity_unchanged(&shared, expected_gen);
+                    clear_session_if_current(&shared, expected_gen, fallback_cancel);
                 }
             });
         })
@@ -666,30 +713,30 @@ fn install_and_emit_interactive_success(
     shared: &NucleusShared,
     tx: &std::sync::mpsc::Sender<Result<ovstorage_plugin::AuthEvent>>,
     connection: ovstorage_plugin::Connection,
-    ops: Arc<dyn NucleusOps>,
-    lft: Option<Arc<LftClient>>,
-    session: NucleusSession,
+    output: HandshakeOutput,
     expected_gen: u64,
+    cancel: Option<&CancellationToken>,
 ) {
     let base = shared
         .credentials
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    let effective = credentials_with_session(&base, &session);
-    let event = if install_handshake_output(
+    let effective = credentials_with_session(&base, &output.session);
+    let event = if install_session_if_current(
         shared,
-        ops,
-        lft,
-        session,
+        output,
         effective.clone(),
         InstallKind::Identity,
         Some(expected_gen),
+        cancel,
     ) {
         ovstorage_plugin::AuthEvent::Succeeded {
             connection: Box::new(connection),
             credentials: Some(effective),
         }
+    } else if cancel.is_some_and(CancellationToken::is_cancelled) {
+        ovstorage_plugin::AuthEvent::Cancelled
     } else {
         ovstorage_plugin::AuthEvent::Failed {
             error: Error::new(

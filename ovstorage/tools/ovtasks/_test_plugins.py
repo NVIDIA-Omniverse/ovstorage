@@ -17,9 +17,17 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
-from _repo import TaskError, dll_filename, eprint, repo_root, run
+from _repo import (
+    TaskError,
+    c_type_mismatch_errors,
+    dll_filename,
+    eprint,
+    repo_root,
+    run,
+)
 
 # Package names to pre-build. All live in the single flat workspace now.
 # The ABI-v2 mini Layer cdylib is staged too so the dlopen-backed mixed-layer and
@@ -50,6 +58,11 @@ PLUGINS = (
     "ovstorage-plugin-huggingface",
     "ovstorage-plugin-opendal",
     "ovstorage-plugin-nucleus",
+    # Kit's plugin set includes these two plugins alongside the libraries
+    # above. Build real cdylibs for the Kit-directory load smoke test rather
+    # than relying on placeholder bytes.
+    "ovstorage-plugin-services-client",
+    "ovstorage-plugin-broker",
 )
 
 # ABI-v2 cdylibs copied verbatim into the staging dir (lib stem = package name
@@ -65,11 +78,42 @@ STAGED_V2_STEMS = (
     "ovstorage_plugin_huggingface",
     "ovstorage_plugin_opendal",
     "ovstorage_plugin_nucleus",
+    "ovstorage_plugin_services_client",
+    "ovstorage_plugin_broker",
 )
+
+# Hosts discover every library in their fixture directory, so each gets only its required set.
+REMOTE_FIXTURE_STEMS = {
+    "broker": tuple(
+        f"ovstorage_plugin_{name}"
+        for name in ("broker", "cache", "core", "http", "test_abi", "test_layer")
+    ),
+    "rest": tuple(
+        f"ovstorage_plugin_{name}"
+        for name in ("core", "http", "test_abi", "test_layer")
+    ),
+}
 
 EXAMPLE_PLUGIN_PACKAGE = "ovstorage-example-plugin-rust"
 EXAMPLE_PLUGIN_STEM = "ovstorage_plugin_example_rust"
 STAGING_SUBDIR = "target/test-plugins"
+
+# The plugins Kit's storage stack loads: its three established access paths
+# (Nucleus direct, cloud direct, proxied through the storage service), the byte
+# cache layer and the dormant broker client. The Rust directory-load smoke test
+# loads exactly this set.
+KIT_PLUGIN_STEMS = (
+    "ovstorage_plugin_core",
+    "ovstorage_plugin_http",
+    "ovstorage_plugin_cache",
+    "ovstorage_plugin_nucleus",
+    "ovstorage_plugin_s3",
+    "ovstorage_plugin_azure",
+    "ovstorage_plugin_gcs",
+    "ovstorage_plugin_huggingface",
+    "ovstorage_plugin_services_client",
+    "ovstorage_plugin_broker",
+)
 
 # Manifest of this task's own classification of the workspace's plugin
 # cdylibs, written into the staging dir for `plugin_loading.rs` to read. The
@@ -99,20 +143,9 @@ BUILT_PLUGIN_STEMS = {
 # Workspace `libovstorage_plugin_*` cdylibs this task deliberately does NOT
 # stage, and which therefore never reach `target/debug` on the test path.
 #
-# `cargo build` uplifts a cdylib to the profile root; `cargo test` leaves it in
-# `target/debug/deps/` and uplifts nothing. These two are built by nobody here,
-# so under `make test-ci` they exist only in `deps/`, where the ABI sweep does
-# not look. They are exempt from the sweep's completeness requirement for that
-# reason -- not because they are less important.
-#
-# Also the prune keep-set: pruning must not delete a live artifact left by a
-# developer's own `cargo build --workspace`. That cuts both ways -- see
-# `_prune_stale_plugin_artifacts` -- because it means a genuinely retired crate
-# whose stem is still listed here keeps a stale `.so` alive forever.
-OTHER_WORKSPACE_PLUGIN_STEMS = {
-    "ovstorage_plugin_broker",
-    "ovstorage_plugin_services_client",
-}
+# No workspace plugin cdylibs are excluded from staging. Keep the empty set as
+# the explicit prune/manifest classification for that case.
+OTHER_WORKSPACE_PLUGIN_STEMS: set[str] = set()
 
 # A genuine C driver, cc-compiled into a standalone `.so`
 # that links nothing from the ovstorage runtime (only `#include`s the ABI-v2
@@ -122,17 +155,38 @@ C_DRIVER_SRC = "ovstorage-core/ovstorage-python/tests/csrc/handoff_c_driver.c"
 C_DRIVER_STEM = "ovsx_handoff_c_driver"
 PLUGIN_INCLUDE_DIR = "ovstorage-core/ovstorage-plugin/include"
 
-# The FULL pure-C source distribution plus a producer TU
-# (`create_exported_stack`), cc-compiled directly (no cargo) into a standalone
-# `.so`. Two legs `dlopen`/`ctypes`-load it `RTLD_LOCAL`: the C->Rust test
+# The FULL pure-C source distribution plus the portable watch-topology TU
+# and, on Unix, a handoff producer TU (`create_exported_stack`), C-compiled
+# directly (no cargo) into a shared library. Two Unix handoff legs load it
+# `RTLD_LOCAL`: the C->Rust test
 # (`ovstorage/tests/handoff_c_source.rs`) and the C->Python smoke leg
 # (test_handoff_matrix.py). Deliberately not built by the
 # `ovstorage-c-source-cc-test` crate: that crate links the pure-C archive,
 # and linking it and `ovstorage-plugin`'s rlib into one binary would collide
 # on their shared `ovstorage_plugin_*` symbol names.
+# The Windows DLL runs the Rust-hosted re-export watch topology; the Unix
+# handoff producer uses pthreads and nftw and is excluded from that DLL.
 C_SOURCE_DIR = "ovstorage-c-source"
 C_SOURCE_PRODUCER_SRC = "ovstorage-core/ovstorage/tests/csrc/handoff_c_source_producer.c"
 C_SOURCE_FIXTURE_STEM = "ovsx_c_source_handoff_fixture"
+C_SOURCE_WATCH_TOPOLOGY_SRC = (
+    "ovstorage-core/ovstorage-c-source-cc-test/tests/cc/watch_topology_c.c"
+)
+C_SOURCE_WATCH_DEFAULTS_SRC = "ovstorage-core/ovstorage/tests/csrc/watch_defaults_c.c"
+# The Rust side of the root-info conformance test: an example binary of the
+# Storage Service client plugin crate (so it can use that crate's
+# test-only gRPC and HTTP fakes) hosting a loopback deployment and a
+# Rust-built Stack. The test starts it as a child process.
+ROOT_INFO_PEER_PACKAGE = "ovstorage-plugin-services-client"
+ROOT_INFO_PEER_EXAMPLE = "root_info_conformance_peer"
+
+# The C side of the root-info conformance test
+# (ovstorage-python/tests/test_root_info_conformance.py): the C host's stacks
+# and an import of a Python-exported one. Unix only, like the handoff producer:
+# its waits use pthreads.
+C_SOURCE_ROOT_INFO_CONFORMANCE_SRC = (
+    "ovstorage-core/ovstorage-python/tests/csrc/root_info_conformance_c.c"
+)
 
 # The C++ leg of the app-level integration suite: the same FULL pure-C source
 # distribution plus `cloud_driver.cpp` (C++20, over `ovstorage.hpp`) in ONE
@@ -226,6 +280,7 @@ def _stage_c_driver(root: Path, staging: Path) -> None:
             "-std=c11",
             "-Wall",
             "-Wextra",
+            *c_type_mismatch_errors(cc),
             "-fPIC",
             "-shared",
             "-I",
@@ -245,25 +300,53 @@ def _stage_c_driver(root: Path, staging: Path) -> None:
 def _stage_c_source_fixture(root: Path, staging: Path) -> None:
     """Compile the pure-C handoff fixture into the staging dir.
 
-    Links the FULL `ovstorage-c-source/src/*.c` set plus the producer TU into
-    one shared object with a bare `cc -fPIC -shared` invocation (mirrors
-    `Makefile.example` / the `_c_source_examples.py` embedded-suite build,
-    generalized from an executable to a shared library) -- deliberately not
-    routed through cargo/`ovstorage-c-source-cc-test`, whose crate links the
-    pure-C archive together with `ovstorage-plugin`'s rlib (symbol
-    collision)."""
-    cc = os.environ.get("CC", "cc")
+    Links the FULL `ovstorage-c-source/src/*.c` set and the portable
+    watch-topology TU into a shared image. Unix includes the POSIX handoff
+    producer too. The direct C compiler invocation keeps the C runtime out
+    of the Rust test binary, avoiding duplicate `ovstorage_plugin_*` symbols.
+    """
+    cc = os.environ.get("CC", "cl" if sys.platform == "win32" else "cc")
     source_root = root / C_SOURCE_DIR
     sources = sorted((source_root / "src").glob("*.c"))
     if not sources:
         raise TaskError(f"pure-C source set is empty: {source_root / 'src'}")
     dest = staged_c_source_fixture_so(root)
+    if sys.platform == "win32":
+        # cl emits object and import-library files in its working directory.
+        # Keep those intermediates out of the checkout and staging directory.
+        with tempfile.TemporaryDirectory(prefix="ovstorage-watch-topology-") as scratch:
+            run(
+                [
+                    cc,
+                    "/nologo",
+                    "/std:c11",
+                    "/W4",
+                    "/LD",
+                    "/MD",
+                    "/DOVC_WATCH_TOPOLOGY_DLL",
+                    f"/I{source_root / 'include'}",
+                    *[str(path) for path in sources],
+                    str(root / C_SOURCE_WATCH_TOPOLOGY_SRC),
+                    str(root / C_SOURCE_WATCH_DEFAULTS_SRC),
+                    f"/Fe:{dest}",
+                    "/link",
+                    f"/IMPLIB:{Path(scratch) / 'watch_topology.lib'}",
+                ],
+                cwd=Path(scratch),
+                label="cl (pure-C watch topology fixture)",
+            )
+        if not dest.exists():
+            raise TaskError(
+                f"expected compiled pure-C watch topology fixture missing: {dest}"
+            )
+        return
     run(
         [
             cc,
             "-std=c99",
             "-Wall",
             "-Wextra",
+            *c_type_mismatch_errors(cc),
             "-fPIC",
             "-shared",
             "-D_POSIX_C_SOURCE=200809L",
@@ -273,6 +356,9 @@ def _stage_c_source_fixture(root: Path, staging: Path) -> None:
             str(source_root / "include"),
             *[str(path) for path in sources],
             str(root / C_SOURCE_PRODUCER_SRC),
+            str(root / C_SOURCE_ROOT_INFO_CONFORMANCE_SRC),
+            str(root / C_SOURCE_WATCH_TOPOLOGY_SRC),
+            str(root / C_SOURCE_WATCH_DEFAULTS_SRC),
             "-o",
             str(dest),
             "-lpthread",
@@ -283,6 +369,37 @@ def _stage_c_source_fixture(root: Path, staging: Path) -> None:
     )
     if not dest.exists():
         raise TaskError(f"expected compiled pure-C handoff fixture missing: {dest}")
+
+
+def staged_root_info_peer(root: Path | None = None) -> Path:
+    """Resolve the staged path of the root-info conformance test's Rust peer."""
+    root = root or repo_root()
+    suffix = ".exe" if sys.platform == "win32" else ""
+    return root / STAGING_SUBDIR / f"{ROOT_INFO_PEER_EXAMPLE}{suffix}"
+
+
+def _stage_root_info_peer(root: Path) -> None:
+    """Build the conformance test's Rust peer and copy it into the staging dir.
+
+    Its own cargo invocation: naming an example on the plugin build line would
+    narrow that line to the example alone."""
+    run(
+        [
+            "cargo",
+            "build",
+            "-p",
+            ROOT_INFO_PEER_PACKAGE,
+            "--example",
+            ROOT_INFO_PEER_EXAMPLE,
+        ],
+        cwd=root,
+        label="cargo build (root-info conformance peer)",
+    )
+    dest = staged_root_info_peer(root)
+    built = root / "target" / "debug" / "examples" / dest.name
+    if not built.is_file():
+        raise TaskError(f"expected built conformance peer missing: {built}")
+    shutil.copy2(built, dest)
 
 
 def _cpp_driver_required() -> str | None:
@@ -342,12 +459,33 @@ def _stage_cpp_driver(root: Path, staging: Path) -> None:
         return
 
     build_dir = root / CPP_DRIVER_BUILD_SUBDIR
+    source_dir = root / CPP_DRIVER_DIR
+    cache = build_dir / "CMakeCache.txt"
+    if cache.exists():
+        # CMake caches absolute source and build paths. A restored target/
+        # tree can belong to another checkout location; only reuse this task's
+        # build tree when both cached paths match the current checkout.
+        cached_paths = dict(
+            line.split("=", 1)
+            for line in cache.read_text(encoding="utf-8").splitlines()
+            if line.startswith(("CMAKE_HOME_DIRECTORY:", "CMAKE_CACHEFILE_DIR:"))
+            and "=" in line
+        )
+        expected_paths = {
+            "CMAKE_HOME_DIRECTORY:INTERNAL": source_dir,
+            "CMAKE_CACHEFILE_DIR:INTERNAL": build_dir,
+        }
+        if any(
+            key not in cached_paths or Path(cached_paths[key]).resolve() != path.resolve()
+            for key, path in expected_paths.items()
+        ):
+            shutil.rmtree(build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
     configure_and_build = (
         [
             "cmake",
             "-S",
-            str(root / CPP_DRIVER_DIR),
+            str(source_dir),
             "-B",
             str(build_dir),
             f"-DOVSTORAGE_DRIVER_OUTPUT_DIR={staging}",
@@ -384,10 +522,9 @@ def _stage_cpp_driver(root: Path, staging: Path) -> None:
 def _prune_stale_plugin_artifacts(root: Path) -> None:
     """Remove profile cdylibs left behind by renamed or deleted plugins.
 
-    The keep-set is every workspace `libovstorage_plugin_*` cdylib -- the ones
-    this task pre-builds plus the broker / services-client plugins built by
-    their own crates into the shared `target/debug` -- so pruning only reaches
-    genuinely retired stems, never a live sibling artifact."""
+    The keep-set is every workspace `libovstorage_plugin_*` cdylib classified
+    as built by this task or deliberately left unstaged. Pruning therefore only
+    reaches genuinely retired stems, never a live sibling artifact."""
     profile_dir = root / "target" / "debug"
     keep_filenames = {
         dll_filename(stem)
@@ -418,6 +555,7 @@ def _write_staged_manifest(staging: Path) -> None:
     manifest = {
         "staged": sorted(BUILT_PLUGIN_STEMS),
         "unstaged_by_design": sorted(OTHER_WORKSPACE_PLUGIN_STEMS),
+        "kit": sorted(KIT_PLUGIN_STEMS),
     }
     (staging / STAGED_MANIFEST_NAME).write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
@@ -455,28 +593,35 @@ def stage() -> Path:
         if not src.exists():
             raise TaskError(f"expected built plugin missing: {src}")
         shutil.copy2(src, staging / so_name)
-    # The two C fixtures below shell out to `cc` with POSIX-only sources
-    # (`pthread.h`, `RTLD_LOCAL` consumers), so skip them on Windows the same
-    # way their unix-only handoff-test consumers already do (`#[cfg(unix)]`,
-    # pytest skip fixtures). Everything the Windows-capable tests need was
-    # already built by the cargo step above; hard-failing here would abort
-    # `make build-test-plugins` (and every target depending on it) on Windows.
+    for host, stems in REMOTE_FIXTURE_STEMS.items():
+        fixture = staging / host
+        fixture.mkdir()
+        for stem in stems:
+            name = dll_filename(stem)
+            src = root / "target" / "debug" / name
+            if not src.is_file():
+                raise TaskError(f"expected built plugin missing: {src}")
+            shutil.copy2(src, fixture / name)
+    # The header-only C handoff driver uses pthreads; its consumers are
+    # Unix-only. The full runtime fixture also supplies portable topology
+    # producer/consumer entries and is staged on every platform.
     if sys.platform != "win32":
         # Compile the C driver into the staging dir (header-only, no
         # runtime linkage); the Python->C matrix leg ctypes-loads it.
         _stage_c_driver(root, staging)
-        # Compile the pure-C handoff fixture (full src set + producer
-        # TU); the C->Rust and C->Python matrix legs dlopen/ctypes-load it.
-        _stage_c_source_fixture(root, staging)
+        # The conformance test's C side is in the fixture below on Unix only,
+        # so its Rust side is built where the test can run.
+        _stage_root_info_peer(root)
+    _stage_c_source_fixture(root, staging)
     # Build the C++ integration driver (full src set + cloud_driver.cpp over
     # the C++20 wrapper); the C++ leg of ovstorage-integration-tests dlopens it
     # and hands it a Rust-exported Stack handle.
     #
     # Called on Windows too, outside the guard above, even though it cannot
     # build there. Its consumers are not `#[cfg(unix)]` -- `tests/cpp.rs` runs
-    # on every platform and just fails to find the artifact -- so unlike the
-    # two fixtures, dropping this one on the floor silently would leave a
-    # Windows developer with an unexplained missing `.so` and CI's require
+    # on every platform and just fails to find the artifact -- dropping this
+    # one silently would leave a Windows developer with an unexplained
+    # missing `.so` and CI's require
     # gates quietly satisfied. It states the platform limit itself instead.
     _stage_cpp_driver(root, staging)
     return dest

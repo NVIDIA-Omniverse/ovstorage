@@ -22,11 +22,11 @@ Current commands:
   `create_identifier.begin/end`, `resolve.begin/end`, and paired
   `open_asset.begin/end` events for every layer OpenUSD composes. Without
   the OpenUSD plugin (no-SDK CI, resolver-only SDK builds) `trace` falls
-  back to a single `runtime->materialize` and reports only the paired
+  back to a single `storage->materialize` and reports only the paired
   `open_asset.begin/end` events. Accepts `--stack-config
   <ovstorage.toml>`.
 - `put`: upload a local file to a remote URL claimed by this resolver
-  through the same runtime and storage bridge that `materialize` uses
+  through the same resolver storage and storage bridge that `materialize` uses
   in reverse. Flags: `--overwrite`, `--if-none-match`, `--stack-config
   <ovstorage.toml>`. Requires the ovstorage bridge build.
 - `benchmark`: repeatedly exercise the configured URI and report per-run wall

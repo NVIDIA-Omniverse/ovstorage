@@ -4,19 +4,42 @@
 #![doc = include_str!("../README.md")]
 
 mod config;
+pub mod forward_proxy;
+pub mod hang_guard;
+pub mod identity;
 pub mod layer;
+pub mod list_entry_fields;
+pub mod polling_listener;
+pub mod range_origin;
 pub mod recorder;
+pub mod redirect_table;
 pub mod responder;
 pub mod runner;
 pub mod scenarios;
 pub mod scripted_http;
 mod store;
 pub mod streaming;
+pub mod sweep_pin;
+pub mod tls;
 
+pub use forward_proxy::{
+    DownProxy, ProxyMode, ProxyTls, RefusingProxy, ScriptedForwardProxy, UpstreamCacheStatus,
+};
+pub use hang_guard::HANG_GUARD;
 pub use layer::{TEST_LAYER_NO_ROUTE_NEXT_ACTION, TestLayer, TestLayerFactory};
+pub use list_entry_fields::{STAT_FACT_FIELDS, list_entry_fields_findings};
+pub use polling_listener::PollingListener;
+pub use range_origin::{CapturedRange, GcsMedia, RangeFault, RangeOrigin, RangeOriginConfig};
 pub use recorder::{ObservedCall, Recorder};
-pub use responder::{CapturedRequest, Responder, Route, ScriptedResponse};
-pub use scripted_http::{CannedHttpResponse, ScriptedHttpServer, request_has_header};
+pub use redirect_table::{Carried, REDIRECT_CASES, RedirectCase, RedirectRun};
+pub use responder::{CapturedRequest, Responder, ResponseGate, Route, ScriptedResponse};
+pub use scripted_http::{
+    CannedHttpResponse, ScriptedHttpServer, request_has_header, request_header_names,
+    request_target,
+};
+pub use tls::{
+    SSL_ENV_LOCK, SslCertFileGuard, TlsTestServer, assert_certificate_error, certificate_pem_file,
+};
 
 /// Start a loopback [`Responder`] and return it with the
 /// `(config-key, config-value)` pair that points the test backend's
@@ -28,25 +51,31 @@ pub fn start_responder_with_redirect(
     let url = responder.base_url();
     Ok((responder, ("test_redirect_url", ConfigValue::String(url))))
 }
-pub use runner::{ConformanceReport, ScenarioOutcome, ScenarioReport, ScenarioRunner};
+pub use runner::{
+    ConformanceReport, ScenarioOutcome, ScenarioReport, ScenarioRunner, obliging_capability,
+};
 pub use scenarios::{
     CAPABILITY_GATE_SCENARIOS, CONFORMANCE_ADDRESS_SCHEME, ExpectedCall, FailureContract, Profile,
     Scenario, ScenarioRegistry,
 };
+pub use sweep_pin::{OutcomePin, ScenarioOutcomeMap};
 
 use std::sync::{Arc, Mutex};
 
 use ovstorage_plugin::address;
 use ovstorage_plugin::*;
 
+use crate::config::IdentityFault;
 pub use crate::config::{ADDRESS_SCHEME, BACKEND_KIND, TestConfig};
 use crate::store::{StoredObject, TestStore};
 
 const META_PREFIX: &str = "__test_meta/";
+const META_CONNECTION_CONFIG: &str = "connection_config.json";
 const META_METHOD_CALLS: &str = "method_calls.json";
 // Ordered observation log for negative assertions ("must NOT call X");
 // the counter map only knows totals.
 const META_CALLS: &str = "calls.json";
+const META_MANAGEMENT_EVENTS: &str = "management_events.json";
 const META_REDIRECT_EXPIRED: &str = "redirect_expired";
 
 /// Factory for the test backend. Per-root state survives
@@ -66,6 +95,9 @@ pub(crate) struct TestInstance {
     /// (the instance survives `remove_connection`, so a re-add must not
     /// inherit a stale bundle) and `update_credentials` swaps it.
     pub credentials: Mutex<SecretBundle>,
+    /// Management events logged by connections whose
+    /// `test_management_events_root` names this instance's root.
+    pub management_events: Mutex<Vec<String>>,
 }
 
 impl TestInstance {
@@ -75,6 +107,7 @@ impl TestInstance {
             store: Mutex::new(TestStore::new()),
             recorder: Recorder::new(),
             credentials: Mutex::new(SecretBundle::default()),
+            management_events: Mutex::new(Vec::new()),
         }
     }
 }
@@ -334,6 +367,28 @@ impl TestBackend {
                 Some(store.counters.as_json().into_bytes())
             }
             META_CALLS => Some(render_calls_json(&self.instance.recorder.snapshot())),
+            META_MANAGEMENT_EVENTS => {
+                let events = self.instance.management_events.lock().ok()?;
+                serde_json::to_vec(&*events).ok()
+            }
+            META_CONNECTION_CONFIG => {
+                let object: serde_json::Map<String, serde_json::Value> = self
+                    .cfg()
+                    .connection_config
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            ConfigValue::String(value) | ConfigValue::Toml(value) => {
+                                serde_json::Value::String(value)
+                            }
+                            ConfigValue::Int(value) => value.into(),
+                            ConfigValue::Bool(value) => value.into(),
+                        };
+                        (key, value)
+                    })
+                    .collect();
+                Some(serde_json::to_vec(&object).expect("connection config is JSON serializable"))
+            }
             META_REDIRECT_EXPIRED => {
                 let store = self.instance.store.lock().ok()?;
                 Some(if store.redirect_force_expired {
@@ -488,6 +543,12 @@ impl TestBackend {
             )
         })?;
         let mut info = obj.info(target.resolved_address.clone());
+        if self.cfg().identity_fault == Some(IdentityFault::UncheckedRedirect) {
+            info.etag_strength = EtagStrength::Weak;
+        } else if self.cfg().identity_fault == Some(IdentityFault::Unspecified) {
+            info.etag_strength = EtagStrength::Unspecified;
+            info.mtime = None;
+        }
         info.versioned_address = Some(test_version_address(&target.resolved_address, index)?);
         Ok(info)
     }
@@ -590,29 +651,55 @@ impl TestBackend {
             } else {
                 cfg.redirect_ttl_seconds
             };
-            return Ok(ReadResult::Redirect(build_read_redirect(
+            let mut redirect = build_read_redirect(
                 base,
                 &target.resolved_address,
                 &key,
                 ttl,
                 cfg.redirect_credential,
-            )));
+            );
+            if cfg.identity_fault == Some(IdentityFault::UncheckedRedirect) {
+                redirect.response_parsing.etag_header = Some("x-identity".into());
+                redirect.response_parsing.etag_strength = EtagStrength::Weak;
+            }
+            return Ok(ReadResult::Redirect(redirect));
         }
         let store = self.instance.store.lock().expect("store");
         let obj = store
             .current(&key)
             .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("test://.../{key}")))?;
         if let Some(expected) = opts.if_match.as_deref() {
+            if expected != obj.etag() && cfg.identity_fault == Some(IdentityFault::BareRefusal) {
+                return Err(Error::new(
+                    ErrorCode::PreconditionFailed,
+                    "test-plugin: bare pin refusal",
+                ));
+            }
             check_etag(expected, obj.etag())?;
+            if cfg.identity_fault == Some(IdentityFault::EmptyMatch) {
+                return Ok(ReadResult::Bytes {
+                    bytes: vec![],
+                    info: obj.info(target.resolved_address),
+                });
+            }
         }
         let bytes = match opts.range {
             Some(range) => slice_range(obj.bytes(), &range)?,
             None => obj.bytes().to_vec(),
         };
-        Ok(ReadResult::Bytes {
-            bytes,
-            info: obj.info(target.resolved_address),
-        })
+        let mut info = obj.info(target.resolved_address);
+        match cfg.identity_fault {
+            Some(IdentityFault::SplitSpelling) => info.etag = Some(format!("\"{}\"", obj.etag())),
+            Some(IdentityFault::Unspecified) => {
+                // Omit mtime as well so whole-object caching cannot fall back
+                // to the implicit size+mtime validator.
+                info.etag_strength = EtagStrength::Unspecified;
+                info.mtime = None;
+            }
+            Some(IdentityFault::ReusedStrong) => info.etag = Some("constant".into()),
+            _ => {}
+        }
+        Ok(ReadResult::Bytes { bytes, info })
     }
 
     async fn write(
@@ -865,9 +952,12 @@ impl TestBackend {
                 "test-plugin: delete target is a directory; use delete_directory()",
             ));
         }
-        let existing = store
-            .current(&key)
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("test://.../{key}")))?;
+        // A missing target is success, with or without `if_match`: the
+        // post-condition "the addressed object is absent" already holds, and
+        // a precondition on an absent object is satisfied vacuously.
+        let Some(existing) = store.current(&key) else {
+            return Ok(());
+        };
         if let Some(expected) = opts.if_match.as_deref() {
             check_etag(expected, existing.etag())?;
         }
@@ -889,12 +979,6 @@ impl TestBackend {
                 recursive: opts.recursive,
             }),
         )?;
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "test-plugin: list pagination knobs are not implemented",
-            ));
-        }
         // Derive the directory form here. The host does not rewrite a
         // directory-verb address to match the slot — `docs` and `docs/` name
         // one node, and on a flat namespace they may be two objects, so
@@ -953,9 +1037,9 @@ impl TestBackend {
             }),
         )?;
         let cfg = self.cfg();
-        // Plugin advertises watch_directory_resumable = false; per the
-        // SPI contract, a `since: Some(...)` request against a
-        // non-resumable backend yields Lapsed first.
+        // A subscription starts live: the synthesized stream carries only
+        // the configured events and gap.
+        let _ = &opts;
         Ok(synthesize_watch_stream(WatchStreamConfig {
             base_address,
             event_count: cfg.watch_event_count,
@@ -963,7 +1047,6 @@ impl TestBackend {
             kind: cfg.watch_event_kind,
             keep_alive: cfg.watch_keep_alive,
             emit_interval_ms: cfg.watch_emit_interval_ms,
-            resume_lapsed: opts.since.is_some(),
             cancel,
         }))
     }
@@ -1091,12 +1174,7 @@ impl TestBackend {
                 target: target.resolved_address.clone(),
             }),
         )?;
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "test-plugin: list_versions pagination knobs are not implemented",
-            ));
-        }
+        let ListVersionsOptions {} = opts;
         // Drop any version pin in the input address — list_versions returns
         // the object's full history regardless of which version the caller's
         // URL points at. The pin is a read selector, not a list filter.
@@ -1400,12 +1478,18 @@ fn slice_range(bytes: &[u8], range: &ByteRange) -> Result<Vec<u8>> {
     Ok(bytes[start..end].to_vec())
 }
 
+/// Refuse a caller identity precondition that names another state than the
+/// stored object's: `PreconditionFailed` carrying the etag the store holds,
+/// on every verb that evaluates one.
 fn check_etag(expected: &str, actual: &str) -> Result<()> {
     if expected != actual {
         return Err(Error::new(
             ErrorCode::PreconditionFailed,
             "test-plugin: if_match etag mismatch",
-        ));
+        )
+        .with_context(ErrorContext::Identity {
+            new_etag: Some(actual.to_string()),
+        }));
     }
     Ok(())
 }
@@ -1496,7 +1580,6 @@ struct WatchStreamConfig {
     kind: config::WatchEventKind,
     keep_alive: bool,
     emit_interval_ms: u64,
-    resume_lapsed: bool,
     cancel: Option<CancellationToken>,
 }
 
@@ -1508,7 +1591,6 @@ fn synthesize_watch_stream(config: WatchStreamConfig) -> BackendChangeStream {
         kind,
         keep_alive,
         emit_interval_ms,
-        resume_lapsed,
         cancel,
     } = config;
     let now = std::time::SystemTime::now();
@@ -1529,26 +1611,13 @@ fn synthesize_watch_stream(config: WatchStreamConfig) -> BackendChangeStream {
                 size: None,
                 mtime: None,
                 at: now + std::time::Duration::from_millis(i as u64 * 10),
-                cursor: WatchDirectoryCursor(vec![i as u8]),
             })
         })
         .collect();
-    if resume_lapsed {
-        events.insert(
-            0,
-            Ok(BackendChangeEvent::Lapsed {
-                since: None,
-                cursor: WatchDirectoryCursor(Vec::new()),
-            }),
-        );
-    }
     if lapsed_at >= 0 && (lapsed_at as usize) <= events.len() {
         events.insert(
             lapsed_at as usize,
-            Ok(BackendChangeEvent::Lapsed {
-                since: Some(now),
-                cursor: WatchDirectoryCursor(vec![0xFF]),
-            }),
+            Ok(BackendChangeEvent::Lapsed { since: Some(now) }),
         );
     }
     if keep_alive {
@@ -1978,6 +2047,62 @@ mod tests {
             backend_id: BackendId("test".into()),
             resolved_address: address::parse(&format!("test://demo/{key}")).unwrap(),
         }
+    }
+
+    #[test]
+    fn descriptor_declares_persistence_id() {
+        let descriptor = TestFactory::new().descriptor();
+        let field = descriptor
+            .config_schema
+            .iter()
+            .find(|field| field.key == "persistence_id")
+            .expect("test kind declares persistence_id");
+        assert_eq!(field.kind, ConfigFieldKind::Text);
+        assert!(!field.required);
+        assert!(field.advanced);
+        assert_eq!(field.group.as_deref(), Some("auth"));
+    }
+
+    #[tokio::test]
+    async fn reads_connection_config_without_product_identity_or_credentials() {
+        use ovstorage_plugin::product_identity::{PRODUCT_NAME_KEY, PRODUCT_VERSION_KEY};
+
+        let backend = fixture(&[
+            ("persistence_id", ConfigValue::String("alice-work".into())),
+            ("integer", ConfigValue::Int(-42)),
+            ("boolean", ConfigValue::Bool(true)),
+            ("toml", ConfigValue::Toml("items = [1, 2]".into())),
+            ("escaped", ConfigValue::String("quote\"\n".into())),
+            (PRODUCT_NAME_KEY, ConfigValue::String("test-app".into())),
+            (PRODUCT_VERSION_KEY, ConfigValue::String("1.0".into())),
+        ]);
+        backend.instance.credentials.lock().unwrap().fields.insert(
+            "token".into(),
+            SecretValue::Bytes(SecretBytes(b"secret-token".to_vec())),
+        );
+        let read = backend
+            .read(
+                target("__test_meta/connection_config.json"),
+                ReadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let ReadResult::Bytes { bytes, .. } = read else {
+            panic!("expected Bytes");
+        };
+        let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "test_root": "test://demo/",
+                "persistence_id": "alice-work",
+                "integer": -42,
+                "boolean": true,
+                "toml": "items = [1, 2]",
+                "escaped": "quote\"\n",
+            }),
+        );
     }
 
     #[tokio::test]
@@ -3547,6 +3672,9 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::default(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -3683,44 +3811,6 @@ mod tests {
         let store = backend.instance.store.lock().unwrap();
         assert!(store.current("a").is_some());
         assert!(store.current("b").is_none());
-    }
-
-    #[tokio::test]
-    async fn list_with_max_results_returns_unsupported() {
-        let backend = fixture(&[]);
-        let err = backend
-            .list(
-                target(""),
-                ListOptions {
-                    max_results: Some(1),
-                    ..ListOptions::default()
-                },
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::Unsupported);
-    }
-
-    #[tokio::test]
-    async fn list_versions_with_page_token_returns_unsupported() {
-        let backend = fixture(&[]);
-        backend
-            .write(target("v"), b"x".to_vec(), WriteOptions::default(), None)
-            .await
-            .unwrap();
-        let err = backend
-            .list_versions(
-                target("v"),
-                ListVersionsOptions {
-                    page_token: Some("cursor".into()),
-                    ..ListVersionsOptions::default()
-                },
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::Unsupported);
     }
 
     #[tokio::test]

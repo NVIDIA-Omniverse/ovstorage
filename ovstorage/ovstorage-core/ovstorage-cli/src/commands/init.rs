@@ -17,9 +17,12 @@ pub(crate) fn default_stack_config() -> StackConfig {
     let mut layers = HashMap::new();
     layers.insert("file".to_string(), LayerTable::default());
     StackConfig {
+        product_name: None,
+        product_version: None,
         root: Some("file".to_string()),
         layers,
         connections: Vec::new(),
+        ..Default::default()
     }
 }
 

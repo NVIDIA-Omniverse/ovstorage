@@ -85,18 +85,12 @@ impl AtomicCancelState {
     }
 
     /// Flip canceled false → true and fire all registered callbacks.
-    /// Idempotent; only the winning thread fires.
+    /// Concurrent callers return after the registered callbacks have run.
     fn cancel(&self) {
-        if self
-            .canceled
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        // Hold the lock through firing so unregister can't race a
-        // callback that's about to fire. Callbacks MUST NOT re-enter.
+        // A stream drop racing its bridge must wait for the wakeup before
+        // disposing of the producer. Callbacks MUST NOT re-enter.
         let mut list = self.callbacks.lock();
+        self.canceled.store(true, Ordering::Release);
         let drained: Vec<CallbackEntry> = std::mem::take(&mut list.entries);
         for entry in drained {
             (entry.cb)(entry.user_data);
@@ -193,11 +187,10 @@ extern "C" fn ffi_drop(state: *const AtomicCancelState) {
     }
     // SAFETY: see ffi_is_canceled.
     let s = unsafe { &*state };
-    let prev = s.refs.fetch_sub(1, Ordering::Release);
+    // The final decrement acquires the preceding handles' release sequence
+    // before freeing the state. TSan observes this read-modify-write handoff.
+    let prev = s.refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
-        // Acquire fence pairs with the Release in every clone's
-        // fetch_add so prior writes are visible before free.
-        std::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: refcount reached 0; exclusive ownership.
         unsafe {
             drop(Box::from_raw(state as *mut AtomicCancelState));
@@ -257,6 +250,20 @@ unsafe impl Send for CancelTokenHandle {}
 unsafe impl Sync for CancelTokenHandle {}
 
 impl CancelTokenHandle {
+    /// A host-private token with no [`CancellationToken`] behind it.
+    ///
+    /// The only path that fires it is [`Self::cancel_producer`], so it needs
+    /// no bridge task and no runtime on the calling thread. A pull stream the
+    /// host opens on a caller's behalf uses this when the caller supplied no
+    /// token: dropping the host's bridge fires it, which is what wakes a
+    /// plugin `next_fn` parked waiting for its next page.
+    pub fn private() -> Self {
+        CancelTokenHandle {
+            ffi: cancel_token_ffi_with_state(AtomicCancelState::new_boxed()),
+            bridge: None,
+        }
+    }
+
     /// Borrow a `*const CancelTokenFFI` valid for `&self`'s lifetime.
     pub fn as_ffi_ptr(&self) -> *const CancelTokenFFI {
         &self.ffi as *const _

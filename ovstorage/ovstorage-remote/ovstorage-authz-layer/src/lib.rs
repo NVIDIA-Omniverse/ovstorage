@@ -38,24 +38,23 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use ovstorage::wrappers::ext;
 use ovstorage::{
-    AccessDecision, AuthEventStream, AuthenticateRequest, BackendItemInfo, CancellationToken,
-    ChangeEvent, ChangeStream, CheckAccessRequest, ConfigValue, Connection, ConnectionKey,
-    ConnectionSnapshot, ConnectionUpdateStream, ContinueWriteRequest, CopyRequest,
-    CreateDirectoryRequest, DeleteDirectoryRequest, DeleteRequest, Error, ErrorCode, Extensions,
-    Layer, LayerConfig, LayerConnectionRequest, LayerHandle, LayerKindDescriptor, LayerType,
-    ListPage, ListRequest, ListStream, ListVersionsRequest, LoadedLayerFactory, LocalDelegate,
-    ObjectInfo, ReadRequest, ReadResult, RenameRequest, Request, Result, RootInfo, RootInfoChange,
-    RootInfoSnapshot, RootInfoUpdateStream, Stack, StatRequest, UpdateConnectionAttributesRequest,
-    UpdateConnectionCredentialsRequest, UpdateMetadataRequest, Url, VersionPage,
-    WatchDirectoryRequest, WrapperFactory, WriteRedirectBatch, WriteRequest, WriteResult,
-    WriteStep, canonicalize,
+    AccessDecision, AccessToken, AddressVisibility, AuthEventStream, AuthenticateRequest,
+    BackendItemInfo, CancellationToken, ChangeEvent, ChangeStream, CheckAccessRequest, ConfigField,
+    ConfigFieldKind, ConfigValue, Connection, ConnectionKey, ConnectionSnapshot,
+    ConnectionUpdateStream, ContinueWriteRequest, CopyRequest, CreateDirectoryRequest,
+    DeleteDirectoryRequest, DeleteRequest, EnumSource, Error, ErrorCode, Extensions, Layer,
+    LayerConfig, LayerConnectionRequest, LayerHandle, LayerKindDescriptor, LayerType, ListRequest,
+    ListStream, ListVersionsRequest, LoadedLayerFactory, LocalDelegate, ObjectInfo, ReadRequest,
+    ReadResult, RenameRequest, Request, Result, RootInfo, RootInfoChange, RootInfoSnapshot,
+    RootInfoUpdateStream, Stack, StatRequest, UpdateConnectionAttributesRequest,
+    UpdateConnectionCredentialsRequest, UpdateMetadataRequest, Url, WatchDirectoryRequest,
+    WrapperFactory, WriteRedirectBatch, WriteRequest, WriteResult, WriteStep, try_canonicalize,
 };
 use ovstorage_authz_context::{
     ANONYMOUS_PRINCIPAL_ID, AuthCredential, ForwardedHeaders, Transport,
 };
 use ovstorage_authz_policy::{
-    Operation, Policy, apply_authz_access_decision, filter_list_batch, is_root_visible,
-    operation_name,
+    Operation, Policy, apply_authz_access_decision, operation_name, root_visibility_for,
 };
 
 mod authn;
@@ -242,9 +241,9 @@ impl ListenerAuth {
     /// # Errors
     ///
     /// Propagates the selected auth Layer's authorization or bridge error.
-    pub fn authorize_list_backend_kinds(&self, cx: &Extensions) -> Result<()> {
+    pub async fn authorize_list_backend_kinds(&self, cx: &Extensions) -> Result<()> {
         match &self.inner {
-            ListenerAuthInner::Builtin(layer) => layer.authorize_list_backend_kinds(cx),
+            ListenerAuthInner::Builtin(layer) => layer.authorize_list_backend_kinds(cx).await,
             ListenerAuthInner::Plugin { layer, .. } => layer.list_kinds(cx).map(drop),
         }
     }
@@ -254,9 +253,9 @@ impl ListenerAuth {
     /// Hosts inspect [`ListenerAuth::write_admission`] before calling this
     /// method. Plugin auth returns [`ErrorCode::Unsupported`] so an accidental
     /// eager-body path fails closed instead of bypassing the in-Stack gate.
-    pub fn authorize_write_preflight(&self, cx: &Extensions, address: &Url) -> Result<()> {
+    pub async fn authorize_write_preflight(&self, cx: &Extensions, address: &Url) -> Result<()> {
         match &self.inner {
-            ListenerAuthInner::Builtin(layer) => layer.authorize_write_preflight(cx, address),
+            ListenerAuthInner::Builtin(layer) => layer.authorize_write_preflight(cx, address).await,
             ListenerAuthInner::Plugin { kind, .. } => Err(Error::new(
                 ErrorCode::Unsupported,
                 format!(
@@ -471,9 +470,8 @@ impl_plugin_credential_boundary!(
     (update_metadata, UpdateMetadataRequest, BackendItemInfo),
     (check_access, CheckAccessRequest, AccessDecision),
     (materialize, ReadRequest, LocalDelegate),
-    (list, ListRequest, ListPage),
     (list_stream, ListRequest, ListStream),
-    (list_versions, ListVersionsRequest, VersionPage),
+    (list_versions, ListVersionsRequest, ListStream),
     (get_latest_version, ReadRequest, ObjectInfo),
     (watch_directory, WatchDirectoryRequest, ChangeStream),
     (create_directory, CreateDirectoryRequest, BackendItemInfo),
@@ -675,7 +673,9 @@ impl ResolvedPrincipal {
 
 /// Authn front-end for the built-in combined auth layer. TCP uses the configured
 /// signed-JWT, trusted-proxy, mTLS, or anonymous method; `Uds`/`NamedPipe` route
-/// through the peer/dev front-end ([`resolve_peer`]).
+/// through the peer/dev front-end ([`resolve_peer`]). A listener's non-empty
+/// `trusted_peers` list additionally restricts which TCP peers may connect,
+/// whichever method is configured.
 enum TcpAuthnMode {
     Anonymous,
     JwtVerify(JwtConfig),
@@ -694,11 +694,25 @@ enum TcpAuthnMode {
 struct BuiltinAuthn {
     tcp: TcpAuthnMode,
     peer: PeerConfig,
+    /// The listener's `trusted_peers` access list. Empty means unrestricted;
+    /// non-empty admits only TCP peers inside one of the listed networks, in
+    /// every [`TcpAuthnMode`].
+    peer_allowlist: Vec<CidrConstraint>,
 }
 
 impl BuiltinAuthn {
     fn new(tcp: TcpAuthnMode, peer: PeerConfig) -> Self {
-        Self { tcp, peer }
+        Self {
+            tcp,
+            peer,
+            peer_allowlist: Vec::new(),
+        }
+    }
+
+    /// Restrict TCP callers to `peers` (empty keeps the listener unrestricted).
+    fn with_peer_allowlist(mut self, peers: Vec<CidrConstraint>) -> Self {
+        self.peer_allowlist = peers;
+        self
     }
 
     /// Resolve a principal from the optional decoded credential. `Uds`/
@@ -709,10 +723,21 @@ impl BuiltinAuthn {
     /// absent or blank bearer is `AuthRequired` (fail-closed — an unauthenticated
     /// caller on a JWT listener is rejected, never silently anonymous). A `Tcp`
     /// credential on a listener with NO JWT config resolves to anonymous.
-    fn resolve(&self, credential: Option<&AuthCredential>) -> Result<ResolvedPrincipal> {
+    ///
+    /// A listener with a non-empty `trusted_peers` list refuses every `Tcp`
+    /// caller outside it with `AuthRequired` before any mode inspects the
+    /// credential, so the list restricts who may connect under `Anonymous`,
+    /// `JwtVerify` and `Mtls` exactly as it does under the trusted modes. A
+    /// `Tcp` credential whose peer address cannot be parsed fails closed.
+    async fn resolve(&self, credential: Option<&AuthCredential>) -> Result<ResolvedPrincipal> {
         let Some(credential) = credential else {
             return Ok(ResolvedPrincipal::anonymous());
         };
+        if let Transport::Tcp { peer_addr, .. } = &credential.transport
+            && !self.peer_allowlist.is_empty()
+        {
+            enforce_trusted_peer(peer_addr, &self.peer_allowlist)?;
+        }
         match &credential.transport {
             Transport::Uds { .. } | Transport::NamedPipe { .. } => {
                 resolve_peer(&credential.transport, &self.peer)
@@ -723,7 +748,7 @@ impl BuiltinAuthn {
             } => match &self.tcp {
                 TcpAuthnMode::Anonymous => Ok(ResolvedPrincipal::anonymous()),
                 TcpAuthnMode::JwtVerify(cfg) => {
-                    required_bearer(credential).and_then(|bearer| resolve_jwt(bearer, cfg))
+                    resolve_jwt(required_bearer(credential)?, cfg).await
                 }
                 TcpAuthnMode::TrustedUnsignedJwt {
                     trusted_peers,
@@ -885,11 +910,17 @@ impl CidrConstraint {
     }
 }
 
+/// Admit `peer_addr` only when it falls inside one of `trusted_peers`.
+///
+/// Fails closed: a peer address that does not parse is refused, and so is every
+/// peer when `trusted_peers` is empty. Callers that treat an empty list as
+/// "unrestricted" (the listener access list) must test for it first.
 fn enforce_trusted_peer(peer_addr: &str, trusted_peers: &[CidrConstraint]) -> Result<()> {
     let peer = peer_addr.parse::<SocketAddr>().map_err(|_| {
         Error::new(
             ErrorCode::AuthRequired,
-            "trusted proxy authentication requires a captured TCP peer address",
+            "this listener restricts its TCP peers with trusted_peers and the connection's \
+             peer address was not captured",
         )
     })?;
     if trusted_peers.iter().any(|cidr| cidr.contains(peer.ip())) {
@@ -897,7 +928,7 @@ fn enforce_trusted_peer(peer_addr: &str, trusted_peers: &[CidrConstraint]) -> Re
     } else {
         Err(Error::new(
             ErrorCode::AuthRequired,
-            format!("peer {peer} is not in the trusted proxy CIDR allowlist"),
+            format!("peer {peer} is not in this listener's trusted_peers allowlist"),
         ))
     }
 }
@@ -909,6 +940,117 @@ fn bearer_is_blank(bearer: &[u8]) -> bool {
     bearer.iter().all(u8::is_ascii_whitespace)
 }
 
+/// Every layer key the built-in auth factory reads: the operator's
+/// [`AUTH_CONFIG_KEYS`] and the two [`HOST_INJECTED_CONFIG_KEYS`].
+///
+/// A `Stack` builder refuses a wrapper layer key its kind does not declare, so
+/// a host that registers [`BuiltinAuthLayerFactory`] with a builder needs all
+/// of them here. Declaring the host-injected keys does not open them to an
+/// operator: [`layer_config_from_table`] still refuses them in a listener's
+/// `auth.config`, and they are marked advanced.
+fn builtin_auth_config_fields() -> Vec<ConfigField> {
+    let field = |key: &str, display_name: &str, kind: ConfigFieldKind, help: &str| ConfigField {
+        key: key.to_string(),
+        display_name: display_name.to_string(),
+        kind,
+        required: false,
+        default: None,
+        help: Some(help.to_string()),
+        example: None,
+        group: None,
+        advanced: false,
+    };
+    let host_injected = |key: &str, display_name: &str, help: &str| ConfigField {
+        advanced: true,
+        ..field(key, display_name, ConfigFieldKind::Text, help)
+    };
+    vec![
+        // No array or table kind exists, so the two TOML-valued keys are
+        // `Text` and their help gives the shape.
+        field(
+            POLICY_CONFIG_KEY,
+            "Policy",
+            ConfigFieldKind::Text,
+            "Policy rule set as a TOML document (default: an empty policy, which denies \
+             every request)",
+        ),
+        field(
+            AUTHN_MODE_CONFIG_KEY,
+            "Authn mode",
+            ConfigFieldKind::Enum {
+                source: EnumSource::Static(
+                    [
+                        AuthnMode::JwtVerify,
+                        AuthnMode::TrustedUnsignedJwt,
+                        AuthnMode::TrustedForwardedHeaders,
+                        AuthnMode::Mtls,
+                    ]
+                    .iter()
+                    .map(|mode| mode.as_str().to_string())
+                    .collect(),
+                ),
+            },
+            "How a TCP caller is authenticated. When omitted: `jwt_verify` if all three \
+             `jwt_*` keys are set, anonymous if none is set, and a build failure if only \
+             some are",
+        ),
+        field(
+            JWT_ISSUER_CONFIG_KEY,
+            "JWT issuer",
+            ConfigFieldKind::Text,
+            "Expected `iss` claim; required with `jwt_verify`, optional with \
+             `trusted_unsigned_jwt`",
+        ),
+        field(
+            JWT_AUDIENCE_CONFIG_KEY,
+            "JWT audience",
+            ConfigFieldKind::Text,
+            "Expected `aud` claim; required with `jwt_verify`, optional with \
+             `trusted_unsigned_jwt`",
+        ),
+        field(
+            JWT_JWKS_URL_CONFIG_KEY,
+            "JWKS URL",
+            ConfigFieldKind::Url,
+            "Where the signing keys are fetched from; required with `jwt_verify` and \
+             refused in every other mode",
+        ),
+        field(
+            FORWARDED_IDENTITY_HEADER_CONFIG_KEY,
+            "Forwarded identity header",
+            ConfigFieldKind::Text,
+            "Header carrying the caller's identity under `trusted_forwarded_headers` \
+             (default `x-forwarded-user`)",
+        ),
+        field(
+            FORWARDED_CLAIM_HEADERS_CONFIG_KEY,
+            "Forwarded claim headers",
+            ConfigFieldKind::Text,
+            "Claim name to header name, as a TOML table of strings, under \
+             `trusted_forwarded_headers` (default none)",
+        ),
+        field(
+            PEER_DEV_CURRENT_USER_CONFIG_KEY,
+            "Peer dev current user",
+            ConfigFieldKind::Bool,
+            "Resolve a Unix-socket or named-pipe caller to the host's current OS user \
+             instead of its peer credentials (default false)",
+        ),
+        host_injected(
+            TRUSTED_PEERS_CONFIG_KEY,
+            "Trusted peers (host-injected)",
+            "Host-injected: the listener's `trusted_peers` networks as comma-joined CIDRs; \
+             refused in a listener's `auth.config`",
+        ),
+        host_injected(
+            LISTENER_ID_CONFIG_KEY,
+            "Listener id (host-injected)",
+            "Host-injected: the listener's `bind` string, used to name it in diagnostics; \
+             refused in a listener's `auth.config`",
+        ),
+    ]
+}
+
 fn builtin_auth_descriptor() -> LayerKindDescriptor {
     LayerKindDescriptor {
         display_name: BUILTIN_AUTH_KIND.to_string(),
@@ -917,7 +1059,7 @@ fn builtin_auth_descriptor() -> LayerKindDescriptor {
         description: Some(
             "Built-in combined auth layer (authn front-end + policy authz)".to_string(),
         ),
-        config_schema: Vec::new(),
+        config_schema: builtin_auth_config_fields(),
         credential_schema: Vec::new(),
         credential_methods: Vec::new(),
         icon: None,
@@ -947,6 +1089,9 @@ pub const JWT_JWKS_URL_CONFIG_KEY: &str = "jwt_jwks_url";
 pub const AUTHN_MODE_CONFIG_KEY: &str = "authn_mode";
 pub const FORWARDED_IDENTITY_HEADER_CONFIG_KEY: &str = "forwarded_identity_header";
 pub const FORWARDED_CLAIM_HEADERS_CONFIG_KEY: &str = "forwarded_claim_headers";
+/// Host-injected `trusted_peers` access list: comma-joined CIDRs, written by
+/// [`configure_trusted_peers`] only when the listener lists at least one. Absent
+/// means the listener is unrestricted.
 const TRUSTED_PEERS_CONFIG_KEY: &str = "__host_trusted_peers";
 /// Host-injected identity of the listener this auth layer serves (the operator's
 /// `bind` string), used to name the listener in layer diagnostics. A host that
@@ -1025,6 +1170,47 @@ pub struct ForwardedHeaderConfig {
     pub claim_headers: HashMap<String, String>,
 }
 
+/// Hand the listener's `trusted_peers` access list to the built-in auth layer.
+///
+/// A non-empty list is enforced against every TCP caller in every authn mode:
+/// only peers inside one of the listed networks resolve a principal. An empty
+/// list removes any previously injected list, leaving the listener unrestricted. The trusted authn
+/// modes additionally require the list, because it names the proxy whose
+/// forwarded identity they honour.
+///
+/// This function sees only the layer config, not whether the listener claims a
+/// trusted proxy, so it does not refuse a trusted authn mode on a listener that
+/// makes no such claim. A host that must refuse it does so before calling here,
+/// as the broker does.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] — a CIDR in `trusted_peers` is malformed.
+pub fn configure_trusted_peers(config: &mut LayerConfig, trusted_peers: &[String]) -> Result<()> {
+    validate_trusted_peers(trusted_peers)?;
+    if trusted_peers.is_empty() {
+        // Clear any list an earlier call injected into a reused config: an
+        // empty list means no restriction, and the trusted modes must then
+        // refuse to build rather than keep honouring stale proxy networks.
+        config.remove(TRUSTED_PEERS_CONFIG_KEY);
+        return Ok(());
+    }
+    config.insert(
+        TRUSTED_PEERS_CONFIG_KEY.to_string(),
+        ConfigValue::String(trusted_peers.join(",")),
+    );
+    Ok(())
+}
+
+/// Hand a listener's `trusted_peers` to the built-in auth layer only when the
+/// listener claims a trusted proxy.
+///
+/// With `trusted_proxy` false this injects nothing and returns `Ok(())`
+/// whatever `trusted_peers` holds: the list is neither validated nor enforced.
+/// With `trusted_proxy` true it is [`configure_trusted_peers`]. A host that
+/// restricts a listener making no proxy claim to a list of networks calls
+/// [`configure_trusted_peers`] directly.
+///
 /// # Errors
 ///
 /// - [`ErrorCode::InvalidArgument`] — a CIDR in `trusted_peers` is malformed
@@ -1037,12 +1223,7 @@ pub fn configure_trusted_proxy(
     if !trusted_proxy {
         return Ok(());
     }
-    validate_trusted_peers(trusted_peers)?;
-    config.insert(
-        TRUSTED_PEERS_CONFIG_KEY.to_string(),
-        ConfigValue::String(trusted_peers.join(",")),
-    );
-    Ok(())
+    configure_trusted_peers(config, trusted_peers)
 }
 
 /// Record which listener this auth layer serves, so layer-level diagnostics can
@@ -1078,12 +1259,15 @@ pub fn validate_trusted_peers(trusted_peers: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Return whether a captured TCP peer belongs to the configured trusted-proxy
+/// Return whether a captured TCP peer belongs to the listener's `trusted_peers`
 /// CIDR allowlist.
 ///
-/// Hosts use this before copying forwarded identity metadata into an
-/// [`AuthCredential`]. A missing or malformed captured socket address is not a
-/// trusted peer; malformed operator CIDRs remain a startup error.
+/// Hosts use this to refuse a connection outside the list, and before copying
+/// forwarded identity metadata into an [`AuthCredential`]. A missing or
+/// malformed captured socket address is not a trusted peer, and neither is any
+/// peer against an empty list: a host that reads an empty `trusted_peers` as
+/// "unrestricted" must test for it before asking. Malformed operator CIDRs
+/// remain a startup error.
 pub fn is_trusted_peer(peer_addr: &str, trusted_peers: &[String]) -> Result<bool> {
     let Ok(peer) = peer_addr.parse::<SocketAddr>() else {
         return Ok(false);
@@ -1607,20 +1791,32 @@ fn toml_string_map(config: &LayerConfig, key: &str) -> Result<HashMap<String, St
     })
 }
 
-fn trusted_peers_from_config(config: &LayerConfig) -> Result<Vec<CidrConstraint>> {
+/// The host-injected `trusted_peers` access list. Absent or empty yields an
+/// empty list: the listener is unrestricted.
+fn peer_allowlist_from_config(config: &LayerConfig) -> Result<Vec<CidrConstraint>> {
     match config.get(TRUSTED_PEERS_CONFIG_KEY) {
-        Some(ConfigValue::String(peers)) if !peers.is_empty() => {
-            peers.split(',').map(CidrConstraint::parse).collect()
-        }
-        Some(ConfigValue::String(_)) | None => Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "trusted proxy authn requires trusted_proxy = true and non-empty trusted_peers",
-        )),
+        None => Ok(Vec::new()),
+        Some(ConfigValue::String(peers)) if peers.is_empty() => Ok(Vec::new()),
+        Some(ConfigValue::String(peers)) => peers.split(',').map(CidrConstraint::parse).collect(),
         Some(_) => Err(Error::new(
             ErrorCode::InvalidArgument,
             "host-injected trusted peer config has the wrong type",
         )),
     }
+}
+
+/// The `trusted_peers` list a trusted authn mode requires: the proxy peers
+/// whose forwarded identity the mode honours. Unlike
+/// [`peer_allowlist_from_config`], an empty list is a configuration error.
+fn trusted_peers_from_config(config: &LayerConfig) -> Result<Vec<CidrConstraint>> {
+    let peers = peer_allowlist_from_config(config)?;
+    if peers.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "trusted proxy authn requires trusted_proxy = true and non-empty trusted_peers",
+        ));
+    }
+    Ok(peers)
 }
 
 /// Parse the OIDC JWT parameters from layer config. Absent (all three keys
@@ -1774,7 +1970,7 @@ async fn authn_from_config(config: &LayerConfig) -> Result<BuiltinAuthn> {
         }
     };
     let peer = peer_config_from_config(config)?;
-    Ok(BuiltinAuthn::new(tcp, peer))
+    Ok(BuiltinAuthn::new(tcp, peer).with_peer_allowlist(peer_allowlist_from_config(config)?))
 }
 
 /// [`WrapperFactory`] for the built-in combined auth layer. Reads the policy
@@ -1840,8 +2036,9 @@ impl WrapperFactory for BuiltinAuthLayerFactory {
 /// [`ext::AUTH_CREDENTIAL`], resolves a principal, evaluates the fresh
 /// [`Policy`] for `(principal, operation, address)`, and on allow stamps
 /// [`ext::PRINCIPAL_ID`] (+ display name) DOWN to `inner` before delegating; a
-/// deny returns `PermissionDenied` and never reaches `inner`. The policy is held
-/// in an [`ArcSwap`] so a host reload hook can swap it atomically without
+/// deny returns `PermissionDenied` before data dispatch. Root discovery
+/// can precede the final deny check to select its comparison rule. The policy
+/// is held in an [`ArcSwap`] so a host reload hook can swap it atomically without
 /// rebuilding the layer.
 ///
 /// Data verbs, the two per-principal introspection slots
@@ -1859,25 +2056,162 @@ pub struct BuiltinAuthLayer {
 }
 
 /// Rewrite an address the layer is about to **delegate** into the canonical
-/// spelling the policy matcher works in, and return it for the check.
+/// spelling the policy matcher works in, refusing inputs where canonicalization
+/// would contradict RFC 3986, and return it for the check.
 ///
 /// The gate and the backend have to judge the same bytes. Canonicalizing a
-/// local copy authorizes one node and delegates another: with
-/// `allow * on s3://b/` plus `deny * on s3://b/private/`, a
-/// `read s3://b/private%2F..%2Fpublic` arriving below the `Stack` boundary
-/// evaluates as `s3://b/public` and is allowed by the broad rule, while the S3
-/// backend derives its key from the address it was handed and reads the literal
-/// flat key `private/../public` — which the deny covers. The allow is load
-/// bearing in that example: a deny-only policy denies everything by default,
-/// and it is the pair that produces the split.
+/// local copy authorizes one node and delegates another; rewriting the
+/// request's own field with [`try_canonicalize`] ensures the auth layer and
+/// `Stack` entry enforce the same RFC 3986 agreement check and delegate the
+/// exact canonical spelling that was authorized.
 ///
-/// Rewriting the request's own field closes it at the source.
-///
-/// `canonicalize` is idempotent, so an address a `Stack` already canonicalized
-/// above passes through unchanged.
-fn canonicalize_delegated(address: &mut Url) -> &mut Url {
-    *address = canonicalize(address.clone());
-    address
+/// `try_canonicalize` is idempotent on accepted inputs, so an address a `Stack`
+/// already canonicalized above passes through unchanged.
+fn canonicalize_delegated(address: &mut Url) -> Result<&mut Url> {
+    *address = try_canonicalize(address.clone())?;
+    Ok(address)
+}
+
+/// Router and services-client routing misses append auth hints to the standard
+/// NoRoute prefix. Reveal those hints only under the same snapshot that
+/// authorizes listing connections; preserve other backend diagnostics.
+fn scope_no_route(error: Error, policy: &Policy, principal_id: &str) -> Error {
+    if error.code() == ErrorCode::NoRoute
+        && error.message().starts_with("no route matches address;")
+        && !policy.is_allowed(principal_id, Operation::ListConnections, None)
+    {
+        Error::new(ErrorCode::NoRoute, "no route matches address")
+    } else {
+        error
+    }
+}
+
+/// Select the deny matcher from the owning root without changing allow scopes.
+/// Exact decisions avoid introspection unless the operation also filters later
+/// results. A root lookup failure cannot fall back to a potentially weaker deny.
+async fn policy_for_address(
+    inner: &LayerHandle,
+    policy: Arc<Policy>,
+    principal_id: &str,
+    operation: Operation,
+    address: &Url,
+    cx: &Extensions,
+    cancel: Option<CancellationToken>,
+) -> Result<Arc<Policy>> {
+    // Windows already widens file denies through its host matcher. Root
+    // discovery cannot strengthen that rule and would add a new dependency.
+    if (cfg!(windows) && address.scheme() == "file")
+        || !policy.has_denies_for_scheme(address.scheme())
+    {
+        return Ok(policy);
+    }
+    let folded = policy.with_case_insensitive_denies_for_scheme(address.scheme());
+    if operation != Operation::CheckAccess
+        && policy.is_allowed(principal_id, operation, Some(address))
+            == folded.is_allowed(principal_id, operation, Some(address))
+    {
+        return Ok(policy);
+    }
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::new(ErrorCode::Cancelled, "operation cancelled"));
+    }
+    let root = inner
+        .root_info_for(address, cx, cancel.clone())
+        .await
+        .map_err(|error| scope_no_route(error, &policy, principal_id))?;
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::new(ErrorCode::Cancelled, "operation cancelled"));
+    }
+    Ok(
+        if root.case_insensitive || ovstorage::has_unknown_case_rule(&root) {
+            Arc::new(folded)
+        } else {
+            policy
+        },
+    )
+}
+
+/// Bridge per-event root discovery to the synchronous watch iterator. Its
+/// consumer can be a plain thread or a current-thread runtime, so discovery
+/// must progress independently of the runtime that opened the watch. Only one
+/// event is in flight; the iterator retains the backend's pull/backpressure
+/// behavior and the opening request's policy snapshot.
+fn watch_read_allowed(
+    inner: LayerHandle,
+    policy: Arc<Policy>,
+    principal_id: String,
+    address: Url,
+    cx: Extensions,
+    cancel: Option<CancellationToken>,
+) -> Result<bool> {
+    static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let runtime = RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("ovs-authz-watch")
+                .on_thread_start(ovstorage::runtime_thread::mark_runtime_thread)
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("watch authorization runtime: {error}"),
+            )
+        })?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let allowed = policy_for_address(
+            &inner,
+            policy,
+            &principal_id,
+            Operation::Read,
+            &address,
+            &cx,
+            cancel,
+        )
+        .await
+        .map(|policy| policy.is_allowed(&principal_id, Operation::Read, Some(&address)));
+        let _ = sender.send(allowed);
+    });
+    let receive = || {
+        receiver.recv().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "watch authorization task ended without a result",
+            )
+        })?
+    };
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        tokio::task::block_in_place(receive)
+    } else {
+        receive()
+    }
+}
+
+fn root_visibility_with_case_rule(
+    policy: &Policy,
+    principal_id: &str,
+    root: &RootInfo,
+    address: &Url,
+) -> Option<AddressVisibility> {
+    if (root.case_insensitive || ovstorage::has_unknown_case_rule(root))
+        && policy.has_denies_for_scheme(address.scheme())
+    {
+        root_visibility_for(
+            &policy.with_case_insensitive_denies_for_scheme(address.scheme()),
+            principal_id,
+            address,
+        )
+    } else {
+        root_visibility_for(policy, principal_id, address)
+    }
 }
 
 impl BuiltinAuthLayer {
@@ -1900,23 +2234,34 @@ impl BuiltinAuthLayer {
     /// resolve a principal. An absent credential resolves to anonymous; a
     /// malformed one is `AuthRequired` (the caller presented material that could
     /// not be parsed).
-    fn resolve_principal(&self, cx: &Extensions) -> Result<ResolvedPrincipal> {
-        let credential = match cx.get(ext::AUTH_CREDENTIAL) {
-            Some(bytes) => Some(AuthCredential::decode(bytes).map_err(|error| {
-                Error::new(
+    ///
+    /// The outcome is also recorded in the host's request-local
+    /// [`request_principal`] slot, when one is in scope, so the host's access
+    /// log can attribute the request to the verified principal.
+    async fn resolve_principal(&self, cx: &Extensions) -> Result<ResolvedPrincipal> {
+        let resolved = match cx.get(ext::AUTH_CREDENTIAL) {
+            Some(bytes) => match AuthCredential::decode(bytes) {
+                Ok(credential) => self.authn.resolve(Some(&credential)).await,
+                Err(error) => Err(Error::new(
                     ErrorCode::AuthRequired,
                     format!("malformed auth credential: {error}"),
-                )
-            })?),
-            None => None,
+                )),
+            },
+            None => self.authn.resolve(None).await,
         };
-        self.authn.resolve(credential.as_ref())
+        request_principal::record(
+            resolved
+                .as_ref()
+                .ok()
+                .map(|principal| principal.id.as_str()),
+        );
+        resolved
     }
 
     /// Evaluate `policy` for `(principal, operation, address)`; map a deny to
     /// `PermissionDenied`. The caller passes the single per-request policy
-    /// snapshot (loaded once in [`BuiltinAuthLayer::authorize`]) so every check
-    /// belonging to one request evaluates against the same policy — a reload
+    /// snapshot (loaded once in [`BuiltinAuthLayer::authorize_for_root`]) so every
+    /// check belonging to one request evaluates against the same policy — a reload
     /// landing mid-request cannot authorize an op that neither the pre- nor
     /// post-reload policy allows. The principal is resolved by the authn
     /// front-end rather than read from `cx`.
@@ -1959,9 +2304,10 @@ impl BuiltinAuthLayer {
     }
 
     /// Resolve the principal, emitting an `error` auth decision if authn fails.
-    fn resolve_principal_metered(&self, cx: &Extensions) -> Result<ResolvedPrincipal> {
-        self.resolve_principal(cx).inspect_err(|_| {
+    async fn resolve_principal_metered(&self, cx: &Extensions) -> Result<ResolvedPrincipal> {
+        self.resolve_principal(cx).await.inspect_err(|error| {
             metrics::counter!(AUTH_DECISIONS, "outcome" => "error").increment(1);
+            log_authn_failure(cx, error);
         })
     }
 
@@ -1988,28 +2334,68 @@ impl BuiltinAuthLayer {
         }
     }
 
-    /// The single decision gate: resolve the principal, load ONE policy snapshot
-    /// for the whole request, then authorize `(operation, address)`. Returns the
-    /// resolved principal (for downstream stamping on allow) and the snapshot, so
-    /// a verb that runs a post-filter (`list`, `check_access`,
-    /// `list_address_roots`, `watch_directory`) filters against the SAME policy it
-    /// authorized with — one request, one policy.
-    /// The address is taken by `&mut` and rewritten to its canonical spelling
-    /// before the check, so the request that is delegated afterwards carries
-    /// the address the policy actually judged. Taking `&Url` here is what let
-    /// the gate and the backend disagree, and the `&mut` makes the split
-    /// unwritable at every verb routed through this function.
-    fn authorize(
+    /// Authorize synchronous discovery using one policy snapshot. Addressed
+    /// data requests use `authorize_for_root` so the selected root can
+    /// strengthen denies before dispatch.
+    async fn authorize(
         &self,
         cx: &Extensions,
         operation: Operation,
         address: Option<&mut Url>,
     ) -> Result<(ResolvedPrincipal, Arc<Policy>)> {
-        let principal = self.resolve_principal_metered(cx)?;
+        let principal = self.resolve_principal_metered(cx).await?;
         let policy = self.policy.load_full();
-        let address = address.map(canonicalize_delegated);
+        let address = address.map(canonicalize_delegated).transpose()?;
         self.check_metered(&policy, &principal.id, operation, address.map(|url| &*url))?;
         Ok((principal, policy))
+    }
+
+    /// Resolve the root's comparison rule only after the ordinary policy grants
+    /// the request. Root discovery receives the authenticated principal, never
+    /// the listener credential. The selected matcher can only strengthen denies.
+    async fn authorize_for_root(
+        &self,
+        cx: &Extensions,
+        operation: Operation,
+        address: Option<&mut Url>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<(ResolvedPrincipal, Arc<Policy>)> {
+        let principal = self.resolve_principal_metered(cx).await?;
+        let policy = self.policy.load_full();
+        let address = address.map(canonicalize_delegated).transpose()?;
+        if let Err(error) = self.check(&policy, &principal.id, operation, address.as_deref()) {
+            metrics::counter!(AUTH_DECISIONS, "outcome" => "deny").increment(1);
+            return Err(error);
+        }
+        let mut stamped = cx.clone();
+        self.stamp(&mut stamped, &principal);
+        let selected = match address.as_deref() {
+            Some(address) => policy_for_address(
+                &self.inner,
+                policy.clone(),
+                &principal.id,
+                operation,
+                address,
+                &stamped,
+                cancel,
+            )
+            .await
+            .inspect_err(|_| {
+                metrics::counter!(AUTH_DECISIONS, "outcome" => "error").increment(1);
+            })?,
+            None => policy.clone(),
+        };
+        self.check_metered(&selected, &principal.id, operation, address.as_deref())?;
+        // Listing entries and watch events may belong to a nested root with a
+        // different rule. Resolve each address against the same base rules.
+        Ok((
+            principal,
+            if matches!(operation, Operation::List | Operation::WatchDirectory) {
+                policy
+            } else {
+                selected
+            },
+        ))
     }
 
     /// Stamp the resolved principal DOWN to inner layers: [`ext::PRINCIPAL_ID`]
@@ -2036,10 +2422,20 @@ impl BuiltinAuthLayer {
     /// resource when present; ordinary connection authentication is evaluated
     /// without an address. Keeping the operation mapping and principal stamp in
     /// this one helper prevents the two slots from drifting apart.
-    fn authorize_and_stamp_credential_slot(&self, cx: &mut Extensions) -> Result<()> {
+    async fn authorize_and_stamp_credential_slot(
+        &self,
+        cx: &mut Extensions,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
         let mut address = ext::upstream_auth_address(cx)?;
-        let (principal, _) =
-            self.authorize(cx, Operation::UpdateConnectionCredentials, address.as_mut())?;
+        let (principal, _) = self
+            .authorize_for_root(
+                cx,
+                Operation::UpdateConnectionCredentials,
+                address.as_mut(),
+                cancel,
+            )
+            .await?;
         self.stamp(cx, &principal);
         Ok(())
     }
@@ -2077,17 +2473,24 @@ impl BuiltinAuthLayer {
     /// - [`ErrorCode::AuthRequired`] — the caller presented a malformed
     ///   credential or a bearer token is required but absent.
     /// - [`ErrorCode::PermissionDenied`] — the policy denies the operation.
-    pub fn authorize_list_backend_kinds(&self, cx: &Extensions) -> Result<()> {
-        let (_principal, _policy) = self.authorize(cx, Operation::ListBackendKinds, None)?;
+    pub async fn authorize_list_backend_kinds(&self, cx: &Extensions) -> Result<()> {
+        let (_principal, _policy) = self
+            .authorize(cx, Operation::ListBackendKinds, None)
+            .await?;
         Ok(())
     }
 
     /// Pre-flight a `Write` authorization on `address` for the caller resolved
     /// from `cx`, so a host can reject an unauthorized write BEFORE draining or
-    /// buffering the request body (reject-before-drain). This does NOT emit a
-    /// decision metric or stamp the principal: the authoritative, metered `Write`
-    /// decision is the in-stack gate the subsequent dispatch runs — this pre-flight
-    /// only avoids buffering a body that will be rejected anyway. On deny returns
+    /// buffering the request body (reject-before-drain). This does NOT emit an
+    /// allow/deny decision metric or stamp the principal: the authoritative,
+    /// metered `Write` decision is the in-stack gate the subsequent dispatch
+    /// runs — this pre-flight only avoids buffering a body that will be
+    /// rejected anyway. An authentication failure is the exception: it ends the
+    /// request here, before the in-stack gate, so the pre-flight emits the
+    /// `error` decision and the `authentication failed` warning itself. Root discovery
+    /// belongs to the async in-stack gate, which can additionally deny a case
+    /// variant accepted by this synchronous pre-flight. On deny returns
     /// `PermissionDenied`.
     ///
     /// # Errors
@@ -2095,10 +2498,11 @@ impl BuiltinAuthLayer {
     /// - [`ErrorCode::AuthRequired`] — the caller presented a malformed
     ///   credential or a bearer token is required but absent.
     /// - [`ErrorCode::PermissionDenied`] — the policy denies the operation.
-    pub fn authorize_write_preflight(&self, cx: &Extensions, address: &Url) -> Result<()> {
-        let principal = self.resolve_principal(cx)?;
+    pub async fn authorize_write_preflight(&self, cx: &Extensions, address: &Url) -> Result<()> {
+        let principal = self.resolve_principal_metered(cx).await?;
         let policy = self.policy.load_full();
-        self.check(&policy, &principal.id, Operation::Write, Some(address))
+        let address = try_canonicalize(address.clone())?;
+        self.check(&policy, &principal.id, Operation::Write, Some(&address))
     }
 }
 
@@ -2118,9 +2522,11 @@ impl Layer for BuiltinAuthLayer {
         Some(&self.inner)
     }
 
-    /// Per-URL root introspection, gated with the SAME visibility predicate
-    /// [`list_address_roots`](Self::list_address_roots) applies per root
-    /// ([`is_root_visible`] — `Read` OR `List` on the URL). Without this override
+    /// Per-URL root introspection, gated by the policy visibility predicate
+    /// at the requested address (`Read` or `List` there, or a data grant at or
+    /// below it). The visibility at the resolved root selects the returned
+    /// root's label, but does not gate whether an allowed requested address
+    /// may probe that root. Without this override
     /// the trait default auto-delegates to `inner`, letting a caller probe
     /// hidden-route existence (e.g. REST `get_capabilities`). On deny it returns
     /// the SAME [`ErrorCode::NoRoute`] a non-existent route yields, so a probe
@@ -2142,24 +2548,44 @@ impl Layer for BuiltinAuthLayer {
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<RootInfo> {
-        let principal = self.resolve_principal_metered(cx)?;
+        let principal = self.resolve_principal_metered(cx).await?;
         let policy = self.policy.load_full();
         // The visibility predicate and the delegated lookup take the same
         // spelling; see [`canonicalize_delegated`]. `url` arrives by shared
         // reference from the trait, so the canonical form is a local that is
         // then delegated in place of the caller's.
         let mut url = url.clone();
-        let url = canonicalize_delegated(&mut url);
-        if !is_root_visible(&policy, &principal.id, url) {
+        let url = canonicalize_delegated(&mut url)?;
+        if root_visibility_for(&policy, &principal.id, url).is_none() {
             metrics::counter!(AUTH_DECISIONS, "outcome" => "deny").increment(1);
             // Match the router's own not-found error verbatim so a hidden root is
             // indistinguishable from an absent one.
             return Err(Error::new(ErrorCode::NoRoute, "no route matches address"));
         }
-        metrics::counter!(AUTH_DECISIONS, "outcome" => "allow").increment(1);
         let mut cx = cx.clone();
         self.stamp(&mut cx, &principal);
-        self.inner.root_info_for(url, &cx, cancel).await
+        let root = self
+            .inner
+            .root_info_for(url, &cx, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))?;
+        let requested_visibility =
+            root_visibility_with_case_rule(&policy, &principal.id, &root, url);
+        if requested_visibility.is_none() {
+            metrics::counter!(AUTH_DECISIONS, "outcome" => "deny").increment(1);
+            return Err(Error::new(ErrorCode::NoRoute, "no route matches address"));
+        };
+        let root_visibility =
+            root_visibility_with_case_rule(&policy, &principal.id, &root, &root.root);
+        let mut root = root;
+        if root_visibility != Some(AddressVisibility::Visible)
+            && root.visibility == AddressVisibility::Visible
+        {
+            root.visibility = AddressVisibility::Hidden;
+            root.visible = false;
+        }
+        metrics::counter!(AUTH_DECISIONS, "outcome" => "allow").increment(1);
+        Ok(root)
     }
 
     /// # Errors
@@ -2176,13 +2602,26 @@ impl Layer for BuiltinAuthLayer {
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
-        let (principal, policy) = self.authorize(cx, Operation::ListAddressRoots, None)?;
+        let (principal, policy) = self
+            .authorize(cx, Operation::ListAddressRoots, None)
+            .await?;
         let mut cx = cx.clone();
         self.stamp(&mut cx, &principal);
         let (mut snapshot, updates) = self.inner.list_address_roots(&cx, cancel).await?;
-        snapshot
-            .roots
-            .retain(|root| is_root_visible(&policy, &principal.id, &root.root));
+        snapshot.roots.retain_mut(|root| {
+            let Some(visibility) =
+                root_visibility_with_case_rule(&policy, &principal.id, root, &root.root)
+            else {
+                return false;
+            };
+            if visibility == AddressVisibility::Hidden
+                && root.visibility == AddressVisibility::Visible
+            {
+                root.visibility = AddressVisibility::Hidden;
+                root.visible = false;
+            }
+            true
+        });
         // The initial snapshot is filtered above; the live update stream must be
         // filtered with the SAME principal id + per-request policy snapshot, or a
         // later `Added`/`Updated`/`Snapshot` change would leak a hidden root to
@@ -2206,7 +2645,7 @@ impl Layer for BuiltinAuthLayer {
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
-        let (principal, _) = self.authorize(cx, Operation::ListConnections, None)?;
+        let (principal, _) = self.authorize(cx, Operation::ListConnections, None).await?;
         let mut cx = cx.clone();
         self.stamp(&mut cx, &principal);
         self.inner.list_connections(&cx, cancel).await
@@ -2230,10 +2669,29 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<UpdateConnectionCredentialsRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<Connection> {
-        self.authorize_and_stamp_credential_slot(&mut request.extensions)?;
+        self.authorize_and_stamp_credential_slot(&mut request.extensions, cancel.clone())
+            .await?;
         self.inner
             .update_connection_credentials(request, cancel)
             .await
+    }
+
+    /// Refuse token reads. A connection's access token is for the process
+    /// that owns the stack, which reads it below this layer; no policy
+    /// operation grants it to a caller this layer authorizes.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::PermissionDenied`] — always.
+    async fn current_access_token(
+        &self,
+        _key: Request<ConnectionKey>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "access tokens are not readable through the authorization layer",
+        ))
     }
 
     /// Gate interactive authentication as
@@ -2255,7 +2713,8 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<AuthenticateRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<AuthEventStream> {
-        self.authorize_and_stamp_credential_slot(&mut request.extensions)?;
+        self.authorize_and_stamp_credential_slot(&mut request.extensions, cancel.clone())
+            .await?;
         self.inner.authenticate_connection(request, cancel).await
     }
 
@@ -2275,13 +2734,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<StatRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Stat,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Stat,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.stat(request, cancel).await
+        self.inner
+            .stat(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2296,13 +2761,29 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ReadResult> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Read,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Read,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.read(request, cancel).await
+        let result = self
+            .inner
+            .read(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))?;
+        Ok(match result {
+            ReadResult::Stream { stream, info } => ReadResult::Stream {
+                stream: Box::pin(stream.map(move |chunk| {
+                    chunk.map_err(|error| scope_no_route(error, &policy, &principal.id))
+                })),
+                info,
+            },
+            other => other,
+        })
     }
 
     /// `materialize` is the direct-disk read verb (`ReadRequest` → an on-disk
@@ -2326,13 +2807,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<LocalDelegate> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Read,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Read,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.materialize(request, cancel).await
+        self.inner
+            .materialize(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2347,13 +2834,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<WriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Write,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Write,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.write(request, cancel).await
+        self.inner
+            .write(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2369,13 +2862,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<WriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Write,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Write,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.write_stream(request, cancel).await
+        self.inner
+            .write_stream(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2391,13 +2890,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<WriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteRedirectBatch> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Write,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Write,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.write_redirect(request, cancel).await
+        self.inner
+            .write_redirect(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2413,13 +2918,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<ContinueWriteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteStep> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Write,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Write,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.continue_write(request, cancel).await
+        self.inner
+            .continue_write(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2434,13 +2945,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<DeleteRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::Delete,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::Delete,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.delete(request, cancel).await
+        self.inner
+            .delete(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2465,24 +2982,47 @@ impl Layer for BuiltinAuthLayer {
         // `authorize`, because this verb runs `check_metered` directly. See
         // [`canonicalize_delegated`] for why the delegated request must carry
         // the addresses that were judged.
-        let principal = self.resolve_principal_metered(&request.extensions)?;
+        let principal = self.resolve_principal_metered(&request.extensions).await?;
         let policy = self.policy.load_full();
-        canonicalize_delegated(&mut request.input.source);
-        canonicalize_delegated(&mut request.input.destination);
+        canonicalize_delegated(&mut request.input.source)?;
+        canonicalize_delegated(&mut request.input.destination)?;
+        self.stamp(&mut request.extensions, &principal);
+        let source_policy = policy_for_address(
+            &self.inner,
+            policy.clone(),
+            &principal.id,
+            Operation::Read,
+            &request.input.source,
+            &request.extensions,
+            cancel.clone(),
+        )
+        .await?;
         self.check_metered(
-            &policy,
+            &source_policy,
             &principal.id,
             Operation::Read,
             Some(&request.input.source),
         )?;
+        let destination_policy = policy_for_address(
+            &self.inner,
+            policy,
+            &principal.id,
+            Operation::Write,
+            &request.input.destination,
+            &request.extensions,
+            cancel.clone(),
+        )
+        .await?;
         self.check_metered(
-            &policy,
+            &destination_policy,
             &principal.id,
             Operation::Write,
             Some(&request.input.destination),
         )?;
-        self.stamp(&mut request.extensions, &principal);
-        self.inner.copy(request, cancel).await
+        self.inner
+            .copy(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &destination_policy, &principal.id))
     }
 
     /// # Errors
@@ -2508,30 +3048,63 @@ impl Layer for BuiltinAuthLayer {
         // `authorize`, because this verb runs `check_metered` directly. See
         // [`canonicalize_delegated`] for why the delegated request must carry
         // the addresses that were judged.
-        let principal = self.resolve_principal_metered(&request.extensions)?;
+        let principal = self.resolve_principal_metered(&request.extensions).await?;
         let policy = self.policy.load_full();
-        canonicalize_delegated(&mut request.input.source);
-        canonicalize_delegated(&mut request.input.destination);
+        canonicalize_delegated(&mut request.input.source)?;
+        canonicalize_delegated(&mut request.input.destination)?;
+        self.stamp(&mut request.extensions, &principal);
+        let source_policy = policy_for_address(
+            &self.inner,
+            policy.clone(),
+            &principal.id,
+            Operation::Read,
+            &request.input.source,
+            &request.extensions,
+            cancel.clone(),
+        )
+        .await?;
         self.check_metered(
-            &policy,
+            &source_policy,
             &principal.id,
             Operation::Read,
             Some(&request.input.source),
         )?;
+        let source_policy = policy_for_address(
+            &self.inner,
+            policy.clone(),
+            &principal.id,
+            Operation::Delete,
+            &request.input.source,
+            &request.extensions,
+            cancel.clone(),
+        )
+        .await?;
         self.check_metered(
-            &policy,
+            &source_policy,
             &principal.id,
             Operation::Delete,
             Some(&request.input.source),
         )?;
+        let destination_policy = policy_for_address(
+            &self.inner,
+            policy,
+            &principal.id,
+            Operation::Write,
+            &request.input.destination,
+            &request.extensions,
+            cancel.clone(),
+        )
+        .await?;
         self.check_metered(
-            &policy,
+            &destination_policy,
             &principal.id,
             Operation::Write,
             Some(&request.input.destination),
         )?;
-        self.stamp(&mut request.extensions, &principal);
-        self.inner.rename(request, cancel).await
+        self.inner
+            .rename(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &destination_policy, &principal.id))
     }
 
     /// # Errors
@@ -2547,13 +3120,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<UpdateMetadataRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::UpdateMetadata,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::UpdateMetadata,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.update_metadata(request, cancel).await
+        self.inner
+            .update_metadata(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2573,15 +3152,22 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<CheckAccessRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<AccessDecision> {
-        let (principal, policy) = self.authorize(
-            &request.extensions,
-            Operation::CheckAccess,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::CheckAccess,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         let address = request.input.address.clone();
         let operations = request.input.operations.clone();
         self.stamp(&mut request.extensions, &principal);
-        let mut decision = self.inner.check_access(request, cancel).await?;
+        let mut decision = self
+            .inner
+            .check_access(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))?;
         apply_authz_access_decision(
             &policy,
             &principal.id,
@@ -2595,72 +3181,77 @@ impl Layer for BuiltinAuthLayer {
 
     /// # Errors
     ///
-    /// The [`Layer::list`] contract with filtering applied to returned items:
-    /// [`ErrorCode::NotFound`], [`ErrorCode::InvalidArgument`],
+    /// The [`Layer::list_stream`] contract with filtering applied to streamed
+    /// entries: [`ErrorCode::NotFound`], [`ErrorCode::InvalidArgument`],
     /// [`ErrorCode::NoRoute`], [`ErrorCode::PermissionDenied`] (including authz
     /// denial), [`ErrorCode::Unsupported`], [`ErrorCode::Cancelled`], and
     /// [`ErrorCode::Transient`]. Plus:
     ///
     /// - [`ErrorCode::AuthRequired`] — the caller presented a malformed
     ///   credential or a bearer token is required but absent.
-    async fn list(
-        &self,
-        mut request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        let (principal, policy) = self.authorize(
-            &request.extensions,
-            Operation::List,
-            Some(&mut request.input.prefix),
-        )?;
-        self.stamp(&mut request.extensions, &principal);
-        let mut page = self.inner.list(request, cancel).await?;
-        // Post-filter with STAT visibility, not Read: list entries are metadata,
-        // and the metadata-cache wrapper serves stats authoritatively from cached
-        // parent listings — a Read-filtered page would deny a stat-but-not-read
-        // principal metadata it can stat directly. Byte reads stay protected by
-        // the separate Read check in `read`.
-        let addresses = page
-            .items
-            .iter()
-            .map(|item| item.address.clone())
-            .collect::<Vec<_>>();
-        let decisions = filter_list_batch(&policy, &principal.id, Operation::Stat, &addresses);
-        page.items = page
-            .items
-            .into_iter()
-            .zip(decisions)
-            .filter_map(|(item, allow)| allow.then_some(item))
-            .collect();
-        Ok(page)
-    }
-
-    /// # Errors
     ///
-    /// The [`Layer::list_stream`] contract with the same prefix authorization
-    /// and per-entry `stat` visibility filter as [`Self::list`]. Authorization
-    /// failures are returned while opening the stream, before inner is called.
+    /// Authorization failures are returned while opening the stream, before
+    /// inner is called. Entries are post-filtered with STAT visibility, not
+    /// Read: list entries are metadata, and the metadata-cache wrapper serves
+    /// stats authoritatively from cached parent listings — a Read-filtered
+    /// listing would deny a stat-but-not-read principal metadata it can stat
+    /// directly. Byte reads stay protected by the separate Read check in
+    /// `read`.
     async fn list_stream(
         &self,
         mut request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        let (principal, policy) = self.authorize(
-            &request.extensions,
-            Operation::List,
-            Some(&mut request.input.prefix),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::List,
+                Some(&mut request.input.prefix),
+                cancel.clone(),
+            )
+            .await?;
         let principal_id = principal.id.clone();
         self.stamp(&mut request.extensions, &principal);
-        let stream = self.inner.list_stream(request, cancel).await?;
+        let cx = request.extensions.clone();
+        let inner = self.inner.clone();
+        let stream = self
+            .inner
+            .list_stream(request, cancel.clone())
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))?;
         Ok(Box::pin(stream.filter_map(move |entry| {
-            let entry = match entry {
-                Ok(entry) => policy
-                    .is_allowed(&principal_id, Operation::Stat, Some(&entry.address))
-                    .then_some(Ok(entry)),
-                Err(error) => Some(Err(error)),
-            };
-            futures::future::ready(entry)
+            let policy = policy.clone();
+            let principal_id = principal_id.clone();
+            let inner = inner.clone();
+            let cx = cx.clone();
+            let cancel = cancel.clone();
+            async move {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => return Some(Err(scope_no_route(error, &policy, &principal_id))),
+                };
+                // Keep default-denied entries invisible without probing their
+                // routes. Allowed entries can belong to a folded nested root.
+                if !policy.is_allowed(&principal_id, Operation::Stat, Some(&entry.address)) {
+                    return None;
+                }
+                match policy_for_address(
+                    &inner,
+                    policy,
+                    &principal_id,
+                    Operation::Stat,
+                    &entry.address,
+                    &cx,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(policy) => policy
+                        .is_allowed(&principal_id, Operation::Stat, Some(&entry.address))
+                        .then_some(Ok(entry)),
+                    Err(error) => Some(Err(error)),
+                }
+            }
         })))
     }
 
@@ -2676,14 +3267,24 @@ impl Layer for BuiltinAuthLayer {
         &self,
         mut request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::ListVersions,
-            Some(&mut request.input.address),
-        )?;
+    ) -> Result<ListStream> {
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::ListVersions,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.list_versions(request, cancel).await
+        let stream = self
+            .inner
+            .list_versions(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))?;
+        Ok(Box::pin(stream.map(move |entry| {
+            entry.map_err(|error| scope_no_route(error, &policy, &principal.id))
+        })))
     }
 
     /// # Errors
@@ -2699,13 +3300,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::ListVersions,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::ListVersions,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.get_latest_version(request, cancel).await
+        self.inner
+            .get_latest_version(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2721,13 +3328,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<CreateDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::CreateDirectory,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::CreateDirectory,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.create_directory(request, cancel).await
+        self.inner
+            .create_directory(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2743,13 +3356,19 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<DeleteDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        let (principal, _) = self.authorize(
-            &request.extensions,
-            Operation::DeleteDirectory,
-            Some(&mut request.input.address),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::DeleteDirectory,
+                Some(&mut request.input.address),
+                cancel.clone(),
+            )
+            .await?;
         self.stamp(&mut request.extensions, &principal);
-        self.inner.delete_directory(request, cancel).await
+        self.inner
+            .delete_directory(request, cancel)
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))
     }
 
     /// # Errors
@@ -2767,11 +3386,14 @@ impl Layer for BuiltinAuthLayer {
         mut request: Request<WatchDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ChangeStream> {
-        let (principal, policy) = self.authorize(
-            &request.extensions,
-            Operation::WatchDirectory,
-            Some(&mut request.input.prefix),
-        )?;
+        let (principal, policy) = self
+            .authorize_for_root(
+                &request.extensions,
+                Operation::WatchDirectory,
+                Some(&mut request.input.prefix),
+                cancel.clone(),
+            )
+            .await?;
         // The WatchDirectory pre-check gates opening the stream. Each emitted
         // `Object` event is then evaluated for `Read` against the same per-request
         // policy snapshot used for the pre-check — this is per-event visibility
@@ -2780,21 +3402,46 @@ impl Layer for BuiltinAuthLayer {
         // per design §7 R2 ("the built-in lets the stream live").
         let principal_id = principal.id.clone();
         self.stamp(&mut request.extensions, &principal);
-        let stream = self.inner.watch_directory(request, cancel).await?;
-        Ok(Box::new(stream.filter_map(move |event| {
+        let cx = request.extensions.clone();
+        let inner = self.inner.clone();
+        let stream = self
+            .inner
+            .watch_directory(request, cancel.clone())
+            .await
+            .map_err(|error| scope_no_route(error, &policy, &principal.id))?;
+        Ok(stream.filter_map_events(move |event| {
             let event = match event {
                 Ok(event) => event,
-                Err(error) => return Some(Err(error)),
+                Err(error) => return Some(Err(scope_no_route(error, &policy, &principal_id))),
             };
             let address = match &event {
                 ChangeEvent::Object { address, .. } => address.clone(),
-                // Lapsed carries no address; pass through unfiltered.
-                ChangeEvent::Lapsed { .. } => return Some(Ok(event)),
+                // Readiness and Lapsed carry no address; pass through
+                // unfiltered.
+                ChangeEvent::Opened | ChangeEvent::Lapsed { .. } => return Some(Ok(event)),
             };
-            policy
-                .is_allowed(&principal_id, Operation::Read, Some(&address))
-                .then_some(Ok(event))
-        })))
+            if !policy.is_allowed(&principal_id, Operation::Read, Some(&address)) {
+                return None;
+            }
+            // Windows file events already use the host's folded deny matcher.
+            if (cfg!(windows) && address.scheme() == "file")
+                || !policy.has_denies_for_scheme(address.scheme())
+            {
+                return Some(Ok(event));
+            }
+            match watch_read_allowed(
+                inner.clone(),
+                policy.clone(),
+                principal_id.clone(),
+                address,
+                cx.clone(),
+                cancel.clone(),
+            ) {
+                Ok(true) => Some(Ok(event)),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }))
     }
 }
 
@@ -2832,7 +3479,17 @@ fn filter_root_change(
     let visible = |roots: Vec<RootInfo>| -> Vec<RootInfo> {
         roots
             .into_iter()
-            .filter(|root| is_root_visible(policy, principal_id, &root.root))
+            .filter_map(|mut root| {
+                let visibility =
+                    root_visibility_with_case_rule(policy, principal_id, &root, &root.root)?;
+                if visibility == AddressVisibility::Hidden
+                    && root.visibility == AddressVisibility::Visible
+                {
+                    root.visibility = AddressVisibility::Hidden;
+                    root.visible = false;
+                }
+                Some(root)
+            })
             .collect()
     };
     match change {
@@ -2855,6 +3512,138 @@ fn filter_root_change(
     }
 }
 
+/// Request-local observability state carrying the principal the built-in auth
+/// layer resolved for one host request.
+///
+/// A host opens a [`request_principal::PrincipalSlot`] per incoming request
+/// and runs the request inside [`request_principal::PrincipalSlot::scope`];
+/// every principal resolution the auth layer performs within that task
+/// records into the slot. The slot holds only the principal id the authn
+/// front-end verified (never an unverified token claim), or
+/// [`request_principal::UNRESOLVED`] when authentication failed. It is a log-only
+/// side channel: nothing reads it for an authorization decision.
+pub mod request_principal {
+    use std::future::Future;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    /// The value recorded when authentication of the request failed, and the
+    /// value a host should log when no resolution happened at all.
+    pub const UNRESOLVED: &str = "<unresolved>";
+
+    tokio::task_local! {
+        static SLOT: PrincipalSlot;
+    }
+
+    /// One request's principal record; cheap to clone (shared state).
+    #[derive(Clone, Debug, Default)]
+    pub struct PrincipalSlot(Arc<Mutex<Option<String>>>);
+
+    impl PrincipalSlot {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Run `future` with this slot as the task's request-local principal
+        /// record.
+        pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+            SLOT.scope(self.clone(), future).await
+        }
+
+        /// The first principal outcome recorded for the request: the verified
+        /// principal id, [`UNRESOLVED`] after an authentication failure, or
+        /// `None` when the auth layer never ran.
+        pub fn get(&self) -> Option<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    /// Record a resolution outcome in the current task's slot, if any. The
+    /// first outcome wins: one request resolves its principal once per check
+    /// against the same credential.
+    pub(crate) fn record(principal: Option<&str>) {
+        let _ = SLOT.try_with(|slot| {
+            let mut value = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if value.is_none() {
+                *value = Some(principal.unwrap_or(UNRESOLVED).to_owned());
+            }
+        });
+    }
+}
+
+/// Emit one `warn` naming why authentication failed, with the issuer and key
+/// id the presented bearer claimed. The token itself is never logged: only
+/// its unverified header `kid` and payload `iss` are read, best effort, so an
+/// operator can tell a refused token from a network fault at bring-up.
+fn log_authn_failure(cx: &Extensions, error: &Error) {
+    let credential = cx
+        .get(ext::AUTH_CREDENTIAL)
+        .and_then(|bytes| AuthCredential::decode(bytes).ok());
+    let transport = match credential.as_ref().map(|c| &c.transport) {
+        Some(Transport::Tcp { .. }) => "tcp",
+        Some(Transport::Uds { .. }) => "uds",
+        Some(Transport::NamedPipe { .. }) => "named_pipe",
+        None => "none",
+    };
+    let (kid, issuer) = credential
+        .as_ref()
+        .and_then(|c| c.bearer.as_deref())
+        .map(unverified_jwt_kid_and_issuer)
+        .unwrap_or_default();
+    tracing::warn!(
+        target: "ovstorage.auth",
+        error_code = ?error.code(),
+        // The message can quote attacker-supplied token text (e.g. a JWT
+        // header `alg`); escape it so it cannot break the log line.
+        error = %error.message().escape_debug(),
+        issuer = issuer.as_deref().unwrap_or(""),
+        kid = kid.as_deref().unwrap_or(""),
+        transport,
+        "authentication failed"
+    );
+}
+
+/// The most characters of an unverified token claim the authn-failure warning
+/// logs; longer values are cut and marked with a trailing `…`.
+const MAX_LOGGED_CLAIM_CHARS: usize = 128;
+
+fn bounded_log_value(value: &str) -> String {
+    match value.char_indices().nth(MAX_LOGGED_CLAIM_CHARS) {
+        Some((cut, _)) => format!("{}…", &value[..cut]),
+        None => value.to_owned(),
+    }
+}
+
+/// Read the `kid` header and `iss` claim of a bearer without verifying it,
+/// each bounded to [`MAX_LOGGED_CLAIM_CHARS`]. Either is `None` when the
+/// bearer is not a decodable JWT.
+fn unverified_jwt_kid_and_issuer(bearer: &[u8]) -> (Option<String>, Option<String>) {
+    use base64::Engine as _;
+    let Ok(token) = std::str::from_utf8(bearer) else {
+        return (None, None);
+    };
+    let token = token.trim();
+    let token = token
+        .strip_prefix("Bearer ")
+        .or_else(|| token.strip_prefix("bearer "))
+        .unwrap_or(token);
+    let mut segments = token.split('.');
+    let mut segment_field = |name: &str| -> Option<String> {
+        let segment = segments.next()?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segment.trim_end_matches('='))
+            .ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let value = value.get(name)?.as_str()?;
+        Some(bounded_log_value(value))
+    };
+    let kid = segment_field("kid");
+    let issuer = segment_field("iss");
+    (kid, issuer)
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -2868,10 +3657,8 @@ mod list_stream_tests {
     #[derive(Default)]
     struct ListingInner {
         items: Vec<Url>,
-        list_calls: AtomicUsize,
         stream_open_calls: AtomicUsize,
         stream_deliveries: Arc<AtomicUsize>,
-        list_principal: Mutex<Option<String>>,
         stream_principal: Mutex<Option<String>>,
         fold_recursive_flat_stream: bool,
     }
@@ -2909,19 +3696,6 @@ mod list_stream_tests {
                 auth_capable: false,
                 supports_user_metadata: false,
             }
-        }
-
-        async fn list(
-            &self,
-            request: Request<ListRequest>,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            self.list_calls.fetch_add(1, Ordering::SeqCst);
-            *self.list_principal.lock().unwrap() = Self::principal(&request);
-            Ok(ListPage {
-                items: self.items.iter().cloned().map(Self::info).collect(),
-                next_page_token: None,
-            })
         }
 
         async fn list_stream(
@@ -2965,29 +3739,26 @@ mod list_stream_tests {
     }
 
     #[tokio::test]
-    async fn denied_list_and_list_stream_fail_at_open_with_the_same_code() {
+    async fn denied_list_stream_fails_at_open_before_inner_is_called() {
         let inner = Arc::new(ListingInner {
             items: vec![ovstorage::address::parse("file:///root/secret").unwrap()],
             ..Default::default()
         });
         let layer = auth_layer(Arc::clone(&inner), "");
 
-        let list_error = layer.list(list_request(), None).await.unwrap_err();
         let stream_error = layer
             .list_stream(list_request(), None)
             .await
             .err()
             .expect("list_stream must be denied while opening");
 
-        assert_eq!(list_error.code(), ErrorCode::PermissionDenied);
-        assert_eq!(stream_error.code(), list_error.code());
-        assert_eq!(inner.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stream_error.code(), ErrorCode::PermissionDenied);
         assert_eq!(inner.stream_open_calls.load(Ordering::SeqCst), 0);
         assert_eq!(inner.stream_deliveries.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn allowed_list_stream_matches_buffered_stat_filter_and_principal_stamp() {
+    async fn allowed_list_stream_applies_stat_filter_and_principal_stamp() {
         const POLICY: &str = r#"
             [[policy]]
             id = "list-root"
@@ -3016,7 +3787,6 @@ mod list_stream_tests {
         });
         let layer = auth_layer(Arc::clone(&inner), POLICY);
 
-        let buffered = layer.list(list_request(), None).await.unwrap();
         let streamed = layer
             .list_stream(list_request(), None)
             .await
@@ -3027,16 +3797,11 @@ mod list_stream_tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
 
-        assert_eq!(streamed, buffered.items);
         assert_eq!(streamed.len(), 2);
         assert!(
             streamed
                 .iter()
                 .all(|item| item.address.path().starts_with("/root/public/"))
-        );
-        assert_eq!(
-            inner.list_principal.lock().unwrap().as_deref(),
-            Some(ANONYMOUS_PRINCIPAL_ID)
         );
         assert_eq!(
             inner.stream_principal.lock().unwrap().as_deref(),
@@ -3502,38 +4267,21 @@ authn_mode = "mtls"
         assert!(unenforced(r#"kind = "builtin-auth""#).is_empty());
     }
 
-    /// Capture `warn`-level events emitted while `body` runs, as
-    /// `"<message> | <field>=<value> ..."` strings.
+    /// Capture `warn`-level events this thread emits while `body` runs, as
+    /// `" | <field>=<value> ..."` strings.
     fn captured_warnings(body: impl FnOnce()) -> Vec<String> {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
-
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<String>>>);
-
-        struct Visitor(String);
-
-        impl tracing::field::Visit for Visitor {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!(" | {}={:?}", field.name(), value));
-            }
-        }
-
-        impl<S: tracing::Subscriber> Layer<S> for Capture {
-            fn on_event(&self, event: &tracing::Event<'_>, _cx: Context<'_, S>) {
-                if *event.metadata().level() != tracing::Level::WARN {
-                    return;
-                }
-                let mut visitor = Visitor(String::new());
-                event.record(&mut visitor);
-                self.0.lock().unwrap().push(visitor.0);
-            }
-        }
-
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&captured)));
-        tracing::subscriber::with_default(subscriber, body);
-        captured.lock().unwrap().clone()
+        let ((), events) = ovstorage_test_log::capture(body);
+        events
+            .iter()
+            .filter(|event| event.level() == tracing::Level::WARN)
+            .map(|event| {
+                event
+                    .fields()
+                    .iter()
+                    .map(|(name, value)| format!(" | {name}={value}"))
+                    .collect()
+            })
+            .collect()
     }
 
     /// Resolve `toml_src` into layer config, inject a listener identity the way
@@ -3608,15 +4356,8 @@ jwt_audience = "ovstorage"
         // `ovstorage`-prefixed target is invisible under the shipped default
         // filter, so the documented operator guarantee silently delivers
         // nothing. Assert against the real filter string, not a permissive one.
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
-
-        struct Count(Arc<Mutex<usize>>);
-        impl<S: tracing::Subscriber> Layer<S> for Count {
-            fn on_event(&self, _event: &tracing::Event<'_>, _cx: Context<'_, S>) {
-                *self.0.lock().unwrap() += 1;
-            }
-        }
+        use tracing::Subscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
 
         let auth: toml::Value = r#"
 kind = "builtin-auth"
@@ -3628,18 +4369,20 @@ authn_mode = "trusted_unsigned_jwt"
         let (_, mut config) = resolve_listener_auth(Some(auth), "0.0.0.0:8787").unwrap();
         super::configure_listener_id(&mut config, "0.0.0.0:8787");
 
-        let seen = Arc::new(Mutex::new(0usize));
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::new(
-                ovstorage::DEFAULT_LOG_FILTER,
-            ))
-            .with(Count(Arc::clone(&seen)));
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), events) = ovstorage_test_log::capture(|| {
             unsigned_jwt_claim_checks(&config).unwrap();
         });
+        // Asked of the filter directly, so the real filter string decides
+        // without being installed.
+        let production = tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(
+            ovstorage::DEFAULT_LOG_FILTER,
+        ));
+        let admitted = events
+            .iter()
+            .filter(|event| production.enabled(event.metadata()))
+            .count();
         assert_eq!(
-            *seen.lock().unwrap(),
-            1,
+            admitted, 1,
             "the unenforced-claims diagnostic must pass the default filter"
         );
     }

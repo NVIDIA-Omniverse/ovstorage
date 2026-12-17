@@ -5,7 +5,8 @@
 //! backoff through the [`WrapperFactory`] trait. It retries single-shot,
 //! replayable operations (read/stat/list/delete/copy/...) and does **not** retry
 //! the non-replayable streamed writes (`write_stream`) or the multi-round
-//! redirect ops. A streaming list retries while opening and while obtaining its
+//! redirect ops. Retried requests carry [`ext::RETRY_OWNED`].
+//! A streaming list retries while opening and while obtaining its
 //! first item, before anything can have been delivered. Once an item has been
 //! returned, stream errors are forwarded without replay. The open and
 //! first-item phases each receive the configured `max_attempts` budget, so the
@@ -15,7 +16,7 @@
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use ovstorage_retry::{RetryConfig, with_retry_async};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::layers::{RETRY_KIND, descriptor};
 use crate::*;
@@ -53,13 +54,65 @@ fn config_u32(value: &ConfigValue, key: &str) -> Result<u32> {
     })
 }
 
+fn update_retry_config(retry: &mut RetryConfig, key: &str, value: &ConfigValue) -> Result<()> {
+    match key {
+        "initial_delay_ms" => retry.initial_delay_ms = config_u64(value, key)?,
+        "max_delay_ms" => retry.max_delay_ms = config_u64(value, key)?,
+        "max_attempts" => retry.max_attempts = config_u32(value, key)?,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("unknown retry config key `{key}`"),
+            ));
+        }
+    }
+    retry.validate()
+}
+
+/// The [`ConfigField`]s for the three keys [`retry_config_from`] reads.
+fn retry_config_fields() -> Vec<ConfigField> {
+    let defaults = RetryConfig::default();
+    vec![
+        config_field(
+            "initial_delay_ms",
+            "Initial delay ms",
+            ConfigFieldKind::Integer,
+            &format!(
+                "Delay before the first retry, in milliseconds; doubles on each later retry \
+                 up to `max_delay_ms` (default {})",
+                defaults.initial_delay_ms
+            ),
+        ),
+        config_field(
+            "max_delay_ms",
+            "Max delay ms",
+            ConfigFieldKind::Integer,
+            &format!(
+                "Cap on the delay between retries, in milliseconds (default {})",
+                defaults.max_delay_ms
+            ),
+        ),
+        config_field(
+            "max_attempts",
+            "Max attempts",
+            ConfigFieldKind::Integer,
+            &format!(
+                "Total attempts including the first; must be at least 1 (default {})",
+                defaults.max_attempts
+            ),
+        ),
+    ]
+}
+
 /// [`WrapperFactory`] for the `retry` wrapper kind ([`RETRY_KIND`]).
 pub struct RetryWrapperFactory;
 
 #[async_trait]
 impl WrapperFactory for RetryWrapperFactory {
     fn descriptor(&self) -> LayerKindDescriptor {
-        descriptor(RETRY_KIND, LayerType::Wrapper, false)
+        let mut descriptor = descriptor(RETRY_KIND, LayerType::Wrapper, false);
+        descriptor.config_schema = retry_config_fields();
+        descriptor
     }
 
     async fn create_wrapper(
@@ -74,7 +127,7 @@ impl WrapperFactory for RetryWrapperFactory {
             name: name.to_string(),
             descriptor: self.descriptor(),
             inner,
-            retry,
+            retry: RwLock::new(retry),
         }))
     }
 }
@@ -86,7 +139,16 @@ struct RetryWrapper {
     name: String,
     descriptor: LayerKindDescriptor,
     inner: LayerHandle,
-    retry: RetryConfig,
+    retry: RwLock<RetryConfig>,
+}
+
+impl RetryWrapper {
+    fn retry_config(&self) -> RetryConfig {
+        *self
+            .retry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// Wrap a single inner-Layer call in the retry loop. Each attempt clones the
@@ -94,8 +156,10 @@ struct RetryWrapper {
 /// reaches this macro.
 macro_rules! retried {
     ($self:ident, $cancel:ident, $method:ident, $request:expr) => {{
-        let request = $request;
-        with_retry_async(&$self.retry, || {
+        let mut request = $request;
+        request.extensions.insert(ext::RETRY_OWNED, Vec::new());
+        let retry = $self.retry_config();
+        with_retry_async(&retry, || {
             let inner = Arc::clone(&$self.inner);
             let request = request.clone();
             let cancel = $cancel.clone();
@@ -122,8 +186,31 @@ impl Layer for RetryWrapper {
         Some(&self.inner)
     }
 
+    fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+        self.inner_layer()?.root_info_for_cached(url, cx)
+    }
+
     fn supports_buffered_write_capture(&self) -> bool {
         self.inner.supports_buffered_write_capture()
+    }
+
+    async fn update_layer_config(
+        &self,
+        request: Request<LayerConfigUpdateRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        if request.input.target != self.name {
+            return self.inner.update_layer_config(request, cancel).await;
+        }
+        bail_if_cancelled(&cancel)?;
+        let mut retry = self
+            .retry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut updated = *retry;
+        update_retry_config(&mut updated, &request.input.key, &request.input.value)?;
+        *retry = updated;
+        Ok(())
     }
 
     // --- retried operations -------------------------------------------------
@@ -151,7 +238,10 @@ impl Layer for RetryWrapper {
     ) -> Result<WriteResult> {
         // Only buffered (`Body::Bytes`) writes are replayable. `Body::LocalFile`
         // and `Body::Stream` pass through on a single attempt.
-        let Request { extensions, input } = request;
+        let Request {
+            mut extensions,
+            input,
+        } = request;
         let WriteRequest {
             address,
             body,
@@ -159,7 +249,9 @@ impl Layer for RetryWrapper {
         } = input;
         match body {
             Body::Bytes(bytes) => {
-                with_retry_async(&self.retry, || {
+                extensions.insert(ext::RETRY_OWNED, Vec::new());
+                let retry = self.retry_config();
+                with_retry_async(&retry, || {
                     let inner = Arc::clone(&self.inner);
                     let cancel = cancel.clone();
                     let request = Request {
@@ -240,14 +332,6 @@ impl Layer for RetryWrapper {
         retried!(self, cancel, materialize, request)
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        retried!(self, cancel, list, request)
-    }
-
     /// Retry the stream open eagerly, then retry a lazy first-poll failure when
     /// the caller first requests an item. No item has been exposed at that
     /// point, so reopening cannot duplicate output. After the first successful
@@ -258,64 +342,43 @@ impl Layer for RetryWrapper {
     /// phase, bounding total inner opens at `2 * max_attempts - 1`.
     async fn list_stream(
         &self,
-        request: Request<ListRequest>,
+        mut request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
+        request.extensions.insert(ext::RETRY_OWNED, Vec::new());
         let initial_stream = retried!(self, cancel, list_stream, request.clone())?;
         let inner = Arc::clone(&self.inner);
-        let retry = self.retry;
-
-        // `once` does not run this future until the consumer polls the returned
-        // stream, preserving the pull-demand boundary. The first retry attempt
-        // consumes the stream opened above; later attempts reopen it. Once an
-        // item succeeds, `chain` restores it ahead of the untouched remainder.
-        let stream = futures::stream::once(async move {
-            let mut initial_stream = Some(initial_stream);
-            match with_retry_async(&retry, || {
-                let initial_stream = initial_stream.take();
+        Ok(retried_entry_stream(
+            self.retry_config(),
+            initial_stream,
+            move || {
                 let inner = Arc::clone(&inner);
                 let request = request.clone();
                 let cancel = cancel.clone();
-                async move {
-                    let mut stream = match initial_stream {
-                        Some(stream) => stream,
-                        None => inner.list_stream(request, cancel).await?,
-                    };
-                    match stream.next().await {
-                        Some(Ok(first)) => Ok(Box::pin(
-                            futures::stream::once(async move { Ok(first) }).chain(stream),
-                        ) as ListStream),
-                        Some(Err(error)) => Err(error),
-                        None => Ok(Box::pin(futures::stream::empty()) as ListStream),
-                    }
-                }
-            })
-            .await
-            {
-                Ok(stream) => stream,
-                Err(error) => {
-                    Box::pin(futures::stream::once(async move { Err(error) })) as ListStream
-                }
-            }
-        })
-        .flatten();
-        Ok(Box::pin(stream))
+                Box::pin(async move { inner.list_stream(request, cancel).await })
+            },
+        ))
     }
 
+    /// Same two-phase retry as [`Layer::list_stream`], for version history.
     async fn list_versions(
         &self,
-        request: Request<ListVersionsRequest>,
+        mut request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
-        retried!(self, cancel, list_versions, request)
+    ) -> Result<ListStream> {
+        request.extensions.insert(ext::RETRY_OWNED, Vec::new());
+        let initial_stream = retried!(self, cancel, list_versions, request.clone())?;
+        let inner = Arc::clone(&self.inner);
+        Ok(retried_entry_stream(
+            self.retry_config(),
+            initial_stream,
+            move || {
+                let inner = Arc::clone(&inner);
+                let request = request.clone();
+                let cancel = cancel.clone();
+                Box::pin(async move { inner.list_versions(request, cancel).await })
+            },
+        ))
     }
 
     async fn get_latest_version(
@@ -331,6 +394,8 @@ impl Layer for RetryWrapper {
         request: Request<WatchDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ChangeStream> {
+        // Retry only the open; return the inner ChangeStream unchanged so its
+        // Pull or Push delivery form is preserved.
         retried!(self, cancel, watch_directory, request)
     }
 
@@ -351,16 +416,63 @@ impl Layer for RetryWrapper {
     }
 }
 
+/// Wrap an already-open entry stream so that a failure before its first item
+/// reopens through `reopen` under `retry`, while anything after the first
+/// successful item is forwarded unchanged.
+///
+/// `once` does not run the establishment future until the consumer polls the
+/// returned stream, preserving the pull-demand boundary. The first attempt
+/// consumes `initial_stream`; later attempts call `reopen`. Once an item
+/// succeeds, `chain` restores it ahead of the untouched remainder.
+fn retried_entry_stream<Reopen>(
+    retry: RetryConfig,
+    initial_stream: ListStream,
+    reopen: Reopen,
+) -> ListStream
+where
+    Reopen: Fn() -> futures::future::BoxFuture<'static, Result<ListStream>> + Send + Sync + 'static,
+{
+    let stream = futures::stream::once(async move {
+        let mut initial_stream = Some(initial_stream);
+        match with_retry_async(&retry, || {
+            let initial_stream = initial_stream.take();
+            let reopen = &reopen;
+            async move {
+                let mut stream = match initial_stream {
+                    Some(stream) => stream,
+                    None => reopen().await?,
+                };
+                match stream.next().await {
+                    Some(Ok(first)) => Ok(Box::pin(
+                        futures::stream::once(async move { Ok(first) }).chain(stream),
+                    ) as ListStream),
+                    Some(Err(error)) => Err(error),
+                    None => Ok(Box::pin(futures::stream::empty()) as ListStream),
+                }
+            }
+        })
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => Box::pin(futures::stream::once(async move { Err(error) })) as ListStream,
+        }
+    })
+    .flatten();
+    Box::pin(stream)
+}
+
 #[cfg(test)]
 mod list_stream_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::StreamExt as _;
+    use parking_lot::Mutex;
 
     use super::*;
 
     struct ListingLayer {
         items: Vec<ObjectInfo>,
+        retry_riders: Mutex<Vec<Option<Vec<u8>>>>,
         stream_opens: AtomicUsize,
         stream_polls: Arc<AtomicUsize>,
         fail_first_open: bool,
@@ -373,6 +485,7 @@ mod list_stream_tests {
         fn new(items: Vec<ObjectInfo>) -> Self {
             Self {
                 items,
+                retry_riders: Mutex::default(),
                 stream_opens: AtomicUsize::new(0),
                 stream_polls: Arc::new(AtomicUsize::new(0)),
                 fail_first_open: false,
@@ -380,6 +493,12 @@ mod list_stream_tests {
                 fail_first_poll_nonretryable: false,
                 fail_mid_stream: false,
             }
+        }
+
+        fn record_rider(&self, mut extensions: Extensions) {
+            self.retry_riders
+                .lock()
+                .push(extensions.remove(ext::RETRY_OWNED));
         }
     }
 
@@ -393,22 +512,30 @@ mod list_stream_tests {
             descriptor("listing", LayerType::Backend, false)
         }
 
-        async fn list(
+        async fn stat(
             &self,
-            _request: Request<ListRequest>,
+            request: Request<StatRequest>,
             _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            Ok(ListPage {
-                items: self.items.clone(),
-                next_page_token: None,
-            })
+        ) -> Result<ObjectInfo> {
+            self.record_rider(request.extensions);
+            Err(Error::new(ErrorCode::Transient, "stat failed"))
+        }
+
+        async fn write_stream(
+            &self,
+            request: Request<WriteRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<WriteResult> {
+            self.record_rider(request.extensions);
+            Err(Error::new(ErrorCode::Transient, "write stream failed"))
         }
 
         async fn list_stream(
             &self,
-            _request: Request<ListRequest>,
+            request: Request<ListRequest>,
             _cancel: Option<CancellationToken>,
         ) -> Result<ListStream> {
+            self.record_rider(request.extensions);
             let open = self.stream_opens.fetch_add(1, Ordering::SeqCst);
             if self.fail_first_open && open == 0 {
                 return Err(Error::new(ErrorCode::Transient, "open failed"));
@@ -460,24 +587,52 @@ mod list_stream_tests {
             name: "retry".to_string(),
             descriptor: RetryWrapperFactory.descriptor(),
             inner,
-            retry: RetryConfig {
+            retry: RwLock::new(RetryConfig {
                 initial_delay_ms: 0,
                 max_delay_ms: 0,
                 max_attempts: 3,
-            },
+            }),
         }
     }
 
     #[tokio::test]
-    async fn streaming_matches_buffered_listing() {
+    async fn stat_carries_the_retry_rider_on_every_attempt() {
+        let inner = Arc::new(ListingLayer::new(Vec::new()));
+        let request = Request::new(StatRequest {
+            address: Url::parse("test://host/root/a").unwrap(),
+            options: StatOptions::default(),
+        });
+
+        let error = wrapper(inner.clone())
+            .stat(request, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Transient);
+        assert_eq!(*inner.retry_riders.lock(), vec![Some(Vec::new()); 3]);
+    }
+
+    #[tokio::test]
+    async fn write_stream_passes_through_without_the_retry_rider() {
+        let inner = Arc::new(ListingLayer::new(Vec::new()));
+        let request = Request::new(WriteRequest {
+            address: Url::parse("test://host/root/a").unwrap(),
+            body: Body::Stream(BodyStream::from_iter(std::iter::empty())),
+            options: WriteOptions::default(),
+        });
+
+        let error = wrapper(inner.clone())
+            .write_stream(request, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Transient);
+        assert_eq!(*inner.retry_riders.lock(), [None]);
+    }
+
+    #[tokio::test]
+    async fn streaming_forwards_every_entry() {
         let expected = vec![item("test://host/root/a"), item("test://host/root/b")];
         let retry = wrapper(Arc::new(ListingLayer::new(expected.clone())));
 
-        let buffered = retry
-            .list(request(ListOptions::default()), None)
-            .await
-            .unwrap()
-            .items;
         let streamed = retry
             .list_stream(request(ListOptions::default()), None)
             .await
@@ -488,20 +643,15 @@ mod list_stream_tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
 
-        assert_eq!(streamed, buffered);
         assert_eq!(streamed, expected);
     }
 
     #[tokio::test]
     async fn retries_open_but_never_retries_a_mid_stream_error() {
         let inner = Arc::new(ListingLayer {
-            items: vec![item("test://host/root/a")],
-            stream_opens: AtomicUsize::new(0),
-            stream_polls: Arc::new(AtomicUsize::new(0)),
             fail_first_open: true,
-            fail_first_poll: false,
-            fail_first_poll_nonretryable: false,
             fail_mid_stream: true,
+            ..ListingLayer::new(vec![item("test://host/root/a")])
         });
         let retry = wrapper(inner.clone());
 
@@ -526,13 +676,8 @@ mod list_stream_tests {
     #[tokio::test]
     async fn retries_a_lazy_first_poll_failure_before_delivery() {
         let inner = Arc::new(ListingLayer {
-            items: vec![item("test://host/root/a")],
-            stream_opens: AtomicUsize::new(0),
-            stream_polls: Arc::new(AtomicUsize::new(0)),
-            fail_first_open: false,
             fail_first_poll: true,
-            fail_first_poll_nonretryable: false,
-            fail_mid_stream: false,
+            ..ListingLayer::new(vec![item("test://host/root/a")])
         });
         let retry = wrapper(inner.clone());
 
@@ -551,18 +696,14 @@ mod list_stream_tests {
 
         assert_eq!(inner.stream_opens.load(Ordering::SeqCst), 2);
         assert_eq!(inner.stream_polls.load(Ordering::SeqCst), 3);
+        assert_eq!(*inner.retry_riders.lock(), vec![Some(Vec::new()); 2]);
     }
 
     #[tokio::test]
     async fn forwards_a_nonretryable_first_poll_failure_without_reopening() {
         let inner = Arc::new(ListingLayer {
-            items: vec![item("test://host/root/a")],
-            stream_opens: AtomicUsize::new(0),
-            stream_polls: Arc::new(AtomicUsize::new(0)),
-            fail_first_open: false,
-            fail_first_poll: false,
             fail_first_poll_nonretryable: true,
-            fail_mid_stream: false,
+            ..ListingLayer::new(vec![item("test://host/root/a")])
         });
         let retry = wrapper(inner.clone());
 
@@ -613,29 +754,5 @@ mod list_stream_tests {
         );
         assert!(stream.next().await.is_none());
         assert_eq!(inner.stream_polls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn rejects_page_windows_without_opening_the_inner_stream() {
-        let inner = Arc::new(ListingLayer::new(Vec::new()));
-        let retry = wrapper(inner.clone());
-
-        for options in [
-            ListOptions {
-                max_results: Some(1),
-                ..ListOptions::default()
-            },
-            ListOptions {
-                page_token: Some("next".to_string()),
-                ..ListOptions::default()
-            },
-        ] {
-            let error = match retry.list_stream(request(options), None).await {
-                Ok(_) => panic!("a page window must be rejected"),
-                Err(error) => error,
-            };
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
-        }
-        assert_eq!(inner.stream_opens.load(Ordering::SeqCst), 0);
     }
 }

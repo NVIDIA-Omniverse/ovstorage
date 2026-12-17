@@ -135,6 +135,28 @@ fn validate_builtin_auth_transport(config: &LayerConfig) -> ovstorage::Result<()
     }
 }
 
+fn stamp_gateway_host_config(
+    stack_config: StackConfig,
+    disclose_redirect_credentials: bool,
+) -> ovstorage::Result<StackConfig> {
+    let mut stack_config =
+        ovstorage::host::stamp_redirect_disclosure(stack_config, disclose_redirect_credentials)?;
+    // A Location-only response cannot carry the GCS generation precondition,
+    // including the signed header required by service-account reads.
+    for (name, table) in &mut stack_config.layers {
+        if table.kind.as_deref().unwrap_or(name) == "redirect_follower" {
+            table
+                .config
+                .insert("follow_gcs_pinned_reads".into(), toml::Value::Boolean(true));
+        }
+    }
+    ovstorage::host::stamp_content_cache(stack_config)
+}
+
+#[cfg(test)]
+#[path = "gcs_pinned_read_tests.rs"]
+mod gcs_pinned_read_tests;
+
 impl Default for GatewayStackBuilder {
     fn default() -> Self {
         Self {
@@ -293,10 +315,8 @@ impl GatewayStackBuilder {
         // reach it. An operator who also writes the layer key by hand gets a
         // startup error naming the top-level key rather than one of the two
         // silently winning.
-        let stack_config = ovstorage::host::stamp_redirect_disclosure(
-            self.stack_config,
-            self.disclose_redirect_credentials,
-        )?;
+        let stack_config =
+            stamp_gateway_host_config(self.stack_config, self.disclose_redirect_credentials)?;
         // Stamp the operator's anonymous fallback grant onto the backend layer
         // of each granted scheme's kind, the same way: one top-level setting
         // carried to the layer that reads it, with a hand-set layer key or a
@@ -374,16 +394,18 @@ impl GatewayStackBuilder {
 /// `follow_reads = false` is REST-critical: a backend read `Redirect` flows up
 /// unfollowed for the handler to surface as HTTP 307.
 ///
-/// Attribution sits **below** the router, one instance per branch, and only on
+/// This helper emits stamp-mode attribution **below** the router, only on
 /// branches whose backend kind `declared` says can carry the reserved key
 /// ([`UserMetadataKinds::carries_attribution`]) — the same placement the broker
 /// uses, emitted from the same shared helper.
 ///
 /// `declared` need only be a subset of the truth. This emits a graph before any
 /// plugin is loaded, and `ensure_branch_attribution` runs afterwards with the
-/// loaded plugins' own declarations: it splices a wrapper onto a capable branch
-/// that has none, and refuses a graph that puts one over a branch that cannot
-/// carry the key. A caller holding only core's built-in factories passes those.
+/// loaded plugins' own declarations: it splices a stamp wrapper onto a capable
+/// branch that has none, places a sanitize-only instance over every declining or
+/// unset branch, and refuses misplaced instances or modes that contradict the
+/// kind's declaration. A caller holding only core's built-in factories passes
+/// those.
 pub fn rest_stack_config(
     connections: Vec<ConnectionConfig>,
     declared: &UserMetadataKinds,
@@ -420,9 +442,12 @@ pub fn rest_stack_config(
     layers.extend(attributed_router_layers(&kinds, declared));
 
     StackConfig {
+        product_name: None,
+        product_version: None,
         root: Some("alias".into()),
         layers,
         connections,
+        ..Default::default()
     }
 }
 
@@ -431,6 +456,51 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn nested_content_cache_reaches_rest_follower_and_connection_defaults() {
+        let config = StackConfig::from_toml_str(
+            r#"
+[ovstorage]
+root = "follower"
+
+[ovstorage.content_cache]
+url = "https://cache.example:8443"
+tls_verify = false
+
+[ovstorage.layers.follower]
+kind = "redirect_follower"
+inner = "file"
+
+[ovstorage.layers.file]
+kind = "file"
+"#,
+        )
+        .expect("nested REST ovstorage config parses");
+
+        let stamped = stamp_gateway_host_config(config, false).unwrap();
+        // The defaults `build_stack` derives for the backend connections.
+        let defaults = ovstorage::host::content_cache_connection_defaults(&stamped);
+        let follower = &stamped.layers["follower"].config;
+        assert_eq!(
+            follower.get("content_cache_url"),
+            Some(&toml::Value::String("https://cache.example:8443".into()))
+        );
+        assert_eq!(
+            follower.get("content_cache_tls_verify"),
+            Some(&toml::Value::Boolean(false))
+        );
+        assert_eq!(
+            defaults.get("content_cache_url"),
+            Some(&ovstorage::ConfigValue::String(
+                "https://cache.example:8443".into()
+            ))
+        );
+        assert_eq!(
+            defaults.get("content_cache_tls_verify"),
+            Some(&ovstorage::ConfigValue::Bool(false))
+        );
+    }
 
     /// The graph wiring that must stay in lockstep between the shipped TOML and
     /// its programmatic twin: `root`, and per layer its resolved `kind`
@@ -615,9 +685,7 @@ kind = "file"
         // use the one every REST fixture in this process uses. Initializing the
         // default here would make every gateway built afterwards in this process
         // fail to build.
-        let auth_root =
-            std::env::temp_dir().join(format!("ovstorage-rest-test-auth-{}", std::process::id()));
-        std::fs::create_dir_all(&auth_root).unwrap();
+        let auth_root = crate::test_utils::test_auth_root();
 
         // SAFETY: no plugin directory is configured, so nothing is dlopened.
         let error = unsafe {

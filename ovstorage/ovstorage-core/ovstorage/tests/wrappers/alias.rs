@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `AliasWrapper` behavior (address rewrite + reverse projection, visibility,
-//! alias-root synthesis, live root-update projection) and the `Stack`
+//! `AliasWrapper` behavior (address rewrite + reverse projection, alias-root
+//! synthesis, live root-update projection) and the `Stack`
 //! URL-canonicalization boundary.
 
 use std::collections::HashMap;
@@ -15,19 +15,20 @@ use futures::StreamExt as _;
 use ovstorage::layers::ALIAS_KIND;
 use ovstorage::{
     AddressVisibility, AliasSource, AliasState, AuthEvent, AuthEventStream, AuthenticateRequest,
-    BackendItemInfo, Body, CancellationToken, Capabilities, ChangeEvent, ChangeKind, ChangeStream,
-    ConfigValue, Connection, ConnectionAuthState, ConnectionChange, ConnectionId, ConnectionKey,
-    ConnectionRequest, ConnectionSource, ContinueWriteRequest, CopyRequest, CreateDirectoryOptions,
-    CreateDirectoryRequest, ErrorCode, InteractiveAuthCapability, Layer, LayerConfig,
-    LayerConnectionRequest, LayerHandle, LayerKindDescriptor, LayerSpec, ListOptions, ListPage,
-    ListRequest, ListVersionsOptions, ListVersionsRequest, LocalDelegate, ObjectInfo, ReadOptions,
-    ReadRequest, ReadResult, Request, Result, RootInfo, RootInfoChange, RootInfoSnapshot,
-    RootInfoUpdateStream, RouteSource, SecretBundle, Stack, StatOptions, StatRequest,
-    UpdateConnectionCredentialsRequest, UpdateMetadataOptions, UpdateMetadataRequest, Url,
-    UserMetadata, VersionPage, WatchDirectoryCursor, WatchDirectoryRequest, WriteOptions,
-    WriteRequest, WriteResult, WriteStep,
+    BackendFactory, BackendItemInfo, Body, CancellationToken, Capabilities, ChangeEvent,
+    ChangeKind, ChangeStream, ConfigValue, Connection, ConnectionAuthState, ConnectionChange,
+    ConnectionId, ConnectionKey, ConnectionRequest, ConnectionSource, ContinueWriteRequest,
+    CopyOptions, CopyRequest, CreateDirectoryOptions, CreateDirectoryRequest, ErrorCode,
+    InteractiveAuthCapability, Layer, LayerConfig, LayerConnectionRequest, LayerHandle,
+    LayerKindDescriptor, LayerSpec, ListOptions, ListRequest, ListStream, ListVersionsOptions,
+    ListVersionsRequest, LocalDelegate, ObjectInfo, ReadOptions, ReadRequest, ReadResult,
+    RedirectResultBatch, ReplaceConnectionRequest, Request, Result, RootInfo, RootInfoChange,
+    RootInfoSnapshot, RootInfoUpdateStream, RouteSource, SecretBundle, Stack, StatOptions,
+    StatRequest, UpdateConnectionCredentialsRequest, UpdateMetadataOptions, UpdateMetadataRequest,
+    Url, UserMetadata, WatchDirectoryRequest, WriteOptions, WriteRedirectBatch, WriteRequest,
+    WriteResult, WriteStep,
 };
-use ovstorage_plugin_core::{AliasRules, AliasWrapperFactory};
+use ovstorage_plugin_core::{AliasRules, AliasWrapperFactory, ROUTER_KIND, RouterFactoryImpl};
 
 use crate::common::*;
 
@@ -48,34 +49,6 @@ fn alias_request(
     if let Some(id) = id {
         config.insert("id".to_string(), ConfigValue::String(id.to_string()));
     }
-    Request::new(LayerConnectionRequest {
-        target: target.to_string(),
-        connection: ConnectionRequest {
-            backend_kind: ALIAS_KIND.to_string(),
-            config,
-            credentials: SecretBundle::default(),
-            persist: false,
-            display_name: None,
-        },
-    })
-}
-
-/// A `Request<LayerConnectionRequest>` adding a visibility-override rule
-/// `address → visibility` to the `target` layer.
-fn visibility_request(
-    target: &str,
-    address: &str,
-    visibility: &str,
-) -> Request<LayerConnectionRequest> {
-    let mut config = HashMap::new();
-    config.insert(
-        "address".to_string(),
-        ConfigValue::String(address.to_string()),
-    );
-    config.insert(
-        "visibility".to_string(),
-        ConfigValue::String(visibility.to_string()),
-    );
     Request::new(LayerConnectionRequest {
         target: target.to_string(),
         connection: ConnectionRequest {
@@ -149,6 +122,7 @@ struct AddressProbe {
     content: Vec<u8>,
     roots: Vec<RootInfo>,
     received: Mutex<Vec<Url>>,
+    invalidated: Mutex<Vec<Url>>,
 }
 
 impl AddressProbe {
@@ -157,11 +131,16 @@ impl AddressProbe {
             content: content.to_vec(),
             roots,
             received: Mutex::new(Vec::new()),
+            invalidated: Mutex::new(Vec::new()),
         })
     }
 
     fn last_received(&self) -> Url {
         self.received.lock().unwrap().last().cloned().unwrap()
+    }
+
+    fn invalidated(&self) -> Vec<Url> {
+        self.invalidated.lock().unwrap().clone()
     }
 }
 
@@ -173,6 +152,10 @@ impl Layer for AddressProbe {
 
     fn descriptor(&self) -> LayerKindDescriptor {
         wrapper_descriptor(PROBE_KIND)
+    }
+
+    fn invalidate_cached_metadata_subtree(&self, prefix: &Url) {
+        self.invalidated.lock().unwrap().push(prefix.clone());
     }
 
     async fn root_info_for(
@@ -233,20 +216,20 @@ impl Layer for AddressProbe {
         })
     }
 
-    async fn list(
+    async fn list_stream(
         &self,
         request: Request<ListRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
+    ) -> Result<ListStream> {
         let prefix = request.input.prefix;
         self.received.lock().unwrap().push(prefix.clone());
         // One item directly under the (physical) prefix, so projecting the item
         // address back to caller space is observable.
         let item = Url::parse(&format!("{prefix}item")).unwrap();
-        Ok(ListPage {
-            items: vec![probe_info(item, self.content.len() as u64)],
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter([Ok(probe_info(
+            item,
+            self.content.len() as u64,
+        ))])))
     }
 
     async fn write(
@@ -333,15 +316,15 @@ impl Layer for AddressProbe {
         &self,
         request: Request<ListVersionsRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let address = request.input.address;
         self.received.lock().unwrap().push(address.clone());
         // A single version entry at the (physical) address, so projecting the
         // item address back to caller space is observable.
-        Ok(VersionPage {
-            items: vec![probe_info(address, self.content.len() as u64)],
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter([Ok(probe_info(
+            address,
+            self.content.len() as u64,
+        ))])))
     }
 
     async fn get_latest_version(
@@ -398,10 +381,28 @@ impl Layer for AddressProbe {
             size: Some(self.content.len() as u64),
             mtime: None,
             at: SystemTime::now(),
-            cursor: WatchDirectoryCursor::default(),
         };
-        Ok(Box::new(std::iter::once(Ok(event))))
+        Ok(ChangeStream::from_iter(std::iter::once(Ok(event))))
     }
+}
+
+/// Drain the streamed listing under `prefix` through the stack.
+async fn list_items(stack: &Stack, prefix: &str) -> Vec<ObjectInfo> {
+    ovstorage::collect_complete_list_stream(
+        stack
+            .list_stream(
+                Request::new(ListRequest {
+                    prefix: Url::parse(prefix).unwrap(),
+                    options: ListOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap(),
+        usize::MAX,
+    )
+    .await
+    .unwrap()
 }
 
 /// A `Stack` whose root *is* the backend (no wrappers), so a test observes the
@@ -507,6 +508,362 @@ async fn a_fragment_is_refused_at_the_written_alias_ingress() {
     assert_eq!(info.address.as_str(), "alias:///v/obj");
 }
 
+#[tokio::test]
+async fn invalidate_cached_metadata_subtree_forwards_every_possible_dispatch_terminal() {
+    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
+    let stack = build_stack(
+        ALIAS_KIND,
+        Arc::new(AliasWrapperFactory::default()),
+        backend.clone(),
+        LayerConfig::new(),
+    )
+    .await
+    .unwrap();
+    stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///v/", "target:///r/"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    stack
+        .root()
+        .invalidate_cached_metadata_subtree(&Url::parse("alias:///v/dir/").unwrap());
+
+    let invalidated = backend.invalidated();
+    assert_eq!(invalidated.len(), 2);
+    assert_eq!(invalidated[0].as_str(), "alias:///v/dir/");
+    assert_eq!(invalidated[1].as_str(), "target:///r/dir/");
+}
+
+#[tokio::test]
+async fn invalidate_cached_metadata_subtree_above_alias_root_reaches_its_target() {
+    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
+    let stack = build_stack(
+        ALIAS_KIND,
+        Arc::new(AliasWrapperFactory::default()),
+        backend.clone(),
+        LayerConfig::new(),
+    )
+    .await
+    .unwrap();
+    stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///v/", "target:///r/"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    stack
+        .root()
+        .invalidate_cached_metadata_subtree(&Url::parse("alias:///").unwrap());
+
+    let invalidated = backend.invalidated();
+    assert_eq!(invalidated.len(), 2);
+    assert_eq!(invalidated[0].as_str(), "alias:///");
+    assert_eq!(invalidated[1].as_str(), "target:///r/");
+}
+
+/// The shipped composition the candidate fan-out was written for: an alias
+/// over a Router. The router owns the alias's TARGET space only, so the
+/// alias-space candidate reaches no child — it must be discarded quietly,
+/// because a sweep that behaves exactly as designed cannot be allowed to log a
+/// warning per candidate. The bare-backend tests above cannot show either half.
+#[tokio::test]
+async fn invalidate_cached_metadata_subtree_over_a_router_routes_only_the_owned_candidate() {
+    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
+    let stack = Stack::builder("wrapper")
+        .wrapper_factory(Arc::new(AliasWrapperFactory::default()))
+        .router_factory(Arc::new(RouterFactoryImpl))
+        .backend_factory(Arc::new(SharedBackendFactory {
+            backend: backend.clone(),
+        }))
+        .layer(LayerSpec::wrapper("wrapper", ALIAS_KIND, "router"))
+        .layer(LayerSpec::router(
+            "router",
+            ROUTER_KIND,
+            vec!["backend".into()],
+        ))
+        .layer(LayerSpec::backend("backend", PROBE_KIND))
+        .build()
+        .await
+        .unwrap();
+    stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///v/", "target:///r/"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let logs = {
+        let capture = ovstorage_test_log::ThreadLogs::start();
+        stack
+            .root()
+            .invalidate_cached_metadata_subtree(&Url::parse("alias:///v/dir/").unwrap());
+        capture.recording()
+    };
+
+    // The router discards `alias:///v/dir/` (no child route covers it) and
+    // routes the rewritten terminal to the only child that owns it.
+    let invalidated = backend.invalidated();
+    assert_eq!(
+        invalidated.iter().map(Url::as_str).collect::<Vec<_>>(),
+        ["target:///r/dir/"]
+    );
+    assert!(
+        logs.matching(tracing::Level::WARN, "matched no child route")
+            .is_empty(),
+        "the normal alias-over-router sweep must not warn: {:?}",
+        logs.matching(tracing::Level::WARN, "matched no child route")
+    );
+    assert_eq!(
+        logs.matching(tracing::Level::DEBUG, "matched no child route")
+            .len(),
+        1,
+        "the discard stays observable, one line per unowned candidate"
+    );
+}
+
+#[tokio::test]
+async fn invalidate_cached_metadata_subtree_follows_alias_roots_under_intermediate_targets() {
+    let backend = AddressProbe::new(b"x", vec![test_root("c:///")]);
+    let stack = Stack::builder("wrapper")
+        .wrapper_factory(Arc::new(AliasWrapperFactory::default()))
+        .router_factory(Arc::new(RouterFactoryImpl))
+        .backend_factory(Arc::new(SharedBackendFactory {
+            backend: backend.clone(),
+        }))
+        .layer(LayerSpec::wrapper("wrapper", ALIAS_KIND, "router"))
+        .layer(LayerSpec::router(
+            "router",
+            ROUTER_KIND,
+            vec!["backend".into()],
+        ))
+        .layer(LayerSpec::backend("backend", PROBE_KIND))
+        .build()
+        .await
+        .unwrap();
+    stack
+        .root()
+        .add_connection(alias_request("wrapper", None, "a:///", "b:///"), None)
+        .await
+        .unwrap();
+    stack
+        .root()
+        .add_connection(alias_request("wrapper", None, "b:///x/", "c:///"), None)
+        .await
+        .unwrap();
+
+    stack
+        .root()
+        .invalidate_cached_metadata_subtree(&Url::parse("a:///").unwrap());
+
+    assert_eq!(
+        backend
+            .invalidated()
+            .iter()
+            .map(Url::as_str)
+            .collect::<Vec<_>>(),
+        ["c:///"]
+    );
+
+    stack
+        .stat(
+            Request::new(StatRequest {
+                address: Url::parse("a:///x/foo").unwrap(),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.last_received().as_str(), "c:///foo");
+}
+
+#[tokio::test]
+async fn invalidate_cached_metadata_subtree_includes_intermediate_real_route_terminal() {
+    let backend = AddressProbe::new(b"x", vec![test_root("b:///x/")]);
+    let mut config = LayerConfig::new();
+    config.insert(
+        "aliases".into(),
+        ConfigValue::Toml(
+            "[[rule]]\nfrom = \"a:///\"\nto = \"b:///\"\n\
+             [[rule]]\nfrom = \"b:///\"\nto = \"c:///\"\n"
+                .into(),
+        ),
+    );
+    let stack = build_stack(
+        ALIAS_KIND,
+        Arc::new(AliasWrapperFactory::default()),
+        backend.clone(),
+        config,
+    )
+    .await
+    .unwrap();
+
+    let prefix = Url::parse("a:///x/").unwrap();
+    stack.root().invalidate_cached_metadata_subtree(&prefix);
+
+    let invalidated = backend.invalidated();
+    assert_eq!(invalidated.len(), 3);
+    assert_eq!(invalidated[0].as_str(), "a:///x/");
+    assert_eq!(invalidated[1].as_str(), "b:///x/");
+    assert_eq!(invalidated[2].as_str(), "c:///x/");
+
+    stack
+        .stat(
+            Request::new(StatRequest {
+                address: prefix,
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.last_received().as_str(), "b:///x/");
+}
+
+/// Hands out one of several pre-built backends by layer NAME, so a test can
+/// compose a Router over children it keeps typed handles to.
+struct NamedBackendFactory {
+    backends: HashMap<String, LayerHandle>,
+}
+
+#[async_trait]
+impl BackendFactory for NamedBackendFactory {
+    fn descriptor(&self) -> LayerKindDescriptor {
+        backend_descriptor(PROBE_KIND)
+    }
+
+    async fn create_backend(
+        &self,
+        name: &str,
+        _config: &LayerConfig,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<LayerHandle> {
+        Ok(self.backends[name].clone())
+    }
+}
+
+/// The disclosure gate composed end to end: a signed prefix over a two-hop
+/// alias chain, above a Router whose children own `b:///` and `c:///`. Data
+/// dispatch stops at the `b:///` root (as specific as the second rule), so the
+/// `c` child is never selected for the signed subtree — and the sweep must not
+/// hand it the signature either. Only the raw hop-0 candidate keeps the query,
+/// and no child route covers it; every derived candidate arrives query-free,
+/// which the metadata cache reads as every query spelling under the node.
+#[tokio::test]
+async fn invalidate_cached_metadata_subtree_withholds_a_signature_from_non_selected_terminals() {
+    let b_child = AddressProbe::new(b"x", vec![test_root("b:///")]);
+    let c_child = AddressProbe::new(b"x", vec![test_root("c:///")]);
+    let mut config = LayerConfig::new();
+    config.insert(
+        "aliases".into(),
+        ConfigValue::Toml(
+            "[[rule]]\nfrom = \"a:///\"\nto = \"b:///\"\n\
+             [[rule]]\nfrom = \"b:///\"\nto = \"c:///\"\n"
+                .into(),
+        ),
+    );
+    let mut wrapper_spec = LayerSpec::wrapper("wrapper", ALIAS_KIND, "router");
+    wrapper_spec.config = config;
+    let stack = Stack::builder("wrapper")
+        .wrapper_factory(Arc::new(AliasWrapperFactory::default()))
+        .router_factory(Arc::new(RouterFactoryImpl))
+        .backend_factory(Arc::new(NamedBackendFactory {
+            backends: HashMap::from([
+                ("b".to_string(), b_child.clone() as LayerHandle),
+                ("c".to_string(), c_child.clone() as LayerHandle),
+            ]),
+        }))
+        .layer(wrapper_spec)
+        .layer(LayerSpec::router(
+            "router",
+            ROUTER_KIND,
+            vec!["b".into(), "c".into()],
+        ))
+        .layer(LayerSpec::backend("b", PROBE_KIND))
+        .layer(LayerSpec::backend("c", PROBE_KIND))
+        .build()
+        .await
+        .unwrap();
+
+    // The premise: data dispatch for the signed subtree stops at the `b:///`
+    // root and never selects the `c` child.
+    stack
+        .stat(
+            Request::new(StatRequest {
+                address: Url::parse("a:///x/obj?X-Amz-Signature=deadbeef").unwrap(),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        b_child.last_received().as_str(),
+        "b:///x/obj?X-Amz-Signature=deadbeef"
+    );
+
+    stack.root().invalidate_cached_metadata_subtree(
+        &Url::parse("a:///x/?X-Amz-Signature=deadbeef").unwrap(),
+    );
+
+    assert_eq!(
+        b_child
+            .invalidated()
+            .iter()
+            .map(Url::as_str)
+            .collect::<Vec<_>>(),
+        ["b:///x/"],
+        "the selected terminal is swept, without the signature"
+    );
+    assert_eq!(
+        c_child
+            .invalidated()
+            .iter()
+            .map(Url::as_str)
+            .collect::<Vec<_>>(),
+        ["c:///x/"],
+        "the speculative terminal is swept query-free — never handed the signature"
+    );
+}
+
+#[tokio::test]
+async fn alias_connections_reject_presentation_and_unknown_fields() {
+    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
+    let stack = build_stack(
+        ALIAS_KIND,
+        Arc::new(AliasWrapperFactory::default()),
+        backend,
+        LayerConfig::new(),
+    )
+    .await
+    .unwrap();
+
+    for field in ["visibility", "address", "unexpected"] {
+        let mut request = alias_request("wrapper", None, "alias:///v/", "target:///r/");
+        request
+            .input
+            .connection
+            .config
+            .insert(field.to_string(), ConfigValue::String("hidden".to_string()));
+        let error = stack
+            .root()
+            .add_connection(request, None)
+            .await
+            .expect_err("alias schema must reject non-transform fields");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{field}");
+        assert!(error.message().contains("only `from`, `to`"), "{field}");
+    }
+}
+
 /// The injected ingress takes `Url` values, so its fragment is stripped by
 /// `canonicalize` and there is nothing left for a refusal to see. The rule it
 /// installs is the fragment-free one and it routes — which is what makes the
@@ -522,7 +879,6 @@ async fn an_injected_fragment_is_stripped_because_no_string_reaches_the_loader()
                 Url::parse("alias:///v/#note").unwrap(),
                 Url::parse("target:///r/#other").unwrap(),
             )],
-            visibility: Vec::new(),
         })),
         backend.clone(),
         LayerConfig::new(),
@@ -602,33 +958,26 @@ async fn alias_projects_versioned_address_pins_to_caller_space() {
     assert_eq!(info.address.as_str(), "alias:///v/obj");
     assert_eq!(info.versioned_address, pinned("alias:///v/obj"));
 
-    let page = stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("alias:///v/").unwrap(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page.items[0].address.as_str(), "alias:///v/item");
-    assert_eq!(page.items[0].versioned_address, pinned("alias:///v/item"));
+    let page = list_items(&stack, "alias:///v/").await;
+    assert_eq!(page[0].address.as_str(), "alias:///v/item");
+    assert_eq!(page[0].versioned_address, pinned("alias:///v/item"));
 
-    let versions = stack
-        .list_versions(
-            Request::new(ListVersionsRequest {
-                address: obj.clone(),
-                options: ListVersionsOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        versions.items[0].versioned_address,
-        pinned("alias:///v/obj")
-    );
+    let versions = ovstorage::collect_complete_list_stream(
+        stack
+            .list_versions(
+                Request::new(ListVersionsRequest {
+                    address: obj.clone(),
+                    options: ListVersionsOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap(),
+        usize::MAX,
+    )
+    .await
+    .unwrap();
+    assert_eq!(versions[0].versioned_address, pinned("alias:///v/obj"));
 
     let latest = stack
         .get_latest_version(
@@ -666,6 +1015,62 @@ async fn alias_projects_versioned_address_pins_to_caller_space() {
         .await
         .unwrap();
     assert_eq!(written.info.versioned_address, pinned("alias:///v/obj"));
+
+    // The other three ways a write result reaches a caller: the streamed
+    // slot, the completion of a redirected write, and a copy, whose result
+    // names the destination.
+    let streamed = stack
+        .write_stream(
+            Request::new(WriteRequest {
+                address: obj.clone(),
+                body: Body::Bytes(b"x".to_vec()),
+                options: WriteOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(streamed.info.address, obj);
+    assert_eq!(streamed.info.versioned_address, pinned("alias:///v/obj"));
+
+    let WriteStep::Done(continued) = stack
+        .continue_write(
+            Request::new(ContinueWriteRequest {
+                address: obj.clone(),
+                redirects: WriteRedirectBatch {
+                    continuation: Vec::new(),
+                    redirects: Vec::new(),
+                },
+                results: RedirectResultBatch {
+                    results: Vec::new(),
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the probe completes a continued write");
+    };
+    assert_eq!(continued.info.address, obj);
+    assert_eq!(continued.info.versioned_address, pinned("alias:///v/obj"));
+
+    let WriteStep::Done(copied) = stack
+        .copy(
+            Request::new(CopyRequest {
+                source: obj.clone(),
+                destination: Url::parse("alias:///v/copy").unwrap(),
+                options: CopyOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the probe completes a copy");
+    };
+    assert_eq!(copied.info.address.as_str(), "alias:///v/copy");
+    assert_eq!(copied.info.versioned_address, pinned("alias:///v/copy"));
 
     let updated = stack
         .update_metadata(
@@ -853,17 +1258,8 @@ async fn alias_resolves_bounded_multi_hop_chain() {
     assert_eq!(info.address.as_str(), "mid:///m/obj");
 
     // List items under a chained prefix round-trip the same way.
-    let page = stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("my:///").unwrap(),
-                options: Default::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page.items[0].address.as_str(), "my:///item");
+    let page = list_items(&stack, "my:///").await;
+    assert_eq!(page[0].address.as_str(), "my:///item");
 }
 
 #[tokio::test]
@@ -939,17 +1335,8 @@ async fn alias_physical_space_caller_is_not_projected() {
     assert_eq!(backend.last_received().as_str(), "target:///r/obj");
     assert_eq!(info.address.as_str(), "target:///r/obj");
 
-    let page = stack
-        .list(
-            Request::new(ListRequest {
-                prefix: Url::parse("target:///r/").unwrap(),
-                options: Default::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page.items[0].address.as_str(), "target:///r/item");
+    let page = list_items(&stack, "target:///r/").await;
+    assert_eq!(page[0].address.as_str(), "target:///r/item");
 }
 
 #[tokio::test]
@@ -1053,206 +1440,7 @@ async fn alias_excludes_dangling_chain_from_advertised_roots() {
 }
 
 #[tokio::test]
-async fn alias_chain_through_suppressed_intermediate_namespace() {
-    // The load-bearing chain shape: a caller-visible alias
-    // chains through an intermediate namespace that is suppressed by
-    // construction. Dispatch through the chain works (suppression binds the
-    // caller-supplied address only), the outer alias advertises Live, and the
-    // suppressed intermediate is neither advertised nor directly addressable.
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml(
-            "[[rule]]\nfrom = \"my:///\"\nto = \"mid:///m/\"\n\
-             [[rule]]\nfrom = \"mid:///\"\nto = \"target:///r/\"\n"
-                .into(),
-        ),
-    );
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml("[[entry]]\naddress = \"mid:///\"\nvisibility = \"suppressed\"\n".into()),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend.clone(),
-        config,
-    )
-    .await
-    .unwrap();
-
-    // Dispatch through the chain succeeds even though the intermediate
-    // namespace is suppressed.
-    let info = stack
-        .stat(
-            Request::new(StatRequest {
-                address: Url::parse("my:///obj").unwrap(),
-                options: StatOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(backend.last_received().as_str(), "target:///r/m/obj");
-    assert_eq!(info.address.as_str(), "my:///obj");
-
-    // A direct request into the suppressed intermediate is NoRoute.
-    let error = stack
-        .stat(
-            Request::new(StatRequest {
-                address: Url::parse("mid:///m/obj").unwrap(),
-                options: StatOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::NoRoute);
-
-    // Advertisement: the outer alias is Live; the suppressed intermediate's
-    // alias root does not appear.
-    let (snapshot, _) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    let roots: Vec<&str> = snapshot.roots.iter().map(|r| r.root.as_str()).collect();
-    assert!(
-        roots.contains(&"my:///"),
-        "outer alias advertised: {roots:?}"
-    );
-    assert!(
-        !roots.iter().any(|root| root.starts_with("mid:")),
-        "suppressed intermediate stays unadvertised: {roots:?}"
-    );
-    let outer = snapshot
-        .roots
-        .iter()
-        .find(|root| root.root.as_str() == "my:///")
-        .unwrap();
-    assert_eq!(outer.alias_state, Some(AliasState::Live));
-}
-
-#[tokio::test]
-async fn alias_synthesizes_live_alias_root_and_marks_hidden() {
-    // Inner roots: target:///r/ (Visible) and target:///h/ (Hidden via rule).
-    // Aliases: alias:///v/ → target:///r/ (synthesized Live). The Hidden
-    // target remains in the snapshot with its effective visibility marked.
-    let backend = AddressProbe::new(
-        b"x",
-        vec![test_root("target:///r/"), test_root("target:///h/")],
-    );
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///v/\"\nto = \"target:///r/\"\n".into()),
-    );
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[entry]]\naddress = \"target:///h/\"\nvisibility = \"hidden\"\n".into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (snapshot, _) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    // Hidden root retained; Visible target + synthesized alias remain.
-    let roots: Vec<&str> = snapshot.roots.iter().map(|r| r.root.as_str()).collect();
-    assert!(
-        roots.contains(&"target:///r/"),
-        "visible target kept: {roots:?}"
-    );
-    assert!(
-        roots.contains(&"alias:///v/"),
-        "alias synthesized: {roots:?}"
-    );
-    assert!(
-        roots.contains(&"target:///h/"),
-        "hidden target retained: {roots:?}"
-    );
-
-    let hidden = snapshot
-        .roots
-        .iter()
-        .find(|r| r.root.as_str() == "target:///h/")
-        .unwrap();
-    assert!(!hidden.visible);
-    assert_eq!(hidden.visibility, AddressVisibility::Hidden);
-
-    let alias = snapshot
-        .roots
-        .iter()
-        .find(|r| r.root.as_str() == "alias:///v/")
-        .unwrap();
-    assert!(alias.visible);
-    assert_eq!(alias.visibility, AddressVisibility::Visible);
-    assert_eq!(alias.alias_state, Some(AliasState::Live));
-    // A construction-time alias advertises `Static { Programmatic }` — the
-    // real seeded source, not a hardcode.
-    match &alias.source {
-        RouteSource::Alias { to, alias_source } => {
-            assert_eq!(to.as_str(), "target:///r/");
-            assert_eq!(
-                *alias_source,
-                AliasSource::Static {
-                    layer: ovstorage::ConfigLayer::Programmatic
-                }
-            );
-        }
-        other => panic!("expected RouteSource::Alias, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn hidden_alias_mount_appears_in_snapshot_marked_hidden() {
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///h/\"\nto = \"target:///r/\"\n".into()),
-    );
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml("[[entry]]\naddress = \"alias:///h/\"\nvisibility = \"hidden\"\n".into()),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (snapshot, _) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    let alias = snapshot
-        .roots
-        .iter()
-        .find(|root| root.root.as_str() == "alias:///h/")
-        .expect("hidden alias mount remains advertised for routing");
-    assert!(!alias.visible);
-    assert_eq!(alias.visibility, AddressVisibility::Hidden);
-    assert_eq!(alias.alias_state, Some(AliasState::Live));
-}
-
-#[tokio::test]
-async fn alias_preserves_incoming_hidden_and_omits_incoming_suppressed_roots() {
+async fn alias_preserves_incoming_visibility_metadata_without_filtering() {
     let mut hidden = test_root("target:///hidden/");
     hidden.visible = false;
     hidden.visibility = AddressVisibility::Hidden;
@@ -1263,7 +1451,7 @@ async fn alias_preserves_incoming_hidden_and_omits_incoming_suppressed_roots() {
     let stack = build_stack(
         ALIAS_KIND,
         Arc::new(AliasWrapperFactory::default()),
-        backend,
+        backend.clone(),
         LayerConfig::new(),
     )
     .await
@@ -1281,14 +1469,119 @@ async fn alias_preserves_incoming_hidden_and_omits_incoming_suppressed_roots() {
         .expect("an incoming Hidden root remains routable");
     assert!(!hidden.visible);
     assert_eq!(hidden.visibility, AddressVisibility::Hidden);
-    assert!(
-        snapshot
-            .roots
-            .iter()
-            .all(|root| root.root.as_str() != "target:///suppressed/"),
-        "an incoming Suppressed root must remain secret: {:?}",
-        snapshot.roots,
+    let suppressed = snapshot
+        .roots
+        .iter()
+        .find(|root| root.root.as_str() == "target:///suppressed/")
+        .expect("alias passes through presentation and policy metadata");
+    assert!(!suppressed.visible);
+    assert_eq!(suppressed.visibility, AddressVisibility::Suppressed);
+
+    // The marker is carried, not enforced: alias is a transform, so a caller
+    // naming an address beneath a Suppressed root is dispatched unchanged.
+    // Refusing it is the authorization layer's job.
+    let info = stat_addr(&stack, "target:///suppressed/obj").await.unwrap();
+    assert_eq!(info.address.as_str(), "target:///suppressed/obj");
+    assert_eq!(backend.last_received().as_str(), "target:///suppressed/obj");
+    let hidden_info = stat_addr(&stack, "target:///hidden/obj").await.unwrap();
+    assert_eq!(hidden_info.address.as_str(), "target:///hidden/obj");
+    assert_eq!(backend.last_received().as_str(), "target:///hidden/obj");
+}
+
+/// Backend that emits a fixed initial snapshot and a single `Snapshot` update
+/// on its update stream, letting tests compare the `AliasWrapper` projection
+/// of initial and live roots arriving via the stream.
+struct RootStreamProbe {
+    snapshot_roots: Vec<RootInfo>,
+    update_roots: Vec<RootInfo>,
+}
+
+impl RootStreamProbe {
+    fn new(update_roots: Vec<RootInfo>) -> Arc<Self> {
+        Arc::new(Self {
+            snapshot_roots: Vec::new(),
+            update_roots,
+        })
+    }
+}
+
+#[async_trait]
+impl Layer for RootStreamProbe {
+    fn name(&self) -> &str {
+        "backend"
+    }
+
+    fn descriptor(&self) -> LayerKindDescriptor {
+        backend_descriptor(PROBE_KIND)
+    }
+
+    async fn list_address_roots(
+        &self,
+        _cx: &ovstorage::Extensions,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
+        let update = RootInfoChange::Snapshot(self.update_roots.clone());
+        let stream: RootInfoUpdateStream = Box::pin(futures::stream::iter(vec![Ok(update)]));
+        Ok((
+            RootInfoSnapshot {
+                roots: self.snapshot_roots.clone(),
+                updates: true,
+            },
+            Some(stream),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn alias_projects_live_root_update_stream() {
+    // The initial snapshot is empty; roots arrive via the update stream.
+    // The wrapper applies alias synthesis to stream updates the same way it
+    // does to the snapshot, and passes through incoming visibility markers.
+    let mut hidden = test_root("target:///h/");
+    hidden.visible = false;
+    hidden.visibility = AddressVisibility::Hidden;
+    let backend = RootStreamProbe::new(vec![test_root("target:///r/"), hidden]);
+    let mut config = LayerConfig::new();
+    config.insert(
+        "aliases".into(),
+        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///v/\"\nto = \"target:///r/\"\n".into()),
     );
+    let stack = build_stack(
+        ALIAS_KIND,
+        Arc::new(AliasWrapperFactory::default()),
+        backend,
+        config,
+    )
+    .await
+    .unwrap();
+
+    let (_snapshot, stream) = stack
+        .root()
+        .list_address_roots(&ovstorage::Extensions::new(), None)
+        .await
+        .unwrap();
+    let mut stream = stream.expect("backend advertises an update stream");
+    let change = stream.next().await.expect("one root update").unwrap();
+    let roots = match change {
+        RootInfoChange::Snapshot(roots) => roots,
+        other => panic!("expected a projected Snapshot, got {other:?}"),
+    };
+    assert!(
+        roots
+            .iter()
+            .any(|root| root.root.as_str() == "target:///r/"),
+        "visible target kept on the stream: {roots:?}"
+    );
+    assert!(
+        roots.iter().any(|root| root.root.as_str() == "alias:///v/"),
+        "alias synthesized on the stream: {roots:?}"
+    );
+    let hidden = roots
+        .iter()
+        .find(|root| root.root.as_str() == "target:///h/")
+        .expect("hidden root retained on the stream");
+    assert!(!hidden.visible);
+    assert_eq!(hidden.visibility, AddressVisibility::Hidden);
 }
 
 #[test]
@@ -1833,335 +2126,6 @@ async fn alias_root_deltas_are_computed_in_rule_swap_order_too() {
 /// Backend whose `list_address_roots` returns configured initial roots and an
 /// update stream that emits one configured `Snapshot`. Lets tests compare the
 /// `AliasWrapper` projection of initial and live roots.
-struct RootStreamProbe {
-    snapshot_roots: Vec<RootInfo>,
-    update_roots: Vec<RootInfo>,
-}
-
-impl RootStreamProbe {
-    fn new(update_roots: Vec<RootInfo>) -> Arc<Self> {
-        Arc::new(Self {
-            snapshot_roots: Vec::new(),
-            update_roots,
-        })
-    }
-
-    fn with_snapshot(snapshot_roots: Vec<RootInfo>, update_roots: Vec<RootInfo>) -> Arc<Self> {
-        Arc::new(Self {
-            snapshot_roots,
-            update_roots,
-        })
-    }
-}
-
-#[async_trait]
-impl Layer for RootStreamProbe {
-    fn name(&self) -> &str {
-        "backend"
-    }
-
-    fn descriptor(&self) -> LayerKindDescriptor {
-        backend_descriptor(PROBE_KIND)
-    }
-
-    async fn list_address_roots(
-        &self,
-        _cx: &ovstorage::Extensions,
-        _cancel: Option<CancellationToken>,
-    ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
-        let update = RootInfoChange::Snapshot(self.update_roots.clone());
-        let stream: RootInfoUpdateStream = Box::pin(futures::stream::iter(vec![Ok(update)]));
-        Ok((
-            RootInfoSnapshot {
-                roots: self.snapshot_roots.clone(),
-                updates: true,
-            },
-            Some(stream),
-        ))
-    }
-}
-
-#[tokio::test]
-async fn alias_projects_live_root_update_stream() {
-    // The initial snapshot is empty; roots arrive later via the update stream.
-    // The wrapper applies the same visibility filtering + alias synthesis to
-    // stream updates as to the snapshot — the streaming projection of updates.
-    // Hidden roots remain marked, suppressed roots never leak, and the alias
-    // is synthesized from the arriving target root.
-    let backend = RootStreamProbe::new(vec![
-        test_root("target:///r/"),
-        test_root("target:///h/"),
-        test_root("target:///s/"),
-    ]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///v/\"\nto = \"target:///r/\"\n".into()),
-    );
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[entry]]\naddress = \"target:///h/\"\nvisibility = \"hidden\"\n\n\
-             [[entry]]\naddress = \"target:///s/\"\nvisibility = \"suppressed\"\n"
-                .into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (_snapshot, stream) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    let mut stream = stream.expect("backend advertises an update stream");
-    use futures::StreamExt as _;
-    let change = stream.next().await.expect("one root update").unwrap();
-    let roots = match change {
-        RootInfoChange::Snapshot(roots) => roots,
-        other => panic!("expected a projected Snapshot, got {other:?}"),
-    };
-    assert!(
-        roots
-            .iter()
-            .any(|root| root.root.as_str() == "target:///r/"),
-        "visible target kept on the stream: {roots:?}"
-    );
-    assert!(
-        roots.iter().any(|root| root.root.as_str() == "alias:///v/"),
-        "alias synthesized on the stream: {roots:?}"
-    );
-    let hidden = roots
-        .iter()
-        .find(|root| root.root.as_str() == "target:///h/")
-        .expect("hidden root retained on the stream");
-    assert!(!hidden.visible);
-    assert_eq!(hidden.visibility, AddressVisibility::Hidden);
-    assert!(
-        roots
-            .iter()
-            .all(|root| root.root.as_str() != "target:///s/"),
-        "suppressed root omitted from the stream: {roots:?}"
-    );
-}
-
-#[tokio::test]
-async fn suppressed_rule_omits_root_from_snapshot_and_stream() {
-    let root = test_root("target:///secret/");
-    let backend = RootStreamProbe::with_snapshot(vec![root.clone()], vec![root]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[entry]]\naddress = \"target:///secret/\"\nvisibility = \"suppressed\"\n".into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (snapshot, stream) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    assert!(
-        snapshot.roots.is_empty(),
-        "suppressed root omitted from snapshot: {:?}",
-        snapshot.roots,
-    );
-
-    let mut stream = stream.expect("backend advertises an update stream");
-    let change = stream.next().await.expect("one root update").unwrap();
-    let roots = match change {
-        RootInfoChange::Snapshot(roots) => roots,
-        other => panic!("expected a projected Snapshot, got {other:?}"),
-    };
-    assert!(
-        roots.is_empty(),
-        "suppressed root omitted from stream: {roots:?}"
-    );
-}
-
-#[tokio::test]
-async fn alias_root_info_for_reports_alias_facing_root() {
-    // root_info_for of a deeper object URL under an alias reports the alias-facing
-    // root prefix + RouteSource::Alias + AliasState::Live, not the inner target.
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///v/\"\nto = \"target:///r/\"\n".into()),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let info = stack
-        .root()
-        .root_info_for(
-            &Url::parse("alias:///v/obj").unwrap(),
-            &ovstorage::Extensions::new(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(info.root.as_str(), "alias:///v/");
-    assert_eq!(info.alias_state, Some(AliasState::Live));
-    match &info.source {
-        RouteSource::Alias { to, .. } => assert_eq!(to.as_str(), "target:///r/"),
-        other => panic!("expected RouteSource::Alias, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn alias_root_info_for_matches_hidden_alias_advertisement() {
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///h/\"\nto = \"target:///r/\"\n".into()),
-    );
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml("[[entry]]\naddress = \"alias:///h/\"\nvisibility = \"hidden\"\n".into()),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (snapshot, _) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    let advertised = snapshot
-        .roots
-        .iter()
-        .find(|root| root.root.as_str() == "alias:///h/")
-        .expect("hidden alias remains in the routing snapshot");
-    let info = stack
-        .root()
-        .root_info_for(
-            &Url::parse("alias:///h/object").unwrap(),
-            &ovstorage::Extensions::new(),
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(info.root, advertised.root);
-    assert_eq!(info.visibility, advertised.visibility);
-    assert_eq!(info.visibility, AddressVisibility::Hidden);
-    assert!(!info.visible);
-}
-
-#[tokio::test]
-async fn direct_root_info_for_uses_most_restrictive_visibility() {
-    let locally_hidden = test_root("target:///locally-hidden/");
-    let mut upstream_hidden = test_root("target:///upstream-hidden/");
-    upstream_hidden.visibility = AddressVisibility::Hidden;
-    upstream_hidden.visible = false;
-    let backend = AddressProbe::new(b"x", vec![locally_hidden, upstream_hidden]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[entry]]\naddress = \"target:///locally-hidden/\"\nvisibility = \"hidden\"\n\
-             [[entry]]\naddress = \"target:///upstream-hidden/\"\nvisibility = \"visible\"\n"
-                .into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    for address in [
-        "target:///locally-hidden/object",
-        "target:///upstream-hidden/object",
-    ] {
-        let info = stack
-            .root()
-            .root_info_for(
-                &Url::parse(address).unwrap(),
-                &ovstorage::Extensions::new(),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(info.visibility, AddressVisibility::Hidden, "{address}");
-        assert!(!info.visible, "{address}");
-    }
-}
-
-#[tokio::test]
-async fn alias_rejects_suppressed_address() {
-    let backend = CacheProbe::new(b"x", Vec::new());
-    let mut config = LayerConfig::new();
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[entry]]\naddress = \"mem:///secret/\"\nvisibility = \"suppressed\"\n".into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let error = stack
-        .stat(
-            Request::new(StatRequest {
-                address: Url::parse("mem:///secret/obj").unwrap(),
-                options: StatOptions::default(),
-            }),
-            None,
-        )
-        .await
-        .unwrap_err();
-    // Suppressed rejection is `NoRoute` — indistinguishable from an
-    // unconfigured namespace, so the suppressed configuration never leaks.
-    assert_eq!(error.code(), ErrorCode::NoRoute);
-}
-
-// ---------------------------------------------------------------------------
-// Connection-owning AliasWrapper (runtime alias/visibility CRUD)
-//
-// The wrapper is named "wrapper" by `build_stack`, so `target = "wrapper"`.
-// ---------------------------------------------------------------------------
-
-/// Build an `alias` wrapper with no construction-time rules over a backend
-/// advertising `roots`, so every rule enters through `add_connection`.
 async fn empty_alias_stack(backend: LayerHandle) -> Stack {
     build_stack(
         ALIAS_KIND,
@@ -2173,9 +2137,6 @@ async fn empty_alias_stack(backend: LayerHandle) -> Stack {
     .unwrap()
 }
 
-/// A backend whose `list_address_roots` can be pinned open on a gate, standing
-/// in for an inner layer that stalls (or never answers) the root re-query the
-/// alias wrapper runs after a rule mutation commits.
 struct StallingRoots {
     roots: Vec<RootInfo>,
     stall: std::sync::atomic::AtomicBool,
@@ -2267,6 +2228,9 @@ impl ConnectedBackend {
                 // The backend stamps its own instance name, as every
                 // connection-owning leaf does.
                 owning_target: Some("backend".to_string()),
+                access_mode: None,
+                visible: None,
+                realm: None,
             },
         })
     }
@@ -2776,381 +2740,6 @@ async fn alias_add_after_snapshot_emits_synthesized_root() {
     }
 }
 
-/// Patching a hidden rule visible must not install a rule the loader refuses.
-///
-/// A credential-bearing prefix loads while it HIDES: matching ignores
-/// userinfo, so the rule hides more than it spells, which is the safe
-/// direction. `update_connection_attributes` is the one operation that turns
-/// that same rule `Visible`, where the identical widening publishes a path
-/// under every credential — the state the loader refuses. Validating only
-/// where a rule enters the set left the refusal asserted at one door and
-/// unenforced at the other.
-#[tokio::test]
-async fn patching_a_credential_bearing_rule_visible_is_refused() {
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let stack = empty_alias_stack(backend).await;
-
-    // Hiding with a credential in the prefix is allowed, and the test would
-    // prove nothing if it were not: this is the rule the patch acts on.
-    let hidden = stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "https://reader:token@h.invalid/team/", "hidden"),
-            None,
-        )
-        .await
-        .expect("hiding more than the rule spells is the safe direction");
-
-    let error = stack
-        .root()
-        .update_connection_attributes(
-            Request::new(ovstorage::UpdateConnectionAttributesRequest {
-                key: ConnectionKey {
-                    target: "wrapper".to_string(),
-                    id: hidden.id.clone(),
-                },
-                patch: ovstorage::AttributePatch {
-                    visible: Some(true),
-                    ..Default::default()
-                },
-            }),
-            None,
-        )
-        .await
-        .expect_err("a patch must not reach a state `add_connection` refuses");
-    assert_eq!(error.code(), ErrorCode::InvalidArgument);
-
-    // And the refused patch left the rule set alone, observed through a later
-    // add: `add_connection` validates the WHOLE candidate set, so a patched
-    // rule that had leaked into it would fail this unrelated add with an error
-    // naming a rule the operator did not touch. The mutation happens on a
-    // clone inside the commit closure and the `?` returns before the swap, so
-    // this holds today; asserting it means moving the validation out of that
-    // closure cannot quietly stop it being true.
-    stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "https://h.invalid/unrelated/", "hidden"),
-            None,
-        )
-        .await
-        .expect("the refused patch must not have entered the rule set");
-
-    // The control: the same patch on a credential-less rule is ordinary, so
-    // the guard is not refusing every visibility patch.
-    let plain = stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "https://h.invalid/other/", "hidden"),
-            None,
-        )
-        .await
-        .expect("a credential-less hidden rule adds");
-    stack
-        .root()
-        .update_connection_attributes(
-            Request::new(ovstorage::UpdateConnectionAttributesRequest {
-                key: ConnectionKey {
-                    target: "wrapper".to_string(),
-                    id: plain.id.clone(),
-                },
-                patch: ovstorage::AttributePatch {
-                    visible: Some(true),
-                    ..Default::default()
-                },
-            }),
-            None,
-        )
-        .await
-        .expect("making an ordinary hidden rule visible must still work");
-}
-
-/// A runtime visibility add must not smuggle in a second spelling of a scope
-/// the operator already hid.
-///
-/// The two spellings tie on rank, so `visibility_of_in`'s `max_by_key` returns
-/// whichever the iterator reaches last — the runtime-added one. A `Visible`
-/// added after a configured `Hidden` therefore silently re-advertises the
-/// hidden subtree with no error surfaced. That is the fail-open the load-time
-/// rejection exists to prevent, and it was reachable because only the config
-/// path and the `Alias` fragment validated; the `Visibility` fragment did not.
-#[tokio::test]
-async fn a_runtime_visibility_add_cannot_collide_with_a_configured_scope() {
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    // `[[visibility]]`, not `[[rule]]` — the visibility table has its own shape,
-    // and a mis-spelled fixture parses to an EMPTY rule set, which is how the
-    // first version of this test passed against the unfixed code.
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[visibility]]\naddress = \"alias:///team/\"\nvisibility = \"hidden\"\n".into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    // The slashless spelling of the SAME scope, with the opposite verdict.
-    let error = stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "alias:///team", "visible"),
-            None,
-        )
-        .await
-        .expect_err("a colliding spelling must be refused, not silently applied");
-    assert_eq!(error.code(), ErrorCode::InvalidArgument);
-
-    // The control: a genuinely different scope still adds, so the check is not
-    // simply refusing every runtime visibility rule.
-    stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "alias:///other/", "visible"),
-            None,
-        )
-        .await
-        .expect("an unrelated scope must still be accepted");
-}
-
-#[tokio::test]
-async fn alias_visibility_override_emits_root_change() {
-    // Hiding a live alias's `from` at runtime retains its synthesized root and
-    // marks the visibility change as an Updated event.
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///v/\"\nto = \"target:///r/\"\n".into()),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (snapshot, stream) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    assert!(
-        snapshot
-            .roots
-            .iter()
-            .any(|root| root.root.as_str() == "alias:///v/"),
-        "alias advertised before hiding",
-    );
-    let mut stream = stream.expect("update stream");
-
-    stack
-        .root()
-        .add_connection(visibility_request("wrapper", "alias:///v/", "hidden"), None)
-        .await
-        .unwrap();
-
-    let change = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("a root change is emitted")
-        .expect("stream is not terminated")
-        .unwrap();
-    let updated = match change {
-        RootInfoChange::Updated(roots) => roots,
-        other => panic!("expected Updated, got {other:?}"),
-    };
-    let alias = updated
-        .iter()
-        .find(|root| root.root.as_str() == "alias:///v/")
-        .expect("the now-hidden alias root is updated");
-    assert!(!alias.visible);
-    assert_eq!(alias.visibility, AddressVisibility::Hidden);
-    assert_eq!(alias.alias_state, Some(AliasState::Live));
-}
-
-#[tokio::test]
-async fn alias_suppression_override_emits_root_removal() {
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "aliases".into(),
-        ConfigValue::Toml("[[rule]]\nfrom = \"alias:///v/\"\nto = \"target:///r/\"\n".into()),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let (snapshot, stream) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    assert!(
-        snapshot
-            .roots
-            .iter()
-            .any(|root| root.root.as_str() == "alias:///v/"),
-        "alias advertised before suppression",
-    );
-    let mut stream = stream.expect("update stream");
-
-    stack
-        .root()
-        .add_connection(visibility_request("wrapper", "alias:///", "hidden"), None)
-        .await
-        .unwrap();
-
-    let change = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("a root change is emitted")
-        .expect("stream is not terminated")
-        .unwrap();
-    let updated = match change {
-        RootInfoChange::Updated(roots) => roots,
-        other => panic!("expected Updated, got {other:?}"),
-    };
-    assert_eq!(updated.len(), 1, "only the alias root changes: {updated:?}");
-    assert_eq!(updated[0].root.as_str(), "alias:///v/");
-    assert_eq!(updated[0].visibility, AddressVisibility::Hidden);
-    assert!(!updated[0].visible);
-
-    stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "alias:///v/", "suppressed"),
-            None,
-        )
-        .await
-        .unwrap();
-
-    let change = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("a root change is emitted")
-        .expect("stream is not terminated")
-        .unwrap();
-    let removed = match change {
-        RootInfoChange::Removed(roots) => roots,
-        other => panic!("expected Removed, got {other:?}"),
-    };
-    assert_eq!(
-        removed.len(),
-        1,
-        "only the suppressed alias root is removed: {removed:?}"
-    );
-    assert_eq!(removed[0].root.as_str(), "alias:///v/");
-}
-
-#[tokio::test]
-async fn alias_remove_does_not_leak_suppressed_target() {
-    // An alias into a suppressed physical target: removing it emits only the
-    // alias root, never the suppressed target, and both namespaces become
-    // NoRoute-indistinguishable from never-configured.
-    let backend = AddressProbe::new(b"x", vec![test_root("target:///r/")]);
-    let mut config = LayerConfig::new();
-    config.insert(
-        "visibility".into(),
-        ConfigValue::Toml(
-            "[[entry]]\naddress = \"target:///r/\"\nvisibility = \"suppressed\"\n".into(),
-        ),
-    );
-    let stack = build_stack(
-        ALIAS_KIND,
-        Arc::new(AliasWrapperFactory::default()),
-        backend,
-        config,
-    )
-    .await
-    .unwrap();
-
-    let connection = stack
-        .root()
-        .add_connection(
-            alias_request("wrapper", None, "alias:///v/", "target:///r/"),
-            None,
-        )
-        .await
-        .unwrap();
-
-    let (_snapshot, stream) = stack
-        .root()
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .unwrap();
-    let mut stream = stream.expect("update stream");
-
-    stack
-        .root()
-        .remove_connection(connection_key("wrapper", &connection.id), None)
-        .await
-        .unwrap();
-
-    // The wrapper emits root changes from a task detached from the mutating
-    // caller, so the earlier add's `Added` can land on this subscription too;
-    // take items until the removal's `Removed` arrives.
-    let removed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let change = stream
-                .next()
-                .await
-                .expect("stream is not terminated")
-                .unwrap();
-            if let RootInfoChange::Removed(roots) = change {
-                return roots;
-            }
-        }
-    })
-    .await
-    .expect("a root removal is emitted");
-    assert!(
-        removed
-            .iter()
-            .all(|root| !root.root.as_str().starts_with("target:")),
-        "the suppressed target must not leak on removal: {removed:?}",
-    );
-    assert!(
-        removed
-            .iter()
-            .any(|root| root.root.as_str() == "alias:///v/"),
-        "only the alias root is removed: {removed:?}",
-    );
-
-    // Both namespaces are now NoRoute — the alias (unconfigured) and its former
-    // suppressed target (still suppressed) look identical from outside.
-    assert_eq!(
-        stack
-            .root()
-            .root_info_for(
-                &Url::parse("alias:///v/obj").unwrap(),
-                &ovstorage::Extensions::new(),
-                None,
-            )
-            .await
-            .unwrap_err()
-            .code(),
-        ErrorCode::NoRoute,
-    );
-    assert_eq!(
-        stat_addr(&stack, "target:///r/obj")
-            .await
-            .unwrap_err()
-            .code(),
-        ErrorCode::NoRoute,
-    );
-}
-
 #[tokio::test]
 async fn alias_connection_stream_subscribe_before_snapshot_loses_nothing() {
     // subscribe-before-snapshot: an add whose row is already in the snapshot,
@@ -3634,6 +3223,32 @@ impl Layer for AuthProbe {
         Ok(Box::new(events.into_iter()))
     }
 
+    /// Answers for the scripted backend connection; fails like
+    /// `update_connection_credentials` when `cred_update_error` is set.
+    async fn current_access_token(
+        &self,
+        key: Request<ConnectionKey>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<ovstorage::AccessToken> {
+        self.credential_keys.lock().unwrap().push(key.input);
+        if let Some(backend_id) = &self.cred_update_error {
+            return Err(ovstorage::Error::new(
+                ErrorCode::AuthRequired,
+                "token read from s3://private-bucket/tenant failed",
+            )
+            .with_context(ovstorage::ErrorContext::Auth {
+                connection_id: ConnectionId(backend_id.clone()),
+                reason: None,
+                expired_at: None,
+            }));
+        }
+        Ok(ovstorage::AccessToken {
+            access_token: ovstorage::SecretBytes(b"backend-token".to_vec()),
+            expires_at: None,
+            generation: 7,
+        })
+    }
+
     async fn update_connection_credentials(
         &self,
         request: Request<UpdateConnectionCredentialsRequest>,
@@ -3700,6 +3315,9 @@ fn backend_connection(id: &str) -> Connection {
         last_probed: Some(SystemTime::UNIX_EPOCH),
         user_metadata: UserMetadata::default(),
         owning_target: None,
+        access_mode: None,
+        visible: None,
+        realm: None,
     }
 }
 
@@ -3793,6 +3411,70 @@ async fn alias_auth_delegates_to_backend_connection_and_reprojects_succeeded() {
         credentials.is_none(),
         "delegated Succeeded credentials must be scrubbed"
     );
+}
+
+#[tokio::test]
+async fn alias_auth_edge_cases_are_typed() {
+    let backend = AuthProbe::new(
+        vec![
+            owned_root("target:///r/", "backend-conn"),
+            // A static route with NO owning connection.
+            test_root("static:///s/"),
+        ],
+        backend_connection("backend-conn"),
+    );
+    let stack = empty_alias_stack(backend.clone()).await;
+
+    // Dangling: the alias target has no serving route at all.
+    let dangling = stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///dangling/", "nowhere:///x/"),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = stack
+        .root()
+        .authenticate_connection(auth_request_for("wrapper", &dangling.id), None)
+        .await
+        .err()
+        .expect("delegation must fail typed");
+    assert_eq!(err.code(), ErrorCode::NoRoute);
+    assert!(err.message().contains("cannot delegate auth"), "{err}");
+
+    // Connectionless: the terminal is served by a static route.
+    let static_alias = stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///static/", "static:///s/"),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = stack
+        .root()
+        .authenticate_connection(auth_request_for("wrapper", &static_alias.id), None)
+        .await
+        .err()
+        .expect("delegation must fail typed");
+    assert_eq!(err.code(), ErrorCode::PreconditionFailed);
+    assert!(err.message().contains("no owning connection"), "{err}");
+
+    // Unknown id on the alias target.
+    let err = stack
+        .root()
+        .authenticate_connection(
+            auth_request_for("wrapper", &ConnectionId("no-such-row".to_string())),
+            None,
+        )
+        .await
+        .err()
+        .expect("delegation must fail typed");
+    assert_eq!(err.code(), ErrorCode::NotFound);
+
+    // No delegated call ever reached the backend.
+    assert!(backend.auth_keys.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -3909,88 +3591,6 @@ async fn alias_auth_delegation_walks_multi_hop_chain() {
         vec![Url::parse("alias:///a/").unwrap()],
         "the physical address maps back through BOTH hops to the outer alias"
     );
-}
-
-#[tokio::test]
-async fn alias_auth_edge_cases_are_typed() {
-    let backend = AuthProbe::new(
-        vec![
-            owned_root("target:///r/", "backend-conn"),
-            // A static route with NO owning connection.
-            test_root("static:///s/"),
-        ],
-        backend_connection("backend-conn"),
-    );
-    let stack = empty_alias_stack(backend.clone()).await;
-
-    // Dangling: the alias target has no serving route at all.
-    let dangling = stack
-        .root()
-        .add_connection(
-            alias_request("wrapper", None, "alias:///dangling/", "nowhere:///x/"),
-            None,
-        )
-        .await
-        .unwrap();
-    let err = stack
-        .root()
-        .authenticate_connection(auth_request_for("wrapper", &dangling.id), None)
-        .await
-        .err()
-        .expect("delegation must fail typed");
-    assert_eq!(err.code(), ErrorCode::NoRoute);
-    assert!(err.message().contains("cannot delegate auth"), "{err}");
-
-    // Connectionless: the terminal is served by a static route.
-    let static_alias = stack
-        .root()
-        .add_connection(
-            alias_request("wrapper", None, "alias:///static/", "static:///s/"),
-            None,
-        )
-        .await
-        .unwrap();
-    let err = stack
-        .root()
-        .authenticate_connection(auth_request_for("wrapper", &static_alias.id), None)
-        .await
-        .err()
-        .expect("delegation must fail typed");
-    assert_eq!(err.code(), ErrorCode::PreconditionFailed);
-    assert!(err.message().contains("no owning connection"), "{err}");
-
-    // Unknown id on the alias target.
-    let err = stack
-        .root()
-        .authenticate_connection(
-            auth_request_for("wrapper", &ConnectionId("no-such-row".to_string())),
-            None,
-        )
-        .await
-        .err()
-        .expect("delegation must fail typed");
-    assert_eq!(err.code(), ErrorCode::NotFound);
-
-    // A visibility-override row stays credentialless.
-    let vis = stack
-        .root()
-        .add_connection(
-            visibility_request("wrapper", "target:///r/", "hidden"),
-            None,
-        )
-        .await
-        .unwrap();
-    let err = stack
-        .root()
-        .authenticate_connection(auth_request_for("wrapper", &vis.id), None)
-        .await
-        .err()
-        .expect("delegation must fail typed");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
-    assert!(err.message().contains("credentialless"), "{err}");
-
-    // No delegated call ever reached the backend.
-    assert!(backend.auth_keys.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4415,7 +4015,8 @@ use ovstorage::{ACCEPTED_URL_SPELLINGS_METADATA_KEY, ALIAS_DERIVED_FROM_METADATA
 /// A connection-owning backend that advertises accepted URL spellings on the
 /// rows it registers — the s3/azure shape. `add_connection` mints a row
 /// stamped with `spellings` whose advertised address is `root`, and starts
-/// serving that root; `remove_connection` withdraws both. `static_roots` are
+/// serving that root; `replace_connection` swaps its root and spellings from
+/// request config, and `remove_connection` withdraws both. `static_roots` are
 /// served unconditionally (a sibling namespace for eviction/collision tests).
 struct SpellingBackend {
     root: Url,
@@ -4467,6 +4068,9 @@ fn shadow_alias_row(id: &str, scope: &Url) -> Connection {
         last_probed: None,
         user_metadata,
         owning_target: Some("backend".to_string()),
+        access_mode: None,
+        visible: None,
+        realm: None,
     }
 }
 
@@ -4584,12 +4188,16 @@ impl SpellingBackend {
 
     fn register(&self) -> Connection {
         let mut state = self.state.lock().unwrap();
+        Self::register_locked(&mut state, &self.root, &self.spellings)
+    }
+
+    fn register_locked(state: &mut SpellingState, root: &Url, spellings: &str) -> Connection {
         state.counter += 1;
         let id = ConnectionId(format!("probe-{}", state.counter));
         let mut user_metadata = UserMetadata::new();
         user_metadata.insert(
             ACCEPTED_URL_SPELLINGS_METADATA_KEY.to_string(),
-            self.spellings.clone(),
+            spellings.to_string(),
         );
         let connection = Connection {
             id,
@@ -4597,14 +4205,17 @@ impl SpellingBackend {
             display_name: "spelling backend".to_string(),
             source: ConnectionSource::Runtime { persisted: false },
             capabilities: Capabilities::empty(),
-            current_addresses: vec![self.root.clone()],
+            current_addresses: vec![root.clone()],
             auth_state: ConnectionAuthState::Anonymous,
             last_probed: None,
             user_metadata,
             owning_target: Some("backend".to_string()),
+            access_mode: None,
+            visible: None,
+            realm: None,
         };
         state.connections.push(connection.clone());
-        state.roots.push(test_root(self.root.as_str()));
+        state.roots.push(test_root(root.as_str()));
         connection
     }
 
@@ -4737,6 +4348,48 @@ impl Layer for SpellingBackend {
         Ok(self.register())
     }
 
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let ReplaceConnectionRequest { key, connection } = request.input;
+        if key.target != self.name() {
+            return Err(ovstorage::Error::new(
+                ErrorCode::NotFound,
+                "target layer not found",
+            ));
+        }
+        let Some(ConfigValue::String(root)) = connection.config.get("root") else {
+            return Err(ovstorage::Error::new(
+                ErrorCode::InvalidArgument,
+                "root required",
+            ));
+        };
+        let root = Url::parse(root).map_err(|error| {
+            ovstorage::Error::new(ErrorCode::InvalidArgument, error.to_string())
+        })?;
+        let Some(ConfigValue::String(spellings)) = connection.config.get("spellings") else {
+            return Err(ovstorage::Error::new(
+                ErrorCode::InvalidArgument,
+                "spellings required",
+            ));
+        };
+        let mut state = self.state.lock().unwrap();
+        let index = state
+            .connections
+            .iter()
+            .position(|row| row.id == key.id)
+            .ok_or_else(|| {
+                ovstorage::Error::new(ErrorCode::NotFound, "connection does not exist")
+            })?;
+        let incumbent = state.connections.remove(index);
+        state
+            .roots
+            .retain(|row| !incumbent.current_addresses.contains(&row.root));
+        Ok(Self::register_locked(&mut state, &root, spellings))
+    }
+
     async fn remove_connection(
         &self,
         key: Request<ConnectionKey>,
@@ -4763,16 +4416,17 @@ impl Layer for SpellingBackend {
             }
         }
         let mut state = self.state.lock().unwrap();
-        let before = state.connections.len();
-        state.connections.retain(|row| row.id != key.input.id);
-        if state.connections.len() == before {
-            return Err(ovstorage::Error::new(
-                ErrorCode::NotFound,
-                "connection does not exist",
-            ));
-        }
-        let root = self.root.clone();
-        state.roots.retain(|row| row.root != root);
+        let index = state
+            .connections
+            .iter()
+            .position(|row| row.id == key.input.id)
+            .ok_or_else(|| {
+                ovstorage::Error::new(ErrorCode::NotFound, "connection does not exist")
+            })?;
+        let removed = state.connections.remove(index);
+        state
+            .roots
+            .retain(|row| !removed.current_addresses.contains(&row.root));
         Ok(())
     }
 }
@@ -4836,11 +4490,10 @@ async fn a_registered_connections_url_spellings_resolve() {
     assert_eq!(info.address.as_str(), "probe://bucket/dir/key");
 }
 
-/// Generated aliases are Hidden: addressable (proven above), but a root
-/// browser keeps showing the canonical form only — the synthesized alias
-/// roots are retained with the unlisted marker, never advertised as visible.
+/// Generated aliases remain addressable with hidden presentation, so the
+/// canonical backend spelling remains the only listed root.
 #[tokio::test]
-async fn derived_aliases_are_addressable_but_not_advertised() {
+async fn derived_aliases_are_addressable_but_hidden_in_discovery() {
     let backend = SpellingBackend::new(
         "probe://bucket/",
         &["https://bucket.s3.us-west-2.amazonaws.com/"],
@@ -4864,19 +4517,26 @@ async fn derived_aliases_are_addressable_but_not_advertised() {
         .filter(|root| root.visible)
         .map(|root| root.root.as_str())
         .collect();
-    assert_eq!(
-        visible,
-        vec!["probe://bucket/"],
-        "listings keep showing the canonical form only"
-    );
+    assert_eq!(visible, vec!["probe://bucket/"]);
     let alias_root = snapshot
         .roots
         .iter()
         .find(|root| root.root.as_str() == "https://bucket.s3.us-west-2.amazonaws.com/")
-        .expect("the derived alias root is retained (addressable), just unlisted");
+        .expect("the generated spelling remains in the discovery snapshot");
     assert_eq!(alias_root.visibility, AddressVisibility::Hidden);
     assert!(!alias_root.visible);
-    assert_eq!(alias_root.alias_state, Some(AliasState::Live));
+
+    let direct = stack
+        .root()
+        .root_info_for(
+            &Url::parse("https://bucket.s3.us-west-2.amazonaws.com/object").unwrap(),
+            &ovstorage::Extensions::new(),
+            None,
+        )
+        .await
+        .expect("the generated spelling remains addressable");
+    assert_eq!(direct.visibility, AddressVisibility::Hidden);
+    assert!(!direct.visible);
 }
 
 /// The derived rows are honest connections: listed with their provenance
@@ -4948,6 +4608,102 @@ async fn derived_rows_declare_provenance_and_are_withdrawn_on_removal() {
         .await
         .expect_err("a withdrawn spelling no longer resolves");
     assert_eq!(error.code(), ErrorCode::NoRoute);
+}
+
+#[tokio::test]
+async fn replacement_rebooks_derived_aliases_for_successor_spellings() {
+    let old_spelling = "https://old-bucket.s3.us-west-2.amazonaws.com/";
+    let new_spelling = "https://new-bucket.s3.us-west-2.amazonaws.com/";
+    let backend = SpellingBackend::new("probe://old-bucket/", &[old_spelling], Vec::new());
+    let stack = empty_alias_stack(backend.clone()).await;
+    let incumbent = stack
+        .add_connection(backend_connect_request(), None)
+        .await
+        .unwrap();
+    stat_addr(&stack, &format!("{old_spelling}object"))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.last_received().as_str(),
+        "probe://old-bucket/object"
+    );
+    let before = listed_connections(&stack).await;
+    let incumbent_alias = before
+        .iter()
+        .find(|row| row.backend_kind == ALIAS_KIND)
+        .expect("incumbent spelling has a derived alias");
+    assert_eq!(
+        incumbent_alias.current_addresses,
+        vec![Url::parse(old_spelling).unwrap()]
+    );
+
+    let mut connection = backend_connect_request().input.connection;
+    connection.config = HashMap::from([
+        (
+            "root".into(),
+            ConfigValue::String("probe://new-bucket/".into()),
+        ),
+        ("spellings".into(), ConfigValue::String(new_spelling.into())),
+    ]);
+    let successor = stack
+        .replace_connection(
+            Request::new(ReplaceConnectionRequest {
+                key: ConnectionKey {
+                    target: "backend".into(),
+                    id: incumbent.id.clone(),
+                },
+                connection,
+            }),
+            None,
+        )
+        .await
+        .expect("replace through the alias wrapper");
+    assert_ne!(successor.id, incumbent.id);
+    assert_eq!(
+        successor.current_addresses,
+        vec![Url::parse("probe://new-bucket/").unwrap()]
+    );
+    let after = listed_connections(&stack).await;
+    assert_eq!(
+        after.len(),
+        2,
+        "only the successor and its derived alias remain"
+    );
+    assert!(after.iter().any(|row| row.id == successor.id));
+    assert!(
+        !after
+            .iter()
+            .any(|row| row.id == incumbent.id || row.id == incumbent_alias.id)
+    );
+    let derived = after
+        .iter()
+        .find(|row| row.backend_kind == ALIAS_KIND)
+        .unwrap();
+    assert_eq!(
+        derived.current_addresses,
+        vec![Url::parse(new_spelling).unwrap()]
+    );
+    assert_eq!(
+        derived.user_metadata.get(ALIAS_DERIVED_FROM_METADATA_KEY),
+        Some(&format!("backend/{}", successor.id.0))
+    );
+    assert_eq!(
+        derived.user_metadata.get(ALIAS_TO_KEY).map(String::as_str),
+        Some("probe://new-bucket/")
+    );
+
+    let error = stat_addr(&stack, &format!("{old_spelling}object"))
+        .await
+        .expect_err("incumbent spelling is withdrawn");
+    assert_eq!(error.code(), ErrorCode::NoRoute);
+    let info = stat_addr(&stack, &format!("{new_spelling}object"))
+        .await
+        .expect("successor spelling resolves");
+    assert_eq!(
+        backend.last_received().as_str(),
+        "probe://new-bucket/object"
+    );
+    assert_eq!(info.address.as_str(), format!("{new_spelling}object"));
 }
 
 /// The config-as-Stack path: a backend factory seeds its connection from its
@@ -5486,70 +5242,6 @@ async fn a_stalled_inner_scan_does_not_hold_a_committed_registration() {
         .expect("the canonical form is unaffected");
 }
 
-/// The motivating case for failing closed, end to end across stacked wrappers.
-///
-/// An operator suppresses a generated spelling at the inner wrapper. The
-/// backend then re-registers while the ownership scan is failing. If the outer
-/// wrapper treated "scan failed" as "nobody owns this scope", it would install
-/// its own rule for that spelling — and its rewrite runs BEFORE the request
-/// ever reaches the inner suppression, so a deliberately unroutable address
-/// would silently become routable.
-#[tokio::test]
-async fn a_failed_ownership_scan_cannot_reopen_an_inner_suppression() {
-    const SPELLING: &str = "https://bucket.s3.us-west-2.amazonaws.com/key";
-    let backend = SpellingBackend::new(
-        "probe://bucket/",
-        &["https://bucket.s3.us-west-2.amazonaws.com/"],
-        Vec::new(),
-    );
-    let stack = nested_alias_stack(backend.clone()).await;
-    let registered = stack
-        .root()
-        .add_connection(backend_connect_request(), None)
-        .await
-        .unwrap();
-
-    // The operator suppresses the generated spelling where it was derived.
-    stack
-        .root()
-        .add_connection(
-            visibility_request(
-                "inner",
-                "https://bucket.s3.us-west-2.amazonaws.com/",
-                "suppressed",
-            ),
-            None,
-        )
-        .await
-        .unwrap();
-    let error = stat_addr(&stack, SPELLING)
-        .await
-        .expect_err("the operator's suppression takes effect");
-    assert_eq!(error.code(), ErrorCode::NoRoute);
-
-    // Re-register with the ownership scan failing.
-    stack
-        .root()
-        .remove_connection(connection_key("backend", &registered.id), None)
-        .await
-        .unwrap();
-    backend.fail_listings_with(ErrorCode::Transient);
-    stack
-        .root()
-        .add_connection(backend_connect_request(), None)
-        .await
-        .expect("the registration itself still succeeds");
-    backend.stop_failing_listings();
-
-    let error = stat_addr(&stack, SPELLING)
-        .await
-        .expect_err("a failed scan must not re-open a suppressed spelling");
-    assert_eq!(error.code(), ErrorCode::NoRoute);
-    stat_addr(&stack, "probe://bucket/key")
-        .await
-        .expect("the canonical form is unaffected");
-}
-
 /// A cancelled build is not a degraded build. The adoption scan is best-effort
 /// for every other failure, but returning `Ok` from a build whose token fired
 /// would hand back a partially-configured wrapper under a contract that says
@@ -5779,102 +5471,6 @@ async fn an_authored_rule_still_answers_a_credential_bearing_url() {
         .await
         .expect("an authored rule answers whatever it was written for");
     assert_eq!(backend.last_received().as_str(), "target:///r/k?sig=abc");
-}
-
-/// A generated child spelling must not re-open a subtree the operator
-/// suppressed above it. Longest-prefix visibility selection would otherwise
-/// let the derived rule's intrinsic `Hidden` outrank the broader
-/// `Suppressed`, so an address under the generated scope would resolve while
-/// its ancestor is deliberately denied. Both installation orders, because the
-/// rule set is rebuilt on either mutation.
-#[tokio::test]
-async fn an_ancestor_suppression_covers_a_derived_child_spelling() {
-    for suppress_first in [true, false] {
-        let backend = SpellingBackend::new(
-            "probe://bucket/",
-            &["https://s3.us-west-2.amazonaws.com/bucket/"],
-            Vec::new(),
-        );
-        let stack = empty_alias_stack(backend.clone()).await;
-        let suppress = || {
-            stack.root().add_connection(
-                visibility_request(
-                    "wrapper",
-                    "https://s3.us-west-2.amazonaws.com/",
-                    "suppressed",
-                ),
-                None,
-            )
-        };
-        if suppress_first {
-            suppress().await.unwrap();
-        }
-        stack
-            .root()
-            .add_connection(backend_connect_request(), None)
-            .await
-            .unwrap();
-        if !suppress_first {
-            suppress().await.unwrap();
-        }
-
-        let error = stat_addr(&stack, "https://s3.us-west-2.amazonaws.com/bucket/key")
-            .await
-            .expect_err("the suppressed ancestor covers the generated child");
-        assert_eq!(error.code(), ErrorCode::NoRoute, "{suppress_first}");
-
-        // The denial is scoped to that ancestor, not global: the canonical
-        // form is elsewhere in the address space and keeps working.
-        stat_addr(&stack, "probe://bucket/key")
-            .await
-            .expect("the canonical form is unaffected");
-    }
-}
-
-/// The operator escape hatch for one generated spelling they do not want
-/// answered: an ordinary visibility override — no new mechanism — suppresses
-/// it, indistinguishable from never-configured, while the canonical form and
-/// the connection's other spellings keep working.
-#[tokio::test]
-async fn a_visibility_override_suppresses_a_derived_alias() {
-    let backend = SpellingBackend::new(
-        "probe://bucket/",
-        &[
-            "https://bucket.s3.us-west-2.amazonaws.com/",
-            "https://s3.us-west-2.amazonaws.com/bucket/",
-        ],
-        Vec::new(),
-    );
-    let stack = empty_alias_stack(backend.clone()).await;
-    stack
-        .root()
-        .add_connection(backend_connect_request(), None)
-        .await
-        .unwrap();
-    stack
-        .root()
-        .add_connection(
-            visibility_request(
-                "wrapper",
-                "https://s3.us-west-2.amazonaws.com/bucket/",
-                "suppressed",
-            ),
-            None,
-        )
-        .await
-        .unwrap();
-
-    let error = stat_addr(&stack, "https://s3.us-west-2.amazonaws.com/bucket/key")
-        .await
-        .expect_err("the suppressed spelling is refused");
-    assert_eq!(error.code(), ErrorCode::NoRoute);
-
-    stat_addr(&stack, "https://bucket.s3.us-west-2.amazonaws.com/key")
-        .await
-        .expect("the other spelling keeps working");
-    stat_addr(&stack, "probe://bucket/key")
-        .await
-        .expect("the canonical form keeps working");
 }
 
 /// Stacked alias wrappers derive each spelling exactly once, at the innermost
@@ -6305,5 +5901,75 @@ async fn a_registration_with_several_taken_over_spellings_evicts_them_all() {
                 .contains_key(ALIAS_DERIVED_FROM_METADATA_KEY)
         }),
         "both inner derived copies were evicted: {listed:?}"
+    );
+}
+
+/// A token read keyed by an alias row reaches the backend connection the alias
+/// resolves to, and a backend failure comes back re-projected to the alias.
+#[tokio::test]
+async fn alias_token_read_delegates_to_the_backend_connection() {
+    let alias_key = |id: &ConnectionId| ConnectionKey {
+        target: "wrapper".to_string(),
+        id: id.clone(),
+    };
+
+    let backend = AuthProbe::new(
+        vec![owned_root("target:///r/", "backend-conn")],
+        backend_connection("backend-conn"),
+    );
+    let stack = empty_alias_stack(backend.clone()).await;
+    let alias = stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///v/", "target:///r/"),
+            None,
+        )
+        .await
+        .unwrap();
+    let token = stack
+        .root()
+        .current_access_token(Request::new(alias_key(&alias.id)), None)
+        .await
+        .expect("the alias resolves to the backend connection's token");
+    assert_eq!(token.access_token.as_bytes(), b"backend-token");
+    assert_eq!(token.generation, 7);
+    assert_eq!(
+        backend.credential_keys.lock().unwrap().as_slice(),
+        &[ConnectionKey {
+            target: AUTH_PROBE_NAME.to_string(),
+            id: ConnectionId("backend-conn".to_string()),
+        }]
+    );
+
+    let parked = AuthProbe::with_cred_update_error(
+        vec![owned_root("target:///r/", "backend-conn")],
+        backend_connection("backend-conn"),
+        "backend-conn",
+    );
+    let stack = empty_alias_stack(parked).await;
+    let alias = stack
+        .root()
+        .add_connection(
+            alias_request("wrapper", None, "alias:///v/", "target:///r/"),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = stack
+        .root()
+        .current_access_token(Request::new(alias_key(&alias.id)), None)
+        .await
+        .expect_err("a parked backend's refusal surfaces");
+    assert_eq!(err.code(), ErrorCode::AuthRequired);
+    match err.context() {
+        Some(ovstorage::ErrorContext::Auth { connection_id, .. }) => {
+            assert_eq!(connection_id, &alias.id);
+        }
+        other => panic!("expected re-projected Auth context, got {other:?}"),
+    }
+    assert!(
+        !err.message().contains("private-bucket"),
+        "{}",
+        err.message()
     );
 }

@@ -22,7 +22,8 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+
+use crate::HANG_GUARD;
 
 /// One canned HTTP response replayed for every request the server
 /// receives. `Connection: close` and `Content-Length` are always
@@ -34,6 +35,7 @@ pub struct CannedHttpResponse {
     content_type: String,
     headers: Vec<(String, String)>,
     body: String,
+    truncate_body_after: Option<usize>,
 }
 
 impl CannedHttpResponse {
@@ -45,7 +47,31 @@ impl CannedHttpResponse {
             content_type: "application/octet-stream".into(),
             headers: Vec::new(),
             body: body.into(),
+            truncate_body_after: None,
         }
+    }
+
+    /// Serve an ASCII fixture object, honoring a single HTTP byte range.
+    pub fn object(raw: &str, body: &str) -> Self {
+        let Some(range) = raw
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(k, v)| k.eq_ignore_ascii_case("range").then(|| v.trim()))
+        else {
+            return Self::new("200 OK", body);
+        };
+        let len = body.len() as u64;
+        if let Some((start, end)) = crate::range_origin::parse_range(range) {
+            let end = end.unwrap_or(u64::MAX).min(len.saturating_sub(1));
+            if start < len && start <= end {
+                return Self::new("206 Partial Content", &body[start as usize..=end as usize])
+                    .with_header("Content-Range", format!("bytes {start}-{end}/{len}"));
+            }
+        }
+        Self::new("416 Range Not Satisfiable", "")
+            .with_header("Content-Range", format!("bytes */{len}"))
     }
 
     /// [`CannedHttpResponse::new`] typed `application/xml` (azure /
@@ -72,18 +98,32 @@ impl CannedHttpResponse {
         self
     }
 
-    fn render(&self) -> String {
+    /// Close the response after sending at most `bytes` body bytes while
+    /// retaining the full body's `Content-Length` header.
+    pub fn truncate_body_after(mut self, bytes: usize) -> Self {
+        self.truncate_body_after = Some(bytes);
+        self
+    }
+
+    pub(crate) fn render(&self) -> Vec<u8> {
         let mut extra = String::new();
         for (name, value) in &self.headers {
             extra.push_str(&format!("{name}: {value}\r\n"));
         }
-        format!(
-            "HTTP/1.1 {}\r\nConnection: close\r\n{extra}Content-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+        let head = format!(
+            "HTTP/1.1 {}\r\nConnection: close\r\n{extra}Content-Type: {}\r\nContent-Length: {}\r\n\r\n",
             self.status_line,
             self.content_type,
             self.body.len(),
-            self.body,
-        )
+        );
+        let body = self.body.as_bytes();
+        let sent_len = self
+            .truncate_body_after
+            .unwrap_or(body.len())
+            .min(body.len());
+        let mut rendered = head.into_bytes();
+        rendered.extend_from_slice(&body[..sent_len]);
+        rendered
     }
 }
 
@@ -103,11 +143,17 @@ impl ScriptedHttpServer {
     /// Bind a loopback ephemeral port and answer every request with
     /// `response`.
     pub fn spawn(response: CannedHttpResponse) -> Self {
+        Self::spawn_handler(move |_| response.clone())
+    }
+
+    /// Answer each request from fixture state rather than assuming an RPC order.
+    pub fn spawn_handler(
+        mut handler: impl FnMut(&str) -> CannedHttpResponse + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
         let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
         let hits = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let rendered = response.render();
         let hits_for_thread = hits.clone();
         let requests_for_thread = requests.clone();
         thread::Builder::new()
@@ -118,12 +164,13 @@ impl ScriptedHttpServer {
                     let Some(raw) = read_http_request(&mut stream) else {
                         continue;
                     };
+                    let rendered = handler(&raw).render();
                     hits_for_thread.fetch_add(1, Ordering::SeqCst);
                     requests_for_thread
                         .lock()
                         .expect("requests poisoned")
                         .push(raw);
-                    let _ = stream.write_all(rendered.as_bytes());
+                    let _ = stream.write_all(&rendered);
                     let _ = stream.flush();
                 }
             })
@@ -148,12 +195,23 @@ impl ScriptedHttpServer {
     /// Requests beyond the end of `script` are answered with its last entry,
     /// so a script need only cover the prefix under test.
     pub fn spawn_sequence(script: Vec<Option<CannedHttpResponse>>) -> Self {
-        assert!(!script.is_empty(), "a script needs at least one entry");
+        Self::spawn_sequence_for(|_| script)
+    }
+
+    /// [`Self::spawn_sequence`], with the script written once the endpoint
+    /// is known: `script` is given `http://127.0.0.1:<port>`. For a script
+    /// that has to name its own server, such as a redirect to the same host
+    /// and port on another scheme.
+    pub fn spawn_sequence_for(
+        script: impl FnOnce(&str) -> Vec<Option<CannedHttpResponse>>,
+    ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
         let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        let script = script(&endpoint);
+        assert!(!script.is_empty(), "a script needs at least one entry");
         let hits = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let rendered: Vec<Option<String>> = script
+        let rendered: Vec<Option<Vec<u8>>> = script
             .into_iter()
             .map(|entry| entry.map(|response| response.render()))
             .collect();
@@ -177,7 +235,7 @@ impl ScriptedHttpServer {
                         .unwrap_or_else(|| rendered.last().expect("non-empty script"));
                     match entry {
                         Some(response) => {
-                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(response);
                             let _ = stream.flush();
                         }
                         // Drop the stream unanswered.
@@ -219,14 +277,35 @@ pub fn request_has_header(raw: &str, name: &str, value: &str) -> bool {
     })
 }
 
+/// The request-target from a raw HTTP request line.
+pub fn request_target(raw: &str) -> Option<&str> {
+    raw.lines().next()?.split_whitespace().nth(1)
+}
+
+/// Header names from a raw HTTP request, preserving their wire spelling.
+pub fn request_header_names(raw: &str) -> Vec<String> {
+    let head = raw.split("\r\n\r\n").next().unwrap_or(raw);
+    head.lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim().to_owned()))
+        .collect()
+}
+
 // Content-Length-aware request read: waits for the header block, then
-// for the declared body (no chunked encoding). A read timeout bails
-// out with whatever arrived so a misbehaving client can't hang the
-// accept loop.
-fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+// for the declared body (no chunked encoding). The read timeout is the
+// hang guard, which bounds how long a client that connects and never
+// sends can hold the accept loop. It is no shorter because a request that
+// misses it is dropped unanswered and uncounted, and a lenient caller (a
+// verify that passes on a transport error) reports that as success: a
+// slow, correct client must always be heard.
+pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<String> {
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(HANG_GUARD))
         .expect("set read timeout");
+    read_http_request_from(stream)
+}
+
+pub(crate) fn read_http_request_from(stream: &mut impl Read) -> Option<String> {
     let mut request = Vec::new();
     let mut buf = [0u8; 8192];
     let mut header_end = None;
@@ -263,6 +342,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn get(endpoint: &str, path: &str, extra_headers: &str) -> String {
         let host = endpoint.strip_prefix("http://").unwrap();
@@ -292,6 +372,23 @@ mod tests {
         assert!(response.contains("Content-Type: application/xml\r\n"));
         assert!(response.ends_with("<Error/>"));
         assert_eq!(server.hits(), 1);
+    }
+
+    #[test]
+    fn object_serves_the_requested_interval_or_416() {
+        let server =
+            ScriptedHttpServer::spawn_handler(|raw| CannedHttpResponse::object(raw, "abcde"));
+        for (range, status, content_range, body) in [
+            ("1-2", "206", "1-2/5", "bc"),
+            ("3-9", "206", "3-4/5", "de"),
+            ("5-", "416", "*/5", ""),
+        ] {
+            let response = get(server.endpoint(), "/", &format!("Range: bytes={range}\r\n"));
+            let (headers, payload) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert!(headers.contains(&format!("Content-Range: bytes {content_range}\r\n")));
+            assert_eq!(payload, body);
+        }
     }
 
     #[test]

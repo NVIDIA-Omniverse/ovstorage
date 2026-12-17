@@ -119,6 +119,45 @@ def require_tool(binary: str, install_hint: str) -> None:
         )
 
 
+# The pointer and function-pointer type mismatches MSVC's /W4 /WX build
+# rejects in C, as gcc and clang errors, so a mistake fails on every platform
+# rather than only on Windows. The cc-test crate's build.rs carries the same
+# lists for the C it compiles (`C_TYPE_MISMATCH_ERRORS`); keep the two equal.
+C_TYPE_MISMATCH_ERRORS = (
+    # C4133 (incompatible types) and C4113 (differing parameter lists): a
+    # pointer, or a function pointer whose parameters differ, assigned across
+    # types.
+    "-Werror=incompatible-pointer-types",
+    # C4047 (differing levels of indirection): an integer assigned to a
+    # pointer, or a pointer to an integer.
+    "-Werror=int-conversion",
+    # C4013: a call to an undeclared function.
+    "-Werror=implicit-function-declaration",
+)
+
+# Clang's names for the function-pointer half of C4133. `-strict` covers a
+# function returning an enum assigned to a pointer whose function returns
+# `uint32_t`. GCC has no equivalent (an enum without negative values is
+# compatible with `unsigned int` there) and rejects these names, so they are
+# passed to clang only.
+CLANG_C_TYPE_MISMATCH_ERRORS = (
+    "-Werror=incompatible-function-pointer-types",
+    "-Werror=incompatible-function-pointer-types-strict",
+)
+
+
+def c_type_mismatch_errors(compiler: str) -> list[str]:
+    """The type-mismatch error flags for the gcc or clang C compiler
+    ``compiler``: :data:`C_TYPE_MISMATCH_ERRORS`, plus
+    :data:`CLANG_C_TYPE_MISMATCH_ERRORS` when ``compiler --version`` says
+    clang."""
+    version = capture([compiler, "--version"], label=f"{compiler} --version")
+    flags = list(C_TYPE_MISMATCH_ERRORS)
+    if "clang" in version.lower():
+        flags.extend(CLANG_C_TYPE_MISMATCH_ERRORS)
+    return flags
+
+
 def git_tracked_files(root: Path) -> list[str]:
     """Repo-relative paths of every git-tracked file (``git ls-files``)."""
     out = capture(["git", "ls-files"], cwd=root, label="git ls-files")

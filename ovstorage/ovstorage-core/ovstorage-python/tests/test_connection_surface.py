@@ -31,6 +31,16 @@ async def test_composed_connection_exposes_address_root_snapshot(stack_factory) 
     assert any(root.address == "test://py-roots/" and root.backend_kind == "test" for root in roots)
 
 
+async def test_address_root_exposes_its_services(stack_factory) -> None:
+    stack = await stack_factory(request=make_test_connection_request("test://py-services/"))
+    roots = await stack.list_address_roots()
+    root = next(root for root in roots if root.address == "test://py-services/")
+    # The test backend associates no services with its roots.
+    assert root.services == []
+    assert root.services_refreshed_at_unix_nanos == 0
+    assert hasattr(ovstorage, "ServiceEntry")
+
+
 async def test_connection_request_is_consumed_by_composer(stack_factory) -> None:
     request = make_test_connection_request("test://py-consumed/")
     stack = await stack_factory(request=request)

@@ -71,10 +71,9 @@ struct HandoffLibrary {
     /// on a detached `ovs-layer-retire` thread when the test's scope ends,
     /// and `dlclose` while that code is executing is executing freed text.
     ///
-    /// There is no quiesce point to join instead: `retire_off_thread`
-    /// (`ovstorage-plugin/src/consume_v2.rs`) is a bare detached spawn with
-    /// no handle, counter, or hook, and adding one would be production API
-    /// invented for a fixture.
+    /// `wait_for_foreign_teardown` accounts for calls and retirements minted
+    /// by this linked image only. Work minted inside the cdylib is invisible
+    /// to that wait, so it cannot establish that unloading the image is safe.
     #[allow(dead_code)]
     library: std::mem::ManuallyDrop<libloading::Library>,
     export_stack_fn: ExportStackFn,
@@ -386,21 +385,22 @@ fn cross_binary_drives_op_families_streams_and_early_drop() {
         }
 
         // list
-        let page = imported
-            .list(
-                Request::new(ListRequest {
-                    prefix: Url::parse("handoff://data/").unwrap(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .expect("list across the cross-binary bridge");
-        assert_eq!(
-            page.items.len(),
-            2,
-            "both the seeded and written objects list"
-        );
+        let listed = ovstorage::collect_complete_list_stream(
+            imported
+                .list_stream(
+                    Request::new(ListRequest {
+                        prefix: Url::parse("handoff://data/").unwrap(),
+                        options: ListOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .expect("list across the cross-binary bridge"),
+            usize::MAX,
+        )
+        .await
+        .expect("every streamed entry decodes");
+        assert_eq!(listed.len(), 2, "both the seeded and written objects list");
 
         // fully-drained stream read
         let streamed = imported

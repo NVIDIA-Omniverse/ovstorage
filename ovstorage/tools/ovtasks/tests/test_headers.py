@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for strict cbindgen diagnostic handling.
+"""Tests for strict cbindgen diagnostics and the local owner-handle tag.
 
 ``_EXPECTED_CBINDGEN_DIAGNOSTICS`` is empty: every target runs silent. These
 tests therefore install their own entry rather than asserting against a live
@@ -104,3 +104,87 @@ def test_hard_cbindgen_failure_uses_generate_error(monkeypatch, tmp_path):
 
     with pytest.raises(TaskError, match="cbindgen generate failed"):
         headers._regenerate_one(tmp_path, _CRATE, "include/ovstorage_plugin.h")
+
+
+_ANONYMOUS_HANDLE = b"""
+typedef struct {
+  void *state;
+  const OvStoragePlugin_LayerVTableV1 *vtable;
+} OvStoragePlugin_LayerHandle;
+"""
+_TAGGED_HANDLE = b"""
+struct OvStoragePlugin_LayerHandle {
+  void *state;
+  const OvStoragePlugin_LayerVTableV1 *vtable;
+};
+"""
+
+
+def test_owner_handle_tag_preserves_generated_fields_and_other_declarations():
+    before = b"""typedef struct OvStoragePlugin_LayerHandle OvStoragePlugin_LayerHandle;
+typedef struct {
+  size_t struct_size;
+  void (*watch_directory_push)(const OvStoragePlugin_LayerHandle *owner);
+} OvStoragePlugin_LayerVTableV1;
+"""
+    after = b"""
+typedef struct {
+  OvStoragePlugin_LayerHandle inner;
+} OvStoragePlugin_CreateWrapperRequest;
+"""
+    # A new generated field must survive without changes to either generator.
+    anonymous = _ANONYMOUS_HANDLE.replace(
+        b"  void *state;", b"  void *state;\n  size_t extra;"
+    )
+    tagged = _TAGGED_HANDLE.replace(b"  void *state;", b"  void *state;\n  size_t extra;")
+
+    assert headers._tag_layer_handle(before + anonymous + after) == before + tagged + after
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"",
+        _TAGGED_HANDLE,
+        _ANONYMOUS_HANDLE + _ANONYMOUS_HANDLE,
+        _ANONYMOUS_HANDLE.replace(
+            b"typedef struct {", b"typedef struct OvStoragePlugin_LayerHandle {"
+        ),
+        _ANONYMOUS_HANDLE.replace(b"typedef struct {", b"struct {"),
+    ],
+)
+def test_owner_handle_tag_rejects_missing_ambiguous_or_changed_definitions(header):
+    with pytest.raises(TaskError, match="generated LayerHandle"):
+        headers._tag_layer_handle(header)
+
+
+def test_silent_regeneration_tags_owner_handle(monkeypatch, tmp_path):
+    header_path = tmp_path / "include/ovstorage_plugin.h"
+
+    def run_cbindgen(args, **kwargs):
+        assert "--output" not in args
+        assert kwargs["stdout"] == headers.subprocess.PIPE
+        return CompletedProcess(
+            args=args, returncode=0, stdout=_ANONYMOUS_HANDLE, stderr=b""
+        )
+
+    monkeypatch.setattr(headers.subprocess, "run", run_cbindgen)
+
+    headers._regenerate_one(tmp_path, _CRATE, "include/ovstorage_plugin.h")
+
+    assert header_path.read_bytes() == _TAGGED_HANDLE
+
+
+def test_failed_owner_handle_conversion_preserves_existing_header(monkeypatch, tmp_path):
+    header_path = tmp_path / "include/ovstorage_plugin.h"
+    header_path.parent.mkdir()
+    header_path.write_bytes(_TAGGED_HANDLE)
+    completed = CompletedProcess(
+        args=["cbindgen"], returncode=0, stdout=b"invalid header", stderr=b""
+    )
+    monkeypatch.setattr(headers.subprocess, "run", lambda *_args, **_kwargs: completed)
+
+    with pytest.raises(TaskError, match="generated LayerHandle"):
+        headers._regenerate_one(tmp_path, _CRATE, "include/ovstorage_plugin.h")
+
+    assert header_path.read_bytes() == _TAGGED_HANDLE

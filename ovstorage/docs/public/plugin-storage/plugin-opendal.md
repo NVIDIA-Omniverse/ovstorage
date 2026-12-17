@@ -94,6 +94,17 @@ the OpenDAL operator with `Operator::via_iter(scheme, ...)`, and runs
 `Operator::check()` so that misconfiguration surfaces at instantiate
 time instead of on the first object op.
 
+A runtime `add_connection` whose prefix is already published by one of
+this layer's own live or in-flight connections is refused with
+`RouteConflict` — nothing registered, no credential used — the same
+code `nucleus` and `http` answer for a duplicate root. Only the same
+node conflicts (`opendal://fs/a` and `opendal://fs/a/` are one
+prefix); a prefix nested under a served one routes independently under
+longest-prefix lookup and is admitted. Two connections that leave
+`prefix` unset on one service both publish `opendal://<service>/`, so
+the second needs its own `prefix`. The build-time seed path does not
+take this check.
+
 ## URL handling and version-pinned addresses
 
 OpenDAL drivers do not share one URL grammar. The plugin normalises
@@ -147,7 +158,7 @@ API.
 | `copy` / `rename` | `Operator::copy` / `rename` for drivers in the per-driver allow-list; otherwise typed `Unsupported`. |
 | `create_directory` (real-directory profile) | `Operator::create_dir` |
 | `delete_directory` (real-directory profile: `fs`, `webdav`) | Descendant scan + delete; non-empty surfaces `DirectoryNotEmpty`. |
-| `delete_directory` (flat profile: `s3`) | Removes the directory marker only (flat-backend Layer contract). |
+| `delete_directory` (flat profile: `s3`) | Removes the directory marker only. It does not yet refuse a non-empty prefix with `DirectoryNotEmpty`, which [CONFORMANCE.md](CONFORMANCE.md) requires of flat-marker backends. |
 | `list_versions` / `update_metadata` / `check_access` / `watch_directory` | Typed `Unsupported` — the OpenDAL adapter does not promise these. Polling and native change-feed support are deferred to the native first-party plugins. |
 
 `opendal::Error::kind()` is mapped onto ovstorage `ErrorCode`:
@@ -184,9 +195,9 @@ adapter can prove the Layer's behaviour end-to-end.
 `supports_if_match_write`, `supports_native_metadata_patch`, and
 `supports_watch_directory` are off for every OpenDAL driver until a
 native conformance test pins them per driver.
-`supports_list_stream` is on for every configured profile because each uses
-OpenDAL's pull-based `Lister`; it describes the bounded native path, not a
-claim that every S3-compatible endpoint orders keys correctly. Recursive flat
+Every configured profile lists through OpenDAL's pull-based `Lister`, so
+`supports_list` describes a bounded native stream, not a claim that every
+S3-compatible endpoint orders keys correctly. Recursive flat
 streams enforce the fold's byte-order precondition and fail loudly if it is
 violated.
 
@@ -219,8 +230,8 @@ pair.
 
 Unlike the wire-conditional plugins (s3, gcs, azure), the OpenDAL
 plugin enforces `ReadOptions::if_match` via post-stat compare against
-the live object's etag string; a mismatch returns `ObjectModified`,
-the read path's code. A populated `DeleteOptions::if_match` returns
+the live object's etag string when present; without a driver etag the read proceeds. A mismatch returns `PreconditionFailed` with
+`ErrorContext::Identity { new_etag }`. A populated `DeleteOptions::if_match` returns
 `Unsupported` rather than being compared, because the compare cannot
 be made atomic with the delete, and the plugin implements no
 `update_metadata`.

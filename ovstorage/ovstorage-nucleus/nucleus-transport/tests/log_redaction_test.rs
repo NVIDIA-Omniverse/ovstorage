@@ -17,18 +17,18 @@
 //! actually keeps a token out of a log — a helper can be correct and every
 //! call site can still pass the raw value.
 //!
-//! So this captures the events the transports really emit, through a global
-//! subscriber, and asserts on their rendered fields. The subscriber has to be
-//! global rather than thread-local: `connect` moves its work onto the
-//! plugin-wide IO runtime, so a `with_default` guard on the test thread would
-//! capture nothing and every assertion here would pass vacuously.
-//! `the_capture_harness_observes_transport_events` is the control against that,
-//! and `assert_redacted` refuses an empty event list for the same reason.
+//! So this captures the events the transports really emit and asserts on
+//! their rendered fields. The capture is `ovstorage_test_log`'s process-wide
+//! one rather than a thread-scoped one: `connect` moves its work onto the
+//! plugin-wide IO runtime, so a capture of the test thread alone would see
+//! nothing and every assertion here would pass vacuously.
+//! `the_capture_harness_observes_transport_events` is the control against
+//! that, and `assert_redacted` refuses an empty event list for the same reason.
 //!
-//! The capture renders an event's own fields and the fields of every span it
-//! sits inside, because a deployment's subscriber prints an event's span
-//! context alongside the event. Without the span walk, a credential recorded
-//! as a span field reaches a real log while passing every assertion here.
+//! The rendering includes the fields of every span an event sits inside,
+//! because a deployment's subscriber prints an event's span context alongside
+//! the event. Without them, a credential recorded as a span field reaches a
+//! real log while passing every assertion here.
 //!
 //! The transports in this crate emit bare events and open no spans, so the
 //! only span these tests exercise is the synthetic one in
@@ -36,125 +36,44 @@
 //! suite honest if a span is introduced here later; it says nothing about the
 //! spans in the plugin crate, which this binary does not link.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the transport's own tests dial loopback fixtures directly"
+)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use futures::{SinkExt, StreamExt};
 use nucleus_transport::{ConnLibTransport, SowsTransport, Transport};
+use ovstorage_test_log::{CapturedEvent, ProcessLogs};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::subscriber::set_global_default;
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-use tracing_subscriber::registry::{LookupSpan, Registry};
 
 /// A synthetic stand-in for a credential. Not a token in any format — its only
 /// job is to be a string that must never appear in a captured event.
 const SENTINEL: &str = "sentinel-value-that-must-not-be-logged";
 
-type Captured = Arc<Mutex<Vec<String>>>;
-
-struct CaptureLayer(Captured);
-
-struct FieldWriter(String);
-
-impl Visit for FieldWriter {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0.push_str(&format!(" {}={:?}", field.name(), value));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.push_str(&format!(" {}={}", field.name(), value));
-    }
-}
-
-/// A span's recorded fields, rendered once and kept for the events beneath it.
-struct SpanFields(String);
-
-impl<S> Layer<S> for CaptureLayer
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        let mut writer = FieldWriter(String::new());
-        attrs.record(&mut writer);
-        if let Some(span) = ctx.span(id) {
-            span.extensions_mut().insert(SpanFields(writer.0));
-        }
-    }
-
-    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        // Render before taking the lock. `record` runs arbitrary `Debug` and
-        // `Display` impls, and one that emits an event while this span is
-        // entered would re-enter `on_event` on this thread and read the
-        // extensions this thread holds for write.
-        let mut writer = FieldWriter(String::new());
-        values.record(&mut writer);
-        if let Some(span) = ctx.span(id) {
-            let mut extensions = span.extensions_mut();
-            match extensions.get_mut::<SpanFields>() {
-                Some(fields) => fields.0.push_str(&writer.0),
-                // Absent only if `on_new_span` did not run for this span.
-                // Inserting keeps a late-filled field observable; dropping it
-                // would hide a credential and leave every assertion green.
-                None => extensions.insert(SpanFields(writer.0)),
-            }
-        }
-    }
-
-    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        let mut writer = FieldWriter(String::new());
-        // `conn_id` counters are per-module statics, so ConnLib and SOWS both
-        // issue a connection 0. The target is what separates them, and
-        // `(target, conn_id)` is unique for the process.
-        writer
-            .0
-            .push_str(&format!(" target={}", event.metadata().target()));
-        event.record(&mut writer);
-        // Also render the fields of every span the event sits inside. A
-        // credential recorded as a span field — `#[instrument(fields(url =
-        // %url))]`, or `span!(.., url = %url)` — reaches a deployment's
-        // subscriber but is not a field of the event itself, so an event-only
-        // capture would show none of it and every assertion here would hold
-        // while the URL was being printed in production.
-        if let Some(scope) = ctx.event_scope(event) {
-            for span in scope {
-                if let Some(fields) = span.extensions().get::<SpanFields>() {
-                    writer.0.push_str(&fields.0);
-                }
-            }
-        }
-        self.0.lock().unwrap().push(writer.0);
-    }
-}
-
-fn captured() -> &'static Captured {
-    static CAPTURED: OnceLock<Captured> = OnceLock::new();
-    CAPTURED.get_or_init(|| {
-        let sink: Captured = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&sink)));
-        set_global_default(subscriber).expect("no other global subscriber in this test binary");
-        sink
-    })
-}
-
-/// Install the capture subscriber. Every test must call this **before** it
-/// connects: the subscriber is global and installed on first use, so a test
-/// that only reaches it via `snapshot` afterwards emits its events into no
-/// subscriber at all and then asserts over an empty list.
-fn install_capture() {
-    let _ = captured();
-}
-
-/// Every event captured so far, copied out.
+/// Every event `logs` recorded, rendered as ` target=<target> name=value …`:
+/// the event's own fields, then those of every span it sits inside.
 ///
-/// Deliberately not a drain: tests run concurrently against one global sink,
-/// and a drain in one test would delete the events another is about to assert
-/// on, turning a real leak into an empty-and-therefore-quiet result. Callers
-/// select their own connection's events with `events_for`.
-fn snapshot() -> Vec<String> {
-    captured().lock().unwrap().clone()
+/// Each test starts its own capture before it connects. Tests run
+/// concurrently and the capture is process-wide, so it also holds other
+/// tests' events; callers select their own connection's with `events_for`.
+fn snapshot(logs: &ProcessLogs) -> Vec<String> {
+    logs.events().iter().map(render).collect()
+}
+
+fn render(event: &CapturedEvent) -> String {
+    use std::fmt::Write as _;
+    // `conn_id` counters are per-module statics, so ConnLib and SOWS both
+    // issue a connection 0. The target is what separates them, and
+    // `(target, conn_id)` is unique for the process.
+    let mut rendered = format!(" target={}", event.target());
+    for (name, value) in event.fields().iter().chain(event.span_fields()) {
+        let _ = write!(rendered, " {name}={value}");
+    }
+    rendered
 }
 
 /// The path for one test connection, distinct from every other in this binary.
@@ -165,12 +84,13 @@ fn snapshot() -> Vec<String> {
 /// exercising redaction rather than an early error.
 ///
 /// It is a *unique* path because `events_for` identifies a connection by
-/// `host:port` plus path, and the capture sink outlives every connection in the
-/// binary. An ephemeral port identifies a connection only while it stays bound;
-/// once released and re-bound by another test, that test's `events_for` also
-/// selects the earlier connection's events, which sit in the sink forever. A
-/// counter is unique for the whole run, so each connection's events stay its
-/// own however the operating system recycles ports.
+/// `host:port` plus path, and a process-wide capture also records the
+/// connections of every test running alongside it. An ephemeral port
+/// identifies a connection only while it stays bound; once released and
+/// re-bound by a concurrent test, that test's `events_for` would also select
+/// the earlier connection's events. A counter is unique for the whole run, so
+/// each connection's events stay its own however the operating system recycles
+/// ports.
 ///
 /// The trailing separator keeps one path from being a prefix of another:
 /// `events_for` matches on a substring, and `/connection-1` occurs inside
@@ -178,7 +98,7 @@ fn snapshot() -> Vec<String> {
 ///
 /// Each value goes to exactly one caller, which is also why
 /// `the_capture_harness_observes_span_fields` uses one as a bare marker to
-/// pick its own event out of the shared sink.
+/// pick its own event out of the process-wide capture.
 fn unique_path() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!("/connection-{}/", NEXT.fetch_add(1, Ordering::Relaxed))
@@ -200,7 +120,7 @@ async fn accepting_server() -> String {
 }
 
 /// A server that closes every connection without answering the handshake, so
-/// a connect attempt fails. Exercises the `error!` arm, which logs the URL
+/// a connect attempt fails. Exercises the `warn!` arm, which logs the URL
 /// just as the success arms do.
 ///
 /// The refusal comes from closing an accepted connection, and the listener
@@ -218,7 +138,7 @@ async fn accepting_server() -> String {
 /// connection torn down, and the port stays bound for as long as this test is
 /// running. It is released when the test returns and its runtime drops, which
 /// is why `unique_path` rather than the port is what identifies a connection's
-/// events in a sink that outlives it.
+/// events in a process-wide capture.
 async fn refusing_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -240,8 +160,8 @@ async fn refusing_server() -> String {
 
 /// Events from `base`'s connection only.
 ///
-/// The capture sink is global, so every test in this binary writes to it and
-/// tests run concurrently. Selecting by `host:port` plus the connection's
+/// The capture is process-wide and tests run concurrently, so it holds other
+/// tests' events too. Selecting by `host:port` plus the connection's
 /// unique path keeps each assertion about its own connection; without it a
 /// passing test could be reading another test's events.
 fn events_for(events: &[String], base: &str) -> Vec<String> {
@@ -338,18 +258,18 @@ fn assert_redacted(all: &[String], base: &str, context: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connlib_connect_does_not_log_a_url_credential() {
-    install_capture();
+    let logs = ProcessLogs::start();
     let base = accepting_server().await;
 
     let transport = ConnLibTransport::connect(&format!("{base}?access_token={SENTINEL}")).await;
     assert!(transport.is_ok(), "the good connection must still succeed");
 
-    assert_redacted(&snapshot(), &base, "connlib success");
+    assert_redacted(&snapshot(&logs), &base, "connlib success");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_connlib_connect_does_not_log_a_url_credential() {
-    install_capture();
+    let logs = ProcessLogs::start();
     let base = refusing_server().await;
 
     let transport = ConnLibTransport::connect(&format!("{base}?access_token={SENTINEL}")).await;
@@ -358,31 +278,31 @@ async fn a_failed_connlib_connect_does_not_log_a_url_credential() {
         "a server that closes the connection must fail the handshake"
     );
 
-    assert_redacted(&snapshot(), &base, "connlib failure");
+    assert_redacted(&snapshot(&logs), &base, "connlib failure");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sows_connect_does_not_log_a_url_credential() {
-    install_capture();
+    let logs = ProcessLogs::start();
     let base = accepting_server().await;
 
     let transport = SowsTransport::connect(&format!("{base}?access_token={SENTINEL}")).await;
     assert!(transport.is_ok(), "the good connection must still succeed");
 
-    assert_redacted(&snapshot(), &base, "sows success");
+    assert_redacted(&snapshot(&logs), &base, "sows success");
 }
 
 /// The good input. Redaction must not disturb the URL a Nucleus deployment
 /// actually advertises, which carries no query string at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_url_without_a_credential_is_logged_intact() {
-    install_capture();
+    let logs = ProcessLogs::start();
     let base = accepting_server().await;
 
     let transport = ConnLibTransport::connect(&base).await;
     assert!(transport.is_ok(), "the good connection must still succeed");
 
-    let events = events_for(&snapshot(), &base);
+    let events = events_for(&snapshot(&logs), &base);
     let url_events: Vec<_> = events.iter().filter(|e| e.contains("url=")).collect();
     assert!(!url_events.is_empty(), "no event carried a `url` field");
     for event in url_events {
@@ -462,7 +382,7 @@ async fn recorded_target(seen: &Arc<Mutex<Option<String>>>) -> String {
 /// call.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_url_sent_to_the_server_keeps_its_credential() {
-    install_capture();
+    let logs = ProcessLogs::start();
 
     let (serve, seen) = observing_server();
     let base = serve.await;
@@ -480,7 +400,7 @@ async fn the_url_sent_to_the_server_keeps_its_credential() {
     );
     // The other half of the claim: the logged copy IS redacted. Asserting only
     // the wire form would pass if redaction were removed altogether.
-    assert_redacted(&snapshot(), &base, "connlib wire url");
+    assert_redacted(&snapshot(&logs), &base, "connlib wire url");
 
     let (serve, seen) = observing_server();
     let base = serve.await;
@@ -496,7 +416,7 @@ async fn the_url_sent_to_the_server_keeps_its_credential() {
         !target.contains("REDACTED"),
         "sows handed a redacted URL to the websocket client: `{target}`"
     );
-    assert_redacted(&snapshot(), &base, "sows wire url");
+    assert_redacted(&snapshot(&logs), &base, "sows wire url");
 }
 
 /// A websocket server that answers one request, echoing `echo` into the
@@ -540,7 +460,7 @@ async fn echoing_server(echo: &'static str) -> String {
 ///
 /// The premise checks are scoped to this connection's `conn_id`. They ask
 /// whether a request and a response event fired, and any test that sent a
-/// request could satisfy that over the shared sink — leaving the premise true
+/// request could satisfy that over the process-wide capture — leaving the premise true
 /// while this test's own request path went unexercised. Holding today because
 /// only one test sends is a property of the file's contents, not of the
 /// assertion.
@@ -551,7 +471,7 @@ async fn echoing_server(echo: &'static str) -> String {
 async fn connlib_request_and_response_bodies_stay_out_of_events() {
     const BODY_SENTINEL: &str = "sentinel-connlib-body-must-not-be-logged";
 
-    install_capture();
+    let logs = ProcessLogs::start();
     let url = echoing_server(BODY_SENTINEL).await;
 
     let transport = ConnLibTransport::connect(&url).await.unwrap();
@@ -579,7 +499,7 @@ async fn connlib_request_and_response_bodies_stay_out_of_events() {
         "the server did not echo the sentinel, so nothing was at risk"
     );
 
-    let all = snapshot();
+    let all = snapshot(&logs);
     let mine = events_for_conn(&all, "nucleus_transport::connlib", &conn_id_for(&all, &url));
     // `json_len` pins the body-carrying sites. `received response` on its own
     // also matches the unknown-request site, which reports no lengths and is
@@ -680,7 +600,7 @@ async fn sows_echoing_server() -> String {
 async fn sows_request_and_response_bodies_stay_out_of_events() {
     const BODY_SENTINEL: &str = "sentinel-sows-body-must-not-be-logged";
 
-    install_capture();
+    let logs = ProcessLogs::start();
     let url = sows_echoing_server().await;
 
     let transport = SowsTransport::connect(&url).await.unwrap();
@@ -709,7 +629,7 @@ async fn sows_request_and_response_bodies_stay_out_of_events() {
         "the server did not echo the sentinel, so nothing was at risk"
     );
 
-    let all = snapshot();
+    let all = snapshot(&logs);
     let mine = events_for_conn(&all, "nucleus_transport::sows", &conn_id_for(&all, &url));
     // The send site reports `params_len`, not ConnLib's `json_len`; pinning the
     // wrong name would make this premise unsatisfiable and the leak assertion
@@ -783,7 +703,7 @@ async fn sows_error_server(message: String) -> String {
 async fn a_sows_response_error_is_redacted_and_bounded_end_to_end() {
     const ERROR_SENTINEL: &str = "sentinel-sows-error-must-not-be-logged";
 
-    install_capture();
+    let logs = ProcessLogs::start();
     let message = format!(
         "denied wss://[::1]/p?access_token={ERROR_SENTINEL}&X-Amz-Signature={ERROR_SENTINEL} {}",
         "x".repeat(4096)
@@ -826,7 +746,7 @@ async fn a_sows_response_error_is_redacted_and_bounded_end_to_end() {
         "the surfaced error retained the server credential: {displayed}"
     );
 
-    let all = snapshot();
+    let all = snapshot(&logs);
     let mine = events_for_conn(&all, "nucleus_transport::sows", &conn_id_for(&all, &url));
     assert!(
         mine.iter()
@@ -870,9 +790,9 @@ async fn malformed_metadata_server(id: String) -> String {
 /// plugin-wide runtime, so sleeping once is only a race. Requiring the named
 /// warning keeps the negative leak assertion from succeeding over connect
 /// events alone.
-async fn capture_with_metadata_parse_warning(base: &str) -> Vec<String> {
+async fn capture_with_metadata_parse_warning(logs: &ProcessLogs, base: &str) -> Vec<String> {
     for _ in 0..600 {
-        let all = snapshot();
+        let all = snapshot(logs);
         let conn_id = conn_id_for(&all, base);
         if events_for_conn(&all, "nucleus_transport::connlib", &conn_id)
             .iter()
@@ -889,11 +809,11 @@ async fn capture_with_metadata_parse_warning(base: &str) -> Vec<String> {
 async fn a_connlib_metadata_parse_warning_redacts_server_text() {
     const METADATA_SENTINEL: &str = "sentinel-connlib-metadata-must-not-be-logged";
 
-    install_capture();
+    let logs = ProcessLogs::start();
     let url =
         malformed_metadata_server(format!("wss://h/p?access_token={METADATA_SENTINEL}")).await;
     let _transport = ConnLibTransport::connect(&url).await.unwrap();
-    let all = capture_with_metadata_parse_warning(&url).await;
+    let all = capture_with_metadata_parse_warning(&logs, &url).await;
     let mine = events_for_conn(&all, "nucleus_transport::connlib", &conn_id_for(&all, &url));
 
     assert!(
@@ -941,9 +861,13 @@ async fn text_sending_server(text: &'static str) -> String {
 /// it. Panicking on timeout rather than returning what was captured so far is
 /// what keeps "the event never arrived" from reading as a passing test: the
 /// leak assertion is trivially true over a capture that never saw the arm run.
-async fn capture_with_unexpected_message(target: &str, base: &str) -> Vec<String> {
+async fn capture_with_unexpected_message(
+    logs: &ProcessLogs,
+    target: &str,
+    base: &str,
+) -> Vec<String> {
     for _ in 0..600 {
-        let all = snapshot();
+        let all = snapshot(logs);
         let conn_id = conn_id_for(&all, base);
         if events_for_conn(&all, target, &conn_id)
             .iter()
@@ -971,11 +895,11 @@ async fn capture_with_unexpected_message(target: &str, base: &str) -> Vec<String
 async fn an_unexpected_websocket_message_payload_stays_out_of_events() {
     const TEXT_SENTINEL: &str = "sentinel-websocket-text-must-not-be-logged";
 
-    install_capture();
+    let logs = ProcessLogs::start();
 
     let base = text_sending_server(TEXT_SENTINEL).await;
     let _transport = ConnLibTransport::connect(&base).await.unwrap();
-    let all = capture_with_unexpected_message("nucleus_transport::connlib", &base).await;
+    let all = capture_with_unexpected_message(&logs, "nucleus_transport::connlib", &base).await;
     // The negative runs over the whole capture, as the body tests do: the
     // sentinel is local to this test, and a payload that leaked into an event
     // carrying neither the authority nor a `conn_id` is caught by nothing
@@ -989,7 +913,7 @@ async fn an_unexpected_websocket_message_payload_stays_out_of_events() {
 
     let base = text_sending_server(TEXT_SENTINEL).await;
     let _transport = SowsTransport::connect(&base).await.unwrap();
-    let all = capture_with_unexpected_message("nucleus_transport::sows", &base).await;
+    let all = capture_with_unexpected_message(&logs, "nucleus_transport::sows", &base).await;
     for event in &all {
         assert!(
             !event.contains(TEXT_SENTINEL),
@@ -1001,7 +925,7 @@ async fn an_unexpected_websocket_message_payload_stays_out_of_events() {
 /// The SOWS failure arm, which logs the URL just as its success arms do.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_sows_connect_does_not_log_a_url_credential() {
-    install_capture();
+    let logs = ProcessLogs::start();
     let base = refusing_server().await;
 
     let transport = SowsTransport::connect(&format!("{base}?access_token={SENTINEL}")).await;
@@ -1010,7 +934,7 @@ async fn a_failed_sows_connect_does_not_log_a_url_credential() {
         "a server that closes the connection must fail the handshake"
     );
 
-    assert_redacted(&snapshot(), &base, "sows failure");
+    assert_redacted(&snapshot(&logs), &base, "sows failure");
 }
 
 /// The control for the span half of the capture.
@@ -1025,7 +949,7 @@ async fn a_failed_sows_connect_does_not_log_a_url_credential() {
 async fn the_capture_harness_observes_span_fields() {
     const SPAN_SENTINEL: &str = "sentinel-span-field-must-be-observable";
 
-    install_capture();
+    let logs = ProcessLogs::start();
     let span = tracing::info_span!("outer", secret = SPAN_SENTINEL);
     let marker = {
         let _entered = span.enter();
@@ -1034,7 +958,7 @@ async fn the_capture_harness_observes_span_fields() {
         marker
     };
 
-    let mine: Vec<_> = snapshot()
+    let mine: Vec<_> = snapshot(&logs)
         .into_iter()
         .filter(|e| e.contains(&marker))
         .collect();
@@ -1051,17 +975,17 @@ async fn the_capture_harness_observes_span_fields() {
     );
 }
 
-/// The control for the capture harness itself. If the global subscriber were
-/// not installed, or the layer never ran, `snapshot` would return empty here *and*
+/// The control for the capture harness itself. If the capture recorded nothing
+/// from the IO runtime, `snapshot` would return empty here *and*
 /// in every test above — and `assert_redacted` would be asserting over nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_capture_harness_observes_transport_events() {
-    install_capture();
+    let logs = ProcessLogs::start();
     let base = accepting_server().await;
 
     let _ = ConnLibTransport::connect(&base).await;
 
-    let events = events_for(&snapshot(), &base);
+    let events = events_for(&snapshot(&logs), &base);
     // Match the rendered `message` field, not a bare `connect`. Every selected
     // event contains this connection's path, and `/connection-0/` contains
     // `connect`, so a bare substring is true of every element by construction

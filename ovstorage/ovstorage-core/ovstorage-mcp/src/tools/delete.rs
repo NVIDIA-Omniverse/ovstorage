@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use ovstorage::ext::LayerExt;
-use ovstorage::{DeleteDirectoryOptions, DeleteOptions, Error, ErrorCode, ListOptions, Stack, Url};
+use ovstorage::{
+    DeleteDirectoryOptions, DeleteOptions, Error, ErrorCode, InfoFields, ListOptions, Stack, Url,
+};
 use rmcp::ErrorData;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -178,31 +180,25 @@ async fn collect_one_directory(
     objects: &mut Vec<Url>,
     directories: &mut Vec<Url>,
 ) -> ovstorage::Result<()> {
-    let mut page_token = None;
-    loop {
-        let page = stack
-            .list_page(
-                dir.clone(),
-                ListOptions {
-                    recursive: false,
-                    max_results: Some(1000),
-                    page_token,
-                    full_metadata: false,
-                    versioned_address: false,
-                },
-                None,
-            )
-            .await?;
-        for item in page.items {
-            if item.kind.is_file() {
-                objects.push(item.address);
-            } else if include_subdirs {
-                directories.push(item.address);
-            }
-        }
-        match page.next_page_token {
-            Some(next) => page_token = Some(next),
-            None => break,
+    use futures::StreamExt as _;
+
+    let mut stream = stack
+        .list_stream(
+            dir.clone(),
+            ListOptions {
+                recursive: false,
+                fields: InfoFields::empty(),
+                versioned_address: false,
+            },
+            None,
+        )
+        .await?;
+    while let Some(item) = stream.next().await {
+        let item = item?;
+        if item.kind.is_file() {
+            objects.push(item.address);
+        } else if include_subdirs {
+            directories.push(item.address);
         }
     }
     Ok(())

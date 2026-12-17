@@ -55,8 +55,10 @@ fn key(index: u64) -> MetadataCacheKey {
     MetadataCacheKey {
         kind: MetadataKind::Stat,
         principal_id: None,
+        case_folded: false,
         address: format!("s3://bucket/objects/obj-{index:06}"),
         credential_scope: None,
+        versioned_address: false,
     }
 }
 

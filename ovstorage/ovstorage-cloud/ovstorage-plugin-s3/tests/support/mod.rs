@@ -25,10 +25,12 @@
 pub mod minio_sigv4;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use ovstorage_plugin_test::PollingListener;
 
 /// One SQS message the gate can hand to the winning receiver.
 #[derive(Clone)]
@@ -81,8 +83,7 @@ pub struct GatedSqsFixture {
 impl GatedSqsFixture {
     /// Spawn the mock with a single batch queued behind a closed gate.
     pub fn new(batch: Vec<SqsMessageSpec>) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
-        listener.set_nonblocking(true).expect("set nonblocking");
+        let listener = PollingListener::bind_loopback().expect("bind ephemeral port");
         let addr = listener.local_addr().unwrap();
         let shared = Arc::new((
             Mutex::new(GateState {
@@ -179,27 +180,14 @@ impl Drop for GatedSqsFixture {
     }
 }
 
-fn accept_loop(listener: TcpListener, shared: Arc<(Mutex<GateState>, Condvar)>) {
-    loop {
-        {
-            let (lock, _) = &*shared;
-            if lock.lock().unwrap().shutdown {
-                return;
-            }
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let shared_for_thread = shared.clone();
-                thread::Builder::new()
-                    .name("ovs-gated-sqs-conn".into())
-                    .spawn(move || handle_connection(stream, shared_for_thread))
-                    .expect("failed to spawn thread");
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return,
-        }
+fn accept_loop(listener: PollingListener, shared: Arc<(Mutex<GateState>, Condvar)>) {
+    let running = || !shared.0.lock().unwrap().shutdown;
+    while let Some((stream, _)) = listener.accept_while(running).expect("fixture accept") {
+        let shared_for_thread = shared.clone();
+        thread::Builder::new()
+            .name("ovs-gated-sqs-conn".into())
+            .spawn(move || handle_connection(stream, shared_for_thread))
+            .expect("failed to spawn thread");
     }
 }
 
@@ -294,14 +282,16 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+/// How long one request may take to arrive, every read included, before the
+/// client is treated as gone.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("set read timeout");
+    let deadline = Instant::now() + REQUEST_READ_TIMEOUT;
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
     let header_end = loop {
-        let len = stream.read(&mut buf).ok()?;
+        let len = read_some(stream, &mut buf, deadline)?;
         if len == 0 {
             return None;
         }
@@ -333,7 +323,7 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     };
     let body_start = header_end + 4;
     while bytes.len() < body_start + content_length {
-        let len = stream.read(&mut buf).ok()?;
+        let len = read_some(stream, &mut buf, deadline)?;
         if len == 0 {
             return None;
         }
@@ -343,6 +333,35 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         target,
         body: bytes[body_start..body_start + content_length].to_vec(),
     })
+}
+
+/// One read within the request's budget. A `WouldBlock`, `Interrupted` or
+/// `TimedOut` is retried instead of being taken as end of input, and the
+/// deadline, not the error kind, ends a stalled or trickling client: a read
+/// asked for after the deadline is refused without touching the socket, and
+/// each read is given the time left, with a floor of one millisecond because
+/// the standard library refuses a zero timeout (Unix reports an expired read
+/// timeout as `WouldBlock`, Windows as `TimedOut`). A client that feeds a
+/// byte just before every timeout therefore still ends with the request's
+/// budget. Any other error ends the request.
+fn read_some(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Option<usize> {
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .expect("set read timeout");
+        match stream.read(buf) {
+            Ok(len) => return Some(len),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {

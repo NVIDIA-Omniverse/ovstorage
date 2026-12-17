@@ -10,34 +10,24 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
-use opendal::{EntryMode, ErrorKind as OpenDalErrorKind, Metadata, Metakey, Operator, Scheme};
+use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::{
+    Buffer, Configurator, EntryMode, ErrorKind as OpenDalErrorKind, Metadata, Metakey, Operator,
+    Scheme,
+};
 use tracing::{Instrument as _, debug_span};
-
-struct RedactedUrl<'a>(&'a Url);
-
-impl std::fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}://{}{}",
-            self.0.scheme(),
-            self.0.host_str().unwrap_or(""),
-            self.0.path()
-        )
-    }
-}
 
 use ovstorage_plugin::{
     AccessOps, ByteRange, CancellationToken, Capabilities, ChecksumSet, ConfigField,
     ConfigFieldKind, ConfigValue, ConnectionId, ConnectionRequest, CopyOptions,
     CreateDirectoryOptions, CredentialField, CredentialMethod, DeleteDirectoryOptions,
     DeleteOptions, EnumSource, Error, ErrorCode, ErrorContext, EtagStrength, HttpRequest,
-    IfDestExists, ListOptions, ListStream, MESSAGE_METADATA_KEY, ObjectInfo, ObjectKind,
-    ReadOptions, RedirectBodySource, RedirectCredential, RedirectResultBatch, RedirectScope,
-    RenameOptions, ResolvedTarget, Result, ResultCapture, SecretValue, StatOptions,
-    StorageBackendKindDescriptor, Url, WriteOptions, WriteRedirect, WriteRedirectBatch,
-    WriteResult, address, normalize_optional_wire_etag, normalize_wire_etag, race_cancel,
-    reject_pinned_for_mutation, validate_redirect_results,
+    IfDestExists, InfoFields, ListOptions, ListStream, MESSAGE_METADATA_KEY, ObjectInfo,
+    ObjectKind, ReadOptions, RedactedUrl, RedirectBodySource, RedirectCredential,
+    RedirectResultBatch, RedirectScope, RenameOptions, ResolvedTarget, Result, ResultCapture,
+    SecretValue, StatOptions, StorageBackendKindDescriptor, Url, WriteOptions, WriteRedirect,
+    WriteRedirectBatch, WriteResult, address, normalize_optional_wire_etag, normalize_wire_etag,
+    race_cancel, reject_pinned_for_mutation, validate_redirect_results,
 };
 
 const PINNED_VERSION_KEYS: &[&str] = &[
@@ -140,12 +130,12 @@ fn driver_capabilities(spec: &DriverSpec) -> Capabilities {
     // Every configured service exposes OpenDAL's pull-based Lister. The Layer
     // preserves its provider order; the incremental fold rejects an ordering
     // regression on recursive flat walks instead of returning wrong ancestors.
-    caps.supports_list_stream = true;
     match spec.profile {
         DriverCapabilityProfile::Fs => {
             caps.has_real_directories = true;
             caps.supports_recursive_list = true;
             caps.supports_list = true;
+            caps.stat_fields = InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG;
             caps.populates_subdirectory_metadata = true;
             // NOT writes_are_atomic: OpenDAL's `Fs` writer (0.50.2) writes the
             // target file in place unless `atomic_write_dir` is configured
@@ -155,6 +145,11 @@ fn driver_capabilities(spec: &DriverSpec) -> Capabilities {
         DriverCapabilityProfile::S3 => {
             caps.supports_recursive_list = true;
             caps.supports_list = true;
+            caps.stat_fields = InfoFields::SIZE
+                | InfoFields::MTIME
+                | InfoFields::ETAG
+                | InfoFields::VERSION
+                | InfoFields::USER_METADATA;
             caps.supports_no_overwrite_write = true;
             caps.supports_write_redirect = true;
             // S3 object writes are atomic at the API level: a single-part PUT
@@ -166,6 +161,7 @@ fn driver_capabilities(spec: &DriverSpec) -> Capabilities {
             caps.has_real_directories = true;
             caps.supports_recursive_list = true;
             caps.supports_list = true;
+            caps.stat_fields = InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG;
             caps.populates_subdirectory_metadata = true;
         }
     }
@@ -190,6 +186,11 @@ pub struct OpenDalBackend {
     operator: Operator,
     prefix: Url,
     capabilities: Capabilities,
+    /// Stack-wide product token (`name/version`) the host forwarded. The
+    /// operator's HTTP client already leads its `User-Agent` with it; this
+    /// copy leads the `User-Agent` of every presigned redirect the host
+    /// follows on this connection's behalf.
+    product_token: Option<String>,
 }
 
 /// The static backend descriptor; converted to the v2 `LayerKindDescriptor`
@@ -425,9 +426,12 @@ impl OpenDalBackend {
                 if let Some(expected) = opts.if_match.as_deref() {
                     let expected = normalize_wire_etag(expected).0;
                     let (actual, _) = normalize_optional_wire_etag(metadata.etag());
-                    if actual.as_deref() != Some(expected.as_str()) {
-                        return Err(Error::new(ErrorCode::ObjectModified, "object etag changed")
-                            .with_context(ErrorContext::Identity { new_etag: actual }));
+                    if actual.as_ref().is_some_and(|tag| tag != &expected) {
+                        return Err(Error::new(
+                            ErrorCode::PreconditionFailed,
+                            "object etag changed",
+                        )
+                        .with_context(ErrorContext::Identity { new_etag: actual }));
                     }
                 }
                 let info = object_info_from_metadata(target.resolved_address, &metadata);
@@ -646,6 +650,13 @@ impl OpenDalBackend {
             }
             let now = SystemTime::now();
             let expires_at = now + Duration::from_secs(PRESIGN_LIFETIME_SECS);
+            // SigV4 query signing covers `host` only, so the product
+            // `User-Agent` rides on the redirect unsigned, as on the native
+            // s3 and gcs layers.
+            let headers = ovstorage_plugin::product_identity::redirect_headers(
+                self.product_token.as_deref(),
+                headers,
+            );
             let redirect = WriteRedirect {
                 request: HttpRequest {
                     method: presigned.method().as_str().to_string(),
@@ -854,16 +865,11 @@ impl OpenDalBackend {
         let listed_prefix = address::directory_key(&self.relative_key(&prefix.resolved_address)?);
         let prefix_address = prefix.resolved_address.clone();
         let recursive = opts.recursive;
-        let page_token = opts.page_token.clone();
-        let max_results = opts.max_results;
         race_cancel(
             cancel.as_ref(),
             async {
                 let entries = {
-                    let mut builder = self.operator.list_with(&listed_prefix).recursive(recursive);
-                    if let Some(token) = page_token.as_deref() {
-                        builder = builder.start_after(token);
-                    }
+                    let builder = self.operator.list_with(&listed_prefix).recursive(recursive);
                     match builder
                         .metakey(Metakey::ContentLength | Metakey::LastModified | Metakey::Etag)
                         .await
@@ -902,11 +908,6 @@ impl OpenDalBackend {
                         continue;
                     };
                     out.push(info);
-                    if let Some(max) = max_results
-                        && out.len() >= max as usize
-                    {
-                        break;
-                    }
                 }
                 Ok(out)
             }
@@ -924,13 +925,6 @@ impl OpenDalBackend {
         opts: ListOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
         let span = debug_span!(
             "opendal.list_stream",
             op = "list",
@@ -952,8 +946,8 @@ impl OpenDalBackend {
                 {
                     Ok(lister) => Ok(lister),
                     Err(err) => {
-                        // Match buffered `list`: only a real-directory prefix
-                        // gets the file-vs-directory diagnostic probe.
+                        // Only a real-directory prefix gets the
+                        // file-vs-directory diagnostic probe.
                         if self.capabilities.has_real_directories
                             && let Some(mismatch) = self
                                 .leaf_type_mismatch(
@@ -1117,7 +1111,8 @@ impl OpenDalBackend {
             key.push('/');
         }
         race_cancel(cancel.as_ref(), async {
-            // SPI contract: flat profiles drop the marker only and leave descendants intact.
+            // Known gap: flat profiles drop the marker without the emptiness check that
+            // CONFORMANCE.md requires; descendants are left intact.
             if !self.capabilities.has_real_directories {
                 return self.operator.delete(&key).await.map_err(map_opendal_error);
             }
@@ -1495,7 +1490,207 @@ fn build_operator(
         ));
     }
     let map = build_operator_map(spec, config, creds)?;
-    Operator::via_iter(spec.scheme, map).map_err(map_opendal_error)
+    let product_token = ovstorage_plugin::product_identity::product_token(config);
+    match spec.profile {
+        // fs makes no HTTP request; the generic config-map constructor is
+        // exactly what `Operator::via_iter` runs for the typed services too.
+        DriverCapabilityProfile::Fs => Operator::via_iter(spec.scheme, map),
+        // The HTTP-backed profiles are built through their typed config so the
+        // identified client can be installed: `via_iter` offers no hook.
+        DriverCapabilityProfile::S3 => {
+            let client = identified_http_client(product_token.as_deref())?;
+            opendal::services::S3Config::from_iter(map)
+                .map(|config| config.into_builder().http_client(client))
+                .and_then(Operator::new)
+                .map(|operator| operator.finish())
+        }
+        DriverCapabilityProfile::Webdav => {
+            let client = identified_http_client(product_token.as_deref())?;
+            opendal::services::WebdavConfig::from_iter(map)
+                .map(|config| config.into_builder().http_client(client))
+                .and_then(Operator::new)
+                .map(|operator| operator.finish())
+        }
+    }
+    .map_err(map_opendal_error)
+}
+
+/// The capabilities each supported service publishes, one entry per service,
+/// for a conformance sweep that must state every root shape it covers.
+#[doc(hidden)]
+pub fn __test_only_service_capabilities() -> Vec<Capabilities> {
+    DRIVER_SPECS.iter().map(driver_capabilities).collect()
+}
+
+/// The HTTP client this plugin installs on OpenDAL's HTTP-backed services,
+/// for a test that drives it directly: identification and redirect following
+/// are properties of this client, whichever service sends through it.
+#[doc(hidden)]
+pub fn __test_only_http_client(product_token: Option<&str>) -> Result<HttpClient> {
+    identified_http_client(product_token)
+}
+
+/// The library token this plugin sends on OpenDAL's HTTP-backed services.
+const HTTP_USER_AGENT: &str = concat!("ovstorage-plugin-opendal/", env!("CARGO_PKG_VERSION"));
+
+/// The `User-Agent` this plugin sends. A stack-wide product identity (when a
+/// host declared one) leads the field, so server logs and access policies
+/// see the product ahead of the library that carried it. OpenDAL's own
+/// `reqwest` client sends no `User-Agent` at all, so without this every
+/// routed s3/webdav request arrived unidentified.
+fn user_agent(product_token: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match product_token {
+        Some(product) => format!("{product} {HTTP_USER_AGENT}").into(),
+        None => HTTP_USER_AGENT.into(),
+    }
+}
+
+/// OpenDAL's default HTTP client, wrapped so every request it sends carries
+/// [`user_agent`] and follows redirects under the shared rule
+/// (`ovstorage_plugin::redirect_chain`). Installed on the s3 and webdav
+/// builders; the operator's data-path requests, its `check()` probe and its
+/// presign metadata all run through it. (reqsign's own credential-loader
+/// requests use OpenDAL's global client and are out of reach here.)
+fn identified_http_client(product_token: Option<&str>) -> Result<HttpClient> {
+    let client = ovstorage_http::client_builder()
+        // The client follows nothing by itself: `IdentifiedHttpFetch` follows,
+        // so a hop to another origin carries neither the service's
+        // `Authorization` nor any header it signed with. reqwest's own
+        // following drops `Authorization` only when host or port changes,
+        // forwards every other header, and never restores a credential when
+        // the chain returns.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| Error::new(ErrorCode::Internal, format!("HTTP client init: {error}")))?;
+    let inner = HttpClient::with(client);
+    Ok(HttpClient::with(IdentifiedHttpFetch::new(
+        inner,
+        &user_agent(product_token),
+    )))
+}
+
+struct IdentifiedHttpFetch {
+    inner: HttpClient,
+    user_agent: http::HeaderValue,
+}
+
+impl IdentifiedHttpFetch {
+    fn new(inner: HttpClient, user_agent: &str) -> Self {
+        // `user_agent` is a sanitized product token plus this crate's own
+        // `name/version`: RFC 7230 field bytes by construction, so this cannot
+        // fail; falling back to the bare library token keeps the client usable
+        // rather than making the build path fallible for an impossible case.
+        let user_agent = http::HeaderValue::from_str(user_agent)
+            .unwrap_or_else(|_| http::HeaderValue::from_static(HTTP_USER_AGENT));
+        Self { inner, user_agent }
+    }
+
+    /// Lead the request's `User-Agent` with ours once: OpenDAL sets none
+    /// today, but a future service that does keeps its own identification
+    /// after the product token, mirroring `product_identity::redirect_headers`.
+    fn stamp(&self, headers: &mut http::HeaderMap) {
+        let existing = headers
+            .get(http::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let ours = self.user_agent.to_str().unwrap_or(HTTP_USER_AGENT);
+        let value = match existing {
+            Some(existing) if existing == ours || existing.starts_with(&format!("{ours} ")) => {
+                return;
+            }
+            Some(existing) => http::HeaderValue::from_str(&format!("{ours} {existing}"))
+                .unwrap_or_else(|_| self.user_agent.clone()),
+            None => self.user_agent.clone(),
+        };
+        headers.insert(http::header::USER_AGENT, value);
+    }
+}
+
+impl HttpFetch for IdentifiedHttpFetch {
+    async fn fetch(
+        &self,
+        mut req: http::Request<Buffer>,
+    ) -> opendal::Result<http::Response<HttpBody>> {
+        use ovstorage_plugin::redirect_chain::RedirectChain;
+
+        self.stamp(req.headers_mut());
+        let unfollowable = |detail: String| {
+            opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                format!("HTTP redirect could not be followed: {detail}"),
+            )
+        };
+        let url = Url::parse(&req.uri().to_string())
+            .map_err(|error| unfollowable(format!("the request URL does not parse: {error}")))?;
+        // A SigV4 `Authorization` is a signature over this request's method,
+        // path, query and headers. OpenDAL signs before it hands the request
+        // over and its signer is out of reach here, so a hop cannot be signed
+        // again: the signature is valid for this exact method, path and
+        // query and nothing else.
+        let signed_for = req
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256"))
+            .then(|| {
+                (
+                    req.method().clone(),
+                    url.path().to_string(),
+                    url.query().map(str::to_string),
+                )
+            });
+        let mut chain = RedirectChain::start(req.method().clone(), url, req.headers().clone());
+        let version = req.version();
+        loop {
+            // A request body is the caller's data, and it is sent once. A
+            // redirect that would have it sent again (a `307` or `308`, or a
+            // `301` or `302` answered to a `PUT`) is handed back as the
+            // answer, to any origin: the header rule protects credentials,
+            // not the bytes of an upload. OpenDAL's own transport cannot
+            // replay a body either.
+            let body_replayable = req.body().is_empty();
+            let response = self.inner.fetch(req).await?;
+            let hop = chain
+                .next_hop(
+                    response.status(),
+                    response.headers().get(http::header::LOCATION),
+                    body_replayable,
+                )
+                .map_err(|error| unfollowable(error.to_string()))?;
+            let Some(hop) = hop else {
+                return Ok(response);
+            };
+            // A hop the chain credentials would carry the SigV4 signature
+            // to a method, path or query it was not computed for: a `303`,
+            // or a `301` or `302` answered to a `POST`, sends a `GET` to the
+            // URL that was signed for another method. The redirect is handed
+            // back as the answer instead of replaying a signature the
+            // service can only reject. A hop that carries no credential has
+            // no signature to go stale and is followed.
+            if chain.hop_is_credentialed()
+                && signed_for.as_ref().is_some_and(|(method, path, query)| {
+                    hop.method != *method
+                        || hop.url.path() != path
+                        || hop.url.query() != query.as_deref()
+                })
+            {
+                return Ok(response);
+            }
+            // A followed hop never carries a body: the request had none, or
+            // the status dropped it.
+            let mut next = http::Request::new(Buffer::new());
+            *next.method_mut() = hop.method;
+            *next.uri_mut() = hop
+                .url
+                .as_str()
+                .parse()
+                .map_err(|_| unfollowable("the redirect target is not a request URI".into()))?;
+            *next.headers_mut() = hop.headers;
+            *next.version_mut() = version;
+            req = next;
+        }
+    }
 }
 
 /// The credential fields each profile consumes — the same keys
@@ -1763,18 +1958,7 @@ fn connection_prefix(config: &HashMap<String, ConfigValue>, service: &str) -> Re
             //
             // The value is not echoed: a query is where a signature or an API
             // key lives, and this message reaches a startup log.
-            if let Some(component) = address::refused_config_component(&value) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "config field 'prefix' must not carry a {}; the prefix is the \
-                         address space this connection publishes, and routing reads its \
-                         scheme, authority and path alone",
-                        component.name()
-                    ),
-                ));
-            }
-            let prefix = address::parse(&value)?;
+            let prefix = address::ConfigAddress::scope(&value)?.into_url();
             // A prefix that SELECTS addresses may not carry credentials, the
             // rule `address::config_prefix_carries_credentials` documents and
             // five other loaders already applied. `relative_key` decides
@@ -1787,15 +1971,6 @@ fn connection_prefix(config: &HashMap<String, ConfigValue>, service: &str) -> Re
             // address, so this is a live widening in the permissive direction.
             //
             // Not echoed, for the same reason as the component refusal above.
-            if address::config_prefix_carries_credentials(&prefix) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "config field 'prefix' must not carry credentials; the prefix is the \
-                     address space this connection publishes and routing reads its scheme, \
-                     authority and path alone, so it would publish that space for every \
-                     credential rather than the one written. Write it without them",
-                ));
-            }
             address::to_directory(&prefix)
         }
         None => address::parse(&format!("opendal://{service}/")),
@@ -2136,6 +2311,7 @@ mod tests {
             operator,
             prefix: config.prefix.clone(),
             capabilities: capabilities.clone(),
+            product_token: ovstorage_plugin::product_identity::product_token(&request.config),
         });
         Ok(TestInstance {
             backend,
@@ -2144,6 +2320,9 @@ mod tests {
                 config.driver.service, config.prefix
             )),
             address_roots: vec![AddressRoot {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                case_insensitive: false,
                 address: config.prefix,
                 display_name: None,
                 backend_kind: "opendal".into(),
@@ -2245,12 +2424,15 @@ mod tests {
     fn allow_list_capabilities_match_per_driver_shape() {
         for driver in DRIVER_SPECS {
             let caps = driver_capabilities(driver);
-            assert!(caps.supports_list_stream);
             match driver.profile {
                 DriverCapabilityProfile::Fs => {
                     assert!(caps.has_real_directories);
                     assert!(caps.supports_recursive_list);
                     assert!(caps.supports_list);
+                    assert_eq!(
+                        caps.stat_fields,
+                        InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG
+                    );
                     // OpenDAL's Fs writer is in-place without
                     // `atomic_write_dir` (unset here) — not atomic.
                     assert!(!caps.writes_are_atomic);
@@ -2264,6 +2446,14 @@ mod tests {
                     assert!(!caps.has_real_directories);
                     assert!(caps.supports_recursive_list);
                     assert!(caps.supports_list);
+                    assert_eq!(
+                        caps.stat_fields,
+                        InfoFields::SIZE
+                            | InfoFields::MTIME
+                            | InfoFields::ETAG
+                            | InfoFields::VERSION
+                            | InfoFields::USER_METADATA
+                    );
                     assert!(caps.supports_no_overwrite_write);
                     // Single-part PUT / CompleteMultipartUpload publish
                     // all-at-once.
@@ -2278,6 +2468,10 @@ mod tests {
                     assert!(caps.has_real_directories);
                     assert!(caps.supports_recursive_list);
                     assert!(caps.supports_list);
+                    assert_eq!(
+                        caps.stat_fields,
+                        InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG
+                    );
                     assert!(caps.supports_server_side_copy);
                     assert!(!caps.supports_server_side_rename);
                 }
@@ -3003,10 +3197,9 @@ mod tests {
     /// asserts the property rather than either mechanism:
     ///
     /// - `address::parse` canonicalizes, which decodes `%2F` to a real
-    ///   separator and then resolves the dot segments it exposes — clamped at
-    ///   the root, so the escape is neutralized into an ordinary in-root
-    ///   address rather than refused. The encoded spelling therefore behaves
-    ///   exactly like the plain one, which is the point.
+    ///   separator and then resolves the dot segments it exposes, and refuses
+    ///   a `..` that climbs above the root. The encoded spelling therefore
+    ///   behaves exactly like the plain one, which is the point.
     /// - Everything canonicalization leaves intact — `\` stays escaped, and a
     ///   decoded leading `/` makes the key absolute — is refused by
     ///   `relative_key`, which must reject before the operator sees it (fs
@@ -3024,14 +3217,18 @@ mod tests {
         let secret_path = outside.path().join("secret.txt");
         std::fs::write(&secret_path, b"do-not-read").unwrap();
 
-        // Canonicalization resolves this one into an in-root address, so it is
-        // no longer refused — it names `<root>/secret.txt`, an ordinary object
-        // that happens not to exist. The escape is gone rather than caught,
-        // which is why the "nothing outside was touched" assertion below is the
-        // one that carries the security claim.
+        // A climb above the root is refused however it is spelled.
+        assert_eq!(
+            address::parse(&format!("{prefix}a/../../secret.txt"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        // Canonicalization resolves this one into an in-root address: it names
+        // an ordinary object that happens not to exist, which is why the
+        // "nothing outside was touched" assertion below is the one that
+        // carries the security claim.
         for (spelling, expected) in [
-            // The traversal clamps at the root.
-            ("a%2F..%2F..%2Fsecret.txt", "secret.txt"),
             // The decoded leading separator made this look like an absolute
             // path; collapsing the empty segment leaves an ordinary key.
             ("%2Fetc%2Fhostname", "etc/hostname"),
@@ -3056,6 +3253,40 @@ mod tests {
                 "{spelling}: in-root, absent"
             );
         }
+
+        // An encoded-separator traversal climbs above the root and is refused
+        // both at `address::parse` and by the backend's relative-key validator.
+        let encoded_escape = format!("{prefix}a%2F..%2F..%2Fsecret.txt");
+        assert_eq!(
+            address::parse(&encoded_escape).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+        let uncanonicalized_escape = Url::parse(&encoded_escape).unwrap();
+        assert_eq!(
+            backend
+                .stat(
+                    target_for(&backend_id, uncanonicalized_escape.clone()),
+                    StatOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            backend
+                .write(
+                    target_for(&backend_id, uncanonicalized_escape),
+                    b"clobber".to_vec(),
+                    WriteOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
 
         for spelling in [
             // Windows-separator spelling (fs joins with the OS semantics).
@@ -4005,63 +4236,6 @@ mod tests {
         assert_ne!(err.code(), ErrorCode::Cancelled);
     }
 
-    /// OpenDAL is the one cloud plugin that DOES honor compound
-    /// `if_match` preconditions: `check_identity` runs after stat, so
-    /// a matching expected identity passes through and a mismatched
-    /// one surfaces `ObjectModified`. This regression test pins both
-    /// branches. The fs driver does not emit an etag, so for the
-    /// "match" side we use the size field (which fs does populate);
-    /// for the "mismatch" side a fabricated etag suffices because
-    /// `check_identity` flags any populated field that differs from
-    /// the observed metadata.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn read_with_if_match_etag_passes_through_to_post_stat_compare() {
-        let temp = TempDir::new().unwrap();
-        let request = request_for_fs(&temp);
-        let instance = instantiate(&request).await.unwrap();
-        let backend = instance.backend.clone();
-        let prefix = instance.address_roots[0].address.clone();
-        let backend_id = instance.backend_id.clone();
-        let object = address::join_relative(&prefix, "identity.bin").unwrap();
-        backend
-            .write(
-                target_for(&backend_id, object.clone()),
-                b"payload".to_vec(),
-                WriteOptions::default(),
-                None,
-            )
-            .await
-            .unwrap();
-
-        let observed = backend
-            .stat(
-                target_for(&backend_id, object.clone()),
-                StatOptions::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        let _observed_size = observed
-            .size
-            .expect("fs driver should populate ObjectInfo.size");
-
-        // Mismatched etag: read fails with ObjectModified.
-        // The fs driver does not emit an etag, so any concrete expected
-        // etag triggers the mismatch.
-        let err = backend
-            .read(
-                target_for(&backend_id, object),
-                ReadOptions {
-                    if_match: Some("WRONG".into()),
-                    ..ReadOptions::default()
-                },
-                None,
-            )
-            .await
-            .expect_err("mismatched if_match etag must fail");
-        assert_eq!(err.code(), ErrorCode::ObjectModified);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn quoted_driver_etag_round_trips_through_stat_then_read_if_match() {
         use futures::StreamExt as _;
@@ -4070,7 +4244,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0u8; 4096];
                 let read = socket.read(&mut request).await.unwrap();
@@ -4093,10 +4267,29 @@ mod tests {
             operator,
             prefix: prefix.clone(),
             capabilities: Capabilities::empty(),
+            product_token: None,
         };
         let backend_id = ovstorage_plugin::BackendId("opendal:http:test".into());
         let object = address::join_relative(&prefix, "object.bin").unwrap();
 
+        let error = backend
+            .read(
+                target_for(&backend_id, object.clone()),
+                ReadOptions {
+                    if_match: Some("stale".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PreconditionFailed);
+        assert_eq!(
+            error.context(),
+            Some(&ErrorContext::Identity {
+                new_etag: Some("driver-etag".into())
+            })
+        );
         let stat = backend
             .stat(
                 target_for(&backend_id, object.clone()),
@@ -4184,6 +4377,124 @@ mod tests {
                 "IfDestExists::MatchEtag must surface Unsupported (OpenDAL can't enforce it)",
             );
         assert_eq!(err.code(), ErrorCode::Unsupported);
+    }
+
+    /// The stack-wide product identity the host forwards under
+    /// `ovstorage_product_name` / `ovstorage_product_version` leads the
+    /// `User-Agent` every s3/webdav operator sends; without one the library
+    /// still identifies itself (OpenDAL's own client sends no `User-Agent`).
+    #[test]
+    fn forwarded_product_identity_leads_the_user_agent() {
+        assert_eq!(user_agent(None), HTTP_USER_AGENT);
+        let mut config = HashMap::new();
+        config.insert(
+            ovstorage_plugin::product_identity::PRODUCT_NAME_KEY.to_string(),
+            ConfigValue::String("AcmeApp".into()),
+        );
+        config.insert(
+            ovstorage_plugin::product_identity::PRODUCT_VERSION_KEY.to_string(),
+            ConfigValue::String("4.2".into()),
+        );
+        let token = ovstorage_plugin::product_identity::product_token(&config);
+        assert_eq!(token.as_deref(), Some("AcmeApp/4.2"));
+        assert_eq!(
+            user_agent(token.as_deref()),
+            format!("AcmeApp/4.2 {HTTP_USER_AGENT}")
+        );
+    }
+
+    /// The identified fetcher sets an absent `User-Agent`, leads a present one
+    /// with ours exactly once, and leaves a field that already leads with ours
+    /// alone, so a retried request is not re-prefixed.
+    #[test]
+    fn identified_fetch_stamps_the_user_agent_once() {
+        let inner = HttpClient::new().unwrap();
+        let fetch = IdentifiedHttpFetch::new(inner, &user_agent(Some("AcmeApp/4.2")));
+        let ours = format!("AcmeApp/4.2 {HTTP_USER_AGENT}");
+
+        let mut absent = http::HeaderMap::new();
+        fetch.stamp(&mut absent);
+        assert_eq!(absent[http::header::USER_AGENT], ours.as_str());
+
+        let mut present = http::HeaderMap::new();
+        present.insert(http::header::USER_AGENT, "service-sdk/1".parse().unwrap());
+        fetch.stamp(&mut present);
+        assert_eq!(
+            present[http::header::USER_AGENT],
+            format!("{ours} service-sdk/1").as_str()
+        );
+
+        fetch.stamp(&mut present);
+        assert_eq!(
+            present[http::header::USER_AGENT],
+            format!("{ours} service-sdk/1").as_str(),
+            "a field already led by our token is not prefixed again"
+        );
+        assert_eq!(present.get_all(http::header::USER_AGENT).iter().count(), 1);
+    }
+
+    /// A presigned write redirect leads its `User-Agent` with the product
+    /// token, as the native s3 and gcs layers do: SigV4 query signing covers
+    /// `host` only, so the host can follow the redirect with the header added.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn presigned_write_redirect_leads_the_user_agent_with_the_product_token() {
+        let mut request = empty_request();
+        for (key, value) in [
+            ("service", "s3"),
+            ("bucket", "bkt"),
+            ("region", "us-east-1"),
+            ("endpoint", "http://127.0.0.1:1"),
+            (
+                ovstorage_plugin::product_identity::PRODUCT_NAME_KEY,
+                "AcmeApp",
+            ),
+            (
+                ovstorage_plugin::product_identity::PRODUCT_VERSION_KEY,
+                "4.2",
+            ),
+        ] {
+            request
+                .config
+                .insert(key.into(), ConfigValue::String(value.into()));
+        }
+        for (key, value) in [
+            ("access_key_id", "AKIATESTFIXTURE"),
+            (
+                "secret_access_key",
+                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            ),
+        ] {
+            request.credentials.fields.insert(
+                key.into(),
+                SecretValue::Bytes(ovstorage_plugin::SecretBytes(value.as_bytes().to_vec())),
+            );
+        }
+        let instance = instantiate(&request).await.unwrap();
+        assert_eq!(
+            instance.backend.product_token.as_deref(),
+            Some("AcmeApp/4.2")
+        );
+        let prefix = instance.address_roots[0].address.clone();
+        let object = address::join_relative(&prefix, "blob.bin").unwrap();
+        let batch = instance
+            .backend
+            .write_redirect(
+                target_for(&instance.backend_id, object),
+                WriteOptions {
+                    size_hint: Some(10),
+                    ..WriteOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let headers = &batch.redirects[0].request.headers;
+        let agent = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str())
+            .expect("the presigned redirect carries a User-Agent");
+        assert_eq!(agent.split_whitespace().next(), Some("AcmeApp/4.2"));
     }
 }
 

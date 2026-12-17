@@ -25,6 +25,7 @@ for the wire contract.
   `tokio::Runtime` to surface `AuthEvent`s into the host's sync
   iterator), per-user upstream-OAuth `Auth` /
   `RegisterCredential` round-trip plumbing.
+- **`src/plaintext.rs`** — the cleartext policy (`allow_plaintext_credentials`): the credential-path (loopback-only) and discovery-path (local hosts) checks every endpoint passes before it is dialled, and the redirect policy every HTTP client uses.
 
 Capabilities are root-scoped. The authoritative profile is forwarded
 from the broker's `ListAddressRoots` response into each `RootInfo`

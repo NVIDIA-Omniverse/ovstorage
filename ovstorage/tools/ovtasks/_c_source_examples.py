@@ -17,6 +17,7 @@ from pathlib import Path
 
 from _repo import (
     TaskError,
+    c_type_mismatch_errors,
     exe_filename,
     repo_root,
     require_tool,
@@ -471,6 +472,7 @@ _EMBEDDED_SUITE_MODULES = (
     "registry",
     "host_callbacks",
     "credential_store",
+    "plat",
     "file_backend",
     "values_conn",
     "temp_dir",
@@ -514,6 +516,9 @@ def build_and_run_embedded_suites(root: Path | None = None) -> None:
     sources = sorted((source_root / "src").glob("*.c"))
     if not sources:
         raise TaskError(f"pure-C source set is empty: {source_root / 'src'}")
+    mismatch_errors = (
+        [] if sys.platform == "win32" else c_type_mismatch_errors(compiler)
+    )
 
     with tempfile.TemporaryDirectory(
         prefix="ovstorage-c-source-test-mains-"
@@ -521,6 +526,9 @@ def build_and_run_embedded_suites(root: Path | None = None) -> None:
         temporary_root = Path(temporary)
         suites_run = 0
         for module in _EMBEDDED_SUITE_MODULES:
+            if module == "plat" and sys.platform == "win32":
+                print("skipping the POSIX-only plat suite on win32", flush=True)
+                continue
             excluded = set(_EMBEDDED_SUITE_EXCLUSIONS.get(module, ()))
             suite_sources = [
                 str(path) for path in sources if path.name not in excluded
@@ -546,6 +554,7 @@ def build_and_run_embedded_suites(root: Path | None = None) -> None:
                 command = [
                     compiler,
                     "-std=c99",
+                    *mismatch_errors,
                     f"-I{source_root / 'include'}",
                     f"-DOVC_{module.upper()}_TEST_MAIN",
                     *suite_sources,
@@ -586,6 +595,7 @@ _LEAK_CONTRACT_DRIVER = Path(
 )
 _LEAK_CONTRACT_TUS = (
     Path("ovstorage-core/ovstorage-c-source-cc-test/tests/cc/streams_c.c"),
+    Path("ovstorage-core/ovstorage-c-source-cc-test/tests/cc/cache_cancel_c.c"),
     Path("ovstorage-core/ovstorage-c-source-cc-test/tests/cc/handoff_c.c"),
     Path("ovstorage-core/ovstorage-c-source-cc-test/tests/cc/declined_release_c.c"),
 )
@@ -993,6 +1003,9 @@ def build_and_run_leak_contracts(root: Path | None = None) -> None:
                 "cc",
                 "-std=c99",
                 "-g",
+                # The OVC_ABI_ALLOC_FAILURE_TEST branches reach gcc and clang
+                # only through this leg.
+                *c_type_mismatch_errors("cc"),
                 *_LEAK_SANITIZER_FLAGS,
                 "-DOVC_ABI_ALLOC_FAILURE_TEST",
                 f"-I{source_root / 'include'}",
@@ -1068,6 +1081,7 @@ def build_and_run_secret_wipe_seam(root: Path | None = None) -> None:
                 "-std=c99",
                 "-Wall",
                 "-Wextra",
+                *c_type_mismatch_errors(compiler),
                 f"-I{source_root / 'include'}",
                 "-DOVC_ABI_FREE=ovc_test_abi_free",
                 *[str(path) for path in sources],

@@ -14,7 +14,8 @@ async-trait = "0.1.89"
 metrics = "0.24.6"
 ovstorage-layer = { workspace = true }
 parking_lot = "0.12.5"
-rusqlite = { version = "0.39.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { workspace = true, features = ["fallible_uint"] }
+same-file = "1.0.6"
 serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.10.9"
 tokio = { version = "1.52.3", features = [
@@ -30,15 +31,25 @@ tokio = { version = "1.52.3", features = [
 ] }
 tracing = "0.1.44"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.186"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # Pinned exactly: bench baselines and CI trend extraction read criterion's
 # on-disk output layout, which is stable in practice but undocumented.
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
 fs2 = "0.4.3"
+ovstorage-test-log = { workspace = true }
+# Commit, rollback and busy hooks let the race tests observe a transaction's
+# end and a wait for the write lock (src/byte/crash_cleanup.rs and others).
+rusqlite = { workspace = true, features = ["hooks"] }
 tempfile = "3.27.0"
+# A crash child's `tracing` events go to its stderr, for the parent's failure
+# message (tests/crash_child).
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 
 [lib]
 # `cargo bench` must not run the libtest lib harness: it rejects

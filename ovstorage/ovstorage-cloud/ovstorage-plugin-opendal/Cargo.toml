@@ -9,16 +9,21 @@ description = "OpenDAL-compatible ovstorage backend crate."
 license = "Apache-2.0"
 
 [dependencies]
-ovstorage-plugin = { workspace = true }
+ovstorage-http = { workspace = true }
+ovstorage-plugin = { workspace = true, features = ["content-cache-http"] }
 parking_lot = "0.12.5"
 async-trait = "0.1.89"
 futures = "0.3.32"
+http = "1.4.1"
 opendal = { version = "0.50.2", default-features = false, features = [
     "services-fs",
     "services-http",
     "services-s3",
     "services-webdav",
 ] }
+# Names the redirect policy of the client OpenDAL sends through; the version
+# is the one OpenDAL itself builds against.
+reqwest = { workspace = true }
 tokio = { version = "1.52.3", features = [
     "fs",
     "io-util",
@@ -32,6 +37,9 @@ tokio = { version = "1.52.3", features = [
 tracing = "0.1.44"
 
 [dev-dependencies]
+ovstorage-test-log = { workspace = true }
+ovstorage-plugin-http = { workspace = true }
+ovstorage-plugin-cache = { workspace = true }
 ovstorage-plugin-test = { workspace = true }
 tempfile = "3.27.0"
 

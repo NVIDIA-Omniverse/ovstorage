@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use ovstorage::ext::LayerExt;
 use ovstorage::{
-    Body, CancellationToken, CheckAccessRequest, CopyOptions, DeleteOptions, IfDestExists,
-    ListVersionsOptions, ListVersionsRequest, ReadOptions, ReadRequest, RenameOptions, Request,
-    StatOptions, UpdateMetadataOptions, WriteOptions,
+    Body, CancellationToken, CheckAccessRequest, CopyOptions, DeleteOptions, Error, ErrorCode,
+    IfDestExists, InfoFields, ListVersionsOptions, ListVersionsRequest, ReadOptions, ReadRequest,
+    RenameOptions, Request, StatOptions, UpdateMetadataOptions, WriteOptions,
 };
 
 use crate::commands::util::{
-    OutputFormat, parse_if_dest_opt, parse_if_match_opt, parse_key_value, parse_ops, parse_range,
-    print_info, print_table, resolve_address, stdin_body_stream, stream_read_to_path,
-    stream_read_to_writer,
+    OutputFormat, ensure_listing_complete, parse_if_dest_opt, parse_if_match_opt, parse_key_value,
+    parse_ops, parse_range, print_info, print_info_json, print_table, resolve_address,
+    stdin_body_stream, stream_read_to_path, stream_read_to_writer,
 };
 use crate::session::SessionState;
 
@@ -22,6 +22,7 @@ pub(crate) async fn stat(
     address: &str,
     full_metadata: bool,
     versioned_address: bool,
+    json: bool,
     cancel: &CancellationToken,
 ) -> ovstorage::Result<()> {
     let stack = &state.stack;
@@ -29,13 +30,17 @@ pub(crate) async fn stat(
         .stat(
             resolve_address(address, state.pwd.as_ref())?,
             StatOptions {
-                full_metadata,
+                fields: InfoFields::from_legacy_full_metadata(full_metadata),
                 versioned_address,
             },
             Some(cancel.clone()),
         )
         .await?;
-    print_info(&info);
+    if json {
+        print_info_json(&info);
+    } else {
+        print_info(&info);
+    }
     Ok(())
 }
 
@@ -58,7 +63,7 @@ pub(crate) async fn read(
     };
     match output {
         None | Some("-") => {
-            stream_read_to_writer(stack, addr, opts, &mut std::io::stdout().lock(), cancel).await
+            stream_read_to_writer(stack, addr, opts, &mut crate::output::stdout(), cancel).await
         }
         Some(path) => stream_read_to_path(stack, addr, opts, Path::new(path), cancel).await,
     }
@@ -256,32 +261,62 @@ pub(crate) async fn list_versions(
     state: &SessionState,
     address: &str,
     max_results: Option<u32>,
-    page_token: Option<String>,
     format: OutputFormat,
     cancel: &CancellationToken,
 ) -> ovstorage::Result<()> {
+    use futures::StreamExt as _;
+
     // `Layer` primitive (no `LayerExt` verb): UFCS avoids a trait-method
     // collision with `LayerExt` (see `check_access`).
-    let items = ovstorage::Layer::list_versions(
+    let mut stream = ovstorage::Layer::list_versions(
         state.stack.as_ref(),
         Request::new(ListVersionsRequest {
             address: resolve_address(address, state.pwd.as_ref())?,
-            options: ListVersionsOptions {
-                max_results,
-                page_token,
-            },
+            options: ListVersionsOptions::default(),
         }),
         Some(cancel.clone()),
     )
-    .await?
-    .items;
+    .await?;
     match format {
         OutputFormat::Human => {
-            for item in &items {
-                println!("{}", item.address);
+            let mut emitted = 0_u32;
+            while max_results.is_none_or(|limit| emitted < limit) {
+                let Some(item) = stream.next().await else {
+                    break;
+                };
+                println!("{}", item?.address);
+                emitted += 1;
+            }
+            if max_results.is_some_and(|limit| emitted == limit) {
+                ensure_listing_complete(&mut stream, max_results.unwrap()).await?;
             }
         }
         OutputFormat::Table => {
+            // Aligned output must collect before rendering, so it takes the
+            // same explicit bound as `list --format table`.
+            const DEFAULT_TABLE_LIMIT: u32 = 10_000;
+            let limit = max_results.unwrap_or(DEFAULT_TABLE_LIMIT);
+            let mut items = Vec::with_capacity(limit.min(1024) as usize);
+            while items.len() < limit as usize {
+                let Some(item) = stream.next().await else {
+                    break;
+                };
+                items.push(item?);
+            }
+            if max_results.is_some() && items.len() == limit as usize {
+                ensure_listing_complete(&mut stream, limit).await?;
+            }
+            if max_results.is_none()
+                && let Some(next) = stream.next().await
+            {
+                next?;
+                // `Internal`, not `ResourceExhausted`: fixed local bound, reached
+                // identically on every retry.
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "table output exceeds the default 10000-entry collection limit; use human output for incremental delivery or set --max-results explicitly",
+                ));
+            }
             let rows: Vec<Vec<String>> = items
                 .iter()
                 .map(|item| {

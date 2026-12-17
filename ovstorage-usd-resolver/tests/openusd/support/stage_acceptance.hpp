@@ -82,8 +82,9 @@ private:
     std::vector<ResolverTraceEvent> m_events;
 };
 
+// The host stack helper's `ov` alias must not shadow Kit's PXR_NS (`ov`).
 inline StageObservation observeStage(
-    const PXR_NS::UsdStageRefPtr& stage,
+    const ::PXR_NS::UsdStageRefPtr& stage,
     const StageTraceRecorder& trace)
 {
     StageObservation result;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Host-owned stack adoption (host.hpp). Both entry points end in the same
-// place: one owned `::ovstorage::LayerHandle` in this copy of the C runtime,
+// place: one owned `ovstorage_cxx17::Stack` in this copy of the C runtime,
 // over the host's root Layer, handed to the existing concrete bridge through
 // `OvStorageBridgeOptions::layerHandle`. No configuration is read and no
 // stack is composed here.
@@ -12,9 +12,12 @@
 #include "ovstorage_error.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
 
-#include "ovstorage.hpp"
+#include "ovstorage_cxx17.hpp"
+#include "ovstorage_plugin.h"
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,18 +27,20 @@ namespace ovstorage::usd_resolver
 namespace
 {
 
+namespace ov = ovstorage_cxx17;
+
 // Handoff failures are setup failures: never evidence that a USD object is
 // absent, whatever ovstorage calls them.
-StorageStatus handoffError(const ::ovstorage::Error& error, std::string_view context)
+StorageStatus handoffError(const ov::Status& status, std::string_view context)
 {
     std::string message(context);
-    const std::string detail = error.message();
+    const std::string& detail = status.message;
     if (!detail.empty())
     {
         message += ": ";
         message += detail;
     }
-    auto code = detail::mapOvstorageError(error);
+    auto code = detail::mapOvstorageError(status);
     if (code == StorageErrorCode::NotFound)
     {
         code = StorageErrorCode::Unsupported;
@@ -43,75 +48,78 @@ StorageStatus handoffError(const ::ovstorage::Error& error, std::string_view con
     return StorageStatus::error(code, std::move(message));
 }
 
-ResolverRuntimeCreateResult adoptLayer(::ovstorage::LayerHandle layer, ResolverOptions options)
+ResolverStorageCreateResult adoptLayer(ov::Stack layer, ResolverOptions options)
 {
     OvStorageBridgeOptions bridgeOptions;
     bridgeOptions.layerHandle.emplace(std::move(layer));
-    StorageStatus initialization;
-    auto bridge = createOvStorageBridge(std::move(bridgeOptions), initialization);
-    if (!initialization.ok())
-    {
-        return { std::move(initialization), nullptr };
-    }
-
-    // The runtime invokes its factory once, synchronously, after option
-    // validation. If validation fails the slot (and with it the imported
-    // reference) is released when `options` goes out of scope.
-    auto slot = std::make_shared<std::unique_ptr<StorageBridge>>(std::move(bridge));
-    options.storageBridgeFactory = [slot]() -> std::unique_ptr<StorageBridge> {
-        if (!*slot)
+    // Defer construction to the storage factory so its outer wait scope spans
+    // both the concrete bridge's root snapshot and the storage's first listing.
+    // A shutdown between two separate scopes could otherwise close GIL admission.
+    auto pending = std::make_shared<std::optional<OvStorageBridgeOptions>>(std::move(bridgeOptions));
+    auto initialization = std::make_shared<StorageStatus>();
+    options.storageBridgeFactory = [pending, initialization]() -> std::unique_ptr<StorageBridge> {
+        if (!*pending)
         {
             return std::make_unique<UnavailableStorageBridge>(
-                "the host stack bridge was already adopted by a resolver runtime");
+                "the host stack bridge was already adopted by a resolver storage");
         }
-        return std::move(*slot);
+        auto bridgeOptions = std::move(**pending);
+        pending->reset();
+        return createOvStorageBridge(std::move(bridgeOptions), *initialization);
     };
-    return createResolverRuntime(std::move(options));
+    // Validation failure releases the pending imported reference without
+    // invoking the factory. A setup failure still reports its original status.
+    auto created = createResolverStorage(std::move(options));
+    if (!initialization->ok())
+    {
+        return { std::move(*initialization), nullptr };
+    }
+    return created;
 }
 
-ResolverRuntimeCreateResult importAndAdopt(
-    OvStoragePlugin_LayerHandle exported,
+ResolverStorageCreateResult importAndAdopt(
+    ov::SharedStack&& shared,
     ResolverOptions options,
     std::string_view context)
 {
-    auto imported = ::ovstorage::LayerHandle::import_handle(exported);
+    auto imported = ov::Stack::adopt(std::move(shared));
     if (!imported)
     {
-        return { handoffError(imported.error(), context), nullptr };
+        return { handoffError(imported.status(), context), nullptr };
     }
     return adoptLayer(std::move(imported).value(), std::move(options));
 }
 
 } // namespace
 
-ResolverRuntimeCreateResult createRuntimeForStack(
-    const OvStorage_LayerHandle* borrowedStack,
+#if defined(OVS_USD_RESOLVER_HOST_STATIC)
+ResolverStorageCreateResult createStorageForStack(
+    const ovstorage_layer_handle_t* borrowedStack,
     ResolverOptions options)
 {
     if (borrowedStack == nullptr)
     {
         return {
             StorageStatus::error(StorageErrorCode::InvalidArgument,
-                "createRuntimeForStack needs the host's built OvStorage_LayerHandle*"),
+                "createStorageForStack needs the host's built ovstorage_layer_handle_t*"),
             nullptr
         };
     }
 
-    // Take the runtime's own counted reference to the host's root: one more
+    // Take the storage's own counted reference to the host's root: one more
     // owned proxy over the same Layer, minted and re-seated by this copy.
-    OvStoragePlugin_LayerHandle exported{};
-    OvStorage_Error error{};
-    const auto status = ovstorage_export_handle(borrowedStack, &exported, &error);
-    if (status != OvStorage_Status_Ok)
+    auto shared = ov::StackRef(borrowedStack).share();
+    if (!shared)
     {
-        return { handoffError(::ovstorage::take_error(error), "ovstorage_export_handle on the host stack failed"),
+        return { handoffError(shared.status(), "ovstorage_export_handle on the host stack failed"),
             nullptr };
     }
-    return importAndAdopt(exported, std::move(options),
+    return importAndAdopt(std::move(shared).value(), std::move(options),
         "ovstorage_import_handle of the host stack's own export failed");
 }
+#endif
 
-ResolverRuntimeCreateResult createRuntimeForSharedStack(
+ResolverStorageCreateResult createStorageForSharedStack(
     OvStoragePlugin_LayerHandle exportedStack,
     ResolverOptions options)
 {
@@ -122,25 +130,37 @@ ResolverRuntimeCreateResult createRuntimeForSharedStack(
     if (exportedStack.state == nullptr || exportedStack.vtable == nullptr)
     {
         return { StorageStatus::error(StorageErrorCode::InvalidArgument,
-                     "createRuntimeForSharedStack needs a non-null {state, vtable} pair; "
+                     "createStorageForSharedStack needs a non-null {state, vtable} pair; "
                      "the handle was not touched"),
             nullptr };
     }
-    if (exportedStack.vtable->struct_size < sizeof(*exportedStack.vtable))
+    const auto structSize = exportedStack.vtable->struct_size;
+    if (structSize < sizeof(*exportedStack.vtable))
     {
+        const bool abiReadable = structSize >=
+            offsetof(OvStoragePlugin_LayerVTableV1, abi_version) + sizeof(exportedStack.vtable->abi_version);
+        const std::string exportedAbi = abiReadable
+            ? std::to_string(exportedStack.vtable->abi_version)
+            : "unreadable (struct_size covers no abi_version)";
         return { StorageStatus::error(StorageErrorCode::InvalidArgument,
-                     "the exported stack's Layer vtable (struct_size " + std::to_string(exportedStack.vtable->struct_size)
-                         + ") is smaller than this ovstorage copy's (" + std::to_string(sizeof(*exportedStack.vtable))
+                     "the exported stack's Layer vtable is smaller than this resolver's ovstorage copy's: "
+                     "exported stack abi_version " + exportedAbi + " (struct_size " + std::to_string(structSize)
+                         + "); resolver OVSTORAGE_PLUGIN_ABI_VERSION " + std::to_string(OVSTORAGE_PLUGIN_ABI_VERSION)
+                         + " (struct_size " + std::to_string(sizeof(*exportedStack.vtable))
                          + "), so its drop slot is not trusted; the handle was not touched"),
             nullptr };
     }
+    // The factory and option validation can allocate before import. A trusted
+    // handle must also have an owner if either one throws.
+    auto shared = ov::SharedStack::from_raw(exportedStack);
     options.storageBridgeFactory = unavailableStorageBridgeFactory("replaced by the host's exported stack");
     if (auto status = validateResolverOptions(options); !status.ok())
     {
         status.message += "; the handle was not touched";
+        shared.release(); // InvalidArgument leaves ownership with the caller.
         return { std::move(status), nullptr };
     }
-    auto created = importAndAdopt(exportedStack, std::move(options),
+    auto created = importAndAdopt(std::move(shared), std::move(options),
         "ovstorage_import_handle of the host's exported stack failed");
     // The handle is consumed from here on. InvalidArgument is reserved for the
     // untouched rejections above, so a later one (none is expected) must not

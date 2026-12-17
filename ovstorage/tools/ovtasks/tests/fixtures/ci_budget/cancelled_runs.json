@@ -1,0 +1,344 @@
+{
+ "repos/example/ovstorage/actions/runs/42395916805": {
+  "conclusion": "cancelled",
+  "created_at": "2026-11-07T17:21:34Z",
+  "event": "pull_request",
+  "id": 42395916805,
+  "name": "verify",
+  "path": ".github/workflows/verify.yml",
+  "run_attempt": 1,
+  "status": "completed",
+  "workflow_id": 276982050
+ },
+ "repos/example/ovstorage/actions/runs/42395916805/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T17:25:29Z",
+    "conclusion": "success",
+    "name": "integration",
+    "started_at": "2026-11-07T17:21:57Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:16Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.12)",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:28:14Z",
+    "conclusion": "success",
+    "name": "dist (linux-x86_64)",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:27:51Z",
+    "conclusion": "success",
+    "name": "verify",
+    "started_at": "2026-11-07T17:23:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:16Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.11)",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:23:14Z",
+    "conclusion": "success",
+    "name": "ovtasks",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:17Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.13)",
+    "started_at": "2026-11-07T17:21:46Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:16Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.14)",
+    "started_at": "2026-11-07T17:21:46Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:16Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.10)",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:06Z",
+    "conclusion": "cancelled",
+    "name": "dist (windows-x86_64)",
+    "started_at": "2026-11-07T17:22:03Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:15Z",
+    "conclusion": "cancelled",
+    "name": "test-macos",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:25:29Z",
+    "conclusion": "success",
+    "name": "tsan-plugins",
+    "started_at": "2026-11-07T17:23:02Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:25:49Z",
+    "conclusion": "success",
+    "name": "c-source-macos",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:16Z",
+    "conclusion": "cancelled",
+    "name": "test",
+    "started_at": "2026-11-07T17:23:07Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:13Z",
+    "conclusion": "cancelled",
+    "name": "c-source-linux",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:06Z",
+    "conclusion": "cancelled",
+    "name": "c-source-windows",
+    "started_at": "2026-11-07T17:21:46Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:21:57Z",
+    "conclusion": "success",
+    "name": "broker-proto-breaking",
+    "started_at": "2026-11-07T17:21:46Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:28:25Z",
+    "conclusion": "success",
+    "name": "test-python-macos",
+    "started_at": "2026-11-07T17:21:45Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:31:10Z",
+    "conclusion": "cancelled",
+    "name": "dist (linux-arm64)",
+    "started_at": "2026-11-07T17:21:51Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T17:30:23Z",
+    "conclusion": "failure",
+    "name": "test-python",
+    "started_at": "2026-11-07T17:30:20Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 20
+ },
+ "repos/example/ovstorage/actions/runs/42404558224": {
+  "conclusion": "cancelled",
+  "created_at": "2026-11-07T19:06:14Z",
+  "event": "push",
+  "id": 42404558224,
+  "name": "perf",
+  "path": ".github/workflows/perf.yml",
+  "run_attempt": 1,
+  "status": "completed",
+  "workflow_id": 344108679
+ },
+ "repos/example/ovstorage/actions/runs/42404558224/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T20:23:46Z",
+    "conclusion": "cancelled",
+    "name": "micro",
+    "started_at": "2026-11-07T19:23:29Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:06:14Z",
+    "conclusion": "skipped",
+    "name": "live",
+    "started_at": "2026-11-07T19:06:15Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 2
+ },
+ "repos/example/ovstorage/actions/runs/42405615116": {
+  "conclusion": "cancelled",
+  "created_at": "2026-11-07T19:19:09Z",
+  "event": "pull_request",
+  "id": 42405615116,
+  "name": "verify",
+  "path": ".github/workflows/verify.yml",
+  "run_attempt": 1,
+  "status": "completed",
+  "workflow_id": 276982050
+ },
+ "repos/example/ovstorage/actions/runs/42405615116/jobs?filter=latest&per_page=100&page=1": {
+  "jobs": [
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "integration",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "broker-proto-breaking",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "tsan-plugins",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-macos",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "dist (linux-arm64)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "verify",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "c-source-linux",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-python-macos",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "dist (linux-x86_64)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.10)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "ovtasks",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.13)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "c-source-macos",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "c-source-windows",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.12)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "dist (windows-x86_64)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.14)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:10Z",
+    "conclusion": "cancelled",
+    "name": "test-python-interpreter (3.11)",
+    "started_at": "2026-11-07T19:19:10Z",
+    "status": "completed"
+   },
+   {
+    "completed_at": "2026-11-07T19:19:16Z",
+    "conclusion": "failure",
+    "name": "test-python",
+    "started_at": "2026-11-07T19:19:13Z",
+    "status": "completed"
+   }
+  ],
+  "total_count": 20
+ }
+}

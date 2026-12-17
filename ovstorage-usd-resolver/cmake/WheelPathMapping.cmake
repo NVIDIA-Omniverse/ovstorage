@@ -26,3 +26,17 @@ function(ovs_map_wheel_source_path target source replacement)
         endif()
     endforeach()
 endfunction()
+
+# /pathmap covers compiler-recorded paths, but the linker still writes the
+# absolute PDB path into each Debug or RelWithDebInfo binary's debug
+# directory, which embeds the checkout root. Record only the file name.
+function(ovs_map_wheel_pdb_path target)
+    if(NOT MSVC)
+        return()
+    endif()
+    get_target_property(_type ${target} TYPE)
+    if(_type MATCHES "^(SHARED_LIBRARY|MODULE_LIBRARY|EXECUTABLE)$")
+        target_link_options(${target} PRIVATE
+            "$<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:/PDBALTPATH:$<TARGET_PDB_FILE_NAME:${target}>>")
+    endif()
+endfunction()

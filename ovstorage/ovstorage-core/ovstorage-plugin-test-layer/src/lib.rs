@@ -16,7 +16,7 @@
 //! It additionally ships cheap scripted implementations of the remaining
 //! operational slots (`materialize`, `copy`/`rename`, `update_metadata`,
 //! `check_access`, `list_versions`, `get_latest_version`,
-//! `create_directory`/`delete_directory`, `probe`, `remove_connection`,
+//! `create_directory`/`delete_directory`, `probe`, `replace_connection`, `remove_connection`,
 //! `update_connection_credentials`/`update_connection_attributes`,
 //! `authenticate_connection`) so the characterization suite can drive
 //! **every** `LoadedV2Layer` trait method across the FFI boundary. The cdylib
@@ -43,12 +43,16 @@
 //! the "Cross-binary export symbol" section near the bottom of this file.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, OnceLock};
+use std::sync::{Arc, Barrier, Mutex, OnceLock, TryLockError};
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use futures::channel::mpsc;
+use ovstorage_plugin::tracer::{AttributeValue::*, SpanKind, SpanLink, SpanStatus};
 use ovstorage_plugin::*;
 use sha2::{Digest, Sha256};
 
@@ -223,7 +227,6 @@ fn capabilities() -> Capabilities {
     Capabilities {
         supports_write: true,
         supports_list: true,
-        supports_list_stream: true,
         // The layer implements both verbs; these report availability, not a
         // server-side mechanism.
         supports_copy: true,
@@ -261,19 +264,91 @@ impl BackendFactory for MiniV2Factory {
         };
         let root = Url::parse(root_raw)
             .map_err(|e| Error::new(ErrorCode::InvalidArgument, format!("invalid root: {e}")))?;
+        let sync_root_info = match config.get("sync_root_info") {
+            Some(ConfigValue::Bool(answer)) => *answer,
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "mini-v2 backend `sync_root_info` must be a bool",
+                ));
+            }
+            None => false,
+        };
+        let flag = |key: &str| match config.get(key) {
+            Some(ConfigValue::Bool(answer)) => Ok(*answer),
+            Some(_) => Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("mini-v2 backend `{key}` must be a bool"),
+            )),
+            None => Ok(false),
+        };
+        let omit_owning_target = flag("omit_owning_target")?;
+        let list_connections_twice = flag("list_connections_twice")?;
+        let root_icon = match config.get("root_icon") {
+            Some(ConfigValue::String(icon)) => Some(icon.clone().into_bytes()),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "mini-v2 backend `root_icon` must be a string",
+                ));
+            }
+            None => None,
+        };
+        let listing_log = match config.get("listing_log") {
+            Some(ConfigValue::String(path)) => Some(std::path::PathBuf::from(path)),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "mini-v2 backend `listing_log` must be a string",
+                ));
+            }
+            None => None,
+        };
         Ok(Arc::new(MiniV2Backend {
             name: name.to_string(),
             state: Mutex::new(MiniState {
                 roots: vec![MiniRoot {
                     url: root,
                     connection_id: None,
+                    services: Vec::new(),
                 }],
                 ..MiniState::default()
             }),
             store: Mutex::new(HashMap::new()),
             snapshot_gate: Mutex::new(None),
+            sync_root_info,
+            omit_owning_target,
+            list_connections_twice,
+            root_icon,
+            listing_log,
         }))
     }
+}
+
+/// The realm of the first of the two rows `list_connections_twice` reports
+/// for a connection.
+const FIRST_ROW_REALM: &str = "discovery:https://first-row.invalid/";
+
+/// The connection `user_metadata` key carrying its `service_kind` option.
+const SERVICE_KIND_METADATA: &str = "mini-v2.service_kind";
+
+/// The associated services a connection's roots publish: one HTTP service of
+/// its `service_kind`, requesting the connection's realm, or none.
+fn connection_services(connection: &Connection) -> Vec<ServiceEntry> {
+    connection
+        .user_metadata
+        .get(SERVICE_KIND_METADATA)
+        .map(|kind| {
+            vec![ServiceEntry {
+                kind: kind.clone(),
+                endpoint: "http://127.0.0.1:9/".to_string(),
+                transport: "http".to_string(),
+                tls: TransportSecurity::Plaintext,
+                requested_realm: connection.realm.clone(),
+                ..ServiceEntry::default()
+            }]
+        })
+        .unwrap_or_default()
 }
 
 /// A served root plus the connection that contributed it.
@@ -288,6 +363,9 @@ impl BackendFactory for MiniV2Factory {
 struct MiniRoot {
     url: Url,
     connection_id: Option<ConnectionId>,
+    /// Associated services the root publishes, from its connection's
+    /// `service_kind` option.
+    services: Vec<ServiceEntry>,
 }
 
 /// Roots, connections, **and the update-stream subscribers**, under one guard.
@@ -376,9 +454,192 @@ struct MiniV2Backend {
     /// into that exact window and prove the ordering keeps it at-least-once.
     /// Always `None` in production — never armed outside the crate's own tests.
     snapshot_gate: Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// Answer `root_info_for_cached` from memory, so a host's route lookup is
+    /// served on its immediate path; otherwise the slot declines and the
+    /// host takes the deferred one.
+    sync_root_info: bool,
+    /// Leave `owning_target` out of root lookups and of listed connections,
+    /// as a plugin built before the field does, so a host has to attribute
+    /// both itself.
+    omit_owning_target: bool,
+    /// List every connection twice: first under [`FIRST_ROW_REALM`], then as
+    /// it is. A host that keeps the wrong one of two rows with the same
+    /// target and id stamps a root's services with that realm.
+    list_connections_twice: bool,
+    /// The icon of the configured root: the bytes of this string. A test
+    /// that asks several hosts about the root can tell whether each one
+    /// carries a root's icon through.
+    root_icon: Option<Vec<u8>>,
+    /// `list_connections` appends a line to the file at this path each time
+    /// it is called, so a test that runs one stack configuration on several
+    /// hosts can count the listings a lookup makes on each.
+    listing_log: Option<std::path::PathBuf>,
 }
 
 impl MiniV2Backend {
+    fn prepare_connection(&self, request: ConnectionRequest) -> Result<Connection> {
+        let root = match request.config.get("root") {
+            Some(ConfigValue::String(raw)) => Url::parse(raw).map_err(|e| {
+                Error::new(ErrorCode::InvalidArgument, format!("invalid root: {e}"))
+            })?,
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "mini-v2 connection `root` must be a string",
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "mini-v2 connection needs a `root`",
+                ));
+            }
+        };
+        let mut addresses = vec![root];
+        match request.config.get("extra_roots") {
+            Some(ConfigValue::String(raw)) => {
+                for raw in raw.split_whitespace() {
+                    addresses.push(Url::parse(raw).map_err(|e| {
+                        Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("invalid extra root: {e}"),
+                        )
+                    })?);
+                }
+            }
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "mini-v2 connection `extra_roots` must be a string",
+                ));
+            }
+            None => {}
+        }
+        let optional_string = |key: &str| match request.config.get(key) {
+            Some(ConfigValue::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("mini-v2 connection `{key}` must be a string"),
+            )),
+            None => Ok(None),
+        };
+        let realm = optional_string("realm")?;
+        let mut user_metadata = UserMetadata::new();
+        if let Some(kind) = optional_string("service_kind")? {
+            user_metadata.insert(SERVICE_KIND_METADATA.to_string(), kind);
+        }
+        Ok(Connection {
+            id: ConnectionId(routing::fresh_id(KIND)),
+            backend_kind: KIND.to_string(),
+            display_name: request
+                .display_name
+                .unwrap_or_else(|| "Mini v2".to_string()),
+            source: ConnectionSource::Runtime {
+                persisted: request.persist,
+            },
+            capabilities: capabilities(),
+            current_addresses: addresses,
+            auth_state: ConnectionAuthState::Anonymous,
+            last_probed: Some(SystemTime::now()),
+            user_metadata,
+            owning_target: Some(self.name.clone()),
+            access_mode: None,
+            visible: None,
+            realm,
+        })
+    }
+
+    fn install_connection_locked(&self, state: &mut MiniState, connection: &Connection) {
+        // The mutation and BOTH emissions happen under one `state` guard.
+        // Emitting after it closes lets a concurrent `remove_connection`
+        // commit and emit `Removed` in the window, delivering it to a
+        // subscriber ahead of this `Added` — an order no host can
+        // reconcile. Holding the guard across the sends is safe because
+        // these are unbounded channels: `unbounded_send` never blocks.
+        //
+        // That "emit under the lock, on a non-blocking sender" discipline
+        // is what `ovstorage_layer::ordered::Ordered` packages for
+        // production layers, and it is deliberately not used here:
+        // `Ordered` carries exactly one sender while this critical section
+        // emits on two, and its `Emitter` trait is sealed to the tokio
+        // channel types whereas these update streams are
+        // `futures::channel::mpsc` and lossless — migrating would mean
+        // bounded-lossy delivery with `Lagged` handling in a conformance
+        // fixture whose subscribers rely on losslessness.
+        // A URL already served by another contributor stays served; only
+        // its contributor count changes, so there is no new root to
+        // announce (`remove_connection` retracts on the same basis).
+        state.connections.push(connection.clone());
+        // Announce so a host watching the update streams observes the new
+        // root/connection *after* its initial snapshot — the end-to-end
+        // exercise of the v2 FFI update-stream bridge. `announce_*` are
+        // methods on the guarded state, so these cannot be moved out of
+        // this critical section without a compile error.
+        for url in &connection.current_addresses {
+            let newly_served = !state.serves(url);
+            let entry = MiniRoot {
+                url: url.clone(),
+                connection_id: Some(connection.id.clone()),
+                services: connection_services(connection),
+            };
+            let root_added = RootInfoChange::Added(vec![self.root_info(&entry)]);
+            state.roots.push(entry);
+            if newly_served {
+                state.announce_roots(root_added);
+            }
+        }
+        state.announce_connection(ConnectionChange::Added(connection.clone()));
+    }
+
+    fn remove_connection_locked(&self, state: &mut MiniState, id: ConnectionId) {
+        if !state.connections.iter().any(|c| c.id == id) {
+            return;
+        }
+        state.connections.retain(|c| c.id != id);
+        // The entry a subscriber currently holds for each URL this connection
+        // contributes. A snapshot announces the first entry per URL, so that is
+        // the identity to compare against once the removal lands.
+        let mut held: Vec<MiniRoot> = Vec::new();
+        for root in &state.roots {
+            if root.connection_id.as_ref() != Some(&id) || held.iter().any(|h| h.url == root.url) {
+                continue;
+            }
+            let announced = state
+                .roots
+                .iter()
+                .find(|candidate| candidate.url == root.url)
+                .expect("the URL was just found in this list");
+            held.push(announced.clone());
+        }
+        state
+            .roots
+            .retain(|root| root.connection_id.as_ref() != Some(&id));
+
+        let mut retracted = Vec::new();
+        let mut updated = Vec::new();
+        for prior in &held {
+            match state.roots.iter().find(|root| root.url == prior.url) {
+                // No contributor remains: the URL drops out of service.
+                None => retracted.push(self.root_info(prior)),
+                // Still served, but under a different contributor than the one
+                // a subscriber holds. Announce the survivor so the stream and a
+                // fresh snapshot agree on which connection backs the root.
+                Some(survivor) if survivor.connection_id != prior.connection_id => {
+                    updated.push(self.root_info(survivor));
+                }
+                // Still served under the same contributor: nothing changed.
+                Some(_) => {}
+            }
+        }
+        if !retracted.is_empty() {
+            state.announce_roots(RootInfoChange::Removed(retracted));
+        }
+        if !updated.is_empty() {
+            state.announce_roots(RootInfoChange::Updated(updated));
+        }
+        state.announce_connection(ConnectionChange::Removed { id });
+    }
+
     fn owns(&self, url: &Url) -> bool {
         self.state
             .lock()
@@ -435,6 +696,10 @@ impl MiniV2Backend {
             },
         };
         RootInfo {
+            services: root.services.clone(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: root.url.clone(),
             display_name: Some("Mini v2 store".to_string()),
             layer_kind: KIND.to_string(),
@@ -446,9 +711,27 @@ impl MiniV2Backend {
             visible: true,
             visibility: AddressVisibility::Visible,
             alias_state: None,
-            icon: None,
+            icon: match root.connection_id {
+                None => self.root_icon.clone(),
+                Some(_) => None,
+            },
             user_metadata: UserMetadata::new(),
         }
+    }
+
+    /// The `RootInfo` a routing lookup (`root_info_for`, `root_info_for_cached`)
+    /// answers with. A connection-contributed root names its owner, which for
+    /// this single-backend leaf is its own name: the value the host backfills
+    /// into a reply without one (`leaf_owning_target`). The synchronous reply is
+    /// then complete rather than declined to the deferred path, and both lookup
+    /// paths give the same answer. Snapshots keep `owning_target` unset, as the
+    /// host leaves it there.
+    fn lookup_root_info(&self, root: &MiniRoot) -> RootInfo {
+        let mut info = self.root_info(root);
+        if info.connection_id.is_some() && !self.omit_owning_target {
+            info.owning_target = Some(self.name.clone());
+        }
+        info
     }
 
     /// Stored metadata at `url`, or empty-object metadata when absent. The
@@ -478,6 +761,9 @@ impl MiniV2Backend {
             // a `ConnectionKey` from, and it crosses the ABI rather than being
             // recovered on the far side.
             owning_target: Some(self.name.clone()),
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 }
@@ -490,6 +776,27 @@ impl Layer for MiniV2Backend {
 
     fn descriptor(&self) -> LayerKindDescriptor {
         descriptor()
+    }
+
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        if !self.sync_root_info {
+            return None;
+        }
+        // The synchronous lookup must not wait on a lock: a contended state
+        // declines to the deferred path.
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(poisoned)) => panic!("mini-v2 state poisoned: {poisoned}"),
+        };
+        Some(
+            state
+                .roots
+                .iter()
+                .find(|root| ovstorage_plugin::address::is_ancestor_or_self(&root.url, url))
+                .map(|root| self.lookup_root_info(root))
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "address not owned by backend")),
+        )
     }
 
     async fn root_info_for(
@@ -507,7 +814,7 @@ impl Layer for MiniV2Backend {
             .find(|root| ovstorage_plugin::address::is_ancestor_or_self(&root.url, url))
             .cloned()
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "address not owned by backend"))?;
-        Ok(self.root_info(&root))
+        Ok(self.lookup_root_info(&root))
     }
 
     async fn list_address_roots(
@@ -561,81 +868,33 @@ impl Layer for MiniV2Backend {
         if request.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
-        let root = match request.input.connection.config.get("root") {
-            Some(ConfigValue::String(raw)) => Url::parse(raw).map_err(|e| {
-                Error::new(ErrorCode::InvalidArgument, format!("invalid root: {e}"))
-            })?,
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "mini-v2 connection `root` must be a string",
-                ));
-            }
-            None => {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "mini-v2 connection needs a `root`",
-                ));
-            }
-        };
-        let connection = Connection {
-            id: ConnectionId(routing::fresh_id(KIND)),
-            backend_kind: KIND.to_string(),
-            display_name: request
-                .input
-                .connection
-                .display_name
-                .unwrap_or_else(|| "Mini v2".to_string()),
-            source: ConnectionSource::Runtime {
-                persisted: request.input.connection.persist,
-            },
-            capabilities: capabilities(),
-            current_addresses: vec![root.clone()],
-            auth_state: ConnectionAuthState::Anonymous,
-            last_probed: Some(SystemTime::now()),
-            user_metadata: UserMetadata::new(),
-            owning_target: Some(self.name.clone()),
-        };
-        {
-            // The mutation and BOTH emissions happen under one `state` guard.
-            // Emitting after it closes lets a concurrent `remove_connection`
-            // commit and emit `Removed` in the window, delivering it to a
-            // subscriber ahead of this `Added` — an order no host can
-            // reconcile. Holding the guard across the sends is safe because
-            // these are unbounded channels: `unbounded_send` never blocks.
-            //
-            // That "emit under the lock, on a non-blocking sender" discipline
-            // is what `ovstorage_layer::ordered::Ordered` packages for
-            // production layers, and it is deliberately not used here:
-            // `Ordered` carries exactly one sender while this critical section
-            // emits on two, and its `Emitter` trait is sealed to the tokio
-            // channel types whereas these update streams are
-            // `futures::channel::mpsc` and lossless — migrating would mean
-            // bounded-lossy delivery with `Lagged` handling in a conformance
-            // fixture whose subscribers rely on losslessness.
-            let mut state = self.state.lock().unwrap();
-            // A URL already served by another contributor stays served; only
-            // its contributor count changes, so there is no new root to
-            // announce (`remove_connection` retracts on the same basis).
-            let newly_served = !state.serves(&root);
-            let entry = MiniRoot {
-                url: root,
-                connection_id: Some(connection.id.clone()),
-            };
-            let root_added = RootInfoChange::Added(vec![self.root_info(&entry)]);
-            state.connections.push(connection.clone());
-            state.roots.push(entry);
-            // Announce so a host watching the update streams observes the new
-            // root/connection *after* its initial snapshot — the end-to-end
-            // exercise of the v2 FFI update-stream bridge. `announce_*` are
-            // methods on the guarded state, so these cannot be moved out of
-            // this critical section without a compile error.
-            if newly_served {
-                state.announce_roots(root_added);
-            }
-            state.announce_connection(ConnectionChange::Added(connection.clone()));
-        }
+        let connection = self.prepare_connection(request.input.connection)?;
+        let mut state = self.state.lock().unwrap();
+        self.install_connection_locked(&mut state, &connection);
         Ok(connection)
+    }
+
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let ReplaceConnectionRequest { key, connection } = request.input;
+        if key.target != self.name {
+            return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state
+            .connections
+            .iter()
+            .any(|connection| connection.id == key.id)
+        {
+            return Err(Error::new(ErrorCode::NotFound, "connection not found"));
+        }
+        let successor = self.prepare_connection(connection)?;
+        self.install_connection_locked(&mut state, &successor);
+        self.remove_connection_locked(&mut state, key.id);
+        Ok(successor)
     }
 
     async fn list_connections(
@@ -643,13 +902,38 @@ impl Layer for MiniV2Backend {
         _cx: &Extensions,
         _cancel: Option<CancellationToken>,
     ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
+        if let Some(log) = &self.listing_log {
+            use std::io::Write as _;
+
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .map_err(|e| Error::new(ErrorCode::Internal, format!("listing log: {e}")))?;
+            writeln!(log, "listed")
+                .map_err(|e| Error::new(ErrorCode::Internal, format!("listing log: {e}")))?;
+        }
         let (tx, rx) = mpsc::unbounded();
         let mut state = self.state.lock().unwrap();
         state.conn_subs.push(tx);
         let stream: ConnectionUpdateStream = Box::pin(rx);
+        let mut connections = Vec::new();
+        for connection in &state.connections {
+            let mut listed = connection.clone();
+            if self.omit_owning_target {
+                listed.owning_target = None;
+            }
+            if self.list_connections_twice {
+                connections.push(Connection {
+                    realm: Some(FIRST_ROW_REALM.to_string()),
+                    ..listed.clone()
+                });
+            }
+            connections.push(listed);
+        }
         Ok((
             ConnectionSnapshot {
-                connections: state.connections.clone(),
+                connections,
                 updates: true,
             },
             Some(stream),
@@ -675,36 +959,90 @@ impl Layer for MiniV2Backend {
         request: Request<ReadRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ReadResult> {
-        let address = request.input.address;
-        self.require_owned(&address)?;
-        // Honor the cancel token so the host's cancel marshalling
-        // (CancelTokenFFI -> CancelTokenLocal) is exercised end to end.
-        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            return Err(Error::new(ErrorCode::Cancelled, "read cancelled"));
-        }
-        let (bytes, info) = {
-            let store = self.store.lock().unwrap();
-            match store.get(address.as_str()) {
-                Some(stored) => (Arc::clone(&stored.bytes), stored.info(address.clone())),
-                None => return Err(Error::new(ErrorCode::NotFound, "object not found")),
+        let mut span = tracer::current().and_then(|tracer| {
+            let parent = tracer.parent_from_extensions(&request.extensions);
+            let scripted = request.input.address.path().ends_with("/scripted");
+            let links = parent
+                .as_ref()
+                .filter(|_| scripted)
+                .map(|context| SpanLink {
+                    context,
+                    attrs: &[("link.kind", Str("parent"))],
+                });
+            let mut span = tracer.span_start(
+                "mini-v2.read",
+                if scripted {
+                    SpanKind::Client
+                } else {
+                    SpanKind::Internal
+                },
+                parent.as_ref(),
+                &[("op", Str("read"))],
+                links.as_slice(),
+            )?;
+            if scripted {
+                span.set_attribute("attempt", Int(1));
+                span.set_attribute("ratio", Float(0.5));
+                span.set_attribute("cached", Bool(true));
+                span.add_event("mini.read.scripted", &[("step", Int(2))]);
             }
-        };
-        // A `/stream` suffix returns the bytes as a chunk stream, so the
-        // host's `ReadResult::Stream` marshalling path is exercised
-        // (otherwise only the buffered `Bytes` variant is).
-        if address.as_str().ends_with("/stream") {
-            let chunks: Vec<Result<bytes::Bytes>> = bytes
-                .chunks(4)
-                .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
-                .collect();
-            let stream: ReadStream = Box::pin(futures::stream::iter(chunks));
-            Ok(ReadResult::Stream { stream, info })
-        } else {
-            Ok(ReadResult::Bytes {
-                bytes: bytes.to_vec(),
-                info,
-            })
+            Some(span)
+        });
+        let result = (|| {
+            let address = request.input.address;
+            self.require_owned(&address)?;
+            // Honor the cancel token so the host's cancel marshalling
+            // (CancelTokenFFI -> CancelTokenLocal) is exercised end to end.
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return Err(Error::new(ErrorCode::Cancelled, "read cancelled"));
+            }
+            let (bytes, info) = {
+                let store = self.store.lock().unwrap();
+                match store.get(address.as_str()) {
+                    Some(stored) => (Arc::clone(&stored.bytes), stored.info(address.clone())),
+                    None => return Err(Error::new(ErrorCode::NotFound, "object not found")),
+                }
+            };
+            if let Some(span) = span.as_mut() {
+                span.add_event(
+                    "mini.read.lookup",
+                    &[("size_bytes", Int(bytes.len() as i64))],
+                );
+            }
+            // A `/stream` suffix returns the bytes as a chunk stream, so the
+            // host's `ReadResult::Stream` marshalling path is exercised
+            // (otherwise only the buffered `Bytes` variant is).
+            if address.as_str().ends_with("/stream") {
+                let chunks: Vec<Result<bytes::Bytes>> = bytes
+                    .chunks(4)
+                    .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let stream: ReadStream = Box::pin(futures::stream::iter(chunks));
+                Ok(ReadResult::Stream { stream, info })
+            } else {
+                Ok(ReadResult::Bytes {
+                    bytes: bytes.to_vec(),
+                    info,
+                })
+            }
+        })();
+        if let Some(mut span) = span {
+            match &result {
+                Ok(_) => span.set_status(SpanStatus::Ok, None),
+                Err(error) => {
+                    let code = format!("{:?}", error.code());
+                    span.set_attribute("error.code", Str(&code));
+                    let description = if error.code() == ErrorCode::Cancelled {
+                        "read cancelled"
+                    } else {
+                        "object not found"
+                    };
+                    span.set_status(SpanStatus::Error, Some(description));
+                }
+            }
+            span.end();
         }
+        result
     }
 
     async fn write(
@@ -743,29 +1081,11 @@ impl Layer for MiniV2Backend {
         self.write(request, cancel).await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        let ListRequest { prefix, options } = request.input;
-        let items = self.list_items(&prefix, options.recursive)?;
-        let items = fold_markers_and_infer_subdir_kinds(&prefix, items, false, options.recursive);
-        paginate_list_items(items, options.max_results, options.page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
         let ListRequest { prefix, options } = request.input;
         let recursive = options.recursive;
         let items = self.list_items(&prefix, recursive)?;
@@ -861,13 +1181,12 @@ impl Layer for MiniV2Backend {
         &self,
         request: Request<ListVersionsRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let address = request.input.address;
         self.require_owned(&address)?;
-        Ok(VersionPage {
-            items: vec![self.stored_info(&address)],
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter([Ok(
+            self.stored_info(&address)
+        )])))
     }
 
     async fn get_latest_version(
@@ -959,52 +1278,7 @@ impl Layer for MiniV2Backend {
         // Mutation and both announcements under one guard — see
         // `add_connection` for why, and for why `Ordered` is not used.
         let mut state = self.state.lock().unwrap();
-        if !state.connections.iter().any(|c| c.id == id) {
-            return Ok(());
-        }
-        state.connections.retain(|c| c.id != id);
-        // The entry a subscriber currently holds for each URL this connection
-        // contributes. A snapshot announces the first entry per URL, so that is
-        // the identity to compare against once the removal lands.
-        let mut held: Vec<MiniRoot> = Vec::new();
-        for root in &state.roots {
-            if root.connection_id.as_ref() != Some(&id) || held.iter().any(|h| h.url == root.url) {
-                continue;
-            }
-            let announced = state
-                .roots
-                .iter()
-                .find(|candidate| candidate.url == root.url)
-                .expect("the URL was just found in this list");
-            held.push(announced.clone());
-        }
-        state
-            .roots
-            .retain(|root| root.connection_id.as_ref() != Some(&id));
-
-        let mut retracted = Vec::new();
-        let mut updated = Vec::new();
-        for prior in &held {
-            match state.roots.iter().find(|root| root.url == prior.url) {
-                // No contributor remains: the URL drops out of service.
-                None => retracted.push(self.root_info(prior)),
-                // Still served, but under a different contributor than the one
-                // a subscriber holds. Announce the survivor so the stream and a
-                // fresh snapshot agree on which connection backs the root.
-                Some(survivor) if survivor.connection_id != prior.connection_id => {
-                    updated.push(self.root_info(survivor));
-                }
-                // Still served under the same contributor: nothing changed.
-                Some(_) => {}
-            }
-        }
-        if !retracted.is_empty() {
-            state.announce_roots(RootInfoChange::Removed(retracted));
-        }
-        if !updated.is_empty() {
-            state.announce_roots(RootInfoChange::Updated(updated));
-        }
-        state.announce_connection(ConnectionChange::Removed { id });
+        self.remove_connection_locked(&mut state, id);
         Ok(())
     }
 
@@ -1205,8 +1479,8 @@ impl_mini_auth_layer!(
     (rename, RenameRequest, ()),
     (update_metadata, UpdateMetadataRequest, BackendItemInfo),
     (check_access, CheckAccessRequest, AccessDecision),
-    (list, ListRequest, ListPage),
-    (list_versions, ListVersionsRequest, VersionPage),
+    (list_stream, ListRequest, ListStream),
+    (list_versions, ListVersionsRequest, ListStream),
     (get_latest_version, ReadRequest, ObjectInfo),
     (create_directory, CreateDirectoryRequest, BackendItemInfo),
     (delete_directory, DeleteDirectoryRequest, ()),
@@ -1216,6 +1490,7 @@ impl_mini_auth_layer!(
     // credential boundary fails closed.
     (probe, LayerConnectionRequest, Connection),
     (add_connection, LayerConnectionRequest, Connection),
+    (replace_connection, ReplaceConnectionRequest, Connection),
     (remove_connection, ConnectionKey, ()),
     (
         update_connection_credentials,
@@ -1259,13 +1534,31 @@ impl WrapperFactory for MiniAuthFactory {
     }
 }
 
-/// Pass-through wrapper layer: delegates every operational slot to its inner
-/// via the `Layer` trait defaults. The host hands it a child across the FFI
+/// Wrapper layer that traces reads and materializes its child's bytes.
+/// Other slots delegate to its inner. The host hands it a child across the FFI
 /// (`export_handle` → `import_child`), so `inner` is typically a
 /// plugin-side `ForeignVtableLayer` over a host-exported handle.
 struct MiniWrapper {
     name: String,
     inner: LayerHandle,
+}
+
+/// Suspend once so a read's propagated context crosses an async yield.
+#[derive(Default)]
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
 }
 
 #[async_trait]
@@ -1276,6 +1569,45 @@ impl Layer for MiniWrapper {
 
     fn descriptor(&self) -> LayerKindDescriptor {
         wrapper_descriptor()
+    }
+
+    async fn read(
+        &self,
+        mut request: Request<ReadRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<ReadResult> {
+        let span = tracer::current().and_then(|tracer| {
+            let parent = tracer.parent_from_extensions(&request.extensions);
+            let links = parent.as_ref().map(|context| SpanLink {
+                context,
+                attrs: &[("link.kind", Str("parent"))],
+            });
+            let mut span = tracer.span_start(
+                "mini-wrapper.read",
+                SpanKind::Internal,
+                parent.as_ref(),
+                &[("op", Str("read")), ("plugin", Str("mini-wrapper"))],
+                links.as_slice(),
+            )?;
+            if let Some(context) = span.context() {
+                tracer.stamp_extensions(&mut request.extensions, &context);
+            }
+            Some(span)
+        });
+        YieldOnce::default().await;
+        let result = self.inner.read(request, cancel).await;
+        if let Some(mut span) = span {
+            match &result {
+                Ok(_) => span.set_status(SpanStatus::Ok, None),
+                Err(error) => {
+                    let code = format!("{:?}", error.code());
+                    span.set_status(SpanStatus::Error, Some(&code));
+                    span.set_attribute("error.code", Str(&code));
+                }
+            }
+            span.end();
+        }
+        result
     }
 
     async fn materialize(
@@ -1681,11 +2013,11 @@ impl Layer for HandoffBackend {
         Ok(WriteResult { info })
     }
 
-    async fn list(
+    async fn list_stream(
         &self,
         request: Request<ListRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
+    ) -> Result<ListStream> {
         let prefix = request.input.prefix;
         // Segment-aligned containment, not a raw string prefix. The host does
         // not rewrite a directory-verb address, so listing on the serialized
@@ -1704,10 +2036,7 @@ impl Layer for HandoffBackend {
             .map(|(key, stored)| stored.info(Url::parse(key).unwrap()))
             .collect();
         items.sort_by(|a, b| a.address.as_str().cmp(b.address.as_str()));
-        Ok(ListPage {
-            items,
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter(items.into_iter().map(Ok))))
     }
 }
 
@@ -1923,6 +2252,81 @@ mod tests {
     use futures::StreamExt as _;
     use std::sync::Barrier;
 
+    #[test]
+    fn yield_once_wakes_then_completes() {
+        struct WakeCount(AtomicU64);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wakes = Arc::new(WakeCount(AtomicU64::new(0)));
+        let waker = std::task::Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut future = YieldOnce::default();
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(Pin::new(&mut future).poll(&mut cx).is_ready());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn wrapper_reads_without_tracer_preserve_results_and_cancellation() {
+        assert!(tracer::current().is_none());
+        let backend = MiniV2Backend::for_test(DEFAULT_ROOT);
+        let wrapper = MiniWrapper {
+            name: "wrapper".to_string(),
+            inner: backend.clone(),
+        };
+        let request = |suffix: &str| {
+            Request::new(ReadRequest {
+                address: Url::parse(&format!("{DEFAULT_ROOT}{suffix}")).unwrap(),
+                options: ReadOptions::default(),
+            })
+        };
+        let payload = b"read payload";
+        for suffix in ["ordinary", "scripted", "stream"] {
+            let read_request = request(suffix);
+            backend.store.lock().unwrap().insert(
+                read_request.input.address.to_string(),
+                StoredPayload::new(payload.to_vec()),
+            );
+            let result = futures::executor::block_on(wrapper.read(read_request, None)).unwrap();
+            let (bytes, info) = match result {
+                ReadResult::Bytes { bytes, info } => {
+                    assert_ne!(suffix, "stream");
+                    (bytes, info)
+                }
+                ReadResult::Stream { mut stream, info } => {
+                    assert_eq!(suffix, "stream");
+                    let bytes = futures::executor::block_on(async {
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = stream.next().await {
+                            bytes.extend_from_slice(&chunk.unwrap());
+                        }
+                        bytes
+                    });
+                    (bytes, info)
+                }
+                other => panic!("unexpected read result: {other:?}"),
+            };
+            assert_eq!(bytes, payload);
+            assert_eq!(info.address, request(suffix).input.address);
+        }
+        let error = futures::executor::block_on(wrapper.read(request("missing"), None))
+            .expect_err("missing object");
+        assert_eq!(error.code(), ErrorCode::NotFound);
+
+        let cancel = CancellationToken::new();
+        let mut read = wrapper.read(request("scripted"), Some(cancel.clone()));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        cancel.cancel();
+        let error = futures::executor::block_on(read).expect_err("cancel during wrapper yield");
+        assert_eq!(error.code(), ErrorCode::Cancelled);
+    }
+
     impl MiniV2Backend {
         fn for_test(root: &str) -> Arc<MiniV2Backend> {
             Arc::new(MiniV2Backend {
@@ -1931,11 +2335,17 @@ mod tests {
                     roots: vec![MiniRoot {
                         url: Url::parse(root).unwrap(),
                         connection_id: None,
+                        services: Vec::new(),
                     }],
                     ..MiniState::default()
                 }),
                 store: Mutex::new(HashMap::new()),
                 snapshot_gate: Mutex::new(None),
+                sync_root_info: false,
+                omit_owning_target: false,
+                root_icon: None,
+                list_connections_twice: false,
+                listing_log: None,
             })
         }
 
@@ -1946,6 +2356,7 @@ mod tests {
             let entry = MiniRoot {
                 url: root,
                 connection_id: None,
+                services: Vec::new(),
             };
             let added = RootInfoChange::Added(vec![self.root_info(&entry)]);
             state.roots.push(entry);
@@ -2072,6 +2483,145 @@ mod tests {
         })
     }
 
+    #[test]
+    fn connection_roots_are_published_and_retracted_together() {
+        futures::executor::block_on(async {
+            for extras in [None, Some(" \t\n"), Some(" mini://b/\tmini://c/\n")] {
+                let backend = MiniV2Backend::for_test("mini://seed/");
+                let cx = Extensions::new();
+                let (_, updates) = backend.list_address_roots(&cx, None).await.unwrap();
+                let mut updates = updates.unwrap();
+                let mut request = connection_request("mini://a/");
+                let mut expected = vec![Url::parse("mini://a/").unwrap()];
+                if let Some(extras) = extras {
+                    request.input.connection.config.insert(
+                        "extra_roots".to_string(),
+                        ConfigValue::String(extras.to_string()),
+                    );
+                    expected.extend(extras.split_whitespace().map(|s| Url::parse(s).unwrap()));
+                }
+                let connection = backend.add_connection(request, None).await.unwrap();
+                assert_eq!(connection.current_addresses, expected);
+
+                let (snapshot, _) = backend.list_address_roots(&cx, None).await.unwrap();
+                let roots: Vec<_> = snapshot
+                    .roots
+                    .iter()
+                    .filter(|root| root.connection_id.as_ref() == Some(&connection.id))
+                    .map(|root| root.root.clone())
+                    .collect();
+                assert_eq!(roots, expected);
+                for url in &expected {
+                    let event = updates.next().now_or_never().flatten();
+                    assert!(matches!(event, Some(Ok(RootInfoChange::Added(ref roots)))
+                        if roots.len() == 1 && roots[0].root == *url
+                            && roots[0].connection_id.as_ref() == Some(&connection.id)));
+                }
+                assert!(updates.next().now_or_never().is_none());
+
+                backend
+                    .remove_connection(
+                        Request::new(ConnectionKey {
+                            target: "mini".to_string(),
+                            id: connection.id.clone(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let event = updates.next().now_or_never().flatten();
+                let Some(Ok(RootInfoChange::Removed(roots))) = event else {
+                    panic!("expected root retractions, got {event:?}");
+                };
+                assert_eq!(
+                    roots
+                        .iter()
+                        .map(|root| root.root.clone())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(
+                    roots
+                        .iter()
+                        .all(|root| root.connection_id.as_ref() == Some(&connection.id))
+                );
+                assert!(updates.next().now_or_never().is_none());
+                let (snapshot, _) = backend.list_address_roots(&cx, None).await.unwrap();
+                assert_eq!(snapshot.roots.len(), 1);
+                assert_eq!(snapshot.roots[0].root.as_str(), "mini://seed/");
+                let (connections, _) = backend.list_connections(&cx, None).await.unwrap();
+                assert!(connections.connections.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn extra_roots_announce_only_newly_served_urls() {
+        futures::executor::block_on(async {
+            let backend = MiniV2Backend::for_test("mini://seed/");
+            let (_, updates) = backend
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap();
+            let mut updates = updates.unwrap();
+            let mut request = connection_request("mini://seed/");
+            request.input.connection.config.insert(
+                "extra_roots".to_string(),
+                ConfigValue::String("mini://seed/ mini://b/ mini://b/".to_string()),
+            );
+            let connection = backend.add_connection(request, None).await.unwrap();
+            assert_eq!(connection.current_addresses.len(), 4);
+            let event = updates.next().now_or_never().flatten();
+            assert!(matches!(event, Some(Ok(RootInfoChange::Added(ref roots)))
+                if roots.len() == 1 && roots[0].root.as_str() == "mini://b/"));
+            assert!(updates.next().now_or_never().is_none());
+            backend
+                .remove_connection(
+                    Request::new(ConnectionKey {
+                        target: "mini".to_string(),
+                        id: connection.id,
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let event = updates.next().now_or_never().flatten();
+            assert!(matches!(event, Some(Ok(RootInfoChange::Removed(ref roots)))
+                if roots.len() == 1 && roots[0].root.as_str() == "mini://b/"));
+            assert!(updates.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn invalid_extra_roots_leave_connections_and_roots_unchanged() {
+        futures::executor::block_on(async {
+            for extras in [
+                ConfigValue::String("mini://b/ not-a-url".to_string()),
+                ConfigValue::Bool(true),
+            ] {
+                let backend = MiniV2Backend::for_test("mini://seed/");
+                let cx = Extensions::new();
+                let (_, root_updates) = backend.list_address_roots(&cx, None).await.unwrap();
+                let (_, conn_updates) = backend.list_connections(&cx, None).await.unwrap();
+                let mut request = connection_request("mini://a/");
+                request
+                    .input
+                    .connection
+                    .config
+                    .insert("extra_roots".to_string(), extras);
+                let error = backend.add_connection(request, None).await.unwrap_err();
+                assert_eq!(error.code(), ErrorCode::InvalidArgument);
+                let (snapshot, _) = backend.list_address_roots(&cx, None).await.unwrap();
+                assert_eq!(snapshot.roots.len(), 1);
+                assert_eq!(snapshot.roots[0].root.as_str(), "mini://seed/");
+                let (connections, _) = backend.list_connections(&cx, None).await.unwrap();
+                assert!(connections.connections.is_empty());
+                assert!(queued(root_updates).is_none());
+                assert!(queued(conn_updates).is_none());
+            }
+        });
+    }
+
     fn list_request(prefix: &str, options: ListOptions) -> Request<ListRequest> {
         Request::new(ListRequest {
             prefix: Url::parse(prefix).unwrap(),
@@ -2120,23 +2670,6 @@ mod tests {
                 .expect_err("cancellation cannot yield another entry");
             assert_eq!(error.code(), ErrorCode::Cancelled);
             assert!(stream.next().await.is_none(), "cancellation is terminal");
-
-            let paging = router
-                .list_stream(
-                    list_request(
-                        "mini://stream/",
-                        ListOptions {
-                            max_results: Some(1),
-                            ..ListOptions::default()
-                        },
-                    ),
-                    None,
-                )
-                .await;
-            assert!(
-                matches!(paging, Err(error) if error.code() == ErrorCode::InvalidArgument),
-                "paging fields must be refused by the streamed surface"
-            );
         });
     }
 
@@ -2196,6 +2729,242 @@ mod tests {
             "adding a connection must announce its root, carrying the contributing \
              connection id so a host can tell it from the configured root; got {root_event:?}",
         );
+    }
+
+    #[test]
+    fn replace_connection_announces_successor_before_retiring_incumbent() {
+        futures::executor::block_on(async {
+            for root in ["mini://b/", "mini://successor/"] {
+                let backend = MiniV2Backend::for_test("mini://a/");
+                let incumbent = backend
+                    .add_connection(connection_request("mini://b/"), None)
+                    .await
+                    .unwrap();
+                let (_, mut connections) = backend
+                    .list_connections(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                let (_, mut roots) = backend
+                    .list_address_roots(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                let mut connection = connection_request(root).input.connection;
+                connection.config.insert(
+                    "extra_roots".into(),
+                    ConfigValue::String("mini://extra/".into()),
+                );
+                let successor = backend
+                    .replace_connection(
+                        Request::new(ReplaceConnectionRequest {
+                            key: ConnectionKey {
+                                target: "mini".into(),
+                                id: incumbent.id.clone(),
+                            },
+                            connection,
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+
+                assert_ne!(successor.id, incumbent.id);
+                assert!(
+                    matches!(queued(connections.as_mut()), Some(Ok(ConnectionChange::Added(c))) if c == successor)
+                );
+                assert!(
+                    matches!(queued(connections.as_mut()), Some(Ok(ConnectionChange::Removed { id })) if id == incumbent.id)
+                );
+                assert!(queued(connections).is_none());
+                if root != "mini://b/" {
+                    assert!(
+                        matches!(queued(roots.as_mut()), Some(Ok(RootInfoChange::Added(r)))
+                        if r.len() == 1 && r[0].root.as_str() == root && r[0].connection_id.as_ref() == Some(&successor.id))
+                    );
+                }
+                assert!(
+                    matches!(queued(roots.as_mut()), Some(Ok(RootInfoChange::Added(r)))
+                    if r.len() == 1 && r[0].root.as_str() == "mini://extra/" && r[0].connection_id.as_ref() == Some(&successor.id))
+                );
+                if root == "mini://b/" {
+                    assert!(
+                        matches!(queued(roots.as_mut()), Some(Ok(RootInfoChange::Updated(r)))
+                        if r.len() == 1 && r[0].root.as_str() == root && r[0].connection_id.as_ref() == Some(&successor.id))
+                    );
+                } else {
+                    assert!(
+                        matches!(queued(roots.as_mut()), Some(Ok(RootInfoChange::Removed(r)))
+                        if r.len() == 1 && r[0].connection_id.as_ref() == Some(&incumbent.id))
+                    );
+                }
+                assert!(queued(roots).is_none());
+                let (snapshot, _) = backend
+                    .list_connections(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(snapshot.connections, vec![successor.clone()]);
+                let (snapshot, _) = backend
+                    .list_address_roots(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(snapshot.roots.len(), 3);
+                for address in &successor.current_addresses {
+                    assert!(backend.owns(address));
+                    assert!(
+                        snapshot.roots.iter().any(|r| r.root == *address
+                            && r.connection_id.as_ref() == Some(&successor.id))
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_incumbent_and_announces_nothing() {
+        futures::executor::block_on(async {
+            let backend = MiniV2Backend::for_test("mini://a/");
+            let incumbent = backend
+                .add_connection(connection_request("mini://b/"), None)
+                .await
+                .unwrap();
+            let (before, _) = backend
+                .list_address_roots(&Extensions::new(), None)
+                .await
+                .unwrap();
+            for failure in ["target", "id", "config"] {
+                let (_, connections) = backend
+                    .list_connections(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                let (_, roots) = backend
+                    .list_address_roots(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                let mut key = ConnectionKey {
+                    target: "mini".into(),
+                    id: incumbent.id.clone(),
+                };
+                let mut connection = connection_request("mini://successor/").input.connection;
+                match failure {
+                    "target" => key.target = "missing".into(),
+                    "id" => key.id = ConnectionId("missing".into()),
+                    "config" => {
+                        connection
+                            .config
+                            .insert("extra_roots".into(), ConfigValue::String("invalid".into()));
+                    }
+                    _ => unreachable!(),
+                }
+                let error = backend
+                    .replace_connection(
+                        Request::new(ReplaceConnectionRequest { key, connection }),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    if failure == "config" {
+                        ErrorCode::InvalidArgument
+                    } else {
+                        ErrorCode::NotFound
+                    }
+                );
+                assert!(queued(connections).is_none());
+                assert!(queued(roots).is_none());
+                let (after, _) = backend
+                    .list_connections(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(after.connections, vec![incumbent.clone()]);
+                let (after, _) = backend
+                    .list_address_roots(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(after.roots, before.roots);
+            }
+        });
+    }
+
+    #[test]
+    fn mini_auth_authenticates_and_stamps_replacement() {
+        struct StampChecker;
+
+        #[async_trait]
+        impl Layer for StampChecker {
+            fn name(&self) -> &str {
+                "stamp-checker"
+            }
+            fn descriptor(&self) -> LayerKindDescriptor {
+                descriptor()
+            }
+
+            async fn replace_connection(
+                &self,
+                request: Request<ReplaceConnectionRequest>,
+                cancel: Option<CancellationToken>,
+            ) -> Result<Connection> {
+                assert_eq!(
+                    request.extensions.get(ext::PRINCIPAL_ID),
+                    Some(b"mini:uid:42".as_slice())
+                );
+                assert!(request.extensions.get(ext::AUTH_CREDENTIAL).is_none());
+                assert_eq!(request.input.key.target, "mini");
+                assert_eq!(request.input.key.id.0, "incumbent");
+                assert_eq!(
+                    request.input.connection.config,
+                    connection_request("mini://successor/")
+                        .input
+                        .connection
+                        .config
+                );
+                assert!(cancel.unwrap().is_cancelled());
+                Err(Error::new(ErrorCode::NotFound, "delegated"))
+            }
+        }
+
+        futures::executor::block_on(async {
+            let auth = MiniAuth {
+                name: "auth".into(),
+                inner: Arc::new(StampChecker),
+            };
+            let request = || {
+                Request::new(ReplaceConnectionRequest {
+                    key: ConnectionKey {
+                        target: "mini".into(),
+                        id: ConnectionId("incumbent".into()),
+                    },
+                    connection: connection_request("mini://successor/").input.connection,
+                })
+            };
+            assert_eq!(
+                auth.replace_connection(request(), None)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::AuthRequired
+            );
+            let mut request = request();
+            let credential = ovstorage_authz_context::AuthCredential {
+                bearer: None,
+                transport: ovstorage_authz_context::Transport::Uds {
+                    uid: 42,
+                    gid: 42,
+                    pid: 1,
+                },
+                forwarded: None,
+            };
+            request
+                .extensions
+                .insert(ext::AUTH_CREDENTIAL, credential.encode());
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let error = auth
+                .replace_connection(request, Some(cancel))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::NotFound);
+            assert_eq!(error.message(), "delegated");
+        });
     }
 
     /// `remove_connection` retracts what `add_connection` announced: the

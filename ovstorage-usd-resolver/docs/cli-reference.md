@@ -5,11 +5,12 @@ taxonomy. Object `NotFound` requires ovstorage's explicit fine-grained identity;
 missing configuration, no route, and rejected plugins map to `unsupported`.
 Permission/auth failures map to `permission_denied`, transient and resource
 exhaustion failures to `timeout`, and incompatible types to `abi_mismatch`.
-Write precondition failures map to `conflict`. Partial completion, cancellation,
-unknown statuses, and ambiguous coarse `NotFound` map to `backend_error` and
+Write precondition failures map to `conflict`. Cancellation maps to `cancelled`
+in the `backend` category.
+Partial completion, unknown statuses, and ambiguous coarse `NotFound` map to `backend_error` and
 must not be interpreted as missing objects or blindly retried. The provider
 message remains available subject to diagnostic credential redaction. These
-are intentional coarsenings into the version-1 CLI taxonomy, not new error codes.
+statuses use the version-1 CLI taxonomy.
 
 > **Bridge configuration:** the CLI has one user-facing bridge-config
 > knob — `--stack-config <ovstorage.toml>` — which maps to
@@ -73,12 +74,12 @@ Checks emitted (each surfaces in the `checks[]` array with a status of
 `ok`, `warning`, `error`, or `skipped`):
 
 - `cli_binary` — the CLI binary is runnable.
-- `supported_remote_schemes` — the build-advertised URI scheme list
-  (`OVS_USD_RESOLVER_URI_SCHEMES`; shipping default `s3;http;https;hf`).
-- `openusd_plugin_discovery` — when built with the OpenUSD plugin,
-  reports the URI schemes OpenUSD sees the resolver claim through
-  `plugInfo.json`. Reports `skipped` in builds without the OpenUSD
-  plugin.
+- `supported_remote_schemes` — the CLI's fixed remote schemes (`s3`, `http`, `https`, and `hf`).
+- `openusd_plugin_discovery` — checks that OpenUSD discovered
+  `OvStorageUsdPrimaryResolver` and selected it as the primary resolver.
+  A discovery or selection failure adds `openusd_primary_unavailable` to
+  `errors[]` with category `configuration` and exits `3`.
+  Reports `skipped` in builds without the OpenUSD plugin.
 - `ovstorage_bridge_build` — whether this binary was built with the
   ovstorage bridge (`OVS_OVSTORAGE_SDK_ROOT`). Emitted as `warning`
   when it was not, since provider-backed probes and `materialize`
@@ -87,9 +88,21 @@ Checks emitted (each surfaces in the `checks[]` array with a status of
   is passed. Reports whether the bridge built from that stack
   configuration reports usable capabilities.
 
-When `--uri <identifier>` is passed, `doctor` runs a `doctor_probe`
-operation against that URI (stat probe through the constructed bridge)
-and reports it in `operations[]`.
+With `--uri <identifier>`, `doctor` reports a `doctor_probe` in `operations[]`.
+For the CLI's core remote schemes it attempts a stat through the bridge.
+For other identifiers it reports `status: skipped` and `owner: default`
+without probing. The owner field describes the CLI's scheme check. In an
+OpenUSD host, the selected ovstorage primary can serve other schemes
+through matching storage routes.
+
+The probe's `range_read` JSON field reports the per-identifier route's
+range-read mode from stat metadata: `native` for direct backend range reads,
+`synthesized` for ranges served by caching or materializing the whole object,
+or `unavailable` when the route does not advertise range support. This is the
+selected route's answer, not the stack's advisory aggregate capability.
+When no stat metadata is returned (including a build without the bridge),
+`range_read` is `null`. Text output prints `range read: <mode>` when metadata
+is present.
 
 Useful forms:
 
@@ -131,8 +144,36 @@ Useful forms:
 ```text
 ovstorage-usd-resolver resolve https://example.com/scene/root.usd
 ovstorage-usd-resolver resolve ./textures/a.png --base https://example.com/scene/root.usd
+ovstorage-usd-resolver resolve /textures/albedo.png --base https://example.com/scene/root.usd --json
 ovstorage-usd-resolver resolve 'https://example.com/pkg.usdz[scene.usd]' --json
 ```
+
+For every command accepting `--base` (`resolve`, `materialize`, `trace`,
+`doctor`, and `benchmark`), the option applies the resolver's
+hierarchical-reference contract: path-relative, root-relative,
+authority-relative, and query/fragment-only references resolve against
+URL-shaped (`<scheme>://`) bases, including non-package `file://` bases.
+Own-scheme identifiers and references against non-package scheme-less paths,
+Windows drive-letter paths, or opaque-scheme bases are only normalized.
+
+Joining accepts any URL-shaped scheme and does not establish resolver
+ownership or provider availability. For `s3`, `http`, `https`, and `hf`, `resolve` reports
+`owner: ovstorage` even when no route is configured. It reports
+`owner: default` for other schemes. Provider operations also require
+the scheme to be enabled in storage and the identifier to have a route.
+
+Valid package bases, including local and opaque-scheme packages, are an
+exception: path references preserve the package anchor and join against its
+innermost member path. Relative joins can retain leading `..` segments and do
+not guarantee member containment. Root-relative paths start at the innermost
+package root and clamp parent traversal there.
+Within these path references, `?`, `#`, and following bytes are member-path
+content subject to slash and dot-segment normalization, not URI components.
+Authority-relative and query/fragment-only references pass through unanchored,
+as do references containing only SDF format arguments or naming only the
+package root (`/`, `/..`, or relative `.` and `..` when they reach that root).
+See the
+[hierarchical reference anchoring contract](architecture.md#hierarchical-reference-anchoring).
 
 The `operations[0]` record contains:
 
@@ -194,7 +235,7 @@ materialization.
 
 ### `put`
 
-Uploads a local file to a remote URL through the same runtime and storage
+Uploads a local file to a remote URL through the same resolver storage and storage
 bridge that `materialize` uses in reverse. Requires the ovstorage bridge
 build.
 
@@ -209,9 +250,7 @@ ovstorage-usd-resolver put ./scene.usda s3://bucket/scene/scene.usda \
 ```
 
 Positional arguments: `<local-path>` (source file) and
-`<remote-identifier>` (URL in a scheme claimed by this resolver — one of the
-schemes advertised by `OVS_USD_RESOLVER_URI_SCHEMES`; shipping default
-`s3;http;https;hf`).
+`<remote-identifier>` (a URL using `s3`, `http`, `https`, or `hf`).
 
 `put` replaces one whole provider object. SDF format arguments are removed
 before route selection and upload because they do not name a distinct backing
@@ -247,7 +286,7 @@ Exit codes follow the standard CLI taxonomy:
 - `2` — invalid CLI input (missing file, conflicting flags).
 - `3` — environment error (no ovstorage bridge in build, or configured
   route lacks write capability).
-- `4` — URL scheme not claimed by this resolver.
+- `4` — URL scheme not claimed by the CLI.
 
 ### `benchmark`
 
@@ -268,10 +307,8 @@ ovstorage-usd-resolver benchmark s3://bucket/scene.usda \
     --stack-config /path/to/ovstorage.toml --runs 20
 ```
 
-Positional argument: `<identifier>` (URI claimed by this resolver — a
-scheme from the build-advertised list `OVS_USD_RESOLVER_URI_SCHEMES`,
-whose shipping default is `s3;http;https;hf`; or a URI routable via
-`--base`).
+Positional argument: `<identifier>` (a URI using `s3`, `http`, `https`, or `hf`,
+or a reference that joins to such a URI via `--base`).
 
 Flags:
 
@@ -281,7 +318,7 @@ Flags:
   Default 0. Untimed opens exercise plugin registration, ovstorage
   Stack build, and TCP/TLS setup so the first *measured* run is not
   the very first Open.
-- `--base` — identifier joined against the positional identifier
+- `--base` — anchor against which the positional identifier is resolved
   before opening.
 - `--stack-config <ovstorage.toml>` — shared bridge configuration
   (matches `doctor` / `materialize` / `trace` / `put`).
@@ -323,8 +360,8 @@ Exit codes follow the standard CLI taxonomy:
   callers should inspect `runs[].ok` and `stats.n`).
 - `2` — invalid CLI input (missing URL, `--runs 0`, unknown flag).
 - `3` — environment error (no ovstorage bridge in this build, or
-  runtime construction failed).
-- `4` — identifier's URI scheme is not claimed by this resolver build.
+  storage construction failed).
+- `4` — identifier's URI scheme is not claimed by the CLI.
 
 ## Stable Error Contract
 
@@ -335,11 +372,14 @@ Every command supports:
 - non-zero exit codes for actionable failures;
 - stable error categories.
 
-For the `0.1.x` line, JSON `schema_version: "1"`, the required envelope
+For the `0.2.x` line, unchanged from `0.1.x`, JSON `schema_version: "1"`, the required envelope
 fields, error `code` / `category` meanings, and exit-code meanings are stable.
 Compatible releases may add fields. Callers should ignore fields they do not
 recognize. This is the agent-facing exception to the broader preview posture
 defined in the [API stability policy](api-stability.md).
+
+The doctor probe's `range_read` field was added as a compatible addition to
+schema version `1`; existing fields, error codes, and exit statuses are unchanged.
 
 For `doctor`, `materialize`, `trace`, `put`, and `benchmark` parsing errors,
 `--json` selects a JSON error envelope on stdout regardless of its position after
@@ -360,8 +400,8 @@ Exit codes have one meaning across commands:
 The following user-actionable code/category pairs are pinned:
 
 - `scheme_not_owned` / `configuration` — `materialize`, `trace`, `put`, or
-  `benchmark` received a URI scheme outside
-  `OVS_USD_RESOLVER_URI_SCHEMES`; local `put` destinations use the same pair
+  `benchmark` received a URI scheme outside the CLI's fixed set
+  (`s3`, `http`, `https`, and `hf`). Local `put` destinations use the same pair
   and direct the caller to OpenUSD's default resolver. These failures exit
   `4`, even in a no-SDK build, because ownership is checked before optional
   bridge availability.
@@ -376,8 +416,8 @@ Other emitted codes are operation-specific (`invalid_input`,
 `materialize_failed`, `openusd_composition_failed`, `not_writable`, and
 `capability_unavailable`) or come directly from the resolver storage status
 vocabulary (`unavailable`, `not_found`, `permission_denied`, `unsupported`,
-`timeout`, `invalid_argument`, `backend_error`, `abi_mismatch`, and
-`conflict`). The category remains the stable routing signal when the same
+`timeout`, `invalid_argument`, `backend_error`, `abi_mismatch`, `conflict`, and
+`cancelled`). The category remains the stable routing signal when the same
 storage code can arise at different layers.
 
 ## Error Category Field
@@ -448,7 +488,7 @@ drives a full `UsdStage::Open(uri, context)` and surfaces
 `create_identifier.begin/end`, `resolve.begin/end`, and paired
 `open_asset.begin/end` events for every layer OpenUSD composes.
 Without the OpenUSD plugin `trace` falls back to a single
-`runtime->materialize` and reports only the paired
+`storage->materialize` and reports only the paired
 `open_asset.begin/end` events. Accepts `--stack-config <ovstorage.toml>` for
 bridge construction.
 
@@ -468,8 +508,7 @@ Exit code policy:
 ## Verification
 
 `tests/no_sdk/cli_error_taxonomy.cmake` is the machine-verified copy of the
-no-SDK code/category/exit contract and runs under both default-scheme and
-non-default-scheme CI legs. The SDK-on `cli_stack_config_doctor` smoke pins the
+no-SDK code/category/exit contract. The SDK-on `cli_stack_config_doctor` smoke pins the
 claimed-but-unrouted `unsupported` / `route` shape and the successful `trace`
 JSON envelope. CLI tests use local fixtures and do not require GPUs, private
 endpoints, or deployed services.

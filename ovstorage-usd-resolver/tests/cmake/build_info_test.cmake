@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+cmake_minimum_required(VERSION 3.20)
+set(TEST_ROOT "${CMAKE_CURRENT_BINARY_DIR}/build_info_writer_test")
+set(modules "${CMAKE_CURRENT_LIST_DIR}/../../cmake")
+include("${modules}/BuildInfo.cmake")
+
+function(expect_field type expected)
+    string(JSON actual_type TYPE "${info}" ${ARGN})
+    string(JSON actual GET "${info}" ${ARGN})
+    if(NOT actual_type STREQUAL type OR NOT actual STREQUAL expected)
+        message(FATAL_ERROR "${ARGN}: expected ${type} '${expected}', got ${actual_type} '${actual}'")
+    endif()
+endfunction()
+
+set(OVS_USD_RESOLVER_VERSION "1.2.3")
+ovs_build_info_static(info)
+expect_field(STRING unqualified flavour)
+foreach(key IN ITEMS package version library_name build_id)
+    expect_field(STRING "" openusd ${key})
+endforeach()
+expect_field(STRING "" ovstorage version)
+expect_field(NUMBER 0 ovstorage plugin_abi)
+
+# Exercise both receipt generations and a cache override without an SDK install.
+set(OVS_USD_SDK_ROOT "${TEST_ROOT}/usd")
+set(OVS_USD_SDK_PRIMARY_LIBRARY "lib/test_usd")
+set(OVS_OVSTORAGE_SDK_ROOT "${TEST_ROOT}/ovstorage")
+set(OVS_OVSTORAGE_INCLUDE_DIR "${OVS_OVSTORAGE_SDK_ROOT}/include")
+set(OVS_OVSTORAGE_LAYOUT release_archive)
+file(MAKE_DIRECTORY "${OVS_USD_SDK_ROOT}/lib" "${OVS_OVSTORAGE_INCLUDE_DIR}")
+file(WRITE "${OVS_OVSTORAGE_SDK_ROOT}/VERSION" "9.8.7\n")
+file(WRITE "${OVS_OVSTORAGE_INCLUDE_DIR}/ovstorage_plugin.h" "#define OVSTORAGE_PLUGIN_ABI_VERSION 42\n")
+file(WRITE "${OVS_USD_SDK_ROOT}/${OVS_USD_SDK_PRIMARY_LIBRARY}" "library fixture")
+string(SHA256 library_digest "library fixture")
+set(receipt_file "${OVS_USD_SDK_ROOT}/.ovs-openusd-sdk.json")
+set(receipt [[{"package":"kit.test","version":"25.11"}]])
+file(WRITE "${receipt_file}" "${receipt}")
+ovs_build_info_static(info)
+expect_field(STRING nopy flavour)
+
+string(JSON receipt SET "${receipt}" flavor [["kit-stock"]])
+file(WRITE "${receipt_file}" "${receipt}")
+ovs_build_info_static(info)
+expect_field(STRING kit-stock flavour)
+set(OVS_USD_RESOLVER_FLAVOUR [[custom "kit"]] CACHE STRING "" FORCE)
+ovs_build_info_static(info)
+
+set(OVS_BUILD_INFO_STATIC "${TEST_ROOT}/static.json")
+set(OVS_BUILD_INFO_ROOT "${TEST_ROOT}/runtime")
+set(OVS_BUILD_INFO_FILES "plugin/plugInfo.json;lib/core fixture")
+file(WRITE "${OVS_BUILD_INFO_STATIC}" "${info}")
+file(MAKE_DIRECTORY "${OVS_BUILD_INFO_ROOT}/plugin" "${OVS_BUILD_INFO_ROOT}/lib")
+file(WRITE "${OVS_BUILD_INFO_ROOT}/plugin/plugInfo.json" "{}")
+file(WRITE "${OVS_BUILD_INFO_ROOT}/lib/core fixture" "core bytes")
+include("${modules}/WriteBuildInfo.cmake")
+
+file(READ "${OVS_BUILD_INFO_ROOT}/build-info.json" info)
+expect_field(NUMBER 1 schema)
+expect_field(NUMBER 1 api_version)
+expect_field(STRING "1.2.3" resolver_version)
+expect_field(STRING [[custom "kit"]] flavour)
+expect_field(STRING kit.test openusd package)
+expect_field(STRING "25.11" openusd version)
+expect_field(STRING test_usd openusd library_name)
+expect_field(STRING "sha256:${library_digest}" openusd build_id)
+expect_field(STRING "9.8.7" ovstorage version)
+expect_field(NUMBER 42 ovstorage plugin_abi)
+
+string(JSON count LENGTH "${info}" runtime_files)
+if(NOT count EQUAL 2)
+    message(FATAL_ERROR "Expected two runtime files, got ${count}")
+endif()
+string(SHA256 metadata_digest "{}")
+string(SHA256 core_digest "core bytes")
+expect_field(STRING "plugin/plugInfo.json" runtime_files 0 path)
+expect_field(STRING "${metadata_digest}" runtime_files 0 sha256)
+expect_field(STRING "lib/core fixture" runtime_files 1 path)
+expect_field(STRING "${core_digest}" runtime_files 1 sha256)
+
+execute_process(COMMAND "${CMAKE_COMMAND}"
+    "-DOVS_BUILD_INFO_STATIC=${OVS_BUILD_INFO_STATIC}"
+    "-DOVS_BUILD_INFO_ROOT=${OVS_BUILD_INFO_ROOT}"
+    "-DOVS_BUILD_INFO_FILES=${OVS_BUILD_INFO_FILES};lib/missing.bin"
+    -P "${modules}/WriteBuildInfo.cmake"
+    RESULT_VARIABLE status ERROR_VARIABLE diagnostic)
+if(status EQUAL 0 OR NOT diagnostic MATCHES "Missing runtime file:" OR NOT diagnostic MATCHES "lib/missing.bin")
+    message(FATAL_ERROR "Expected a missing-file failure, got ${status}: ${diagnostic}")
+endif()
+file(READ "${OVS_BUILD_INFO_ROOT}/build-info.json" after_failure)
+if(NOT after_failure STREQUAL info)
+    message(FATAL_ERROR "Missing file left a partial manifest")
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The SDK's versioned file records the original link name in DT_SONAME.
+    get_filename_component(soname "${OVS_TEST_SONAME_LIBRARY}" NAME)
+    set(OVS_USD_SDK_PRIMARY_LIBRARY "lib/${soname}.1.2")
+    configure_file("${OVS_TEST_SONAME_LIBRARY}" "${OVS_USD_SDK_ROOT}/${OVS_USD_SDK_PRIMARY_LIBRARY}" COPYONLY)
+    ovs_build_info_static(info)
+    expect_field(STRING "${soname}" openusd library_name)
+endif()

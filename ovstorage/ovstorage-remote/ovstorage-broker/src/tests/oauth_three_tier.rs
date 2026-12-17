@@ -87,7 +87,7 @@ async fn configured_oauth_for(
     let provider = Arc::new(OAuthCredentialProvider::new(
         "upstream-idp",
         backend_kind,
-        inner_idp.endpoints(true),
+        inner_idp.endpoints(),
         Arc::clone(&secret_store),
         refresh_lock.clone(),
         OAuthStrategy::Device,

@@ -65,3 +65,6 @@ swarmtools/
 # not pick up, and say "copy to ./ovstorage.toml"; this entry is what keeps that
 # convention from being undone by a `git add -A` during a local repro.
 /ovstorage.toml
+
+# packman link paths for the CI-only MSVC + Windows SDK toolchain pull.
+/.packman/

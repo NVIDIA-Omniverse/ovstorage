@@ -3,11 +3,10 @@
         {
             "Info": {
                 "Types": {
-                    "OvStorageUsdResolver": {
+                    "OvStorageUsdPrimaryResolver": {
                         "bases": [ "ArResolver" ],
                         "implementsContexts": true,
-                        "implementsScopedCaches": false,
-                        "uriSchemes": @OVS_USD_RESOLVER_URI_SCHEMES_JSON@
+                        "implementsScopedCaches": true
                     }
                 }
             },

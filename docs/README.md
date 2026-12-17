@@ -29,9 +29,8 @@ The same guides can also be built as a [documentation site](documentation-site.m
 ## Distribution
 
 The ovstorage library publishes wheels and native archives. The resolver is
-built from source for the consuming host; no resolver wheels are published for
-this release. An [optional Python package](../ovstorage-usd-resolver/docs/python-wheels.md)
-can be built locally.
+built from source for the consuming host; only the pure-Python resolver front wheel is published to PyPI; no native resolver wheels are published. The [Python package guide](../ovstorage-usd-resolver/docs/python-wheels.md)
+describes the front wheel and local builds.
 
 ## Repository
 

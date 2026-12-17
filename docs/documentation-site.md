@@ -37,6 +37,36 @@ Open <http://localhost:8000/> in a browser.
   you set both to the repository and branch you are building.
 - The landing page is `docs/index.md`; the build writes a root `index.html`
   that redirects to it.
+- A page sets its search-result description in YAML front matter at the top of
+  its Markdown file, and `_ext/site_metadata.py` writes it into the page head as
+  `<meta name="description">`. A page without one gets no description tag.
+
+  ```markdown
+  ---
+  description: >-
+    What the page lets a reader do, in a sentence or two.
+  ---
+  ```
+
+  MyST's `myst: html_meta: description:` form also works; a page still gets one
+  description tag, not two.
+- After an `html` or `dirhtml` build, `_ext/site_metadata.py` also writes
+  `sitemap.xml` (every page), `robots.txt` (allows all crawlers and names the
+  sitemap) and `llms.txt` ([llmstxt.org](https://llmstxt.org)) at the root of
+  the output.
+  Crawlers read `robots.txt` only at a host's root, so on the project-site
+  address `https://nvidia-omniverse.github.io/ovstorage/` it is not read;
+  submit `sitemap.xml` to search engines directly unless the site moves to its
+  own domain.
+- `llms.txt` is rendered from `llms.txt` in this directory: link to pages there
+  as a page in this directory would, such as `getting-started.md` or
+  `../ovstorage/docs/public/configuration.md` (percent-encode a space or `#`
+  in a file name, as in any Markdown link), and the build replaces each link
+  with the page's URL. A link to a file that is no page is an error: the build
+  reports it and exits non-zero, even without `-W`.
+- `DOCS_BASE_URL` sets the site address used by `sitemap.xml`, `robots.txt`,
+  `llms.txt` and each page's canonical link. It defaults to
+  `https://nvidia-omniverse.github.io/ovstorage/`.
 - Add a new component guide to a `toctree` in `index.md` so it appears in the
   navigation. `conf.py` builds only `docs/*.md`, `ovstorage/docs/public/**` and
   `ovstorage-usd-resolver/docs/**`; for a page anywhere else, also extend

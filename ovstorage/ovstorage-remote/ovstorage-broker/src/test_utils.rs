@@ -10,22 +10,25 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use ovstorage::layers::{
     ALIAS_KIND, BYTE_CACHE_KIND, COPY_RENAME_FALLBACK_KIND, REDIRECT_FOLLOWER_KIND, RETRY_KIND,
     register_default_layer_factories,
 };
 use ovstorage::{
-    AddressVisibility, ConfigValue, ConnectionConfig, ConnectionRequest, LayerConfig,
-    LayerConnectionRequest, LayerSpec, LoadedLayerFactory, MetadataCache, SecretBundle, Stack, Url,
+    BackendFactory, BackendItemInfo, CancellationToken, ConfigValue, ConnectionConfig,
+    ConnectionRequest, Layer, LayerConfig, LayerConnectionRequest, LayerHandle,
+    LayerKindDescriptor, LayerSpec, LoadedLayerFactory, MetadataCache, Request, SecretBundle,
+    Stack, UpdateMetadataRequest, Url, WriteRedirectBatch, WriteRequest, WriteResult,
 };
 use ovstorage_authz_layer::{ANONYMOUS_ALLOW_ALL_POLICY, POLICY_CONFIG_KEY};
 use ovstorage_cache::Cache;
 use ovstorage_plugin_cache::{ByteCacheWrapperFactory, MetadataCacheWrapperFactory};
 use ovstorage_plugin_core::{
-    AliasRules, AliasWrapperFactory, CopyRenameFallbackWrapperFactory, RetryWrapperFactory,
-    RouterFactoryImpl,
+    AliasRules, AliasWrapperFactory, CopyRenameFallbackWrapperFactory, HideWrapperFactory,
+    RetryWrapperFactory, RouterFactoryImpl,
 };
 use ovstorage_plugin_http::RedirectFollowerWrapperFactory;
 use ovstorage_plugin_test::{Recorder, TestLayerFactory};
@@ -113,6 +116,7 @@ pub(crate) async fn broker_client_stack_with(
         lost_backing_fallback,
     } = options;
     ensure_test_plugin_env();
+    ovstorage::init_auth_substrate(None).expect("initialize broker-client test auth substrate");
     let stem = if cfg!(target_os = "windows") {
         "ovstorage_plugin_broker.dll"
     } else if cfg!(target_os = "macos") {
@@ -138,8 +142,8 @@ pub(crate) async fn broker_client_stack_with(
         .backend_factory(broker_factory)
         .wrapper_factory(Arc::new(AliasWrapperFactory::with_rules(AliasRules {
             aliases,
-            visibility: Vec::new(),
         })))
+        .wrapper_factory(Arc::new(HideWrapperFactory))
         .wrapper_factory(Arc::new(CopyRenameFallbackWrapperFactory))
         .wrapper_factory(Arc::new(RedirectFollowerWrapperFactory))
         .wrapper_factory(Arc::new(RetryWrapperFactory));
@@ -208,7 +212,7 @@ pub(crate) async fn broker_client_stack_with(
 pub(crate) struct BrokerStackFixture {
     connections: Vec<ConnectionRequest>,
     aliases: Vec<(Url, Url)>,
-    visibility: Vec<(Url, AddressVisibility)>,
+    hidden: Vec<Url>,
     byte_cache: Option<Arc<Cache>>,
     metadata_cache: Option<Arc<MetadataCache>>,
     /// Explicit plugin directory for fixtures that must control discovery.
@@ -325,12 +329,8 @@ impl BrokerStackFixture {
         self
     }
 
-    /// Register an address-visibility override, mirroring
-    /// [`BrokerStackBuilder::visibility`]. Threaded into the composed Stack's
-    /// `alias` wrapper so `Hidden` roots advertise with that marker while
-    /// `Suppressed` roots remain absent from `list_address_roots`.
-    pub(crate) fn visibility(mut self, address: Url, visibility: AddressVisibility) -> Self {
-        self.visibility.push((address, visibility));
+    pub(crate) fn hide(mut self, address: Url) -> Self {
+        self.hidden.push(address);
         self
     }
 
@@ -548,7 +548,7 @@ impl BrokerStackFixture {
         } else {
             stack_config
         };
-        let stack_config = crate::with_alias_rules(stack_config, self.aliases, self.visibility)
+        let stack_config = crate::with_alias_rules(stack_config, self.aliases, self.hidden)
             .expect("valid broker test alias rules");
         // Stamp the follower the way the operator-config path does, so a
         // fixture exercises the same two-point enforcement production has.
@@ -580,6 +580,7 @@ impl BrokerStackFixture {
             .extra_factory(LoadedLayerFactory::Wrapper(Arc::new(
                 AliasWrapperFactory::default(),
             )))
+            .extra_factory(LoadedLayerFactory::Wrapper(Arc::new(HideWrapperFactory)))
             .extra_factory(LoadedLayerFactory::Wrapper(Arc::new(
                 CopyRenameFallbackWrapperFactory,
             )))
@@ -652,6 +653,165 @@ pub(crate) async fn recording_test_broker(
     (broker, recorder)
 }
 
+/// Metadata delivered to the backend, captured before it handles the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InboundMetadata {
+    Write {
+        user_metadata: Option<HashMap<String, String>>,
+    },
+    UpdateMetadata {
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    },
+}
+
+pub(crate) type InboundLog = Arc<Mutex<Vec<InboundMetadata>>>;
+
+/// A storing `test` backend whose kind declines the attribution stamp.
+#[derive(Default)]
+pub(crate) struct DecliningTestLayerFactory {
+    inner: Arc<TestLayerFactory>,
+    inbound: InboundLog,
+}
+
+impl DecliningTestLayerFactory {
+    pub(crate) fn recorder_for(&self, root: &Url) -> Option<Recorder> {
+        self.inner.recorder_for(root)
+    }
+}
+
+#[async_trait]
+impl BackendFactory for DecliningTestLayerFactory {
+    fn descriptor(&self) -> LayerKindDescriptor {
+        let mut descriptor = self.inner.descriptor();
+        descriptor.supports_user_metadata = false;
+        descriptor
+    }
+
+    async fn create_backend(
+        &self,
+        name: &str,
+        config: &LayerConfig,
+        cancel: Option<CancellationToken>,
+    ) -> ovstorage::Result<LayerHandle> {
+        let inner = self.inner.create_backend(name, config, cancel).await?;
+        Ok(Arc::new(InboundMetadataRecorder {
+            inner,
+            descriptor: self.descriptor(),
+            inbound: self.inbound.clone(),
+        }))
+    }
+}
+
+struct InboundMetadataRecorder {
+    inner: LayerHandle,
+    descriptor: LayerKindDescriptor,
+    inbound: InboundLog,
+}
+
+impl InboundMetadataRecorder {
+    fn record_write(&self, request: &Request<WriteRequest>) {
+        self.inbound
+            .lock()
+            .expect("inbound metadata log lock")
+            .push(InboundMetadata::Write {
+                user_metadata: request.input.options.user_metadata.clone(),
+            });
+    }
+}
+
+#[async_trait]
+impl Layer for InboundMetadataRecorder {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn descriptor(&self) -> LayerKindDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn inner_layer(&self) -> Option<&LayerHandle> {
+        Some(&self.inner)
+    }
+
+    fn owned_targets(&self) -> Vec<String> {
+        // The recorder and inner backend share one connection-owning identity.
+        self.inner.owned_targets()
+    }
+
+    async fn write(
+        &self,
+        request: Request<WriteRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> ovstorage::Result<WriteResult> {
+        self.record_write(&request);
+        self.inner.write(request, cancel).await
+    }
+
+    async fn write_stream(
+        &self,
+        request: Request<WriteRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> ovstorage::Result<WriteResult> {
+        self.record_write(&request);
+        self.inner.write_stream(request, cancel).await
+    }
+
+    async fn write_redirect(
+        &self,
+        request: Request<WriteRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> ovstorage::Result<WriteRedirectBatch> {
+        self.record_write(&request);
+        self.inner.write_redirect(request, cancel).await
+    }
+
+    async fn update_metadata(
+        &self,
+        request: Request<UpdateMetadataRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> ovstorage::Result<BackendItemInfo> {
+        self.inbound
+            .lock()
+            .expect("inbound metadata log lock")
+            .push(InboundMetadata::UpdateMetadata {
+                set: request.input.options.user_metadata_set.clone(),
+                remove: request.input.options.user_metadata_remove.clone(),
+            });
+        self.inner.update_metadata(request, cancel).await
+    }
+}
+
+/// Build a declining-kind broker while retaining both backend observation logs.
+pub(crate) async fn declining_recording_test_broker(
+    config: HashMap<String, ConfigValue>,
+    strategy: ovstorage_authz::AttributionStrategy,
+) -> (Broker, Recorder, InboundLog) {
+    let (stack, recorder, inbound) = declining_recording_test_broker_stack(config, strategy).await;
+    (Broker::from_composed(stack), recorder, inbound)
+}
+
+/// Retain the composed stack so tests can inspect attribution placement and mode.
+pub(crate) async fn declining_recording_test_broker_stack(
+    config: HashMap<String, ConfigValue>,
+    strategy: ovstorage_authz::AttributionStrategy,
+) -> (BrokerStack, Recorder, InboundLog) {
+    let empty_plugin_dir = tempfile::tempdir().expect("create empty plugin directory");
+    let factory = Arc::new(DecliningTestLayerFactory::default());
+    let stack = BrokerStackFixture::new()
+        .plugin_dir(empty_plugin_dir.path())
+        .test_backend(config)
+        .attribution_strategy(strategy)
+        .extra_factory(LoadedLayerFactory::Backend(factory.clone()))
+        .build()
+        .await;
+    let root = Url::parse("test://demo/").expect("test backend root is a valid URL");
+    let recorder = factory
+        .recorder_for(&root)
+        .expect("building the test backend creates its recorder");
+    (stack, recorder, factory.inbound.clone())
+}
+
 /// A forward-class broker [`Stack`] with a single `file` connection at `root`.
 pub(crate) async fn file_broker_stack(root: &Path) -> Arc<Stack> {
     BrokerStackFixture::new().file(root).build_stack().await
@@ -662,20 +822,47 @@ pub(crate) async fn empty_broker_stack() -> Arc<Stack> {
     BrokerStackFixture::new().build_stack().await
 }
 
+/// Holds the one auth `TempDir` for the whole test process so the `dtor` below
+/// has a `'static` handle to it. The substrate `init_auth_substrate` opens
+/// against this root is parked in a never-dropped `static`, so `TempDir::drop`
+/// never runs on it; the exit hook removes the directory explicitly instead.
+static TEST_AUTH_ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+/// Exit cleanup of the per-process auth root.
+///
+/// The SQLite store and lock `install_auth_substrate` opens here are held by a
+/// never-dropped `static` in the loader, so their handles are still open when
+/// this atexit dtor runs. On Linux/macOS unlinking open files succeeds even so;
+/// on Windows SQLite opens its db/-wal/-shm without `FILE_SHARE_DELETE`, so an
+/// open handle blocks removal. Releasing the substrate's handles first drops
+/// those files, after which the root removes cleanly on every platform. The
+/// `let _ =` still swallows a residual error rather than failing the test binary
+/// at exit.
+#[ctor::dtor]
+fn remove_test_auth_root() {
+    if let Some(root) = TEST_AUTH_ROOT.get() {
+        ovstorage::close_auth_substrate_handles_for_test();
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+}
+
 /// Set `OVSTORAGE_PLUGIN_DIR` + auth dir once per test process so
 /// production-path builders discover the fixture cdylibs.
 pub(crate) fn ensure_test_plugin_env() {
-    use std::sync::Once;
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    // `get_or_init` runs its closure exactly once per process, so it doubles as
+    // the one-time env setup guard — no separate `Once` is needed.
+    TEST_AUTH_ROOT.get_or_init(|| {
+        let auth_root = tempfile::Builder::new()
+            .prefix("ovstorage-broker-test-auth-")
+            .tempdir()
+            .expect("create broker test auth directory");
         // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("OVSTORAGE_PLUGIN_DIR", workspace_plugin_dir()) };
-        let auth_root =
-            std::env::temp_dir().join(format!("ovstorage-broker-test-auth-{}", std::process::id()));
-        std::fs::create_dir_all(&auth_root).unwrap();
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("OVSTORAGE_AUTH_DIR", &auth_root) };
-        unsafe { std::env::set_var("OVSTORAGE_ALLOW_TEST_PLUGINS", "1") };
+        unsafe {
+            std::env::set_var("OVSTORAGE_PLUGIN_DIR", workspace_plugin_dir());
+            std::env::set_var("OVSTORAGE_AUTH_DIR", auth_root.path());
+            std::env::set_var("OVSTORAGE_ALLOW_TEST_PLUGINS", "1");
+        }
+        auth_root
     });
 }
 
@@ -705,4 +892,179 @@ fn drop_follower_layer(mut config: ovstorage::StackConfig) -> ovstorage::StackCo
         config.root = Some(target);
     }
     config
+}
+
+mod declining_fixture_tests {
+    use super::*;
+    use ovstorage::{
+        Body, BodyStream, StatOptions, StatRequest, UpdateMetadataOptions, WriteOptions,
+    };
+    use ovstorage_authz::AttributionStrategy;
+
+    #[tokio::test]
+    async fn declining_factory_records_exact_metadata_and_forwards_mutations() {
+        let factory = DecliningTestLayerFactory::default();
+        let mut expected_descriptor = TestLayerFactory::default().descriptor();
+        expected_descriptor.supports_user_metadata = false;
+        assert_eq!(factory.descriptor(), expected_descriptor);
+        assert_eq!(factory.descriptor().kind, "test");
+
+        let root = Url::parse("test://demo/").unwrap();
+        let backend = factory
+            .create_backend(
+                "declining",
+                &HashMap::from([
+                    ("test_root".into(), ConfigValue::String(root.to_string())),
+                    ("test_caps".into(), ConfigValue::String("full".into())),
+                    (
+                        "test_redirect_url".into(),
+                        ConfigValue::String("http://127.0.0.1:1/upload".into()),
+                    ),
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.name(), "declining");
+        assert_eq!(backend.descriptor(), expected_descriptor);
+        assert_eq!(backend.owned_targets(), vec!["declining".to_string()]);
+        let recorder = factory.recorder_for(&root).unwrap();
+        let metadata = HashMap::from([
+            ("OvStorage_modified_by".into(), "planted".into()),
+            ("ordinary".into(), "kept".into()),
+            ("ovstorage-hyphenated".into(), "also kept".into()),
+        ]);
+        let mut expected_log = Vec::new();
+        for (index, user_metadata) in [None, Some(HashMap::new()), Some(metadata.clone())]
+            .into_iter()
+            .enumerate()
+        {
+            for verb in ["write", "write_stream", "write_redirect"] {
+                let address = root.join(&format!("{verb}-{index}")).unwrap();
+                let body = if verb == "write_stream" {
+                    Body::Stream(BodyStream::from_iter(std::iter::once(Ok(
+                        b"payload".to_vec()
+                    ))))
+                } else {
+                    Body::Bytes(b"payload".to_vec())
+                };
+                let request = Request::new(WriteRequest {
+                    address: address.clone(),
+                    body,
+                    options: WriteOptions {
+                        user_metadata: user_metadata.clone(),
+                        ..Default::default()
+                    },
+                });
+                match verb {
+                    "write" => {
+                        backend.write(request, None).await.unwrap();
+                    }
+                    "write_stream" => {
+                        backend.write_stream(request, None).await.unwrap();
+                    }
+                    "write_redirect" => {
+                        backend.write_redirect(request, None).await.unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                expected_log.push(InboundMetadata::Write {
+                    user_metadata: user_metadata.clone(),
+                });
+                assert_eq!(*factory.inbound.lock().unwrap(), expected_log);
+                if verb != "write_redirect" && index == 2 {
+                    let info = backend
+                        .stat(
+                            Request::new(StatRequest {
+                                address,
+                                options: StatOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(info.user_metadata, user_metadata);
+                    assert_eq!(info.size, Some(7));
+                }
+            }
+        }
+
+        let set = HashMap::from([("ovstorage_modified_by".into(), "updated".into())]);
+        let remove = vec!["ordinary".into(), "OvStorage_modified_by".into()];
+        let info = backend
+            .update_metadata(
+                Request::new(UpdateMetadataRequest {
+                    address: root.join("write-2").unwrap(),
+                    options: UpdateMetadataOptions {
+                        user_metadata_set: set.clone(),
+                        user_metadata_remove: remove.clone(),
+                        ..Default::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        expected_log.push(InboundMetadata::UpdateMetadata { set, remove });
+        assert_eq!(*factory.inbound.lock().unwrap(), expected_log);
+        assert_eq!(
+            info.user_metadata,
+            Some(HashMap::from([
+                ("ovstorage_modified_by".into(), "updated".into()),
+                ("ovstorage-hyphenated".into(), "also kept".into()),
+            ]))
+        );
+        for verb in ["write", "write_stream", "write_redirect"] {
+            assert_eq!(recorder.count_method(verb), 3, "{verb} was forwarded");
+        }
+        assert_eq!(recorder.count_method("update_metadata"), 1);
+    }
+
+    #[tokio::test]
+    async fn declining_broker_fixture_binds_test_connection_and_retains_logs() {
+        for strategy in [
+            AttributionStrategy::UserMetadata,
+            AttributionStrategy::Passthrough,
+        ] {
+            let (broker, recorder, inbound) =
+                declining_recording_test_broker(HashMap::new(), strategy).await;
+            let address = Url::parse("test://demo/fixture.txt").unwrap();
+            let metadata = HashMap::from([("ordinary".into(), "stored".into())]);
+            broker
+                .write(
+                    &crate::default_context(),
+                    address.clone(),
+                    Body::Bytes(b"payload".to_vec()),
+                    WriteOptions {
+                        user_metadata: Some(metadata.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let info = broker
+                .stat(&crate::default_context(), address, StatOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(info.user_metadata, Some(metadata.clone()));
+            assert_eq!(info.modified_by, None);
+            // The follower probes write_redirect, which declines without a
+            // configured redirect URL, then falls back to one buffered write.
+            // Both calls carry metadata and are captured by the inbound log.
+            assert_eq!(recorder.count_method("write_redirect"), 1);
+            assert_eq!(recorder.count_method("write"), 1);
+            assert_eq!(recorder.count_method("write_stream"), 0);
+            assert_eq!(
+                *inbound.lock().unwrap(),
+                vec![
+                    InboundMetadata::Write {
+                        user_metadata: Some(metadata.clone()),
+                    },
+                    InboundMetadata::Write {
+                        user_metadata: Some(metadata),
+                    },
+                ]
+            );
+        }
+    }
 }

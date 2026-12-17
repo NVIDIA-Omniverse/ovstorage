@@ -12,7 +12,7 @@ and pointers.
 - **Author shortcut macro** (`ovstorage_layer_plugin!`) →
   [README § Plugin macros](README.md#plugin-macros).
 - **C ABI surface** (`ovstorage.h` / `ovstorage.hpp`,
-  `OvStorage_*` types, vtable layout) →
+  `ovstorage_*_t` application types, plugin vtable layout) →
   [README § C-ABI surface](README.md#c-abi-surface) and
   [library-cpp](../library-cpp/README.md) for the C-side header
   surface.
@@ -64,12 +64,13 @@ and pointers.
 - **Cancellation = `tokio::sync::CancellationToken`.** Async Layer
   methods take `Option<&CancellationToken>`. The synchronously shaped
   slots take no token: `descriptor`, `list_kinds`, `inner_layer`,
-  `owned_targets`, `supports_buffered_write_capture` and
+  `owned_targets`, `supports_buffered_write_capture`,
+  `byte_cache_failure` (immutable build-time diagnostics) and
   `invalidate_cached_subtree`. Every operational and runtime-state slot
   is async and cancellable. Don't invent a new
   cancellation primitive, don't wrap the token in your own type,
   don't hand back a cancel-handle. The C ABI surfaces this as
-  `OvStorage_CancelToken*` (an `Arc<CancellationToken>`) for foreign
+  `ovstorage_cancel_token_t*` (an `Arc<CancellationToken>`) for foreign
   callers; the Rust Layer trait passes the token directly.
 - **Panic discipline.** The `catch_unwind` walls in
   `ovstorage-plugin::thunks_v2` and `ovstorage-plugin::ffi_runtime` convert an escaped panic to
@@ -86,9 +87,10 @@ and pointers.
   gateway) skips the cdylib at debug-log level so a default-
   posture deployment can sweep a `plugins/` directory containing a
   bundled test cdylib without failing startup. The conformance plugin
-  sets the flag and ships in the release archive's `plugins/` for
-  downstream host authors to opt in to; first-party storage plugins
-  do not set the flag.
+  sets the flag and ships in the release archive's `test-plugins/`,
+  beside the production `plugins/`, so hosts that by-path load
+  everything in `plugins/` never meet it. Downstream host authors can
+  opt in to the fixture; first-party storage plugins do not set the flag.
 - **`spawn_blocking` is not a runtime escape.**
   `tokio::task::spawn_blocking` workers inherit the calling tokio
   runtime's context. Any closure that internally drives a tokio

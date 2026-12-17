@@ -3,7 +3,7 @@
 
 //! Synchronous decision helpers over the pure [`Policy`] engine.
 
-use ovstorage_plugin::{AccessDecision, AccessOps, Url};
+use ovstorage_plugin::{AccessDecision, AccessOps, AddressVisibility, Url};
 
 use crate::{Operation, Policy};
 
@@ -23,13 +23,28 @@ pub fn filter_list_batch(
         .collect()
 }
 
-/// Whether `principal_id` may see the address root at `address`: the lifted
-/// `compose::filter_address_roots` predicate — `Read` OR `List` on the root's
-/// address. The auth Layer applies this per `RootInfo` in `list_address_roots`
-/// so it never leaks a route the policy hides.
-pub fn is_root_visible(policy: &Policy, principal_id: &str, address: &Url) -> bool {
-    policy.is_allowed(principal_id, Operation::Read, Some(address))
+/// Visibility to publish for an address root to `principal_id`.
+/// Read/List at the root retain `Visible`; a data grant below it publishes the
+/// route as `Hidden`. Principals without any data grant in the subtree see none.
+pub fn root_visibility_for(
+    policy: &Policy,
+    principal_id: &str,
+    address: &Url,
+) -> Option<AddressVisibility> {
+    if policy.is_allowed(principal_id, Operation::Read, Some(address))
         || policy.is_allowed(principal_id, Operation::List, Some(address))
+    {
+        Some(AddressVisibility::Visible)
+    } else if policy.allows_any_data_operation_at_or_below(principal_id, address) {
+        Some(AddressVisibility::Hidden)
+    } else {
+        None
+    }
+}
+
+/// Whether `principal_id` may see the address root at `address` at all.
+pub fn is_root_visible(policy: &Policy, principal_id: &str, address: &Url) -> bool {
+    root_visibility_for(policy, principal_id, address).is_some()
 }
 
 /// Intersect a backend [`AccessDecision`] with per-operation authz for

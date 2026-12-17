@@ -16,28 +16,37 @@
 //     PUT)
 //   - Suffix-bearing staging is exclusively created inside a private
 //     directory, and every close/abandonment path removes that directory
+//   - Exceptions from a write.begin trace sink or read-back allocation
+//     propagate from Close() without PUT, with staging absent before and
+//     after destruction
 //   - Destructor without Close() does NOT PUT bytes remotely
 
 #include <pxr/pxr.h>
 #include <pxr/base/plug/registry.h>
+#include <pxr/base/tf/errorMark.h>
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/ar/resolverContextBinder.h>
 #include <pxr/usd/ar/writableAsset.h>
 
 #include "ovstorage_usd_resolver/configuration.hpp"
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "ovstorage_usd_resolver/storage_bridge.hpp"
 #include "openusd/writable_asset.hpp"
 #include "support/fake_storage_bridge.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -86,31 +95,34 @@ int main(int argc, char** argv)
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
 
+    const std::string sceneBase =
+        ovstorage::usd_resolver::defaultResolverOptions().remoteUriSchemes.front() +
+        "://example.com/scene/";
     auto objects = std::make_shared<ObjectMap>();
-    (*objects)["https://example.com/scene/root.usda"] = bytes("#usda 1.0\n# original\n");
+    (*objects)[sceneBase + "root.usda"] = bytes("#usda 1.0\n# original\n");
 
-    auto runtimeWithBridge =
-        ovstorage::usd_resolver::test_support::makeRuntimeCapturingBridge(
+    auto storageWithBridge =
+        ovstorage::usd_resolver::test_support::makeStorageCapturingBridge(
             objects, /*writable=*/true);
-    require(runtimeWithBridge.ok(), "writable runtime + captured bridge succeed");
-    if (!runtimeWithBridge.ok())
+    require(storageWithBridge.ok(), "writable storage + captured bridge succeed");
+    if (!storageWithBridge.ok())
     {
         return EXIT_FAILURE;
     }
-    auto& runtime = runtimeWithBridge.result;
-    auto* bridge = runtimeWithBridge.bridge;
+    auto& storage = storageWithBridge.result;
+    auto* bridge = storageWithBridge.bridge;
 
     PlugRegistry::GetInstance().RegisterPlugins(argv[1]);
     ArResolver& resolver = ArGetResolver();
 
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "writable-asset-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "writable-asset-smoke");
     ArResolverContextBinder binder(context);
 
     // Case 0: staging is private, suffix-preserving, and already owned when
     // Open returns. A symlink cannot be planted over the target, and a
     // successful close removes the complete staging directory.
     {
-        const std::string url = "https://example.com/scene/secure-staging.usda";
+        const std::string url = sceneBase + "secure-staging.usda";
         const auto victim = root / "symlink-victim.txt";
         {
             std::ofstream output(victim, std::ios::binary | std::ios::trunc);
@@ -118,7 +130,7 @@ int main(int argc, char** argv)
         }
 
         auto asset = ovstorage::usd_resolver::OvstorageWritableAsset::Open(
-            runtime.runtime, url, ArResolver::WriteMode::Replace);
+            storage.storage, url, ArResolver::WriteMode::Replace);
         require(static_cast<bool>(asset),
             "secure staging: OvstorageWritableAsset::Open returns a valid asset");
         if (!asset)
@@ -172,7 +184,7 @@ int main(int argc, char** argv)
 
     // Case 1: Replace-mode create + subsequent read returns the new bytes.
     {
-        const std::string url = "https://example.com/scene/created.usda";
+        const std::string url = sceneBase + "created.usda";
         auto resolved = resolver.ResolveForNewAsset(url);
         require(resolved.GetPathString() == url, "ResolveForNewAsset claims a fresh remote URL");
 
@@ -204,12 +216,12 @@ int main(int argc, char** argv)
     // bridge is the single source of truth and every materialize call
     // re-materializes from it.
     {
-        const std::string url = "https://example.com/scene/root.usda";
+        const std::string url = sceneBase + "root.usda";
         auto resolved = resolver.ResolveForNewAsset(url);
 
         // Materialize once to seed a lease over the pre-write bytes.
         {
-            const auto materialized = runtime.runtime->materialize(url);
+            const auto materialized = storage.storage->materialize(url);
             require(materialized.ok(), "pre-write materialize returns a valid lease");
         }
 
@@ -226,7 +238,7 @@ int main(int argc, char** argv)
         // Next materialize re-asks the bridge (there is no
         // resolver-owned cache to serve stale bytes) and returns the
         // post-write bytes.
-        const auto after = runtime.runtime->materialize(url);
+        const auto after = storage.storage->materialize(url);
         require(after.ok(), "post-write materialize succeeds");
         if (after.ok())
         {
@@ -240,7 +252,7 @@ int main(int argc, char** argv)
     // Case 3: Update-mode seeds the temp with existing bytes, so writing at
     // a non-zero offset preserves the pre-write prefix.
     {
-        const std::string url = "https://example.com/scene/existing.usda";
+        const std::string url = sceneBase + "existing.usda";
         (*objects)[url] = bytes("#usda 1.0\n# original\n");
 
         auto resolved = resolver.ResolveForNewAsset(url);
@@ -282,12 +294,12 @@ int main(int argc, char** argv)
         using ovstorage::usd_resolver::StorageErrorCode;
         using ovstorage::usd_resolver::StorageStatus;
 
-        const std::string url = "https://example.com/scene/failure-target.usda";
+        const std::string url = sceneBase + "failure-target.usda";
         const std::string preWriteBody = "#usda 1.0\n# stable\n";
         (*objects)[url] = bytes(preWriteBody);
 
         // Seed a lease over the pre-write bytes.
-        const auto before = runtime.runtime->materialize(url);
+        const auto before = storage.storage->materialize(url);
         require(before.ok(), "pre-failure materialize returns a valid lease");
 
         // Queue a bridge-side write failure. This exercises the seam
@@ -325,7 +337,7 @@ int main(int argc, char** argv)
 
         // A follow-up materialize must return pre-write bytes — the
         // failed PUT never mutated the bridge object.
-        const auto after = runtime.runtime->materialize(url);
+        const auto after = storage.storage->materialize(url);
         require(after.ok(), "materialize after failed write still succeeds");
         if (after.ok())
         {
@@ -341,7 +353,7 @@ int main(int argc, char** argv)
     // NOT PUT bytes remotely. This was previously conflated with Case 4;
     // separated for clarity.
     {
-        const std::string url = "https://example.com/scene/no-close-target.usda";
+        const std::string url = sceneBase + "no-close-target.usda";
         const std::string preWriteBody = "#usda 1.0\n# stable\n";
         (*objects)[url] = bytes(preWriteBody);
 
@@ -379,13 +391,13 @@ int main(int argc, char** argv)
     // inside that exact mark scope, exercising diagnostic handling separately
     // from Case 6c's real filesystem rename failure.
     {
-        const std::string url = "https://example.com/scene/local-close-failure.usda";
+        const std::string url = sceneBase + "local-close-failure.usda";
         const std::string preWriteBody = "#usda 1.0\n# stable\n";
         (*objects)[url] = bytes(preWriteBody);
 
         // Seed a lease over the pre-write bytes so we can assert the
         // bridge object stayed unchanged across the failed Close.
-        const auto before = runtime.runtime->materialize(url);
+        const auto before = storage.storage->materialize(url);
         require(before.ok(), "local-Close failure: pre-failure materialize returns a valid lease");
 
         auto resolved = resolver.ResolveForNewAsset(url);
@@ -418,7 +430,7 @@ int main(int argc, char** argv)
 
         // A follow-up materialize must re-materialize from the bridge
         // and observe the unchanged pre-write bytes.
-        const auto after = runtime.runtime->materialize(url);
+        const auto after = storage.storage->materialize(url);
         require(after.ok(), "local-Close failure: materialize after failed local Close succeeds");
         if (after.ok())
         {
@@ -434,13 +446,13 @@ int main(int argc, char** argv)
     // assert that the dirty-TfErrorMark branch removes the complete staging
     // directory before the asset is destroyed.
     {
-        const std::string url = "https://example.com/scene/close-failure-leak.usda";
+        const std::string url = sceneBase + "close-failure-leak.usda";
 
         std::filesystem::path capturedTempPath;
         std::filesystem::path capturedTempDirectory;
         {
             auto asset = ovstorage::usd_resolver::OvstorageWritableAsset::Open(
-                runtime.runtime, url, ArResolver::WriteMode::Replace);
+                storage.storage, url, ArResolver::WriteMode::Replace);
             require(static_cast<bool>(asset),
                 "close-failure leak: OvstorageWritableAsset::Open returns valid asset");
             if (!asset)
@@ -481,10 +493,10 @@ int main(int argc, char** argv)
     // leaves OpenUSD unable to name that sibling after Close returns. Removing
     // the complete owned directory must still clean both paths and prevent PUT.
     {
-        const std::string url = "https://example.com/scene/real-rename-failure.usda";
+        const std::string url = sceneBase + "real-rename-failure.usda";
 
         auto asset = ovstorage::usd_resolver::OvstorageWritableAsset::Open(
-            runtime.runtime, url, ArResolver::WriteMode::Replace);
+            storage.storage, url, ArResolver::WriteMode::Replace);
         require(static_cast<bool>(asset),
             "real rename failure: OvstorageWritableAsset::Open returns a valid asset");
         if (!asset)
@@ -531,11 +543,11 @@ int main(int argc, char** argv)
     //   - The remote object bytes are NOT mutated
     //   - A follow-up materialize still returns pre-write bytes
     {
-        const std::string url = "https://example.com/scene/local-write-failure.usda";
+        const std::string url = sceneBase + "local-write-failure.usda";
         const std::string preWriteBody = "#usda 1.0\n# stable\n";
         (*objects)[url] = bytes(preWriteBody);
 
-        const auto before = runtime.runtime->materialize(url);
+        const auto before = storage.storage->materialize(url);
         require(before.ok(), "failed-Write: pre-failure materialize returns a valid lease");
 
         auto resolved = resolver.ResolveForNewAsset(url);
@@ -567,7 +579,7 @@ int main(int argc, char** argv)
                 "failed-Write: failed Write did NOT overwrite the remote object at Close");
         }
 
-        const auto after = runtime.runtime->materialize(url);
+        const auto after = storage.storage->materialize(url);
         require(after.ok(), "failed-Write: materialize after failed Write succeeds");
         if (after.ok())
         {
@@ -585,12 +597,12 @@ int main(int argc, char** argv)
     // just-removed `m_tempPath`. This case captures the temp path and
     // asserts it is not resurrected after Close returns false.
     {
-        const std::string url = "https://example.com/scene/write-failure-leak.usda";
+        const std::string url = sceneBase + "write-failure-leak.usda";
 
         std::filesystem::path capturedTempPath;
         {
             auto asset = ovstorage::usd_resolver::OvstorageWritableAsset::Open(
-                runtime.runtime, url, ArResolver::WriteMode::Replace);
+                storage.storage, url, ArResolver::WriteMode::Replace);
             require(static_cast<bool>(asset),
                 "failed-Write leak: OvstorageWritableAsset::Open returns valid asset");
             if (!asset)
@@ -629,12 +641,12 @@ int main(int argc, char** argv)
     // one full-size file per abandoned Replace-mode write. Fix uses
     // the same `abandonSafeFile()` helper the failed-Write path adopted.
     {
-        const std::string url = "https://example.com/scene/destructor-leak-target.usda";
+        const std::string url = sceneBase + "destructor-leak-target.usda";
 
         std::filesystem::path capturedTempPath;
         {
             auto asset = ovstorage::usd_resolver::OvstorageWritableAsset::Open(
-                runtime.runtime, url, ArResolver::WriteMode::Replace);
+                storage.storage, url, ArResolver::WriteMode::Replace);
             require(static_cast<bool>(asset),
                 "destructor leak: OvstorageWritableAsset::Open returns valid asset");
             if (!asset)
@@ -665,7 +677,7 @@ int main(int argc, char** argv)
     // A short write at offset zero is not a whole-object replacement and must
     // not imply a new EOF; callers that need replacement request Replace.
     {
-        const std::string url = "https://example.com/scene/range-update.usda";
+        const std::string url = sceneBase + "range-update.usda";
         const std::string preWriteBody = "abcdefghij";
         (*objects)[url] = bytes(preWriteBody);
 
@@ -706,17 +718,17 @@ int main(int argc, char** argv)
     //       `matchEtag(seedEtag)`; the backend refuses with `Conflict`
     //       and the T1 revision survives.
     //
-    // A dedicated runtime is used here so a trace-sink can capture the
+    // A dedicated storage is used here so a trace-sink can capture the
     // `write.end` status without disturbing earlier cases' shared
-    // runtime.
+    // storage.
     {
         namespace ovsr = ovstorage::usd_resolver;
 
-        const std::string url = "https://example.com/scene/concurrent-update.usda";
+        const std::string url = sceneBase + "concurrent-update.usda";
         const std::string preWriteBody = "#usda 1.0\n# T0 pre-write\n";
         (*objects)[url] = bytes(preWriteBody);
 
-        // Build a private runtime + trace sink so we can assert the
+        // Build a private storage + trace sink so we can assert the
         // write.end status.
         std::optional<ovsr::StorageStatus> lastWriteEnd;
         ovsr::test_support::FakeStorageBridge* localBridge = nullptr;
@@ -734,12 +746,12 @@ int main(int argc, char** argv)
                 lastWriteEnd = event.status;
             }
         };
-        auto localRuntime = ovsr::createResolverRuntime(std::move(options));
-        require(localRuntime.ok(), "concurrent-update: private runtime creation succeeds");
+        auto localStorage = ovsr::createResolverStorage(std::move(options));
+        require(localStorage.ok(), "concurrent-update: private storage creation succeeds");
         require(localBridge != nullptr, "concurrent-update: local bridge captured");
 
         auto localContext =
-            ovsr::makeOpenUsdResolverContext(localRuntime.runtime, "concurrent-update-smoke");
+            ovsr::makeOpenUsdResolverContext(localStorage.storage, "concurrent-update-smoke");
         ArResolverContextBinder localBinder(localContext);
 
         // T0: open Update-mode writer — materialize takes a lease over
@@ -799,7 +811,7 @@ int main(int argc, char** argv)
 
     // Case 11: Update creates a missing destination from an empty seed.
     {
-        const std::string url = "https://example.com/scene/update-create.usda";
+        const std::string url = sceneBase + "update-create.usda";
         objects->erase(url);
 
         auto resolved = resolver.ResolveForNewAsset(url);
@@ -826,7 +838,7 @@ int main(int argc, char** argv)
     // Case 12: a destination created after a missing-target Update opens is
     // a conflict. The local close must not overwrite the concurrent creator.
     {
-        const std::string url = "https://example.com/scene/update-create-race.usda";
+        const std::string url = sceneBase + "update-create-race.usda";
         objects->erase(url);
 
         auto resolved = resolver.ResolveForNewAsset(url);
@@ -854,17 +866,17 @@ int main(int argc, char** argv)
     {
         namespace ovsr = ovstorage::usd_resolver;
 
-        const std::string url = "https://example.com/scene/no-coherent-etag.usda";
+        const std::string url = sceneBase + "no-coherent-etag.usda";
         const std::string original = "#usda 1.0\n# validator unavailable\n";
         (*objects)[url] = bytes(original);
 
-        auto noValidator = ovsr::test_support::makeRuntimeCapturingBridge(
+        auto noValidator = ovsr::test_support::makeStorageCapturingBridge(
             objects, /*writable=*/true);
-        require(noValidator.ok(), "no-validator: runtime and bridge are created");
+        require(noValidator.ok(), "no-validator: storage and bridge are created");
         if (noValidator.ok())
         {
             noValidator.bridge->setMaterializeEntityTagEnabled(false);
-            auto materialized = noValidator.result.runtime->materialize(url);
+            auto materialized = noValidator.result.storage->materialize(url);
             require(materialized.ok() && materialized.asset.valid(),
                 "no-validator: read-only materialization still succeeds");
             require(materialized.metadata.has_value() &&
@@ -872,7 +884,7 @@ int main(int argc, char** argv)
                 "no-validator: materialization carries no synthetic validator");
 
             auto context = ovsr::makeOpenUsdResolverContext(
-                noValidator.result.runtime, "no-coherent-validator");
+                noValidator.result.storage, "no-coherent-validator");
             ArResolverContextBinder localBinder(context);
             auto resolved = resolver.ResolveForNewAsset(url);
             auto asset = resolver.OpenAssetForWrite(
@@ -892,17 +904,17 @@ int main(int argc, char** argv)
         {
             namespace ovsr = ovstorage::usd_resolver;
             const std::string label = std::string(supportsIfMatch ? "conditional-" : "overwrite-") + validator;
-            const std::string url = "https://example.com/scene/" + label + ".usda";
+            const std::string url = sceneBase + label + ".usda";
             const std::string original = "original bytes with untouched tail";
             (*objects)[url] = bytes(original);
-            auto selected = ovsr::test_support::makeRuntimeCapturingBridge(objects, true);
-            require(selected.ok(), label + ": runtime is created");
+            auto selected = ovsr::test_support::makeStorageCapturingBridge(objects, true);
+            require(selected.ok(), label + ": storage is created");
             if (!selected.ok()) continue;
             selected.bridge->setRouteCanWriteIfMatch(supportsIfMatch);
             selected.bridge->setMaterializeEntityTagEnabled(std::string(validator) != "absent");
             if (std::string(validator) == "empty")
                 selected.bridge->setMaterializeEntityTagOverride(std::string{});
-            auto selectedContext = ovsr::makeOpenUsdResolverContext(selected.result.runtime, label);
+            auto selectedContext = ovsr::makeOpenUsdResolverContext(selected.result.storage, label);
             ArResolverContextBinder selectedBinder(selectedContext);
             auto asset = resolver.OpenAssetForWrite(
                 ArResolvedPath(url), ArResolver::WriteMode::Update);
@@ -934,13 +946,13 @@ int main(int argc, char** argv)
     // Never retry that refusal with an unconditional overwrite.
     {
         namespace ovsr = ovstorage::usd_resolver;
-        const std::string url = "https://example.com/scene/conditional-refused.usda";
+        const std::string url = sceneBase + "conditional-refused.usda";
         (*objects)[url] = bytes("unchanged");
-        auto selected = ovsr::test_support::makeRuntimeCapturingBridge(objects, true);
-        require(selected.ok(), "conditional refusal: runtime is created");
+        auto selected = ovsr::test_support::makeStorageCapturingBridge(objects, true);
+        require(selected.ok(), "conditional refusal: storage is created");
         if (selected.ok())
         {
-            auto selectedContext = ovsr::makeOpenUsdResolverContext(selected.result.runtime, "refused");
+            auto selectedContext = ovsr::makeOpenUsdResolverContext(selected.result.storage, "refused");
             ArResolverContextBinder selectedBinder(selectedContext);
             auto asset = resolver.OpenAssetForWrite(ArResolvedPath(url), ArResolver::WriteMode::Update);
             require(static_cast<bool>(asset), "conditional refusal: Update opens");
@@ -957,14 +969,160 @@ int main(int argc, char** argv)
         }
     }
 
+    // The selected route's create-only capability, not the aggregate bridge
+    // bit, decides whether a missing-target Update may proceed. A capable
+    // route closes with `Fail`, still refuses a concurrent creator with
+    // Conflict, and is never retried as overwrite. A route that refuses or
+    // silently ignores `no_overwrite` is refused up front: Open returns null
+    // with a diagnostic naming the route and the missing capability, nothing
+    // is written, and the object stays absent. There is no overwrite fallback.
+    // CanWriteAssetToPath carries no write mode and stays true, because
+    // OpenUSD creates a missing object through Replace (D-0014).
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+        using Behavior = ovsr::test_support::FakeStorageBridge::NoOverwriteBehavior;
+        const std::pair<Behavior, const char*> routes[] = {
+            { Behavior::Enforce, "supporting" },
+            { Behavior::Refuse, "refusing" },
+            { Behavior::Ignore, "ignoring" },
+        };
+        for (const auto& [behavior, name] : routes)
+        {
+            const std::string label = std::string("create-on-") + name + "-route";
+            const std::string url = sceneBase + label + ".usda";
+            const std::string raceUrl = sceneBase + label + "-race.usda";
+            const std::string existingUrl = sceneBase + label + "-existing.usda";
+            objects->erase(url);
+            objects->erase(raceUrl);
+            (*objects)[existingUrl] = bytes("already here");
+
+            auto selected = ovsr::test_support::makeStorageCapturingBridge(objects, true);
+            require(selected.ok(), label + ": storage is created");
+            if (!selected.ok()) continue;
+            selected.bridge->setRouteNoOverwriteBehavior(behavior);
+            const bool capable = behavior == Behavior::Enforce;
+            require(selected.result.storage->storageCapabilities().canWriteNoOverwrite,
+                label + ": aggregate capability still advertises create-only");
+            require(selected.result.storage->canWriteNoOverwriteRoute(url) == capable,
+                label + ": route capability answers for the selected route");
+            auto selectedContext = ovsr::makeOpenUsdResolverContext(selected.result.storage, label);
+            ArResolverContextBinder selectedBinder(selectedContext);
+
+            // Writability check first, as SdfLayer does. It carries no write
+            // mode, so it stays true for missing and existing destinations on
+            // every write-capable route; only the Update open enforces.
+            std::string existingWhyNot;
+            require(resolver.CanWriteAssetToPath(ArResolvedPath(existingUrl), &existingWhyNot),
+                label + ": existing destination remains writable: " + existingWhyNot);
+            std::string whyNot;
+            require(resolver.CanWriteAssetToPath(ArResolvedPath(url), &whyNot),
+                label + ": CanWriteAssetToPath stays mode-agnostic for a missing destination: " + whyNot);
+            require(selected.bridge->statCallCount() == 0,
+                label + ": writability check issues no existence probe");
+            const std::string expectedReason = ovsr::OvstorageWritableAsset::MissingTargetCreateOnlyRefusal(url);
+            require(expectedReason.find("supports_no_overwrite_write") != std::string::npos &&
+                    expectedReason.find(url) != std::string::npos,
+                label + ": refusal text names the route and the missing capability");
+
+            TfErrorMark mark;
+            auto asset = resolver.OpenAssetForWrite(ArResolvedPath(url), ArResolver::WriteMode::Update);
+            std::vector<std::string> errors;
+            for (auto it = mark.GetBegin(); it != mark.GetEnd(); ++it)
+            {
+                errors.push_back(it->GetCommentary());
+            }
+            mark.Clear();
+            require(static_cast<bool>(asset) == capable, label + ": Update admission follows the route");
+            const auto& requests = selected.bridge->writeRequests();
+            if (!capable)
+            {
+                require(errors.size() == 1 && errors[0] == "ovstorage-usd-resolver: " + expectedReason,
+                    label + ": refused open posts one diagnostic with the whyNot text");
+                require(requests.empty(), label + ": refused open writes nothing");
+                require(objects->count(url) == 0, label + ": refused destination stays absent");
+                continue;
+            }
+            require(errors.empty(), label + ": admitted open posts no diagnostic");
+
+            // Capable route: the create closes with `Fail`.
+            const std::string body = "#usda 1.0\n# created by Update\n";
+            require(writeString(asset, body, 0) == body.size(), label + ": Write returns full byte count");
+            require(asset->Close(), label + ": Close creates the destination");
+            require(requests.size() == 1 &&
+                    requests[0].precondition.kind == ovsr::StorageWritePrecondition::Kind::Fail,
+                label + ": close precondition is create-only");
+            require(objects->count(url) == 1 && bytesToString(objects->at(url)) == body,
+                label + ": destination contains the written bytes");
+
+            // Capable route: a concurrent creator between Open and Close is a
+            // Conflict and is never retried as overwrite.
+            auto raced = resolver.OpenAssetForWrite(ArResolvedPath(raceUrl), ArResolver::WriteMode::Update);
+            require(static_cast<bool>(raced), label + ": racing Update opens while absent");
+            if (!raced) continue;
+            const std::string localBody = "local update\n";
+            const std::string concurrentBody = "concurrent creator\n";
+            require(writeString(raced, localBody, 0) == localBody.size(),
+                label + ": racing local Write returns full byte count");
+            (*objects)[raceUrl] = bytes(concurrentBody);
+            require(!raced->Close(), label + ": Close reports the create-only conflict");
+            require(requests.size() == 2, label + ": racing close makes exactly one write attempt");
+            require(bytesToString(objects->at(raceUrl)) == concurrentBody,
+                label + ": concurrent creator remains intact, no overwrite retry");
+        }
+    }
+
+    // A route that cannot be asked at all (not writable, so its create-only
+    // answer is also false) is refused the same way when the resolver's write
+    // gate is bypassed with a direct Open: no staging, no write. Its
+    // diagnostic says create-only support could not be confirmed instead of
+    // claiming the route lacks the capability, which was never established.
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+        const std::string url = sceneBase + "create-on-unanswerable-route.usda";
+        objects->erase(url);
+        auto unanswerable = ovsr::test_support::makeStorageCapturingBridge(objects, /*writable=*/false);
+        require(unanswerable.ok(), "unanswerable route: storage is created");
+        if (unanswerable.ok())
+        {
+            require(!unanswerable.result.storage->canWriteRoute(url) &&
+                    !unanswerable.result.storage->canWriteNoOverwriteRoute(url),
+                "unanswerable route: both route answers are false");
+            TfErrorMark mark;
+            auto asset = ovsr::OvstorageWritableAsset::Open(
+                unanswerable.result.storage, url, ArResolver::WriteMode::Update);
+            std::vector<std::string> errors;
+            for (auto it = mark.GetBegin(); it != mark.GetEnd(); ++it)
+            {
+                errors.push_back(it->GetCommentary());
+            }
+            mark.Clear();
+            const std::string unconfirmed = ovsr::OvstorageWritableAsset::MissingTargetCreateOnlyUnconfirmed(url);
+            require(errors.size() == 1 && errors[0] == "ovstorage-usd-resolver: " + unconfirmed,
+                "unanswerable route: refused open posts the unconfirmed-support diagnostic");
+            require(unconfirmed.find("could not be confirmed") != std::string::npos &&
+                    unconfirmed.find("supports_no_overwrite_write") == std::string::npos,
+                "unanswerable route: diagnostic does not claim the route lacks the capability");
+            require(!asset, "unanswerable route: Update does not open a missing destination");
+            require(unanswerable.bridge->writeRequests().empty(),
+                "unanswerable route: no write is attempted");
+            require(objects->count(url) == 0, "unanswerable route: destination stays absent");
+        }
+    }
+
     // Case 14: SDF format arguments describe file-format behavior, not a
     // distinct provider object. Replace and Update must materialize and PUT
     // the normalized whole-object key.
     {
-        const std::string target = "https://example.com/scene/decorated-target.usda";
-        const std::string decorated =
-            "HTTPS://EXAMPLE.COM/scene/./decorated-target.usda"
-            ":SDF_FORMAT_ARGS:target=default";
+        const std::string target = sceneBase + "decorated-target.usda";
+        std::string decoratedBase = sceneBase;
+        const auto authorityEnd = decoratedBase.find('/', decoratedBase.find("://") + 3);
+        for (std::size_t i = 0; i < authorityEnd; ++i)
+        {
+            decoratedBase[i] = static_cast<char>(
+                std::toupper(static_cast<unsigned char>(decoratedBase[i])));
+        }
+        const std::string decorated = decoratedBase +
+            "./decorated-target.usda:SDF_FORMAT_ARGS:target=default";
 
         objects->erase(target);
         objects->erase(decorated);
@@ -1028,7 +1186,7 @@ int main(int argc, char** argv)
     // before materialization or PUT rather than creating a bracket-bearing key
     // or replacing the outer USDZ.
     {
-        const std::string outer = "https://example.com/scene/archive.usdz";
+        const std::string outer = sceneBase + "archive.usdz";
         const std::string packageInner =
             outer + "[scene/root.usda]:SDF_FORMAT_ARGS:target=default";
         const std::string original = "synthetic package bytes";
@@ -1058,6 +1216,274 @@ int main(int argc, char** argv)
             "package-inner rejection leaves the outer package unchanged");
         require(objects->find(packageInner) == objects->end(),
             "package-inner rejection creates no bracket-bearing key");
+    }
+
+    // Case 16: a host trace sink can throw before the bridge sees a write.
+    // Close must propagate that exception and remove staging immediately,
+    // even though it has already latched the asset as closed.
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+
+        const std::string url = "https://example.com/scene/throwing-write-trace.usda";
+        objects->erase(url);
+        ovsr::test_support::FakeStorageBridge* localBridge = nullptr;
+        auto options = ovsr::defaultResolverOptions();
+        options.storageBridgeFactory =
+            [objects, capture = &localBridge]() {
+                auto bridge = std::make_unique<ovsr::test_support::FakeStorageBridge>(objects);
+                bridge->setCanWrite(true);
+                *capture = bridge.get();
+                return bridge;
+            };
+        options.traceSink = [](const ovsr::ResolverTraceEvent& event) {
+            if (event.operation == "write.begin")
+            {
+                throw std::runtime_error("simulated host trace sink failure");
+            }
+        };
+        auto localStorage = ovsr::createResolverStorage(std::move(options));
+        require(localStorage.ok(), "throwing trace: private storage creation succeeds");
+        require(localBridge != nullptr, "throwing trace: local bridge captured");
+        if (localStorage.ok() && localBridge != nullptr)
+        {
+            auto asset = ovsr::OvstorageWritableAsset::Open(
+                localStorage.storage, url, ArResolver::WriteMode::Replace);
+            require(static_cast<bool>(asset), "throwing trace: Replace opens");
+            if (asset)
+            {
+                const auto stagingPath = asset->GetTempPathForTests();
+                const auto stagingDirectory = asset->GetTempDirectoryForTests();
+                const std::string body = "#usda 1.0\n# trace failure\n";
+                require(asset->Write(body.data(), body.size(), 0) == body.size(),
+                    "throwing trace: Write returns the complete byte count");
+
+                bool threw = false;
+                try
+                {
+                    asset->Close();
+                }
+                catch (const std::runtime_error&)
+                {
+                    threw = true;
+                }
+                require(threw, "throwing trace: Close propagates the host exception");
+                require(!std::filesystem::exists(stagingPath),
+                    "throwing trace: target is absent before destruction");
+                require(!std::filesystem::exists(stagingDirectory),
+                    "throwing trace: directory is absent before destruction");
+                require(localBridge->writeCallCount() == 0,
+                    "throwing trace: Close never calls bridge write");
+                require(objects->find(url) == objects->end(),
+                    "throwing trace: Close creates no remote object");
+
+                try
+                {
+                    require(!asset->Close(), "throwing trace: second Close returns false");
+                }
+                catch (...)
+                {
+                    require(false, "throwing trace: second Close must not throw");
+                }
+                asset.reset();
+                require(!std::filesystem::exists(stagingPath),
+                    "throwing trace: target remains absent after destruction");
+                require(!std::filesystem::exists(stagingDirectory),
+                    "throwing trace: directory remains absent after destruction");
+                require(localBridge->writeCallCount() == 0,
+                    "throwing trace: repeated Close and destruction never call bridge write");
+            }
+        }
+    }
+
+    // Case 17: allocation failure while reading back an Update must discard
+    // the staged edit, preserve the remote seed, and propagate std::bad_alloc.
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+
+        const std::string url = "https://example.com/scene/readback-allocation-failure.usda";
+        const std::string seed = "#usda 1.0\n# original bytes with untouched tail\n";
+        (*objects)[url] = bytes(seed);
+        auto asset = ovsr::OvstorageWritableAsset::Open(
+            storage.storage, url, ArResolver::WriteMode::Update);
+        require(static_cast<bool>(asset), "read-back allocation: Update opens");
+        if (asset)
+        {
+            const auto stagingPath = asset->GetTempPathForTests();
+            const auto stagingDirectory = asset->GetTempDirectoryForTests();
+            const std::string edit = "changed";
+            require(asset->Write(edit.data(), edit.size(), 12) == edit.size(),
+                "read-back allocation: non-zero-offset Write succeeds");
+            const auto writeCalls = bridge->writeCallCount();
+
+            bool threw = false;
+            ovsr::OvstorageWritableAsset::SetSimulateReadbackAllocationFailureForTests(true);
+            try
+            {
+                asset->Close();
+            }
+            catch (const std::bad_alloc&)
+            {
+                threw = true;
+            }
+            catch (...)
+            {
+                // Reset the hook before reporting an unexpected exception too.
+            }
+            ovsr::OvstorageWritableAsset::SetSimulateReadbackAllocationFailureForTests(false);
+
+            require(threw, "read-back allocation: Close propagates std::bad_alloc");
+            require(!std::filesystem::exists(stagingPath),
+                "read-back allocation: target is absent before destruction");
+            require(!std::filesystem::exists(stagingDirectory),
+                "read-back allocation: directory is absent before destruction");
+            require(bridge->writeCallCount() == writeCalls,
+                "read-back allocation: Close never calls bridge write");
+            require(objects->at(url) == bytes(seed),
+                "read-back allocation: stored bytes still equal the seed");
+
+            asset.reset();
+            require(!std::filesystem::exists(stagingPath),
+                "read-back allocation: target remains absent after destruction");
+            require(!std::filesystem::exists(stagingDirectory),
+                "read-back allocation: directory remains absent after destruction");
+            require(bridge->writeCallCount() == writeCalls,
+                "read-back allocation: destruction never calls bridge write");
+        }
+    }
+
+    // Case 18: storage closed between Open and Close.
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+
+        const std::string url = sceneBase + "storage-closed.usda";
+        auto closableObjects = std::make_shared<ObjectMap>();
+        auto closableWithBridge = ovsr::test_support::makeStorageCapturingBridge(
+            closableObjects, /*writable=*/true);
+        require(closableWithBridge.ok(), "storage closed: private storage creation succeeds");
+        auto& closable = closableWithBridge.result;
+        if (closable.ok())
+        {
+            auto asset = ovsr::OvstorageWritableAsset::Open(
+                closable.storage, url, ArResolver::WriteMode::Replace);
+            require(static_cast<bool>(asset), "storage closed: Replace opens before close");
+            if (asset)
+            {
+                const std::string body = "#usda 1.0\n# storage closed before PUT\n";
+                require(asset->Write(body.data(), body.size(), 0) == body.size(),
+                    "storage closed: Write returns the complete byte count");
+                const auto stagingDirectory = asset->GetTempDirectoryForTests();
+                require(std::filesystem::is_directory(stagingDirectory),
+                    "storage closed: staging exists before close");
+
+                closable.storage->close();
+                // Closing destroys the captured bridge; inspect only the
+                // separately owned object map from this point on.
+                require(!asset->Close(), "storage closed: Close returns false");
+                require(!std::filesystem::exists(stagingDirectory),
+                    "storage closed: Close removes the staging directory");
+                require(closableObjects->find(url) == closableObjects->end(),
+                    "storage closed: Close performs no PUT");
+
+                require(!ovsr::OvstorageWritableAsset::Open(
+                            closable.storage, url, ArResolver::WriteMode::Update),
+                    "storage closed: Update open returns null");
+                const auto closedContext =
+                    ovsr::makeOpenUsdResolverContext(closable.storage, "closed");
+                ArResolverContextBinder closedBinder(closedContext);
+                require(!resolver.OpenAssetForWrite(
+                            ArResolvedPath(url), ArResolver::WriteMode::Replace),
+                    "storage closed: resolver write open returns null");
+                std::string whyNot;
+                require(!resolver.CanWriteAssetToPath(ArResolvedPath(url), &whyNot),
+                    "storage closed: resolver reports no write capability");
+
+                asset.reset();
+                require(!std::filesystem::exists(stagingDirectory),
+                    "storage closed: destruction completes without recreating staging");
+                require(closableObjects->find(url) == closableObjects->end(),
+                    "storage closed: rejected opens and destruction perform no PUT");
+            }
+        }
+    }
+
+    // Case 19: messages belong to the open asset, even when the host changes
+    // its default or leaves a scoped override before Close.
+    {
+        namespace ovsr = ovstorage::usd_resolver;
+        const std::string url = sceneBase + "message-snapshot.usda";
+        const std::string body = "#usda 1.0\n# message snapshot\n";
+        const auto checkClose = [&](const std::shared_ptr<ArWritableAsset>& asset,
+                                    const std::optional<std::string>& expected,
+                                    const std::string& label)
+        {
+            require(static_cast<bool>(asset), label + ": open succeeds");
+            if (!asset)
+            {
+                return;
+            }
+            bridge->clearWriteRequests();
+            require(writeString(asset, body, 0) == body.size(),
+                label + ": writes all bytes");
+            require(asset->Close(), label + ": close succeeds");
+            const auto& requests = bridge->writeRequests();
+            require(requests.size() == 1, label + ": exactly one bridge write");
+            if (requests.size() == 1)
+            {
+                require(requests.front().message == expected,
+                    label + ": bridge receives the open-time message");
+                require(requests.front().bytes == bytes(body),
+                    label + ": message leaves the stored bytes unchanged");
+            }
+        };
+
+        for (const auto mode : {ArResolver::WriteMode::Replace, ArResolver::WriteMode::Update})
+        {
+            // Exercise existing-object Update as well as Replace.
+            (*objects)[url] = bytes(body);
+            ovsr::clearDefaultWriteMessage();
+            auto absent = resolver.OpenAssetForWrite(ArResolvedPath(url), mode);
+            ovsr::setDefaultWriteMessage("set after open");
+            checkClose(absent, std::nullopt, "absent message snapshot");
+
+            const std::string message = u8"checkpoint caf\u00e9";
+            ovsr::setDefaultWriteMessage(message);
+            auto cleared = resolver.OpenAssetForWrite(ArResolvedPath(url), mode);
+            ovsr::clearDefaultWriteMessage();
+            checkClose(cleared, message, "cleared default snapshot");
+
+            ovsr::setDefaultWriteMessage(message);
+            auto replaced = resolver.OpenAssetForWrite(ArResolvedPath(url), mode);
+            ovsr::setDefaultWriteMessage("replacement default");
+            checkClose(replaced, message, "replaced default snapshot");
+
+            std::shared_ptr<ArWritableAsset> scoped;
+            {
+                ovsr::ScopedWriteMessage overrideMessage("scoped checkpoint");
+                scoped = resolver.OpenAssetForWrite(ArResolvedPath(url), mode);
+            }
+            checkClose(scoped, std::string("scoped checkpoint"), "expired scope snapshot");
+
+            std::shared_ptr<ArWritableAsset> suppressed;
+            {
+                ovsr::ScopedWriteMessage overrideMessage("");
+                suppressed = resolver.OpenAssetForWrite(ArResolvedPath(url), mode);
+            }
+            checkClose(suppressed, std::nullopt, "suppressed message snapshot");
+            ovsr::clearDefaultWriteMessage();
+        }
+
+        // Direct callers retain the optional argument and own their snapshot.
+        checkClose(ovsr::OvstorageWritableAsset::Open(
+                       storage.storage, url, ArResolver::WriteMode::Replace),
+            std::nullopt, "defaulted message argument");
+        checkClose(ovsr::OvstorageWritableAsset::Open(
+                       storage.storage, url, ArResolver::WriteMode::Replace, std::string{}),
+            std::nullopt, "empty message argument");
+        std::optional<std::string> message = "owned checkpoint";
+        auto owned = ovsr::OvstorageWritableAsset::Open(
+            storage.storage, url, ArResolver::WriteMode::Replace, message);
+        message.reset();
+        checkClose(owned, std::string("owned checkpoint"), "owned message argument");
     }
 
     std::filesystem::remove_all(root);

@@ -1,0 +1,1053 @@
+{
+  "schema_version": 1,
+  "description": "Shared RFC 3986 reference-resolution, ovstorage address-canonicalization, refusal, and native file-path test vectors. Paths decode %2F to a separator, resolve dot segments as RFC 3986 section 5.2.4 does (an empty segment is a segment), then collapse runs of /; an address is refused when a .. would climb above its root (reason escapes_root). Each resolve.resolved is the section 5.2 result by the same path rule (%2F a separator, unreserved escapes such as %2e decoded) before any other percent-encoding normalization, with a leading run of / collapsed when the target has no authority; a resolve entry with refused instead of resolved is refused for that reason (escapes_root, or contradicts_rfc3986 when an RFC 3986 resolver would recompose a leading // as an authority); optional resolve.canonical gives its ovstorage spelling when that differs beyond fragment removal.",
+  "resolve": [
+    {
+      "id": "resolve.s3.relative-child",
+      "base": "s3://bucket/scenes/main/stage.usd",
+      "reference": "sublayers/lighting.usd",
+      "resolved": "s3://bucket/scenes/main/sublayers/lighting.usd",
+      "note": "Relative child reference under s3: scheme (non-special scheme where Python urllib.parse.urljoin fails)."
+    },
+    {
+      "id": "resolve.s3.dot-current",
+      "base": "s3://bucket/scenes/main/stage.usd",
+      "reference": "./materials/wood.mdl",
+      "resolved": "s3://bucket/scenes/main/materials/wood.mdl",
+      "note": "Leading ./ segment resolved per RFC 3986 section 5.2.4."
+    },
+    {
+      "id": "resolve.s3.dot-parent",
+      "base": "s3://bucket/scenes/main/stage.usd",
+      "reference": "../shared/prop.usd",
+      "resolved": "s3://bucket/scenes/shared/prop.usd",
+      "note": "Parent ../ segment resolved per RFC 3986 section 5.2.4."
+    },
+    {
+      "id": "resolve.s3.absolute-path",
+      "base": "s3://bucket/scenes/main/stage.usd",
+      "reference": "/shared/root_prop.usd",
+      "resolved": "s3://bucket/shared/root_prop.usd",
+      "note": "Absolute-path reference replaces the base path while keeping scheme and authority."
+    },
+    {
+      "id": "resolve.omniverse.relative-child",
+      "base": "omniverse://nucleus.example.com/Projects/demo/scene.usd",
+      "reference": "sublayers/lighting.usd",
+      "resolved": "omniverse://nucleus.example.com/Projects/demo/sublayers/lighting.usd",
+      "note": "Relative child reference under omniverse: scheme."
+    },
+    {
+      "id": "resolve.omniverse.dot-parent",
+      "base": "omniverse://nucleus.example.com/Projects/demo/scene.usd",
+      "reference": "../shared/table.usd",
+      "resolved": "omniverse://nucleus.example.com/Projects/shared/table.usd",
+      "note": "Parent ../ reference under omniverse: scheme."
+    },
+    {
+      "id": "resolve.omniverse.directory-base",
+      "base": "omniverse://nucleus.example.com/Projects/demo/",
+      "reference": "chair.usd",
+      "resolved": "omniverse://nucleus.example.com/Projects/demo/chair.usd",
+      "note": "Base ending with / resolves relative references inside that directory."
+    },
+    {
+      "id": "resolve.hf.dataset-dot-parent",
+      "base": "hf://datasets/org/assets/scenes/scene.usda",
+      "reference": "../textures/albedo.png",
+      "resolved": "hf://datasets/org/assets/textures/albedo.png",
+      "note": "Parent ../ reference under hf: dataset URL."
+    },
+    {
+      "id": "resolve.hf.model-dot-parent",
+      "base": "hf://models/org/model/main/weights/model.safetensors",
+      "reference": "../config.json",
+      "resolved": "hf://models/org/model/main/config.json",
+      "note": "Parent ../ reference under hf: model URL."
+    },
+    {
+      "id": "resolve.hf.bucket-dot-current",
+      "base": "hf://buckets/org/bucket/scenes/stage.usd",
+      "reference": "./props/lamp.usd",
+      "resolved": "hf://buckets/org/bucket/scenes/props/lamp.usd",
+      "note": "Dot-current reference under hf: bucket URL."
+    },
+    {
+      "id": "resolve.gs.dot-parent",
+      "base": "gs://asset-bucket/scenes/main/stage.usd",
+      "reference": "../textures/albedo.png",
+      "resolved": "gs://asset-bucket/scenes/textures/albedo.png",
+      "note": "Parent ../ reference under gs: scheme."
+    },
+    {
+      "id": "resolve.azure.dot-current",
+      "base": "azure://acct123/container/scenes/stage.usd",
+      "reference": "./sublayer.usd",
+      "resolved": "azure://acct123/container/scenes/sublayer.usd",
+      "note": "Dot-current reference under azure: scheme."
+    },
+    {
+      "id": "resolve.opendal.dot-parent",
+      "base": "opendal://fs/scenes/main/stage.usd",
+      "reference": "../props/box.usd",
+      "resolved": "opendal://fs/scenes/props/box.usd",
+      "note": "Parent ../ reference under opendal: scheme."
+    },
+    {
+      "id": "resolve.broker.dot-current",
+      "base": "broker://broker.example.com:9443/team/scenes/stage.usd",
+      "reference": "./sub.usd",
+      "resolved": "broker://broker.example.com:9443/team/scenes/sub.usd",
+      "note": "Dot-current reference under broker: scheme with explicit port."
+    },
+    {
+      "id": "resolve.file.posix-dot-parent",
+      "base": "file:///var/data/scenes/stage.usd",
+      "reference": "../materials/wood.mdl",
+      "resolved": "file:///var/data/materials/wood.mdl",
+      "note": "POSIX file: URL parent reference."
+    },
+    {
+      "id": "resolve.file.windows-drive-dot-parent",
+      "base": "file:///C:/Projects/scenes/stage.usd",
+      "reference": "../textures/albedo.png",
+      "resolved": "file:///C:/Projects/textures/albedo.png",
+      "note": "Windows drive file: URL parent reference."
+    },
+    {
+      "id": "resolve.file.windows-drive-directory-base",
+      "base": "file:///C:/Projects/scenes/",
+      "reference": "sub/prop.usd",
+      "resolved": "file:///C:/Projects/scenes/sub/prop.usd",
+      "note": "Windows drive file: directory base with relative child."
+    },
+    {
+      "id": "resolve.file.windows-unc-dot-parent",
+      "base": "file://fileserver/share/scenes/stage.usd",
+      "reference": "../props/chair.usd",
+      "resolved": "file://fileserver/share/props/chair.usd",
+      "note": "Windows UNC file: URL parent reference preserves share authority."
+    },
+    {
+      "id": "resolve.https.dot-parent",
+      "base": "https://cdn.example.com/assets/scenes/stage.usd",
+      "reference": "../textures/sky.hdr",
+      "resolved": "https://cdn.example.com/assets/textures/sky.hdr",
+      "note": "HTTPS URL parent reference."
+    },
+    {
+      "id": "resolve.http.dot-current",
+      "base": "http://localhost:8080/assets/scenes/stage.usd",
+      "reference": "./sublayer.usd",
+      "resolved": "http://localhost:8080/assets/scenes/sublayer.usd",
+      "note": "HTTP URL dot-current reference."
+    },
+    {
+      "id": "resolve.query.s3-base-query-not-inherited",
+      "base": "s3://bucket/scenes/stage.usd?versionId=v1",
+      "reference": "sublayer.usd",
+      "resolved": "s3://bucket/scenes/sublayer.usd",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit the base query."
+    },
+    {
+      "id": "resolve.query.gs-base-query-not-inherited",
+      "base": "gs://asset-bucket/scenes/stage.usd?generation=1700000000000001",
+      "reference": "sublayer.usd",
+      "resolved": "gs://asset-bucket/scenes/sublayer.usd",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit a gs: generation query."
+    },
+    {
+      "id": "resolve.query.azure-base-query-not-inherited",
+      "base": "azure://acct123/container/scenes/stage.usd?versionid=2026-01-01",
+      "reference": "sublayer.usd",
+      "resolved": "azure://acct123/container/scenes/sublayer.usd",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit an azure: versionid query."
+    },
+    {
+      "id": "resolve.query.omniverse-checkpoint-not-inherited",
+      "base": "omniverse://nucleus.example.com/Projects/scene.usd?&3",
+      "reference": "sublayer.usd",
+      "resolved": "omniverse://nucleus.example.com/Projects/sublayer.usd",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit an omniverse: checkpoint query."
+    },
+    {
+      "id": "resolve.query.omniverse-timestamp-not-inherited",
+      "base": "omniverse://nucleus.example.com/Projects/scene.usd?timestamp=1700000000",
+      "reference": "sublayer.usd",
+      "resolved": "omniverse://nucleus.example.com/Projects/sublayer.usd",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit a base timestamp query."
+    },
+    {
+      "id": "resolve.query.hf-revision-not-inherited",
+      "base": "hf://datasets/org/assets/scenes/scene.usda?revision=0123456789abcdef",
+      "reference": "../textures/albedo.png",
+      "resolved": "hf://datasets/org/assets/textures/albedo.png",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit an hf: revision query."
+    },
+    {
+      "id": "resolve.query.https-base-query-not-inherited",
+      "base": "https://cdn.example.com/scenes/stage.usd?token=abc",
+      "reference": "sublayer.usd",
+      "resolved": "https://cdn.example.com/scenes/sublayer.usd",
+      "note": "Per RFC 3986 section 5.2.2, a relative path reference does not inherit an https: query."
+    },
+    {
+      "id": "resolve.query.reference-query-kept",
+      "base": "s3://bucket/scenes/stage.usd?versionId=v1",
+      "reference": "sublayer.usd?versionId=v2",
+      "resolved": "s3://bucket/scenes/sublayer.usd?versionId=v2",
+      "note": "A query written on the relative reference is preserved on the resolved address."
+    },
+    {
+      "id": "resolve.query.query-only-reference-replaces-base-query",
+      "base": "s3://bucket/scenes/stage.usd?versionId=v1",
+      "reference": "?versionId=v2",
+      "resolved": "s3://bucket/scenes/stage.usd?versionId=v2",
+      "note": "A query-only reference keeps the base path and replaces the base query per RFC 3986 section 5.2.2."
+    },
+    {
+      "id": "resolve.query.empty-reference-keeps-base-query",
+      "base": "s3://bucket/scenes/stage.usd?versionId=v1",
+      "reference": "",
+      "resolved": "s3://bucket/scenes/stage.usd?versionId=v1",
+      "note": "Per RFC 3986 section 5.2.2, an empty reference (empty path and no query) keeps the base path and base query."
+    },
+    {
+      "id": "resolve.query.fragment-only-reference-keeps-base-query",
+      "base": "s3://bucket/scenes/stage.usd?versionId=v1",
+      "reference": "#mesh",
+      "resolved": "s3://bucket/scenes/stage.usd?versionId=v1#mesh",
+      "note": "Per RFC 3986 section 5.2.2, a fragment-only reference (empty path and no query) keeps the base path and base query; ovstorage canonicalization subsequently strips the fragment."
+    },
+    {
+      "id": "resolve.query.network-path-reference-drops-base-query",
+      "base": "https://cdn.example.com/scenes/stage.usd?token=abc",
+      "reference": "//other.example",
+      "resolved": "https://other.example",
+      "canonical": "https://other.example/",
+      "note": "Per RFC 3986 section 5.2.2 a reference with its own authority replaces the base authority, path and query, so even a reference with an empty path drops the base query instead of inheriting it: the inheritance rule covers only a reference with neither scheme nor authority. RFC 3986 leaves that path empty; ovstorage canonicalization gives every empty authority path a /."
+    },
+    {
+      "id": "resolve.s3.encoded-dot-then-dot-dot",
+      "base": "s3://bucket/scenes/",
+      "reference": "%2e/../asset",
+      "resolved": "s3://bucket/asset",
+      "note": "A browser reads %2e as a dot segment, so the reference is ./../asset and the .. pops scenes, the node the absolute address s3://bucket/scenes/%2e/../asset names."
+    },
+    {
+      "id": "resolve.https.encoded-dot-then-dot-dot",
+      "base": "https://cdn.example.com/scenes/",
+      "reference": "%2E/../asset",
+      "resolved": "https://cdn.example.com/asset",
+      "note": "%2E is a dot segment on special schemes too."
+    },
+    {
+      "id": "resolve.file.encoded-dot-dot-then-dot-dot",
+      "base": "file:///C:/Projects/scenes/",
+      "reference": ".%2e/../asset",
+      "resolved": "file:///C:/asset",
+      "note": ".%2e is a .. segment, so the two .. pop scenes and Projects; the drive stays."
+    },
+    {
+      "id": "resolve.s3.encoded-dot-resolved",
+      "base": "s3://bucket/scenes/",
+      "reference": "%2e/asset",
+      "resolved": "s3://bucket/scenes/asset",
+      "note": "%2e is a dot segment and is removed during resolution."
+    },
+    {
+      "id": "resolve.s3.encoded-slash-in-base-final-segment",
+      "base": "s3://bucket/dir%2Fstage.usd",
+      "reference": "child.usd",
+      "resolved": "s3://bucket/dir/child.usd",
+      "note": "%2F in the base path is a separator, as it is in an absolute address, so child.usd replaces stage.usd inside dir."
+    },
+    {
+      "id": "resolve.dot-segments-above-root",
+      "base": "s3://bucket/a/b.usd",
+      "reference": "../../../../c.usd",
+      "note": "The resolved path would climb above the authority root, which is refused, as the absolute address s3://bucket/a/../../../../c.usd is.",
+      "refused": "escapes_root"
+    },
+    {
+      "id": "resolve.absolute-uri-reference-overrides-base",
+      "base": "s3://bucket/scenes/stage.usd",
+      "reference": "omniverse://nucleus.example.com/Projects/prop.usd",
+      "resolved": "omniverse://nucleus.example.com/Projects/prop.usd",
+      "note": "A reference carrying its own scheme and authority overrides the base."
+    },
+    {
+      "id": "resolve.absolute-uri-reference-removes-dot-segments",
+      "base": "s3://bucket/scenes/stage.usd",
+      "reference": "s3://other/a/../b",
+      "resolved": "s3://other/b",
+      "note": "Per RFC 3986 section 5.2.2, dot segments in an absolute-URI reference are removed during resolution."
+    },
+    {
+      "id": "resolve.https.escaped-userinfo-and-query",
+      "base": "https://%41lice@example.com/scenes/main.usd?revision=%42",
+      "reference": "asset.usd?revision=%41",
+      "resolved": "https://%41lice@example.com/scenes/asset.usd?revision=%41",
+      "canonical": "https://Alice@example.com/scenes/asset.usd?revision=A",
+      "note": "Raw section 5.2 resolution precedes unreserved decoding in userinfo and query."
+    },
+    {
+      "id": "resolve.broker.encoded-slash-cannot-introduce-host",
+      "base": "broker:/x",
+      "reference": "%2Fevil/y",
+      "resolved": "broker:/evil/y",
+      "note": "%2F is a separator, and the leading run of / collapses on a target without an authority, so no host appears; the absolute broker:/%2Fevil/y names the same node."
+    },
+    {
+      "id": "resolve.file.escaped-drive-letter-above-root",
+      "base": "file:///C:/work/",
+      "reference": "/%43:/../asset",
+      "refused": "escapes_root",
+      "note": "%43 is an unreserved C, so the reference climbs above the drive C:, as the absolute file:///%43:/../asset does."
+    },
+    {
+      "id": "resolve.file.authorityless-dot-removal-exposes-authority",
+      "base": "file:/work/",
+      "reference": "..//srv/x",
+      "refused": "contradicts_rfc3986",
+      "note": "An RFC 3986 resolver leaves //srv/x and recomposes it as host srv, as the absolute file:/work/..//srv/x is read."
+    },
+    {
+      "id": "resolve.file.share-escaped-colon-parent",
+      "base": "file://srv/C%3A/",
+      "reference": "..",
+      "resolved": "file://srv/",
+      "note": "Under a host, C%3A is a share directory, not a drive root."
+    },
+    {
+      "id": "resolve.s3.stray-percent-before-escape-decodes-once",
+      "base": "s3://bucket/dir/",
+      "reference": "a%2%46..%2%46secret",
+      "resolved": "s3://bucket/dir/a%252F..%252Fsecret",
+      "note": "Resolution decodes the reference once and writes a stray % as %25, so %2%46 never becomes a separator, and the result names the node the absolute s3://bucket/dir/a%2%46..%2%46secret names."
+    },
+    {
+      "id": "resolve.s3.stray-percent-before-unreserved-escape",
+      "base": "s3://bucket/dir/",
+      "reference": "%4%31",
+      "resolved": "s3://bucket/dir/%2541",
+      "note": "Decoded once, %4%31 is the key %41, never A, as in the absolute s3://bucket/dir/%4%31."
+    }
+  ],
+  "canonicalize": [
+    {
+      "id": "canonical.omniverse.double-slash",
+      "address": "omniverse://server//path",
+      "canonical": "omniverse://server/path",
+      "note": "Runs of / in the path collapse to a single / across all schemes."
+    },
+    {
+      "id": "canonical.s3.percent-encoded-slash",
+      "address": "s3://b/a%2Fb",
+      "canonical": "s3://b/a/b",
+      "note": "Percent-encoded slash %2F without contradicting dot segments is treated as a path separator."
+    },
+    {
+      "id": "canonical.file.posix-normalizations",
+      "address": "file:///var/data//scenes/./stage.usd#prim",
+      "canonical": "file:///var/data/scenes/stage.usd",
+      "note": "POSIX file: URL collapses //, resolves ., and strips #fragment."
+    },
+    {
+      "id": "canonical.file.windows-drive",
+      "address": "file:///C:/Projects//scenes/./stage.usd",
+      "canonical": "file:///C:/Projects/scenes/stage.usd",
+      "note": "Windows drive file: URL keeps drive prefix and collapses empty and dot segments."
+    },
+    {
+      "id": "canonical.file.windows-unc",
+      "address": "file://FileServer/Share//folder/./scene.usd",
+      "canonical": "file://fileserver/Share/folder/scene.usd",
+      "note": "Windows UNC file: URL lowercases host and normalizes path."
+    },
+    {
+      "id": "canonical.file.bare-drive",
+      "address": "file:///C:",
+      "canonical": "file:///C:"
+    },
+    {
+      "id": "canonical.file.lowercase-bare-drive",
+      "address": "file:///c:",
+      "canonical": "file:///c:"
+    },
+    {
+      "id": "canonical.file.bare-drive-fragment",
+      "address": "file:///C:#x",
+      "canonical": "file:///C:"
+    },
+    {
+      "id": "canonical.file.bare-drive-query",
+      "address": "file:///C:?v=1",
+      "canonical": "file:///C:?v=1"
+    },
+    {
+      "id": "canonical.file.bare-pipe-drive",
+      "address": "file:///C|",
+      "canonical": "file:///C%7C"
+    },
+    {
+      "id": "canonical.file.path-pipe-drive",
+      "address": "file:///C|/x",
+      "canonical": "file:///C%7C/x"
+    },
+    {
+      "id": "canonical.file.localhost-bare-drive",
+      "address": "file://localhost/C:",
+      "canonical": "file:///C:"
+    },
+    {
+      "id": "canonical.file.dot-bare-drive",
+      "address": "file:///./C:",
+      "canonical": "file:///C:"
+    },
+    {
+      "id": "canonical.file.dot-bare-drive-fragment",
+      "address": "file:///./C:#section",
+      "canonical": "file:///C:"
+    },
+    {
+      "id": "canonical.https.default-port-and-host-case",
+      "address": "https://Example.COM:443/assets//textures/./sky.hdr#top",
+      "canonical": "https://example.com/assets/textures/sky.hdr",
+      "note": "HTTPS URL lowercases host, strips default port 443, collapses //, resolves ., and drops fragment."
+    },
+    {
+      "id": "canonical.http.default-port-and-encoded-slash",
+      "address": "http://Example.COM:80/assets/a%2Fb/file.usd",
+      "canonical": "http://example.com/assets/a/b/file.usd",
+      "note": "HTTP URL lowercases host, strips default port 80, and decodes %2F separator."
+    },
+    {
+      "id": "canonical.s3.host-case-query-and-fragment",
+      "address": "s3://My-Bucket/dir//sub/file%20name.usd?versionId=AbC#frag",
+      "canonical": "s3://my-bucket/dir/sub/file%20name.usd?versionId=AbC",
+      "note": "S3 URL lowercases bucket host, preserves query case-exactly, and strips fragment."
+    },
+    {
+      "id": "canonical.gs.dot-parent-and-query",
+      "address": "gs://Asset-Bucket/dir/a/b/../c.usd?generation=7",
+      "canonical": "gs://asset-bucket/dir/a/c.usd?generation=7",
+      "note": "GS URL lowercases bucket host, resolves .., and preserves generation query."
+    },
+    {
+      "id": "canonical.azure.double-slash-and-encoded-slash",
+      "address": "azure://Acct123/container//a%2Fb/c.usd?versionid=7",
+      "canonical": "azure://acct123/container/a/b/c.usd?versionid=7",
+      "note": "Azure URL lowercases account host, collapses //, and decodes %2F."
+    },
+    {
+      "id": "canonical.omniverse.empty-authority-path",
+      "address": "omniverse://Nucleus.Example.COM",
+      "canonical": "omniverse://nucleus.example.com/",
+      "note": "An authority URL with an empty path gains a trailing / and lowercased host."
+    },
+    {
+      "id": "canonical.omniverse.full-path-and-query",
+      "address": "omniverse://Nucleus.Example.COM/Projects//demo/a%2Fb/scene.usd?&checkpoint=3#layer",
+      "canonical": "omniverse://nucleus.example.com/Projects/demo/a/b/scene.usd?&checkpoint=3",
+      "note": "Omniverse URL lowercases host, collapses //, decodes %2F, preserves query, and drops fragment."
+    },
+    {
+      "id": "canonical.hf.host-case-and-encoded-slash",
+      "address": "hf://Datasets/org/repo//main/data%2Ftrain.parquet?revision=AbCdEf",
+      "canonical": "hf://datasets/org/repo/main/data/train.parquet?revision=AbCdEf",
+      "note": "HF URL lowercases resource-kind host, collapses //, decodes %2F, and preserves revision query."
+    },
+    {
+      "id": "canonical.opendal.host-case-and-dot",
+      "address": "opendal://FS/scenes//sub/./prop.usd",
+      "canonical": "opendal://fs/scenes/sub/prop.usd",
+      "note": "OpenDAL URL lowercases profile host, collapses //, and resolves dot segment."
+    },
+    {
+      "id": "canonical.broker.host-case-and-double-slash",
+      "address": "broker://Broker.Example.COM:9443/team//project/asset.usd",
+      "canonical": "broker://broker.example.com:9443/team/project/asset.usd",
+      "note": "Broker URL lowercases host, preserves port, and collapses //."
+    },
+    {
+      "id": "canonical.s3.empty-authority-path",
+      "address": "s3://bucket",
+      "canonical": "s3://bucket/",
+      "note": "Empty authority path on non-special scheme normalizes to /."
+    },
+    {
+      "id": "canonical.s3.trailing-slash-run-collapsed",
+      "address": "s3://bucket/dir///",
+      "canonical": "s3://bucket/dir/",
+      "note": "Trailing run of slashes collapses to a single trailing /."
+    },
+    {
+      "id": "canonical.s3.trailing-encoded-slash",
+      "address": "s3://bucket/dir%2F",
+      "canonical": "s3://bucket/dir/",
+      "note": "Trailing %2F decodes to a trailing /."
+    },
+    {
+      "id": "canonical.s3.unreserved-percent-decoded",
+      "address": "s3://bucket/%7Euser/%41sset.usd",
+      "canonical": "s3://bucket/~user/Asset.usd",
+      "note": "Percent-encoded unreserved characters (%7E, %41) decode to their literal ASCII bytes."
+    },
+    {
+      "id": "canonical.s3.escaped-percent-preserved",
+      "address": "s3://bucket/100%25/file.usd",
+      "canonical": "s3://bucket/100%25/file.usd",
+      "note": "A percent-encoded percent sign (%25) survives as %25."
+    },
+    {
+      "id": "canonical.https.reserved-escape-preserved",
+      "address": "https://registry.example/pkg/omni.usd.schema.physx-110.1.13%2Blx64.zip",
+      "canonical": "https://registry.example/pkg/omni.usd.schema.physx-110.1.13%2Blx64.zip",
+      "note": "On http(s), an escape of a character that is not unreserved, other than %2F, stays encoded (RFC 3986 2.2, 6.2.2.2): the origin may give %2B and + different meanings."
+    },
+    {
+      "id": "canonical.https.reserved-escapes-preserved-uppercased",
+      "address": "https://h/a%2cb%3bc%3dd%26e%40f%3ag",
+      "canonical": "https://h/a%2Cb%3Bc%3Dd%26e%40f%3Ag",
+      "note": "Kept escapes are spelled with uppercase hex."
+    },
+    {
+      "id": "canonical.https.non-reserved-escape-preserved",
+      "address": "https://h/a%7cb",
+      "canonical": "https://h/a%7Cb",
+      "note": "On http(s) every escape that is not of an unreserved character stays encoded, even where the literal would be legal."
+    },
+    {
+      "id": "canonical.https.unreserved-escapes-decoded",
+      "address": "https://h/%41%7e%2d",
+      "canonical": "https://h/A~-",
+      "note": "Unreserved escapes decode (RFC 3986 6.2.2.2)."
+    },
+    {
+      "id": "canonical.https.literal-reserved-preserved",
+      "address": "https://h/a+b",
+      "canonical": "https://h/a+b",
+      "note": "A literal reserved character is its own spelling and is not escaped."
+    },
+    {
+      "id": "canonical.s3.reserved-escapes-decoded",
+      "address": "s3://bucket/a%2cb%3bc%3dd%26e%40f%3ag%2Bh",
+      "canonical": "s3://bucket/a,b;c=d&e@f:g+h",
+      "note": "On every scheme but http(s) the path is a key the backend decodes, so a reserved escape and its literal are one key and the literal is the canonical spelling."
+    },
+    {
+      "id": "canonical.file.reserved-escape-decoded",
+      "address": "file:///tmp/a%2Bb",
+      "canonical": "file:///tmp/a+b",
+      "note": "A file: path decodes onto the native file name."
+    },
+    {
+      "id": "canonical.s3.dot-segments-agreed",
+      "address": "s3://bucket/a/b/../c/./d",
+      "canonical": "s3://bucket/a/c/d",
+      "note": "Standard unescaped . and .. segments resolve identically under RFC 3986 and ovstorage."
+    },
+    {
+      "id": "canonical.s3.percent-encoded-dot-segments-with-literal-slash",
+      "address": "s3://bucket/a/b/%2e%2e/c/%2e/d",
+      "canonical": "s3://bucket/a/c/d",
+      "note": "Percent-encoded dot segments (%2e, %2e%2e) with literal / separators decode under RFC 3986 section 6.2.2.2 and resolve as . and .. when no literal dot segment interacts with an encoded one."
+    },
+    {
+      "id": "canonical.file.relative-pipe-drive",
+      "address": "file:C|/x",
+      "canonical": "file:///C:/x"
+    },
+    {
+      "id": "canonical.file.single-slash-pipe-drive",
+      "address": "file:/C|/x",
+      "canonical": "file:///C:/x"
+    },
+    {
+      "id": "canonical.file.single-backslash-pipe-drive",
+      "address": "file:\\C|\\x",
+      "canonical": "file:///C:/x"
+    },
+    {
+      "id": "canonical.file.dot-removal-empty-authority",
+      "address": "file:/work/..///tmp/item",
+      "canonical": "file:///tmp/item",
+      "note": "Dot removal exposes an empty authority, not a named host; file: keeps the same local target."
+    },
+    {
+      "id": "canonical.file.rootless-dot-removal",
+      "address": "file:.//dir/../asset",
+      "canonical": "file:///asset",
+      "note": "Check the path as written before applying the file parser leading-slash convention."
+    },
+    {
+      "id": "canonical.s3.unreserved-host-escape",
+      "address": "s3://%62ucket/Key",
+      "canonical": "s3://bucket/Key",
+      "note": "RFC 3986 unreserved host escapes decode before host case folding."
+    },
+    {
+      "id": "canonical.s3.reserved-host-escape-case",
+      "address": "s3://%2fbucket/Key",
+      "canonical": "s3://%2Fbucket/Key",
+      "note": "Reserved host escapes stay opaque with uppercase hex digits."
+    },
+    {
+      "id": "canonical.https.unreserved-host-escape",
+      "address": "https://%65xample.com/x",
+      "canonical": "https://example.com/x",
+      "note": "A special-scheme host can decode unreserved escapes without changing its meaning."
+    },
+    {
+      "id": "canonical.https.userinfo-query-escapes",
+      "address": "https://%41lice:p%61ss%2f@Example.COM/item?revision=%41",
+      "canonical": "https://Alice:pass%2F@example.com/item?revision=A",
+      "note": "Userinfo and query decode unreserved escapes while preserving letter case and reserved escapes."
+    },
+    {
+      "id": "canonical.s3.query-reserved-delimiters",
+      "address": "s3://%41lice@bucket/key?x%7e=%7a%2f%2B+&v=%3d",
+      "canonical": "s3://Alice@bucket/key?x~=z%2F%2B+&v=%3D",
+      "note": "No form decoding: literal plus, reserved delimiters, reserved escapes and parameter order survive."
+    },
+    {
+      "id": "canonical.s3.query-escaped-percent",
+      "address": "s3://bucket/key?revision=%2541",
+      "canonical": "s3://bucket/key?revision=%2541",
+      "note": "An encoded percent remains data; canonicalizing again cannot peel another escape layer."
+    },
+    {
+      "id": "canonical.s3.trailing-newline",
+      "address": "s3://bucket/x\n",
+      "canonical": "s3://bucket/x",
+      "note": "Request parsing keeps the URL parser ASCII whitespace cleanup."
+    },
+    {
+      "id": "canonical.s3.leading-whitespace",
+      "address": " s3://bucket/x",
+      "canonical": "s3://bucket/x",
+      "note": "Request parsing trims surrounding ASCII whitespace before authority validation."
+    },
+    {
+      "id": "canonical.s3.embedded-tab",
+      "address": "s3://bu\tcket/x",
+      "canonical": "s3://bucket/x",
+      "note": "Request parsing strips ASCII TAB before checking the unfolded authority."
+    },
+    {
+      "id": "canonical.s3.empty-segment-before-dot-dot",
+      "address": "s3://b/a//../b",
+      "canonical": "s3://b/a/b",
+      "note": "The empty segment is a segment, so .. spends itself on it (RFC 3986 section 5.2.4, as a browser reads it), then runs of / collapse."
+    },
+    {
+      "id": "canonical.s3.encoded-slash-dot-dot",
+      "address": "s3://b/a%2F..%2Fb",
+      "canonical": "s3://b/b",
+      "note": "%2F decodes to a separator before dot-segment removal, so a%2F..%2Fb names b."
+    },
+    {
+      "id": "canonical.s3.absolute-encoded-dot-then-dot-dot",
+      "address": "s3://bucket/scenes/%2e/../asset",
+      "canonical": "s3://bucket/asset",
+      "note": "%2e decodes to a dot before dot-segment removal, as a browser reads it, so the .. pops scenes."
+    },
+    {
+      "id": "canonical.omniverse.empty-segment-before-dot-dot",
+      "address": "omniverse://server/a//../b",
+      "canonical": "omniverse://server/a/b",
+      "note": "Empty segment before .. on omniverse: scheme; the .. spends itself on the empty segment."
+    },
+    {
+      "id": "canonical.omniverse.encoded-slash-dot-dot",
+      "address": "omniverse://server/a%2F..%2Fb",
+      "canonical": "omniverse://server/b",
+      "note": "Percent-encoded slash adjacent to .. on omniverse: scheme; %2F decodes to a separator first."
+    },
+    {
+      "id": "canonical.omniverse.private-empty-segment-dot-dot",
+      "address": "omniverse://server/root/private//../public/x",
+      "canonical": "omniverse://server/root/private/public/x",
+      "note": "The .. spends itself on the empty segment, so the address stays under root/private; the backend is handed this canonical form."
+    },
+    {
+      "id": "canonical.omniverse.private-encoded-slash-dot-dot",
+      "address": "omniverse://server/root/private%2F..%2Fpublic/x",
+      "canonical": "omniverse://server/root/public/x",
+      "note": "%2F decodes to a separator first, so the .. pops private."
+    },
+    {
+      "id": "canonical.file.empty-segment-before-dot-dot",
+      "address": "file:///root/a//../b",
+      "canonical": "file:///root/a/b",
+      "note": "Empty segment before .. on file: scheme."
+    },
+    {
+      "id": "canonical.file.encoded-slash-dot-dot",
+      "address": "file:///root/a%2F..%2Fb",
+      "canonical": "file:///root/b",
+      "note": "Percent-encoded slash adjacent to .. on file: scheme."
+    },
+    {
+      "id": "canonical.https.empty-segment-before-dot-dot",
+      "address": "https://example.com/a//../b",
+      "canonical": "https://example.com/a/b",
+      "note": "Empty segment before .. on https: scheme, as a browser resolves it."
+    },
+    {
+      "id": "canonical.https.encoded-slash-dot-dot",
+      "address": "https://example.com/a%2F..%2Fb",
+      "canonical": "https://example.com/b",
+      "note": "Percent-encoded slash adjacent to .. on https: scheme; %2F decodes to a separator first."
+    },
+    {
+      "id": "canonical.http.empty-segment-before-dot-dot",
+      "address": "http://example.com/a//../b",
+      "canonical": "http://example.com/a/b",
+      "note": "Empty segment before .. on http: scheme, as a browser resolves it."
+    },
+    {
+      "id": "canonical.hf.empty-segment-before-dot-dot",
+      "address": "hf://datasets/org/repo/a//../b",
+      "canonical": "hf://datasets/org/repo/a/b",
+      "note": "Empty segment before .. on hf: scheme."
+    },
+    {
+      "id": "canonical.hf.encoded-slash-dot-dot",
+      "address": "hf://datasets/org/repo/a%2F..%2Fb",
+      "canonical": "hf://datasets/org/repo/b",
+      "note": "Percent-encoded slash adjacent to .. on hf: scheme."
+    },
+    {
+      "id": "canonical.gs.empty-segment-before-dot-dot",
+      "address": "gs://bucket/a//../b",
+      "canonical": "gs://bucket/a/b",
+      "note": "Empty segment before .. on gs: scheme."
+    },
+    {
+      "id": "canonical.azure.encoded-slash-dot-dot",
+      "address": "azure://acct/container/a%2F..%2Fb",
+      "canonical": "azure://acct/container/b",
+      "note": "Percent-encoded slash adjacent to .. on azure: scheme."
+    },
+    {
+      "id": "canonical.broker.empty-segment-before-dot-dot",
+      "address": "broker://host:9443/a//../b",
+      "canonical": "broker://host:9443/a/b",
+      "note": "Empty segment before .. on broker: scheme."
+    },
+    {
+      "id": "canonical.s3.encoded-double-slash-dot-dot",
+      "address": "s3://b/a%2F%2F..%2Fb",
+      "canonical": "s3://b/a/b",
+      "note": "a%2F%2F..%2Fb decodes to a//../b, whose .. spends itself on the empty segment."
+    },
+    {
+      "id": "canonical.s3.encoded-dots-and-encoded-slash",
+      "address": "s3://b/a/%2E%2E%2Fb",
+      "canonical": "s3://b/b",
+      "note": "a/%2E%2E%2Fb decodes to a/../b."
+    },
+    {
+      "id": "canonical.s3.single-dot-encoded-slash",
+      "address": "s3://b/a/.%2Fb",
+      "canonical": "s3://b/a/b",
+      "note": "a/.%2Fb decodes to a/./b."
+    },
+    {
+      "id": "canonical.s3.trailing-encoded-slash-dot",
+      "address": "s3://b/a%2F.",
+      "canonical": "s3://b/a/",
+      "note": "a%2F. decodes to a/., which RFC 3986 section 5.2.4 resolves to a/."
+    },
+    {
+      "id": "canonical.s3.dot-dot-over-encoded-slash-segment",
+      "address": "s3://b/a/b%2Fc/../d",
+      "canonical": "s3://b/a/b/d",
+      "note": "%2F decodes to a separator before dot-segment removal, so the .. pops c and not the whole b%2Fc segment. The path is read from the raw spelling, which a URL parser would already have resolved the other way."
+    },
+    {
+      "id": "canonical.https.parser-pops-reserved-escape-spelling",
+      "address": "https://h/+/..%2F%2B%2Fx/../f",
+      "canonical": "https://h/%2B/f",
+      "note": "The rule reads the path as written: %2F separates, the first .. pops +, and the second pops x, leaving the escaped %2B. A URL parser spends the literal .. on the whole ..%2F%2B%2Fx segment and keeps the literal +, which an https origin may serve as a different object."
+    },
+    {
+      "id": "canonical.s3.dot-dot-over-encoded-slash-stays-in-root",
+      "address": "s3://b/a%2Fb/../..%2Fx",
+      "canonical": "s3://b/x",
+      "note": "Read as written, /a/b/../../x reaches /x without climbing above the root. A URL parser spends the literal .. on the whole a%2Fb segment and leaves ..%2Fx, which would climb."
+    },
+    {
+      "id": "canonical.file.authorityless-dot-dot-over-encoded-slash",
+      "address": "file:/a%2Fb/../c",
+      "canonical": "file:///a/c",
+      "note": "Authority-less file: path read as written, as with an authority."
+    },
+    {
+      "id": "canonical.broker.authorityless-dot-dot-over-encoded-slash",
+      "address": "broker:/a%2Fb/../c",
+      "canonical": "broker:/a/c",
+      "note": "Authority-less broker: path read as written."
+    },
+    {
+      "id": "canonical.s3.encoded-slash-before-dot-dot",
+      "address": "s3://bucket/a%2F/../b",
+      "canonical": "s3://bucket/a/b",
+      "note": "%2F separates before dot-segment removal, so .. removes the empty segment after a. A URL parser removes the whole a%2F segment and reads s3://bucket/b."
+    },
+    {
+      "id": "canonical.https.encoded-slash-before-dot-dot",
+      "address": "https://h/a%2F/../b",
+      "canonical": "https://h/a/b",
+      "note": "%2F separates before dot-segment removal, so .. removes the empty segment after a. A browser removes the whole a%2F segment and reads https://h/b."
+    },
+    {
+      "id": "canonical.file.authorityless-encoded-slash-before-dot-dot",
+      "address": "file:/a%2F/../b",
+      "canonical": "file:///a/b",
+      "note": "%2F separates before dot-segment removal, so .. removes the empty segment after a. A URL parser removes the whole a%2F segment and reads file:///b."
+    },
+    {
+      "id": "canonical.broker.authorityless-encoded-slash-before-dot-dot",
+      "address": "broker:/a%2F/../b",
+      "canonical": "broker:/a/b",
+      "note": "%2F separates before dot-segment removal, so .. removes the empty segment after a. A URL parser removes the whole a%2F segment and reads broker:/b."
+    },
+    {
+      "id": "canonical.broker.authorityless-encoded-leading-slash",
+      "address": "broker:/%2Fassets",
+      "canonical": "broker:/assets",
+      "note": "%2F is a separator and runs of / collapse, so no authority appears; a URL parser keeps %2F opaque and reads no host either."
+    },
+    {
+      "id": "canonical.file.share-escaped-colon-parent",
+      "address": "file://srv/C%3A/../x",
+      "canonical": "file://srv/x",
+      "note": "Under a host, C%3A is a share directory named C:, not a drive root, so .. leaves it."
+    },
+    {
+      "id": "canonical.s3.stray-percent-before-escape-decodes-once",
+      "address": "s3://bucket/dir/%2%46..%2%46secret",
+      "canonical": "s3://bucket/dir/%252F..%252Fsecret",
+      "note": "The path decodes once: %2 is a literal %2 and %46 is F, so %2%46 is the three bytes %2F, never a separator. The segment is one key, %2F..%2Fsecret."
+    },
+    {
+      "id": "canonical.s3.stray-percent-before-unreserved-escape",
+      "address": "s3://bucket/dir/%4%31",
+      "canonical": "s3://bucket/dir/%2541",
+      "note": "Decoded once, %4%31 is the three bytes %41, never A."
+    }
+  ],
+  "refused": [
+    {
+      "id": "refused.https.reserved-host-escape",
+      "address": "https://a%2Bb.example/x",
+      "reason": "contradicts_rfc3986",
+      "note": "The special-scheme parser would decode a reserved host escape into a literal plus."
+    },
+    {
+      "id": "refused.file.windows-drive-root-dot-dot",
+      "address": "file:///C:/../asset",
+      "reason": "escapes_root",
+      "note": "On file: a leading Windows drive letter is the root, and the .. climbs above it."
+    },
+    {
+      "id": "refused.opendal.encoded-slash-dot-dot",
+      "address": "opendal://fs/a%2F..%2F..%2Fsecret.txt",
+      "reason": "escapes_root",
+      "note": "%2F decodes to a separator, giving a/../../secret.txt, whose second .. climbs above the root."
+    },
+    {
+      "id": "refused.s3.dot-dot-above-root",
+      "address": "s3://b/a/../../x",
+      "reason": "escapes_root",
+      "note": "The second .. climbs above the root. URL parsers discard it silently; ovstorage refuses it, whether spelled with / or %2F."
+    },
+    {
+      "id": "refused.https.dot-dot-above-root",
+      "address": "https://example.com/../x",
+      "reason": "escapes_root",
+      "note": "A .. at the root climbs above it."
+    },
+    {
+      "id": "refused.s3.encoded-empty-segment-dot-dot-above-root",
+      "address": "s3://b/a%2F%2F..%2F..%2F..%2Fx",
+      "reason": "escapes_root",
+      "note": "a//../../../x: the first .. spends itself on the empty segment, the second pops a, and the third climbs above the root."
+    },
+    {
+      "id": "refused.s3.authority-less",
+      "address": "s3:a/b",
+      "reason": "missing_authority",
+      "note": "Every ovstorage address requires an authority component."
+    },
+    {
+      "id": "refused.omniverse.authority-less",
+      "address": "omniverse:projects/scene.usd",
+      "reason": "missing_authority",
+      "note": "Authority-less omniverse: URL is refused."
+    },
+    {
+      "id": "refused.relative-without-scheme",
+      "address": "relative/path/only.usd",
+      "reason": "invalid_url",
+      "note": "A bare relative path with no scheme is not a valid address."
+    },
+    {
+      "id": "refused.file.unc-bare-drive",
+      "address": "file://srv/C:",
+      "reason": "contradicts_rfc3986"
+    },
+    {
+      "id": "refused.file.unc-escaped-drive",
+      "address": "file://srv/%43:",
+      "reason": "contradicts_rfc3986"
+    },
+    {
+      "id": "refused.file.unc-escaped-drive-path",
+      "address": "file://srv/%43:/asset",
+      "reason": "contradicts_rfc3986"
+    },
+    {
+      "id": "refused.file.unc-drive-path",
+      "address": "file://srv/C:/x",
+      "reason": "contradicts_rfc3986"
+    },
+    {
+      "id": "refused.file.unc-pipe-drive",
+      "address": "file://srv/C|/x",
+      "reason": "contradicts_rfc3986"
+    },
+    {
+      "id": "refused.file.unc-drive-encoded-slash",
+      "address": "file://srv/C:%2Fx",
+      "reason": "contradicts_rfc3986",
+      "note": "%2F is a separator, so the first segment under host srv is the drive letter C:, which URL parsers read as either the share or the local disk. C%3A%2Fx names a directory C: on the share."
+    },
+    {
+      "id": "refused.file.host-bare-drive",
+      "address": "file://C:",
+      "reason": "contradicts_rfc3986",
+      "note": "Under RFC 3986, C is the authority host with an empty port, whereas WHATWG file: parsing drops the host and rewrites C: as a local Windows drive."
+    },
+    {
+      "id": "refused.file.host-pipe-drive",
+      "address": "file://C|/x",
+      "reason": "contradicts_rfc3986",
+      "note": "Under RFC 3986, C| occupies the authority slot, whereas WHATWG file: parsing rewrites it as a local Windows drive and drops the authority."
+    },
+    {
+      "id": "refused.https.single-slash-promoted-host-traversal",
+      "address": "https:/one.example/../two.example/item",
+      "reason": "contradicts_rfc3986",
+      "note": "WHATWG promotes the first path segment to host one.example before resolving .., whereas RFC 3986 dot-segment removal on the authority-less path resolves .. across one.example to /two.example/item."
+    },
+    {
+      "id": "refused.https.single-slash-promoted-host-empty-segment",
+      "address": "https:/mirror.example//../asset",
+      "reason": "contradicts_rfc3986",
+      "note": "WHATWG promotes the first segment of an authority-less special-scheme path to host mirror.example, contradicting the authority-less RFC 3986 structure."
+    },
+    {
+      "id": "refused.file.authorityless-dot-removal-exposes-authority",
+      "address": "file:/work/..//fileserver/share/data",
+      "reason": "contradicts_rfc3986",
+      "note": "Authority-less path whose RFC 3986 dot-segment removal leaves a leading // that creates authority fileserver on recomposition while WHATWG file: parsing collapses it to a local path."
+    },
+    {
+      "id": "refused.file.authorityless-current-dot-exposes-authority",
+      "address": "file:/.//srv/x",
+      "reason": "contradicts_rfc3986",
+      "note": "Authority-less path whose RFC 3986 dot-segment removal leaves //srv/x, creating host srv after resolution while direct parsing keeps a local path."
+    },
+    {
+      "id": "refused.s3.host-manufactured-escape",
+      "address": "s3://%6%32ucket/key",
+      "reason": "contradicts_rfc3986",
+      "note": "A malformed host escape could manufacture %62 and route to bucket on a second canonicalization; refuse before decoding."
+    },
+    {
+      "id": "refused.s3.host-manufactured-escape-digit",
+      "address": "s3://%6%31/key",
+      "reason": "contradicts_rfc3986",
+      "note": "Malformed host escape could manufacture %61 and decode to a on a second pass."
+    },
+    {
+      "id": "refused.s3.userinfo-malformed-escape",
+      "address": "s3://%6%32@bucket/key",
+      "reason": "contradicts_rfc3986",
+      "note": "Userinfo percent escapes must contain two hex digits before unreserved decoding."
+    },
+    {
+      "id": "refused.s3.query-malformed-escape",
+      "address": "s3://bucket/key?revision=%6%32",
+      "reason": "contradicts_rfc3986",
+      "note": "Query percent escapes must contain two hex digits before unreserved decoding."
+    },
+    {
+      "id": "refused.file.unc-drive-encoded-slash-dot-dot",
+      "address": "file://srv/C:%2Fx/../y",
+      "reason": "contradicts_rfc3986",
+      "note": "Read as written this is C:/y under host srv, a drive letter under a host, refused like file://srv/C:%2Fx. A URL parser spends the .. on the whole C:%2Fx segment and sees only /y."
+    },
+    {
+      "id": "refused.file.escaped-drive-letter-above-root",
+      "address": "file:///%43:/../asset",
+      "reason": "escapes_root",
+      "note": "%43 is an unreserved C, so .. climbs above the drive C:."
+    }
+  ],
+  "file_paths": [
+    {
+      "id": "file_path.posix.simple",
+      "platform": "posix",
+      "path": "/var/data/scenes/stage.usd",
+      "url": "file:///var/data/scenes/stage.usd",
+      "note": "POSIX absolute path to and from canonical file: URL."
+    },
+    {
+      "id": "file_path.posix.spaces",
+      "platform": "posix",
+      "path": "/home/alice/my project/scene 01.usd",
+      "url": "file:///home/alice/my%20project/scene%2001.usd",
+      "note": "POSIX path with spaces percent-encodes space as %20."
+    },
+    {
+      "id": "file_path.posix.reserved-bytes",
+      "platform": "posix",
+      "path": "/home/alice/sets/a#b?c%d.usd",
+      "url": "file:///home/alice/sets/a%23b%3Fc%25d.usd",
+      "note": "POSIX path containing #, ?, and % percent-encodes them so they are not parsed as query, fragment, or escape."
+    },
+    {
+      "id": "file_path.windows.drive-simple",
+      "platform": "windows",
+      "path": "C:\\Projects\\scenes\\stage.usd",
+      "url": "file:///C:/Projects/scenes/stage.usd",
+      "note": "Windows drive path to and from canonical file: URL."
+    },
+    {
+      "id": "file_path.windows.drive-reserved-bytes",
+      "platform": "windows",
+      "path": "C:\\Users\\alice\\My Projects\\a#b?c%d.usd",
+      "url": "file:///C:/Users/alice/My%20Projects/a%23b%3Fc%25d.usd",
+      "note": "Windows drive path with spaces, #, ?, and %."
+    },
+    {
+      "id": "file_path.windows.unc-simple",
+      "platform": "windows",
+      "path": "\\\\fileserver\\share\\scenes\\stage.usd",
+      "url": "file://fileserver/share/scenes/stage.usd",
+      "note": "Windows UNC path maps server to file: URL host and share to first path segment."
+    },
+    {
+      "id": "file_path.windows.unc-spaces",
+      "platform": "windows",
+      "path": "\\\\fileserver\\share\\my folder\\stage 01.usd",
+      "url": "file://fileserver/share/my%20folder/stage%2001.usd",
+      "note": "Windows UNC path with spaces in folder and file name."
+    }
+  ]
+}

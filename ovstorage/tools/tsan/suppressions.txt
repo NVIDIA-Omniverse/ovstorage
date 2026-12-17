@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# ThreadSanitizer suppressions for the instrumented plugin cdylibs. Staged
+# beside them in target/tsan/plugins/; a host passes it with
+# TSAN_OPTIONS="suppressions=<dir>/tsan-suppressions.txt".
+#
+# Each entry is either a race SQLite takes on purpose (inside the amalgamation
+# bundled by libsqlite3-sys, the cache plugin's state store) or a
+# happens-before edge the ThreadSanitizer runtime itself fails to model, with
+# a reproduction beside it. Nothing in ovstorage code is suppressed: a report
+# whose frames are in ovstorage or its Rust dependencies is a finding.
+
+# Concurrent first calls to sqlite3_initialize() each copy the same default
+# mutex vtable into sqlite3GlobalConfig, publishing it with
+# sqlite3MemoryBarrier(), a standalone fence ThreadSanitizer does not model.
+# SQLite documents sqlite3_initialize() as safe to call concurrently.
+race:sqlite3MutexInit
+race:sqlite3_initialize
+
+# randomnessPid is SQLite's fork detector, read and reset unlocked by every
+# unixOpen() and written when the PRNG is seeded. SQLite's own comment on the
+# check: "multiple resets are harmless". The rest of unixOpen() touches only
+# the file being opened.
+race:unixOpen
+race:unixRandomness
+
+# A WAL reader picks its read mark optimistically: walTryBeginRead loads
+# aReadMark[] from the shared-memory index with no lock held, then takes that
+# mark's read lock and loads it again, and retries if it moved. Recovery
+# (walIndexRecover) rewrites the marks with plain stores while it holds the
+# exclusive recovery lock, so the unlocked first load races it by design;
+# only the re-check under the lock is trusted. Reproduced by the cache's
+# byte::tests::racing_first_opens_of_a_new_index_all_succeed, whose threads
+# open one new database at once, so one recovers the WAL index while the
+# others begin their first read.
+race:walIndexRecover
+
+# Tokio's I/O driver hands each registered source's ScheduledIo to the driver
+# thread through the epoll event token: the registering thread allocates it
+# (RegistrationSet::allocate) and then calls epoll_ctl(EPOLL_CTL_ADD), and the
+# driver reads it after epoll_wait returns that token. TSan models this edge
+# per epoll fd, but Tokio registers through mio's Registry::try_clone(), a
+# duplicate made with fcntl(F_DUPFD_CLOEXEC), which the runtime does not
+# intercept, so epoll_ctl on the duplicate and epoll_wait on the original sync
+# on different objects and the ScheduledIo's initialization is reported
+# against its first use (set_readiness, or the lock in wake). Reproduced
+# without ovstorage: a plain multi-thread Tokio runtime whose TcpStream is
+# dropped mid-request reports it; the same program with fcntl(F_DUPFD_CLOEXEC)
+# routed through the intercepted dup() does not, nor does a raw epoll
+# hand-off that duplicates with dup() rather than fcntl(). Suppressed on the
+# initializing side only, so a race on a ScheduledIo after it is published is
+# still reported. The pattern is a substring of the frame as the runtime
+# symbolizes it on nightly-2026-09-28, which demangles the inherent method as
+# `<tokio::runtime::io::registration_set::RegistrationSet>::allocate`; with
+# print_suppressions=1 the azure change_feed_watch tests report it matched.
+race:tokio::runtime::io::registration_set::RegistrationSet>::allocate

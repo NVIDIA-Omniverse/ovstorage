@@ -73,11 +73,20 @@
 //! `mprotect(PROT_NONE)`. That is a release whose use-after-free faults at
 //! the MMU rather than silently reading recycled heap: if the host runs the
 //! drop slot while the producer is still using its state, the producer's read
-//! raises `SIGSEGV`.
+//! raises `SIGSEGV` (Linux) or `SIGBUS` (macOS).
 //!
 //! The repros therefore run in re-executed child processes and the parent
-//! asserts on the child's exit status. A crash is the RED signal and names
-//! the defect; a clean exit plus the child's own post-conditions is GREEN.
+//! asserts on the child's exit status; a clean exit plus the child's own
+//! post-conditions is GREEN. A signal death is attributed by where the child
+//! faulted, not by its signal number: the child installs a `SIGSEGV`/`SIGBUS`
+//! handler that reports the faulting address, whether it lies in a fixture's
+//! released state page, and the fixture step that was running. Only a fault in
+//! that page is reported as the host releasing live state; any other death
+//! names its signal, address and step instead, and a death with no report
+//! (a child that faulted before installing the handler, or died of another
+//! signal) is left unattributed.
+//! `a_signal_death_is_attributed_by_where_the_child_faulted` checks all three
+//! verdicts.
 //!
 //! Limits of this evidence, stated plainly: `mprotect` is a page-granular
 //! stand-in for `free`, so this proves "the host released the state while the
@@ -98,14 +107,14 @@
 
 use std::ffi::c_void;
 use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use ovstorage::{
-    CancellationToken, ConnectionRequest, Error, ErrorCode, Layer, LayerConnectionRequest, Request,
-    SecretBundle, WatchDirectoryRequest,
+    AuthenticateRequest, CancellationToken, ConnectionId, ConnectionKey, ConnectionRequest, Error,
+    ErrorCode, InteractiveAuthCapability, Layer, LayerConnectionRequest, Request, SecretBundle,
 };
 use ovstorage_plugin::consume_v2::ForeignVtableLayer;
 use ovstorage_plugin::{ffi, marshal, race_cancel, thunks_v2};
@@ -158,8 +167,9 @@ static DROPPED_BEFORE_RESUME: AtomicBool = AtomicBool::new(false);
 static COMPLETION_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 static DROP_SLOT_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
-/// Set only by the spawn-failure leg: make the parked worker read its own state
-/// again *after* `on_complete` returns, and record what it saw.
+/// Set only by the spawn-failure leg, and only once it has verified that no
+/// thread can be spawned: make the parked worker read its own state again
+/// *after* `on_complete` returns, and record what it saw.
 static TOUCH_AFTER_COMPLETION: AtomicBool = AtomicBool::new(false);
 static DROPS_AFTER_COMPLETION: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OBSERVED_MAGIC_AFTER_COMPLETION: AtomicU64 = AtomicU64::new(0);
@@ -225,6 +235,7 @@ unsafe extern "C" fn parked_add_connection(
             // `drop` slot while this call was outstanding, this load faults.
             DROPPED_BEFORE_RESUME
                 .store(DROP_SLOT_CALLS.load(Ordering::SeqCst) > 0, Ordering::SeqCst);
+            STEP.store(STEP_READ_BEFORE_COMPLETION, Ordering::SeqCst);
             let magic = unsafe {
                 std::ptr::read_volatile(std::ptr::addr_of!(
                     (*(state.0 as *const ParkedPluginState)).magic
@@ -238,6 +249,7 @@ unsafe extern "C" fn parked_add_connection(
             )));
             *COMPLETION_THREAD.lock().expect("completion thread") =
                 Some(std::thread::current().id());
+            STEP.store(STEP_IN_COMPLETION, Ordering::SeqCst);
             on_complete(
                 ErrorCode::Cancelled as i32,
                 std::ptr::null_mut(),
@@ -245,15 +257,17 @@ unsafe extern "C" fn parked_add_connection(
                 user_data.0,
             );
 
-            // Post-completion touch, used only by the spawn-failure leg. It is
-            // gated because in the normal configuration the retirement thread
-            // is racing this read by design (see `CallPin`'s "what this does
-            // NOT establish"); the spawn-failure leg is the one configuration
-            // where no retirement can be in flight, so the read there is a
-            // clean probe for a release that happened on this very thread.
+            // Post-completion touch, used only by the spawn-failure leg and
+            // only once that leg has verified no thread can be spawned. In
+            // any other configuration the retirement thread races this read
+            // by design (see `CallPin`'s "what this does NOT establish"), and
+            // the ABI permits the release it would observe; with spawning
+            // blocked no retirement can be in flight, so the read is a clean
+            // probe for a release that happened on this very thread.
             if TOUCH_AFTER_COMPLETION.load(Ordering::SeqCst) {
                 DROPS_AFTER_COMPLETION
                     .store(DROP_SLOT_CALLS.load(Ordering::SeqCst), Ordering::SeqCst);
+                STEP.store(STEP_READ_AFTER_COMPLETION, Ordering::SeqCst);
                 let magic = unsafe {
                     std::ptr::read_volatile(std::ptr::addr_of!(
                         (*(state.0 as *const ParkedPluginState)).magic
@@ -302,7 +316,240 @@ fn alloc_state() -> *mut c_void {
     unsafe {
         (page as *mut ParkedPluginState).write(ParkedPluginState { magic: STATE_MAGIC });
     }
+    STATE_PAGE.store(page as usize, Ordering::SeqCst);
     page
+}
+
+// ---------------------------------------------------------------------
+// Fault attribution: a signal death names where the child faulted
+// ---------------------------------------------------------------------
+
+/// The fixture state page of this child process (each child runs one repro and
+/// allocates at most one), so the fault handler can tell a load from released
+/// state apart from any other fault.
+static STATE_PAGE: AtomicUsize = AtomicUsize::new(0);
+static STATE_PAGE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The fixture step most recently entered by any fixture thread; the fault
+/// report names it.
+static STEP: AtomicUsize = AtomicUsize::new(STEP_OUTSIDE);
+const STEP_OUTSIDE: usize = 0;
+const STEP_READ_BEFORE_COMPLETION: usize = 1;
+const STEP_IN_COMPLETION: usize = 2;
+const STEP_READ_AFTER_COMPLETION: usize = 3;
+const STEP_SYNC_READ_AFTER_COMPLETION: usize = 4;
+const STEP_PROBE: usize = 5;
+const STEP_NAMES: [&str; 6] = [
+    "outside the fixture's instrumented steps",
+    "parked producer reading its state before on_complete",
+    "parked producer inside on_complete",
+    "parked producer reading its state after on_complete returned",
+    "synchronous producer reading its state after its own on_complete",
+    "attribution probe reading a page",
+];
+
+/// Prefix of the line the child's fault handler writes to stderr.
+const FAULT_MARKER: &str = "OVSTORAGE_TEST_302_FAULT";
+
+/// The dispositions the fault handler replaced, restored before it returns so
+/// the re-executed faulting load ends the process the way it otherwise would
+/// (including std's stack-overflow report).
+static PREVIOUS_FAULT_ACTIONS: OnceLock<[(libc::c_int, libc::sigaction); 2]> = OnceLock::new();
+
+/// Fixed-capacity line built without allocating, for use inside a signal
+/// handler.
+struct SignalLine {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl SignalLine {
+    fn push(&mut self, text: &[u8]) {
+        let take = text.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + take].copy_from_slice(&text[..take]);
+        self.len += take;
+    }
+
+    fn push_decimal(&mut self, mut value: usize) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.push(&digits[at..]);
+    }
+
+    fn push_hex(&mut self, value: usize) {
+        let mut digits = [0u8; 16];
+        for (index, digit) in digits.iter_mut().enumerate() {
+            let nibble = (value >> (60 - 4 * index)) & 0xf;
+            *digit = b"0123456789abcdef"[nibble];
+        }
+        self.push(b"0x");
+        self.push(&digits);
+    }
+}
+
+/// `SIGSEGV`/`SIGBUS` handler: write one `FAULT_MARKER` line naming the signal,
+/// the faulting address, whether it is in the fixture's state page, and the
+/// current step; then restore the previous disposition and return, so the
+/// faulting load re-executes and the process dies of the same signal.
+///
+/// Uses only atomics, stack memory, `write(2)` and `sigaction(2)`, all of which
+/// are async-signal-safe.
+extern "C" fn report_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _context: *mut c_void) {
+    // SAFETY: an `SA_SIGINFO` handler receives a valid `siginfo_t`, and
+    // `si_addr` is defined for `SIGSEGV` and `SIGBUS`.
+    let address = unsafe { (*info).si_addr() } as usize;
+    let page = STATE_PAGE.load(Ordering::SeqCst);
+    let in_state_page =
+        page != 0 && address >= page && address < page + STATE_PAGE_LEN.load(Ordering::SeqCst);
+    let step = STEP.load(Ordering::SeqCst).min(STEP_NAMES.len() - 1);
+
+    let mut line = SignalLine {
+        bytes: [0; 512],
+        len: 0,
+    };
+    line.push(b"\n");
+    line.push(FAULT_MARKER.as_bytes());
+    line.push(b" signal=");
+    line.push_decimal(signal as usize);
+    line.push(b" address=");
+    line.push_hex(address);
+    line.push(b" state_page=");
+    line.push(if in_state_page { b"1" } else { b"0" });
+    line.push(b" step=");
+    line.push(STEP_NAMES[step].as_bytes());
+    line.push(b"\n");
+    // SAFETY: writes initialized bytes from this frame to stderr.
+    unsafe { libc::write(libc::STDERR_FILENO, line.bytes.as_ptr().cast(), line.len) };
+
+    let previous = PREVIOUS_FAULT_ACTIONS
+        .get()
+        .and_then(|actions| actions.iter().find(|(number, _)| *number == signal));
+    // SAFETY: restores a disposition `sigaction` returned for this signal, or
+    // the default one.
+    unsafe {
+        match previous {
+            Some((_, action)) => {
+                libc::sigaction(signal, action, std::ptr::null_mut());
+            }
+            None => {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+    }
+}
+
+/// Install [`report_fault`] for `SIGSEGV` and `SIGBUS` in this child process.
+fn install_fault_report() {
+    STATE_PAGE_LEN.store(page_size(), Ordering::SeqCst);
+    let install = |signal: libc::c_int| {
+        // SAFETY: a zeroed `sigaction` is a valid starting point; every field
+        // the call reads is set below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = report_fault as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        // SAFETY: `sa_mask` is a valid `sigset_t` owned by `action`.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        // SAFETY: as above; `previous` is written by the call.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointers to initialized `sigaction` values.
+        let rc = unsafe { libc::sigaction(signal, &action, &mut previous) };
+        assert_eq!(rc, 0, "install the fault report for signal {signal}");
+        (signal, previous)
+    };
+    let actions = [install(libc::SIGSEGV), install(libc::SIGBUS)];
+    PREVIOUS_FAULT_ACTIONS
+        .set(actions)
+        .expect("the fault report is installed once per child");
+}
+
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGKILL => "SIGKILL",
+        _ => "unnamed signal",
+    }
+}
+
+/// A finished repro child: its exit status and captured output.
+struct ChildRun {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Re-execute this test binary as a child running only `test_name`.
+fn run_child(test_name: &str, extra_env: &[(&str, &str)]) -> ChildRun {
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, test_name)
+        .envs(extra_env.iter().copied())
+        .output()
+        .expect("re-execute this test binary as the repro child");
+    ChildRun {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// Why the child failed, or `None` if it passed. A signal death is attributed
+/// to the host releasing live Layer state only when the child's fault report
+/// places the fault in the fixture's released state page.
+fn child_failure(run: &ChildRun) -> Option<String> {
+    let Some(signal) = run.status.signal() else {
+        return (!run.status.success()).then(|| {
+            format!(
+                "the repro child failed: {:?} (see its output above)",
+                run.status
+            )
+        });
+    };
+    let name = signal_name(signal);
+    let Some(report) = run
+        .stderr
+        .lines()
+        .find_map(|line| line.strip_prefix(FAULT_MARKER))
+    else {
+        return Some(format!(
+            "the repro child died on signal {signal} ({name}) without a fault report, so its \
+             cause could not be determined (see its output above)",
+        ));
+    };
+    let field = |key: &str| {
+        report
+            .split_once(&format!(" {key}="))
+            .map(|(_, rest)| rest.split(' ').next().unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let step = report
+        .split_once(" step=")
+        .map_or("unknown", |(_, step)| step);
+    let address = field("address");
+    if field("state_page") == "1" {
+        Some(format!(
+            "the repro child died on signal {signal} ({name}) loading the fixture's released \
+             state page at {address} during \"{step}\": the host released the foreign Layer's \
+             state while the plugin was still using it (#302)",
+        ))
+    } else {
+        Some(format!(
+            "the repro child died on signal {signal} ({name}) at {address} during \"{step}\", \
+             outside the fixture's state page: a fault other than the state release this file \
+             guards (see its output above)",
+        ))
+    }
 }
 
 fn connection_request() -> Request<LayerConnectionRequest> {
@@ -554,29 +801,111 @@ fn abandoning_a_call_tells_the_producer_to_stop() {
 /// Run `body` in this process when we are the child, otherwise re-execute this
 /// test binary as a child running only `test_name` and assert it exited
 /// cleanly. A fault in the child is the RED signal these repros are built to
-/// produce, so it is reported by name rather than as a bare exit code.
+/// produce, so it is reported by where it happened (see [`child_failure`])
+/// rather than as a bare exit code.
 fn in_child(test_name: &str, body: fn()) {
     if std::env::var_os(CHILD_ENV).is_some() {
+        install_fault_report();
         body();
         return;
     }
 
-    let exe = std::env::current_exe().expect("current test binary");
-    let status = Command::new(exe)
-        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD_ENV, test_name)
-        .status()
-        .expect("re-execute this test binary as the repro child");
-
-    if let Some(signal) = status.signal() {
-        panic!(
-            "the repro child died on signal {signal}: the host released the foreign Layer's \
-             state while the plugin was still using it (#302)",
-        );
+    let run = run_child(test_name, &[]);
+    print!("{}", run.stdout);
+    eprint!("{}", run.stderr);
+    if let Some(failure) = child_failure(&run) {
+        panic!("{failure}");
     }
+}
+
+/// Selects which fault the attribution probe child raises.
+const PROBE_ENV: &str = "OVSTORAGE_TEST_302_PROBE";
+
+/// Load from `page` and fault there; the page is `PROT_NONE`.
+fn fault_on(page: *mut c_void) -> ! {
+    STEP.store(STEP_PROBE, Ordering::SeqCst);
+    // SAFETY: deliberately faults; the page is mapped `PROT_NONE`.
+    let value = unsafe { std::ptr::read_volatile(page as *const u64) };
+    panic!("the load from a PROT_NONE page returned {value:#x} instead of faulting");
+}
+
+/// A signal death must be reported as a released-state fault exactly when the
+/// child faulted on the fixture's released state, name the fault it was when
+/// the report places it elsewhere, and stay unattributed when there is no
+/// report.
+///
+/// The child raises one of three faults: a load from a state page whose `drop`
+/// slot has run (what a host releasing live state looks like), a load from an
+/// unrelated `PROT_NONE` page (any other memory fault), and the same unrelated
+/// load before the fault report is installed (a child that dies before it can
+/// report). All die on the same signal, so only the fault report can tell them
+/// apart.
+#[test]
+fn a_signal_death_is_attributed_by_where_the_child_faulted() {
+    const NAME: &str = "a_signal_death_is_attributed_by_where_the_child_faulted";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let probe = std::env::var(PROBE_ENV);
+        if probe.as_deref() != Ok("unreported") {
+            install_fault_report();
+        }
+        match probe.as_deref() {
+            Ok("released-state") => {
+                let state = alloc_state();
+                // SAFETY: releases the fixture state page this child minted.
+                unsafe { parked_drop(state) };
+                fault_on(state);
+            }
+            Ok("unrelated" | "unreported") => {
+                // SAFETY: a fresh anonymous mapping of one inaccessible page.
+                let page = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        page_size(),
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(page, libc::MAP_FAILED, "mmap the unrelated page");
+                fault_on(page);
+            }
+            other => panic!("unknown {PROBE_ENV}: {other:?}"),
+        }
+    }
+
+    let released = run_child(NAME, &[(PROBE_ENV, "released-state")]);
+    let verdict = child_failure(&released).expect("the released-state probe must fail");
     assert!(
-        status.success(),
-        "the repro child failed: {status:?} (see its output above)",
+        verdict.contains("(#302)") && verdict.contains(STEP_NAMES[STEP_PROBE]),
+        "a fault on released state must be reported as #302 with its step: {verdict}\n\
+         child stderr:\n{}",
+        released.stderr,
+    );
+
+    let unrelated = run_child(NAME, &[(PROBE_ENV, "unrelated")]);
+    let verdict = child_failure(&unrelated).expect("the unrelated probe must fail");
+    assert!(
+        !verdict.contains("#302") && verdict.contains("outside the fixture's state page"),
+        "a fault elsewhere must not be reported as #302: {verdict}\nchild stderr:\n{}",
+        unrelated.stderr,
+    );
+    let unreported = run_child(NAME, &[(PROBE_ENV, "unreported")]);
+    let verdict = child_failure(&unreported).expect("the unreported probe must fail");
+    assert!(
+        !verdict.contains("#302") && verdict.contains("could not be determined"),
+        "a death without a fault report must stay unattributed: {verdict}\nchild stderr:\n{}",
+        unreported.stderr,
+    );
+    assert_eq!(
+        released.status.signal(),
+        unrelated.status.signal(),
+        "the probes die on the same signal, which is why the signal cannot attribute them",
+    );
+    assert_eq!(
+        unrelated.status.signal(),
+        unreported.status.signal(),
+        "the probes die on the same signal, which is why the signal cannot attribute them",
     );
 }
 
@@ -641,6 +970,7 @@ unsafe extern "C" fn sync_add_connection(
         SYNC_DROP_SLOT_CALLS.load(Ordering::SeqCst),
         Ordering::SeqCst,
     );
+    STEP.store(STEP_SYNC_READ_AFTER_COMPLETION, Ordering::SeqCst);
     let magic = unsafe {
         std::ptr::read_volatile(std::ptr::addr_of!(
             (*(state as *const ParkedPluginState)).magic
@@ -795,8 +1125,6 @@ fn spawn_failure_child() {
         })
         .expect("spawn the watchdog");
 
-    TOUCH_AFTER_COMPLETION.store(true, Ordering::SeqCst);
-
     let mut vtable = thunks_v2::layer_vtable_template_for_test();
     vtable.name = parked_name;
     vtable.add_connection = parked_add_connection;
@@ -847,9 +1175,23 @@ fn spawn_failure_child() {
         );
         signal(&RELEASED);
         wait(&COMPLETED);
+        // The producer records `DROPS_AFTER_COMPLETION` only when the
+        // post-completion touch is armed. That touch must be armed only after
+        // the probe above confirms spawning is blocked: armed any earlier, the
+        // retirement thread may release the state under it, a release the ABI
+        // permits, and the read faults.
+        assert_eq!(
+            DROPS_AFTER_COMPLETION.load(Ordering::SeqCst),
+            usize::MAX,
+            "the post-completion touch ran although spawning was never blocked",
+        );
         return;
     }
 
+    // Only now that no retirement thread can start is the post-completion
+    // touch a probe for an in-place release; with spawning possible, the
+    // retirement thread may legitimately release the state under it.
+    TOUCH_AFTER_COMPLETION.store(true, Ordering::SeqCst);
     signal(&RELEASED);
     wait(&COMPLETED);
 
@@ -902,10 +1244,10 @@ unsafe extern "C" fn stream_name(_state: *mut c_void, out: *mut ffi::Str) {
 
 unsafe extern "C" fn stream_next(
     _state: *mut c_void,
-    _out_item: *mut ffi::BackendChangeEvent,
+    _out_item: *mut ffi::AuthEvent,
     _out_error: *mut ffi::Error,
-) -> ffi::StreamStep {
-    ffi::StreamStep::Ended
+) -> u32 {
+    ffi::StreamStep::Ended.to_raw()
 }
 
 /// The producer's own teardown for the stream it handed back. This is arbitrary
@@ -917,11 +1259,13 @@ unsafe extern "C" fn stream_drop_fn(_state: *mut c_void) {
     STREAM_DROP_FN_CALLS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// `watch_directory` that parks, then answers with a producer-owned change
-/// stream — long after the host gave up waiting for it.
-unsafe extern "C" fn stream_watch_directory(
+/// `authenticate_connection` that parks, then answers with a producer-owned
+/// auth stream — long after the host gave up waiting for it. Authentication
+/// returns the stream through `on_complete`; push watches complete with unit
+/// and deliver events through a separate sink.
+unsafe extern "C" fn stream_authenticate_connection(
     _state: *mut c_void,
-    _request: *const ffi::WatchDirectoryRequest,
+    _request: *const ffi::AuthenticateRequest,
     _cancel: *const ffi::CancelTokenFFI,
     on_complete: ffi::OnComplete,
     user_data: *mut c_void,
@@ -934,7 +1278,7 @@ unsafe extern "C" fn stream_watch_directory(
             signal(&STREAM_ARRIVED);
             wait(&STREAM_RELEASED);
 
-            let stream = ffi::abi_alloc::abi_box(ffi::BackendChangeStream {
+            let stream = ffi::abi_alloc::abi_box(ffi::AuthEventStream {
                 state: std::ptr::dangling_mut(),
                 next_fn: stream_next,
                 drop_fn: stream_drop_fn,
@@ -949,10 +1293,14 @@ unsafe extern "C" fn stream_watch_directory(
 
 unsafe extern "C" fn stream_layer_drop(_state: *mut c_void) {}
 
-fn watch_request() -> Request<WatchDirectoryRequest> {
-    Request::new(WatchDirectoryRequest {
-        prefix: ovstorage::Url::parse("mem://watched/").expect("prefix"),
-        options: Default::default(),
+fn authenticate_request() -> Request<AuthenticateRequest> {
+    Request::new(AuthenticateRequest {
+        key: ConnectionKey {
+            target: "streaming-c-plugin".to_string(),
+            id: ConnectionId("connection".to_string()),
+        },
+        capability: InteractiveAuthCapability::None,
+        auto_open_browser: false,
     })
 }
 
@@ -961,7 +1309,7 @@ fn watch_request() -> Request<WatchDirectoryRequest> {
 ///
 /// On the abandoned-call path the receiver is already gone, so `tx.send` hands
 /// the value back. Dropping it there runs the producer's own `drop_fn` — for
-/// `watch_directory` that is the change stream it just minted — re-entrantly
+/// `authenticate_connection` that is the auth stream it just minted — re-entrantly
 /// under its own completion, which is precisely the hazard the Layer's own
 /// release is moved off that thread to avoid. The pure-C host sequences the
 /// same pair the same way: `ovc_stack_build_slot_reenters_plugin` counts an
@@ -970,7 +1318,7 @@ fn watch_request() -> Request<WatchDirectoryRequest> {
 fn an_unread_outcome_is_not_released_in_the_producers_completion_frame() {
     let mut vtable = thunks_v2::layer_vtable_template_for_test();
     vtable.name = stream_name;
-    vtable.watch_directory = stream_watch_directory;
+    vtable.authenticate_connection = stream_authenticate_connection;
     vtable.drop = stream_layer_drop;
     let vtable: &'static ffi::LayerVTableV1 = Box::leak(Box::new(vtable));
 
@@ -1002,13 +1350,13 @@ fn an_unread_outcome_is_not_released_in_the_producers_completion_frame() {
             });
             let outcome = race_cancel(
                 Some(&cancel),
-                layer.watch_directory(watch_request(), Some(cancel.clone())),
+                layer.authenticate_connection(authenticate_request(), Some(cancel.clone())),
             )
             .await;
             canceller.await.expect("the cancelling task");
-            // `ChangeStream` is not `Debug`, so unwrap the arm by hand.
+            // `AuthEventStream` is not `Debug`, so unwrap the arm by hand.
             match outcome {
-                Ok(_) => panic!("the raced watch must lose to the cancel"),
+                Ok(_) => panic!("the raced authentication must lose to the cancel"),
                 Err(error) => error,
             }
         }
@@ -1072,10 +1420,10 @@ unsafe extern "C" fn order_name(_state: *mut c_void, out: *mut ffi::Str) {
 
 unsafe extern "C" fn order_stream_next(
     _state: *mut c_void,
-    _out_item: *mut ffi::BackendChangeEvent,
+    _out_item: *mut ffi::AuthEvent,
     _out_error: *mut ffi::Error,
-) -> ffi::StreamStep {
-    ffi::StreamStep::Ended
+) -> u32 {
+    ffi::StreamStep::Ended.to_raw()
 }
 
 /// The producer's teardown for the stream. It parks at a gate so the test can
@@ -1094,9 +1442,9 @@ unsafe extern "C" fn order_layer_drop(_state: *mut c_void) {
     ORDER_LAYER_DROPS.fetch_add(1, Ordering::SeqCst);
 }
 
-unsafe extern "C" fn order_watch_directory(
+unsafe extern "C" fn order_authenticate_connection(
     _state: *mut c_void,
-    _request: *const ffi::WatchDirectoryRequest,
+    _request: *const ffi::AuthenticateRequest,
     _cancel: *const ffi::CancelTokenFFI,
     on_complete: ffi::OnComplete,
     user_data: *mut c_void,
@@ -1109,7 +1457,7 @@ unsafe extern "C" fn order_watch_directory(
             signal(&ORDER_ARRIVED);
             wait(&ORDER_RELEASED);
 
-            let stream = ffi::abi_alloc::abi_box(ffi::BackendChangeStream {
+            let stream = ffi::abi_alloc::abi_box(ffi::AuthEventStream {
                 state: std::ptr::dangling_mut(),
                 next_fn: order_stream_next,
                 drop_fn: order_stream_drop_fn,
@@ -1147,7 +1495,7 @@ fn run_ordering_leg(also_send_error: bool) {
 
     let mut vtable = thunks_v2::layer_vtable_template_for_test();
     vtable.name = order_name;
-    vtable.watch_directory = order_watch_directory;
+    vtable.authenticate_connection = order_authenticate_connection;
     vtable.drop = order_layer_drop;
     let vtable: &'static ffi::LayerVTableV1 = Box::leak(Box::new(vtable));
 
@@ -1179,11 +1527,14 @@ fn run_ordering_leg(also_send_error: bool) {
             });
             let outcome = race_cancel(
                 Some(&cancel),
-                layer.watch_directory(watch_request(), Some(cancel.clone())),
+                layer.authenticate_connection(authenticate_request(), Some(cancel.clone())),
             )
             .await;
             canceller.await.expect("the cancelling task");
-            assert!(outcome.is_err(), "the raced watch must lose to the cancel");
+            assert!(
+                outcome.is_err(),
+                "the raced authentication must lose to the cancel"
+            );
         }
     });
 
@@ -1248,7 +1599,7 @@ fn an_unread_outcome_is_torn_down_before_the_layer_state_it_came_from() {
 
 /// A producer may answer with both a `result` and an `error`; the ABI makes the
 /// host reclaim the result. That reclaim runs the result's `Drop` — for
-/// `watch_directory`, the change stream's producer-owned `drop_fn` — so it must
+/// `authenticate_connection`, the auth stream's producer-owned `drop_fn` — so it must
 /// take the same route out of the producer's frame as an unread outcome, and be
 /// ordered ahead of the Layer state the same way.
 ///

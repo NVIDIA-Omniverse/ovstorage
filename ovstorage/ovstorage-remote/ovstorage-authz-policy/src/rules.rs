@@ -3,13 +3,16 @@
 
 //! The TOML rule set and matching engine. A [`Policy`] is an ordered list of
 //! rules; [`Policy::evaluate`] picks the most specific matching rule (longest
-//! address prefix, then latest declaration) and yields its effect.
+//! address prefix, then latest declaration) and yields its effect. A folded
+//! root view resolves equal-depth, differently spelled prefixes in favor
+//! of deny while preserving overrides of byte-identical prefixes.
 //!
 //! Matching is on **`principal id` glob + operation + address prefix only** —
 //! attributes, epoch, and audit id are never read here (that is the built-in
 //! policy's deliberate shape). The policy engine is infallible at decision time
 //! (a miss denies); only parsing/validation can fail.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use ovstorage_plugin::{Error, ErrorCode, Result, Url, address};
@@ -129,6 +132,7 @@ pub enum TomlPolicyEffect {
 pub struct Policy {
     rules: Vec<Rule>,
     decision_ttl: Option<Duration>,
+    fold_deny_scheme: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,11 +145,11 @@ struct Rule {
     /// The prefix **exactly as the operator wrote it**, before `parse_prefix`
     /// canonicalized it.
     ///
-    /// Kept for one purpose: deciding whether two rules are the *same spelling*
-    /// rather than the same scope. `reject_co_matching_equal_scopes` exempts a
-    /// byte-identical duplicate because writing one prefix twice is how a later
-    /// rule deliberately supersedes an earlier one — and "wrote it twice" is a
-    /// fact about the config text, not about what the text resolves to.
+    /// Kept to distinguish the *same spelling* from the same scope, both during
+    /// load-time validation and in a folded request's tie handling. A
+    /// byte-identical duplicate lets a later rule deliberately supersede an
+    /// earlier one — and "wrote it twice" is a fact about the config text, not
+    /// about what the text resolves to.
     /// Canonicalization erases the difference between `s3://b/private/` and
     /// `s3://b/%70rivate/`, so keying that exemption on the parsed `Url` handed
     /// the exemption to pairs the operator never wrote as duplicates.
@@ -199,7 +203,7 @@ impl Policy {
                 ),
             ));
         }
-        let escape_gate: Vec<(String, String)> = config
+        let escape_gate: Vec<(String, String, bool)> = config
             .policy
             .iter()
             .enumerate()
@@ -210,6 +214,7 @@ impl Policy {
                         .clone()
                         .unwrap_or_else(|| format!("rule-{}", index + 1)),
                     policy.prefix.clone(),
+                    matches!(policy.effect, TomlPolicyEffect::Allow),
                 )
             })
             .collect();
@@ -308,7 +313,48 @@ impl Policy {
         Ok(Self {
             rules,
             decision_ttl: config.decision_ttl_max_seconds.map(Duration::from_secs),
+            fold_deny_scheme: None,
         })
+    }
+
+    /// Whether resolving a root's case rule can widen a deny for this scheme.
+    /// Addressless denies need no root discovery because path spelling cannot
+    /// affect whether they match.
+    pub fn has_denies_for_scheme(&self, scheme: &str) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.effect == Effect::Deny
+                && rule
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.scheme() == scheme)
+        })
+    }
+
+    /// Derive a request-local policy for a case-insensitive root's scheme.
+    ///
+    /// Only deny paths in the selected scheme gain ASCII matching. Allows keep
+    /// their existing semantics, and separators and Unicode bytes retain their
+    /// host semantics. The host selects this view after resolving the request's
+    /// root and keeps the same rules for metadata and event filtering.
+    /// Among equally specific matching prefixes with different spellings, a
+    /// deny wins. Byte-identical prefixes keep their later-rule overrides, and
+    /// a more specific grant still wins over a broader deny.
+    pub fn with_case_insensitive_denies_for_scheme(&self, scheme: &str) -> Self {
+        let mut policy = self.clone();
+        policy.fold_deny_scheme = Some(scheme.to_owned());
+        policy
+    }
+
+    /// Whether resolving a file root's case rule can widen a policy deny.
+    pub fn has_file_denies(&self) -> bool {
+        self.has_denies_for_scheme("file")
+    }
+
+    /// Derive a request-local policy for a case-insensitive file root.
+    /// See [`Self::with_case_insensitive_denies_for_scheme`] for the matching
+    /// and precedence rules; other schemes keep their existing semantics.
+    pub fn with_case_insensitive_file_denies(&self) -> Self {
+        self.with_case_insensitive_denies_for_scheme("file")
     }
 
     /// The `decision_ttl_max_seconds` config value, if set. Retained for config
@@ -320,7 +366,9 @@ impl Policy {
 
     /// Evaluate the policy for one `(principal_id, operation, address)`. Picks
     /// the most specific matching rule (longest prefix, then latest declared)
-    /// and returns its effect; a non-match denies.
+    /// and returns its effect; a non-match denies. In a folded root view,
+    /// differently spelled equal-rank prefixes resolve in favor of deny after
+    /// overrides of identically written prefixes are applied.
     pub fn evaluate(
         &self,
         principal_id: &str,
@@ -367,6 +415,82 @@ impl Policy {
         }
     }
 
+    /// Whether any address-bearing data operation is allowed at or below
+    /// `root` for this principal. Candidate prefixes use scheme, host, port and
+    /// component boundaries; a candidate counts only when it is the effective
+    /// decision there, so a shadowing deny cannot publish a route.
+    ///
+    /// An unscoped allow is evaluated at the root. A more-specific
+    /// address-scoped deny still overrides it, matching ordinary precedence.
+    pub fn allows_any_data_operation_at_or_below(&self, principal_id: &str, root: &Url) -> bool {
+        self.allows_any_data_operation_at_or_below_with_host_semantics(
+            principal_id,
+            root,
+            HOST_FOLDS_FILE_PATHS,
+        )
+    }
+
+    fn allows_any_data_operation_at_or_below_with_host_semantics(
+        &self,
+        principal_id: &str,
+        root: &Url,
+        fold: bool,
+    ) -> bool {
+        const DATA_OPERATIONS: &[Operation] = &[
+            Operation::Stat,
+            Operation::Read,
+            Operation::Write,
+            Operation::Delete,
+            Operation::List,
+            Operation::ListVersions,
+            Operation::WatchDirectory,
+            Operation::CreateDirectory,
+            Operation::DeleteDirectory,
+            Operation::UpdateMetadata,
+            Operation::CheckAccess,
+        ];
+
+        let root = address::canonicalize(root.clone());
+        let allow_root = allow_spelling(&root);
+        self.rules.iter().any(|rule| {
+            if rule.effect != Effect::Allow || !glob_match(&rule.principal, principal_id) {
+                return false;
+            }
+            let candidate = match rule.prefix.as_ref() {
+                Some(prefix)
+                    if same_address_scope(&root, prefix)
+                        && covers_with_host_semantics(
+                            &allow_root,
+                            &allow_spelling(prefix),
+                            fold,
+                            Effect::Allow,
+                        ) =>
+                {
+                    prefix
+                }
+                Some(prefix)
+                    if same_address_scope(prefix, &root)
+                        && covers_with_host_semantics(
+                            &allow_spelling(prefix),
+                            &allow_root,
+                            fold,
+                            Effect::Allow,
+                        ) =>
+                {
+                    &root
+                }
+                Some(_) => return false,
+                None => &root,
+            };
+            DATA_OPERATIONS.iter().any(|operation| {
+                rule.operations
+                    .as_ref()
+                    .is_none_or(|operations| operations.contains(operation))
+                    && self.is_allowed(principal_id, *operation, Some(candidate))
+            })
+        })
+    }
+
     /// Convenience predicate: `true` when [`Policy::evaluate`] allows.
     pub fn is_allowed(
         &self,
@@ -384,7 +508,7 @@ impl Policy {
     /// the one point every evaluation converges on. `evaluate` and `is_allowed`
     /// both route through it, and so therefore do the post-filters that call
     /// `is_allowed` directly — `filter_list_batch` over a listing page,
-    /// `is_root_visible` for route visibility, `apply_authz_access_decision`
+    /// `root_visibility_for` for route visibility, `apply_authz_access_decision`
     /// for a `check_access` verdict, and the per-event `watch_directory`
     /// filter. Each of those is a separate call site that would otherwise have
     /// to remember, and one that forgot would let a spelling the matcher reads
@@ -404,15 +528,46 @@ impl Policy {
     ) -> Option<&Rule> {
         let canonical = address.map(|url| address::canonicalize(url.clone()));
         let address = canonical.as_ref();
-        self.rules
+        let fold_denies = address
+            .is_some_and(|address| self.fold_deny_scheme.as_deref() == Some(address.scheme()));
+        let matching = self
+            .rules
             .iter()
-            .filter(|rule| rule.matches(principal_id, operation, address))
-            .max_by_key(|rule| (rule.prefix.is_some(), rule.prefix_segments(), rule.order))
+            .filter(|rule| rule.matches(principal_id, operation, address, fold_denies));
+        if !fold_denies {
+            return matching
+                .max_by_key(|rule| (rule.prefix.is_some(), rule.prefix_segments(), rule.order));
+        }
+
+        // Resolve deliberate overrides of the same written prefix first. A
+        // pairwise deny-wins comparison would depend on iteration order when
+        // a third rule overrides a deny using its exact prefix spelling.
+        let mut by_spelling = HashMap::new();
+        for rule in matching {
+            by_spelling.insert(rule.prefix_written.as_deref(), rule);
+        }
+        // A folded root can make differently written prefixes co-match even
+        // though they name distinct scopes on an exact root. Deny wins
+        // only that equal-specificity tie; deeper grants keep their precedence.
+        by_spelling.into_values().max_by_key(|rule| {
+            (
+                rule.prefix.is_some(),
+                rule.prefix_segments(),
+                rule.effect == Effect::Deny,
+                rule.order,
+            )
+        })
     }
 }
 
 impl Rule {
-    fn matches(&self, principal_id: &str, operation: Operation, address: Option<&Url>) -> bool {
+    fn matches(
+        &self,
+        principal_id: &str,
+        operation: Operation,
+        address: Option<&Url>,
+        fold_denies: bool,
+    ) -> bool {
         if !glob_match(&self.principal, principal_id) {
             return false;
         }
@@ -423,7 +578,21 @@ impl Rule {
         }
         match (&self.prefix, address) {
             (None, _) => true,
-            (Some(prefix), Some(address)) => scope_covers(prefix, address, self.effect),
+            (Some(prefix), Some(address)) => {
+                let covers = if self.effect == Effect::Allow {
+                    scope_covers(
+                        &allow_spelling(prefix),
+                        &allow_spelling(address),
+                        self.effect,
+                    )
+                } else {
+                    scope_covers(prefix, address, self.effect)
+                };
+                covers
+                    || (fold_denies
+                        && self.effect == Effect::Deny
+                        && ascii_deny_covers(prefix, address))
+            }
             (Some(_), None) => false,
         }
     }
@@ -439,6 +608,52 @@ impl Rule {
             scope_segments(prefix).map_or(0, |segments| segments.len())
         })
     }
+}
+
+/// `url` as an allow compares it. Matching decodes every escape, which is right
+/// for a deny: it covers every spelling, and can only over-deny. An allow must
+/// not cover a different object, so where a scheme's escapes are significant
+/// ([`address::keeps_reserved_escapes`]) each kept escape is escaped once more,
+/// and the decode turns `%2B` back into `%2B` rather than `+`. Elsewhere `url`
+/// is returned unchanged, because the canonical form has no such escapes.
+fn allow_spelling(url: &Url) -> std::borrow::Cow<'_, Url> {
+    let path = url.path();
+    if !address::keeps_reserved_escapes(url.scheme()) || !path.contains('%') {
+        return std::borrow::Cow::Borrowed(url);
+    }
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let escape = &path[i..i + 3];
+            let kept = address::decode_segment(escape)
+                .first()
+                .is_some_and(|&byte| address::keeps_escape(byte));
+            if kept {
+                out.push_str("%25");
+                out.push_str(&escape[1..]);
+            } else {
+                out.push_str(escape);
+            }
+            i += 3;
+        } else {
+            out.push(char::from(bytes[i]));
+            i += 1;
+        }
+    }
+    let mut spelled = url.clone();
+    spelled.set_path(&out);
+    std::borrow::Cow::Owned(spelled)
+}
+
+/// True when both addresses belong to the same scheme and authority.
+fn same_address_scope(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme() && left.host() == right.host() && left.port() == right.port()
 }
 
 /// True when the rule scope `prefix` covers `address`.
@@ -470,9 +685,28 @@ fn scope_covers(prefix: &Url, address: &Url, effect: Effect) -> bool {
     covers_with_host_semantics(prefix, address, HOST_FOLDS_FILE_PATHS, effect)
 }
 
-/// **Case folding widens a deny and never an allow, and that asymmetry is the
-/// only defensible choice here.** Neither ASCII nor Rust's Unicode folding is
-/// NTFS's `$UpCase` table, so either alone loses on one side:
+/// Root-driven ASCII matching changes only path-name comparison. Schemes,
+/// authorities, separators, and Unicode names keep their existing semantics.
+fn ascii_deny_covers(prefix: &Url, address: &Url) -> bool {
+    if prefix.scheme() != address.scheme()
+        || prefix.host() != address.host()
+        || prefix.port() != address.port()
+    {
+        return false;
+    }
+    let (Some(scope), Some(target)) = (scope_segments(prefix), scope_segments(address)) else {
+        return false;
+    };
+    scope.len() <= target.len()
+        && scope
+            .iter()
+            .zip(&target)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// **Path-name case folding widens a deny and never an allow, and that
+/// asymmetry is the only defensible choice here.** Neither ASCII nor Rust's
+/// Unicode folding is NTFS's `$UpCase` table, so either alone loses on one side:
 ///
 /// - Folding with full Unicode over-grants an **allow**: `str::to_lowercase`
 ///   maps U+212A KELVIN SIGN to `k`, so a rule for `…/k/` would grant a
@@ -486,9 +720,22 @@ fn scope_covers(prefix: &Url, address: &Url, effect: Effect) -> bool {
 /// *more*, never to make an allow match more. A deny therefore folds with full
 /// Unicode — over-denying is safe, and `str::to_lowercase` equating U+212A with
 /// `k` is a *feature* on the deny side, since NTFS's uppercase table equates
-/// them too. **An allow does not fold at all**, not even ASCII: any fold on
+/// them too. **An allow does not fold path names**, not even ASCII: any fold on
 /// that side grants a name the operator did not write, and the worst case of
 /// not folding is refusing a spelling they can write out.
+///
+/// The drive designator folds with ASCII for both effects on a folding host.
+/// NTFS per-directory case sensitivity cannot apply to a volume designator:
+/// `C:` and `c:` name one volume on every Windows host. Folding that component
+/// can never grant a name the operator did not write; path names retain the
+/// deny-folds/allow-does-not asymmetry above.
+///
+/// The auth Layer resolves the selected root before applying root-driven
+/// widening and uses [`Policy::with_case_insensitive_denies_for_scheme`] when
+/// its `RootInfo::case_insensitive` bit is set. That view adds ASCII matching
+/// to denies in the root's scheme on every host; it never folds allow paths.
+/// The host-level [`HOST_FOLDS_FILE_PATHS`] independently retains Windows
+/// separator, drive-designator, and Unicode-deny semantics.
 ///
 /// **The trailing-slash collapse below is deliberately NOT effect-aware, and
 /// the contrast with `widen` is a decision rather than an oversight.** It is
@@ -577,11 +824,10 @@ fn scope_segments(url: &Url) -> Option<Vec<Vec<u8>>> {
 /// **Windows is named because it is the shipped platform that folds.** The
 /// release targets are Linux x86_64, Linux aarch64 and Windows x86_64. A
 /// case-insensitive volume elsewhere — an APFS default on macOS, a mounted
-/// share — resolves two spellings to one file while the matcher keeps them
-/// apart, so a deny written on one spelling is not applied to the other. That
-/// is the *finer than the backend* direction, and it is unmodelled here rather
-/// than accidentally handled: adding a platform to this constant would also
-/// make `\` a separator there, which it is not.
+/// share — needs its file root to advertise `case_insensitive` for ASCII
+/// deny folding. Root-driven matching is separate from this constant because
+/// enabling it must not make `\` a separator on POSIX. Unicode folding on
+/// those volumes is outside the root's ASCII contract.
 const HOST_FOLDS_FILE_PATHS: bool = cfg!(windows);
 
 /// The segment derivation, with the host behaviour passed in.
@@ -672,7 +918,7 @@ fn segments_with_host_semantics_widened(
             absolute.push(b'/');
         }
         absolute.extend_from_slice(rest);
-        let mut folded = drive.to_vec();
+        let mut folded = drive.to_ascii_lowercase();
         folded.extend_from_slice(&address::normalize_decoded_path(&absolute));
         path = folded;
     }
@@ -690,21 +936,19 @@ fn segments_with_host_semantics_widened(
     let mut segments: Vec<Vec<u8>> = path
         .split(|byte| *byte == b'/')
         .map(|segment| {
-            // Case folding is DENY-ONLY. `fold_this` still normalizes
-            // separators for both effects above — that is structural — but
-            // lowering case widens whichever side it touches, and widening an
-            // allow is an over-grant.
+            // Path-name case folding is DENY-ONLY. `fold_this` normalizes
+            // separators and drive designators for both effects above, but
+            // lowering path-name case widens whichever side it touches, and
+            // widening an allow is an over-grant.
             //
             // Windows has supported per-directory case sensitivity since 1803
             // (`fsutil file setCaseSensitiveInfo`, and it is on by default for
             // directories created through WSL interop), so `public` and
             // `PUBLIC` can be two directories the OS keeps apart. Folding an
-            // allow made `allow …/root/public/` authorize `…/root/PUBLIC/x`,
-            // which the file backend then opens — an over-grant the previous
-            // case-sensitive matcher did not make. So an allow folds by no
-            // table at all: ASCII would have been enough to cause exactly that
-            // over-grant, which is why the fix was to drop the fold rather than
-            // to narrow which table it uses.
+            // allow would make `allow …/root/public/` authorize
+            // `…/root/PUBLIC/x`, which the file backend then opens. Even ASCII
+            // folding would cause that over-grant, so an allow folds path names
+            // by no table at all.
             //
             // An unfolded allow can only be over-narrow, which an operator can
             // see and widen.
@@ -729,8 +973,8 @@ fn segments_with_host_semantics_widened(
 /// Whether a decoded path segment is a Windows drive designator (`c:`).
 ///
 /// Only ever consulted on the folding path, where the host has already told us
-/// it resolves `file:` paths with Windows semantics. Case is irrelevant — the
-/// fold lowercases every segment anyway — and these are exactly the two forms
+/// it resolves `file:` paths with Windows semantics. Both effects lowercase
+/// the drive designator, and these are exactly the two forms
 /// `Url::to_file_path` accepts as a drive (`X:` directly, `X%3A` once
 /// `decode_segment` has run).
 ///
@@ -865,15 +1109,25 @@ fn parse_prefix(id: &str, prefix: &str) -> Result<Option<Url>> {
             ),
         ));
     }
-    let parsed = address::parse(prefix).map(Some).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "authz policy rule '{id}' has an invalid prefix: {}",
-                error.message()
-            ),
-        )
-    })?;
+    let parsed = {
+        let url = Url::parse(prefix).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!("authz policy rule '{id}' has an invalid prefix: invalid URL: {error}"),
+            )
+        })?;
+        if url.cannot_be_a_base() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "authz policy rule '{id}' has an invalid prefix: address must have an \
+                     authority; scheme '{}' was parsed as authority-less",
+                    url.scheme()
+                ),
+            ));
+        }
+        Some(url)
+    };
 
     // Authorization decides on scheme, authority and path. A prefix carrying a
     // query or a fragment asks for something the matcher cannot honour, and
@@ -1006,6 +1260,14 @@ fn parse_prefix(id: &str, prefix: &str) -> Result<Option<Url>> {
     // and it is refused here — so that clause is now a backstop rather than a
     // live check, kept because it states the invariant the two representations
     // must satisfy rather than the one byte that currently breaks it.
+    //
+    // **`url` 2.5.9 closed the port-state terminator itself.** Its port state
+    // ends on `\` only when the scheme has a default port (a special scheme),
+    // so on `s3`, `omniverse` and the other non-special schemes every spelling
+    // measured above now fails `Url::parse` with `InvalidPort` and is refused
+    // by the parse at the top of this function before reaching here. The
+    // check stays as a backstop, so the refusal does not depend on which
+    // parser release is pinned.
     if raw_authority(prefix).is_some_and(|authority| {
         // Only the HOST/PORT region, which is what the last raw `@` delimits —
         // the same boundary the parser uses (it keeps `last_at`). A `\` before
@@ -1164,7 +1426,7 @@ fn parse_prefix(id: &str, prefix: &str) -> Result<Option<Url>> {
         }
     }
 
-    Ok(parsed)
+    address::ConfigAddress::parse(prefix).map(|address| Some(address.into_url()))
 }
 
 /// Whether a **serialized** path contains a percent-escape, as opposed to a
@@ -1183,6 +1445,28 @@ fn contains_percent_escape(path: &str) -> bool {
                 .get(index + 1..index + 3)
                 .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
     })
+}
+
+/// The path as `url` 2.5.8 serialized it, which is what the pre-decoding
+/// matcher compared, rebuilt from the 2.5.9 serialization.
+///
+/// The one path byte the two releases escape differently is `^`: 2.5.9 adds it
+/// to the path percent-encode set, so a raw `^` comes out as `%5E` where 2.5.8
+/// left it raw. A `%5E` the parser inserted is undone here; one the operator
+/// typed is not, because it moved the scope under either release. The parser
+/// keeps a typed escape as written and inserts only upper-case hex, so a typed
+/// `%5e` is never touched — and when the written PATH contains a typed `%5E`,
+/// no `%5E` in the serialized path can be attributed to the parser, so nothing
+/// is undone and the gate flags the prefix. That errs only towards asking.
+///
+/// Only the path is read, as [`contains_percent_escape`] reads only the path:
+/// a `%5E` typed in userinfo is not part of the scope and must not stop a raw
+/// path caret from being recognised (`s3://user%5Ename@b/team^archive/`).
+fn legacy_serialized_path(written: &str, serialized_path: &str) -> String {
+    if raw_prefix_path(written).is_some_and(|path| path.contains("%5E")) {
+        return serialized_path.to_string();
+    }
+    serialized_path.replace("%5E", "^")
 }
 
 /// Refuse a policy prefix whose key MOVED, until the operator acknowledges it.
@@ -1227,6 +1511,13 @@ fn contains_percent_escape(path: &str) -> bool {
 /// The set with no escape-free serialization is also much larger than the
 /// written-spelling intuition suggests: a space, `{`, `}`, `<`, `>`, `"`, a
 /// backtick, `#`, `?`, `%`, every control byte and every non-ASCII character.
+///
+/// **`^` is not in that set, although `url` 2.5.9 escapes it.** The old scope
+/// is the serialization the OLD matcher compared, which came from `url` 2.5.8,
+/// and 2.5.8 left a raw `^` raw: `s3://b/team^archive/` scoped
+/// `team^archive` then and scopes it now. So the comparison is made against
+/// that historical serialization ([`legacy_serialized_path`]); a `%5E` the
+/// operator typed still moved and is still flagged.
 /// `s3://b/pub x` is a member, which is why it is this gate's headline example
 /// rather than the safe rewrite an earlier version recommended.
 ///
@@ -1234,23 +1525,28 @@ fn contains_percent_escape(path: &str) -> bool {
 /// names each affected rule with the scope it now resolves to so the re-read is
 /// a comparison rather than a leap.
 fn reject_unacknowledged_escaped_prefixes(
-    rules: &[(String, String)],
+    rules: &[(String, String, bool)],
     acknowledged: bool,
 ) -> Result<()> {
     if acknowledged {
         return Ok(());
     }
     let mut affected: Vec<String> = Vec::new();
-    for (id, prefix) in rules {
+    for (id, prefix, allow) in rules {
         let Ok(plain) = Url::parse(prefix) else {
             continue;
         };
-        if !contains_percent_escape(plain.path()) {
+        if !contains_percent_escape(&legacy_serialized_path(prefix, plain.path())) {
             continue;
         }
         let resolved = address::parse(prefix).map_or_else(
             |_| "<unparseable>".to_string(),
             |url| {
+                // An http(s) allow compares the escapes the origin sees as
+                // written, so its scope is the canonical path itself.
+                if *allow && address::keeps_reserved_escapes(url.scheme()) {
+                    return url.path().trim_matches('/').to_string();
+                }
                 scope_segments(&url).map_or_else(
                     || "<unscoped>".to_string(),
                     |segments| {
@@ -1451,7 +1747,9 @@ fn resolving_prefix_segment(prefix: &str) -> Option<&'static str> {
 /// spelling: `file:///root/PRIVATE/secret` misses the unfolded allow, so the
 /// deny wins there. One policy, one node, two answers. Comparing widened
 /// segments whenever either rule is a deny refuses the pair at load, on exactly
-/// the hosts where it is one scope at match time.
+/// the hosts where it is one scope at match time. Root-driven ASCII deny folding
+/// is selected per request instead: an exact POSIX root keeps these scopes
+/// distinct, while a folded view breaks their equal-rank tie in favor of deny.
 ///
 /// **The host behaviour is a parameter for the same reason it is one in
 /// [`segments_with_host_semantics_widened`]** — this repo's Windows CI leg runs
@@ -1511,9 +1809,20 @@ fn reject_co_matching_equal_scopes(rules: &[Rule], fold: bool) -> Result<()> {
             // not, so the two sides are compared under different rules at match
             // time and the collision is only visible under the wider one.
             let widen = matches!(rule.effect, Effect::Deny) || matches!(other.effect, Effect::Deny);
+            // Two allows are compared the way the matcher compares an allow,
+            // so an http(s) allow on `a+b` and one on `a%2Bb` are two scopes.
+            // Any pair with a deny is compared fully decoded, as the deny is.
+            let (compared, other_compared) = if widen {
+                (
+                    std::borrow::Cow::Borrowed(prefix),
+                    std::borrow::Cow::Borrowed(other_prefix),
+                )
+            } else {
+                (allow_spelling(prefix), allow_spelling(other_prefix))
+            };
             let (Some(scope), Some(other_scope)) = (
-                segments_with_host_semantics_widened(prefix, fold, widen),
-                segments_with_host_semantics_widened(other_prefix, fold, widen),
+                segments_with_host_semantics_widened(&compared, fold, widen),
+                segments_with_host_semantics_widened(&other_compared, fold, widen),
             ) else {
                 continue;
             };
@@ -1893,6 +2202,45 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
     }
 
+    /// The `ConfigAddress` boundary at the tail of `parse_prefix` only sees a
+    /// non-empty, non-wildcard prefix: `*` returns the unscoped `None` before
+    /// any address parsing, and an empty prefix is refused as before. Adding the
+    /// shared boundary must not turn either into a `ConfigAddress` parse error.
+    #[test]
+    fn empty_prefix_is_refused_and_wildcard_stays_unscoped() {
+        let error = policy(
+            r#"
+            [[policy]]
+            effect = "allow"
+            principal = "*"
+            operations = ["read"]
+            prefix = ""
+            "#,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error.message().contains("must not be empty"),
+            "empty prefix keeps its own diagnostic, got: {}",
+            error.message()
+        );
+
+        let wildcard = policy(
+            r#"
+            [[policy]]
+            id = "unscoped"
+            effect = "allow"
+            principal = "ops"
+            operations = ["read"]
+            prefix = "*"
+            "#,
+        )
+        .unwrap();
+        let decision = wildcard.evaluate("ops", Operation::Read, None);
+        assert!(decision.is_allow());
+        assert_eq!(decision.explanation.as_deref(), Some("unscoped"));
+    }
+
     #[test]
     fn invalid_effect_fails_deserialization() {
         let error = toml::from_str::<TomlPolicyConfig>(
@@ -1979,6 +2327,517 @@ mod tests {
         assert!(glob_match("a**b", "axb"));
         assert!(glob_match("alice", "alice"));
         assert!(!glob_match("alice", "alicebob"));
+    }
+}
+
+#[cfg(test)]
+mod root_case_tests {
+    use super::tests::{policy, url};
+    use super::*;
+
+    fn pair_rules(first: (&str, &str), second: (&str, &str)) -> String {
+        let mut config = "prefix_escapes_are_decoded = true\n".to_owned();
+        for (index, (effect, prefix)) in [first, second].into_iter().enumerate() {
+            config.push_str(&format!(
+                r#"
+                [[policy]]
+                id = "rule-{index}"
+                effect = "{effect}"
+                principal = "*"
+                operations = ["*"]
+                prefix = "{prefix}"
+                "#
+            ));
+        }
+        config
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_variant_file_scopes_load_exact_and_deny_ties_only_when_folded() {
+        let deny = ("deny", "file:///mnt/Private/");
+        let allow = ("allow", "file:///mnt/private/");
+        for (first, second) in [(deny, allow), (allow, deny)] {
+            let exact = policy(&pair_rules(first, second)).unwrap();
+            let folded = exact.with_case_insensitive_file_denies();
+            for spelling in ["Private", "private", "PRIVATE"] {
+                let address = url(&format!("file:///mnt/{spelling}/secret"));
+                assert_eq!(
+                    exact.is_allowed("alice", Operation::Read, Some(&address)),
+                    spelling == "private"
+                );
+                let decision = folded.evaluate("alice", Operation::Read, Some(&address));
+                assert!(!decision.is_allow());
+                assert_eq!(
+                    decision.explanation.as_deref(),
+                    Some(if first.0 == "deny" {
+                        "rule-0"
+                    } else {
+                        "rule-1"
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn case_insensitive_file_denies_preserve_identical_prefix_overrides() {
+        for (first, second) in [("deny", "allow"), ("allow", "deny")] {
+            let prefix = "file:///mnt/Private/";
+            let folded = policy(&pair_rules((first, prefix), (second, prefix)))
+                .unwrap()
+                .with_case_insensitive_file_denies();
+            let decision = folded.evaluate(
+                "alice",
+                Operation::Read,
+                Some(&url("file:///mnt/Private/secret")),
+            );
+            assert_eq!(decision.is_allow(), second == "allow");
+            assert_eq!(decision.explanation.as_deref(), Some("rule-1"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_insensitive_file_denies_resolve_identical_overrides_before_case_ties() {
+        let deny = r#"
+            [[policy]]
+            id = "deny"
+            effect = "deny"
+            principal = "*"
+            operations = ["*"]
+            prefix = "file:///mnt/private/"
+        "#;
+        let same_allow = deny
+            .replace("id = \"deny\"", "id = \"same-allow\"")
+            .replace("effect = \"deny\"", "effect = \"allow\"");
+        let recased_deny = deny
+            .replace("id = \"deny\"", "id = \"recased-deny\"")
+            .replace("/private/", "/Private/");
+        let recased_allow = recased_deny
+            .replace("id = \"recased-deny\"", "id = \"recased-allow\"")
+            .replace("effect = \"deny\"", "effect = \"allow\"");
+        let address = url("file:///mnt/private/secret");
+        for rules in [
+            format!("{deny}{recased_allow}{same_allow}"),
+            format!("{deny}{same_allow}{recased_allow}"),
+        ] {
+            assert!(
+                policy(&rules)
+                    .unwrap()
+                    .with_case_insensitive_file_denies()
+                    .is_allowed("alice", Operation::Read, Some(&address))
+            );
+        }
+        for rules in [
+            format!("{deny}{recased_deny}{same_allow}"),
+            format!("{deny}{same_allow}{recased_deny}"),
+        ] {
+            let decision = policy(&rules)
+                .unwrap()
+                .with_case_insensitive_file_denies()
+                .evaluate("alice", Operation::Read, Some(&address));
+            assert!(!decision.is_allow());
+            assert_eq!(decision.explanation.as_deref(), Some("recased-deny"));
+        }
+    }
+
+    #[test]
+    fn case_insensitive_file_denies_preserve_more_specific_grants() {
+        let folded = policy(&pair_rules(
+            ("deny", "file:///mnt/Private/"),
+            ("allow", "file:///mnt/private/public/"),
+        ))
+        .unwrap()
+        .with_case_insensitive_file_denies();
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/private/public/x"))
+        ));
+        assert!(!folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/private/secret"))
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_file_denies_preserve_addressless_precedence() {
+        let address = url("file:///mnt/private/secret");
+        for (first, second) in [("deny", "allow"), ("allow", "deny")] {
+            let folded = policy(&pair_rules((first, "*"), (second, "*")))
+                .unwrap()
+                .with_case_insensitive_file_denies();
+            assert_eq!(
+                folded.is_allowed("alice", Operation::Read, Some(&address)),
+                second == "allow"
+            );
+        }
+        for effect in ["allow", "deny"] {
+            let other = if effect == "allow" { "deny" } else { "allow" };
+            for (first, second) in [
+                ((effect, "file:///"), (other, "*")),
+                ((other, "*"), (effect, "file:///")),
+            ] {
+                assert_eq!(
+                    policy(&pair_rules(first, second))
+                        .unwrap()
+                        .with_case_insensitive_file_denies()
+                        .is_allowed("alice", Operation::Read, Some(&address)),
+                    effect == "allow"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn case_insensitive_file_denies_keep_disjoint_rules_and_exact_allows() {
+        let config = pair_rules(
+            ("deny", "file:///mnt/Private/"),
+            ("allow", "file:///mnt/private/"),
+        );
+        let separate_principals = config
+            .replacen("principal = \"*\"", "principal = \"alice\"", 1)
+            .replacen("principal = \"*\"", "principal = \"bob\"", 1);
+        policy(&separate_principals).unwrap();
+        let separate_operations = config
+            .replacen("operations = [\"*\"]", "operations = [\"read\"]", 1)
+            .replacen("operations = [\"*\"]", "operations = [\"write\"]", 1);
+        policy(&separate_operations).unwrap();
+        policy(&pair_rules(
+            ("allow", "file:///mnt/Private/"),
+            ("allow", "file:///mnt/private/"),
+        ))
+        .unwrap();
+        policy(&pair_rules(
+            ("deny", "test:///mnt/Private/"),
+            ("allow", "test:///mnt/private/"),
+        ))
+        .unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_insensitive_file_deny_validation_preserves_unicode_names() {
+        policy(&pair_rules(
+            ("deny", "file:///mnt/%C3%89/"),
+            ("allow", "file:///mnt/%C3%A9/"),
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn an_http_allow_does_not_cover_the_other_spelling_of_a_reserved_character() {
+        // On http(s) `a+b` and `a%2Bb` are two objects.
+        let policy = policy(
+            r#"
+            [[policy]]
+            id = "plus"
+            effect = "allow"
+            principal = "*"
+            operations = ["*"]
+            prefix = "https://h/a+b/"
+            "#,
+        )
+        .unwrap();
+        assert!(policy.is_allowed("p", Operation::Read, Some(&url("https://h/a+b/x"))));
+        assert!(
+            !policy.is_allowed("p", Operation::Read, Some(&url("https://h/a%2Bb/x"))),
+            "the allow names `a+b`, not the distinct object `a%2Bb`"
+        );
+        assert!(policy.allows_any_data_operation_at_or_below("p", &url("https://h/a+b/")));
+        assert!(
+            !policy.allows_any_data_operation_at_or_below("p", &url("https://h/a%2Bb/")),
+            "a grant on `a+b` does not make the root `a%2Bb` visible"
+        );
+    }
+
+    #[test]
+    fn an_http_allow_written_escaped_grants_the_escaped_object() {
+        let policy = policy(
+            r#"
+            prefix_escapes_are_decoded = true
+            [[policy]]
+            id = "escaped"
+            effect = "allow"
+            principal = "*"
+            operations = ["*"]
+            prefix = "https://h/a%2Bb/"
+            "#,
+        )
+        .unwrap();
+        assert!(policy.is_allowed("p", Operation::Read, Some(&url("https://h/a%2Bb/x"))));
+        assert!(policy.allows_any_data_operation_at_or_below("p", &url("https://h/a%2Bb/")));
+        assert!(
+            !policy.is_allowed("p", Operation::Read, Some(&url("https://h/a+b/x"))),
+            "the allow names `a%2Bb`, not the distinct object `a+b`"
+        );
+    }
+
+    #[test]
+    fn two_http_allows_on_the_two_spellings_are_two_scopes() {
+        let policy = policy(
+            r#"
+            prefix_escapes_are_decoded = true
+            [[policy]]
+            id = "literal"
+            effect = "allow"
+            principal = "*"
+            operations = ["read"]
+            prefix = "https://h/a+b/"
+            [[policy]]
+            id = "escaped"
+            effect = "allow"
+            principal = "*"
+            operations = ["read"]
+            prefix = "https://h/a%2Bb/"
+            "#,
+        )
+        .expect("two allows on distinct origin objects load");
+        assert!(policy.is_allowed("p", Operation::Read, Some(&url("https://h/a+b/x"))));
+        assert!(policy.is_allowed("p", Operation::Read, Some(&url("https://h/a%2Bb/x"))));
+    }
+
+    /// Only the https iteration has two canonical spellings. The s3 one pins
+    /// that canonicalization joins them before the deny is matched.
+    #[test]
+    fn a_deny_covers_every_spelling_on_every_scheme() {
+        for scheme in ["https://h", "s3://b"] {
+            let policy = policy(&format!(
+                r#"
+                [[policy]]
+                id = "all"
+                effect = "allow"
+                principal = "*"
+                operations = ["*"]
+                prefix = "{scheme}/"
+                [[policy]]
+                id = "private"
+                effect = "deny"
+                principal = "*"
+                operations = ["*"]
+                prefix = "{scheme}/a+b/"
+                "#
+            ))
+            .unwrap();
+            for path in ["/a+b/x", "/a%2Bb/x"] {
+                let address = url(&format!("{scheme}{path}"));
+                assert!(
+                    !policy.is_allowed("p", Operation::Read, Some(&address)),
+                    "{address}"
+                );
+            }
+            assert!(policy.is_allowed(
+                "p",
+                Operation::Read,
+                Some(&url(&format!("{scheme}/other")))
+            ));
+        }
+    }
+
+    fn deny_private(scheme: &str) -> Policy {
+        policy(&format!(
+            r#"
+            prefix_escapes_are_decoded = true
+            [[policy]]
+            id = "broad-allow"
+            effect = "allow"
+            principal = "*"
+            operations = ["*"]
+            prefix = "{scheme}:///mnt/"
+            [[policy]]
+            id = "private-deny"
+            effect = "deny"
+            principal = "*"
+            operations = ["*"]
+            prefix = "{scheme}:///mnt/Private/"
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn case_insensitive_file_root_denies_recased_requests() {
+        let base = deny_private("file");
+        assert!(base.has_file_denies());
+        let folded = base.with_case_insensitive_file_denies();
+        for path in ["Private/secret", "private/secret", "PRIVATE/secret"] {
+            let decision = folded.evaluate(
+                "alice",
+                Operation::Read,
+                Some(&url(&format!("file:///mnt/{path}"))),
+            );
+            assert!(!decision.is_allow());
+            assert_eq!(decision.explanation.as_deref(), Some("private-deny"));
+        }
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/PrivateExtra/x"))
+        ));
+        #[cfg(not(windows))]
+        assert!(base.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/private/secret"))
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_file_root_never_folds_allows_or_other_schemes() {
+        let allow = policy(
+            r#"
+            [[policy]]
+            effect = "allow"
+            principal = "*"
+            operations = ["*"]
+            prefix = "file:///mnt/Private/"
+            "#,
+        )
+        .unwrap();
+        assert!(!allow.has_file_denies());
+        let folded = allow.with_case_insensitive_file_denies();
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/Private/x"))
+        ));
+        assert!(!folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/private/x"))
+        ));
+
+        let other = deny_private("test");
+        assert!(!other.has_file_denies());
+        assert!(other.with_case_insensitive_file_denies().is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("test:///mnt/private/secret"))
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_smb_denies_apply_only_to_the_selected_scheme() {
+        let rules = pair_rules(
+            ("allow", "smb://server/share/"),
+            ("deny", "smb://server/share/Private/"),
+        );
+        let other = rules.replace("smb:", "test:");
+        let base = policy(&format!(
+            "{rules}{}",
+            other.trim_start_matches("prefix_escapes_are_decoded = true\n")
+        ))
+        .unwrap();
+        assert!(base.has_denies_for_scheme("smb"));
+        assert!(base.has_denies_for_scheme("test"));
+        assert!(!base.has_denies_for_scheme("file"));
+        let folded = base.with_case_insensitive_denies_for_scheme("smb");
+        let address = url("smb://server/share/private/payroll");
+        assert!(base.is_allowed("alice", Operation::Read, Some(&address)));
+        assert!(!folded.is_allowed("alice", Operation::Read, Some(&address)));
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("test://server/share/private/payroll"))
+        ));
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("smb://server/share/PrivateExtra/payroll"))
+        ));
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("smb://server/share/Prıvate/payroll"))
+        ));
+        assert!(!ascii_deny_covers(
+            &url("smb://server/share/Private/"),
+            &url("smb://another/share/private/payroll")
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_smb_denies_keep_allow_paths_exact() {
+        let base = policy(&pair_rules(
+            ("allow", "smb://server/share/Private/"),
+            ("deny", "smb://server/share/Other/"),
+        ))
+        .unwrap();
+        let folded = base.with_case_insensitive_denies_for_scheme("smb");
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("smb://server/share/Private/payroll"))
+        ));
+        assert!(!folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("smb://server/share/private/payroll"))
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_smb_denies_preserve_override_and_specificity_rules() {
+        let deny = ("deny", "smb://server/share/Private/");
+        let allow = ("allow", "smb://server/share/private/");
+        for (first, second) in [(deny, allow), (allow, deny)] {
+            let base = policy(&pair_rules(first, second)).unwrap();
+            let address = url("smb://server/share/private/payroll");
+            assert!(base.is_allowed("alice", Operation::Read, Some(&address)));
+            assert!(
+                !base
+                    .with_case_insensitive_denies_for_scheme("smb")
+                    .is_allowed("alice", Operation::Read, Some(&address))
+            );
+        }
+        for (first, second) in [("deny", "allow"), ("allow", "deny")] {
+            let prefix = "smb://server/share/Private/";
+            let folded = policy(&pair_rules((first, prefix), (second, prefix)))
+                .unwrap()
+                .with_case_insensitive_denies_for_scheme("smb");
+            assert_eq!(
+                folded.is_allowed(
+                    "alice",
+                    Operation::Read,
+                    Some(&url("smb://server/share/Private/payroll"))
+                ),
+                second == "allow"
+            );
+        }
+        let folded = policy(&pair_rules(
+            deny,
+            ("allow", "smb://server/share/private/public/"),
+        ))
+        .unwrap()
+        .with_case_insensitive_denies_for_scheme("smb");
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("smb://server/share/private/public/payroll"))
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_insensitive_file_root_keeps_posix_separators_and_unicode() {
+        let folded = deny_private("file").with_case_insensitive_file_denies();
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/Private%5Csecret"))
+        ));
+        // A non-ASCII filename byte does not fold into an ASCII spelling.
+        assert!(folded.is_allowed(
+            "alice",
+            Operation::Read,
+            Some(&url("file:///mnt/Pr\u{0131}vate/secret"))
+        ));
+        assert!(!ascii_deny_covers(
+            &url("file:///mnt/\u{00c9}/"),
+            &url("file:///mnt/\u{00e9}/x")
+        ));
     }
 }
 
@@ -2108,7 +2967,7 @@ mod component_matcher_tests {
     ///
     /// The assertion is deliberately made through **both** `evaluate` and
     /// `is_allowed`, because the second is what the post-filters call —
-    /// `filter_list_batch` for a listing page, `is_root_visible` for route
+    /// `filter_list_batch` for a listing page, `root_visibility_for` for route
     /// visibility, `apply_authz_access_decision` for `check_access`, and the
     /// per-event `watch_directory` filter. They reach the matcher without
     /// passing through the layer's gate, so if canonicalization lived at the
@@ -2352,14 +3211,13 @@ mod component_matcher_tests {
     /// so this runs on the Linux CI leg, like
     /// `windows_semantics_close_the_backslash_and_case_bypass`. The
     /// `fold = false` half is the control: off a folding host the two names are
-    /// genuinely two directories and the check must not fire.
+    /// distinct directories and the load-time check must not fire.
     ///
     /// **The two rules are built directly rather than loaded from TOML, and
     /// that is what makes the test host-independent.** `Policy::from_config`
     /// calls this same check with `HOST_FOLDS_FILE_PATHS`, so on Windows the
-    /// loader would refuse the fixture and the test would die at its fixture
-    /// instead of at its assertion — green off Windows, red on Windows, for a
-    /// reason unrelated to what it measures.
+    /// loader refuses the fixture. Building the rules directly lets the test
+    /// isolate host semantics from root semantics.
     #[test]
     fn two_case_spellings_of_one_file_scope_fail_to_load_on_a_folding_host() {
         let rules = vec![
@@ -3087,10 +3945,14 @@ mod component_matcher_tests {
     /// | `s3://b/a{b` | `/a%7Bb` | `a%7Bb` | `a{b` | **yes** |
     /// | `file:///C:/root/` | `/C:/root/` | `C:/root/` | `C:/root/` | no |
     /// | `file:///C%3A/root/` | `/C%3A/root/` | `C%3A/root/` | `C:/root/` | **yes** |
+    /// | `s3://b/a^b` | `/a^b` (url 2.5.8) | `a^b` | `a^b` | no |
+    /// | `s3://b/a%5Eb` | `/a%5Eb` | `a%5Eb` | `a^b` | **yes** |
     ///
     /// A bare `%` really is exempt — `Url::parse` does not encode it, so the
     /// old and new keys are both `100%`. But a space or a brace is NOT, even
     /// though the operator wrote no escape, because the parser puts one in.
+    /// The serialized column is the one the OLD matcher saw, from `url` 2.5.8;
+    /// 2.5.9 escapes a raw `^`, which the gate undoes for that comparison.
     #[test]
     fn the_gate_flags_exactly_the_prefixes_whose_key_moved() {
         let loads = |prefix: &str| {
@@ -3117,6 +3979,14 @@ mod component_matcher_tests {
             "file:///C:/root/",
             // An escape in USERINFO is not part of the scope and never was.
             "s3://user%2Fname@b/key",
+            // A raw `^`. `url` 2.5.9 serializes it as `%5E`, but the old key
+            // came from 2.5.8, which left it raw, so the old and new keys are
+            // both `team^archive`.
+            "s3://b/team^archive/",
+            "file:///srv/a^b/",
+            // A typed caret escape in USERINFO beside a raw caret in the path:
+            // the userinfo is not scope, so the path caret is still undone.
+            "s3://user%5Ename@b/team^archive/",
         ] {
             assert!(loads(exempt), "{exempt} did not move and must load");
         }
@@ -3130,6 +4000,14 @@ mod component_matcher_tests {
             "s3://b/pub x",
             "s3://b/a{b",
             "file:///C%3A/root/",
+            // A TYPED caret escape moved under either parser release, in
+            // either hex case, and alongside a raw caret too.
+            "s3://b/team%5Earchive/",
+            "s3://b/team%5earchive/",
+            "s3://b/a^b%5Ec/",
+            "s3://b/a^b%5ec/",
+            // A raw caret does not excuse a different escape beside it.
+            "s3://b/a^b c/",
         ] {
             assert!(!loads(moved), "{moved} moved and must be refused");
         }
@@ -3582,9 +4460,9 @@ mod component_matcher_tests {
     /// the authority/path boundary the raw-string guards depend on.
     ///
     /// `raw_prefix_path` scans the post-`//` remainder for `/`, `?` or `#`.
-    /// The parser's port state accepts one more terminator than that — `\`,
-    /// listed beside `/`, `?` and `#` — and it is listed there on **every**
-    /// scheme, including the non-special ones where the backslash guard
+    /// The parser's port state accepted one more terminator than that, up to
+    /// `url` 2.5.8 — `\`, listed beside `/`, `?` and `#` — and it was listed
+    /// there on **every** scheme, including the non-special ones where the backslash guard
     /// deliberately does not fire. Every other non-digit in that position is a
     /// hard `InvalidPort` error rather than a terminator, which is why `\` is
     /// the only spelling that reaches this. When the scan yields `None`,
@@ -3597,6 +4475,14 @@ mod component_matcher_tests {
     /// `s3://corp/` — the whole bucket — and granted
     /// `s3://corp/finance/secret.csv`, from a rule that reads as scoped to
     /// `secret`.
+    ///
+    /// That was `url` 2.5.8. From 2.5.9 the port state treats `\` as a
+    /// terminator only on a special scheme (one with a default port), so every
+    /// row below now fails `Url::parse` with `InvalidPort` before the
+    /// authority-backslash check runs. The refusal and its error code are what
+    /// this test is for, and both hold either way; the diagnostic is whichever
+    /// check sees the prefix first. The custom check stays, so a parser release
+    /// that relaxes the port state again cannot reopen the hole.
     #[test]
     fn a_backslash_in_the_authority_is_refused_on_every_scheme() {
         for prefix in [
@@ -3632,8 +4518,12 @@ mod component_matcher_tests {
             assert!(
                 error
                     .message()
-                    .contains("between its scheme and the start of its path"),
-                "{prefix} must be refused by the authority-backslash check, got: {}",
+                    .contains("has an invalid prefix: invalid URL: invalid port number")
+                    || error
+                        .message()
+                        .contains("between its scheme and the start of its path"),
+                "{prefix} must be refused by the parser's port check (url 2.5.9) or by the \
+                 authority-backslash check, got: {}",
                 error.message()
             );
         }
@@ -3729,6 +4619,101 @@ mod component_matcher_tests {
                 "{spelling} must NOT be covered off Windows, or this test \
                  proves nothing about the fold"
             );
+        }
+    }
+
+    #[test]
+    fn subtree_grant_discovery_uses_host_file_path_folding() {
+        let policy = policy(
+            r#"
+            [[policy]]
+            id = "alice-stat"
+            effect = "allow"
+            principal = "alice"
+            operations = ["stat"]
+            prefix = "file:///c:/data/alice/"
+            "#,
+        )
+        .unwrap();
+        let root = url("file:///C:/data/");
+        assert!(
+            policy.allows_any_data_operation_at_or_below_with_host_semantics("alice", &root, true)
+        );
+        assert!(
+            !policy
+                .allows_any_data_operation_at_or_below_with_host_semantics("alice", &root, false)
+        );
+    }
+
+    #[test]
+    fn drive_designator_folds_for_both_effects_only_on_a_folding_host() {
+        for (prefix, target) in [
+            ("file:///C:/data/", "file:///c:/data/x"),
+            ("file:///c:/data/", "file:///C:/data/x"),
+        ] {
+            let prefix = url(prefix);
+            let target = url(target);
+            assert_ne!(prefix.path().as_bytes()[1], target.path().as_bytes()[1]);
+            for effect in [Effect::Allow, Effect::Deny] {
+                assert!(covers_with_host_semantics(&prefix, &target, true, effect));
+                assert!(!covers_with_host_semantics(&prefix, &target, false, effect));
+            }
+        }
+    }
+
+    #[test]
+    fn drive_designator_fold_preserves_path_name_effect_asymmetry() {
+        let prefix = url("file:///C:/Data/");
+        let target = url("file:///c:/data/x");
+        assert!(!covers_with_host_semantics(
+            &prefix,
+            &target,
+            true,
+            Effect::Allow
+        ));
+        assert!(covers_with_host_semantics(
+            &prefix,
+            &target,
+            true,
+            Effect::Deny
+        ));
+    }
+
+    #[test]
+    fn drive_designator_equal_scopes_are_refused_only_on_a_folding_host() {
+        // Include two allows so the drive fold is exercised without deny
+        // widening. Identically written prefixes retain ordered overrides.
+        for effect in [Effect::Allow, Effect::Deny] {
+            let mut rules = vec![
+                Rule {
+                    id: "uppercase-drive".into(),
+                    effect: Effect::Allow,
+                    principal: "alice".into(),
+                    operations: Some(vec![Operation::Read]),
+                    prefix: Some(url("file:///C:/x/")),
+                    prefix_written: Some("file:///C:/x/".into()),
+                    order: 0,
+                },
+                Rule {
+                    id: "lowercase-drive".into(),
+                    effect,
+                    principal: "alice".into(),
+                    operations: Some(vec![Operation::Read]),
+                    prefix: Some(url("file:///c:/x/")),
+                    prefix_written: Some("file:///c:/x/".into()),
+                    order: 1,
+                },
+            ];
+            let error = reject_co_matching_equal_scopes(&rules, true)
+                .expect_err("drive case variants name one scope on a folding host");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+            reject_co_matching_equal_scopes(&rules, false)
+                .expect("drive case variants name distinct directories on POSIX");
+
+            rules[1].prefix = rules[0].prefix.clone();
+            rules[1].prefix_written = rules[0].prefix_written.clone();
+            reject_co_matching_equal_scopes(&rules, true)
+                .expect("byte-identical prefixes permit ordered overrides");
         }
     }
 

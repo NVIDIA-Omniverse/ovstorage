@@ -43,6 +43,10 @@ struct ListenerRuntimeSnapshot(Option<ListenerRuntimeConfig>);
 struct ListenerRuntimeConfig {
     bind: String,
     tls: Option<TlsRuntimeConfig>,
+    /// The bound listener's `trusted_peers` access list: the gRPC server
+    /// enforces the list it was spawned with, so a reload that edits it cannot
+    /// take effect without a restart.
+    trusted_peers: Vec<String>,
     forwarded: Option<crate::BrokerForwardedHeaderConfig>,
 }
 
@@ -79,6 +83,7 @@ impl ListenerRuntimeSnapshot {
         Ok(Self(Some(ListenerRuntimeConfig {
             bind: listener.bind.clone(),
             tls,
+            trusted_peers: listener.trusted_peers.clone(),
             forwarded,
         })))
     }
@@ -186,8 +191,9 @@ impl LifecycleController {
         if &reloaded_listener != running_listener {
             return Err(ovstorage::Error::new(
                 ovstorage::ErrorCode::InvalidArgument,
-                "listener bind, TLS material, and forwarded-header capture settings cannot be \
-                 changed by SIGHUP; restart the broker to apply listener changes",
+                "listener bind, TLS material, trusted_peers, and forwarded-header capture \
+                 settings cannot be changed by SIGHUP; restart the broker to apply listener \
+                 changes",
             ));
         }
         // Build from the SAME effective config that was just validated — file
@@ -299,6 +305,7 @@ fn install_reload_signal() -> tokio::sync::mpsc::UnboundedReceiver<()> {
         {
             Ok(s) => s,
             Err(err) => {
+                // Error: the broker runs on without this handler; no caller sees a result.
                 tracing::error!(
                     target: "ovstorage.broker.lifecycle",
                     error = %err,
@@ -333,6 +340,7 @@ fn install_shutdown_signal() -> tokio::sync::mpsc::UnboundedReceiver<()> {
             match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 Ok(s) => s,
                 Err(err) => {
+                    // Error: the broker runs on without this handler; no caller sees a result.
                     tracing::error!(
                         target: "ovstorage.broker.lifecycle",
                         error = %err,
@@ -353,6 +361,7 @@ fn install_shutdown_signal() -> tokio::sync::mpsc::UnboundedReceiver<()> {
             match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
                 Ok(s) => s,
                 Err(err) => {
+                    // Error: the broker runs on without this handler; no caller sees a result.
                     tracing::error!(
                         target: "ovstorage.broker.lifecycle",
                         error = %err,
@@ -378,6 +387,7 @@ fn install_shutdown_signal() -> tokio::sync::mpsc::UnboundedReceiver<()> {
         let mut signal = match tokio::signal::windows::ctrl_break() {
             Ok(s) => s,
             Err(err) => {
+                // Error: the broker runs on without this handler; no caller sees a result.
                 tracing::error!(
                     target: "ovstorage.broker.lifecycle",
                     error = %err,
@@ -397,6 +407,7 @@ fn install_shutdown_signal() -> tokio::sync::mpsc::UnboundedReceiver<()> {
         let mut signal = match tokio::signal::windows::ctrl_c() {
             Ok(s) => s,
             Err(err) => {
+                // Error: the broker runs on without this handler; no caller sees a result.
                 tracing::error!(
                     target: "ovstorage.broker.lifecycle",
                     error = %err,
@@ -446,15 +457,7 @@ mod tests {
     #[tokio::test]
     async fn reload_rebuilds_and_swaps_broker() {
         crate::test_utils::ensure_test_plugin_env();
-        let dir = std::env::temp_dir().join(format!(
-            "ovstorage-broker-reload-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::unique_temp_dir();
         let cfg = dir.join("broker.toml");
         std::fs::write(
             &cfg,
@@ -505,7 +508,6 @@ kind = "file"
             unsealed_after_reload.continuation.as_slice(),
             b"in-flight continuation"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -516,8 +518,7 @@ kind = "file"
         // leaves the file listener untouched is accepted rather than rejected as
         // an unsupported listener change.
         crate::test_utils::ensure_test_plugin_env();
-        let dir = reload_e2e_temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::unique_temp_dir();
         let cfg = dir.join("broker.toml");
         std::fs::write(
             &cfg,
@@ -553,7 +554,6 @@ kind = "file"
         // The guard compares the effective bind (override 9001) on both sides,
         // not the file bind (9000) against the override, so the reload succeeds.
         controller.reload().await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -----------------------------------------------------------------------
@@ -565,23 +565,9 @@ kind = "file"
     // and still enforcing its policy.
     // -----------------------------------------------------------------------
 
-    fn reload_e2e_temp_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "ovstorage-broker-reload-e2e-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ))
-    }
-
-    /// The `root` path as a config-string literal (forward slashes, quotes
-    /// escaped).
-    fn root_literal(root: &std::path::Path) -> String {
-        root.to_string_lossy()
-            .replace('\\', "/")
-            .replace('"', "\\\"")
+    /// `path` as a TOML string value.
+    fn path_literal(path: &std::path::Path) -> String {
+        ovstorage::toml_path_literal(path).unwrap()
     }
 
     /// The `file:` address of `probe.txt` under `root`, the object the reload
@@ -615,9 +601,9 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-            root_literal(root)
+            path_literal(root)
         )
     }
 
@@ -648,16 +634,16 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-            root_literal(root)
+            path_literal(root)
         )
     }
 
     #[tokio::test]
     async fn reload_preserves_live_watch_admission_counts() {
         crate::test_utils::ensure_test_plugin_env();
-        let dir = reload_e2e_temp_dir();
+        let dir = crate::tests::unique_temp_dir();
         let watched = dir.join("watched");
         std::fs::create_dir_all(&watched).unwrap();
         let cfg = dir.join("broker.toml");
@@ -705,8 +691,6 @@ root = "{}"
             .await
             .expect("an old-generation lease releases into the shared budget");
         drop(replacement);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Gated `builtin-auth` listener with an empty rule set (deny-all) over a
@@ -736,17 +720,16 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-            root_literal(root)
+            path_literal(root)
         )
     }
 
     #[tokio::test]
     async fn reload_flips_allow_policy_to_deny_through_lifecycle() {
         crate::test_utils::ensure_test_plugin_env();
-        let dir = reload_e2e_temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::unique_temp_dir();
         std::fs::write(dir.join("probe.txt"), b"hello").unwrap();
         let cfg = dir.join("broker.toml");
         std::fs::write(&cfg, allow_config(&dir)).unwrap();
@@ -785,15 +768,12 @@ root = "{}"
             .await
             .unwrap_err();
         assert_eq!(err.code(), ovstorage::ErrorCode::PermissionDenied);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn reload_rejects_changed_client_ca_material() {
         crate::test_utils::ensure_test_plugin_env();
-        let dir = reload_e2e_temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::unique_temp_dir();
         let cert = dir.join("server.crt");
         let key = dir.join("server.key");
         let client_ca = dir.join("client-ca.crt");
@@ -802,11 +782,11 @@ root = "{}"
         std::fs::write(&client_ca, b"client CA v1").unwrap();
         let cfg = dir.join("broker.toml");
         let contents = format!(
-            "{}\n[listener.tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\nclient_ca_path = \"{}\"\n",
+            "{}\n[listener.tls]\ncert_path = {}\nkey_path = {}\nclient_ca_path = {}\n",
             allow_config(&dir),
-            root_literal(&cert),
-            root_literal(&key),
-            root_literal(&client_ca),
+            path_literal(&cert),
+            path_literal(&key),
+            path_literal(&client_ca),
         );
         std::fs::write(&cfg, contents).unwrap();
 
@@ -822,15 +802,60 @@ root = "{}"
         assert_eq!(error.code(), ovstorage::ErrorCode::InvalidArgument);
         assert!(error.message().contains("restart the broker"));
         assert!(Arc::ptr_eq(&before, &controller.current_broker()));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    /// The bound gRPC listener enforces the `trusted_peers` it was spawned with,
+    /// so a reload that edits the list cannot take effect. It is refused, like a
+    /// bind or TLS change, rather than accepted and silently left unapplied; a
+    /// reload that leaves the list alone still succeeds.
+    #[tokio::test]
+    async fn reload_rejects_changed_trusted_peers() {
+        crate::test_utils::ensure_test_plugin_env();
+        let dir = crate::tests::unique_temp_dir();
+        let cfg = dir.join("broker.toml");
+        let anonymous = "auth = \"anonymous\"\n";
+        let with_peers = |peers: &str| {
+            let base = allow_config(&dir);
+            assert_eq!(base.matches(anonymous).count(), 1);
+            base.replace(
+                anonymous,
+                &format!("{anonymous}trusted_peers = [{peers}]\n"),
+            )
+        };
+        std::fs::write(&cfg, with_peers("\"127.0.0.0/8\"")).unwrap();
+
+        let broker = crate::build_broker_from_config_file(&cfg).await.unwrap();
+        let handle = broker_handle(broker);
+        let controller = LifecycleController::new(handle, Vec::new())
+            .with_config_path(cfg.clone())
+            .unwrap();
+
+        // Re-reading the same list is an ordinary reload.
+        controller
+            .reload()
+            .await
+            .expect("an unchanged trusted_peers list reloads");
+
+        // Widening, narrowing, and dropping the list are all refused.
+        for edited in [
+            with_peers("\"127.0.0.0/8\", \"10.0.0.0/8\""),
+            with_peers("\"10.0.0.0/8\""),
+            allow_config(&dir),
+        ] {
+            std::fs::write(&cfg, edited).unwrap();
+            let current = controller.current_broker();
+            let error = controller.reload().await.unwrap_err();
+            assert_eq!(error.code(), ovstorage::ErrorCode::InvalidArgument);
+            assert!(error.message().contains("trusted_peers"), "{error}");
+            assert!(error.message().contains("restart the broker"), "{error}");
+            assert!(Arc::ptr_eq(&current, &controller.current_broker()));
+        }
     }
 
     #[tokio::test]
     async fn reload_with_malformed_config_keeps_prior_broker_enforcing() {
         crate::test_utils::ensure_test_plugin_env();
-        let dir = reload_e2e_temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::unique_temp_dir();
         std::fs::write(dir.join("probe.txt"), b"hello").unwrap();
         let cfg = dir.join("broker.toml");
         // Start with a deny-all policy so "still enforcing" is a concrete deny.
@@ -872,8 +897,6 @@ root = "{}"
             .await
             .unwrap_err();
         assert_eq!(after_err.code(), ovstorage::ErrorCode::PermissionDenied);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `trusted_unsigned_jwt` listener over a `file` backend, allowing the
@@ -913,9 +936,9 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-            root_literal(root)
+            path_literal(root)
         )
     }
 
@@ -979,8 +1002,7 @@ root = "{}"
         // that config validation cannot see, because validation reads the
         // effective config. Reload builds from that same effective config.
         crate::test_utils::ensure_test_plugin_env();
-        let dir = reload_e2e_temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::unique_temp_dir();
         std::fs::write(dir.join("probe.txt"), b"hello").unwrap();
         let cfg = dir.join("broker.toml");
         std::fs::write(&cfg, unsigned_jwt_config(&dir)).unwrap();
@@ -1043,7 +1065,5 @@ root = "{}"
             .stat(&matching(), address, Default::default())
             .await
             .unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

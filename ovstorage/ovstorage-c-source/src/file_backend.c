@@ -4,9 +4,8 @@
  * Built-in pure-C file Layer.
  */
 
-#if defined(__APPLE__)
-/* flock is a BSD interface that _POSIX_C_SOURCE alone hides on Darwin. */
-#define _DARWIN_C_SOURCE 1
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* O_PATH and syscall */
 #endif
 
 #include "internal.h"
@@ -15,6 +14,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +36,13 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
+#endif
 #endif
 
 #define OVC_FILE_KIND "file"
@@ -50,6 +57,7 @@
 #define OVC_FILE_IO_CHUNK_SIZE (1024U * 1024U)
 #define OVC_FILE_MIN_WATCH_POLL_MS UINT64_C(10)
 #define OVC_FILE_WATCH_WAIT_CHUNK_NS UINT64_C(86400000000000)
+#define OVC_FILE_WATCH_PENDING_ENTRIES 4096U
 
 #if defined(_WIN32)
 static const char *ovc_file_strerror(int error)
@@ -65,14 +73,40 @@ static const char *ovc_file_strerror(int error)
 #define ovc_file_strerror(error) strerror(error)
 #endif
 
-/* OvStoragePlugin_EffectivePermissions bit values (frozen ABI contract). */
-#define OVC_FILE_PERMISSION_READ (UINT32_C(1) << 0)
-#define OVC_FILE_PERMISSION_WRITE (UINT32_C(1) << 1)
-#define OVC_FILE_PERMISSION_DELETE (UINT32_C(1) << 2)
-#define OVC_FILE_PERMISSION_UPDATE_METADATA (UINT32_C(1) << 3)
-#define OVC_FILE_PERMISSION_ALL                                               \
-    (OVC_FILE_PERMISSION_READ | OVC_FILE_PERMISSION_WRITE |                   \
-     OVC_FILE_PERMISSION_DELETE | OVC_FILE_PERMISSION_UPDATE_METADATA)
+/* OVC_FILE_PERMISSION_* and the read-only rule (ovc_file_readonly_denies_writes,
+ * ovc_file_effective_permissions_for). */
+#include "file_readonly_rule.h"
+
+#if defined(_WIN32)
+#define OVC_FILE_CASE_INSENSITIVE_DEFAULT true
+#else
+#define OVC_FILE_CASE_INSENSITIVE_DEFAULT false
+#endif
+
+/* The default of the `held_name_wait_ms` connection config, as the backend's
+ * config schema declares it (ovc_file_descriptor_fill) and
+ * docs/public/plugin-storage/plugin-file.md documents it: how long a delete,
+ * rename or publish waits for another process to stop holding the name
+ * without sharing delete. */
+#define OVC_FILE_HELD_NAME_WAIT_MS_DEFAULT INT64_C(30000)
+
+/* Whether `file:///` is a synthetic directory rather than a native path,
+ * matching the Rust host.  On Windows it is: its entries are the logical drive
+ * roots, and it is served by a Layer with no connections and by a connection
+ * whose root is `file:///` (any spelling of it).  Every `file:///X:/...`
+ * address then resolves without a containing root.  The synthetic root is a
+ * directory listing rather than one route per drive, so the published
+ * address topology does not depend on which drives the machine happens to
+ * have.  On POSIX `file:///` is the native `/`, and a Layer with no
+ * connections routes nothing. */
+#if defined(_WIN32)
+#define OVC_FILE_SYNTHETIC_SCHEME_ROOT true
+#else
+#define OVC_FILE_SYNTHETIC_SCHEME_ROOT false
+#endif
+
+/* The address of the synthetic root, as the Rust host spells it. */
+#define OVC_FILE_SCHEME_ROOT "file:///"
 
 typedef struct ovc_file_connection {
     char *id;
@@ -80,9 +114,151 @@ typedef struct ovc_file_connection {
     char *root_path;
     char *canonical_root;
     char *display_name;
+    /* The root is the synthetic `file:///`: root_path and canonical_root are
+     * empty, and the connection owns every path no other connection
+     * claims. */
+    bool scheme_root;
+    bool case_insensitive;
+    /* The connection's `confine_to_root` config: the realpath jail. When set,
+     * an address this root encloses must resolve, through any symlink, under
+     * canonical_root; otherwise in-root symlinks are followed wherever they
+     * lead, as the Rust backend does. */
+    bool confine_to_root;
     bool persisted;
+    /* The connection's `held_name_wait_ms` config. */
+    int64_t held_name_wait_ms;
     int64_t last_probed_unix_ms;
 } ovc_file_connection;
+
+typedef struct ovc_file_watch_group ovc_file_watch_group;
+typedef struct ovc_file_watch_member ovc_file_watch_member;
+
+/* A native change source (Linux inotify, Windows ReadDirectoryChangesW) only
+ * wakes the scan hub: a kernel notification schedules the ordinary snapshot
+ * scan and diff of the group it concerns, and the scan produces every event. Native and polling groups
+ * therefore deliver byte-identical events; the source decides only how soon
+ * a scan runs and how often an idle group rescans.
+ *
+ * A group starts UNARMED and its first scan attempts the source. NATIVE keeps
+ * a backstop rescan at max(member interval, native backstop). POLLING is final
+ * for the group's life: a declined (remote filesystem, disabled by the
+ * environment) or failed (watch limit, memory) source is not retried. A
+ * NATIVE group whose root directory is replaced returns to UNARMED and is
+ * re-armed by the next scan. */
+typedef enum ovc_file_watch_source {
+    OVC_FILE_WATCH_SOURCE_UNARMED = 0,
+    OVC_FILE_WATCH_SOURCE_NATIVE,
+    OVC_FILE_WATCH_SOURCE_POLLING
+} ovc_file_watch_source;
+
+#if defined(__linux__)
+/* One directory a group watches natively. An inotify watch follows the inode,
+ * so the identity the scan saw is kept to notice a directory replaced at the
+ * same path. */
+typedef struct ovc_file_native_dir {
+    char *path;
+    int descriptor;
+    uint64_t device;
+    uint64_t inode;
+} ovc_file_native_dir;
+
+/* One inotify watch descriptor and the groups holding it. The kernel returns
+ * the same descriptor to every watch of one inode on one inotify instance, so
+ * a descriptor is shared by groups that watch the same directory (recursive
+ * and not) and by two directory entries of one group that reach one inode. A
+ * group is listed once per directory entry it holds, so `count` is a
+ * reference count and the kernel watch is removed when it reaches zero. */
+typedef struct ovc_file_native_watch {
+    int descriptor;
+    ovc_file_watch_group **groups;
+    size_t count;
+    size_t capacity;
+} ovc_file_native_watch;
+#elif defined(_WIN32)
+/* The completion key of the scheduler's wake-up packets. A directory read's
+ * packet carries its OVERLAPPED instead, and a wake-up packet carries none. */
+#define OVC_FILE_NATIVE_WIN32_WAKE_KEY ((ULONG_PTR)1)
+
+/* One group's directory handle, associated with the hub's completion port,
+ * and its overlapped ReadDirectoryChangesW. While `pending` is set the
+ * OVERLAPPED and the buffer belong to the kernel: the handle is closed and the
+ * memory freed only once that read's completion packet has been dequeued.
+ * `group` is NULL once the group let go of the watch; such a watch waits on
+ * the hub's closing list for its cancelled read to complete. */
+typedef struct ovc_file_native_win32_watch {
+    OVERLAPPED overlapped;
+    struct ovc_file_native_win32_watch *closing_next;
+    ovc_file_watch_group *group;
+    HANDLE directory;
+    void *buffer;
+    /* The watched path, as the group spells it: a closing watch still holds
+     * the directory open, and the group at that path waits for it. */
+    char *path;
+    /* The directory's identity (volume serial number and file index), to
+     * notice another directory standing at the watched path. */
+    DWORD volume_serial;
+    DWORD index_high;
+    DWORD index_low;
+    bool pending;
+} ovc_file_native_win32_watch;
+#endif
+
+typedef struct ovc_file_watch_hub {
+    ovc_mutex mutex;
+    ovc_cond changed;
+    ovc_file_watch_group *groups;
+    ovc_file_watch_group *due_head;
+    ovc_file_watch_group *due_tail;
+    ovc_file_watch_member *retired;
+    ovc_thread scheduler;
+    bool scheduler_started;
+    ovc_thread *scanners;
+    size_t scanner_count;
+    size_t live_threads;
+    bool starting;
+    bool shutdown;
+    bool destroy_on_exit;
+#if defined(__linux__)
+    /* The inotify instance, or -1 while native notifications are off for
+     * this hub (disabled by the environment, or inotify_init1 failed). */
+    int native_fd;
+    /* The eventfd the scheduler sleeps on beside native_fd. Every wake-up
+     * meant for the scheduler goes through ovc_file_watch_hub_wake. */
+    int wake_fd;
+    uint64_t native_backstop_ms;
+    /* Sorted by descriptor. */
+    ovc_file_native_watch *native_watches;
+    size_t native_watch_count;
+    size_t native_watch_capacity;
+    /* Watches are added without the hub lock and the kernel returns one
+     * descriptor per inode, so while an add is in progress a descriptor
+     * whose last hold is released is only queued for removal; it leaves the
+     * kernel when the add has been applied and nothing holds it. When the
+     * queue cannot grow the removal happens at once and the epoch moves, so
+     * every add in progress knows its descriptor may be dead and its group
+     * falls back to polling instead of holding it. */
+    size_t native_adds_in_flight;
+    uint64_t native_add_epoch;
+    int *native_pending_removals;
+    size_t native_pending_count;
+    size_t native_pending_capacity;
+#elif defined(_WIN32)
+    /* The I/O completion port the scheduler sleeps on, or NULL while native
+     * notifications are off for this hub (disabled by the environment, or
+     * the port could not be created). Every directory handle of the hub is
+     * associated with it, and every wake-up meant for the scheduler is a
+     * packet posted to it by ovc_file_watch_hub_wake. */
+    HANDLE native_port;
+    /* Set while a wake-up packet is queued, so wake-ups coalesce into one. */
+    volatile LONG native_wake_posted;
+    uint64_t native_backstop_ms;
+    /* Watches whose cancelled read has not completed yet. */
+    ovc_file_native_win32_watch *native_closing;
+#endif
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+    size_t test_fail_thread;
+#endif
+} ovc_file_watch_hub;
 
 typedef struct ovc_file_layer {
     ovc_ref_count references;
@@ -92,6 +268,10 @@ typedef struct ovc_file_layer {
     ovc_file_connection *connections;
     size_t connection_count;
     size_t connection_capacity;
+    /* OVC_FILE_SYNTHETIC_SCHEME_ROOT at creation.  The self-test sets it on
+     * POSIX so the synthetic-root paths run on every platform. */
+    bool synthetic_scheme_root;
+    ovc_file_watch_hub watch_hub;
 } ovc_file_layer;
 
 typedef struct ovc_file_stat {
@@ -136,10 +316,25 @@ typedef struct ovc_file_task {
     void *user_data;
     OvStoragePlugin_CancelTokenFFI cancel;
     bool has_cancel;
+    /* A locked step that met a transient Win32 hold runs again later instead
+     * of sleeping on its worker (ovc_file_resume_after_hold): the deadline
+     * and pacing for the operation's holds, and when the next attempt is
+     * due. */
+    ovc_transient_wait hold_wait;
+    bool hold_wait_started;
+    bool resume_pending;
+    uint64_t resume_at_ns;
+    /* A staged write or copy carried to the next attempt of its publish
+     * step: the temp sibling, its open handle (which carries the staging
+     * lock) and the stat the publish checks against. The task owns them
+     * between attempts; NULL at every other time. */
+    char *staged_temporary;
+    ovc_file staged_file;
+    ovc_file_stat staged_stat;
     char *address;
     union {
         struct {
-            bool full_metadata;
+            uint32_t fields;
         } stat;
         struct {
             char *if_match;
@@ -159,10 +354,7 @@ typedef struct ovc_file_task {
         } write;
         struct {
             bool recursive;
-            bool full_metadata;
-            bool has_max_results;
-            uint32_t max_results;
-            char *page_token;
+            uint32_t fields;
         } list;
         struct {
             char *if_match;
@@ -185,16 +377,14 @@ typedef struct ovc_file_task {
             OvStoragePlugin_AccessOps operations;
         } check_access;
         struct {
-            bool has_max_results;
-            uint32_t max_results;
-            char *page_token;
-        } list_versions;
-        struct {
             char *target;
             char *backend_kind;
             char *root;
             char *display_name;
+            bool case_insensitive;
+            bool confine_to_root;
             bool persisted;
+            int64_t held_name_wait_ms;
         } add_connection;
         struct {
             char *target;
@@ -212,6 +402,18 @@ typedef struct ovc_file_item_vector {
 typedef struct ovc_file_watch_entry {
     char *address;
     ovc_file_stat info;
+#if defined(_WIN32)
+    /* The directory record the entry was listed with. A record's size and
+     * write time are copies NTFS refreshes lazily (when a writer closes the
+     * file, and only in the entry of the link it opened), so they never
+     * describe a file; a record unchanged since the previous scan only lets
+     * a scan woken by the port keep that scan's description (see
+     * ovc_file_watch_scan_directory). */
+    bool has_record;
+    DWORD record_attributes;
+    uint64_t record_size;
+    uint64_t record_write_time;
+#endif
 } ovc_file_watch_entry;
 
 typedef struct ovc_file_watch_snapshot {
@@ -220,9 +422,31 @@ typedef struct ovc_file_watch_snapshot {
     size_t capacity;
 } ovc_file_watch_snapshot;
 
+/* The directories a recursive scan descended into, with the identity the scan
+ * saw. A native recursive group reconciles its per-directory watches from
+ * this list, so the scan's own walk is the only walk of the tree. */
+typedef struct ovc_file_watch_dir {
+    char *path;
+    uint64_t device;
+    uint64_t inode;
+} ovc_file_watch_dir;
+
+typedef struct ovc_file_watch_dirs {
+    ovc_file_watch_dir *items;
+    size_t len;
+    size_t capacity;
+    /* Set when the list could not grow: the scan itself is unaffected and
+     * the list is incomplete, so its consumer falls back to polling. */
+    bool exhausted;
+    /* The identity of the root the scan stat'ed (POSIX). */
+    uint64_t root_device;
+    uint64_t root_inode;
+} ovc_file_watch_dirs;
+
 typedef struct ovc_file_watch_change {
     char *address;
     OvStoragePlugin_ChangeKind kind;
+    int64_t at_unix_ms;
     bool has_current;
     ovc_file_stat current;
 } ovc_file_watch_change;
@@ -234,26 +458,115 @@ typedef struct ovc_file_watch_changes {
     size_t next;
 } ovc_file_watch_changes;
 
-typedef struct ovc_file_watcher {
-    ovc_file_layer *layer;
+typedef struct ovc_file_watch_snapshot_ref {
+    ovc_ref_count references;
+    ovc_file_watch_snapshot snapshot;
+} ovc_file_watch_snapshot_ref;
+
+struct ovc_file_watch_group {
+    ovc_file_watch_group *next;
+    ovc_file_watch_group *due_next;
     char *path;
+    /* The directory as the members' addresses wrote it. `path` is spelled
+     * by the root that serves it, and a `confine_to_root` root below the
+     * directory may enclose only the spelling the address used: a scan
+     * looks for the jails of what it descends into under both. Members that
+     * wrote the directory differently do not share a group. */
+    char *written_path;
+    /* The innermost jail the members' addresses resolved under, or NULL.
+     * `path` is spelled by the root that serves it, so a jail an address
+     * met as written may not enclose it; the scans hold to this one too.
+     * Members held to different jails do not share a group. */
+    char *jail;
+    bool recursive;
+    uint64_t interval_ms;
+    uint64_t next_due_ns;
+    uint64_t scan_serial;
+    bool scan_in_flight;
+    ovc_file_watch_source source;
+    /* A wake-up that arrived during a scan: exactly one follow-up scan runs
+     * when the in-flight scan completes. */
+    bool wake_pending;
+#if defined(__linux__)
+    /* The directories this group watches, root first, then sorted by path. */
+    ovc_file_native_dir *native_dirs;
+    size_t native_dir_count;
+    size_t native_dir_capacity;
+#elif defined(_WIN32)
+    /* The watch on the group's directory while the group is NATIVE. A
+     * recursive group's read covers the whole subtree. */
+    ovc_file_native_win32_watch *native_watch;
+    /* Counts the watches the group has let go of, so a scan can tell that
+     * one was closed while it ran. */
+    uint64_t native_generation;
+    /* A scan's PermissionDenied on a departed root implicated a handle of
+     * ours and was withheld for one rescan; a second such denial stands.
+     * Cleared by the next scan that succeeds. */
+    bool native_retried;
+    /* That rescan waits for a released handle of the group to close: the
+     * scheduler does not start it before the handle's cancelled read
+     * completes and clears this. */
+    bool native_awaiting_close;
+    /* When the last scan that described every file by the file itself (a
+     * live scan) started and ended, and when a member last joined. A scan
+     * the port wakes less than one group interval after the last live scan
+     * ended keeps the description of a file whose record has not changed,
+     * provided that live scan started after the last join: a joiner's
+     * baseline is live, and an older description would differ from it. The
+     * next live scan is due one interval after the last one ended, so a live
+     * scan, however long, is followed by at least one idle interval. */
+    uint64_t live_started_ns;
+    uint64_t live_ended_ns;
+    uint64_t joined_ns;
+#endif
+    ovc_file_watch_member *members;
+    ovc_file_watch_snapshot_ref *latest;
+};
+
+typedef enum ovc_file_watch_state {
+    OVC_FILE_WATCH_ACTIVE,
+    OVC_FILE_WATCH_CANCELLED,
+    OVC_FILE_WATCH_DELIVERING,
+    OVC_FILE_WATCH_TERMINATED
+} ovc_file_watch_state;
+
+struct ovc_file_watch_member {
+    ovc_ref_count references;
+    ovc_file_layer *layer;
+    ovc_file_watch_group *group;
+    ovc_file_watch_member *next;
+    ovc_file_watch_member *retired_next;
+    char *path;
+    /* The native path `address` wrote, before the root that serves it
+     * spelled it as `path` (see ovc_file_watch_group). */
+    char *written_path;
+    /* The innermost jail `address` resolved under, or NULL (see
+     * ovc_file_watch_group). */
+    char *jail;
     char *address;
     bool recursive;
     uint64_t poll_interval_ms;
-    bool emit_lapsed;
-    ovc_file_watch_snapshot snapshot;
+    uint64_t scan_serial;
+    ovc_file_watch_snapshot_ref *last;
     ovc_file_watch_changes pending;
-    ovc_mutex mutex;
+    bool lapsed_pending;
+    int64_t lapsed_since_unix_ms;
     ovc_cond changed;
+    OvStoragePlugin_Error *error;
+    OvStoragePlugin_ChangeSink sink;
+    bool push;
+    bool ready;
     bool canceled;
     bool exhausted;
+    ovc_file_watch_state state;
     OvStoragePlugin_CancelTokenFFI cancel;
     bool has_cancel;
     uint64_t cancel_subscription;
 #if defined(OVC_FILE_BACKEND_TEST_MAIN)
     ovc_completion_latch *test_wait_entered;
+    ovc_completion_latch *test_error_delivery_release;
 #endif
-} ovc_file_watcher;
+};
 
 /* ------------------------------------------------------------------------- */
 /* Allocation and ABI-value ownership helpers.
@@ -464,6 +777,28 @@ static OvStoragePlugin_Error *ovc_file_error(
     return error;
 }
 
+static void ovc_file_error_set_identity(OvStoragePlugin_Error *error,
+                                        const char *etag,
+                                        size_t etag_length)
+{
+    error->context = (OvStoragePlugin_ErrorContextV1 *)
+        ovc_file_abi_callocate(1, sizeof(*error->context));
+    error->context->kind = OvStoragePlugin_ErrorContextKindV1_Identity;
+    if (etag != NULL) {
+        error->context->identity.new_etag.present = true;
+        error->context->identity.new_etag.value.ptr =
+            (char *)ovc_file_abi_allocate(etag_length == 0 ? 1 : etag_length);
+        error->context->identity.new_etag.value.len = etag_length;
+        if (etag_length != 0) {
+            memcpy(error->context->identity.new_etag.value.ptr,
+                   etag,
+                   etag_length);
+        } else {
+            error->context->identity.new_etag.value.ptr[0] = '\0';
+        }
+    }
+}
+
 static void ovc_file_complete_error(
     OvStoragePlugin_OnComplete on_complete,
     void *user_data,
@@ -543,9 +878,8 @@ static OvStoragePlugin_ErrorCode ovc_file_errno_code(int native_error)
  * a path (ENOTDIR, a race with the parent being replaced), or cycles back on
  * itself (ELOOP). A followed stat answering one of these is the case the
  * no-follow fallback exists for: the link is there but its target is not.
- * Every other errno -- EACCES, EIO, ... -- denotes a real failure the
- * caller needs to see, not an absent target, so it is never skipped or
- * masked by a successful fallback. */
+ * Other errors do not establish absence. POSIX enumeration separately
+ * checks whether a failed follow-stat was for a known link. */
 static bool ovc_file_stat_error_means_absent(int native_error)
 {
     switch (native_error) {
@@ -560,11 +894,56 @@ static bool ovc_file_stat_error_means_absent(int native_error)
     }
 }
 
+#if defined(_WIN32)
+/* The debug line a delivered error that names a Win32 primitive's stage is
+ * logged with: this target, and the message after this prefix. */
+#define OVC_FILE_WIN32_LOG_TARGET "ovstorage.file.win32"
+#define OVC_FILE_WIN32_LOG_PREFIX "file operation failed: "
+
+/* The error ovc_file_native_error last built on this thread from a Win32
+ * primitive's failure record, until the task attempt that built it ends
+ * (ovc_file_task_attempt logs it at debug when it is the task's result) or
+ * the error is destroyed. Identity only; never dereferenced through here. */
+static OVC_WIN32_PRIMITIVES_THREAD_LOCAL const OvStoragePlugin_Error
+    *g_ovc_file_win32_error;
+#endif
+
+static void ovc_file_error_append(OvStoragePlugin_Error *error,
+                                  const char *suffix);
+
+/* The error for a native call that failed with `native_error`. On Windows,
+ * when that errno came from a Win32 file primitive, the message ends with
+ * the primitive's stage and raw Win32 error
+ * (ovc_win32_failure_format), so a PermissionDenied says which call refused
+ * and how, not only "Permission denied". */
 static OvStoragePlugin_Error *ovc_file_native_error(
     int native_error,
     const char *operation,
     const char *path)
 {
+#if defined(_WIN32)
+    ovc_win32_failure failure;
+
+    if (ovc_win32_errno_failure(native_error, &failure)) {
+        OvStoragePlugin_Error *error;
+        char detail[256];
+        char suffix[260];
+
+        /* Appended past ovc_file_error's fixed buffer, so a path long enough
+         * to fill it cannot cut the stage and code off. */
+        error = ovc_file_error(ovc_file_errno_code(native_error),
+                               "%s `%s`: %s",
+                               operation,
+                               path == NULL ? "" : path,
+                               ovc_file_strerror(native_error));
+        (void)snprintf(suffix, sizeof(suffix), " (%s)",
+                       ovc_win32_failure_format(&failure, detail,
+                                                sizeof(detail)));
+        ovc_file_error_append(error, suffix);
+        g_ovc_file_win32_error = error;
+        return error;
+    }
+#endif
     return ovc_file_error(ovc_file_errno_code(native_error),
                           "%s `%s`: %s",
                           operation,
@@ -580,8 +959,36 @@ static void ovc_file_error_destroy(OvStoragePlugin_Error *error)
     if (error == NULL) {
         return;
     }
+#if defined(_WIN32)
+    if (g_ovc_file_win32_error == error) {
+        g_ovc_file_win32_error = NULL;
+    }
+#endif
     ovc_pval_error_clear(error);
     ovc_abi_free(error);
+}
+
+/* Append `suffix` to `error`'s message, keeping its code and context. */
+static void ovc_file_error_append(OvStoragePlugin_Error *error,
+                                  const char *suffix)
+{
+    size_t suffix_length;
+    char *message;
+
+    suffix_length = strlen(suffix);
+    if (error == NULL || suffix_length == 0 ||
+        error->message_len > SIZE_MAX - suffix_length) {
+        return;
+    }
+    message = (char *)ovc_file_abi_allocate(error->message_len +
+                                            suffix_length);
+    if (error->message_len != 0) {
+        memcpy(message, error->message_ptr, error->message_len);
+    }
+    memcpy(message + error->message_len, suffix, suffix_length);
+    ovc_abi_free(error->message_ptr);
+    error->message_ptr = message;
+    error->message_len += suffix_length;
 }
 
 static void ovc_file_key_value_list_clear(
@@ -838,6 +1245,12 @@ static void ovc_file_connection_ffi_clear(
     if (connection->owning_target.present) {
         ovc_file_str_clear(&connection->owning_target.value);
     }
+    if (connection->access_mode.present) {
+        ovc_file_str_clear(&connection->access_mode.value);
+    }
+    if (connection->realm.present) {
+        ovc_file_str_clear(&connection->realm.value);
+    }
     memset(connection, 0, sizeof(*connection));
 }
 #endif
@@ -867,6 +1280,7 @@ static OvStoragePlugin_Capabilities ovc_file_capabilities(void)
     capabilities.has_real_directories = true;
     capabilities.supports_write = true;
     capabilities.supports_delete = true;
+    capabilities.supports_if_match_delete = true;
     capabilities.supports_list = true;
     capabilities.supports_recursive_list = true;
     capabilities.populates_subdirectory_metadata = true;
@@ -892,6 +1306,9 @@ static void ovc_file_descriptor_fill(
     OvStoragePlugin_LayerKindDescriptor *out)
 {
     OvStoragePlugin_ConfigField *root;
+    OvStoragePlugin_ConfigField *case_insensitive;
+    OvStoragePlugin_ConfigField *held_name_wait;
+    OvStoragePlugin_ConfigField *confine_to_root;
 
     memset(out, 0, sizeof(*out));
     out->struct_size = sizeof(*out);
@@ -908,8 +1325,8 @@ static void ovc_file_descriptor_fill(
     out->description.value = ovc_file_owned_string(OVC_FILE_DESCRIPTION);
 
     out->config_schema.ptr = (OvStoragePlugin_ConfigField *)
-        ovc_file_abi_callocate(1, sizeof(*out->config_schema.ptr));
-    out->config_schema.len = 1;
+        ovc_file_abi_callocate(4, sizeof(*out->config_schema.ptr));
+    out->config_schema.len = 4;
     root = &out->config_schema.ptr[0];
     root->key = ovc_file_owned_string("root");
     root->display_name = ovc_file_owned_string("Root");
@@ -920,6 +1337,45 @@ static void ovc_file_descriptor_fill(
         "file:// root or absolute filesystem path exposed by this connection");
     root->example.present = true;
     root->example.value = ovc_file_owned_string("file:///tmp/ovstorage/");
+
+    case_insensitive = &out->config_schema.ptr[1];
+    case_insensitive->key = ovc_file_owned_string("case_insensitive");
+    case_insensitive->display_name = ovc_file_owned_string("Case insensitive");
+    case_insensitive->kind.tag = OvStoragePlugin_ConfigFieldKindTag_Bool;
+    case_insensitive->default_.present = true;
+    case_insensitive->default_.value.tag = OvStoragePlugin_ConfigValueTag_Bool;
+    case_insensitive->default_.value.bool_value = OVC_FILE_CASE_INSENSITIVE_DEFAULT;
+    case_insensitive->help.present = true;
+    case_insensitive->help.value = ovc_file_owned_string(
+        "Match root paths with ASCII case folding; defaults to true on Windows");
+
+    held_name_wait = &out->config_schema.ptr[2];
+    held_name_wait->key = ovc_file_owned_string("held_name_wait_ms");
+    held_name_wait->display_name =
+        ovc_file_owned_string("Held name wait (ms)");
+    held_name_wait->kind.tag = OvStoragePlugin_ConfigFieldKindTag_Integer;
+    held_name_wait->default_.present = true;
+    held_name_wait->default_.value.tag = OvStoragePlugin_ConfigValueTag_Int;
+    held_name_wait->default_.value.int_value =
+        OVC_FILE_HELD_NAME_WAIT_MS_DEFAULT;
+    held_name_wait->help.present = true;
+    held_name_wait->help.value = ovc_file_owned_string(
+        "Windows: how long a delete, rename or write publish waits for "
+        "another process to stop holding the name without sharing delete "
+        "before reporting PermissionDenied; 0 makes one attempt. The "
+        "caller's cancel token ends the wait sooner");
+
+    confine_to_root = &out->config_schema.ptr[3];
+    confine_to_root->key = ovc_file_owned_string("confine_to_root");
+    confine_to_root->display_name = ovc_file_owned_string("Confine to root");
+    confine_to_root->kind.tag = OvStoragePlugin_ConfigFieldKindTag_Bool;
+    confine_to_root->default_.present = true;
+    confine_to_root->default_.value.tag = OvStoragePlugin_ConfigValueTag_Bool;
+    confine_to_root->default_.value.bool_value = false;
+    confine_to_root->help.present = true;
+    confine_to_root->help.value = ovc_file_owned_string(
+        "Deny an address whose path resolves, through a symlink, outside "
+        "the root; off by default, so in-root symlinks are followed");
 
     out->credential_schema.ptr = (OvStoragePlugin_CredentialField *)
         ovc_file_abi_allocate(sizeof(*out->credential_schema.ptr));
@@ -1035,7 +1491,11 @@ static bool ovc_file_connection_clone_native(
     out->root_path = ovc_file_string_duplicate(source->root_path);
     out->canonical_root = ovc_file_string_duplicate(source->canonical_root);
     out->display_name = ovc_file_string_duplicate(source->display_name);
+    out->scheme_root = source->scheme_root;
+    out->case_insensitive = source->case_insensitive;
+    out->confine_to_root = source->confine_to_root;
     out->persisted = source->persisted;
+    out->held_name_wait_ms = source->held_name_wait_ms;
     out->last_probed_unix_ms = source->last_probed_unix_ms;
     return true;
 }
@@ -1078,6 +1538,12 @@ static void ovc_file_root_info_fill(
     memset(out, 0, sizeof(*out));
     out->struct_size = sizeof(*out);
     out->root = ovc_file_owned_string(connection->root_url);
+    out->case_insensitive = connection->case_insensitive;
+    /* A whole-object read hands back a LocalDelegate on the stored file
+     * itself (see ovc_file_read), so this root's content is already local:
+     * a cache above this backend would only copy local bytes.  Same claim
+     * the Rust file backend makes in `FileLayer::root_info`. */
+    out->flags = OvStoragePlugin_RootInfo_READS_IN_PLACE;
     out->layer_kind = ovc_file_owned_string(OVC_FILE_KIND);
     out->connection_id.present = true;
     out->connection_id.value.id = ovc_file_owned_string(connection->id);
@@ -1097,6 +1563,206 @@ static void ovc_file_root_info_fill(
     out->user_metadata.ptr = (OvStoragePlugin_KeyValuePair *)
         ovc_file_abi_allocate(sizeof(*out->user_metadata.ptr));
     out->user_metadata.len = 0;
+}
+
+/* The root an unscoped Layer publishes: the synthetic `file:///` directory.
+ * No connection owns it, so it carries no connection id or owning target and
+ * reports the programmatic static source, as the Rust host's does.  It
+ * advertises the backend's capabilities, recursive listing included: the
+ * drive descendants it owns support that; only a recursive listing of the
+ * synthetic container itself is refused (see ovc_file_list_result). */
+static void ovc_file_scheme_root_info_fill(OvStoragePlugin_RootInfo *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(*out);
+    out->root = ovc_file_owned_string(OVC_FILE_SCHEME_ROOT);
+    out->case_insensitive = OVC_FILE_CASE_INSENSITIVE_DEFAULT;
+    /* The synthetic scheme root is served by the same read path as a scoped
+     * root, so it makes the same in-place claim. */
+    out->flags = OvStoragePlugin_RootInfo_READS_IN_PLACE;
+    out->layer_kind = ovc_file_owned_string(OVC_FILE_KIND);
+    out->capabilities = ovc_file_capabilities();
+    out->range_read_strategy = OvStoragePlugin_RangeReadStrategy_Native;
+    out->source.tag = OvStoragePlugin_RouteSourceTag_Static;
+    out->source.layer = OvStoragePlugin_ConfigLayer_Programmatic;
+    out->visible = true;
+    out->visibility = OvStoragePlugin_AddressVisibility_Visible;
+    out->user_metadata.ptr = (OvStoragePlugin_KeyValuePair *)
+        ovc_file_abi_allocate(sizeof(*out->user_metadata.ptr));
+    out->user_metadata.len = 0;
+}
+
+/* Every hold of a layer's mutex goes through these helpers.
+ *
+ * Address resolution takes the mutex for every request, reads included, so
+ * nothing may wait inside it. The Win32 file primitives can wait out a
+ * transient hold (win32_file_primitives.h); under the mutex they make a
+ * single attempt instead, through a scope with a deadline of 0.
+ * ovc_file_layer_unlock() reports whether one of them failed on such a hold,
+ * and a locked step that changes the namespace then hands the operation to
+ * ovc_file_resume_after_hold, which runs it again later from its
+ * precondition checks, which may have changed in between. On POSIX nothing
+ * is ever held and every step runs once. */
+static void ovc_file_layer_lock(ovc_file_layer *layer)
+{
+    (void)ovc_mutex_lock(&layer->mutex);
+    ovc_transient_retry_begin(0);
+}
+
+static bool ovc_file_layer_lock_for_lookup(ovc_file_layer *layer, bool *needs_io)
+{
+    if (needs_io == NULL) {
+        ovc_file_layer_lock(layer);
+        return true;
+    }
+    if (ovc_mutex_trylock(&layer->mutex) != 0) {
+        *needs_io = true;
+        return false;
+    }
+    ovc_transient_retry_begin(0);
+    return true;
+}
+
+static bool ovc_file_layer_unlock(ovc_file_layer *layer)
+{
+    bool held;
+
+    held = ovc_transient_retry_end() != 0;
+    (void)ovc_mutex_unlock(&layer->mutex);
+    return held;
+}
+
+static char *ovc_file_resolve_path(ovc_file_layer *layer,
+                                   const char *address,
+                                   ovc_file_connection *out_connection,
+                                   OvStoragePlugin_Error **out_error);
+
+/* The `held_name_wait_ms` of the connection that serves the name `task`
+ * changes (the destination of a copy or rename), or the schema default when
+ * no connection serves it. */
+static int64_t ovc_file_task_held_name_wait_ms(ovc_file_task *task)
+{
+    ovc_file_connection connection;
+    OvStoragePlugin_Error *error;
+    const char *address;
+    char *path;
+    int64_t wait_ms;
+
+    address = task->kind == OVC_FILE_TASK_COPY ||
+                      task->kind == OVC_FILE_TASK_RENAME
+                  ? task->payload.transfer.destination
+                  : task->address;
+    memset(&connection, 0, sizeof(connection));
+    error = NULL;
+    wait_ms = OVC_FILE_HELD_NAME_WAIT_MS_DEFAULT;
+    path = ovc_file_resolve_path(task->layer, address, &connection, &error);
+    if (path != NULL && connection.id != NULL) {
+        wait_ms = connection.held_name_wait_ms;
+    }
+    free(path);
+    if (error != NULL) {
+        ovc_file_error_destroy(error);
+    }
+    ovc_file_connection_destroy(&connection);
+    return wait_ms;
+}
+
+/* After a locked step of `task` that failed with `*error` and was `held`:
+ * discard `*error`, mark the task to run again at the next backoff step, and
+ * return true; the step then unwinds without completing, keeping only what
+ * the next attempt resumes from in the task, and ovc_file_task_run queues
+ * that attempt with ovc_runtime_submit_after. Otherwise leave `*error` as
+ * the step's result and return false.
+ *
+ * The wait holds neither the layer mutex nor a runtime worker: the runtime
+ * is process-global and small (two workers in the cc-test process), and a
+ * worker sleeping through a hold is one every other request in the process
+ * queues behind.
+ *
+ * The wait lasts until the hold is released, the caller's cancel token
+ * fires (the next attempt reports Cancelled), or the connection's
+ * configured `held_name_wait_ms` has passed since the operation's first held
+ * attempt, when the hold's own error (PermissionDenied) is reported. The
+ * plugin ABI carries no per-request timeout, so the deadline is the
+ * connection's configuration, defaulting to what the config schema declares
+ * (OVC_FILE_HELD_NAME_WAIT_MS_DEFAULT). Holders that share delete (a
+ * scanner) no longer block a delete or rename at all (POSIX semantics,
+ * win32_file_primitives.h), so this waits only for a holder that has said
+ * the name must not go away while it is open, or for a denying DACL, which
+ * looks the same from outside. */
+static bool ovc_file_resume_after_hold(ovc_file_task *task,
+                                       bool held,
+                                       OvStoragePlugin_Error **error)
+{
+    uint64_t due;
+
+    if (!held || *error == NULL) {
+        return false;
+    }
+    if (!task->hold_wait_started) {
+        uint64_t wait_ms;
+        uint64_t now;
+
+        /* Saturating: a wait too long to represent (INT64_MAX ms, a natural
+         * spelling of "until release or cancel") never expires. */
+        wait_ms = (uint64_t)ovc_file_task_held_name_wait_ms(task);
+        now = ovc_monotonic_ns();
+        ovc_transient_wait_init(
+            &task->hold_wait,
+            wait_ms > (UINT64_MAX - now) / UINT64_C(1000000)
+                ? UINT64_MAX
+                : now + wait_ms * UINT64_C(1000000));
+        task->hold_wait_started = true;
+    }
+    if (!ovc_transient_wait_next(&task->hold_wait, &due)) {
+        char suffix[128];
+
+        (void)snprintf(suffix,
+                       sizeof(suffix),
+                       "; the name stayed held for the whole "
+                       "held_name_wait_ms (%lld ms)",
+                       (long long)ovc_file_task_held_name_wait_ms(task));
+        ovc_file_error_append(*error, suffix);
+        return false;
+    }
+    ovc_file_error_destroy(*error);
+    *error = NULL;
+    task->resume_pending = true;
+    task->resume_at_ns = due;
+    return true;
+}
+
+/* True when the Layer serves the synthetic `file:///` directory: the scheme
+ * root is synthetic here, and the Layer has no connection or has one whose
+ * root is `file:///`.  When a connection owns the root and `out_connection`
+ * is given, it receives a copy of the first such connection; otherwise it is
+ * left untouched. */
+static bool ovc_file_layer_serves_scheme_root(
+    ovc_file_layer *layer,
+    ovc_file_connection *out_connection,
+    bool *needs_io)
+{
+    bool serves;
+    size_t index;
+
+    if (!ovc_file_layer_lock_for_lookup(layer, needs_io)) {
+        return false;
+    }
+    serves = layer->synthetic_scheme_root && layer->connection_count == 0;
+    for (index = 0; layer->synthetic_scheme_root &&
+                    index < layer->connection_count;
+         ++index) {
+        if (layer->connections[index].scheme_root) {
+            serves = true;
+            if (out_connection != NULL) {
+                (void)ovc_file_connection_clone_native(
+                    &layer->connections[index], out_connection);
+            }
+            break;
+        }
+    }
+    (void)ovc_file_layer_unlock(layer);
+    return serves;
 }
 
 #if defined(OVC_FILE_BACKEND_TEST_MAIN)
@@ -1147,45 +1813,23 @@ static void ovc_file_root_info_clear(OvStoragePlugin_RootInfo *root)
 
 #if defined(_WIN32)
 
+static void ovc_file_win32_prepare_ntdll(void);
+static bool ovc_file_win32_last_status_delete_pending(void);
+static bool ovc_file_test_win32_attributes_refused(const wchar_t *path_or_name,
+                                                   DWORD *out_error);
+
 static wchar_t *ovc_file_utf8_to_wide(const char *value)
 {
-    int count;
     wchar_t *wide;
 
     if (value == NULL) {
-        errno = EINVAL;
+        ovc_errno_set(EINVAL);
         return NULL;
     }
-    count = MultiByteToWideChar(CP_UTF8,
-                                MB_ERR_INVALID_CHARS,
-                                value,
-                                -1,
-                                NULL,
-                                0);
-    if (count <= 0) {
-        ovc_win32_set_errno(GetLastError());
-        return NULL;
-    }
-    if ((size_t)count > SIZE_MAX / sizeof(*wide)) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    wide = (wchar_t *)malloc((size_t)count * sizeof(*wide));
+    /* All native backend paths, including search patterns, use extended-length paths. */
+    wide = ovc_utf8_path_to_wide(value);
     if (wide == NULL) {
-        return NULL;
-    }
-    if (MultiByteToWideChar(CP_UTF8,
-                            MB_ERR_INVALID_CHARS,
-                            value,
-                            -1,
-                            wide,
-                            count) <= 0) {
-        DWORD error;
-
-        error = GetLastError();
-        free(wide);
-        ovc_win32_set_errno(error);
-        return NULL;
+        ovc_win32_set_errno(GetLastError());
     }
     return wide;
 }
@@ -1230,43 +1874,147 @@ static void ovc_file_win32_info_to_stat(
     out->mtime_unix_ms = out->mtime_unix_nanos / INT64_C(1000000);
 }
 
-/* `out_win32_error` is set to the raw `GetLastError()` value on failure and
- * left untouched on success; callers that only need the translated `errno`
- * (i.e. everyone but the dangling-link fallback below) pass NULL. */
-static int ovc_file_native_stat_path_ex(const char *path,
-                                        ovc_file_stat *out,
-                                        DWORD *out_win32_error)
+static void ovc_file_win32_find_record_stat(const WIN32_FIND_DATAW *record,
+                                            ovc_file_stat *out)
+{
+    ovc_file_win32_info_to_stat(record->dwFileAttributes,
+                                record->nFileSizeHigh,
+                                record->nFileSizeLow,
+                                record->ftLastWriteTime,
+                                out);
+}
+
+static bool ovc_file_win32_stat_refused(DWORD error)
+{
+    return error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED ||
+           error == ERROR_LOCK_VIOLATION;
+}
+
+static const wchar_t *ovc_file_win32_final_component(const wchar_t *wide)
+{
+    const wchar_t *name = wide;
+
+    for (; *wide != L'\0'; ++wide) {
+        if (*wide == L'\\' || *wide == L'/') {
+            name = wide + 1;
+        }
+    }
+    return name;
+}
+
+static int ovc_file_win32_find_exact_record(const wchar_t *wide,
+                                            WIN32_FIND_DATAW *out)
+{
+    const wchar_t *name = ovc_file_win32_final_component(wide);
+    WIN32_FIND_DATAW record;
+    HANDLE search;
+
+    if (*name == L'\0' || wcspbrk(name, L"*?<>\"") != NULL) {
+        ovc_errno_set(EINVAL);
+        return -1;
+    }
+    search = FindFirstFileW(wide, &record);
+    if (search == INVALID_HANDLE_VALUE) {
+        ovc_win32_set_errno(GetLastError());
+        return -1;
+    }
+    (void)FindClose(search);
+    if (CompareStringOrdinal(record.cFileName, -1, name, -1, TRUE) != CSTR_EQUAL &&
+        CompareStringOrdinal(record.cAlternateFileName, -1, name, -1, TRUE) != CSTR_EQUAL) {
+        ovc_errno_set(EINVAL);
+        return -1;
+    }
+    *out = record;
+    return 0;
+}
+
+static int ovc_file_win32_stat_from_record(const wchar_t *wide,
+                                           ovc_file_stat *out)
+{
+    WIN32_FIND_DATAW record;
+
+    if (ovc_file_win32_find_exact_record(wide, &record) != 0) {
+        return -1;
+    }
+    ovc_file_win32_find_record_stat(&record, out);
+    return 0;
+}
+
+/* A directory entry describes a delete-pending name as absent. For a
+ * watched root the scheduler needs the denial so it can release its handle
+ * and rescan. Mutation preconditions also require a successful live query. */
+static int ovc_file_native_stat_path_raw(const char *path,
+                                         ovc_file_stat *out,
+                                         DWORD *out_win32_error,
+                                         bool pending_is_absent)
 {
     wchar_t *wide;
     WIN32_FILE_ATTRIBUTE_DATA data;
+    DWORD error;
 
     wide = ovc_file_utf8_to_wide(path);
     if (wide == NULL) {
         return -1;
     }
-    if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) {
-        DWORD error;
-
-        error = GetLastError();
-        free(wide);
-        if (out_win32_error != NULL) {
-            *out_win32_error = error;
+    if (!ovc_file_test_win32_attributes_refused(wide, &error)) {
+        if (pending_is_absent) {
+            /* Resolving RtlGetLastNtStatus after the query can disturb its status. */
+            ovc_file_win32_prepare_ntdll();
         }
-        ovc_win32_set_errno(error);
-        return -1;
+        if (GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) {
+            free(wide);
+            ovc_file_win32_info_to_stat(data.dwFileAttributes,
+                                        data.nFileSizeHigh,
+                                        data.nFileSizeLow,
+                                        data.ftLastWriteTime,
+                                        out);
+            return 0;
+        }
+        error = GetLastError();
+        if (pending_is_absent &&
+            ((error == ERROR_ACCESS_DENIED &&
+              ovc_file_win32_last_status_delete_pending()) ||
+             error == ERROR_DELETE_PENDING)) {
+            error = ERROR_FILE_NOT_FOUND;
+        }
     }
     free(wide);
-    ovc_file_win32_info_to_stat(data.dwFileAttributes,
-                                data.nFileSizeHigh,
-                                data.nFileSizeLow,
-                                data.ftLastWriteTime,
-                                out);
-    return 0;
+    if (out_win32_error != NULL) {
+        *out_win32_error = error;
+    }
+    ovc_win32_set_errno(error == ERROR_DELETE_PENDING ? ERROR_ACCESS_DENIED : error);
+    return -1;
+}
+
+static int ovc_file_native_stat_path_ex(const char *path,
+                                        ovc_file_stat *out,
+                                        DWORD *out_win32_error)
+{
+    DWORD error = ERROR_SUCCESS;
+
+    if (ovc_file_native_stat_path_raw(path, out, &error, true) == 0) {
+        return 0;
+    }
+    if (ovc_file_win32_stat_refused(error)) {
+        wchar_t *wide = ovc_file_utf8_to_wide(path);
+        if (wide != NULL) {
+            int result = ovc_file_win32_stat_from_record(wide, out);
+            free(wide);
+            if (result == 0) {
+                return 0;
+            }
+        }
+        ovc_win32_set_errno(error);
+    }
+    if (error != ERROR_SUCCESS && out_win32_error != NULL) {
+        *out_win32_error = error;
+    }
+    return -1;
 }
 
 static int ovc_file_native_stat_path(const char *path, ovc_file_stat *out)
 {
-    return ovc_file_native_stat_path_ex(path, out, NULL);
+    return ovc_file_native_stat_path_raw(path, out, NULL, false);
 }
 
 static int ovc_file_native_path_is_link(const char *path, bool *out_is_link)
@@ -1298,10 +2046,12 @@ static int ovc_file_native_path_is_link(const char *path, bool *out_is_link)
  * path lookup above fails for a reason that means the target is missing,
  * so a dangling link is reported rather than answered as absent.
  *
- * `CreateFileW` performs an exact lookup and never treats `*` or `?` in
- * `path` as wildcards, unlike `FindFirstFileW`; the caller-derived path
- * must never be handed to a directory-enumeration API, since a wildcard
- * match could silently report a different, unrelated filesystem entry.
+ * As in Go, Rust std and CPython, a refused attribute query can use the
+ * directory record. Only ovc_file_win32_find_exact_record may enumerate
+ * the caller's path for stat. It rejects wildcard components and checks
+ * the returned long and short names. If neither matches, stat preserves
+ * the refusal. A mutation precondition requires live metadata and queries
+ * the attributes directly. The no-follow CreateFileW lookup here is also exact.
  *
  * The fallback runs for `ovc_file_stat_error_means_absent` first failures,
  * and also for a raw `ERROR_INVALID_NAME` from the initial lookup: `*` or
@@ -1323,17 +2073,22 @@ static int ovc_file_native_path_is_link(const char *path, bool *out_is_link)
  * exist at all), rather than surfacing the unrelated errno the shared
  * translation happens to produce for `ERROR_INVALID_NAME`. */
 static int ovc_file_native_stat_path_or_link(const char *path,
-                                             ovc_file_stat *out)
+                                             ovc_file_stat *out,
+                                             bool allow_record)
 {
     wchar_t *wide;
     HANDLE handle;
     BY_HANDLE_FILE_INFORMATION info;
     int first_errno;
     DWORD first_win32_error;
+    int status;
     bool invalid_name;
 
     first_win32_error = 0;
-    if (ovc_file_native_stat_path_ex(path, out, &first_win32_error) == 0) {
+    status = allow_record
+        ? ovc_file_native_stat_path_ex(path, out, &first_win32_error)
+        : ovc_file_native_stat_path_raw(path, out, &first_win32_error, false);
+    if (status == 0) {
         return 0;
     }
     first_errno = errno;
@@ -1364,6 +2119,54 @@ static int ovc_file_native_stat_path_or_link(const char *path,
     if (!GetFileInformationByHandle(handle, &info)) {
         CloseHandle(handle);
         errno = invalid_name ? ENOENT : first_errno;
+        return -1;
+    }
+    CloseHandle(handle);
+    ovc_file_win32_info_to_stat(info.dwFileAttributes,
+                                info.nFileSizeHigh,
+                                info.nFileSizeLow,
+                                info.ftLastWriteTime,
+                                out);
+    return 0;
+}
+
+/* Stat the object `path` resolves to, as an open of `path` reaches it.
+ * `GetFileAttributesExW` answers for a symbolic link itself, so the plain
+ * lookup above reports the link where a caller needs its target.  A handle
+ * opened for attributes alone, without `FILE_FLAG_OPEN_REPARSE_POINT`,
+ * follows the link and reads no data, so a file whose data cannot be read
+ * still answers.  A link to nothing is absent. */
+static int ovc_file_native_stat_path_follow(const char *path,
+                                            ovc_file_stat *out)
+{
+    wchar_t *wide;
+    HANDLE handle;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD native_error;
+
+    wide = ovc_file_utf8_to_wide(path);
+    if (wide == NULL) {
+        return -1;
+    }
+    handle = CreateFileW(wide,
+                         FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE |
+                             FILE_SHARE_DELETE,
+                         NULL,
+                         OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS,
+                         NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        native_error = GetLastError();
+        free(wide);
+        ovc_win32_set_errno(native_error);
+        return -1;
+    }
+    free(wide);
+    if (!GetFileInformationByHandle(handle, &info)) {
+        native_error = GetLastError();
+        CloseHandle(handle);
+        ovc_win32_set_errno(native_error);
         return -1;
     }
     CloseHandle(handle);
@@ -1429,20 +2232,28 @@ static ovc_file ovc_file_native_create_new(const char *path)
     if (wide == NULL) {
         return OVC_INVALID_FILE;
     }
-    /* FILE_SHARE_DELETE lets MoveFileExW publish the staging file while
+    /* FILE_SHARE_DELETE lets the rename publish the staging file while
      * the writer's handle, and the lock it carries, is still open. */
-    handle = CreateFileW(wide,
-                         GENERIC_WRITE | GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE |
-                             FILE_SHARE_DELETE,
-                         NULL,
-                         CREATE_NEW,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                         NULL);
+    handle = ovc_win32_create_file(wide,
+                                   GENERIC_WRITE | GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                       FILE_SHARE_DELETE,
+                                   NULL,
+                                   CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL |
+                                       FILE_FLAG_OVERLAPPED,
+                                   ovc_win32_transient_deadline());
     if (handle == INVALID_HANDLE_VALUE) {
         DWORD error;
 
         error = GetLastError();
+        ovc_win32_transient_note_failure(
+            error,
+            wide,
+            ovc_win32_create_file_denials(GENERIC_WRITE | GENERIC_READ,
+                                          FILE_ATTRIBUTE_NORMAL |
+                                              FILE_FLAG_OVERLAPPED),
+            OVC_WIN32_LAST_FAILURE);
         free(wide);
         ovc_win32_set_errno(error);
         return OVC_INVALID_FILE;
@@ -1488,7 +2299,7 @@ static int ovc_file_native_lock_exclusive_nonblocking(ovc_file file)
     }
     error = GetLastError();
     if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING) {
-        errno = EWOULDBLOCK;
+        ovc_errno_set(EWOULDBLOCK);
         return -1;
     }
     ovc_win32_set_errno(error);
@@ -1537,9 +2348,9 @@ static ovc_file ovc_file_native_open_probe(const char *path, int access)
          (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
         CloseHandle(handle);
 #ifdef ELOOP
-        errno = ELOOP;
+        ovc_errno_set(ELOOP);
 #else
-        errno = EINVAL;
+        ovc_errno_set(EINVAL);
 #endif
         return OVC_INVALID_FILE;
     }
@@ -1632,11 +2443,16 @@ static int ovc_file_native_unlink(const char *path)
     if (wide == NULL) {
         return -1;
     }
-    removed = DeleteFileW(wide);
+    removed = ovc_win32_delete_file(wide, ovc_win32_transient_deadline());
     if (!removed) {
         DWORD error;
 
         error = GetLastError();
+        ovc_win32_transient_note_failure(
+            error,
+            wide,
+            OVC_WIN32_DELETE_FILE_DENIALS,
+            OVC_WIN32_LAST_FAILURE);
         free(wide);
         ovc_win32_set_errno(error);
         return -1;
@@ -1659,14 +2475,20 @@ static int ovc_file_native_rename_replace(const char *source,
         free(destination_wide);
         return -1;
     }
-    moved = MoveFileExW(source_wide,
-                        destination_wide,
-                        MOVEFILE_REPLACE_EXISTING |
-                            MOVEFILE_WRITE_THROUGH);
+    moved = ovc_win32_move_file(source_wide,
+                                destination_wide,
+                                MOVEFILE_REPLACE_EXISTING |
+                                    MOVEFILE_WRITE_THROUGH,
+                                ovc_win32_transient_deadline());
     if (!moved) {
         DWORD error;
 
         error = GetLastError();
+        ovc_win32_transient_note_failure(
+            error,
+            destination_wide,
+            OVC_WIN32_MOVE_FILE_DENIALS,
+            OVC_WIN32_LAST_FAILURE);
         free(source_wide);
         free(destination_wide);
         ovc_win32_set_errno(error);
@@ -1686,11 +2508,17 @@ static int ovc_file_native_mkdir(const char *path)
     if (wide == NULL) {
         return -1;
     }
-    created = CreateDirectoryW(wide, NULL);
+    created = ovc_win32_create_directory(
+        wide, NULL, ovc_win32_transient_deadline());
     if (!created) {
         DWORD error;
 
         error = GetLastError();
+        ovc_win32_transient_note_failure(
+            error,
+            wide,
+            OVC_WIN32_CREATE_DIRECTORY_DENIALS,
+            OVC_WIN32_LAST_FAILURE);
         free(wide);
         ovc_win32_set_errno(error);
         return -1;
@@ -1708,11 +2536,17 @@ static int ovc_file_native_rmdir(const char *path)
     if (wide == NULL) {
         return -1;
     }
-    removed = RemoveDirectoryW(wide);
+    removed = ovc_win32_remove_directory(wide,
+                                         ovc_win32_transient_deadline());
     if (!removed) {
         DWORD error;
 
         error = GetLastError();
+        ovc_win32_transient_note_failure(
+            error,
+            wide,
+            OVC_WIN32_REMOVE_DIRECTORY_DENIALS,
+            OVC_WIN32_LAST_FAILURE);
         free(wide);
         ovc_win32_set_errno(error);
         return -1;
@@ -1814,18 +2648,22 @@ static int ovc_file_native_preserve_destination_permissions(
     return 0;
 }
 
+static char *ovc_file_native_handle_realpath(HANDLE handle);
+
 static char *ovc_file_native_realpath(const char *path)
 {
     wchar_t *wide;
-    wchar_t *resolved;
-    const wchar_t *without_device_prefix;
     HANDLE handle;
-    DWORD needed;
-    int utf8_count;
     char *utf8;
+    DWORD error;
 
     wide = ovc_file_utf8_to_wide(path);
     if (wide == NULL) {
+        return NULL;
+    }
+    if (ovc_file_test_win32_attributes_refused(wide, &error)) {
+        free(wide);
+        ovc_win32_set_errno(error);
         return NULL;
     }
     handle = CreateFileW(wide,
@@ -1841,6 +2679,21 @@ static char *ovc_file_native_realpath(const char *path)
         ovc_win32_set_errno(GetLastError());
         return NULL;
     }
+    utf8 = ovc_file_native_handle_realpath(handle);
+    CloseHandle(handle);
+    return utf8;
+}
+
+/* The final path of an open handle, in the spelling
+ * ovc_file_native_realpath returns, or NULL with errno set. */
+static char *ovc_file_native_handle_realpath(HANDLE handle)
+{
+    wchar_t *resolved;
+    const wchar_t *without_device_prefix;
+    DWORD needed;
+    int utf8_count;
+    char *utf8;
+
     needed = GetFinalPathNameByHandleW(handle,
                                        NULL,
                                        0,
@@ -1850,18 +2703,15 @@ static char *ovc_file_native_realpath(const char *path)
         DWORD error;
 
         error = GetLastError();
-        CloseHandle(handle);
         ovc_win32_set_errno(error);
         return NULL;
     }
     if ((size_t)needed + 1 > SIZE_MAX / sizeof(*resolved)) {
-        CloseHandle(handle);
-        errno = ENOMEM;
+        ovc_errno_set(ENOMEM);
         return NULL;
     }
     resolved = (wchar_t *)malloc(((size_t)needed + 1) * sizeof(*resolved));
     if (resolved == NULL) {
-        CloseHandle(handle);
         return NULL;
     }
     if (GetFinalPathNameByHandleW(handle,
@@ -1872,12 +2722,10 @@ static char *ovc_file_native_realpath(const char *path)
         DWORD error;
 
         error = GetLastError();
-        CloseHandle(handle);
         free(resolved);
         ovc_win32_set_errno(error);
         return NULL;
     }
-    CloseHandle(handle);
     without_device_prefix = resolved;
     if (wcsncmp(resolved, L"\\\\?\\", 4) == 0) {
         without_device_prefix += 4;
@@ -1937,7 +2785,7 @@ static int ovc_file_stat_from_posix(const struct stat *native,
     long nanoseconds;
 
     if (native->st_size < 0) {
-        errno = EIO;
+        ovc_errno_set(EIO);
         return -1;
     }
 #if defined(__APPLE__)
@@ -1950,7 +2798,7 @@ static int ovc_file_stat_from_posix(const struct stat *native,
     if (nanoseconds < 0 || nanoseconds >= 1000000000L ||
         seconds > (INT64_MAX - nanoseconds) / INT64_C(1000000000) ||
         seconds < (INT64_MIN + nanoseconds) / INT64_C(1000000000)) {
-        errno = EOVERFLOW;
+        ovc_errno_set(EOVERFLOW);
         return -1;
     }
     memset(out, 0, sizeof(*out));
@@ -1973,6 +2821,15 @@ static int ovc_file_native_stat_path(const char *path, ovc_file_stat *out)
         return -1;
     }
     return ovc_file_stat_from_posix(&native, out);
+}
+
+/* Stat the object `path` resolves to, as an open of `path` reaches it.
+ * `fstatat` without `AT_SYMLINK_NOFOLLOW` follows a link, so the plain
+ * lookup is that answer. */
+static int ovc_file_native_stat_path_follow(const char *path,
+                                            ovc_file_stat *out)
+{
+    return ovc_file_native_stat_path(path, out);
 }
 
 /* `ovc_file_native_stat_path` follows a symlink, which is right for every
@@ -2001,11 +2858,13 @@ static int ovc_file_native_stat_path(const char *path, ovc_file_stat *out)
  * (EACCES on a target-path component, EIO, ...) must keep reporting that
  * failure, not the link's own successful metadata. */
 static int ovc_file_native_stat_path_or_link(const char *path,
-                                             ovc_file_stat *out)
+                                             ovc_file_stat *out,
+                                             bool allow_record)
 {
     struct stat native;
     int first_errno;
 
+    (void)allow_record;
     if (ovc_file_native_stat_path(path, out) == 0) {
         return 0;
     }
@@ -2258,7 +3117,7 @@ static int ovc_file_native_sync_parent(const char *path)
 {
 #if defined(_WIN32)
     (void)path;
-    /* MoveFileExW(MOVEFILE_WRITE_THROUGH) provides the Win32 commit barrier. */
+    /* The rename with MOVEFILE_WRITE_THROUGH is the Win32 commit barrier. */
     return 0;
 #else
     char *parent;
@@ -2270,7 +3129,7 @@ static int ovc_file_native_sync_parent(const char *path)
     separator = strrchr(parent, '/');
     if (separator == NULL) {
         free(parent);
-        errno = EINVAL;
+        ovc_errno_set(EINVAL);
         return -1;
     }
     if (separator == parent) {
@@ -2344,6 +3203,135 @@ static int ovc_file_hex_value(char value)
     return -1;
 }
 
+/* The number of dots in a dot segment as the WHATWG URL parser reads it: 1
+ * for `.`, 2 for `..`, either dot possibly spelled `%2e` (any case), and 0
+ * for any other segment. */
+static size_t ovc_file_dot_segment_dots(const char *segment, size_t length)
+{
+    size_t at;
+    size_t dots;
+
+    at = 0;
+    dots = 0;
+    while (at < length) {
+        if (segment[at] == '.') {
+            at += 1;
+        } else if (length - at >= 3 && segment[at] == '%' &&
+                   segment[at + 1] == '2' &&
+                   (segment[at + 2] == 'e' || segment[at + 2] == 'E')) {
+            at += 3;
+        } else {
+            return 0;
+        }
+        dots += 1;
+    }
+    return dots <= 2 ? dots : 0;
+}
+
+/* True when a segment spells a Windows drive letter (`C:` or `C|`). The URL
+ * parser never removes one with a later `..`. */
+static bool ovc_file_is_drive_segment(const char *segment, size_t length)
+{
+    return length == 2 &&
+           ((segment[0] >= 'A' && segment[0] <= 'Z') ||
+            (segment[0] >= 'a' && segment[0] <= 'z')) &&
+           (segment[1] == ':' || segment[1] == '|');
+}
+
+/* A path separator in a special-scheme URL: `/`, and `\` as the WHATWG
+ * parser reads it on every platform. */
+static bool ovc_file_is_url_separator(char character)
+{
+    return character == '/' || character == '\\';
+}
+
+/* True when `url` names the file scheme root: an address the Rust host's
+ * WHATWG parser reads as host-less with the path `/`.  This scanner applies
+ * the parts of that parser a file address can exercise here: an absent,
+ * empty or `localhost` authority; `/` and `\` as separators; `.` and `..`
+ * segments, either dot possibly spelled `%2e`; `..` removing the segment
+ * before it, never climbing above `/` and never removing a drive-letter
+ * segment; and empty segments, dropped while the path is empty and kept as
+ * segments after that.  So `file:`, `file://`, `file:///`, `file:///..`,
+ * `file:///a/b/../..`, `file:\` and `file://localhost` all name it, and
+ * `file:///a/../b` and `file:///a//..` do not.  A query or a fragment does
+ * not either: every file address carrying one is refused by
+ * ovc_file_url_to_path, and the synthetic root follows that rule.  The parser's input preprocessing
+ * (stripping control characters and spaces, removing tabs and newlines,
+ * percent-decoding the host) is not applied. */
+static bool ovc_file_is_scheme_root(const char *url)
+{
+    size_t length;
+    size_t at;
+    size_t depth;
+
+    if (url == NULL) {
+        return false;
+    }
+    length = strlen(url);
+    if (length < 5 || !ovc_file_ascii_equal_nocase(url, "file:", 5) ||
+        strpbrk(url, "?#") != NULL) {
+        return false;
+    }
+    at = 5;
+    if (length - at >= 2 && ovc_file_is_url_separator(url[at]) &&
+        ovc_file_is_url_separator(url[at + 1])) {
+        size_t authority_at;
+        size_t authority_length;
+
+        authority_at = at + 2;
+        at = authority_at;
+        while (at < length && !ovc_file_is_url_separator(url[at])) {
+            ++at;
+        }
+        authority_length = at - authority_at;
+        if (authority_length != 0 &&
+            !(authority_length == 9 &&
+              ovc_file_ascii_equal_nocase(url + authority_at,
+                                          "localhost",
+                                          9))) {
+            return false;
+        }
+    }
+    /* The number of segments still on the path.  An empty segment counts
+     * once the path holds one, so a later `..` removes it; while the path is
+     * empty the parser drops it, which is what absorbs the separators that
+     * start the path. */
+    depth = 0;
+    for (;;) {
+        size_t segment_at;
+        size_t segment_length;
+        size_t dots;
+
+        segment_at = at;
+        while (at < length && !ovc_file_is_url_separator(url[at])) {
+            ++at;
+        }
+        segment_length = at - segment_at;
+        if (segment_length == 0) {
+            if (depth != 0) {
+                ++depth;
+            }
+        } else if (ovc_file_is_drive_segment(url + segment_at,
+                                             segment_length)) {
+            return false;
+        } else {
+            dots = ovc_file_dot_segment_dots(url + segment_at,
+                                             segment_length);
+            if (dots == 0) {
+                ++depth;
+            } else if (dots == 2 && depth != 0) {
+                --depth;
+            }
+        }
+        if (at >= length) {
+            break;
+        }
+        ++at;
+    }
+    return depth == 0;
+}
+
 static char *ovc_file_normalize_native_path(const char *input)
 {
     size_t length;
@@ -2353,7 +3341,7 @@ static char *ovc_file_normalize_native_path(const char *input)
     char *out;
 
     if (input == NULL || !ovc_path_is_absolute(input)) {
-        errno = EINVAL;
+        ovc_errno_set(EINVAL);
         return NULL;
     }
     length = strlen(input);
@@ -2375,7 +3363,7 @@ static char *ovc_file_normalize_native_path(const char *input)
         prefix_length = write_at;
     } else {
         free(out);
-        errno = EINVAL;
+        ovc_errno_set(EINVAL);
         return NULL;
     }
 #else
@@ -2405,7 +3393,7 @@ static char *ovc_file_normalize_native_path(const char *input)
         if (segment_length == 2 && input[segment_start] == '.' &&
             input[segment_start + 1] == '.') {
             free(out);
-            errno = EINVAL;
+            ovc_errno_set(EINVAL);
             return NULL;
         }
         if (write_at > prefix_length &&
@@ -2440,10 +3428,23 @@ static char *ovc_file_url_to_path(const char *url,
         return NULL;
     }
     length = strlen(url);
-    if (length < 6 || !ovc_file_ascii_equal_nocase(url, "file:", 5)) {
+    if (length < 5 || !ovc_file_ascii_equal_nocase(url, "file:", 5)) {
         *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
                                     "address is not a file: URL");
         return NULL;
+    }
+    /* Every spelling of the scheme root (`file:`, `file:/`, `file:///`, ...)
+     * is one address, as it is to the Rust host's parser: the native `/` on
+     * POSIX, and on Windows no native path at all.  The code and message are
+     * the Rust host's for that refusal. */
+    if (ovc_file_is_scheme_root(url)) {
+#if defined(_WIN32)
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                                    "URL is not a valid file path");
+        return NULL;
+#else
+        return ovc_file_string_duplicate("/");
+#endif
     }
     path_at = 5;
     if (length - path_at >= 2 && url[path_at] == '/' &&
@@ -2521,6 +3522,17 @@ static char *ovc_file_url_to_path(const char *url,
 #if defined(_WIN32)
     if (decoded_length >= 3 && decoded[0] == '\\' && decoded[2] == ':') {
         memmove(decoded, decoded + 1, decoded_length);
+    }
+    /* A Windows file URL names a native path only through a drive
+     * designator: `file:///` and `file:///dir/` name none.  The code and
+     * message are the Rust host's for the same refusal. */
+    if (!(((decoded[0] >= 'A' && decoded[0] <= 'Z') ||
+           (decoded[0] >= 'a' && decoded[0] <= 'z')) &&
+          decoded[1] == ':')) {
+        free(decoded);
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                                    "URL is not a valid file path");
+        return NULL;
     }
 #endif
     normalized = ovc_file_normalize_native_path(decoded);
@@ -2663,20 +3675,20 @@ static size_t ovc_file_root_node_length(const char *root)
     return root_length;
 }
 
-static bool ovc_file_path_has_prefix(const char *path, const char *root)
+static bool ovc_file_path_has_prefix(const char *path, const char *root,
+                                     bool case_insensitive)
 {
     size_t root_length;
 
     root_length = ovc_file_root_node_length(root);
-#if defined(_WIN32)
-    if (_strnicmp(path, root, root_length) != 0) {
+    if (strlen(path) < root_length) {
         return false;
     }
-#else
-    if (strncmp(path, root, root_length) != 0) {
+    if (case_insensitive
+            ? !ovc_file_ascii_equal_nocase(path, root, root_length)
+            : strncmp(path, root, root_length) != 0) {
         return false;
     }
-#endif
     /* The filesystem root contains everything; there is no boundary byte. */
     if (root_length == 0) {
         return true;
@@ -2850,7 +3862,8 @@ static char *ovc_file_parent_path(const char *path)
  * syntactically invalid candidate cannot exist at any point in the tree, so
  * it is absent in the same sense `ENOENT` is, and the walk must continue
  * toward an existing in-root ancestor rather than failing the whole address
- * resolution outright. */
+ * resolution outright. On Windows, an enumerable non-reparse entry that
+ * refuses an attribute open is checked through its parent. */
 static int ovc_file_validate_canonical_scope(
     const char *path,
     const char *canonical_root,
@@ -2862,20 +3875,48 @@ static int ovc_file_validate_canonical_scope(
     candidate = ovc_file_string_duplicate(path);
     canonical = NULL;
     for (;;) {
+        int resolve_error;
+
         canonical = ovc_file_native_realpath(candidate);
         if (canonical != NULL) {
             break;
         }
-        if (errno != ENOENT && errno != ENOTDIR
+        resolve_error = errno;
+#if defined(_WIN32)
+        if (resolve_error == EACCES) {
+            wchar_t *wide = ovc_file_utf8_to_wide(candidate);
+            if (wide != NULL) {
+                WIN32_FIND_DATAW record;
+                int found = ovc_file_win32_find_exact_record(wide, &record);
+
+                /* A paging file or delete-pending entry can refuse every
+                 * open. Its parent's canonical path decides containment if
+                 * the exact record identifies a non-reparse entry. */
+                if (found == 0 && (record.dwFileAttributes &
+                                   FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                    resolve_error = ENOENT;
+                } else if (found != 0 && (errno == ENOENT || errno == ENOTDIR)) {
+                    int record_error = errno;
+                    bool is_link;
+
+                    /* The last delete handle may have closed. Confirm absence
+                     * by name: enumeration alone can hide a reparse point. */
+                    if (ovc_file_native_path_is_link(candidate, &is_link) != 0 &&
+                        (errno == ENOENT || errno == ENOTDIR)) {
+                        resolve_error = record_error;
+                    }
+                }
+                free(wide);
+            }
+        }
+#endif
+        if (resolve_error != ENOENT && resolve_error != ENOTDIR
 #ifdef ENAMETOOLONG
-            && errno != ENAMETOOLONG
+            && resolve_error != ENAMETOOLONG
 #endif
             ) {
-            int saved_error;
-
-            saved_error = errno;
             free(candidate);
-            *out_error = ovc_file_native_error(saved_error,
+            *out_error = ovc_file_native_error(resolve_error,
                                                "resolve file path",
                                                path);
             return -1;
@@ -2909,18 +3950,243 @@ static int ovc_file_validate_canonical_scope(
     return 0;
 }
 
-static char *ovc_file_resolve_path(
+/* A normalized path under the canonical root stays under it if no path
+ * component is a symlink. Check both facts without consulting mount metadata:
+ * the kernel rejects a cache-only walk if a component needs revalidation
+ * (for example on a network filesystem), an automount, or a cache fill.
+ * Never repeat the lookup with realpath on this thread. */
+static bool ovc_file_cached_canonical_scope(const char *path,
+                                            const char *canonical_root)
+{
+#if defined(__linux__) && defined(SYS_openat2)
+    /* Linux openat2 UAPI; keep building with libc/kernel headers that have
+     * the syscall number but do not ship <linux/openat2.h>. */
+    const uint64_t how[] = {
+        O_PATH | O_CLOEXEC, /* flags */
+        0,                 /* mode */
+        0x20 | 0x04        /* RESOLVE_CACHED | RESOLVE_NO_SYMLINKS */
+    };
+    long fd;
+
+    if (!ovc_file_canonical_path_has_prefix(path, canonical_root)) {
+        return false;
+    }
+    fd = syscall(SYS_openat2, AT_FDCWD, path, how, sizeof(how));
+    if (fd >= 0) {
+        (void)close((int)fd);
+        return true;
+    }
+#else
+    (void)path;
+    (void)canonical_root;
+#endif
+    return false;
+}
+
+/* The canonical roots of the `confine_to_root` connections whose root
+ * encloses an address: the jails its resolved path must stay inside. */
+typedef struct ovc_file_jails {
+    char **canonical_roots;
+    size_t len;
+} ovc_file_jails;
+
+static void ovc_file_jails_destroy(ovc_file_jails *jails)
+{
+    size_t index;
+
+    for (index = 0; index < jails->len; ++index) {
+        free(jails->canonical_roots[index]);
+    }
+    free(jails->canonical_roots);
+    memset(jails, 0, sizeof(*jails));
+}
+
+/* Collect the jails that enclose `path` (the address as written) or
+ * `resolved_path` (the same address under the selected root's own spelling).
+ * Every enclosing jail applies, a wider root's included when a narrower root
+ * serves the address, as in the Rust backend. The caller holds the Layer
+ * lock. */
+static void ovc_file_jails_collect(const ovc_file_layer *layer,
+                                   const char *path,
+                                   const char *resolved_path,
+                                   ovc_file_jails *jails)
+{
+    size_t index;
+
+    memset(jails, 0, sizeof(*jails));
+    for (index = 0; index < layer->connection_count; ++index) {
+        const ovc_file_connection *connection = &layer->connections[index];
+
+        if (!connection->confine_to_root || connection->scheme_root) {
+            continue;
+        }
+        if (!ovc_file_path_has_prefix(path, connection->root_path,
+                                      connection->case_insensitive) &&
+            !ovc_file_path_has_prefix(resolved_path, connection->root_path,
+                                      connection->case_insensitive)) {
+            continue;
+        }
+        if (jails->canonical_roots == NULL) {
+            jails->canonical_roots = (char **)ovc_file_callocate(
+                layer->connection_count, sizeof(*jails->canonical_roots));
+        }
+        jails->canonical_roots[jails->len++] =
+            ovc_file_string_duplicate(connection->canonical_root);
+    }
+}
+
+/* Of two jails, the one that lies inside the other and so stands for both;
+ * either may be NULL, for no jail. False when neither encloses the other:
+ * no path is inside both. Which one is inside is read from the canonical
+ * roots themselves, since two unrelated roots can be of any two lengths. */
+static bool ovc_file_narrower_jail(const char *left, const char *right,
+                                   const char **out_narrower)
+{
+    *out_narrower = NULL;
+    if (left == NULL || right == NULL) {
+        *out_narrower = left != NULL ? left : right;
+        return true;
+    }
+    if (ovc_file_canonical_path_has_prefix(left, right)) {
+        *out_narrower = left;
+        return true;
+    }
+    if (ovc_file_canonical_path_has_prefix(right, left)) {
+        *out_narrower = right;
+        return true;
+    }
+    return false;
+}
+
+/* The canonical root of the innermost of `jails`, the one that stands for
+ * all of them, or NULL when there is none. The jails are collected by how a
+ * path is spelled, and two roots that fold case can enclose one spelling
+ * while they are different directories: false when two of the jails enclose
+ * neither one another, since no path is inside both. Jails that each
+ * compare with the innermost so far are all ancestors of it, so the one
+ * comparison per jail covers every pair. The caller frees the result. */
+static bool ovc_file_jails_innermost(const ovc_file_jails *jails,
+                                     char **out_innermost)
+{
+    const char *innermost = NULL;
+    size_t index;
+
+    *out_innermost = NULL;
+    for (index = 0; index < jails->len; ++index) {
+        const char *canonical_root = jails->canonical_roots[index];
+        const char *narrower;
+
+        if (canonical_root == NULL || canonical_root[0] == '\0') {
+            continue;
+        }
+        if (!ovc_file_narrower_jail(innermost, canonical_root, &narrower)) {
+            return false;
+        }
+        innermost = narrower;
+    }
+    if (innermost != NULL) {
+        *out_innermost = ovc_file_string_duplicate(innermost);
+    }
+    return true;
+}
+
+/* The innermost jail that encloses the native `path` or `resolved_path`
+ * (the two spellings ovc_file_jails_collect takes), as
+ * ovc_file_jails_innermost answers it. */
+static bool ovc_file_innermost_jail(ovc_file_layer *layer, const char *path,
+                                    const char *resolved_path,
+                                    char **out_innermost)
+{
+    ovc_file_jails jails;
+    bool related;
+
+    ovc_file_layer_lock(layer);
+    ovc_file_jails_collect(layer, path, resolved_path, &jails);
+    (void)ovc_file_layer_unlock(layer);
+    related = ovc_file_jails_innermost(&jails, out_innermost);
+    ovc_file_jails_destroy(&jails);
+    return related;
+}
+
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+/* One-shot: the next join of an entry onto the spelling a watch wrote
+ * fails, as it does when memory runs out. */
+static bool g_ovc_file_watch_test_fail_written_join;
+#endif
+
+/* The entry `name` of a watched directory as the watch's address wrote the
+ * directory (`written`). Where `path` spells the directory that way the
+ * entry's own path, `child_path`, stands for both spellings and is the
+ * answer. Otherwise the answer is joined into `*out_joined`, which the
+ * caller frees. NULL, with errno, when that join failed: the written
+ * spelling of the entry is then unknown, and a scan that went on under
+ * `child_path` alone would miss a jail that only the written spelling
+ * meets. */
+static const char *ovc_file_watch_written_child(const char *written,
+                                                const char *path,
+                                                const char *name,
+                                                const char *child_path,
+                                                char **out_joined)
+{
+    *out_joined = NULL;
+    if (strcmp(written, path) == 0) {
+        return child_path;
+    }
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+    if (g_ovc_file_watch_test_fail_written_join) {
+        g_ovc_file_watch_test_fail_written_join = false;
+        ovc_errno_set(ENOMEM);
+        return NULL;
+    }
+#endif
+    *out_joined = ovc_path_join(written, name);
+    return *out_joined;
+}
+
+/* Strip a directory's trailing separators, for the path a watch group is
+ * keyed by. */
+static void ovc_file_watch_trim_separators(char *path)
+{
+    size_t length = strlen(path);
+
+    while (length > 1 && ovc_path_is_separator(path[length - 1])) {
+#if defined(_WIN32)
+        if (length == 3 && path[1] == ':') {
+            break;
+        }
+#endif
+        path[--length] = '\0';
+    }
+}
+
+/* A non-NULL needs_io asks for a cache-only answer without a lock wait.
+ * An inconclusive probe leaves canonical validation and its error reporting
+ * to the worker running the async slot. A path no `confine_to_root` root
+ * encloses needs no validation, so its probe is always conclusive.
+ *
+ * A non-NULL out_jail receives the innermost jail the returned path was held
+ * to, or NULL when none encloses it: the jail of the connections this call
+ * read, which a second reading of them could no longer name. The caller
+ * frees it. */
+static char *ovc_file_resolve_path_impl(
     ovc_file_layer *layer,
     const char *address,
     ovc_file_connection *out_connection,
-    OvStoragePlugin_Error **out_error)
+    OvStoragePlugin_Error **out_error,
+    bool *needs_io,
+    char **out_jail)
 {
     char *path;
     size_t index;
     size_t best;
     size_t best_length;
-    char *canonical_root;
+    size_t scheme_root;
+    ovc_file_jails jails;
+    bool uncontained;
 
+    if (out_jail != NULL) {
+        *out_jail = NULL;
+    }
     path = ovc_file_url_to_path(address, out_error);
     if (path == NULL) {
         return NULL;
@@ -2934,46 +4200,151 @@ static char *ovc_file_resolve_path(
     }
     best = SIZE_MAX;
     best_length = 0;
-    canonical_root = NULL;
-    (void)ovc_mutex_lock(&layer->mutex);
+    scheme_root = SIZE_MAX;
+    memset(&jails, 0, sizeof(jails));
+    if (!ovc_file_layer_lock_for_lookup(layer, needs_io)) {
+        free(path);
+        return NULL;
+    }
+    uncontained = layer->synthetic_scheme_root &&
+                  layer->connection_count == 0;
     for (index = 0; index < layer->connection_count; ++index) {
         size_t root_length;
 
+        if (layer->connections[index].scheme_root) {
+            if (scheme_root == SIZE_MAX) {
+                scheme_root = index;
+            }
+            continue;
+        }
         root_length = strlen(layer->connections[index].root_path);
-        if (root_length > best_length &&
+        /* The longest root serves the path. Of two roots of one length (two
+         * spellings a case fold makes equal), a `confine_to_root` root is
+         * preferred, as in the Rust backend: the path is then spelled that
+         * root's way before its jail checks it. */
+        if ((root_length > best_length ||
+             (best != SIZE_MAX && root_length == best_length &&
+              layer->connections[index].confine_to_root &&
+              !layer->connections[best].confine_to_root)) &&
             ovc_file_path_has_prefix(path,
-                                     layer->connections[index].root_path)) {
+                                     layer->connections[index].root_path,
+                                     layer->connections[index].case_insensitive)) {
             best = index;
             best_length = root_length;
         }
     }
     if (best != SIZE_MAX) {
-        canonical_root = ovc_file_string_duplicate(
-            layer->connections[best].canonical_root);
+        char *resolved_path;
+        const char *root_path;
+
+        /* Keep matched components anchored to the configured directory, even
+         * when a case-sensitive parent also contains a recased sibling. */
+        root_path = layer->connections[best].root_path;
+        /* The suffix may start with a separator; ovc_path_join treats it as
+         * relative to root_path rather than replacing that prefix. */
+        resolved_path = ovc_path_join(root_path,
+                                      path + ovc_file_root_node_length(root_path));
+        if (resolved_path != NULL) {
+            ovc_file_jails_collect(layer, path, resolved_path, &jails);
+        }
+        free(path);
+        path = resolved_path;
         if (out_connection != NULL) {
+            size_t first;
+
             (void)ovc_file_connection_clone_native(
                 &layer->connections[best], out_connection);
+            /* Two connections can publish one root URL. Whichever of them
+             * serves the path, the root is the first one's, as in the Rust
+             * backend, which names a root's connection by its URL. */
+            for (first = 0; first < best; ++first) {
+                const ovc_file_connection *earlier = &layer->connections[first];
+
+                if (!earlier->scheme_root && earlier->root_url != NULL &&
+                    layer->connections[best].root_url != NULL &&
+                    strcmp(earlier->root_url,
+                           layer->connections[best].root_url) == 0) {
+                    free(out_connection->id);
+                    out_connection->id = ovc_file_string_duplicate(earlier->id);
+                    break;
+                }
+            }
+        }
+    } else if (scheme_root != SIZE_MAX) {
+        /* A `file:///` connection names no native directory: it owns every
+         * path no narrower connection claims, with no root to contain it. */
+        uncontained = true;
+        if (out_connection != NULL) {
+            (void)ovc_file_connection_clone_native(
+                &layer->connections[scheme_root], out_connection);
         }
     }
-    (void)ovc_mutex_unlock(&layer->mutex);
+    (void)ovc_file_layer_unlock(layer);
+    /* With no connection, or through a `file:///` connection, the Layer
+     * serves the whole filesystem: there is no root to contain the path, so
+     * the normalized path is the answer.  `out_connection` names the
+     * `file:///` connection when one matched and stays empty otherwise. */
+    if (uncontained) {
+        return path;
+    }
     if (best == SIZE_MAX) {
         free(path);
         *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_NoRoute,
                                     "no configured file root matches address");
         return NULL;
     }
-    if (ovc_file_validate_canonical_scope(path,
-                                          canonical_root,
-                                          out_error) != 0) {
-        free(canonical_root);
-        free(path);
+    if (path == NULL) {
         if (out_connection != NULL) {
             ovc_file_connection_destroy(out_connection);
         }
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                                    "could not resolve file path");
         return NULL;
     }
-    free(canonical_root);
+    for (index = 0; index < jails.len && path != NULL; ++index) {
+        const char *canonical_root = jails.canonical_roots[index];
+
+        if (needs_io != NULL) {
+            if (ovc_file_cached_canonical_scope(path, canonical_root)) {
+                continue;
+            }
+            *needs_io = true;
+        } else if (ovc_file_validate_canonical_scope(path, canonical_root,
+                                                     out_error) == 0) {
+            continue;
+        }
+        free(path);
+        path = NULL;
+        if (out_connection != NULL) {
+            ovc_file_connection_destroy(out_connection);
+        }
+    }
+    /* Every jail was just held to the path, so each encloses where it
+     * leads and they nest; a set that does not is refused as a path outside
+     * one of them is. */
+    if (path != NULL && out_jail != NULL &&
+        !ovc_file_jails_innermost(&jails, out_jail)) {
+        free(path);
+        path = NULL;
+        if (out_connection != NULL) {
+            ovc_file_connection_destroy(out_connection);
+        }
+        *out_error = ovc_file_error(
+            OvStoragePlugin_ErrorCode_PermissionDenied,
+            "file address resolves outside the configured root");
+    }
+    ovc_file_jails_destroy(&jails);
     return path;
+}
+
+static char *ovc_file_resolve_path(
+    ovc_file_layer *layer,
+    const char *address,
+    ovc_file_connection *out_connection,
+    OvStoragePlugin_Error **out_error)
+{
+    return ovc_file_resolve_path_impl(layer, address, out_connection,
+                                      out_error, NULL, NULL);
 }
 
 static char *ovc_file_resolve_path_and_root_flag(
@@ -2993,12 +4364,11 @@ static char *ovc_file_resolve_path_and_root_flag(
     if (path == NULL) {
         return NULL;
     }
-#if defined(_WIN32)
+    /* An unscoped resolution matched no connection, so no root is involved. */
     *out_is_connection_root =
-        _stricmp(path, connection.root_path) == 0;
-#else
-    *out_is_connection_root = strcmp(path, connection.root_path) == 0;
-#endif
+        connection.root_path != NULL &&
+        ovc_file_root_node_length(path) ==
+            ovc_file_root_node_length(connection.root_path);
     ovc_file_connection_destroy(&connection);
     return path;
 }
@@ -3152,19 +4522,32 @@ static char *ovc_file_etag(const ovc_file_stat *info)
     return etag;
 }
 
-/* Approximate effective permissions from the entry's read-only bit, exactly
- * as the Rust reference does (mod.rs effective_permissions_from_metadata): a
- * read-only entry advertises READ, everything else the full set. */
+#if defined(_WIN32)
+#define OVC_FILE_HOST_IS_WINDOWS true
+#else
+#define OVC_FILE_HOST_IS_WINDOWS false
+#endif
+
+static bool ovc_file_stat_denies_writes(const ovc_file_stat *native)
+{
+    return ovc_file_readonly_denies_writes(native->is_directory,
+                                           native->readonly,
+                                           OVC_FILE_HOST_IS_WINDOWS);
+}
+
+/* Effective permissions from the entry's read-only bit (file_readonly_rule.h),
+ * as the Rust reference does (mod.rs effective_permissions_from_metadata). */
 static uint32_t ovc_file_effective_permissions(const ovc_file_stat *native)
 {
-    return native->readonly ? OVC_FILE_PERMISSION_READ
-                            : OVC_FILE_PERMISSION_ALL;
+    return ovc_file_effective_permissions_for(native->is_directory,
+                                              native->readonly,
+                                              OVC_FILE_HOST_IS_WINDOWS);
 }
 
 static OvStoragePlugin_Error *ovc_file_object_info_fill(
     OvStoragePlugin_ObjectInfo *out,
     const char *address,
-    bool full_metadata,
+    uint32_t fields,
     const ovc_file_stat *native)
 {
     char *etag;
@@ -3191,7 +4574,7 @@ static OvStoragePlugin_Error *ovc_file_object_info_fill(
     out->effective_permissions.present = true;
     out->effective_permissions.value.bits =
         ovc_file_effective_permissions(native);
-    if (full_metadata) {
+    if (fields & OvStoragePlugin_InfoFields_USER_METADATA_BITS) {
         /* This backend stores no user metadata, so the map is present and
          * empty: nothing on disk is consulted. */
         out->user_metadata.present = true;
@@ -3200,6 +4583,22 @@ static OvStoragePlugin_Error *ovc_file_object_info_fill(
         out->user_metadata.value.len = 0;
     }
     return NULL;
+}
+
+/* A directory that exists only in the address space an unscoped Layer
+ * publishes: the `file:///` root and the drive roots it lists.  It has no
+ * native metadata, so every field but the address and kind is absent, as in
+ * the Rust host. */
+static void ovc_file_synthetic_directory_info(OvStoragePlugin_ObjectInfo *out,
+                                              const char *address)
+{
+    memset(out, 0, sizeof(*out));
+    out->address = ovc_file_owned_string(address);
+    out->kind = OvStoragePlugin_ObjectKindV1_Directory;
+    out->etag_strength = OvStoragePlugin_EtagStrengthV1_Unspecified;
+    out->checksums.ptr = (OvStoragePlugin_ChecksumEntry *)
+        ovc_file_abi_allocate(sizeof(*out->checksums.ptr));
+    out->checksums.len = 0;
 }
 
 static void ovc_file_backend_item_info_take(
@@ -3260,7 +4659,7 @@ static char *ovc_file_temp_sibling(const char *path, unsigned int attempt)
                       attempt);
     if (length < 0 || (size_t)length >= sizeof(name)) {
         free(parent);
-        errno = ENAMETOOLONG;
+        ovc_errno_set(ENAMETOOLONG);
         return NULL;
     }
     result = ovc_path_join(parent, name);
@@ -3433,7 +4832,7 @@ static int ovc_file_check_destination_precondition(
      * to resolve to. `ovc_file_native_stat_path_or_link` reports that entry
      * instead of answering NotFound for it, unlike the plain follow-only
      * stat every other caller in this file uses. */
-    if (ovc_file_native_stat_path_or_link(path, &info) != 0) {
+    if (ovc_file_native_stat_path_or_link(path, &info, false) != 0) {
         int native_error;
 
         native_error = errno;
@@ -3462,13 +4861,15 @@ static int ovc_file_check_destination_precondition(
         actual = ovc_file_etag(&info);
         matches = expected_etag != NULL &&
                   strcmp(actual, expected_etag) == 0;
-        free(actual);
         if (!matches) {
             *out_error = ovc_file_error(
                 OvStoragePlugin_ErrorCode_PreconditionFailed,
                 "write destination etag does not match");
+            ovc_file_error_set_identity(*out_error, actual, strlen(actual));
+            free(actual);
             return -1;
         }
+        free(actual);
         return 0;
     }
     *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
@@ -3487,7 +4888,7 @@ static int ovc_file_check_destination_precondition(
 static OvStoragePlugin_Error *ovc_file_stat_result(
     ovc_file_layer *layer,
     const char *address,
-    bool full_metadata,
+    uint32_t fields,
     bool report_dangling_link,
     OvStoragePlugin_ObjectInfo **out)
 {
@@ -3507,7 +4908,7 @@ static OvStoragePlugin_Error *ovc_file_stat_result(
         return error;
     }
     stat_result = report_dangling_link
-        ? ovc_file_native_stat_path_or_link(path, &native)
+        ? ovc_file_native_stat_path_or_link(path, &native, true)
         : ovc_file_native_stat_path(path, &native);
     if (stat_result != 0) {
         int native_error;
@@ -3521,7 +4922,7 @@ static OvStoragePlugin_Error *ovc_file_stat_result(
         ovc_file_abi_callocate(1, sizeof(*result));
     error = ovc_file_object_info_fill(result,
                                       address,
-                                      full_metadata,
+                                      fields,
                                       &native);
     if (error != NULL) {
         ovc_abi_free(result);
@@ -3596,13 +4997,16 @@ static OvStoragePlugin_Error *ovc_file_read_result(
 
             actual = ovc_file_etag(&before);
             matches = strcmp(actual, task->payload.read.if_match) == 0;
-            free(actual);
             if (!matches) {
-                free(path);
-                return ovc_file_error(
-                    OvStoragePlugin_ErrorCode_ObjectModified,
+                error = ovc_file_error(
+                    OvStoragePlugin_ErrorCode_PreconditionFailed,
                     "read etag does not match");
+                ovc_file_error_set_identity(error, actual, strlen(actual));
+                free(actual);
+                free(path);
+                return error;
             }
+            free(actual);
         }
         canonical = ovc_file_native_realpath(path);
         if (canonical == NULL) {
@@ -3619,7 +5023,7 @@ static OvStoragePlugin_Error *ovc_file_read_result(
         free(canonical);
         error = ovc_file_object_info_fill(&result->local_delegate.info,
                                           task->address,
-                                          true,
+                                          OvStoragePlugin_InfoFields_ALL_BITS,
                                           &before);
         if (error != NULL) {
             ovc_file_str_clear(&result->local_delegate.path);
@@ -3661,13 +5065,16 @@ static OvStoragePlugin_Error *ovc_file_read_result(
 
         actual = ovc_file_etag(&before);
         matches = strcmp(actual, task->payload.read.if_match) == 0;
-        free(actual);
         if (!matches) {
+            error = ovc_file_error(OvStoragePlugin_ErrorCode_PreconditionFailed,
+                                   "read etag does not match");
+            ovc_file_error_set_identity(error, actual, strlen(actual));
+            free(actual);
             (void)ovc_file_native_close(file);
             free(path);
-            return ovc_file_error(OvStoragePlugin_ErrorCode_ObjectModified,
-                                  "read etag does not match");
+            return error;
         }
+        free(actual);
     }
     start = 0;
     end = before.size == 0 ? 0 : before.size - 1;
@@ -3777,7 +5184,7 @@ static OvStoragePlugin_Error *ovc_file_read_result(
     result->bytes.bytes.len = read_length;
     error = ovc_file_object_info_fill(&result->bytes.info,
                                       task->address,
-                                      true,
+                                      OvStoragePlugin_InfoFields_ALL_BITS,
                                       &before);
     if (error != NULL) {
         ovc_file_bytes_clear(&result->bytes.bytes, false);
@@ -3788,6 +5195,34 @@ static OvStoragePlugin_Error *ovc_file_read_result(
     free(path);
     *out = result;
     return NULL;
+}
+
+/* Create `path`'s parent directories and its staging temp sibling, outside
+ * the layer mutex. Returns true with `*out_temporary` and `*out_file` set;
+ * otherwise false with `*error` set, or, when a step met a transient hold
+ * and the operation's hold deadline lasts, false with `*error` NULL and the
+ * task marked to run again (ovc_file_resume_after_hold). The steps run in a
+ * scope with a deadline of 0, so they make single attempts and report a hold
+ * instead of sleeping on the worker. */
+static bool ovc_file_stage_temp(ovc_file_task *task,
+                                const char *path,
+                                ovc_file *out_file,
+                                char **out_temporary,
+                                OvStoragePlugin_Error **error)
+{
+    bool held;
+
+    *out_temporary = NULL;
+    ovc_transient_retry_begin(0);
+    if (ovc_file_make_parent_directories(path, error) == 0) {
+        *out_temporary = ovc_file_create_temp(path, out_file, error);
+    }
+    held = ovc_transient_retry_end() != 0;
+    if (*out_temporary != NULL) {
+        return true;
+    }
+    (void)ovc_file_resume_after_hold(task, held, error);
+    return false;
 }
 
 static OvStoragePlugin_Error *ovc_file_write_result(
@@ -3819,16 +5254,20 @@ static OvStoragePlugin_Error *ovc_file_write_result(
             "file write: backend stores no user metadata; drop user_metadata "
             "or target a backend that supports it");
     }
-    if (ovc_file_make_parent_directories(path, &error) != 0) {
-        free(path);
-        return error;
-    }
-    temporary = ovc_file_create_temp(path, &file, &error);
-    if (temporary == NULL) {
-        free(path);
-        return error;
-    }
     renamed = false;
+    if (task->staged_temporary != NULL) {
+        /* An earlier attempt staged the bytes and met a hold at publish. */
+        temporary = task->staged_temporary;
+        file = task->staged_file;
+        native = task->staged_stat;
+        task->staged_temporary = NULL;
+        task->staged_file = OVC_INVALID_FILE;
+        goto publish;
+    }
+    if (!ovc_file_stage_temp(task, path, &file, &temporary, &error)) {
+        free(path);
+        return error;
+    }
     if (ovc_file_write_all(file,
                            task->payload.write.bytes,
                            task->payload.write.len,
@@ -3874,7 +5313,8 @@ static OvStoragePlugin_Error *ovc_file_write_result(
         return ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                               "file write was cancelled");
     }
-    (void)ovc_mutex_lock(&task->layer->mutex);
+publish:
+    ovc_file_layer_lock(task->layer);
     if (ovc_file_check_destination_precondition(
             path,
             task->payload.write.if_dest,
@@ -3925,7 +5365,16 @@ static OvStoragePlugin_Error *ovc_file_write_result(
                                           path);
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    if (ovc_file_resume_after_hold(task,
+                                   ovc_file_layer_unlock(task->layer) &&
+                                       !renamed,
+                                   &error)) {
+        task->staged_temporary = temporary;
+        task->staged_file = file;
+        task->staged_stat = native;
+        free(path);
+        return NULL;
+    }
     if (!renamed) {
         (void)ovc_file_native_unlink(temporary);
         (void)ovc_file_native_close(file);
@@ -3942,7 +5391,7 @@ static OvStoragePlugin_Error *ovc_file_write_result(
         ovc_file_abi_callocate(1, sizeof(*result));
     error = ovc_file_object_info_fill(&result->info,
                                       task->address,
-                                      true,
+                                      OvStoragePlugin_InfoFields_ALL_BITS,
                                       &native);
     if (error != NULL) {
         ovc_abi_free(result);
@@ -3957,9 +5406,13 @@ static OvStoragePlugin_Error *ovc_file_write_result(
 /* ------------------------------------------------------------------------- */
 /* Namespace mutations and local-delegate/version helpers. */
 
-static int ovc_file_parse_page_token(const char *token,
-                                     size_t *out,
-                                     OvStoragePlugin_Error **out_error);
+static int ovc_file_item_vector_push(ovc_file_item_vector *vector,
+                                     OvStoragePlugin_ObjectInfo *item);
+static void ovc_file_item_vector_clear(ovc_file_item_vector *vector);
+static OvStoragePlugin_Error *ovc_file_list_stream_create(
+    const ovc_file_task *task,
+    ovc_file_item_vector *items,
+    OvStoragePlugin_ListEntryStream **out);
 
 static int ovc_file_check_source_precondition(
     const ovc_file_stat *info,
@@ -3975,13 +5428,15 @@ static int ovc_file_check_source_precondition(
     }
     actual = ovc_file_etag(info);
     matches = strcmp(actual, expected_etag) == 0;
-    free(actual);
     if (!matches) {
         *out_error = ovc_file_error(
             mismatch_code,
             "etag precondition does not match");
+        ovc_file_error_set_identity(*out_error, actual, strlen(actual));
+        free(actual);
         return -1;
     }
+    free(actual);
     return 0;
 }
 
@@ -4030,10 +5485,46 @@ static int ovc_file_copy_regular_staged(
     temporary = NULL;
     published = false;
     error = NULL;
+    if (task->staged_temporary != NULL) {
+        /* An earlier attempt staged the copy and met a hold at publish. */
+        temporary = task->staged_temporary;
+        destination_file = task->staged_file;
+        before = task->staged_stat;
+        task->staged_temporary = NULL;
+        task->staged_file = OVC_INVALID_FILE;
+        goto publish;
+    }
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "file copy was cancelled");
         goto done;
+    }
+    if (expected_source_etag != NULL) {
+        ovc_file_stat named;
+
+        /* A set if_source answers before the destination precondition, as
+         * in the Rust reference (mod.rs copy): a missing source is NotFound
+         * and a stale etag PreconditionFailed whatever the destination
+         * holds.  The source is statted by path, as the reference stats it,
+         * so one that exists but cannot be opened still leaves the
+         * destination precondition to answer next.  The stat follows a
+         * link, as the open below does, so both compare the etag of the
+         * file the bytes come from.  The opened source's own fstat is
+         * compared again below; that is the check the staged bytes rest
+         * on. */
+        if (ovc_file_native_stat_path_follow(source, &named) != 0) {
+            error = ovc_file_native_error(errno,
+                                          "stat copy source",
+                                          source);
+            goto done;
+        }
+        if (ovc_file_check_source_precondition(
+                &named,
+                expected_source_etag,
+                OvStoragePlugin_ErrorCode_PreconditionFailed,
+                &error) != 0) {
+            goto done;
+        }
     }
     /* Unlocked fast-fail so a doomed request does not stage a large copy;
      * the authoritative check re-runs under the mutex at publish. */
@@ -4068,13 +5559,11 @@ static int ovc_file_copy_regular_staged(
                                            &error) != 0) {
         goto done;
     }
-    if (ovc_file_make_parent_directories(destination, &error) != 0) {
-        goto done;
-    }
-    temporary = ovc_file_create_temp(destination,
-                                     &destination_file,
-                                     &error);
-    if (temporary == NULL) {
+    if (!ovc_file_stage_temp(task,
+                             destination,
+                             &destination_file,
+                             &temporary,
+                             &error)) {
         goto done;
     }
     buffer = (uint8_t *)ovc_file_allocate(OVC_FILE_IO_CHUNK_SIZE);
@@ -4164,7 +5653,8 @@ static int ovc_file_copy_regular_staged(
 
     /* Publish window: only these re-checks and the rename hold the layer
      * mutex. */
-    (void)ovc_mutex_lock(&task->layer->mutex);
+publish:
+    ovc_file_layer_lock(task->layer);
     {
         ovc_file_stat current;
 
@@ -4239,7 +5729,16 @@ static int ovc_file_copy_regular_staged(
             }
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    if (ovc_file_resume_after_hold(task,
+                                   ovc_file_layer_unlock(task->layer) &&
+                                       !published,
+                                   &error)) {
+        task->staged_temporary = temporary;
+        task->staged_file = destination_file;
+        task->staged_stat = before;
+        temporary = NULL;
+        destination_file = OVC_INVALID_FILE;
+    }
 
 done:
     if (source_file != OVC_INVALID_FILE) {
@@ -4254,7 +5753,7 @@ done:
     free(buffer);
     free(temporary);
     *out_error = error;
-    return error == NULL ? 0 : -1;
+    return error == NULL && !task->resume_pending ? 0 : -1;
 }
 
 static OvStoragePlugin_Error *ovc_file_delete_result(ovc_file_task *task)
@@ -4273,7 +5772,7 @@ static OvStoragePlugin_Error *ovc_file_delete_result(ovc_file_task *task)
     if (path == NULL) {
         return error;
     }
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    ovc_file_layer_lock(task->layer);
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "file delete was cancelled");
@@ -4319,7 +5818,8 @@ static OvStoragePlugin_Error *ovc_file_delete_result(ovc_file_task *task)
             path,
             ovc_file_strerror(errno));
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    (void)ovc_file_resume_after_hold(
+        task, ovc_file_layer_unlock(task->layer) && !removed, &error);
     free(path);
     return error;
 }
@@ -4368,7 +5868,7 @@ static OvStoragePlugin_Error *ovc_file_copy_result(
         error = ovc_file_object_info_fill(
             &result->done.info,
             task->payload.transfer.destination,
-            true,
+            OvStoragePlugin_InfoFields_ALL_BITS,
             &info);
         if (error != NULL) {
             ovc_abi_free(result);
@@ -4421,7 +5921,13 @@ static OvStoragePlugin_Error *ovc_file_rename_result(ovc_file_task *task)
     }
     moved = false;
     cross_device = false;
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    if (task->staged_temporary != NULL) {
+        /* An earlier attempt staged the cross-device copy and met a hold at
+         * its publish; resume there. */
+        cross_device = true;
+        goto copy;
+    }
+    ovc_file_layer_lock(task->layer);
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "file rename was cancelled");
@@ -4485,7 +5991,15 @@ static OvStoragePlugin_Error *ovc_file_rename_result(ovc_file_task *task)
                                       "rename file",
                                       destination);
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    if (ovc_file_resume_after_hold(task,
+                                   ovc_file_layer_unlock(task->layer) &&
+                                       !moved,
+                                   &error)) {
+        free(source);
+        free(destination);
+        return NULL;
+    }
+copy:
     if (error == NULL && cross_device) {
         ovc_file_stat copied_info;
 
@@ -4566,7 +6080,7 @@ static OvStoragePlugin_Error *ovc_file_materialize_result(
     }
     canonical = NULL;
     result = NULL;
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    ovc_file_layer_lock(task->layer);
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "file materialize was cancelled");
@@ -4587,8 +6101,10 @@ static OvStoragePlugin_Error *ovc_file_materialize_result(
     } else if (ovc_file_check_source_precondition(
                    &info,
                    task->payload.read.if_match,
-                   OvStoragePlugin_ErrorCode_ObjectModified,
-                   &error) == 0) {
+                   OvStoragePlugin_ErrorCode_PreconditionFailed,
+                   &error) != 0) {
+        /* `error` is populated by the failed helper. */
+    } else {
         canonical = ovc_file_native_realpath(path);
         if (canonical == NULL) {
             error = ovc_file_native_error(errno,
@@ -4600,7 +6116,7 @@ static OvStoragePlugin_Error *ovc_file_materialize_result(
             result->path = ovc_file_owned_string(canonical);
             error = ovc_file_object_info_fill(&result->info,
                                               task->address,
-                                              true,
+                                              OvStoragePlugin_InfoFields_ALL_BITS,
                                               &info);
             if (error != NULL) {
                 ovc_file_str_clear(&result->path);
@@ -4609,7 +6125,7 @@ static OvStoragePlugin_Error *ovc_file_materialize_result(
             }
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    (void)ovc_file_layer_unlock(task->layer);
     free(canonical);
     free(path);
     if (error == NULL) {
@@ -4628,7 +6144,7 @@ static OvStoragePlugin_Error *ovc_file_get_latest_version_result(
     result = NULL;
     error = ovc_file_stat_result(task->layer,
                                  task->address,
-                                 true,
+                                 OvStoragePlugin_InfoFields_ALL_BITS,
                                  false,
                                  &result);
     if (error != NULL) {
@@ -4640,10 +6156,15 @@ static OvStoragePlugin_Error *ovc_file_get_latest_version_result(
          memcmp(result->etag.value.ptr,
                 task->payload.read.if_match,
                 result->etag.value.len) != 0)) {
+        error = ovc_file_error(OvStoragePlugin_ErrorCode_PreconditionFailed,
+                               "latest-version etag does not match");
+        ovc_file_error_set_identity(
+            error,
+            result->etag.present ? result->etag.value.ptr : NULL,
+            result->etag.present ? result->etag.value.len : 0);
         ovc_file_object_info_clear(result);
         ovc_abi_free(result);
-        return ovc_file_error(OvStoragePlugin_ErrorCode_ObjectModified,
-                              "latest-version etag does not match");
+        return error;
     }
     /* A local filesystem has no historical pin syntax.  Its single-version
      * model exposes the live ObjectInfo as the only/latest version, leaving
@@ -4654,53 +6175,37 @@ static OvStoragePlugin_Error *ovc_file_get_latest_version_result(
 
 static OvStoragePlugin_Error *ovc_file_list_versions_result(
     ovc_file_task *task,
-    OvStoragePlugin_VersionPage **out)
+    OvStoragePlugin_ListEntryStream **out)
 {
-    size_t start;
     OvStoragePlugin_ObjectInfo *current;
-    OvStoragePlugin_VersionPage *page;
+    ovc_file_item_vector vector;
     OvStoragePlugin_Error *error;
 
-    error = NULL;
-    if (task->payload.list_versions.has_max_results &&
-        task->payload.list_versions.max_results == 0) {
-        return ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                              "max_results must be greater than zero");
-    }
-    if (ovc_file_parse_page_token(task->payload.list_versions.page_token,
-                                  &start,
-                                  &error) != 0) {
+    /* See get_latest_version: a local filesystem keeps one version, so the
+     * live state is the sole entry of the stream and no synthetic
+     * query-string pin is invented. */
+    memset(&vector, 0, sizeof(vector));
+    current = NULL;
+    error = ovc_file_stat_result(task->layer,
+                                 task->address,
+                                 OvStoragePlugin_InfoFields_ALL_BITS,
+                                 false,
+                                 &current);
+    if (error != NULL) {
         return error;
     }
-    if (start > 1) {
-        return ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                              "version page token is past the only version");
-    }
-    page = (OvStoragePlugin_VersionPage *)
-        ovc_file_abi_callocate(1, sizeof(*page));
-    page->items.ptr = (OvStoragePlugin_ObjectInfo *)
-        ovc_file_abi_callocate(1, sizeof(*page->items.ptr));
-    page->items.len = 0;
-    if (start == 0) {
-        current = NULL;
-        error = ovc_file_stat_result(task->layer,
-                                     task->address,
-                                     true,
-                                     false,
-                                     &current);
-        if (error != NULL) {
-            ovc_abi_free(page->items.ptr);
-            ovc_abi_free(page);
-            return error;
-        }
-        page->items.ptr[0] = *current;
-        page->items.len = 1;
+    if (ovc_file_item_vector_push(&vector, current) != 0) {
+        ovc_file_object_info_clear(current);
         ovc_abi_free(current);
+        return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                              "could not collect the file version");
     }
-    /* See get_latest_version: the live state is the sole entry, so no
-     * continuation token or synthetic query-string pin is invented. */
-    *out = page;
-    return NULL;
+    ovc_abi_free(current);
+    error = ovc_file_list_stream_create(task, &vector, out);
+    if (error != NULL) {
+        ovc_file_item_vector_clear(&vector);
+    }
+    return error;
 }
 
 static OvStoragePlugin_Error *ovc_file_create_directory_result(
@@ -4724,7 +6229,7 @@ static OvStoragePlugin_Error *ovc_file_create_directory_result(
     }
     memset(&object_info, 0, sizeof(object_info));
     result = NULL;
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    ovc_file_layer_lock(task->layer);
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "create_directory was cancelled");
@@ -4736,7 +6241,7 @@ static OvStoragePlugin_Error *ovc_file_create_directory_result(
     } else if (error == NULL) {
         error = ovc_file_object_info_fill(&object_info,
                                           task->address,
-                                          true,
+                                          OvStoragePlugin_InfoFields_ALL_BITS,
                                           &info);
         if (error == NULL) {
             result = (OvStoragePlugin_BackendItemInfo *)
@@ -4744,7 +6249,8 @@ static OvStoragePlugin_Error *ovc_file_create_directory_result(
             ovc_file_backend_item_info_take(result, &object_info);
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    (void)ovc_file_resume_after_hold(
+        task, ovc_file_layer_unlock(task->layer), &error);
     ovc_file_object_info_clear(&object_info);
     free(path);
     if (error == NULL) {
@@ -4807,12 +6313,12 @@ static int ovc_file_name_list_push(ovc_file_name_list *list, const char *name)
         next_capacity = list->capacity == 0 ? 4 : list->capacity * 2;
         if (next_capacity < list->capacity ||
             next_capacity > SIZE_MAX / sizeof(*next)) {
-            errno = ENOMEM;
+            ovc_errno_set(ENOMEM);
             return -1;
         }
         next = (char **)realloc(list->names, next_capacity * sizeof(*next));
         if (next == NULL) {
-            errno = ENOMEM;
+            ovc_errno_set(ENOMEM);
             return -1;
         }
         list->names = next;
@@ -5365,7 +6871,7 @@ static OvStoragePlugin_Error *ovc_file_delete_directory_result(
             OvStoragePlugin_ErrorCode_PermissionDenied,
             "cannot delete a configured file root");
     }
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    ovc_file_layer_lock(task->layer);
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "delete_directory was cancelled");
@@ -5396,7 +6902,8 @@ static OvStoragePlugin_Error *ovc_file_delete_directory_result(
                 ovc_file_strerror(errno));
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    (void)ovc_file_resume_after_hold(
+        task, ovc_file_layer_unlock(task->layer), &error);
     free(path);
     return error;
 }
@@ -5430,11 +6937,13 @@ static OvStoragePlugin_Error *ovc_file_check_access_result(
         return error;
     }
     /* Reference decision model (mod.rs check_access): the TARGET's read-only
-     * bit denies write and update_metadata; delete is denied when the target
-     * OR its parent is read-only (delete unlinks the dentry from the parent,
-     * so a read-only parent denies it even for a writable file).  A missing
-     * parent (filesystem root) counts as writable, and read on an existing,
-     * stat-able entry is never denied. */
+     * bit denies write and update_metadata unless it is a Win32 directory
+     * (ovc_file_readonly_denies_writes); delete is denied when the target is
+     * read-only or its parent denies writes (delete unlinks the dentry from
+     * the parent, so a read-only parent denies it even for a writable file;
+     * a Win32 parent's attribute does not).  A missing parent (filesystem
+     * root) counts as writable, and read on an existing, stat-able entry is
+     * never denied. */
     parent_readonly = false;
     if (task->payload.check_access.operations.delete_) {
         parent = ovc_file_parent_path(path);
@@ -5447,14 +6956,15 @@ static OvStoragePlugin_Error *ovc_file_check_access_result(
                 free(path);
                 return error;
             }
-            parent_readonly = parent_info.readonly;
+            parent_readonly = ovc_file_stat_denies_writes(&parent_info);
         }
         free(parent);
     }
     free(path);
     result = (OvStoragePlugin_AccessDecision *)
         ovc_file_abi_callocate(1, sizeof(*result));
-    if (task->payload.check_access.operations.write && info.readonly) {
+    if (task->payload.check_access.operations.write &&
+        ovc_file_stat_denies_writes(&info)) {
         result->denied_ops.write = true;
     }
     if (task->payload.check_access.operations.delete_ &&
@@ -5462,7 +6972,7 @@ static OvStoragePlugin_Error *ovc_file_check_access_result(
         result->denied_ops.delete_ = true;
     }
     if (task->payload.check_access.operations.update_metadata &&
-        info.readonly) {
+        ovc_file_stat_denies_writes(&info)) {
         /* The decision reports the filesystem's permission verdict only;
          * update_metadata itself is Unsupported on this backend (see
          * ovc_file_update_metadata_result), which is a capability answer
@@ -5696,6 +7206,7 @@ static OvStoragePlugin_Error *ovc_file_collect_list(
         char *name;
         char *child_path;
         char *child_address;
+        DWORD win32_error = ERROR_SUCCESS;
         ovc_file_stat native;
         OvStoragePlugin_ObjectInfo item;
 
@@ -5723,26 +7234,26 @@ static OvStoragePlugin_Error *ovc_file_collect_list(
             free(name);
             break;
         }
-        if (ovc_file_native_stat_path(child_path, &native) != 0) {
-            int native_error;
-
-            native_error = errno;
-            if (!ovc_file_stat_error_means_absent(native_error)) {
-                error = ovc_file_native_error(native_error,
+        if (ovc_file_native_stat_path_raw(child_path, &native,
+                                          &win32_error, true) != 0) {
+            /* Skip a vanished or delete-pending entry. For a paging file
+             * that refuses an attribute query, the find record supplies
+             * the attributes, size and write time. */
+            if (ovc_file_stat_error_means_absent(errno)) {
+                free(child_path);
+                free(name);
+                continue;
+            }
+            if (ovc_file_win32_stat_refused(win32_error)) {
+                ovc_file_win32_find_record_stat(&entry, &native);
+            } else {
+                error = ovc_file_native_error(errno,
                                               "stat directory entry",
                                               child_path);
                 free(child_path);
                 free(name);
                 break;
             }
-            /* SKIPPED rather than failing the whole listing, matching the
-             * POSIX branch: a dangling reparse point or an entry another
-             * process deleted between `FindFirstFileW`/`FindNextFileW` and
-             * this stat both land here, and one unexaminable entry should
-             * not cost the caller every entry beside it. */
-            free(child_path);
-            free(name);
-            continue;
         }
         child_address = ovc_file_join_address(address,
                                               name,
@@ -5757,12 +7268,9 @@ static OvStoragePlugin_Error *ovc_file_collect_list(
                                                  NULL,
                                                  &scope_error);
             if (checked_path == NULL) {
-                /* An entry whose re-resolve fails — typically an in-root
-                 * symlink whose target lies outside the configured root —
-                 * is SKIPPED rather than failing the whole listing.  The
-                 * Rust reference lists such directories fine (it never
-                 * containment-checks children); the containment error is
-                 * reserved for operations that dereference an address. */
+                /* Skip entries that fail containment, such as a link to
+                 * a target outside the root. A refused non-reparse child
+                 * passes the walk-up check through its parent. */
                 ovc_file_error_destroy(scope_error);
                 free(child_address);
                 free(child_path);
@@ -5774,7 +7282,7 @@ static OvStoragePlugin_Error *ovc_file_collect_list(
         memset(&item, 0, sizeof(item));
         error = ovc_file_object_info_fill(&item,
                                           child_address,
-                                          task->payload.list.full_metadata,
+                                          task->payload.list.fields,
                                           &native);
         if (error != NULL) {
             free(child_address);
@@ -5857,24 +7365,30 @@ static OvStoragePlugin_Error *ovc_file_collect_list(
         if (fstatat(AT_FDCWD,
                     child_path,
                     &link_info,
-                    AT_SYMLINK_NOFOLLOW) != 0 ||
-            ovc_file_native_stat_path(child_path, &native) != 0) {
-            int native_error;
-
-            native_error = errno;
-            if (!ovc_file_stat_error_means_absent(native_error)) {
-                error = ovc_file_native_error(native_error,
-                                              "stat directory entry",
-                                              child_path);
+                    AT_SYMLINK_NOFOLLOW) != 0) {
+            if (ovc_file_stat_error_means_absent(errno)) {
                 free(child_path);
-                break;
+                errno = 0;
+                continue;
             }
-            /* SKIPPED rather than failing the whole listing, matching the
-             * re-resolve/containment failure just below: one unexaminable
-             * entry should not cost the caller every entry beside it. */
+            error = ovc_file_native_error(errno, "stat directory entry",
+                                          child_path);
+        } else if (ovc_file_native_stat_path(child_path, &native) != 0) {
+            /* EACCES on a target path component also prevents the containment
+             * realpath() below. Omit the link like a dangling link so its
+             * siblings are still listed. */
+            if (S_ISLNK(link_info.st_mode) ||
+                ovc_file_stat_error_means_absent(errno)) {
+                free(child_path);
+                errno = 0;
+                continue;
+            }
+            error = ovc_file_native_error(errno, "stat directory entry",
+                                          child_path);
+        }
+        if (error != NULL) {
             free(child_path);
-            errno = 0;
-            continue;
+            break;
         }
         child_address = ovc_file_join_address(address,
                                               entry->d_name,
@@ -5906,7 +7420,7 @@ static OvStoragePlugin_Error *ovc_file_collect_list(
         memset(&item, 0, sizeof(item));
         error = ovc_file_object_info_fill(&item,
                                           child_address,
-                                          task->payload.list.full_metadata,
+                                          task->payload.list.fields,
                                           &native);
         if (error != NULL) {
             free(child_address);
@@ -5968,69 +7482,224 @@ static int ovc_file_compare_items(const void *left, const void *right)
     return left_info->address.len > right_info->address.len ? 1 : 0;
 }
 
-static int ovc_file_parse_page_token(const char *token,
-                                     size_t *out,
-                                     OvStoragePlugin_Error **out_error)
-{
-    size_t value;
-    size_t index;
+/*
+ * The entry stream `list_stream` and `list_versions` return. The directory
+ * walk still runs to completion on the runtime task -- the sorted order the
+ * Rust reference guarantees needs every entry before the first one can be
+ * yielded -- so the stream owns the sorted vector and hands entries out one
+ * `next_fn` at a time. Between entries it polls the open-time cancel token,
+ * which is the pull-iterator cancellation contract: a cancel ends the stream
+ * with Cancelled and the entries already yielded are a prefix of the listing.
+ */
+typedef struct ovc_file_list_stream {
+    ovc_file_item_vector items;
+    size_t next;
+    OvStoragePlugin_CancelTokenFFI cancel;
+    bool has_cancel;
+    bool exhausted;
+} ovc_file_list_stream;
 
-    if (token == NULL) {
-        *out = 0;
-        return 0;
+static bool ovc_file_list_stream_is_canceled(
+    const ovc_file_list_stream *stream)
+{
+    return stream->has_cancel && stream->cancel.state != NULL &&
+           stream->cancel.is_canceled != NULL &&
+           stream->cancel.is_canceled(stream->cancel.state);
+}
+
+static uint32_t ovc_file_list_stream_next(
+    void *state,
+    OvStoragePlugin_ObjectInfo *out_item,
+    OvStoragePlugin_Error *out_error)
+{
+    ovc_file_list_stream *stream;
+    OvStoragePlugin_Error *error;
+
+    stream = (ovc_file_list_stream *)state;
+    if (stream->exhausted) {
+        return OvStoragePlugin_StreamStep_Ended;
     }
-    if (token[0] == '\0') {
-        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                                    "list page token is not valid");
+    if (out_item == NULL) {
+        stream->exhausted = true;
+        error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                               "file list next needs item storage");
+    } else if (ovc_file_list_stream_is_canceled(stream)) {
+        stream->exhausted = true;
+        error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
+                               "file list was cancelled");
+    } else if (stream->next < stream->items.len) {
+        *out_item = stream->items.items[stream->next];
+        memset(&stream->items.items[stream->next], 0, sizeof(*out_item));
+        ++stream->next;
+        return OvStoragePlugin_StreamStep_Yielded;
+    } else {
+        stream->exhausted = true;
+        return OvStoragePlugin_StreamStep_Ended;
+    }
+    if (out_error != NULL) {
+        /* The payload moves into the caller's storage; only the heap shell
+         * this file minted with the ABI allocator is released. */
+        *out_error = *error;
+        ovc_abi_free(error);
+    } else {
+        ovc_file_error_destroy(error);
+    }
+    return OvStoragePlugin_StreamStep_Failed;
+}
+
+static void ovc_file_list_stream_drop(void *state)
+{
+    ovc_file_list_stream *stream;
+
+    stream = (ovc_file_list_stream *)state;
+    if (stream == NULL) {
+        return;
+    }
+    ovc_file_item_vector_clear(&stream->items);
+    if (stream->has_cancel && stream->cancel.state != NULL &&
+        stream->cancel.drop != NULL) {
+        stream->cancel.drop(stream->cancel.state);
+    }
+    free(stream);
+}
+
+/* Wrap a fully collected, sorted item vector as the stream the slot returns.
+ * The vector is moved into the stream on success and left intact on failure
+ * so the caller can release it. */
+static OvStoragePlugin_Error *ovc_file_list_stream_create(
+    const ovc_file_task *task,
+    ovc_file_item_vector *items,
+    OvStoragePlugin_ListEntryStream **out)
+{
+    ovc_file_list_stream *state;
+    OvStoragePlugin_ListEntryStream *shell;
+
+    state = (ovc_file_list_stream *)calloc(1, sizeof(*state));
+    if (state == NULL) {
+        return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                              "could not allocate file list stream");
+    }
+    if (task->has_cancel && task->cancel.state != NULL &&
+        task->cancel.clone != NULL) {
+        state->cancel = task->cancel;
+        state->cancel.state = task->cancel.clone(task->cancel.state);
+        if (state->cancel.state == NULL) {
+            free(state);
+            return ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                                  "could not retain file list cancel token");
+        }
+        state->has_cancel = true;
+    }
+    /* The stream shell is returned across the ABI, so the host reclaims it
+     * with ovc_abi_free. */
+    shell = (OvStoragePlugin_ListEntryStream *)ovc_abi_alloc(sizeof(*shell));
+    if (shell == NULL) {
+        if (state->has_cancel && state->cancel.drop != NULL) {
+            state->cancel.drop(state->cancel.state);
+        }
+        free(state);
+        return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                              "could not allocate file list stream");
+    }
+    state->items = *items;
+    memset(items, 0, sizeof(*items));
+    memset(shell, 0, sizeof(*shell));
+    shell->state = state;
+    shell->next_fn = ovc_file_list_stream_next;
+    shell->drop_fn = ovc_file_list_stream_drop;
+    *out = shell;
+    return NULL;
+}
+
+#if defined(OVC_FILE_BACKEND_TEST_MAIN) && !defined(_WIN32)
+/* The drive mask the self-test hands a POSIX unscoped Layer. */
+static uint32_t g_ovc_file_test_drive_mask;
+#endif
+
+/* The logical drives present, one bit per letter from bit 0 = `A`. */
+static int ovc_file_logical_drive_mask(uint32_t *out_mask)
+{
+#if defined(_WIN32)
+    DWORD mask;
+
+    mask = GetLogicalDrives();
+    if (mask == 0) {
+        ovc_win32_set_errno(GetLastError());
         return -1;
     }
-    value = 0;
-    for (index = 0; token[index] != '\0'; ++index) {
-        unsigned int digit;
-
-        if (token[index] < '0' || token[index] > '9') {
-            *out_error = ovc_file_error(
-                OvStoragePlugin_ErrorCode_InvalidArgument,
-                "list page token is not valid");
-            return -1;
-        }
-        digit = (unsigned int)(token[index] - '0');
-        if (value > (SIZE_MAX - digit) / 10) {
-            *out_error = ovc_file_error(
-                OvStoragePlugin_ErrorCode_InvalidArgument,
-                "list page token is not valid");
-            return -1;
-        }
-        value = value * 10 + digit;
-    }
-    *out = value;
+    *out_mask = (uint32_t)mask;
     return 0;
+#elif defined(OVC_FILE_BACKEND_TEST_MAIN)
+    *out_mask = g_ovc_file_test_drive_mask;
+    return 0;
+#else
+    *out_mask = 0;
+    ovc_errno_set(ENOSYS);
+    return -1;
+#endif
+}
+
+/* The entries of the synthetic `file:///` directory: one `file:///X:/`
+ * directory per logical drive, in drive-letter order. */
+static OvStoragePlugin_Error *ovc_file_drive_root_items(
+    ovc_file_item_vector *out)
+{
+    uint32_t mask;
+    unsigned int index;
+
+    if (ovc_file_logical_drive_mask(&mask) != 0) {
+        return ovc_file_native_error(errno,
+                                     "enumerate logical drives",
+                                     OVC_FILE_SCHEME_ROOT);
+    }
+    for (index = 0; index < 26U; ++index) {
+        char address[sizeof("file:///A:/")];
+        OvStoragePlugin_ObjectInfo item;
+
+        if ((mask & (UINT32_C(1) << index)) == 0) {
+            continue;
+        }
+        (void)snprintf(address,
+                       sizeof(address),
+                       "file:///%c:/",
+                       (char)('A' + index));
+        ovc_file_synthetic_directory_info(&item, address);
+        if (ovc_file_item_vector_push(out, &item) != 0) {
+            ovc_file_object_info_clear(&item);
+            return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                                  "could not record a drive root entry");
+        }
+    }
+    return NULL;
 }
 
 static OvStoragePlugin_Error *ovc_file_list_result(
     ovc_file_task *task,
-    OvStoragePlugin_ListPage **out)
+    OvStoragePlugin_ListEntryStream **out)
 {
     char *path;
     ovc_file_stat root_info;
     ovc_file_item_vector vector;
     OvStoragePlugin_Error *error;
-    size_t start;
-    size_t page_length;
-    size_t end;
-    size_t index;
-    OvStoragePlugin_ListPage *page;
 
     memset(&vector, 0, sizeof(vector));
     error = NULL;
-    if (task->payload.list.has_max_results &&
-        task->payload.list.max_results == 0) {
-        return ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                              "max_results must be greater than zero");
-    }
-    if (ovc_file_parse_page_token(task->payload.list.page_token,
-                                  &start,
-                                  &error) != 0) {
+    if (ovc_file_is_scheme_root(task->address) &&
+        ovc_file_layer_serves_scheme_root(task->layer, NULL, NULL)) {
+        /* The root's capabilities advertise recursive listing, which its
+         * drive descendants support; a recursive walk of the synthetic
+         * container itself is the one request refused. */
+        if (task->payload.list.recursive) {
+            return ovc_file_error(
+                OvStoragePlugin_ErrorCode_Unsupported,
+                "recursive listing is not supported for the synthetic file "
+                "root");
+        }
+        error = ovc_file_drive_root_items(&vector);
+        if (error == NULL) {
+            error = ovc_file_list_stream_create(task, &vector, out);
+        }
+        ovc_file_item_vector_clear(&vector);
         return error;
     }
     path = ovc_file_resolve_path(task->layer,
@@ -6080,42 +7749,11 @@ static OvStoragePlugin_Error *ovc_file_list_result(
         return ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                               "file list was cancelled");
     }
-    if (start > vector.len) {
+    error = ovc_file_list_stream_create(task, &vector, out);
+    if (error != NULL) {
         ovc_file_item_vector_clear(&vector);
-        return ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                              "list page token is past the end of the listing");
     }
-    page_length = task->payload.list.has_max_results
-                      ? (size_t)task->payload.list.max_results
-                      : vector.len - start;
-    end = page_length > vector.len - start
-              ? vector.len
-              : start + page_length;
-    page = (OvStoragePlugin_ListPage *)
-        ovc_file_abi_callocate(1, sizeof(*page));
-    page->items.len = end - start;
-    page->items.ptr = (OvStoragePlugin_ObjectInfo *)ovc_file_abi_callocate(
-        page->items.len == 0 ? 1 : page->items.len,
-        sizeof(*page->items.ptr));
-    for (index = start; index < end; ++index) {
-        page->items.ptr[index - start] = vector.items[index];
-        memset(&vector.items[index], 0, sizeof(vector.items[index]));
-    }
-    if (end < vector.len) {
-        char token[64];
-        int token_length;
-
-        token_length = snprintf(token, sizeof(token), "%llu",
-                                (unsigned long long)end);
-        if (token_length < 0 || (size_t)token_length >= sizeof(token)) {
-            abort();
-        }
-        page->next_page_token.present = true;
-        page->next_page_token.value = ovc_file_owned_string(token);
-    }
-    ovc_file_item_vector_clear(&vector);
-    *out = page;
-    return NULL;
+    return error;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -6248,14 +7886,73 @@ static void ovc_file_test_counter_bump(volatile long *counter)
 static volatile long g_ovc_file_layer_test_destroy_count;
 #endif
 
-static void ovc_file_layer_release(ovc_file_layer *layer)
+static void ovc_file_watch_hub_shutdown(ovc_file_layer *layer);
+static void ovc_file_watch_test_hub_remember(ovc_file_watch_hub *hub);
+static void ovc_file_watch_test_hub_forget(ovc_file_watch_hub *hub);
+#if defined(_WIN32)
+static void ovc_file_watch_native_win32_complete(ovc_file_watch_hub *hub,
+                                                 OVERLAPPED *overlapped);
+static void ovc_file_watch_test_note_teardown_drain(void);
+static void ovc_file_watch_test_descent(const char *path, bool after_open);
+#endif
+
+static void ovc_file_layer_destroy_task(void *argument)
 {
+    ovc_file_layer *layer = (ovc_file_layer *)argument;
+    ovc_file_watch_hub *hub = &layer->watch_hub;
     size_t index;
 
-    if (layer == NULL ||
-        !ovc_file_reference_release(&layer->references.value)) {
-        return;
+    if (hub->scheduler.joinable && ovc_thread_join(&hub->scheduler) != 0) {
+        abort();
     }
+    for (index = 0; index < hub->scanner_count; ++index) {
+        if (hub->scanners[index].joinable &&
+            ovc_thread_join(&hub->scanners[index]) != 0) {
+            abort();
+        }
+    }
+    free(hub->scanners);
+    ovc_file_watch_test_hub_forget(hub);
+#if defined(__linux__)
+    /* Every group was destroyed with its members, which released each
+     * descriptor; closing the instance drops any the kernel still holds. */
+    if (hub->native_fd >= 0) {
+        (void)close(hub->native_fd);
+    }
+    if (hub->wake_fd >= 0) {
+        (void)close(hub->wake_fd);
+    }
+    for (index = 0; index < hub->native_watch_count; ++index) {
+        free(hub->native_watches[index].groups);
+    }
+    free(hub->native_watches);
+    free(hub->native_pending_removals);
+#elif defined(_WIN32)
+    if (hub->native_port != NULL) {
+        /* Every group was destroyed with its members, which cancelled each
+         * group's read. A read whose completion the scheduler had not
+         * dequeued when it exited still owns its OVERLAPPED and buffer;
+         * nothing else dequeues from the port now, so wait for each of
+         * those packets here before the port closes. */
+        while (hub->native_closing != NULL) {
+            DWORD bytes = 0;
+            ULONG_PTR key = 0;
+            OVERLAPPED *overlapped = NULL;
+            if (!GetQueuedCompletionStatus(hub->native_port, &bytes, &key,
+                                           &overlapped, INFINITE) &&
+                overlapped == NULL) {
+                abort();
+            }
+            if (overlapped != NULL) {
+                ovc_file_watch_native_win32_complete(hub, overlapped);
+                ovc_file_watch_test_note_teardown_drain();
+            }
+        }
+        (void)CloseHandle(hub->native_port);
+    }
+#endif
+    (void)ovc_cond_destroy(&hub->changed);
+    (void)ovc_mutex_destroy(&hub->mutex);
 #if defined(OVC_FILE_BACKEND_TEST_MAIN)
     ovc_file_test_counter_bump(&g_ovc_file_layer_test_destroy_count);
 #endif
@@ -6266,6 +7963,14 @@ static void ovc_file_layer_release(ovc_file_layer *layer)
     free(layer->name);
     (void)ovc_mutex_destroy(&layer->mutex);
     free(layer);
+}
+
+static void ovc_file_layer_release(ovc_file_layer *layer)
+{
+    if (layer != NULL &&
+        ovc_file_reference_release(&layer->references.value)) {
+        ovc_file_watch_hub_shutdown(layer);
+    }
 }
 
 static int64_t ovc_file_now_unix_ms(void)
@@ -6283,7 +7988,7 @@ static int64_t ovc_file_now_unix_ms(void)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Blocking-pull polling watcher. */
+/* Shared directory scan hub and its push/pull members. */
 
 static void ovc_file_watch_sync_success(int result)
 {
@@ -6321,15 +8026,64 @@ static void ovc_file_watch_changes_clear(ovc_file_watch_changes *changes)
     memset(changes, 0, sizeof(*changes));
 }
 
-static bool ovc_file_watcher_is_canceled(ovc_file_watcher *watcher)
+#if defined(__linux__)
+static void ovc_file_watch_dirs_clear(ovc_file_watch_dirs *dirs)
 {
-    bool canceled;
-
-    ovc_file_watch_sync_success(ovc_mutex_lock(&watcher->mutex));
-    canceled = watcher->canceled;
-    ovc_file_watch_sync_success(ovc_mutex_unlock(&watcher->mutex));
-    return canceled;
+    size_t index;
+    for (index = 0; index < dirs->len; ++index) {
+        free(dirs->items[index].path);
+    }
+    free(dirs->items);
+    memset(dirs, 0, sizeof(*dirs));
 }
+#endif
+
+#if !defined(_WIN32)
+/* Bookkeeping for the native source only: a list that cannot grow marks
+ * itself exhausted and the scan goes on, so a member never sees an error
+ * for it. */
+static void ovc_file_watch_dirs_push(ovc_file_watch_dirs *dirs,
+                                     const char *path,
+                                     uint64_t device,
+                                     uint64_t inode)
+{
+    ovc_file_watch_dir *item;
+    if (dirs->exhausted) {
+        return;
+    }
+    if (dirs->len == dirs->capacity) {
+        size_t capacity = dirs->capacity == 0 ? 16 : dirs->capacity * 2;
+        ovc_file_watch_dir *items = NULL;
+        if (capacity > dirs->capacity && capacity <= SIZE_MAX / sizeof(*items)) {
+            items = (ovc_file_watch_dir *)realloc(dirs->items,
+                                                  capacity * sizeof(*items));
+        }
+        if (items == NULL) {
+            dirs->exhausted = true;
+            return;
+        }
+        dirs->items = items;
+        dirs->capacity = capacity;
+    }
+    item = &dirs->items[dirs->len];
+    item->path = ovc_file_string_duplicate(path);
+    if (item->path == NULL) {
+        dirs->exhausted = true;
+        return;
+    }
+    item->device = device;
+    item->inode = inode;
+    ++dirs->len;
+}
+#endif
+
+#if defined(__linux__)
+static int ovc_file_watch_compare_dirs(const void *left, const void *right)
+{
+    return strcmp(((const ovc_file_watch_dir *)left)->path,
+                  ((const ovc_file_watch_dir *)right)->path);
+}
+#endif
 
 static OvStoragePlugin_Error *ovc_file_watch_snapshot_reserve(
     ovc_file_watch_snapshot *snapshot)
@@ -6379,62 +8133,491 @@ static OvStoragePlugin_Error *ovc_file_watch_snapshot_push(
 
 #if defined(_WIN32)
 
-static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
-    ovc_file_watcher *watcher,
-    const char *path,
-    const char *address,
-    ovc_file_watch_snapshot *snapshot)
+/* The ntdll entry points the Windows scan uses, with the structures they
+ * take, spelled out so that no driver-kit header is needed. Every supported
+ * Windows exports all of them. */
+typedef struct ovc_file_nt_unicode_string {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} ovc_file_nt_unicode_string;
+
+typedef struct ovc_file_nt_object_attributes {
+    ULONG Length;
+    HANDLE RootDirectory;
+    ovc_file_nt_unicode_string *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} ovc_file_nt_object_attributes;
+
+typedef struct ovc_file_nt_io_status_block {
+    ULONG_PTR Status;
+    ULONG_PTR Information;
+} ovc_file_nt_io_status_block;
+
+typedef struct ovc_file_nt_network_open_information {
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    LARGE_INTEGER AllocationSize;
+    LARGE_INTEGER EndOfFile;
+    ULONG FileAttributes;
+} ovc_file_nt_network_open_information;
+
+typedef LONG(WINAPI *ovc_file_nt_open_file_fn)(
+    PHANDLE, ACCESS_MASK, ovc_file_nt_object_attributes *,
+    ovc_file_nt_io_status_block *, ULONG, ULONG);
+typedef LONG(WINAPI *ovc_file_nt_query_information_file_fn)(
+    HANDLE, ovc_file_nt_io_status_block *, PVOID, ULONG, int);
+typedef ULONG(WINAPI *ovc_file_nt_status_to_error_fn)(LONG);
+typedef LONG(WINAPI *ovc_file_nt_last_status_fn)(void);
+
+typedef struct ovc_file_ntdll {
+    ovc_file_nt_open_file_fn open_file;
+    ovc_file_nt_query_information_file_fn query_information;
+    ovc_file_nt_status_to_error_fn status_to_error;
+    ovc_file_nt_last_status_fn last_status;
+} ovc_file_ntdll;
+
+/* Published together before any call whose last NT status we inspect. */
+static ovc_file_ntdll g_ovc_file_ntdll;
+
+static BOOL CALLBACK ovc_file_win32_load_ntdll(INIT_ONCE *once, void *parameter,
+                                               void **context)
 {
-    char *pattern;
-    wchar_t *pattern_wide;
-    WIN32_FIND_DATAW native_entry;
-    HANDLE find;
-    OvStoragePlugin_Error *error;
-    bool more;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
 
-    pattern = ovc_path_join(path, "*");
-    if (pattern == NULL) {
-        return ovc_file_native_error(errno,
-                                     "build watch pattern",
-                                     path);
+    (void)once;
+    (void)parameter;
+    (void)context;
+    if (ntdll != NULL) {
+        g_ovc_file_ntdll.open_file = (ovc_file_nt_open_file_fn)GetProcAddress(
+            ntdll, "NtOpenFile");
+        g_ovc_file_ntdll.query_information =
+            (ovc_file_nt_query_information_file_fn)GetProcAddress(
+                ntdll, "NtQueryInformationFile");
+        g_ovc_file_ntdll.status_to_error =
+            (ovc_file_nt_status_to_error_fn)GetProcAddress(
+                ntdll, "RtlNtStatusToDosError");
+        g_ovc_file_ntdll.last_status = (ovc_file_nt_last_status_fn)GetProcAddress(
+            ntdll, "RtlGetLastNtStatus");
     }
-    pattern_wide = ovc_file_utf8_to_wide(pattern);
-    free(pattern);
-    if (pattern_wide == NULL) {
-        return ovc_file_native_error(errno,
-                                     "encode watch pattern",
-                                     path);
-    }
-    find = FindFirstFileW(pattern_wide, &native_entry);
-    free(pattern_wide);
-    if (find == INVALID_HANDLE_VALUE) {
-        DWORD native_error;
+    return TRUE;
+}
 
-        native_error = GetLastError();
-        if (native_error == ERROR_FILE_NOT_FOUND) {
-            return NULL;
+static void ovc_file_win32_prepare_ntdll(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    (void)InitOnceExecuteOnce(&once, ovc_file_win32_load_ntdll, NULL, NULL);
+}
+
+#define OVC_FILE_NT_SYNCHRONOUS_IO_NONALERT 0x00000020UL
+#define OVC_FILE_NT_OPEN_FOR_BACKUP_INTENT 0x00004000UL
+#define OVC_FILE_NT_OPEN_REPARSE_POINT 0x00200000UL
+#define OVC_FILE_NT_NETWORK_OPEN_INFORMATION 34
+#define OVC_FILE_NT_STATUS_DELETE_PENDING ((LONG)0xC0000056L)
+
+/* Whether the last failed call on this thread failed with
+ * STATUS_DELETE_PENDING, which Win32 reports as ERROR_ACCESS_DENIED like a
+ * real denial. Read from ntdll's RtlGetLastNtStatus, present on every
+ * supported Windows; false when it cannot be read. */
+static bool ovc_file_win32_last_status_delete_pending(void)
+{
+    return g_ovc_file_ntdll.last_status != NULL &&
+           g_ovc_file_ntdll.last_status() == OVC_FILE_NT_STATUS_DELETE_PENDING;
+}
+
+/* Whether the entry at `path` is gone or on its way out: absent now, or
+ * with its delete pending, either refusing the open with
+ * STATUS_DELETE_PENDING or opening and reporting DeletePending. A real
+ * denial of the attribute-only open is neither: the entry is there. */
+static bool ovc_file_watch_win32_entry_departed(const char *path)
+{
+    wchar_t *wide = ovc_file_utf8_to_wide(path);
+    FILE_STANDARD_INFO standard;
+    HANDLE handle;
+    bool pending;
+    if (wide == NULL) {
+        return false;
+    }
+    ovc_file_win32_prepare_ntdll();
+    handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                         NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        bool delete_pending = error == ERROR_ACCESS_DENIED &&
+                              ovc_file_win32_last_status_delete_pending();
+        free(wide);
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ||
+               error == ERROR_DELETE_PENDING || delete_pending;
+    }
+    free(wide);
+    pending = GetFileInformationByHandleEx(handle, FileStandardInfo, &standard,
+                                           sizeof(standard)) &&
+              standard.DeletePending;
+    (void)CloseHandle(handle);
+    return pending;
+}
+
+/* FILE_FULL_DIR_INFO and its information class (Windows 8), spelled out so
+ * the header's _WIN32_WINNT floor need not rise for them. */
+typedef struct ovc_file_win32_full_dir_info {
+    DWORD NextEntryOffset;
+    DWORD FileIndex;
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    LARGE_INTEGER EndOfFile;
+    LARGE_INTEGER AllocationSize;
+    DWORD FileAttributes;
+    DWORD FileNameLength;
+    DWORD EaSize;
+    WCHAR FileName[1];
+} ovc_file_win32_full_dir_info;
+#define OVC_FILE_WIN32_FULL_DIRECTORY_INFO ((FILE_INFO_BY_HANDLE_CLASS)14)
+
+/* Reads a directory's entries through a handle open on it. */
+typedef struct ovc_file_win32_dir_reader {
+    HANDLE directory;
+    unsigned char *buffer;
+    DWORD offset;
+    bool buffered;
+    /* FileFullDirectoryInfo until the file system refuses that class
+     * (before Windows 8, some redirectors); FileIdBothDirectoryInfo then. */
+    bool id_both;
+} ovc_file_win32_dir_reader;
+
+#define OVC_FILE_WIN32_DIR_BUFFER_SIZE 65536U
+
+/* The next entry as a WIN32_FIND_DATAW (name, attributes, size and write
+ * time filled): 1, 0 at the end, -1 with the Win32 error in *out_error. */
+static int ovc_file_win32_dir_next(ovc_file_win32_dir_reader *reader,
+                                   WIN32_FIND_DATAW *out,
+                                   DWORD *out_error)
+{
+    const WCHAR *name;
+    size_t name_length;
+    DWORD next;
+    LARGE_INTEGER size;
+    LARGE_INTEGER write_time;
+    DWORD attributes;
+    while (!reader->buffered) {
+        DWORD error;
+        if (GetFileInformationByHandleEx(
+                reader->directory,
+                reader->id_both ? FileIdBothDirectoryInfo
+                                : OVC_FILE_WIN32_FULL_DIRECTORY_INFO,
+                reader->buffer, OVC_FILE_WIN32_DIR_BUFFER_SIZE)) {
+            reader->offset = 0;
+            reader->buffered = true;
+            break;
         }
-        ovc_win32_set_errno(native_error);
+        error = GetLastError();
+        if (error == ERROR_NO_MORE_FILES) {
+            return 0;
+        }
+        if (!reader->id_both &&
+            (error == ERROR_INVALID_PARAMETER ||
+             error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)) {
+            reader->id_both = true;
+            continue;
+        }
+        *out_error = error;
+        return -1;
+    }
+    if (reader->id_both) {
+        const FILE_ID_BOTH_DIR_INFO *entry =
+            (const FILE_ID_BOTH_DIR_INFO *)(reader->buffer + reader->offset);
+        name = entry->FileName;
+        name_length = entry->FileNameLength / sizeof(WCHAR);
+        next = entry->NextEntryOffset;
+        size = entry->EndOfFile;
+        write_time = entry->LastWriteTime;
+        attributes = entry->FileAttributes;
+    } else {
+        const ovc_file_win32_full_dir_info *entry =
+            (const ovc_file_win32_full_dir_info *)(reader->buffer +
+                                                   reader->offset);
+        name = entry->FileName;
+        name_length = entry->FileNameLength / sizeof(WCHAR);
+        next = entry->NextEntryOffset;
+        size = entry->EndOfFile;
+        write_time = entry->LastWriteTime;
+        attributes = entry->FileAttributes;
+    }
+    memset(out, 0, sizeof(*out));
+    if (name_length >= sizeof(out->cFileName) / sizeof(out->cFileName[0])) {
+        *out_error = ERROR_FILENAME_EXCED_RANGE;
+        return -1;
+    }
+    memcpy(out->cFileName, name, name_length * sizeof(WCHAR));
+    out->cFileName[name_length] = L'\0';
+    out->dwFileAttributes = attributes;
+    out->nFileSizeHigh = (DWORD)((uint64_t)size.QuadPart >> 32);
+    out->nFileSizeLow = (DWORD)((uint64_t)size.QuadPart & UINT64_C(0xffffffff));
+    out->ftLastWriteTime.dwLowDateTime = write_time.LowPart;
+    out->ftLastWriteTime.dwHighDateTime = (DWORD)write_time.HighPart;
+    if (next == 0) {
+        reader->buffered = false;
+    } else {
+        reader->offset += next;
+    }
+    return 1;
+}
+
+/* Describe the entry `name` of the directory open as `directory` by the file
+ * itself. The entry is opened relative to that handle, so no path is walked
+ * from a root and nothing but the listed directory is consulted, and a
+ * reparse point standing there by now is opened as itself, never followed.
+ * The size, write time and attributes come from the open file, so they are
+ * current while a writer holds it open and whichever of its hard links was
+ * written through. 0 with the attributes the entry has now in
+ * `out_attributes`; -1 with the Win32 error in `out_error`, which is
+ * ERROR_FILE_NOT_FOUND for an entry whose delete is pending. */
+static int ovc_file_win32_stat_child(HANDLE directory,
+                                     const wchar_t *name,
+                                     ovc_file_stat *out,
+                                     DWORD *out_attributes,
+                                     DWORD *out_error)
+{
+    const ovc_file_ntdll *ntdll = &g_ovc_file_ntdll;
+    ovc_file_nt_unicode_string unicode;
+    ovc_file_nt_object_attributes attributes;
+    ovc_file_nt_io_status_block io;
+    ovc_file_nt_network_open_information info;
+    HANDLE handle;
+    size_t length;
+    LONG status;
+    FILETIME write_time;
+
+    if (ovc_file_test_win32_attributes_refused(name, out_error)) {
+        return -1;
+    }
+    ovc_file_win32_prepare_ntdll();
+    if (ntdll->open_file == NULL || ntdll->query_information == NULL ||
+        ntdll->status_to_error == NULL) {
+        *out_error = ERROR_PROC_NOT_FOUND;
+        return -1;
+    }
+    length = wcslen(name) * sizeof(wchar_t);
+    if (length > 0xfffeU) {
+        *out_error = ERROR_FILENAME_EXCED_RANGE;
+        return -1;
+    }
+    unicode.Length = (USHORT)length;
+    unicode.MaximumLength = (USHORT)length;
+    unicode.Buffer = (PWSTR)name;
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.Length = (ULONG)sizeof(attributes);
+    attributes.RootDirectory = directory;
+    attributes.ObjectName = &unicode;
+    memset(&io, 0, sizeof(io));
+    memset(&info, 0, sizeof(info));
+    handle = NULL;
+    status = ntdll->open_file(
+        &handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        OVC_FILE_NT_SYNCHRONOUS_IO_NONALERT |
+            OVC_FILE_NT_OPEN_FOR_BACKUP_INTENT |
+            OVC_FILE_NT_OPEN_REPARSE_POINT);
+    if (status >= 0) {
+        status = ntdll->query_information(
+            handle, &io, &info, (ULONG)sizeof(info),
+            OVC_FILE_NT_NETWORK_OPEN_INFORMATION);
+        (void)CloseHandle(handle);
+    }
+    if (status < 0) {
+        *out_error = status == OVC_FILE_NT_STATUS_DELETE_PENDING
+            ? ERROR_FILE_NOT_FOUND
+            : (DWORD)ntdll->status_to_error(status);
+        return -1;
+    }
+    write_time.dwLowDateTime = info.LastWriteTime.LowPart;
+    write_time.dwHighDateTime = (DWORD)info.LastWriteTime.HighPart;
+    ovc_file_win32_info_to_stat(
+        info.FileAttributes,
+        (DWORD)((uint64_t)info.EndOfFile.QuadPart >> 32),
+        (DWORD)((uint64_t)info.EndOfFile.QuadPart & UINT64_C(0xffffffff)),
+        write_time, out);
+    *out_attributes = info.FileAttributes;
+    return 0;
+}
+
+static int ovc_file_watch_compare_entries(const void *left,
+                                          const void *right);
+
+/* The entry at `address` in a sorted snapshot, or NULL. */
+static const ovc_file_watch_entry *ovc_file_watch_snapshot_find(
+    const ovc_file_watch_snapshot *snapshot,
+    const char *address)
+{
+    ovc_file_watch_entry key;
+    if (snapshot->len == 0) {
+        return NULL;
+    }
+    memset(&key, 0, sizeof(key));
+    key.address = (char *)address;
+    return (const ovc_file_watch_entry *)bsearch(
+        &key, snapshot->items, snapshot->len, sizeof(*snapshot->items),
+        ovc_file_watch_compare_entries);
+}
+
+/* Push an entry and the directory record it was listed with. */
+static OvStoragePlugin_Error *ovc_file_watch_snapshot_push_listed(
+    ovc_file_watch_snapshot *snapshot,
+    const char *address,
+    const ovc_file_stat *info,
+    const WIN32_FIND_DATAW *record)
+{
+    OvStoragePlugin_Error *error =
+        ovc_file_watch_snapshot_push(snapshot, address, info);
+    if (error == NULL && record != NULL) {
+        ovc_file_watch_entry *entry = &snapshot->items[snapshot->len - 1];
+        entry->has_record = true;
+        entry->record_attributes = record->dwFileAttributes;
+        entry->record_size = ((uint64_t)record->nFileSizeHigh << 32) |
+                             record->nFileSizeLow;
+        entry->record_write_time =
+            ((uint64_t)record->ftLastWriteTime.dwHighDateTime << 32) |
+            record->ftLastWriteTime.dwLowDateTime;
+    }
+    return error;
+}
+
+/* Whether a scan woken by the port may keep the previous scan's description
+ * of a file: the previous scan listed it with the same record. */
+static bool ovc_file_watch_record_unchanged(
+    const ovc_file_watch_entry *previous,
+    const WIN32_FIND_DATAW *record)
+{
+    return previous != NULL && previous->has_record &&
+           previous->record_attributes == record->dwFileAttributes &&
+           previous->record_size == (((uint64_t)record->nFileSizeHigh << 32) |
+                                     record->nFileSizeLow) &&
+           previous->record_write_time ==
+               (((uint64_t)record->ftLastWriteTime.dwHighDateTime << 32) |
+                record->ftLastWriteTime.dwLowDateTime);
+}
+
+/* Scan the directory at `path`. It is opened once, and its entries are read
+ * through that handle: a directory renamed away and replaced (by a junction,
+ * say) after its parent was listed is not what the handle reads. Under a
+ * contained root (`canonical_root` not NULL), the handle's final path must lie
+ * inside it, so nothing outside the root is ever listed whatever the path
+ * leads to at the moment it is opened. Below that check only reparse-point
+ * entries can lead elsewhere, and only they are resolved to a final path.
+ *
+ * A file is described by the file itself, opened relative to the checked
+ * handle (ovc_file_win32_stat_child), because NTFS updates a record's size
+ * and write time lazily. If the open refuses access, the directory record
+ * describes the file. With a `hint` (the group's previous snapshot, given
+ * to a scan the port woke), a file listed with the same record as in the
+ * hint keeps the hint's description, so such a scan opens
+ * only the files that are new or changed in the listing. A change the
+ * record does not show yet (a writer still holding the file open, a write
+ * through another hard link) is reported by the next scan without a hint,
+ * at most one group interval away. A directory's own size and write time
+ * are never compared (see ovc_file_watch_diff), so its record describes
+ * it. */
+static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
+    ovc_file_layer *layer,
+    bool recursive,
+    const char *path,
+    const char *written,
+    const char *address,
+    const char *canonical_root,
+    const ovc_file_watch_snapshot *hint,
+    ovc_file_watch_snapshot *snapshot,
+    ovc_file_watch_dirs *dirs)
+{
+    (void)dirs;
+    wchar_t *wide;
+    WIN32_FIND_DATAW native_entry;
+    ovc_file_win32_dir_reader reader;
+    OvStoragePlugin_Error *error;
+    DWORD read_error = ERROR_SUCCESS;
+    int step;
+
+    ovc_file_watch_test_descent(path, false);
+    wide = ovc_file_utf8_to_wide(path);
+    if (wide == NULL) {
+        return ovc_file_native_error(errno,
+                                     "encode watched directory",
+                                     path);
+    }
+    memset(&reader, 0, sizeof(reader));
+    reader.directory = CreateFileW(wide, FILE_LIST_DIRECTORY,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                       FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    if (reader.directory == INVALID_HANDLE_VALUE) {
+        ovc_win32_set_errno(GetLastError());
         return ovc_file_native_error(errno,
                                      "scan watched directory",
                                      path);
     }
+    {
+        /* A directory replaced by a file since its parent was listed is
+         * gone as a directory. */
+        BY_HANDLE_FILE_INFORMATION opened;
+        if (GetFileInformationByHandle(reader.directory, &opened) &&
+            (opened.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            (void)CloseHandle(reader.directory);
+            return ovc_file_error(OvStoragePlugin_ErrorCode_NotFound,
+                                  "watched directory is no longer a "
+                                  "directory");
+        }
+    }
+    if (canonical_root != NULL) {
+        char *final_path = ovc_file_native_handle_realpath(reader.directory);
+        bool inside = final_path != NULL &&
+                      ovc_file_canonical_path_has_prefix(final_path,
+                                                         canonical_root);
+        if (final_path == NULL) {
+            int saved_error = errno;
+            (void)CloseHandle(reader.directory);
+            return ovc_file_native_error(saved_error,
+                                         "resolve watched directory",
+                                         path);
+        }
+        free(final_path);
+        if (!inside) {
+            (void)CloseHandle(reader.directory);
+            return ovc_file_error(
+                OvStoragePlugin_ErrorCode_PermissionDenied,
+                "file address resolves outside the configured root");
+        }
+    }
+    ovc_file_watch_test_descent(path, true);
+    reader.buffer = (unsigned char *)malloc(OVC_FILE_WIN32_DIR_BUFFER_SIZE);
+    if (reader.buffer == NULL) {
+        (void)CloseHandle(reader.directory);
+        return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                              "could not allocate a directory buffer");
+    }
 
     error = NULL;
-    more = true;
-    while (more) {
+    while ((step = ovc_file_win32_dir_next(&reader, &native_entry,
+                                           &read_error)) > 0) {
         char *name;
         char *child_path;
         char *child_address;
         char *checked_path;
         ovc_file_stat info;
+        DWORD child_error = ERROR_SUCCESS;
+        int stat_errno = 0;
+        bool contained;
+        bool is_link;
+        bool refused_link = false;
         OvStoragePlugin_Error *scope_error;
 
-        if (ovc_file_watcher_is_canceled(watcher)) {
-            error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
-                                   "file watch was cancelled");
-            break;
-        }
         name = ovc_file_wide_name_to_utf8(native_entry.cFileName);
         if (name == NULL) {
             error = ovc_file_native_error(errno,
@@ -6446,13 +8629,76 @@ static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
             ovc_file_is_internal_entry(name)) {
             free(name);
         } else {
+            memset(&info, 0, sizeof(info));
             child_path = ovc_path_join(path, name);
             child_address = NULL;
-            if (child_path == NULL ||
-                ovc_file_native_stat_path(child_path, &info) != 0) {
+            is_link = (native_entry.dwFileAttributes &
+                       FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (!is_link && (native_entry.dwFileAttributes &
+                             FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                ovc_file_win32_info_to_stat(native_entry.dwFileAttributes,
+                                            native_entry.nFileSizeHigh,
+                                            native_entry.nFileSizeLow,
+                                            native_entry.ftLastWriteTime,
+                                            &info);
+            } else if (!is_link) {
+                /* Never looked up by name from the root: whatever stands at
+                 * the path by then, a link out of the root included, is not
+                 * what the checked handle lists. */
+                const ovc_file_watch_entry *previous = NULL;
+                DWORD live_attributes = 0;
+                if (hint != NULL) {
+                    char *file_address =
+                        ovc_file_join_address(address, name, false);
+                    if (file_address != NULL) {
+                        previous = ovc_file_watch_snapshot_find(hint,
+                                                                file_address);
+                        free(file_address);
+                    }
+                }
+                if (ovc_file_watch_record_unchanged(previous, &native_entry)) {
+                    info = previous->info;
+                } else {
+                    int result = ovc_file_win32_stat_child(
+                        reader.directory, native_entry.cFileName, &info,
+                        &live_attributes, &child_error);
+                    if (result == 0) {
+                        /* A replacement reparse point needs a scope check. */
+                        is_link = (live_attributes &
+                                   FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    } else if (ovc_file_win32_stat_refused(child_error)) {
+                        /* ovc_file_collect_list describes this entry from
+                         * the same record, so a list subscription receives
+                         * the current description when the record changes. */
+                        ovc_file_win32_find_record_stat(&native_entry, &info);
+                        child_error = ERROR_SUCCESS;
+                    }
+                }
+            }
+            if (is_link && child_path != NULL &&
+                ovc_file_native_stat_path_raw(child_path, &info,
+                                              &child_error, true) != 0) {
+                if (ovc_file_win32_stat_refused(child_error)) {
+                    /* A replacement link already has its own attributes from
+                     * stat_child. A link seen in the listing has its record. */
+                    if ((native_entry.dwFileAttributes &
+                         FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                        ovc_file_win32_find_record_stat(&native_entry, &info);
+                    }
+                    refused_link = true;
+                    child_error = ERROR_SUCCESS;
+                } else if (child_error == ERROR_SUCCESS) {
+                    /* The path could not be encoded; its errno says why. */
+                    child_error = ERROR_NOT_ENOUGH_MEMORY;
+                    stat_errno = errno;
+                }
+            }
+            if (child_path == NULL || child_error != ERROR_SUCCESS) {
                 int native_error;
 
-                native_error = errno;
+                native_error = child_path == NULL ? errno
+                    : stat_errno != 0 ? stat_errno
+                    : ovc_win32_errno_for(child_error);
                 if (child_path != NULL &&
                     (native_error == ENOENT || native_error == ENOTDIR)) {
                     free(child_path);
@@ -6471,33 +8717,105 @@ static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
                                                   name,
                                                   info.is_directory);
             scope_error = NULL;
-            checked_path = ovc_file_resolve_path(watcher->layer,
-                                                 child_address,
-                                                 NULL,
-                                                 &scope_error);
-            if (checked_path == NULL) {
+            checked_path = NULL;
+            /* Only a reparse point can lead outside the directory that
+             * lists it, and the scan starts at a root it has just checked
+             * and descends only into directories that are not reparse
+             * points, so every other entry is contained already. Resolving
+             * each one opens it, which is most of a scan's cost on Windows. */
+            contained = true;
+            if (is_link) {
+                checked_path = ovc_file_resolve_path(layer,
+                                                     child_address,
+                                                     NULL,
+                                                     &scope_error);
+                /* The entry is described from `child_path`, and its
+                 * address need not resolve to that path: a narrower root
+                 * that folds case can spell the address as another entry.
+                 * So the path described is itself held to the jail. */
+                if (checked_path != NULL && canonical_root != NULL &&
+                    ovc_file_validate_canonical_scope(child_path,
+                                                      canonical_root,
+                                                      &scope_error) != 0) {
+                    free(checked_path);
+                    checked_path = NULL;
+                }
+                contained = checked_path != NULL;
+            }
+            if (!contained &&
+                ((refused_link && scope_error->code ==
+                                      OvStoragePlugin_ErrorCode_PermissionDenied) ||
+                 ovc_file_watch_win32_entry_departed(child_path))) {
+                /* Omit a refused link whose containment cannot be verified,
+                 * as list does. An entry deleted between the enumeration and
+                 * this check is also absent from the snapshot. */
+                ovc_file_error_destroy(scope_error);
+            } else if (!contained) {
                 error = scope_error;
             } else if (info.is_directory) {
-                error = ovc_file_watch_snapshot_push(snapshot,
-                                                     child_address,
-                                                     &info);
-                if (error == NULL && watcher->recursive &&
+                error = ovc_file_watch_snapshot_push_listed(
+                    snapshot, child_address, &info,
+                    is_link ? NULL : &native_entry);
+                if (error == NULL && recursive &&
                     (native_entry.dwFileAttributes &
                      FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-                    error = ovc_file_watch_scan_directory(watcher,
-                                                          child_path,
-                                                          child_address,
-                                                          snapshot);
+                    /* A subdirectory may lie under a jail its parent does
+                     * not: a `confine_to_root` root below an unconfined
+                     * watched one. The handles opened from there on are
+                     * held to the innermost jail around it, under either
+                     * spelling: the one the watch wrote and the one the
+                     * root that serves it gave. */
+                    char *child_jail = NULL;
+                    char *written_child = NULL;
+                    const char *child_written =
+                        ovc_file_watch_written_child(written, path, name,
+                                                     child_path,
+                                                     &written_child);
+                    const char *child_root;
+
+                    if (child_written == NULL) {
+                        error = ovc_file_native_error(errno,
+                                                      "join watched entry",
+                                                      written);
+                    } else if (!ovc_file_innermost_jail(layer, child_written,
+                                                        child_path,
+                                                        &child_jail) ||
+                               !ovc_file_narrower_jail(child_jail,
+                                                       canonical_root,
+                                                       &child_root)) {
+                        /* Nothing below is inside every jail. */
+                        error = ovc_file_error(
+                            OvStoragePlugin_ErrorCode_PermissionDenied,
+                            "file address resolves outside the configured "
+                            "root");
+                    } else {
+                        error = ovc_file_watch_scan_directory(layer,
+                                                              recursive,
+                                                              child_path,
+                                                              child_written,
+                                                              child_address,
+                                                              child_root,
+                                                              hint,
+                                                              snapshot,
+                                                              dirs);
+                    }
+                    free(written_child);
+                    free(child_jail);
+                    /* A subdirectory removed since the listing is absent,
+                     * as a vanished entry is above. */
                     if (error != NULL &&
-                        error->code == OvStoragePlugin_ErrorCode_NotFound) {
+                        (error->code == OvStoragePlugin_ErrorCode_NotFound ||
+                         (error->code ==
+                              OvStoragePlugin_ErrorCode_PermissionDenied &&
+                          ovc_file_watch_win32_entry_departed(child_path)))) {
                         ovc_file_error_destroy(error);
                         error = NULL;
                     }
                 }
             } else {
-                error = ovc_file_watch_snapshot_push(snapshot,
-                                                     child_address,
-                                                     &info);
+                error = ovc_file_watch_snapshot_push_listed(
+                    snapshot, child_address, &info,
+                    is_link ? NULL : &native_entry);
             }
             free(checked_path);
             free(child_address);
@@ -6509,50 +8827,297 @@ static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
         }
 
 next_watch_entry:
-        more = FindNextFileW(find, &native_entry) != 0;
-        if (!more && GetLastError() != ERROR_NO_MORE_FILES) {
-            ovc_win32_set_errno(GetLastError());
-            error = ovc_file_native_error(errno,
-                                          "iterate watched directory",
-                                          path);
-        }
+        ;
     }
-    FindClose(find);
+    if (error == NULL && step < 0) {
+        ovc_win32_set_errno(read_error);
+        error = ovc_file_native_error(errno,
+                                      "iterate watched directory",
+                                      path);
+    }
+    free(reader.buffer);
+    (void)CloseHandle(reader.directory);
     return error;
 }
 
 #else
 
-static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
-    ovc_file_watcher *watcher,
-    const char *path,
-    const char *address,
-    ovc_file_watch_snapshot *snapshot)
-{
-    DIR *directory;
-    OvStoragePlugin_Error *error;
+/* How often a scan under a jail resolves a path anew, when what the path
+ * names changes while it is being looked up, before the scan is refused. */
+#define OVC_FILE_WATCH_LOOKUP_ATTEMPTS 3
 
-    directory = opendir(path);
-    if (directory == NULL) {
-        return ovc_file_native_error(errno,
-                                     "scan watched directory",
+/* Open a directory to look names up in it only. */
+#if defined(O_PATH)
+#define OVC_FILE_OPEN_SEARCH O_PATH
+#elif defined(O_SEARCH)
+#define OVC_FILE_OPEN_SEARCH O_SEARCH
+#else
+#define OVC_FILE_OPEN_SEARCH O_RDONLY
+#endif
+
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+/* One-shot hooks of a jailed scan, for a test that changes the directory
+ * tree at that point: a path has been resolved and is about to be looked
+ * up; a link entry is about to be described; an entry seen not
+ * to be a link is about to be described. */
+static void (*g_ovc_file_watch_test_resolved)(const char *canonical);
+static void (*g_ovc_file_watch_test_link)(const char *name);
+static void (*g_ovc_file_watch_test_entry)(const char *name);
+
+static void ovc_file_watch_test_run(void (**hook)(const char *),
+                                    const char *value)
+{
+    void (*run)(const char *) = *hook;
+
+    *hook = NULL;
+    if (run != NULL) {
+        run(value);
+    }
+}
+#else
+#define ovc_file_watch_test_run(hook, value) ((void)0)
+#endif
+
+/* Whether a lookup failed because a name no longer leads where the resolved
+ * path said: it is gone, or is no longer a directory, or has become a
+ * link. */
+static bool ovc_file_jail_lookup_replaced(int lookup_error)
+{
+    return lookup_error == ENOENT || lookup_error == ENOTDIR ||
+           lookup_error == ELOOP;
+}
+
+/* Look up `canonical`, a resolved absolute path, one name at a time from
+ * the top of the file system and following no link. A pathname read a
+ * second time can run through a name that was replaced by a link since it
+ * was resolved. That holds for the names above a jail as for those below
+ * it: a jail can lie below a directory that others rename in (a root nested
+ * in a wider root, or below the watched directory), and a lookup that began
+ * at the jail's path would then begin outside. So every name is looked up,
+ * and for a `canonical` that begins with a jail (see ovc_file_jail_resolve)
+ * what this reaches is beneath that jail whatever the names have come to
+ * be. `out_info`, when given, receives what the last name is, which is not
+ * a link. `out_directory`, when given, receives the last name opened as a
+ * directory to list. Returns 0, or -1 with errno (see
+ * ovc_file_jail_lookup_replaced). */
+static int ovc_file_jail_lookup(const char *canonical,
+                                struct stat *out_info,
+                                int *out_directory)
+{
+    char *names = ovc_file_string_duplicate(canonical);
+    char *name = names;
+    const char *last = ".";
+    int parent;
+    int result = -1;
+    int saved;
+
+    while (*name == '/') {
+        ++name;
+    }
+    parent = open("/", OVC_FILE_OPEN_SEARCH | O_DIRECTORY | O_CLOEXEC);
+    while (parent >= 0 && *name != '\0') {
+        char *next = strchr(name, '/');
+        int child;
+
+        if (next == NULL) {
+            last = name;
+            break;
+        }
+        *next = '\0';
+        child = openat(parent, name, OVC_FILE_OPEN_SEARCH | O_DIRECTORY |
+                                         O_NOFOLLOW | O_CLOEXEC);
+        saved = errno;
+        (void)close(parent);
+        errno = saved;
+        parent = child;
+        name = next + 1;
+        while (*name == '/') {
+            ++name;
+        }
+    }
+    if (parent >= 0) {
+        struct stat info;
+
+        if (fstatat(parent, last, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            /* errno is the lookup's. */
+        } else if (S_ISLNK(info.st_mode)) {
+            errno = ELOOP;
+        } else if (out_directory != NULL &&
+                   (*out_directory = openat(parent, last,
+                                            O_RDONLY | O_DIRECTORY |
+                                                O_NOFOLLOW | O_CLOEXEC)) < 0) {
+            /* errno is the open's. */
+        } else {
+            if (out_info != NULL) {
+                *out_info = info;
+            }
+            result = 0;
+        }
+        saved = errno;
+        (void)close(parent);
+        errno = saved;
+    }
+    saved = errno;
+    free(names);
+    errno = saved;
+    return result;
+}
+
+/* Resolve `path`, hold the result to `jail` and look it up following no
+ * link (see ovc_file_jail_lookup). The resolved path only says where to
+ * look: what is opened or described is what that lookup found, so a name
+ * replaced between the two cannot lead it out. A path that changes under
+ * the lookup is resolved again, so a rename inside the jail does not end a
+ * watch. `*out_canonical`, when given, receives the resolved path; the
+ * caller frees it. Returns NULL, or the error: PermissionDenied for a path
+ * that resolves outside the jail, the native error otherwise. */
+static OvStoragePlugin_Error *ovc_file_jail_resolve(const char *path,
+                                                    const char *jail,
+                                                    const char *operation,
+                                                    struct stat *out_info,
+                                                    int *out_directory,
+                                                    char **out_canonical)
+{
+    int attempt;
+
+    for (attempt = 1;; ++attempt) {
+        char *canonical = ovc_file_native_realpath(path);
+        int lookup_error;
+
+        if (canonical == NULL) {
+            return ovc_file_native_error(errno, operation, path);
+        }
+        if (!ovc_file_canonical_path_has_prefix(canonical, jail)) {
+            free(canonical);
+            break;
+        }
+        ovc_file_watch_test_run(&g_ovc_file_watch_test_resolved, canonical);
+        if (ovc_file_jail_lookup(canonical, out_info, out_directory) == 0) {
+            if (out_canonical != NULL) {
+                *out_canonical = canonical;
+            } else {
+                free(canonical);
+            }
+            return NULL;
+        }
+        lookup_error = errno;
+        free(canonical);
+        if (!ovc_file_jail_lookup_replaced(lookup_error)) {
+            return ovc_file_native_error(lookup_error, operation, path);
+        }
+        if (attempt == OVC_FILE_WATCH_LOOKUP_ATTEMPTS) {
+            break;
+        }
+    }
+    return ovc_file_error(OvStoragePlugin_ErrorCode_PermissionDenied,
+                          "file address resolves outside the configured root");
+}
+
+/* Open the directory a scan lists. Under a `jail` it is opened by a lookup
+ * that follows no link (see ovc_file_jail_resolve): `path` may run
+ * through a link, and a link redirected since the watch was opened would
+ * list a directory outside the jail whose ordinary entries nothing else
+ * checks. `*out_canonical` then receives where the directory is, for the
+ * links it lists; the caller frees it. */
+static OvStoragePlugin_Error *ovc_file_watch_open_directory(
+    const char *path,
+    const char *jail,
+    DIR **out_directory,
+    char **out_canonical)
+{
+    OvStoragePlugin_Error *error;
+    int descriptor = -1;
+
+    *out_directory = NULL;
+    *out_canonical = NULL;
+    if (jail == NULL) {
+        *out_directory = opendir(path);
+        return *out_directory != NULL
+            ? NULL
+            : ovc_file_native_error(errno, "scan watched directory", path);
+    }
+    error = ovc_file_jail_resolve(path, jail, "scan watched directory", NULL,
+                                  &descriptor, out_canonical);
+    if (error != NULL) {
+        return error;
+    }
+    *out_directory = fdopendir(descriptor);
+    if (*out_directory == NULL) {
+        int open_error = errno;
+
+        (void)close(descriptor);
+        free(*out_canonical);
+        *out_canonical = NULL;
+        return ovc_file_native_error(open_error, "scan watched directory",
                                      path);
     }
-    error = NULL;
+    return NULL;
+}
+
+/* Describe what the link `name`, listed in the jailed directory at
+ * `directory`, leads to. The description comes from the lookup that holds
+ * the target to the jail, not from the handle the link was listed through:
+ * the two could reach different files if the directory was replaced since
+ * it was opened. Returns 1 with `*out_info`, 0 for a target that is gone
+ * (the link is omitted, as a dangling one is), or -1 with `*out_error`. */
+static int ovc_file_watch_jailed_link(const char *directory,
+                                      const char *name,
+                                      const char *jail,
+                                      struct stat *out_info,
+                                      OvStoragePlugin_Error **out_error)
+{
+    char *link_path = ovc_path_join(directory, name);
+    OvStoragePlugin_Error *error;
+
+    if (link_path == NULL) {
+        *out_error = ovc_file_native_error(errno, "join watched entry",
+                                           directory);
+        return -1;
+    }
+    ovc_file_watch_test_run(&g_ovc_file_watch_test_link, name);
+    error = ovc_file_jail_resolve(link_path, jail, "resolve file path",
+                                  out_info, NULL, NULL);
+    free(link_path);
+    if (error == NULL) {
+        return 1;
+    }
+    if (error->code == OvStoragePlugin_ErrorCode_NotFound) {
+        ovc_file_error_destroy(error);
+        return 0;
+    }
+    *out_error = error;
+    return -1;
+}
+
+static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
+    ovc_file_layer *layer,
+    bool recursive,
+    const char *path,
+    const char *written,
+    const char *address,
+    const char *jail,
+    ovc_file_watch_snapshot *snapshot,
+    ovc_file_watch_dirs *dirs)
+{
+    DIR *directory;
+    char *canonical;
+    OvStoragePlugin_Error *error;
+
+    error = ovc_file_watch_open_directory(path, jail, &directory,
+                                          &canonical);
+    if (error != NULL) {
+        return error;
+    }
     for (;;) {
         struct dirent *native_entry;
         char *child_path;
         char *child_address;
         char *checked_path;
         struct stat link_info;
+        struct stat target_info;
         ovc_file_stat info;
         OvStoragePlugin_Error *scope_error;
 
-        if (ovc_file_watcher_is_canceled(watcher)) {
-            error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
-                                   "file watch was cancelled");
-            break;
-        }
         errno = 0;
         native_entry = readdir(directory);
         if (native_entry == NULL) {
@@ -6575,21 +9140,60 @@ static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
                                           path);
             break;
         }
-        if (fstatat(AT_FDCWD,
-                    child_path,
+        /* An entry is described through the handle that lists it, so it
+         * is an entry of the directory the jail was checked against even
+         * when `path` has come to lead elsewhere since. */
+        if (fstatat(dirfd(directory),
+                    native_entry->d_name,
                     &link_info,
-                    AT_SYMLINK_NOFOLLOW) != 0 ||
-            ovc_file_native_stat_path(child_path, &info) != 0) {
-            int native_error;
-
-            native_error = errno;
-            if (native_error == ENOENT || native_error == ENOTDIR) {
+                    AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT || errno == ENOTDIR) {
                 free(child_path);
                 continue;
             }
-            error = ovc_file_native_error(native_error,
-                                          "stat watched entry",
+            error = ovc_file_native_error(errno, "stat watched entry",
                                           child_path);
+        } else if (jail != NULL && !S_ISLNK(link_info.st_mode)) {
+            /* Under a jail an entry seen not to be a link is described as
+             * it was seen. A second look that follows links would describe
+             * whatever a link put in its place meanwhile leads to. */
+            ovc_file_watch_test_run(&g_ovc_file_watch_test_entry,
+                                    native_entry->d_name);
+            if (ovc_file_stat_from_posix(&link_info, &info) != 0) {
+                error = ovc_file_native_error(errno, "stat watched entry",
+                                              child_path);
+            }
+        } else if (fstatat(dirfd(directory), native_entry->d_name,
+                           &target_info, 0) != 0 ||
+                   ovc_file_stat_from_posix(&target_info, &info) != 0) {
+            /* EACCES on a target path component also prevents the containment
+             * realpath() below. Omit the link like a dangling link so the
+             * scan can report changes to its siblings. */
+            if (S_ISLNK(link_info.st_mode) ||
+                errno == ENOENT || errno == ENOTDIR) {
+                free(child_path);
+                continue;
+            }
+            error = ovc_file_native_error(errno, "stat watched entry",
+                                          child_path);
+        } else if (jail != NULL) {
+            /* Only a link leads out of the directory, which is inside the
+             * jail: its target is held to the jail and described from
+             * there. */
+            int described = ovc_file_watch_jailed_link(
+                canonical, native_entry->d_name, jail, &target_info, &error);
+
+            if (described == 0) {
+                free(child_path);
+                continue;
+            }
+            if (described > 0 &&
+                ovc_file_stat_from_posix(&target_info, &info) != 0) {
+                error = ovc_file_native_error(errno, "stat watched entry",
+                                              child_path);
+            }
+        }
+        if (error != NULL) {
             free(child_path);
             break;
         }
@@ -6597,22 +9201,67 @@ static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
                                               native_entry->d_name,
                                               info.is_directory);
         scope_error = NULL;
-        checked_path = ovc_file_resolve_path(watcher->layer,
+        checked_path = ovc_file_resolve_path(layer,
                                              child_address,
                                              NULL,
                                              &scope_error);
+        /* The entry's address need not resolve to the entry described: a
+         * narrower root that folds case can spell the address as another
+         * entry. So the address is checked as an address here, and what is
+         * described was held to the jail above, by the directory that lists
+         * it (see ovc_file_watch_open_directory) or, for a link, by its
+         * target. */
         if (checked_path == NULL) {
             error = scope_error;
         } else if (info.is_directory) {
             error = ovc_file_watch_snapshot_push(snapshot,
                                                  child_address,
                                                  &info);
-            if (error == NULL && watcher->recursive &&
+            if (error == NULL && recursive &&
                 !S_ISLNK(link_info.st_mode)) {
-                error = ovc_file_watch_scan_directory(watcher,
-                                                      child_path,
-                                                      child_address,
-                                                      snapshot);
+                /* Recorded before the descent, so the list names every
+                 * directory whose contents this snapshot covers. */
+                /* A subdirectory may lie under a jail its parent does not:
+                 * a `confine_to_root` root below an unconfined watched one.
+                 * The scan from there on is held to the innermost jail
+                 * around it, under either spelling: the one the watch wrote
+                 * and the one the root that serves it gave. */
+                char *child_jail = NULL;
+                char *written_child = NULL;
+                const char *child_written;
+                const char *child_scan_jail;
+
+                if (dirs != NULL) {
+                    ovc_file_watch_dirs_push(dirs, child_path,
+                                             (uint64_t)link_info.st_dev,
+                                             (uint64_t)link_info.st_ino);
+                }
+                child_written = ovc_file_watch_written_child(
+                    written, path, native_entry->d_name, child_path,
+                    &written_child);
+                if (child_written == NULL) {
+                    error = ovc_file_native_error(errno, "join watched entry",
+                                                  written);
+                } else if (!ovc_file_innermost_jail(layer, child_written,
+                                                    child_path, &child_jail) ||
+                           !ovc_file_narrower_jail(child_jail, jail,
+                                                   &child_scan_jail)) {
+                    /* Nothing below is inside every jail. */
+                    error = ovc_file_error(
+                        OvStoragePlugin_ErrorCode_PermissionDenied,
+                        "file address resolves outside the configured root");
+                } else {
+                    error = ovc_file_watch_scan_directory(layer,
+                                                          recursive,
+                                                          child_path,
+                                                          child_written,
+                                                          child_address,
+                                                          child_scan_jail,
+                                                          snapshot,
+                                                          dirs);
+                }
+                free(written_child);
+                free(child_jail);
                 if (error != NULL &&
                     error->code == OvStoragePlugin_ErrorCode_NotFound) {
                     ovc_file_error_destroy(error);
@@ -6631,6 +9280,7 @@ static OvStoragePlugin_Error *ovc_file_watch_scan_directory(
             break;
         }
     }
+    free(canonical);
     (void)closedir(directory);
     return error;
 }
@@ -6648,26 +9298,125 @@ static int ovc_file_watch_compare_entries(const void *left,
     return strcmp(left_entry->address, right_entry->address);
 }
 
+/* `dirs`, when given, receives the directories a recursive scan descended
+ * into (the root excluded); it is cleared first and left as scanned even when
+ * the scan fails. `hint`, when given, is the group's previous snapshot, whose
+ * descriptions a Windows scan may keep for files whose directory record is
+ * unchanged (see ovc_file_watch_scan_directory); elsewhere every entry is
+ * stat'ed and it is unused. `jail` is the innermost jail the watch's own
+ * address resolved under, or NULL, and `written_path` the directory as that
+ * address wrote it, or NULL when it wrote `path` (see
+ * ovc_file_watch_group). */
 static OvStoragePlugin_Error *ovc_file_watch_snapshot_scan(
-    ovc_file_watcher *watcher,
-    ovc_file_watch_snapshot *snapshot)
+    ovc_file_layer *layer,
+    const char *path,
+    const char *written_path,
+    const char *jail,
+    bool recursive,
+    const ovc_file_watch_snapshot *hint,
+    ovc_file_watch_snapshot *snapshot,
+    ovc_file_watch_dirs *dirs)
 {
     OvStoragePlugin_Error *error;
+    ovc_file_stat info;
+    char *address;
+    char *spelled_jail;
+    const char *scan_jail;
 
     memset(snapshot, 0, sizeof(*snapshot));
-    error = ovc_file_watch_scan_directory(watcher,
-                                          watcher->path,
-                                          watcher->address,
-                                          snapshot);
+    if (dirs != NULL) {
+        memset(dirs, 0, sizeof(*dirs));
+    }
+    /* In particular, Win32's empty-directory enumeration must not hide a
+     * missing root. Every member receives the root's native NotFound. */
+    if (ovc_file_native_stat_path(path, &info) != 0) {
+        return ovc_file_native_error(errno, "stat watched directory", path);
+    }
+    if (!info.is_directory) {
+        return ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                              "file watch prefix is not a directory");
+    }
+#if defined(_WIN32)
+    {
+        /* The watched path still resolves as an address. */
+        char *root_address = ovc_file_path_to_url(path, true);
+        char *checked;
+        error = NULL;
+        checked = ovc_file_resolve_path(layer, root_address, NULL, &error);
+        free(root_address);
+        if (checked == NULL) {
+            return error;
+        }
+        free(checked);
+    }
+#endif
+#if !defined(_WIN32)
+    if (dirs != NULL) {
+        struct stat root_info;
+        if (stat(path, &root_info) != 0) {
+            return ovc_file_native_error(errno, "stat watched directory", path);
+        }
+        dirs->root_device = (uint64_t)root_info.st_dev;
+        dirs->root_inode = (uint64_t)root_info.st_ino;
+    }
+#endif
+    /* The jail the scan holds to: the inner one of `jail` and the innermost
+     * jail that encloses the directory under either spelling, the one the
+     * watch wrote and `path`. The entries a scan describes are held to it,
+     * and so is every directory it lists, on the handle it lists through
+     * (see ovc_file_watch_scan_directory). A jail holds for a path a narrower,
+     * unconfined root serves, as in address resolution, whichever spelling
+     * that root gave the path; a path no jail encloses follows its links.
+     * The connections may have changed since the watch was opened, and two
+     * roots that fold case can enclose one spelling: when two of the jails
+     * enclose neither one another, nothing is inside both and the scan is
+     * refused. */
+    if (written_path == NULL) {
+        written_path = path;
+    }
+    spelled_jail = NULL;
+    if (!ovc_file_innermost_jail(layer, written_path, path, &spelled_jail) ||
+        !ovc_file_narrower_jail(jail, spelled_jail, &scan_jail)) {
+        free(spelled_jail);
+        return ovc_file_error(
+            OvStoragePlugin_ErrorCode_PermissionDenied,
+            "file address resolves outside the configured root");
+    }
+    address = ovc_file_path_to_url(path, true);
+#if defined(_WIN32)
+    error = ovc_file_watch_scan_directory(layer, recursive, path,
+                                           written_path, address, scan_jail,
+                                           hint, snapshot, dirs);
+#else
+    (void)hint;
+    error = ovc_file_watch_scan_directory(layer, recursive, path,
+                                           written_path, address, scan_jail,
+                                           snapshot, dirs);
+#endif
+    free(spelled_jail);
+    free(address);
     if (error != NULL) {
         ovc_file_watch_snapshot_clear(snapshot);
         return error;
     }
     if (snapshot->len > 1) {
-        qsort(snapshot->items,
-              snapshot->len,
-              sizeof(*snapshot->items),
+        size_t kept = 1;
+        size_t index;
+        qsort(snapshot->items, snapshot->len, sizeof(*snapshot->items),
               ovc_file_watch_compare_entries);
+        /* readdir over a directory being modified can return an entry
+         * twice (tmpfs does, under concurrent unlinks). The snapshot is a
+         * set keyed by address, or the diff against it would report the
+         * repeated entry as Created again and later as Deleted. */
+        for (index = 1; index < snapshot->len; ++index) {
+            if (strcmp(snapshot->items[index].address,
+                       snapshot->items[kept - 1].address) == 0) {
+                free(snapshot->items[index].address);
+                continue;
+            }
+            snapshot->items[kept++] = snapshot->items[index];
+        }
+        snapshot->len = kept;
     }
     return NULL;
 }
@@ -6702,6 +9451,7 @@ static OvStoragePlugin_Error *ovc_file_watch_changes_push(
     memset(change, 0, sizeof(*change));
     change->address = ovc_file_string_duplicate(address);
     change->kind = kind;
+    change->at_unix_ms = ovc_file_now_unix_ms();
     if (current != NULL) {
         change->has_current = true;
         change->current = *current;
@@ -6782,37 +9532,6 @@ static OvStoragePlugin_Error *ovc_file_watch_diff(
     return NULL;
 }
 
-static OvStoragePlugin_WatchDirectoryCursor ovc_file_watch_fresh_cursor(void)
-{
-    char buffer[96];
-    uint64_t monotonic;
-    int length;
-    OvStoragePlugin_WatchDirectoryCursor cursor;
-
-    monotonic = ovc_monotonic_ns();
-    length = snprintf(buffer,
-                      sizeof(buffer),
-                      "%lld:%llu",
-                      (long long)ovc_file_now_unix_ms(),
-                      (unsigned long long)monotonic);
-    if (length < 0 || (size_t)length >= sizeof(buffer)) {
-        abort();
-    }
-    cursor.bytes.ptr =
-        (uint8_t *)ovc_file_abi_allocate((size_t)length);
-    cursor.bytes.len = (size_t)length;
-    memcpy(cursor.bytes.ptr, buffer, (size_t)length);
-    return cursor;
-}
-
-static void ovc_file_watch_fill_lapsed(
-    OvStoragePlugin_BackendChangeEvent *out_item)
-{
-    memset(out_item, 0, sizeof(*out_item));
-    out_item->tag = OvStoragePlugin_BackendChangeEventTag_Lapsed;
-    out_item->lapsed.cursor = ovc_file_watch_fresh_cursor();
-}
-
 static void ovc_file_watch_fill_change(
     const ovc_file_watch_change *change,
     OvStoragePlugin_BackendChangeEvent *out_item)
@@ -6838,104 +9557,3414 @@ static void ovc_file_watch_fill_change(
         out_item->object.mtime_unix_ms.value =
             change->current.mtime_unix_ms;
     }
-    out_item->object.at_unix_ms = ovc_file_now_unix_ms();
-    out_item->object.cursor = ovc_file_watch_fresh_cursor();
+    out_item->object.at_unix_ms = change->at_unix_ms;
 }
 
-static int ovc_file_watch_timed_wait_locked(ovc_file_watcher *watcher)
+/* The hook and counter are private cross-TU test seams. Baseline scans do not
+ * contribute: the counter measures shared scheduler work. */
+static ovc_mutex g_ovc_file_watch_test_mutex = OVC_MUTEX_INITIALIZER;
+static size_t g_ovc_file_watch_scans;
+static char *g_ovc_file_watch_block_path;
+static ovc_completion_latch *g_ovc_file_watch_block_release;
+static size_t g_ovc_file_watch_scan_threads;
+static ovc_cond g_ovc_file_watch_test_changed = OVC_COND_INITIALIZER;
+static bool g_ovc_file_watch_test_round_requested;
+static bool g_ovc_file_watch_test_round_completed;
+static size_t g_ovc_file_watch_test_round_scans;
+/* Hook flags read on hot paths (activation, each inotify_add_watch and
+ * statfs classification, each drain of the inotify instance). They are
+ * atomic so checking them does not serialize Layers on the test mutex. */
+static volatile long g_ovc_file_watch_test_force_remote;
+static volatile long g_ovc_file_watch_test_fail_watch;
+static volatile long g_ovc_file_watch_test_overflow;
+/* Guarded by the test mutex. */
+static size_t g_ovc_file_watch_test_overflows;
+/* Consumed by the next member activation, which waits on it first. */
+static ovc_completion_latch *volatile g_ovc_file_watch_test_activation_hold;
+#if defined(_WIN32)
+static volatile long g_ovc_file_test_refusal_armed;
+/* The test mutex protects the name and the error as a pair. */
+static wchar_t *g_ovc_file_test_refused_name;
+static DWORD g_ovc_file_test_refused_error;
+/* Windows directory handles a native watch holds open, the handles closed by
+ * the completion of their cancelled read, and those of them closed by the
+ * hub's teardown after its scheduler exited. */
+static volatile long g_ovc_file_watch_test_native_open;
+static volatile long g_ovc_file_watch_test_native_closed_on_completion;
+static volatile long g_ovc_file_watch_test_native_drained_at_teardown;
+/* While set, every scheduler sleeps on its condition variable instead of
+ * its completion port, so completion packets stay queued. */
+static volatile long g_ovc_file_watch_test_hold_completions;
+/* Schedulers inside (or about to enter) a wait on their completion port. */
+static volatile long g_ovc_file_watch_test_port_waiters;
+/* Scans whose PermissionDenied was withheld as the watch's own doing. */
+static volatile long g_ovc_file_watch_test_withheld_denials;
+/* Under the test mutex: how long each live scan of a native group sleeps
+ * before it scans, the live scans of native groups started, and the
+ * shortest time from one live scan's end to its group's next live scan. */
+static uint64_t g_ovc_file_watch_test_live_scan_delay_ms;
+static size_t g_ovc_file_watch_test_live_scans;
+static uint64_t g_ovc_file_watch_test_live_scan_min_gap_ns;
+#endif
+
+#if defined(__linux__) || defined(_WIN32)
+static long ovc_file_watch_flag_load(volatile long *flag)
 {
-    uint64_t interval_ns;
-    uint64_t started;
-    uint64_t deadline;
+#if defined(_WIN32)
+    return InterlockedCompareExchange(flag, 0L, 0L);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __sync_val_compare_and_swap(flag, 0L, 0L);
+#else
+    long value;
+    (void)ovc_mutex_lock(&g_ovc_file_reference_mutex);
+    value = *flag;
+    (void)ovc_mutex_unlock(&g_ovc_file_reference_mutex);
+    return value;
+#endif
+}
+#endif
 
-    interval_ns = watcher->poll_interval_ms >
-                          UINT64_MAX / UINT64_C(1000000)
-                      ? UINT64_MAX
-                      : watcher->poll_interval_ms * UINT64_C(1000000);
-    errno = 0;
-    started = ovc_monotonic_ns();
-    if (started == 0) {
-        return errno == 0 ? EIO : errno;
+static long ovc_file_watch_flag_exchange(volatile long *flag, long value)
+{
+#if defined(_WIN32)
+    return InterlockedExchange(flag, value);
+#elif defined(__GNUC__) || defined(__clang__)
+    long previous = __sync_val_compare_and_swap(flag, 0L, 0L);
+    while (!__sync_bool_compare_and_swap(flag, previous, value)) {
+        previous = __sync_val_compare_and_swap(flag, 0L, 0L);
     }
-    deadline = interval_ns > UINT64_MAX - started
-                   ? UINT64_MAX
-                   : started + interval_ns;
+    return previous;
+#else
+    long previous;
+    (void)ovc_mutex_lock(&g_ovc_file_reference_mutex);
+    previous = *flag;
+    *flag = value;
+    (void)ovc_mutex_unlock(&g_ovc_file_reference_mutex);
+    return previous;
+#endif
+}
 
-    while (!watcher->canceled) {
-        uint64_t now;
-        uint64_t wait_ns;
-        int result;
+static ovc_completion_latch *ovc_file_watch_latch_exchange(
+    ovc_completion_latch *volatile *slot, ovc_completion_latch *value)
+{
+#if defined(_WIN32)
+    return (ovc_completion_latch *)InterlockedExchangePointer(
+        (PVOID volatile *)slot, (PVOID)value);
+#elif defined(__GNUC__) || defined(__clang__)
+    ovc_completion_latch *previous = __sync_val_compare_and_swap(slot, NULL, NULL);
+    while (!__sync_bool_compare_and_swap(slot, previous, value)) {
+        previous = __sync_val_compare_and_swap(slot, NULL, NULL);
+    }
+    return previous;
+#else
+    ovc_completion_latch *previous;
+    (void)ovc_mutex_lock(&g_ovc_file_reference_mutex);
+    previous = *slot;
+    *slot = value;
+    (void)ovc_mutex_unlock(&g_ovc_file_reference_mutex);
+    return previous;
+#endif
+}
 
-        errno = 0;
-        now = ovc_monotonic_ns();
-        if (now == 0) {
-            return errno == 0 ? EIO : errno;
-        }
-        if (now >= deadline) {
-            return 0;
-        }
-        wait_ns = deadline - now;
-        if (wait_ns > OVC_FILE_WATCH_WAIT_CHUNK_NS) {
-            wait_ns = OVC_FILE_WATCH_WAIT_CHUNK_NS;
-        }
-#if defined(OVC_FILE_BACKEND_TEST_MAIN)
-        if (watcher->test_wait_entered != NULL) {
-            ovc_completion_latch *entered;
+/* The source each live group settled on, keyed like the group. A record is
+ * written when a group arms or falls back and removed when the group is
+ * destroyed, so a test reads the state of the group it watches, never a
+ * stale value from an earlier test or another group. */
+/* Keyed by (hub, path, recursive): two Layers watching one path keep
+ * separate records, and a lookup by path alone finds the newest. */
+typedef struct ovc_file_watch_test_mode {
+    struct ovc_file_watch_test_mode *next;
+    ovc_file_watch_hub *hub;
+    /* The live group the record describes. A detached group whose last
+     * scan is still running may share the key with its successor; only
+     * the owner's destruction removes the record. */
+    const ovc_file_watch_group *group;
+    char *path;
+    bool recursive;
+    int mode;
+} ovc_file_watch_test_mode;
+static ovc_file_watch_test_mode *g_ovc_file_watch_test_modes;
 
-            entered = watcher->test_wait_entered;
-            watcher->test_wait_entered = NULL;
-            if (ovc_completion_latch_complete(entered) != 0) {
-                abort();
+/* Every live hub, so a process-wide hook can wake each scheduler. A hub is
+ * listed from Layer creation until just before its descriptors close. */
+typedef struct ovc_file_watch_test_hub {
+    struct ovc_file_watch_test_hub *next;
+    ovc_file_watch_hub *hub;
+} ovc_file_watch_test_hub;
+static ovc_file_watch_test_hub *g_ovc_file_watch_test_hubs;
+
+static void ovc_file_watch_hub_wake(ovc_file_watch_hub *hub);
+
+static void ovc_file_watch_test_hub_remember(ovc_file_watch_hub *hub)
+{
+    ovc_file_watch_test_hub *link =
+        (ovc_file_watch_test_hub *)ovc_file_callocate(1, sizeof(*link));
+    link->hub = hub;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    link->next = g_ovc_file_watch_test_hubs;
+    g_ovc_file_watch_test_hubs = link;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+static void ovc_file_watch_test_hub_forget(ovc_file_watch_hub *hub)
+{
+    ovc_file_watch_test_hub **link;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    for (link = &g_ovc_file_watch_test_hubs; *link != NULL;
+         link = &(*link)->next) {
+        if ((*link)->hub == hub) {
+            ovc_file_watch_test_hub *found = *link;
+            *link = found->next;
+            free(found);
+            break;
+        }
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+/* Wake every scheduler so it notices a hook flag at once. Called with the
+ * test mutex held; the hub mutex is never taken under it (the scheduler
+ * holds them in the opposite order), and a listed hub's descriptors stay
+ * open because a hub is forgotten before they close. */
+static void ovc_file_watch_test_wake_hubs_locked(void)
+{
+    ovc_file_watch_test_hub *link;
+    for (link = g_ovc_file_watch_test_hubs; link != NULL; link = link->next) {
+        ovc_file_watch_hub_wake(link->hub);
+    }
+}
+
+/* Whether a test's spelling of a path names a group's path. On Windows
+ * either separator matches either and letters match without regard to case,
+ * as the filesystem matches them, so `C:/tmp/a` finds the group `C:\tmp\a`. */
+static bool ovc_file_watch_test_path_equal(const char *left, const char *right)
+{
+#if defined(_WIN32)
+    for (;; ++left, ++right) {
+        char a = *left;
+        char b = *right;
+        if (ovc_path_is_separator(a) && ovc_path_is_separator(b)) {
+            continue;
+        }
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+        if (a == '\0') {
+            return true;
+        }
+    }
+#else
+    return strcmp(left, right) == 0;
+#endif
+}
+
+/* `hub` NULL matches any hub (the newest record first). */
+static ovc_file_watch_test_mode **ovc_file_watch_test_mode_find_locked(
+    const ovc_file_watch_hub *hub, const char *path, bool recursive)
+{
+    ovc_file_watch_test_mode **link;
+    for (link = &g_ovc_file_watch_test_modes; *link != NULL;
+         link = &(*link)->next) {
+        if ((hub == NULL || (*link)->hub == hub) &&
+            (*link)->recursive == recursive &&
+            ovc_file_watch_test_path_equal((*link)->path, path)) {
+            break;
+        }
+    }
+    return link;
+}
+
+static void ovc_file_watch_test_record_source(ovc_file_watch_hub *hub,
+                                              const ovc_file_watch_group *group,
+                                              int mode)
+{
+    ovc_file_watch_test_mode **link;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    link = ovc_file_watch_test_mode_find_locked(hub, group->path,
+                                                group->recursive);
+    if (*link == NULL) {
+        ovc_file_watch_test_mode *record =
+            (ovc_file_watch_test_mode *)calloc(1, sizeof(*record));
+        if (record != NULL) {
+            record->path = ovc_file_string_duplicate(group->path);
+            if (record->path == NULL) {
+                free(record);
+                record = NULL;
             }
         }
+        if (record == NULL) {
+            ovc_file_watch_sync_success(
+                ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+            return;
+        }
+        record->recursive = group->recursive;
+        record->hub = hub;
+        record->next = g_ovc_file_watch_test_modes;
+        g_ovc_file_watch_test_modes = record;
+        link = &g_ovc_file_watch_test_modes;
+    }
+    (*link)->group = group;
+    (*link)->mode = mode;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+static void ovc_file_watch_test_forget_source(const ovc_file_watch_hub *hub,
+                                              const ovc_file_watch_group *group)
+{
+    ovc_file_watch_test_mode **link;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    link = ovc_file_watch_test_mode_find_locked(hub, group->path,
+                                                group->recursive);
+    if (*link != NULL && (*link)->group == group) {
+        ovc_file_watch_test_mode *record = *link;
+        *link = record->next;
+        free(record->path);
+        free(record);
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+/* Private C-harness hooks for the native-source contract tests. They are
+ * process-local and compiled into every build so the cc-test harness, which
+ * links the shipped sources, can reach them. */
+void ovc_file_watch_test_force_remote_filesystem(bool force)
+{
+    (void)ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_force_remote,
+                                       force ? 1L : 0L);
+}
+
+void ovc_file_watch_test_fail_next_native_watch(void)
+{
+    (void)ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_fail_watch, 1L);
+}
+
+/* The source of the live group for `native_path` (trailing separators
+ * ignored) and `recursive`: 1 native, 0 polling, -1 when no such group has
+ * settled yet. A group settles on its first scan, so a test waits for a
+ * non-negative answer rather than reading it right after open. */
+int ovc_file_watch_test_source_mode(const char *native_path, bool recursive)
+{
+    char *path = ovc_file_string_duplicate(native_path);
+    ovc_file_watch_test_mode **link;
+    int mode = -1;
+    size_t length;
+    if (path == NULL) {
+        return -1;
+    }
+    length = strlen(path);
+    while (length > 1 && ovc_path_is_separator(path[length - 1])) {
+        path[--length] = '\0';
+    }
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    link = ovc_file_watch_test_mode_find_locked(NULL, path, recursive);
+    if (*link != NULL) {
+        mode = (*link)->mode;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    free(path);
+    return mode;
+}
+
+static ovc_file_watch_group *ovc_file_watch_group_find_locked(
+    ovc_file_watch_hub *hub, const char *path, bool recursive);
+static bool ovc_file_watch_group_quiesce_locked(ovc_file_watch_hub *hub,
+                                                ovc_file_watch_group *group,
+                                                uint64_t deadline);
+
+/* Wait until nothing that already happened can still start a scan of the
+ * live group for `native_path` and `recursive`: no scan in flight, no
+ * wake-up pending or due, and (native mode) nothing unread on the inotify
+ * descriptor or in the group's completed directory read. Returns 0 when
+ * quiet, 1 at the deadline, -1 when no such group has settled. */
+int ovc_file_watch_test_quiesce(const char *native_path, bool recursive,
+                                uint64_t timeout_ns)
+{
+    char *path = ovc_file_string_duplicate(native_path);
+    ovc_file_watch_test_mode **link;
+    ovc_file_watch_hub *hub = NULL;
+    ovc_file_watch_group *group;
+    size_t length;
+    int result;
+    if (path == NULL) {
+        return -1;
+    }
+    length = strlen(path);
+    while (length > 1 && ovc_path_is_separator(path[length - 1])) {
+        path[--length] = '\0';
+    }
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    link = ovc_file_watch_test_mode_find_locked(NULL, path, recursive);
+    if (*link != NULL) {
+        char *group_path = ovc_file_string_duplicate((*link)->path);
+        if (group_path != NULL) {
+            /* The group is keyed by its own spelling of the path. */
+            free(path);
+            path = group_path;
+            hub = (*link)->hub;
+        }
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    if (hub == NULL) {
+        free(path);
+        return -1;
+    }
+    /* The record's hub outlives its group, and the group is looked up by
+     * key under the hub lock, so neither pointer is trusted past its
+     * lifetime. */
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    group = ovc_file_watch_group_find_locked(hub, path, recursive);
+    if (group == NULL) {
+        result = -1;
+    } else {
+        result = ovc_file_watch_group_quiesce_locked(
+                     hub, group, ovc_monotonic_ns() + timeout_ns) ? 0 : 1;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    free(path);
+    return result;
+}
+
+/* Hold the next member activation (a push member becomes ready only when
+ * its opening callback has returned) until `hold` completes, so a test can
+ * act on the directory while the member exists but is not yet ready. */
+void ovc_file_watch_test_hold_next_activation(ovc_completion_latch *hold)
+{
+    (void)ovc_file_watch_latch_exchange(&g_ovc_file_watch_test_activation_hold,
+                                        hold);
+}
+
+/* Simulate a kernel queue overflow: on Linux the next batch of native
+ * events the scheduler reads is discarded unread and replaced by
+ * IN_Q_OVERFLOW; on Windows the records of the next directory read that
+ * completes with any are discarded and it completes as an overflow does,
+ * with zero bytes. The flag is consumed only
+ * when records were actually discarded, so the loss is real whenever the
+ * hook was armed before the activity it should lose. */
+void ovc_file_watch_test_inject_overflow(void)
+{
+    (void)ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_overflow, 1L);
+}
+
+/* Keep (or stop keeping) every scheduler off its completion port, so a
+ * test can have cancelled reads' packets still queued when a hub's
+ * scheduler exits. Windows only; a no-op elsewhere. */
+void ovc_file_watch_test_hold_completions(bool hold)
+{
+#if defined(_WIN32)
+    (void)ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_hold_completions,
+                                       hold ? 1L : 0L);
+    /* A scheduler registers as a port waiter before it reads the flag, so
+     * once none is registered after the flag is set, none can enter its
+     * port until the hold ends; until then each is woken out of its wait. */
+    for (;;) {
+        ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+        ovc_file_watch_test_wake_hubs_locked();
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+        if (!hold ||
+            ovc_file_watch_flag_load(&g_ovc_file_watch_test_port_waiters) == 0) {
+            break;
+        }
+        Sleep(1);
+    }
+#else
+    (void)hold;
 #endif
-        /* ovc_cond_timedwait_ns measures the wait against a monotonic
-         * clock where the platform provides one, so a wall-clock step
-         * cannot stall change delivery.  The chunk cap only matters on the
-         * rare POSIX platform whose condvars cannot use CLOCK_MONOTONIC:
-         * there each chunk re-derives its absolute deadline from the
-         * wall clock, bounding a backward-step overstay to one chunk. */
-        result = ovc_cond_timedwait_ns(&watcher->changed,
-                                       &watcher->mutex,
-                                       wait_ns);
+}
+
+#if defined(_WIN32)
+/* Whether the scheduler may wait on its port: false while a test holds
+ * completions. On true the caller is registered as a port waiter and
+ * unregisters when its wait returns. */
+static bool ovc_file_watch_test_enter_port_wait(void)
+{
+    (void)InterlockedIncrement(&g_ovc_file_watch_test_port_waiters);
+    if (ovc_file_watch_flag_load(&g_ovc_file_watch_test_hold_completions) != 0) {
+        (void)InterlockedDecrement(&g_ovc_file_watch_test_port_waiters);
+        return false;
+    }
+    return true;
+}
+
+static void ovc_file_watch_test_note_live_scan(uint64_t previous_end_ns,
+                                               uint64_t start_ns)
+{
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    ++g_ovc_file_watch_test_live_scans;
+    if (previous_end_ns != 0 && start_ns >= previous_end_ns &&
+        start_ns - previous_end_ns < g_ovc_file_watch_test_live_scan_min_gap_ns) {
+        g_ovc_file_watch_test_live_scan_min_gap_ns = start_ns - previous_end_ns;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+static void ovc_file_watch_test_slow_live_scan(void)
+{
+    uint64_t delay_ms;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    delay_ms = g_ovc_file_watch_test_live_scan_delay_ms;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    if (delay_ms != 0) {
+        Sleep((DWORD)delay_ms);
+    }
+}
+
+static void ovc_file_watch_test_note_withheld_denial(void)
+{
+    (void)InterlockedIncrement(&g_ovc_file_watch_test_withheld_denials);
+}
+
+static void ovc_file_watch_test_note_teardown_drain(void)
+{
+    (void)InterlockedIncrement(&g_ovc_file_watch_test_native_drained_at_teardown);
+}
+#endif
+
+/* Make every live scan of a native group sleep `delay_ms` before it scans,
+ * standing in for a tree whose live scan outlasts the group interval, and
+ * restart the live-scan record (Windows; a no-op elsewhere). */
+void ovc_file_watch_test_slow_live_scans(uint64_t delay_ms)
+{
+#if defined(_WIN32)
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    g_ovc_file_watch_test_live_scan_delay_ms = delay_ms;
+    g_ovc_file_watch_test_live_scans = 0;
+    g_ovc_file_watch_test_live_scan_min_gap_ns = UINT64_MAX;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+#else
+    (void)delay_ms;
+#endif
+}
+
+/* The live scans of native groups started since the record was restarted,
+ * and the shortest time from a live scan's end to its group's next live scan
+ * start (UINT64_MAX when there was no such pair). Windows; 0 and UINT64_MAX
+ * elsewhere. */
+void ovc_file_watch_test_live_scan_record(size_t *live_scans,
+                                          uint64_t *min_gap_ns)
+{
+#if defined(_WIN32)
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    *live_scans = g_ovc_file_watch_test_live_scans;
+    *min_gap_ns = g_ovc_file_watch_test_live_scan_min_gap_ns;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+#else
+    *live_scans = 0;
+    *min_gap_ns = UINT64_MAX;
+#endif
+}
+
+/* Scans whose PermissionDenied the scanner withheld because a handle of the
+ * watch kept the deleted root delete-pending (Windows; 0 elsewhere). */
+size_t ovc_file_watch_test_withheld_denials(void)
+{
+#if defined(_WIN32)
+    return (size_t)ovc_file_watch_flag_load(
+        &g_ovc_file_watch_test_withheld_denials);
+#else
+    return 0;
+#endif
+}
+
+/* Handles closed by a hub's teardown draining its port (Windows; 0
+ * elsewhere). */
+size_t ovc_file_watch_test_native_teardown_drains(void)
+{
+#if defined(_WIN32)
+    return (size_t)ovc_file_watch_flag_load(
+        &g_ovc_file_watch_test_native_drained_at_teardown);
+#else
+    return 0;
+#endif
+}
+
+/* The Windows native watch counters: directory handles open now, and
+ * handles closed so far by the completion packet of their cancelled read.
+ * Both stay 0 elsewhere. */
+void ovc_file_watch_test_native_handles(size_t *open_handles,
+                                        size_t *closed_on_completion)
+{
+#if defined(_WIN32)
+    *open_handles = (size_t)ovc_file_watch_flag_load(
+        &g_ovc_file_watch_test_native_open);
+    *closed_on_completion = (size_t)ovc_file_watch_flag_load(
+        &g_ovc_file_watch_test_native_closed_on_completion);
+#else
+    *open_handles = 0;
+    *closed_on_completion = 0;
+#endif
+}
+
+#if defined(__linux__) || defined(_WIN32)
+static bool ovc_file_watch_test_overflow_armed(void)
+{
+    return ovc_file_watch_flag_load(&g_ovc_file_watch_test_overflow) != 0;
+}
+
+static void ovc_file_watch_test_overflow_consumed(void)
+{
+    (void)ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_overflow, 0L);
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    ++g_ovc_file_watch_test_overflows;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+#endif
+
+/* Injected overflows that took effect (records actually discarded). */
+size_t ovc_file_watch_test_overflows_injected(void)
+{
+    size_t count;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    count = g_ovc_file_watch_test_overflows;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    return count;
+}
+
+/* Isolated single-hub tests request one complete scheduler round. The
+ * scheduler drains existing work, expires every group's deadline, and waits
+ * for that work to finish before returning the exact scan-count delta. */
+size_t ovc_file_watch_test_scan_round(void)
+{
+    uint64_t deadline = ovc_monotonic_ns() + UINT64_C(30000000000);
+    size_t scans;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    g_ovc_file_watch_test_round_completed = false;
+    g_ovc_file_watch_test_round_requested = true;
+    ovc_file_watch_test_wake_hubs_locked();
+    while (!g_ovc_file_watch_test_round_completed) {
+        uint64_t now = ovc_monotonic_ns();
+        int result;
+        if (now >= deadline) {
+            abort();
+        }
+        result = ovc_cond_timedwait_ns(&g_ovc_file_watch_test_changed,
+                                       &g_ovc_file_watch_test_mutex,
+                                       deadline - now);
         if (result != 0 && result != ETIMEDOUT) {
-            return result;
+            abort();
+        }
+    }
+    scans = g_ovc_file_watch_test_round_scans;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    return scans;
+}
+
+size_t ovc_file_watch_scan_count(void)
+{
+    size_t count;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    count = g_ovc_file_watch_scans;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    return count;
+}
+
+#if defined(_WIN32)
+void ovc_file_test_win32_refuse_attributes(const char *name, unsigned long error)
+{
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    free(g_ovc_file_test_refused_name);
+    g_ovc_file_test_refused_name = name == NULL ? NULL : ovc_utf8_to_wide(name);
+    g_ovc_file_test_refused_error = error;
+    (void)ovc_file_watch_flag_exchange(&g_ovc_file_test_refusal_armed,
+                                       g_ovc_file_test_refused_name != NULL);
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+static bool ovc_file_test_win32_attributes_refused(const wchar_t *path_or_name,
+                                                   DWORD *out_error)
+{
+    bool refused = false;
+    /* The mutex below orders access to the name and error. */
+#if defined(_MSC_VER)
+    long armed = ReadNoFence(&g_ovc_file_test_refusal_armed);
+#else
+    long armed = __atomic_load_n(&g_ovc_file_test_refusal_armed, __ATOMIC_RELAXED);
+#endif
+
+    if (armed == 0) {
+        return false;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    if (g_ovc_file_test_refused_name != NULL &&
+        _wcsicmp(ovc_file_win32_final_component(path_or_name),
+                 g_ovc_file_test_refused_name) == 0) {
+        *out_error = g_ovc_file_test_refused_error;
+        refused = true;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    return refused;
+}
+#endif
+
+void ovc_file_watch_test_block_scans(const char *native_path,
+                                    ovc_completion_latch *release)
+{
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    free(g_ovc_file_watch_block_path);
+    g_ovc_file_watch_block_path = ovc_file_string_duplicate(native_path);
+    g_ovc_file_watch_block_release = release;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+static void ovc_file_watch_scan_started(const char *path)
+{
+    ovc_completion_latch *release = NULL;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    ++g_ovc_file_watch_scans;
+    if (g_ovc_file_watch_block_path != NULL &&
+        ovc_file_watch_test_path_equal(path, g_ovc_file_watch_block_path)) {
+        release = g_ovc_file_watch_block_release;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    if (release != NULL) {
+        ovc_file_watch_sync_success(ovc_completion_latch_wait(release));
+    }
+}
+
+/* One-shot: the next scan about to open the directory at this path for
+ * listing (or, for the listing hold, about to list it once the opened
+ * handle has passed its checks) completes `reached` and waits for
+ * `release` first. */
+static char *g_ovc_file_watch_descent_path;
+static bool g_ovc_file_watch_descent_after_open;
+static ovc_completion_latch *g_ovc_file_watch_descent_reached;
+static ovc_completion_latch *g_ovc_file_watch_descent_release;
+
+static void ovc_file_watch_test_hold_at(const char *native_path,
+                                        bool after_open,
+                                        ovc_completion_latch *reached,
+                                        ovc_completion_latch *release)
+{
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    free(g_ovc_file_watch_descent_path);
+    g_ovc_file_watch_descent_path =
+        native_path == NULL ? NULL : ovc_file_string_duplicate(native_path);
+    g_ovc_file_watch_descent_after_open = after_open;
+    g_ovc_file_watch_descent_reached = reached;
+    g_ovc_file_watch_descent_release = release;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+void ovc_file_watch_test_hold_descent(const char *native_path,
+                                      ovc_completion_latch *reached,
+                                      ovc_completion_latch *release)
+{
+    ovc_file_watch_test_hold_at(native_path, false, reached, release);
+}
+
+void ovc_file_watch_test_hold_listing(const char *native_path,
+                                      ovc_completion_latch *reached,
+                                      ovc_completion_latch *release)
+{
+    ovc_file_watch_test_hold_at(native_path, true, reached, release);
+}
+
+/* The next `scans` scans of the group at this path end as if the root were
+ * delete-pending: PermissionDenied, with the root reported as departed. */
+static char *g_ovc_file_watch_denial_path;
+static unsigned g_ovc_file_watch_denial_scans;
+
+void ovc_file_watch_test_simulate_root_denial(const char *native_path,
+                                              unsigned scans)
+{
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    free(g_ovc_file_watch_denial_path);
+    g_ovc_file_watch_denial_path =
+        native_path == NULL ? NULL : ovc_file_string_duplicate(native_path);
+    g_ovc_file_watch_denial_scans = native_path == NULL ? 0 : scans;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+}
+
+#if defined(_WIN32)
+static bool ovc_file_watch_test_take_root_denial(const char *path)
+{
+    bool take = false;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    if (g_ovc_file_watch_denial_scans != 0 &&
+        g_ovc_file_watch_denial_path != NULL &&
+        ovc_file_watch_test_path_equal(path, g_ovc_file_watch_denial_path)) {
+        take = true;
+        if (--g_ovc_file_watch_denial_scans == 0) {
+            free(g_ovc_file_watch_denial_path);
+            g_ovc_file_watch_denial_path = NULL;
+        }
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    return take;
+}
+
+static void ovc_file_watch_test_descent(const char *path, bool after_open)
+{
+    ovc_completion_latch *reached = NULL;
+    ovc_completion_latch *release = NULL;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    if (g_ovc_file_watch_descent_path != NULL &&
+        g_ovc_file_watch_descent_after_open == after_open &&
+        ovc_file_watch_test_path_equal(path, g_ovc_file_watch_descent_path)) {
+        reached = g_ovc_file_watch_descent_reached;
+        release = g_ovc_file_watch_descent_release;
+        free(g_ovc_file_watch_descent_path);
+        g_ovc_file_watch_descent_path = NULL;
+        g_ovc_file_watch_descent_reached = NULL;
+        g_ovc_file_watch_descent_release = NULL;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    if (reached != NULL) {
+        ovc_file_watch_sync_success(ovc_completion_latch_complete(reached));
+    }
+    if (release != NULL) {
+        ovc_file_watch_sync_success(ovc_completion_latch_wait(release));
+    }
+}
+#endif
+
+static size_t ovc_file_watch_scan_thread_count(void)
+{
+    size_t count;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+    if (g_ovc_file_watch_scan_threads == 0) {
+        const char *value = getenv("OVSTORAGE_C_WATCH_SCAN_THREADS");
+        size_t parsed = 0;
+        g_ovc_file_watch_scan_threads = 2;
+        /* Bound an accidental configuration to a small scan pool. Invalid
+         * values use the default; the process reads the environment once. */
+        if (value != NULL && *value != '\0') {
+            while (*value >= '0' && *value <= '9' && parsed <= 64) {
+                parsed = parsed * 10 + (size_t)(*value++ - '0');
+            }
+            if (*value == '\0' && parsed > 0 && parsed <= 64) {
+                g_ovc_file_watch_scan_threads = parsed;
+            }
+        }
+    }
+    count = g_ovc_file_watch_scan_threads;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+    return count;
+}
+
+static bool ovc_file_watch_thread_is_self(const ovc_thread *thread)
+{
+    if (!thread->joinable) {
+        return false;
+    }
+#if defined(_WIN32)
+    return GetThreadId(thread->handle) == GetCurrentThreadId();
+#else
+    return pthread_equal(thread->handle, pthread_self()) != 0;
+#endif
+}
+
+static void ovc_file_watch_thread_detach(ovc_thread *thread)
+{
+    if (!thread->joinable) {
+        return;
+    }
+#if defined(_WIN32)
+    if (!CloseHandle(thread->handle)) {
+        abort();
+    }
+#else
+    ovc_file_watch_sync_success(pthread_detach(thread->handle));
+#endif
+    thread->joinable = 0;
+}
+
+static void ovc_file_watch_hub_shutdown(ovc_file_layer *layer)
+{
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    size_t index;
+    bool self;
+
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    hub->shutdown = true;
+    ovc_file_watch_hub_wake(hub);
+    self = ovc_file_watch_thread_is_self(&hub->scheduler);
+    for (index = 0; index < hub->scanner_count; ++index) {
+        self = self || ovc_file_watch_thread_is_self(&hub->scanners[index]);
+    }
+    if (self) {
+        /* We are on a hub thread and cannot join ourselves; submit the
+         * teardown to a runtime worker instead. */
+        if (ovc_runtime_submit(ovc_file_layer_destroy_task, layer) != 0) {
+            hub->destroy_on_exit = true;
+            ovc_file_watch_thread_detach(&hub->scheduler);
+            for (index = 0; index < hub->scanner_count; ++index) {
+                ovc_file_watch_thread_detach(&hub->scanners[index]);
+            }
+        }
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+        return;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    ovc_file_layer_destroy_task(layer);
+}
+
+/* Called with the hub locked, immediately before returning from a hub thread. */
+static void ovc_file_watch_thread_exit(ovc_file_layer *layer)
+{
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    bool destroy;
+    --hub->live_threads;
+    destroy = hub->destroy_on_exit && hub->live_threads == 0;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    if (destroy) {
+        ovc_file_layer_destroy_task(layer);
+    }
+}
+
+static ovc_file_watch_snapshot_ref *ovc_file_watch_snapshot_new(void)
+{
+    ovc_file_watch_snapshot_ref *snapshot =
+        (ovc_file_watch_snapshot_ref *)ovc_file_callocate(1, sizeof(*snapshot));
+    snapshot->references.value = 1L;
+    return snapshot;
+}
+
+static void ovc_file_watch_snapshot_release(ovc_file_watch_snapshot_ref *ref)
+{
+    if (ref != NULL && ovc_file_reference_release(&ref->references.value)) {
+        ovc_file_watch_snapshot_clear(&ref->snapshot);
+        free(ref);
+    }
+}
+
+static void ovc_file_watch_member_retain(ovc_file_watch_member *member)
+{
+    if (!ovc_file_reference_retain(&member->references.value)) {
+        abort();
+    }
+}
+
+static void ovc_file_watch_member_release(ovc_file_watch_member *member)
+{
+    ovc_file_layer *layer;
+    if (!ovc_file_reference_release(&member->references.value)) {
+        return;
+    }
+    /* Never run this final release in the cancel callback or with the hub
+     * locked: unregister waits for an in-flight callback to return. */
+    if (member->has_cancel) {
+        if (member->cancel_subscription != 0) {
+            member->cancel.unregister_callback(member->cancel.state,
+                                               member->cancel_subscription);
+        }
+        member->cancel.drop(member->cancel.state);
+    }
+    ovc_file_watch_snapshot_release(member->last);
+    ovc_file_watch_changes_clear(&member->pending);
+    ovc_file_error_destroy(member->error);
+    free(member->path);
+    free(member->written_path);
+    free(member->jail);
+    free(member->address);
+    ovc_file_watch_sync_success(ovc_cond_destroy(&member->changed));
+    layer = member->layer;
+    free(member);
+    ovc_file_layer_release(layer);
+}
+
+static uint64_t ovc_file_watch_deadline(uint64_t now, uint64_t interval_ms)
+{
+    if (interval_ms > (UINT64_MAX - now) / UINT64_C(1000000)) {
+        return UINT64_MAX;
+    }
+    return now + interval_ms * UINT64_C(1000000);
+}
+
+#if defined(__linux__)
+static void ovc_file_watch_native_dirs_release(ovc_file_watch_hub *hub,
+                                               ovc_file_watch_group *group);
+#elif defined(_WIN32)
+static void ovc_file_watch_native_win32_release(ovc_file_watch_hub *hub,
+                                                ovc_file_watch_group *group);
+static bool ovc_file_watch_native_win32_holds(const ovc_file_watch_hub *hub,
+                                              const ovc_file_watch_group *group);
+#endif
+#if defined(__linux__) || defined(_WIN32)
+static uint64_t ovc_file_watch_native_backstop_ms(const ovc_file_watch_hub *hub);
+static void ovc_file_watch_group_wake(ovc_file_watch_group *group);
+#endif
+
+/* Wake the scheduler. It sleeps in poll() on Linux, on the completion port
+ * on Windows and on the condition variable elsewhere (or when the native
+ * source is off); a deadline change, a new or departed member, a finished
+ * scan and shutdown all come through here. */
+static void ovc_file_watch_hub_wake(ovc_file_watch_hub *hub)
+{
+    ovc_file_watch_sync_success(ovc_cond_broadcast(&hub->changed));
+#if defined(__linux__)
+    if (hub->wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t written = write(hub->wake_fd, &one, sizeof(one));
+        (void)written;
+    }
+#elif defined(_WIN32)
+    /* One queued wake-up packet is enough: the scheduler clears the flag
+     * when it dequeues the packet and then re-reads all state. */
+    if (hub->native_port != NULL &&
+        InterlockedExchange(&hub->native_wake_posted, 1L) == 0L &&
+        !PostQueuedCompletionStatus(hub->native_port, 0,
+                                    OVC_FILE_NATIVE_WIN32_WAKE_KEY, NULL)) {
+        (void)InterlockedExchange(&hub->native_wake_posted, 0L);
+    }
+#endif
+}
+
+static void ovc_file_watch_group_destroy(ovc_file_watch_hub *hub,
+                                         ovc_file_watch_group *group)
+{
+#if defined(__linux__)
+    ovc_file_watch_native_dirs_release(hub, group);
+#elif defined(_WIN32)
+    ovc_file_watch_native_win32_release(hub, group);
+#else
+    (void)hub;
+#endif
+    ovc_file_watch_test_forget_source(hub, group);
+    ovc_file_watch_snapshot_release(group->latest);
+    free(group->path);
+    free(group->written_path);
+    free(group->jail);
+    free(group);
+}
+
+/* The cadence a group rescans at when nothing wakes it: the fastest member's
+ * interval, raised to the native backstop while the native source is armed. */
+static uint64_t ovc_file_watch_group_interval(const ovc_file_watch_hub *hub,
+                                              const ovc_file_watch_group *group)
+{
+    uint64_t interval = group->interval_ms;
+#if defined(__linux__) || defined(_WIN32)
+    if (group->source == OVC_FILE_WATCH_SOURCE_NATIVE) {
+        uint64_t backstop = ovc_file_watch_native_backstop_ms(hub);
+        if (interval < backstop) {
+            interval = backstop;
+        }
+    }
+#else
+    (void)hub;
+#endif
+    return interval;
+}
+
+/* Follow the fastest live member. The deadline moves only when the interval
+ * itself changes: a join or leave that leaves the cadence alone leaves the
+ * pending scan where it was, so membership churn cannot postpone it. */
+static void ovc_file_watch_group_cadence(ovc_file_watch_hub *hub,
+                                         ovc_file_watch_group *group)
+{
+    ovc_file_watch_member *member;
+    uint64_t interval = UINT64_MAX;
+    for (member = group->members; member != NULL; member = member->next) {
+        if (member->poll_interval_ms < interval) {
+            interval = member->poll_interval_ms;
+        }
+    }
+    if (interval != group->interval_ms) {
+        group->interval_ms = interval;
+        group->next_due_ns = ovc_file_watch_deadline(
+            ovc_monotonic_ns(), ovc_file_watch_group_interval(hub, group));
+    }
+}
+
+/* The group owns one reference per member. Retire that reference on the
+ * scheduler so cancellation never unregisters its own callback. */
+static void ovc_file_watch_member_detach(ovc_file_watch_member *member)
+{
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    ovc_file_watch_group *group = member->group;
+    ovc_file_watch_member **link;
+    if (group == NULL) {
+        return;
+    }
+    for (link = &group->members; *link != member; link = &(*link)->next) {
+    }
+    *link = member->next;
+    member->next = NULL;
+    member->group = NULL;
+    member->retired_next = hub->retired;
+    hub->retired = member;
+    if (group->members == NULL) {
+        ovc_file_watch_group **group_link;
+        for (group_link = &hub->groups; *group_link != group;
+             group_link = &(*group_link)->next) {
+        }
+        *group_link = group->next;
+        if (!group->scan_in_flight) {
+            ovc_file_watch_group_destroy(hub, group);
+        }
+    } else {
+        ovc_file_watch_group_cadence(hub, group);
+    }
+    ovc_file_watch_hub_wake(hub);
+}
+
+/* Claim terminal delivery under the hub lock, then invoke the sink outside it.
+ * A delivery pin (or the cancel registration) keeps member alive throughout. */
+static bool ovc_file_watch_member_terminal(ovc_file_watch_member *member,
+                                          OvStoragePlugin_Error *error)
+{
+    member->state = OVC_FILE_WATCH_TERMINATED;
+    member->error = error;
+    ovc_file_watch_member_detach(member);
+    ovc_file_watch_sync_success(ovc_cond_broadcast(&member->changed));
+    return member->push && member->ready;
+}
+
+static void ovc_file_watch_push_terminal(ovc_file_watch_member *member)
+{
+    OvStoragePlugin_Error *error = member->error;
+    member->error = NULL;
+    member->sink.on_terminal(member->sink.context,
+                             error == NULL ? OvStoragePlugin_StreamStep_Ended
+                                           : OvStoragePlugin_StreamStep_Failed,
+                             error);
+}
+
+static void ovc_file_watch_cancel_callback(void *user_data)
+{
+    ovc_file_watch_member *member = (ovc_file_watch_member *)user_data;
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    bool terminal = false;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    if (member->state != OVC_FILE_WATCH_TERMINATED) {
+        member->canceled = true;
+        ovc_file_watch_member_detach(member);
+        if (member->state != OVC_FILE_WATCH_DELIVERING) {
+            member->state = OVC_FILE_WATCH_CANCELLED;
+            if (member->ready) {
+                terminal = ovc_file_watch_member_terminal(member, NULL);
+            }
+        }
+        ovc_file_watch_sync_success(ovc_cond_broadcast(&member->changed));
+    }
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    if (terminal) {
+        ovc_file_watch_push_terminal(member);
+    }
+}
+
+static void ovc_file_watch_member_activate(ovc_file_watch_member *member)
+{
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    bool terminal = false;
+    ovc_completion_latch *hold = ovc_file_watch_latch_exchange(
+        &g_ovc_file_watch_test_activation_hold, NULL);
+    if (hold != NULL) {
+        ovc_file_watch_sync_success(ovc_completion_latch_wait(hold));
+    }
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    member->ready = true;
+    if (member->state == OVC_FILE_WATCH_TERMINATED) {
+        /* A scan may fail while the opening callback is still running. Its
+         * error belongs to this member, but delivery waits for completion. */
+        terminal = member->push;
+    } else if (member->canceled &&
+               member->state != OVC_FILE_WATCH_DELIVERING) {
+        terminal = ovc_file_watch_member_terminal(member, NULL);
+    }
+#if defined(__linux__) || defined(_WIN32)
+    else if (member->group != NULL &&
+             member->group->source != OVC_FILE_WATCH_SOURCE_POLLING) {
+        /* A scan that ran while the opening callback was still out skipped
+         * this member as not ready, and a native group rescans only on the
+         * next notification or at the backstop. Rescan now, so the diff
+         * against this member's baseline is delivered promptly. */
+        ovc_file_watch_group_wake(member->group);
+    }
+#endif
+    ovc_file_watch_hub_wake(hub);
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    if (terminal) {
+        ovc_file_watch_push_terminal(member);
+    }
+}
+
+static bool ovc_file_watch_scans_in_flight(ovc_file_watch_hub *hub)
+{
+    ovc_file_watch_group *group;
+    for (group = hub->groups; group != NULL; group = group->next) {
+        if (group->scan_in_flight) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(__linux__) || defined(_WIN32)
+/* OVSTORAGE_C_WATCH_NATIVE=0 turns the native source off for hubs started
+ * afterwards; their groups poll at the member interval. */
+static bool ovc_file_watch_native_enabled(void)
+{
+    const char *value = getenv("OVSTORAGE_C_WATCH_NATIVE");
+    return value == NULL || strcmp(value, "0") != 0;
+}
+
+/* OVSTORAGE_C_WATCH_NATIVE_BACKSTOP_MS, read once per hub start. Anything
+ * but a positive integer selects the 1000 ms default. */
+static uint64_t ovc_file_watch_native_backstop_env_ms(void)
+{
+    const char *value = getenv("OVSTORAGE_C_WATCH_NATIVE_BACKSTOP_MS");
+    char *end;
+    unsigned long long parsed;
+    if (value == NULL || value[0] == '\0') {
+        return UINT64_C(1000);
+    }
+    errno = 0;
+    parsed = strtoull(value, &end, 10);
+    if (errno != 0 || *end != '\0' || parsed == 0 ||
+        parsed > UINT64_MAX / UINT64_C(1000000)) {
+        return UINT64_C(1000);
+    }
+    return (uint64_t)parsed;
+}
+
+static uint64_t ovc_file_watch_native_backstop_ms(const ovc_file_watch_hub *hub)
+{
+    return hub->native_backstop_ms;
+}
+
+static void ovc_file_watch_group_wake(ovc_file_watch_group *group)
+{
+    if (group->scan_in_flight) {
+        group->wake_pending = true;
+    } else {
+        group->next_due_ns = 0;
+    }
+}
+
+/* Let go of every native watch the group holds: its inotify descriptors on
+ * Linux, its directory handle on Windows. */
+static void ovc_file_watch_native_forget(ovc_file_watch_hub *hub,
+                                         ovc_file_watch_group *group)
+{
+#if defined(__linux__)
+    ovc_file_watch_native_dirs_release(hub, group);
+#else
+    ovc_file_watch_native_win32_release(hub, group);
+#endif
+}
+
+/* Forget every watch of a NATIVE group and have its next scan re-arm it.
+ * Used when its root watch is dead or no longer trusted. */
+static void ovc_file_watch_native_disarm(ovc_file_watch_hub *hub,
+                                         ovc_file_watch_group *group)
+{
+    ovc_file_watch_native_forget(hub, group);
+    if (group->source == OVC_FILE_WATCH_SOURCE_NATIVE) {
+        group->source = OVC_FILE_WATCH_SOURCE_UNARMED;
+    }
+}
+
+/* Settle the group on polling for its life and say so once. The pending
+ * deadline is pulled in to the member cadence, which the native backstop had
+ * stretched. */
+static void ovc_file_watch_native_fallback(ovc_file_watch_hub *hub,
+                                           ovc_file_watch_group *group,
+                                           const char *reason)
+{
+    char message[1024];
+    uint64_t deadline;
+    ovc_file_watch_native_forget(hub, group);
+    group->source = OVC_FILE_WATCH_SOURCE_POLLING;
+    (void)snprintf(message, sizeof(message),
+                   "%s; the file watch on %s polls at the member interval",
+                   reason, group->path);
+    ovc_host_log_emit(OVSTORAGE_PLUGIN_LOG_LEVEL_WARN, "ovstorage.file.watch",
+                      message);
+    ovc_file_watch_test_record_source(hub, group, 0);
+    deadline = ovc_file_watch_deadline(ovc_monotonic_ns(), group->interval_ms);
+    if (deadline < group->next_due_ns) {
+        group->next_due_ns = deadline;
+    }
+}
+
+#endif
+
+#if defined(__linux__)
+/* Never follow a symlink that replaced a subdirectory between the scan and
+ * the add (IN_DONT_FOLLOW), ignore events for unlinked children
+ * (IN_EXCL_UNLINK) and refuse anything but a directory (IN_ONLYDIR). The
+ * root is the caller's own path and may itself be a symlink, which the scan
+ * follows, so its watch follows it too. */
+#define OVC_FILE_NATIVE_WATCH_MASK                                        \
+    (IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM |  \
+     IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | \
+     IN_EXCL_UNLINK)
+
+static ovc_file_watch_source ovc_file_watch_source_initial(
+    const ovc_file_watch_hub *hub)
+{
+    return hub->native_fd >= 0 ? OVC_FILE_WATCH_SOURCE_UNARMED
+                               : OVC_FILE_WATCH_SOURCE_POLLING;
+}
+
+/* inotify reports only changes made through this kernel, so a directory on a
+ * network or userspace filesystem keeps polling at the member cadence. A
+ * filesystem whose type cannot be read is treated as remote. */
+static bool ovc_file_watch_remote_filesystem(const char *path)
+{
+    struct statfs info;
+    if (ovc_file_watch_flag_load(&g_ovc_file_watch_test_force_remote) != 0) {
+        return true;
+    }
+    if (statfs(path, &info) != 0) {
+        /* A directory that vanished is not remote: the add that follows
+         * reports ENOENT and the group stays unarmed. Any other failure to
+         * read the filesystem type keeps the conservative answer. */
+        return errno != ENOENT && errno != ENOTDIR;
+    }
+    switch ((unsigned long)info.f_type) {
+    case 0x6969UL:     /* NFS */
+    case 0xff534d42UL: /* CIFS (SMB1) */
+    case 0xfe534d42UL: /* SMB2 and SMB3 */
+    case 0x517bUL:     /* smbfs */
+    case 0x01021997UL: /* 9p */
+    case 0x5346414fUL: /* OpenAFS */
+    case 0x6b414653UL: /* kAFS */
+    case 0x00c36400UL: /* Ceph */
+    case 0x65735546UL: /* FUSE: remote and userspace filesystems */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void ovc_file_watch_native_unwatch(ovc_file_watch_hub *hub,
+                                          int descriptor);
+
+/* A watch on `path` on this hub's instance: the descriptor, or -errno. */
+static int ovc_file_watch_native_add_watch(ovc_file_watch_hub *hub,
+                                           const char *path,
+                                           bool follow)
+{
+    int descriptor;
+    uint32_t mask = OVC_FILE_NATIVE_WATCH_MASK;
+    if (ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_fail_watch, 0L) != 0) {
+        return -ENOSPC;
+    }
+    if (!follow) {
+        mask |= IN_DONT_FOLLOW;
+    }
+    descriptor = inotify_add_watch(hub->native_fd, path, mask);
+    return descriptor < 0 ? -errno : descriptor;
+}
+
+/* Lower bound of `descriptor` in the hub's sorted table. */
+static size_t ovc_file_watch_native_watch_index(const ovc_file_watch_hub *hub,
+                                                int descriptor,
+                                                bool *found)
+{
+    size_t low = 0;
+    size_t high = hub->native_watch_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (hub->native_watches[middle].descriptor < descriptor) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    *found = low < hub->native_watch_count &&
+             hub->native_watches[low].descriptor == descriptor;
+    return low;
+}
+
+static void ovc_file_watch_native_watch_remove_at(ovc_file_watch_hub *hub,
+                                                  size_t index)
+{
+    free(hub->native_watches[index].groups);
+    memmove(&hub->native_watches[index], &hub->native_watches[index + 1],
+            (hub->native_watch_count - index - 1) *
+                sizeof(*hub->native_watches));
+    --hub->native_watch_count;
+}
+
+/* Record that `group` holds `descriptor`. Returns 0 or ENOMEM. */
+static int ovc_file_watch_native_hold(ovc_file_watch_hub *hub,
+                                      ovc_file_watch_group *group,
+                                      int descriptor)
+{
+    bool found;
+    size_t index = ovc_file_watch_native_watch_index(hub, descriptor, &found);
+    ovc_file_native_watch *watch;
+    if (!found) {
+        if (hub->native_watch_count == hub->native_watch_capacity) {
+            size_t capacity = hub->native_watch_capacity == 0
+                ? 16 : hub->native_watch_capacity * 2;
+            ovc_file_native_watch *watches;
+            if (capacity > SIZE_MAX / sizeof(*watches)) {
+                return ENOMEM;
+            }
+            watches = (ovc_file_native_watch *)realloc(
+                hub->native_watches, capacity * sizeof(*watches));
+            if (watches == NULL) {
+                return ENOMEM;
+            }
+            hub->native_watches = watches;
+            hub->native_watch_capacity = capacity;
+        }
+        memmove(&hub->native_watches[index + 1], &hub->native_watches[index],
+                (hub->native_watch_count - index) *
+                    sizeof(*hub->native_watches));
+        ++hub->native_watch_count;
+        watch = &hub->native_watches[index];
+        memset(watch, 0, sizeof(*watch));
+        watch->descriptor = descriptor;
+    } else {
+        watch = &hub->native_watches[index];
+    }
+    if (watch->count == watch->capacity) {
+        size_t capacity = watch->capacity == 0 ? 2 : watch->capacity * 2;
+        ovc_file_watch_group **groups = NULL;
+        if (capacity <= SIZE_MAX / sizeof(*groups)) {
+            groups = (ovc_file_watch_group **)realloc(
+                watch->groups, capacity * sizeof(*groups));
+        }
+        if (groups == NULL) {
+            if (watch->count == 0) {
+                ovc_file_watch_native_watch_remove_at(hub, index);
+            }
+            return ENOMEM;
+        }
+        watch->groups = groups;
+        watch->capacity = capacity;
+    }
+    watch->groups[watch->count++] = group;
+    return 0;
+}
+
+/* Let go of one hold. The kernel watch goes with the last hold unless the
+ * kernel already dropped it (IN_IGNORED). */
+static void ovc_file_watch_native_release(ovc_file_watch_hub *hub,
+                                          ovc_file_watch_group *group,
+                                          int descriptor,
+                                          bool kernel_gone)
+{
+    bool found;
+    size_t index = ovc_file_watch_native_watch_index(hub, descriptor, &found);
+    ovc_file_native_watch *watch;
+    size_t position;
+    if (!found) {
+        return;
+    }
+    watch = &hub->native_watches[index];
+    for (position = 0; position < watch->count; ++position) {
+        if (watch->groups[position] == group) {
+            break;
+        }
+    }
+    if (position == watch->count) {
+        return;
+    }
+    watch->groups[position] = watch->groups[--watch->count];
+    if (watch->count == 0) {
+        ovc_file_watch_native_watch_remove_at(hub, index);
+        if (!kernel_gone) {
+            ovc_file_watch_native_unwatch(hub, descriptor);
+        }
+    }
+}
+
+/* Take a descriptor nobody holds out of the kernel, unless an unlocked add
+ * is in progress: it may be handed this very descriptor (one per inode), so
+ * the removal waits until the add has been applied. */
+static void ovc_file_watch_native_unwatch(ovc_file_watch_hub *hub,
+                                          int descriptor)
+{
+    size_t index;
+    if (hub->native_adds_in_flight == 0) {
+        (void)inotify_rm_watch(hub->native_fd, descriptor);
+        return;
+    }
+    for (index = 0; index < hub->native_pending_count; ++index) {
+        if (hub->native_pending_removals[index] == descriptor) {
+            return;
+        }
+    }
+    if (hub->native_pending_count == hub->native_pending_capacity) {
+        size_t capacity = hub->native_pending_capacity == 0
+            ? 8 : hub->native_pending_capacity * 2;
+        int *pending = NULL;
+        if (capacity <= SIZE_MAX / sizeof(*pending)) {
+            pending = (int *)realloc(hub->native_pending_removals,
+                                     capacity * sizeof(*pending));
+        }
+        if (pending == NULL) {
+            /* Remove it now and move the epoch: an add in progress that is
+             * handed this descriptor would hold a dead watch, so it settles
+             * its group on polling instead. */
+            (void)inotify_rm_watch(hub->native_fd, descriptor);
+            ++hub->native_add_epoch;
+            return;
+        }
+        hub->native_pending_removals = pending;
+        hub->native_pending_capacity = capacity;
+    }
+    hub->native_pending_removals[hub->native_pending_count++] = descriptor;
+}
+
+/* Under the hub lock, around an unlocked inotify_add_watch. Returns the
+ * epoch the add starts in; a result is trusted only if the epoch is still
+ * the same when it is applied. */
+static uint64_t ovc_file_watch_native_adds_begin(ovc_file_watch_hub *hub)
+{
+    ++hub->native_adds_in_flight;
+    return hub->native_add_epoch;
+}
+
+static bool ovc_file_watch_native_add_trusted(const ovc_file_watch_hub *hub,
+                                              uint64_t epoch)
+{
+    return hub->native_add_epoch == epoch;
+}
+
+/* Under the hub lock, once the add's result is applied or discarded. The
+ * last add in progress removes every queued descriptor nothing holds. */
+static void ovc_file_watch_native_adds_end(ovc_file_watch_hub *hub)
+{
+    size_t index;
+    if (--hub->native_adds_in_flight != 0) {
+        return;
+    }
+    for (index = 0; index < hub->native_pending_count; ++index) {
+        bool found;
+        (void)ovc_file_watch_native_watch_index(
+            hub, hub->native_pending_removals[index], &found);
+        if (!found) {
+            (void)inotify_rm_watch(hub->native_fd,
+                                   hub->native_pending_removals[index]);
+        }
+    }
+    hub->native_pending_count = 0;
+}
+
+/* Remove a kernel watch that no group holds (an add that could not be
+ * recorded). A descriptor another group holds is theirs and stays. */
+static void ovc_file_watch_native_discard(ovc_file_watch_hub *hub,
+                                          int descriptor)
+{
+    bool found;
+    (void)ovc_file_watch_native_watch_index(hub, descriptor, &found);
+    if (!found) {
+        ovc_file_watch_native_unwatch(hub, descriptor);
+    }
+}
+
+static void ovc_file_watch_native_dir_remove(ovc_file_watch_hub *hub,
+                                             ovc_file_watch_group *group,
+                                             size_t index,
+                                             bool kernel_gone)
+{
+    ovc_file_native_dir *dir = &group->native_dirs[index];
+    ovc_file_watch_native_release(hub, group, dir->descriptor, kernel_gone);
+    free(dir->path);
+    memmove(dir, dir + 1,
+            (group->native_dir_count - index - 1) * sizeof(*dir));
+    --group->native_dir_count;
+}
+
+static void ovc_file_watch_native_dirs_release(ovc_file_watch_hub *hub,
+                                               ovc_file_watch_group *group)
+{
+    while (group->native_dir_count > 0) {
+        ovc_file_watch_native_dir_remove(hub, group,
+                                         group->native_dir_count - 1, false);
+    }
+    free(group->native_dirs);
+    group->native_dirs = NULL;
+    group->native_dir_capacity = 0;
+}
+
+/* Record a watched directory. Takes ownership of `path` on every return. */
+static int ovc_file_watch_native_dir_add(ovc_file_watch_hub *hub,
+                                         ovc_file_watch_group *group,
+                                         char *path,
+                                         int descriptor,
+                                         uint64_t device,
+                                         uint64_t inode)
+{
+    ovc_file_native_dir *dir;
+    int result;
+    if (group->native_dir_count == group->native_dir_capacity) {
+        size_t capacity = group->native_dir_capacity == 0
+            ? 8 : group->native_dir_capacity * 2;
+        ovc_file_native_dir *dirs = NULL;
+        if (capacity <= SIZE_MAX / sizeof(*dirs)) {
+            dirs = (ovc_file_native_dir *)realloc(group->native_dirs,
+                                                  capacity * sizeof(*dirs));
+        }
+        if (dirs == NULL) {
+            free(path);
+            return ENOMEM;
+        }
+        group->native_dirs = dirs;
+        group->native_dir_capacity = capacity;
+    }
+    result = ovc_file_watch_native_hold(hub, group, descriptor);
+    if (result != 0) {
+        free(path);
+        return result;
+    }
+    dir = &group->native_dirs[group->native_dir_count++];
+    dir->path = path;
+    dir->descriptor = descriptor;
+    dir->device = device;
+    dir->inode = inode;
+    return 0;
+}
+
+static int ovc_file_watch_compare_native_dirs(const void *left,
+                                              const void *right)
+{
+    return strcmp(((const ovc_file_native_dir *)left)->path,
+                  ((const ovc_file_native_dir *)right)->path);
+}
+
+/* Keep the root at index 0 and the subdirectories sorted by path behind it. */
+static void ovc_file_watch_native_dirs_sort(ovc_file_watch_group *group)
+{
+    if (group->native_dir_count > 2) {
+        qsort(group->native_dirs + 1, group->native_dir_count - 1,
+              sizeof(*group->native_dirs),
+              ovc_file_watch_compare_native_dirs);
+    }
+}
+
+static const char *ovc_file_watch_native_failure_reason(int error)
+{
+    switch (error) {
+    case ENOSPC:
+        return "the inotify watch limit (fs.inotify.max_user_watches) is reached";
+    case ENOMEM:
+        return "out of memory for inotify watches";
+    default:
+        return "inotify_add_watch failed";
+    }
+}
+
+typedef struct ovc_file_native_arm {
+    int descriptor;
+    int error;
+    bool remote;
+    uint64_t device;
+    uint64_t inode;
+} ovc_file_native_arm;
+
+/* Attempt the root watch, without the hub lock: stat and classify the
+ * directory, then ask the kernel for the watch. */
+static void ovc_file_watch_native_arm_root(ovc_file_watch_hub *hub,
+                                           const char *path,
+                                           ovc_file_native_arm *arm)
+{
+    struct stat info;
+    memset(arm, 0, sizeof(*arm));
+    arm->descriptor = -1;
+    if (stat(path, &info) != 0) {
+        arm->error = errno;
+        return;
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        arm->error = ENOTDIR;
+        return;
+    }
+    arm->device = (uint64_t)info.st_dev;
+    arm->inode = (uint64_t)info.st_ino;
+    if (ovc_file_watch_remote_filesystem(path)) {
+        arm->remote = true;
+        return;
+    }
+    arm->descriptor = ovc_file_watch_native_add_watch(hub, path, true);
+    if (arm->descriptor < 0) {
+        arm->error = -arm->descriptor;
+        arm->descriptor = -1;
+    }
+}
+
+/* Record the attempt under the hub lock. A root that is not a directory
+ * right now leaves the group unarmed: the scan reports it, and a later scan
+ * retries once something stands there again. Every other failure settles the
+ * group on polling. */
+static void ovc_file_watch_native_arm_apply(ovc_file_watch_hub *hub,
+                                            ovc_file_watch_group *group,
+                                            const ovc_file_native_arm *arm,
+                                            uint64_t epoch)
+{
+    char *path;
+    if (group->source != OVC_FILE_WATCH_SOURCE_UNARMED ||
+        group->members == NULL) {
+        if (arm->descriptor >= 0) {
+            ovc_file_watch_native_discard(hub, arm->descriptor);
+        }
+        return;
+    }
+    if (!ovc_file_watch_native_add_trusted(hub, epoch)) {
+        if (arm->descriptor >= 0) {
+            ovc_file_watch_native_discard(hub, arm->descriptor);
+        }
+        ovc_file_watch_native_fallback(
+            hub, group,
+            "an inotify watch was removed while this one was being added");
+        return;
+    }
+    if (arm->remote) {
+        ovc_file_watch_native_fallback(
+            hub, group,
+            "the directory is on a remote or userspace filesystem");
+        return;
+    }
+    if (arm->error == ENOENT || arm->error == ENOTDIR) {
+        return;
+    }
+    if (arm->error != 0) {
+        ovc_file_watch_native_fallback(
+            hub, group, ovc_file_watch_native_failure_reason(arm->error));
+        return;
+    }
+    path = ovc_file_string_duplicate(group->path);
+    if (path == NULL ||
+        ovc_file_watch_native_dir_add(hub, group, path, arm->descriptor,
+                                      arm->device, arm->inode) != 0) {
+        ovc_file_watch_native_discard(hub, arm->descriptor);
+        ovc_file_watch_native_fallback(hub, group,
+                                       "out of memory for inotify watches");
+        return;
+    }
+    group->source = OVC_FILE_WATCH_SOURCE_NATIVE;
+    ovc_file_watch_test_record_source(hub, group, 1);
+    /* The kernel watch existed before the snapshot, but its events were
+     * dropped until this hold was recorded. One follow-up scan covers a
+     * change made between the snapshot and now. */
+    group->wake_pending = true;
+}
+
+typedef struct ovc_file_native_pending {
+    char *path;
+    uint64_t device;
+    uint64_t inode;
+    int descriptor;
+    int error;
+    bool remote;
+} ovc_file_native_pending;
+
+typedef struct ovc_file_native_plan {
+    ovc_file_native_pending *items;
+    size_t len;
+    size_t capacity;
+    uint64_t root_device;
+} ovc_file_native_plan;
+
+static void ovc_file_watch_native_plan_clear(ovc_file_native_plan *plan)
+{
+    size_t index;
+    for (index = 0; index < plan->len; ++index) {
+        free(plan->items[index].path);
+    }
+    free(plan->items);
+    memset(plan, 0, sizeof(*plan));
+}
+
+/* Takes ownership of `path` on every return. */
+static int ovc_file_watch_native_plan_push(ovc_file_native_plan *plan,
+                                           char *path,
+                                           uint64_t device,
+                                           uint64_t inode)
+{
+    ovc_file_native_pending *item;
+    if (plan->len == plan->capacity) {
+        size_t capacity = plan->capacity == 0 ? 8 : plan->capacity * 2;
+        ovc_file_native_pending *items = NULL;
+        if (capacity <= SIZE_MAX / sizeof(*items)) {
+            items = (ovc_file_native_pending *)realloc(
+                plan->items, capacity * sizeof(*items));
+        }
+        if (items == NULL) {
+            free(path);
+            return ENOMEM;
+        }
+        plan->items = items;
+        plan->capacity = capacity;
+    }
+    item = &plan->items[plan->len++];
+    memset(item, 0, sizeof(*item));
+    item->path = path;
+    item->device = device;
+    item->inode = inode;
+    item->descriptor = -1;
+    return 0;
+}
+
+/* Under the hub lock, for a native recursive group: drop the watches on
+ * directories the scan no longer saw or saw replaced by another inode, and
+ * list the directories that need a watch. Paths move from `dirs` into the
+ * plan. Returns 0 or ENOMEM. */
+static int ovc_file_watch_native_reconcile_plan(ovc_file_watch_hub *hub,
+                                                ovc_file_watch_group *group,
+                                                ovc_file_watch_dirs *dirs,
+                                                ovc_file_native_plan *plan)
+{
+    size_t index = 1;
+    size_t scanned = 0;
+    memset(plan, 0, sizeof(*plan));
+    plan->root_device = group->native_dirs[0].device;
+    if (dirs->len > 1) {
+        qsort(dirs->items, dirs->len, sizeof(*dirs->items),
+              ovc_file_watch_compare_dirs);
+    }
+    while (index < group->native_dir_count || scanned < dirs->len) {
+        int order;
+        if (index == group->native_dir_count) {
+            order = 1;
+        } else if (scanned == dirs->len) {
+            order = -1;
+        } else {
+            order = strcmp(group->native_dirs[index].path,
+                           dirs->items[scanned].path);
+        }
+        if (order < 0) {
+            ovc_file_watch_native_dir_remove(hub, group, index, false);
+            continue;
+        }
+        if (order == 0) {
+            const ovc_file_native_dir *dir = &group->native_dirs[index];
+            const ovc_file_watch_dir *seen = &dirs->items[scanned];
+            if (dir->device == seen->device && dir->inode == seen->inode) {
+                ++index;
+                ++scanned;
+                continue;
+            }
+            ovc_file_watch_native_dir_remove(hub, group, index, false);
+        }
+        {
+            ovc_file_watch_dir *seen = &dirs->items[scanned++];
+            char *path = seen->path;
+            seen->path = NULL;
+            if (ovc_file_watch_native_plan_push(plan, path, seen->device,
+                                                seen->inode) != 0) {
+                return ENOMEM;
+            }
         }
     }
     return 0;
 }
 
-static void ovc_file_watch_cancel_callback(void *user_data)
+/* Without the hub lock: ask the kernel for each planned watch. A directory on
+ * another device than the root is classified first, once per device. */
+static void ovc_file_watch_native_reconcile_install(ovc_file_watch_hub *hub,
+                                                    ovc_file_native_plan *plan)
 {
-    ovc_file_watcher *watcher;
-
-    watcher = (ovc_file_watcher *)user_data;
-    ovc_file_watch_sync_success(ovc_mutex_lock(&watcher->mutex));
-    watcher->canceled = true;
-    ovc_file_watch_sync_success(ovc_cond_broadcast(&watcher->changed));
-    ovc_file_watch_sync_success(ovc_mutex_unlock(&watcher->mutex));
+    uint64_t checked_device = plan->root_device;
+    bool checked_remote = false;
+    size_t index;
+    for (index = 0; index < plan->len; ++index) {
+        ovc_file_native_pending *item = &plan->items[index];
+        if (item->device != plan->root_device) {
+            if (item->device != checked_device) {
+                checked_device = item->device;
+                checked_remote = ovc_file_watch_remote_filesystem(item->path);
+            }
+            if (checked_remote) {
+                item->remote = true;
+                continue;
+            }
+        }
+        item->descriptor = ovc_file_watch_native_add_watch(hub, item->path,
+                                                           false);
+        if (item->descriptor < 0) {
+            item->error = -item->descriptor;
+            item->descriptor = -1;
+        }
+    }
 }
 
-static void ovc_file_watcher_destroy(ovc_file_watcher *watcher)
+/* Under the hub lock: record the planned watches. Returns true when one was
+ * added, so the caller schedules a follow-up scan covering whatever changed
+ * in that directory between the scan reading it and the watch existing. */
+static bool ovc_file_watch_native_reconcile_apply(ovc_file_watch_hub *hub,
+                                                  ovc_file_watch_group *group,
+                                                  ovc_file_native_plan *plan,
+                                                  uint64_t epoch)
 {
-    if (watcher == NULL) {
+    bool keep = group->source == OVC_FILE_WATCH_SOURCE_NATIVE &&
+                group->members != NULL;
+    bool added = false;
+    size_t index;
+    if (keep && !ovc_file_watch_native_add_trusted(hub, epoch)) {
+        ovc_file_watch_native_fallback(
+            hub, group,
+            "an inotify watch was removed while these were being added");
+        keep = false;
+    }
+    for (index = 0; index < plan->len; ++index) {
+        ovc_file_native_pending *item = &plan->items[index];
+        char *path;
+        if (!keep) {
+            if (item->descriptor >= 0) {
+                ovc_file_watch_native_discard(hub, item->descriptor);
+            }
+            continue;
+        }
+        if (item->remote) {
+            ovc_file_watch_native_fallback(
+                hub, group,
+                "a remote or userspace filesystem is mounted inside the "
+                "recursive watch");
+            keep = false;
+            continue;
+        }
+        if (item->descriptor < 0) {
+            if (item->error == ENOENT || item->error == ENOTDIR) {
+                continue;
+            }
+            ovc_file_watch_native_fallback(
+                hub, group, ovc_file_watch_native_failure_reason(item->error));
+            keep = false;
+            continue;
+        }
+        path = item->path;
+        item->path = NULL;
+        if (ovc_file_watch_native_dir_add(hub, group, path, item->descriptor,
+                                          item->device, item->inode) != 0) {
+            ovc_file_watch_native_discard(hub, item->descriptor);
+            ovc_file_watch_native_fallback(
+                hub, group, "out of memory for inotify watches");
+            keep = false;
+            continue;
+        }
+        added = true;
+    }
+    if (keep) {
+        ovc_file_watch_native_dirs_sort(group);
+    }
+    return keep && added;
+}
+
+/* The kernel dropped the watch (IN_IGNORED), is about to (IN_DELETE_SELF),
+ * or the directory moved so the watch no longer describes the path
+ * (IN_MOVE_SELF). Every holder forgets it and rescans. A group whose root it
+ * was drops its whole watch set and returns to UNARMED, so the next scan
+ * re-arms whatever now stands at the path. */
+static void ovc_file_watch_native_lost(ovc_file_watch_hub *hub,
+                                       int descriptor,
+                                       bool kernel_gone)
+{
+    bool found;
+    size_t index = ovc_file_watch_native_watch_index(hub, descriptor, &found);
+    while (found) {
+        ovc_file_watch_group *group = hub->native_watches[index].groups[0];
+        size_t position = 0;
+        bool removed = false;
+        while (position < group->native_dir_count) {
+            if (group->native_dirs[position].descriptor != descriptor) {
+                ++position;
+            } else if (position == 0) {
+                ovc_file_watch_native_disarm(hub, group);
+                removed = true;
+            } else {
+                ovc_file_watch_native_dir_remove(hub, group, position,
+                                                 kernel_gone);
+                removed = true;
+            }
+        }
+        if (!removed) {
+            /* A hold without an entry cannot happen; never spin on one. */
+            ovc_file_watch_native_release(hub, group, descriptor, kernel_gone);
+        }
+        ovc_file_watch_group_wake(group);
+        index = ovc_file_watch_native_watch_index(hub, descriptor, &found);
+    }
+}
+
+/* Drain the inotify instance under the hub lock and wake the groups the
+ * events concern. Queue overflow, real or injected, disarms and wakes every
+ * group: the kernel drops IN_IGNORED and IN_DELETE_SELF with the rest when
+ * its queue is full, so after an overflow no held descriptor is known to be
+ * alive, and the rescan every group gets anyway re-arms it. */
+static void ovc_file_watch_native_events(ovc_file_watch_hub *hub)
+{
+    char buffer[16384];
+    ssize_t length;
+    bool overflow = false;
+    bool discard = ovc_file_watch_test_overflow_armed();
+    bool discarded = false;
+    while ((length = read(hub->native_fd, buffer, sizeof(buffer))) > 0) {
+        size_t offset = 0;
+        if (discard) {
+            discarded = true;
+            continue;
+        }
+        while (offset + sizeof(struct inotify_event) <= (size_t)length) {
+            struct inotify_event event;
+            bool found;
+            size_t index;
+            size_t position;
+            memcpy(&event, buffer + offset, sizeof(event));
+            if ((size_t)event.len > (size_t)length - offset - sizeof(event)) {
+                /* A truncated record cannot be read; the backstop scan
+                 * reconciles whatever it announced. */
+                break;
+            }
+            offset += sizeof(event) + event.len;
+            if ((event.mask & IN_Q_OVERFLOW) != 0) {
+                overflow = true;
+                continue;
+            }
+            index = ovc_file_watch_native_watch_index(hub, event.wd, &found);
+            if (!found) {
+                continue;
+            }
+            for (position = 0; position < hub->native_watches[index].count;
+                 ++position) {
+                ovc_file_watch_group_wake(
+                    hub->native_watches[index].groups[position]);
+            }
+            if ((event.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0) {
+                ovc_file_watch_native_lost(hub, event.wd,
+                                           (event.mask & IN_IGNORED) != 0);
+            }
+        }
+    }
+    if (discarded) {
+        ovc_file_watch_test_overflow_consumed();
+        overflow = true;
+    }
+    if (overflow) {
+        ovc_file_watch_group *group;
+        for (group = hub->groups; group != NULL; group = group->next) {
+            ovc_file_watch_native_disarm(hub, group);
+            ovc_file_watch_group_wake(group);
+        }
+    }
+}
+#elif defined(_WIN32)
+/* ReadDirectoryChangesW reports these changes to the children of the watched
+ * directory, and to its whole subtree for a recursive group: a name created,
+ * removed or renamed, and a size, write time or attribute (the read-only bit)
+ * changed. The records themselves are never parsed: a completion only wakes
+ * the group, and its scan decides what changed. */
+#define OVC_FILE_NATIVE_WIN32_FILTER                                       \
+    (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |           \
+     FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |              \
+     FILE_NOTIFY_CHANGE_ATTRIBUTES)
+/* At the 64 KiB a network redirector accepts. A burst of records that does
+ * not fit completes as an overflow, which wakes the group the same way. */
+#define OVC_FILE_NATIVE_WIN32_BUFFER_SIZE 65536U
+/* Completions the scheduler takes from the port per wake-up. */
+#define OVC_FILE_NATIVE_WIN32_BATCH 16U
+
+static ovc_file_watch_source ovc_file_watch_source_initial(
+    const ovc_file_watch_hub *hub)
+{
+    return hub->native_port != NULL ? OVC_FILE_WATCH_SOURCE_UNARMED
+                                    : OVC_FILE_WATCH_SOURCE_POLLING;
+}
+
+/* A directory on a network share keeps polling at the member cadence: the
+ * redirector forwards change notifications only for changes the server
+ * reports, and not every server does. UNC paths are remote; a drive-letter
+ * path is remote when its volume's drive type is DRIVE_REMOTE (a mapped
+ * drive), and a volume whose type cannot be read is treated as remote. */
+static bool ovc_file_watch_remote_filesystem(const wchar_t *path)
+{
+    size_t length = wcslen(path);
+    wchar_t *volume;
+    const wchar_t *root;
+    UINT type;
+    if (ovc_file_watch_flag_load(&g_ovc_file_watch_test_force_remote) != 0) {
+        return true;
+    }
+    if (wcsncmp(path, L"\\\\?\\UNC\\", 8) == 0 ||
+        (path[0] == L'\\' && path[1] == L'\\' && path[2] != L'?' &&
+         path[2] != L'.')) {
+        return true;
+    }
+    /* The volume path is a prefix of `path` plus a trailing separator. */
+    if (length > (size_t)MAXDWORD - 2) {
+        return true;
+    }
+    volume = (wchar_t *)malloc((length + 2) * sizeof(*volume));
+    if (volume == NULL) {
+        return true;
+    }
+    if (!GetVolumePathNameW(path, volume, (DWORD)(length + 2))) {
+        free(volume);
+        return true;
+    }
+    /* GetDriveTypeW wants a root such as `C:\`; strip the extended-length
+     * prefix from a drive root. */
+    root = volume;
+    if (wcsncmp(volume, L"\\\\?\\", 4) == 0 && volume[4] != L'\0' &&
+        volume[5] == L':') {
+        root = volume + 4;
+    }
+    type = GetDriveTypeW(root);
+    free(volume);
+    return type == DRIVE_REMOTE || type == DRIVE_UNKNOWN ||
+           type == DRIVE_NO_ROOT_DIR;
+}
+
+/* The identity of an open file or directory: false when it cannot be read. */
+static bool ovc_file_watch_win32_handle_identity(HANDLE handle,
+                                                 DWORD identity[3])
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info)) {
+        return false;
+    }
+    identity[0] = info.dwVolumeSerialNumber;
+    identity[1] = info.nFileIndexHigh;
+    identity[2] = info.nFileIndexLow;
+    return true;
+}
+
+/* The identity of the directory standing at `path` now: false when it cannot
+ * be read (gone, or held by a pending delete). An attribute-only open is not
+ * subject to sharing modes. */
+static bool ovc_file_watch_win32_path_identity(const char *path,
+                                               DWORD identity[3])
+{
+    wchar_t *wide = ovc_file_utf8_to_wide(path);
+    HANDLE handle;
+    bool known;
+    if (wide == NULL) {
+        return false;
+    }
+    handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                         NULL);
+    free(wide);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    known = ovc_file_watch_win32_handle_identity(handle, identity);
+    (void)CloseHandle(handle);
+    return known;
+}
+
+static bool ovc_file_watch_win32_same_identity(
+    const ovc_file_native_win32_watch *watch, const DWORD identity[3])
+{
+    return watch->volume_serial == identity[0] &&
+           watch->index_high == identity[1] &&
+           watch->index_low == identity[2];
+}
+
+/* Close a watch with no read outstanding. */
+static void ovc_file_watch_native_win32_free(ovc_file_native_win32_watch *watch)
+{
+    if (watch->pending) {
+        /* The kernel still owns the OVERLAPPED and the buffer. */
+        abort();
+    }
+    (void)CloseHandle(watch->directory);
+    free(watch->buffer);
+    free(watch->path);
+    free(watch);
+    (void)InterlockedDecrement(&g_ovc_file_watch_test_native_open);
+}
+
+/* Issue the overlapped read. Returns 0 or the Win32 error. */
+static DWORD ovc_file_watch_native_win32_read(ovc_file_native_win32_watch *watch,
+                                              bool recursive)
+{
+    memset(&watch->overlapped, 0, sizeof(watch->overlapped));
+    if (!ReadDirectoryChangesW(watch->directory, watch->buffer,
+                               OVC_FILE_NATIVE_WIN32_BUFFER_SIZE,
+                               recursive ? TRUE : FALSE,
+                               OVC_FILE_NATIVE_WIN32_FILTER, NULL,
+                               &watch->overlapped, NULL)) {
+        DWORD error = GetLastError();
+        return error == 0 ? ERROR_INVALID_FUNCTION : error;
+    }
+    watch->pending = true;
+    return 0;
+}
+
+/* Let go of the group's watch, under the hub lock. A watch with a read
+ * outstanding is cancelled and parked on the closing list: its handle closes
+ * and its memory is freed only when the read's completion packet arrives, so
+ * the kernel never writes to freed memory and no packet names a freed
+ * OVERLAPPED. */
+static void ovc_file_watch_native_win32_release(ovc_file_watch_hub *hub,
+                                                ovc_file_watch_group *group)
+{
+    ovc_file_native_win32_watch *watch = group->native_watch;
+    if (watch == NULL) {
         return;
     }
-    if (watcher->has_cancel && watcher->cancel_subscription != 0) {
-        watcher->cancel.unregister_callback(
-            watcher->cancel.state, watcher->cancel_subscription);
+    group->native_watch = NULL;
+    ++group->native_generation;
+    watch->group = NULL;
+    if (!watch->pending) {
+        ovc_file_watch_native_win32_free(watch);
+        return;
     }
-    if (watcher->has_cancel) {
-        watcher->cancel.drop(watcher->cancel.state);
+    /* ERROR_NOT_FOUND means the read already completed: its packet is
+     * queued, and the wait is the same. */
+    (void)CancelIoEx(watch->directory, &watch->overlapped);
+    watch->closing_next = hub->native_closing;
+    hub->native_closing = watch;
+}
+
+static const char *ovc_file_watch_native_failure_reason(DWORD error)
+{
+    switch (error) {
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+        return "out of memory for a directory change notification";
+    case ERROR_NO_SYSTEM_RESOURCES:
+    case ERROR_NONPAGED_SYSTEM_RESOURCES:
+        return "the system is out of resources for directory change "
+               "notifications";
+    case ERROR_INVALID_FUNCTION:
+    case ERROR_NOT_SUPPORTED:
+        return "the filesystem does not report directory changes";
+    default:
+        return "ReadDirectoryChangesW could not watch the directory";
     }
-    ovc_file_watch_snapshot_clear(&watcher->snapshot);
-    ovc_file_watch_changes_clear(&watcher->pending);
-    ovc_file_layer_release(watcher->layer);
-    free(watcher->path);
-    free(watcher->address);
-    ovc_file_watch_sync_success(ovc_cond_destroy(&watcher->changed));
-    ovc_file_watch_sync_success(ovc_mutex_destroy(&watcher->mutex));
-    free(watcher);
+}
+
+/* Settle the group on polling after a failure to open or read the directory,
+ * naming the Win32 error. */
+static void ovc_file_watch_native_arm_failed(ovc_file_watch_hub *hub,
+                                             ovc_file_watch_group *group,
+                                             DWORD error)
+{
+    char reason[160];
+    (void)snprintf(reason, sizeof(reason), "%s (Win32 error %lu)",
+                   ovc_file_watch_native_failure_reason(error),
+                   (unsigned long)error);
+    ovc_file_watch_native_fallback(hub, group, reason);
+}
+
+typedef struct ovc_file_native_arm {
+    ovc_file_native_win32_watch *watch;
+    DWORD error;
+    bool remote;
+} ovc_file_native_arm;
+
+/* Open the group's directory, without the hub lock: classify it, open it for
+ * change notification and associate the handle with the hub's port. The
+ * share mode grants delete, so the watched directory and everything in it
+ * stay deletable and renamable while it is watched. The read itself is
+ * issued under the hub lock, once the watch belongs to the group. */
+static void ovc_file_watch_native_arm_root(ovc_file_watch_hub *hub,
+                                           const char *path,
+                                           ovc_file_native_arm *arm)
+{
+    ovc_file_native_win32_watch *watch;
+    wchar_t *wide;
+    HANDLE directory;
+    DWORD identity[3];
+    memset(arm, 0, sizeof(*arm));
+    wide = ovc_file_utf8_to_wide(path);
+    if (wide == NULL) {
+        arm->error = ERROR_NOT_ENOUGH_MEMORY;
+        return;
+    }
+    if (ovc_file_watch_remote_filesystem(wide)) {
+        free(wide);
+        arm->remote = true;
+        return;
+    }
+    if (ovc_file_watch_flag_exchange(&g_ovc_file_watch_test_fail_watch, 0L) != 0) {
+        free(wide);
+        arm->error = ERROR_NO_SYSTEM_RESOURCES;
+        return;
+    }
+    directory = CreateFileW(wide, FILE_LIST_DIRECTORY,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                            NULL);
+    free(wide);
+    if (directory == INVALID_HANDLE_VALUE) {
+        arm->error = GetLastError();
+        return;
+    }
+    if (!ovc_file_watch_win32_handle_identity(directory, identity)) {
+        arm->error = GetLastError();
+        (void)CloseHandle(directory);
+        return;
+    }
+    if (CreateIoCompletionPort(directory, hub->native_port, 0, 0) == NULL) {
+        arm->error = GetLastError();
+        (void)CloseHandle(directory);
+        return;
+    }
+    watch = (ovc_file_native_win32_watch *)calloc(1, sizeof(*watch));
+    if (watch != NULL) {
+        watch->buffer = malloc(OVC_FILE_NATIVE_WIN32_BUFFER_SIZE);
+        watch->path = ovc_file_string_duplicate(path);
+    }
+    if (watch == NULL || watch->buffer == NULL || watch->path == NULL) {
+        if (watch != NULL) {
+            free(watch->buffer);
+            free(watch->path);
+        }
+        free(watch);
+        (void)CloseHandle(directory);
+        arm->error = ERROR_NOT_ENOUGH_MEMORY;
+        return;
+    }
+    watch->directory = directory;
+    watch->volume_serial = identity[0];
+    watch->index_high = identity[1];
+    watch->index_low = identity[2];
+    (void)InterlockedIncrement(&g_ovc_file_watch_test_native_open);
+    arm->watch = watch;
+}
+
+/* Record the attempt under the hub lock. A directory that is missing or
+ * being deleted right now leaves the group unarmed: the scan reports it, and
+ * a later scan retries once a directory stands there again. A failure on a
+ * directory still in place settles the group on polling. */
+static void ovc_file_watch_native_arm_apply(ovc_file_watch_hub *hub,
+                                            ovc_file_watch_group *group,
+                                            ovc_file_native_arm *arm)
+{
+    ovc_file_native_win32_watch *watch = arm->watch;
+    DWORD error;
+    arm->watch = NULL;
+    if (group->source != OVC_FILE_WATCH_SOURCE_UNARMED ||
+        group->members == NULL) {
+        if (watch != NULL) {
+            ovc_file_watch_native_win32_free(watch);
+        }
+        return;
+    }
+    if (arm->remote) {
+        ovc_file_watch_native_fallback(
+            hub, group, "the directory is on a network share");
+        return;
+    }
+    if (watch == NULL) {
+        if (arm->error == ERROR_FILE_NOT_FOUND ||
+            arm->error == ERROR_PATH_NOT_FOUND ||
+            arm->error == ERROR_DIRECTORY ||
+            ovc_file_watch_win32_entry_departed(group->path)) {
+            return;
+        }
+        ovc_file_watch_native_arm_failed(hub, group, arm->error);
+        return;
+    }
+    error = ovc_file_watch_native_win32_read(watch, group->recursive);
+    if (error != 0) {
+        DWORD identity[3] = {0, 0, 0};
+        bool in_place =
+            ovc_file_watch_win32_path_identity(group->path, identity) &&
+            ovc_file_watch_win32_same_identity(watch, identity);
+        ovc_file_watch_native_win32_free(watch);
+        if (in_place) {
+            ovc_file_watch_native_arm_failed(hub, group, error);
+        }
+        return;
+    }
+    watch->group = group;
+    group->native_watch = watch;
+    group->source = OVC_FILE_WATCH_SOURCE_NATIVE;
+    ovc_file_watch_test_record_source(hub, group, 1);
+    /* The read records changes from the moment it is issued, after the
+     * snapshot. One follow-up scan covers a change made between the
+     * snapshot and now. */
+    group->wake_pending = true;
+}
+
+/* A directory read completed, under the hub lock on the scheduler (or in
+ * the hub's teardown once the scheduler has exited). A watch its group let
+ * go of closes now: this packet was its read's last use of the OVERLAPPED
+ * and the buffer. Otherwise the group is woken and the read re-armed:
+ *   - records, or an overflow (ERROR_NOTIFY_ENUM_DIR, or success with zero
+ *     bytes): the group rescans in full, which is all an overflow needs;
+ *   - ERROR_ACCESS_DENIED, ERROR_NOTIFY_CLEANUP or ERROR_DELETE_PENDING
+ *     (the directory was deleted), or a cancelled read: the handle closes at
+ *     once, so a pending delete completes before the rescan, which reports
+ *     each member's NotFound or re-arms whatever stands at the path then;
+ *   - anything else settles the group on polling. */
+static void ovc_file_watch_native_win32_complete(ovc_file_watch_hub *hub,
+                                                 OVERLAPPED *overlapped)
+{
+    ovc_file_native_win32_watch *watch = CONTAINING_RECORD(
+        overlapped, ovc_file_native_win32_watch, overlapped);
+    ovc_file_watch_group *group = watch->group;
+    DWORD bytes = 0;
+    DWORD error = 0;
+    if (!GetOverlappedResult(watch->directory, &watch->overlapped, &bytes,
+                             FALSE)) {
+        error = GetLastError();
+    }
+    watch->pending = false;
+    if (group == NULL) {
+        ovc_file_native_win32_watch **link;
+        for (link = &hub->native_closing; *link != NULL;
+             link = &(*link)->closing_next) {
+            if (*link == watch) {
+                *link = watch->closing_next;
+                break;
+            }
+        }
+        /* A group at the same path whose scan met this handle's pending
+         * delete is waiting for the close (see
+         * ovc_file_watch_native_win32_holds): rescan it now. */
+        for (group = hub->groups; group != NULL; group = group->next) {
+            if (strcmp(group->path, watch->path) == 0 &&
+                !ovc_file_watch_native_win32_holds(hub, group)) {
+                group->native_awaiting_close = false;
+                ovc_file_watch_group_wake(group);
+            }
+        }
+        ovc_file_watch_native_win32_free(watch);
+        (void)InterlockedIncrement(
+            &g_ovc_file_watch_test_native_closed_on_completion);
+        return;
+    }
+    if (error == 0 && bytes != 0 && ovc_file_watch_test_overflow_armed()) {
+        /* The hook discards the records, as a buffer overflow does. */
+        ovc_file_watch_test_overflow_consumed();
+        bytes = 0;
+    }
+    if (error == 0 && bytes == 0) {
+        error = ERROR_NOTIFY_ENUM_DIR;
+    }
+    ovc_file_watch_group_wake(group);
+    if (error == 0 || error == ERROR_NOTIFY_ENUM_DIR) {
+        error = ovc_file_watch_native_win32_read(watch, group->recursive);
+        if (error == 0) {
+            return;
+        }
+    }
+    if (error == ERROR_ACCESS_DENIED || error == ERROR_NOTIFY_CLEANUP ||
+        error == ERROR_DELETE_PENDING || error == ERROR_OPERATION_ABORTED ||
+        error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+        ovc_file_watch_native_disarm(hub, group);
+        return;
+    }
+    {
+        /* Any other failure: if the watched directory is no longer the one
+         * at the path, it is gone like the cases above, and the rescan
+         * decides. Only a failure on a directory still in place settles
+         * the group on polling, so a read that keeps failing never loops
+         * through re-arming. */
+        DWORD identity[3] = {0, 0, 0};
+        if (!ovc_file_watch_win32_path_identity(group->path, identity) ||
+            !ovc_file_watch_win32_same_identity(watch, identity)) {
+            ovc_file_watch_native_disarm(hub, group);
+            return;
+        }
+        ovc_file_watch_native_arm_failed(hub, group, error);
+    }
+}
+
+/* Whether the group's read has completed and its packet is not yet
+ * processed: the kernel updates the OVERLAPPED before queuing the packet. */
+static bool ovc_file_watch_native_win32_unread(const ovc_file_watch_group *group)
+{
+    return group->native_watch != NULL && group->native_watch->pending &&
+           HasOverlappedIoCompleted(&group->native_watch->overlapped);
+}
+
+/* Whether a handle of this hub still holds the group's directory open: its
+ * own watch, or a released one waiting for its cancelled read. A directory
+ * deleted while such a handle is open stays delete-pending, and every lookup
+ * of it fails with ERROR_ACCESS_DENIED, until the handle closes. */
+static bool ovc_file_watch_native_win32_holds(const ovc_file_watch_hub *hub,
+                                              const ovc_file_watch_group *group)
+{
+    const ovc_file_native_win32_watch *watch;
+    if (group->native_watch != NULL) {
+        return true;
+    }
+    for (watch = hub->native_closing; watch != NULL;
+         watch = watch->closing_next) {
+        if (strcmp(watch->path, group->path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+#else
+static ovc_file_watch_source ovc_file_watch_source_initial(
+    const ovc_file_watch_hub *hub)
+{
+    (void)hub;
+    return OVC_FILE_WATCH_SOURCE_POLLING;
+}
+#endif
+
+static ovc_file_watch_group *ovc_file_watch_group_find_locked(
+    ovc_file_watch_hub *hub, const char *path, bool recursive)
+{
+    ovc_file_watch_group *group;
+    for (group = hub->groups; group != NULL; group = group->next) {
+        if (group->recursive == recursive && strcmp(group->path, path) == 0) {
+            return group;
+        }
+    }
+    return NULL;
+}
+
+/* Called with the hub locked; returns false at the deadline. */
+static bool ovc_file_watch_group_quiesce_locked(ovc_file_watch_hub *hub,
+                                                ovc_file_watch_group *group,
+                                                uint64_t deadline)
+{
+    for (;;) {
+        bool busy = group->scan_in_flight || group->wake_pending ||
+                    group->next_due_ns == 0;
+#if defined(__linux__)
+        if (!busy && hub->native_fd >= 0) {
+            struct pollfd pending;
+            pending.fd = hub->native_fd;
+            pending.events = POLLIN;
+            pending.revents = 0;
+            busy = poll(&pending, 1, 0) > 0;
+        }
+#elif defined(_WIN32)
+        if (!busy) {
+            busy = ovc_file_watch_native_win32_unread(group);
+        }
+#endif
+        if (!busy) {
+            return true;
+        }
+        if (ovc_monotonic_ns() >= deadline) {
+            return false;
+        }
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(1000000));
+    }
+}
+
+static void ovc_file_watch_scheduler(void *argument)
+{
+    ovc_file_layer *layer = (ovc_file_layer *)argument;
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    ovc_runtime_thread_enter();
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    for (;;) {
+        ovc_file_watch_group *group;
+        uint64_t now;
+        uint64_t earliest = UINT64_MAX;
+        bool test_round;
+        size_t scans_before = 0;
+        if (hub->retired != NULL) {
+            ovc_file_watch_member *retired = hub->retired;
+            hub->retired = NULL;
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            while (retired != NULL) {
+                ovc_file_watch_member *next = retired->retired_next;
+                ovc_file_watch_member_release(retired);
+                retired = next;
+            }
+            ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+            /* Another cancellation may have queued retirement while the
+             * lock was released. Recheck before sleeping on its signal. */
+            continue;
+        }
+        if (hub->shutdown) {
+            ovc_file_watch_thread_exit(layer);
+            return;
+        }
+        ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+        test_round = g_ovc_file_watch_test_round_requested;
+        g_ovc_file_watch_test_round_requested = false;
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+        if (test_round) {
+            while (ovc_file_watch_scans_in_flight(hub)) {
+                ovc_file_watch_sync_success(ovc_cond_wait(&hub->changed, &hub->mutex));
+            }
+            scans_before = ovc_file_watch_scan_count();
+            for (group = hub->groups; group != NULL; group = group->next) {
+                group->next_due_ns = 0;
+            }
+        }
+        now = ovc_monotonic_ns();
+        for (group = hub->groups; group != NULL; group = group->next) {
+            if (group->scan_in_flight) {
+                continue;
+            }
+#if defined(_WIN32)
+            if (group->native_awaiting_close) {
+                /* Started by the closing handle's completion. */
+                continue;
+            }
+#endif
+            if (test_round) {
+                group->next_due_ns = 0;
+            }
+            if (group->next_due_ns <= now) {
+                group->scan_in_flight = true;
+                ++group->scan_serial;
+                group->due_next = NULL;
+                if (hub->due_tail == NULL) {
+                    hub->due_head = group;
+                } else {
+                    hub->due_tail->due_next = group;
+                }
+                hub->due_tail = group;
+                ovc_file_watch_sync_success(ovc_cond_broadcast(&hub->changed));
+            } else if (group->next_due_ns < earliest) {
+                earliest = group->next_due_ns;
+            }
+        }
+        if (test_round) {
+            while (ovc_file_watch_scans_in_flight(hub)) {
+                ovc_file_watch_sync_success(ovc_cond_wait(&hub->changed, &hub->mutex));
+            }
+            ovc_file_watch_sync_success(ovc_mutex_lock(&g_ovc_file_watch_test_mutex));
+            g_ovc_file_watch_test_round_scans = g_ovc_file_watch_scans - scans_before;
+            g_ovc_file_watch_test_round_completed = true;
+            ovc_file_watch_sync_success(ovc_cond_broadcast(&g_ovc_file_watch_test_changed));
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&g_ovc_file_watch_test_mutex));
+            continue;
+        }
+#if defined(__linux__)
+        if (hub->wake_fd >= 0) {
+            /* Sleep on the wake-up eventfd and, when native notifications
+             * are on, the inotify instance, until the earliest deadline. */
+            struct pollfd descriptors[2];
+            nfds_t count = 1;
+            int timeout_ms = -1;
+            descriptors[0].fd = hub->wake_fd;
+            descriptors[0].events = POLLIN;
+            descriptors[0].revents = 0;
+            if (hub->native_fd >= 0) {
+                descriptors[1].fd = hub->native_fd;
+                descriptors[1].events = POLLIN;
+                descriptors[1].revents = 0;
+                count = 2;
+            }
+            if (earliest != UINT64_MAX) {
+                uint64_t wait_ns = earliest > now ? earliest - now : 0;
+                uint64_t wait_ms = wait_ns / UINT64_C(1000000);
+                if (wait_ns % UINT64_C(1000000) != 0) {
+                    ++wait_ms;
+                }
+                timeout_ms = wait_ms > (uint64_t)INT_MAX ? INT_MAX : (int)wait_ms;
+            }
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            (void)poll(descriptors, count, timeout_ms);
+            ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+            if ((descriptors[0].revents & POLLIN) != 0) {
+                uint64_t signal_value;
+                while (read(hub->wake_fd, &signal_value, sizeof(signal_value)) ==
+                       (ssize_t)sizeof(signal_value)) {
+                }
+            }
+            if (count == 2 && (descriptors[1].revents & POLLIN) != 0) {
+                ovc_file_watch_native_events(hub);
+            }
+        } else
+#elif defined(_WIN32)
+        if (hub->native_port != NULL &&
+            ovc_file_watch_test_enter_port_wait()) {
+            /* Sleep on the completion port until the earliest deadline.
+             * Directory reads and wake-ups both arrive there. */
+            OVERLAPPED_ENTRY entries[OVC_FILE_NATIVE_WIN32_BATCH];
+            ULONG count = 0;
+            ULONG index;
+            DWORD timeout_ms = INFINITE;
+            if (earliest != UINT64_MAX) {
+                uint64_t wait_ns = earliest > now ? earliest - now : 0;
+                uint64_t wait_ms = wait_ns / UINT64_C(1000000);
+                if (wait_ns % UINT64_C(1000000) != 0) {
+                    ++wait_ms;
+                }
+                timeout_ms = wait_ms >= (uint64_t)INFINITE
+                    ? INFINITE - 1 : (DWORD)wait_ms;
+            }
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            if (!GetQueuedCompletionStatusEx(hub->native_port, entries,
+                                             OVC_FILE_NATIVE_WIN32_BATCH,
+                                             &count, timeout_ms, FALSE)) {
+                count = 0;
+            }
+            (void)InterlockedDecrement(&g_ovc_file_watch_test_port_waiters);
+            ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+            for (index = 0; index < count; ++index) {
+                if (entries[index].lpOverlapped == NULL) {
+                    (void)InterlockedExchange(&hub->native_wake_posted, 0L);
+                } else {
+                    ovc_file_watch_native_win32_complete(
+                        hub, entries[index].lpOverlapped);
+                }
+            }
+        } else
+#endif
+        if (earliest == UINT64_MAX) {
+            ovc_file_watch_sync_success(ovc_cond_wait(&hub->changed, &hub->mutex));
+        } else {
+            uint64_t wait_ns = earliest > now ? earliest - now : 1;
+            int result;
+            if (wait_ns > OVC_FILE_WATCH_WAIT_CHUNK_NS) {
+                wait_ns = OVC_FILE_WATCH_WAIT_CHUNK_NS;
+            }
+            result = ovc_cond_timedwait_ns(&hub->changed, &hub->mutex, wait_ns);
+            if (result != 0 && result != ETIMEDOUT) {
+                abort();
+            }
+        }
+    }
+}
+
+/* Snapshots use the resolved path's URL for sharing. Each member presents
+ * events under the prefix with which it opened, including URL escaping. */
+static void ovc_file_watch_project_changes(ovc_file_watch_member *member,
+                                           ovc_file_watch_changes *changes)
+{
+    char *prefix = ovc_file_path_to_url(member->path, true);
+    size_t prefix_len = strlen(prefix);
+    size_t address_len = strlen(member->address);
+    size_t index;
+    bool slash = address_len != 0 && member->address[address_len - 1] == '/';
+    for (index = 0; index < changes->len; ++index) {
+        ovc_file_watch_change *change = &changes->items[index];
+        const char *suffix = change->address + prefix_len;
+        size_t len = address_len + (slash ? 0 : 1) + strlen(suffix) + 1;
+        char *address = (char *)ovc_file_allocate(len);
+        (void)snprintf(address, len, "%s%s%s", member->address,
+                       slash ? "" : "/", suffix);
+        free(change->address);
+        change->address = address;
+    }
+    free(prefix);
+}
+
+static OvStoragePlugin_Error *ovc_file_watch_queue_changes(
+    ovc_file_watch_member *member, ovc_file_watch_changes *changes)
+{
+    size_t pending = member->pending.len - member->pending.next;
+    size_t index;
+    /* Scans keep advancing the private baseline while the gap awaits delivery.
+     * No buffered event from the gap may follow its Lapsed marker. */
+    if (member->lapsed_pending) {
+        return NULL;
+    }
+    if (changes->len > OVC_FILE_WATCH_PENDING_ENTRIES - pending) {
+        member->lapsed_since_unix_ms = pending != 0
+            ? member->pending.items[member->pending.next].at_unix_ms
+            : changes->items[0].at_unix_ms;
+        ovc_file_watch_changes_clear(&member->pending);
+        member->lapsed_pending = true;
+    } else if (pending == 0) {
+        ovc_file_watch_changes_clear(&member->pending);
+        member->pending = *changes;
+        memset(changes, 0, sizeof(*changes));
+    } else {
+        if (member->pending.next != 0) {
+            memmove(member->pending.items,
+                    member->pending.items + member->pending.next,
+                    pending * sizeof(*member->pending.items));
+            member->pending.len = pending;
+            member->pending.next = 0;
+        }
+        for (index = 0; index < changes->len; ++index) {
+            ovc_file_watch_change *change = &changes->items[index];
+            OvStoragePlugin_Error *error = ovc_file_watch_changes_push(
+                &member->pending, change->address, change->kind,
+                change->has_current ? &change->current : NULL);
+            if (error != NULL) {
+                return error;
+            }
+            member->pending.items[member->pending.len - 1].at_unix_ms =
+                change->at_unix_ms;
+        }
+    }
+    ovc_file_watch_sync_success(ovc_cond_broadcast(&member->changed));
+    return NULL;
+}
+
+static void ovc_file_watch_scanner(void *argument)
+{
+    ovc_file_layer *layer = (ovc_file_layer *)argument;
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    ovc_runtime_thread_enter();
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    for (;;) {
+        ovc_file_watch_group *group;
+        ovc_file_watch_snapshot_ref *snapshot;
+        OvStoragePlugin_Error *scan_error;
+        /* The scan's outcome is withheld from the members and its snapshot
+         * dropped; a rescan follows. */
+        bool discard = false;
+#if defined(__linux__)
+        ovc_file_watch_dirs dirs;
+        ovc_file_native_arm arm_result;
+        uint64_t add_epoch = 0;
+        bool arm;
+        bool collect_dirs;
+        memset(&dirs, 0, sizeof(dirs));
+#elif defined(_WIN32)
+        ovc_file_native_arm arm_result;
+        DWORD identity[3] = {0, 0, 0};
+        bool identity_known = false;
+        bool arm = false;
+        bool validate = false;
+        bool arm_opened = false;
+        bool held_before = false;
+        bool root_departed = false;
+        uint64_t generation_before = 0;
+        uint64_t scan_started_ns = 0;
+        ovc_file_watch_snapshot_ref *hint = NULL;
+        memset(&arm_result, 0, sizeof(arm_result));
+#endif
+        while (hub->due_head == NULL && !hub->shutdown) {
+            ovc_file_watch_sync_success(ovc_cond_wait(&hub->changed, &hub->mutex));
+        }
+        /* Even after shutdown, drain empty queued groups so their ownership
+         * is retired before the hub is destroyed. */
+        if (hub->due_head == NULL) {
+            ovc_file_watch_thread_exit(layer);
+            return;
+        }
+        group = hub->due_head;
+        hub->due_head = group->due_next;
+        if (hub->due_head == NULL) {
+            hub->due_tail = NULL;
+        }
+        if (group->members == NULL) {
+            ovc_file_watch_group_destroy(hub, group);
+            continue;
+        }
+#if defined(__linux__)
+        arm = group->source == OVC_FILE_WATCH_SOURCE_UNARMED;
+        /* The list also carries the root identity the scan saw, so every
+         * native scan re-validates the root watch. */
+        collect_dirs = arm || group->source == OVC_FILE_WATCH_SOURCE_NATIVE;
+        if (arm) {
+            add_epoch = ovc_file_watch_native_adds_begin(hub);
+        }
+#elif defined(_WIN32)
+        arm = group->source == OVC_FILE_WATCH_SOURCE_UNARMED;
+        /* Every native scan re-validates that the watched directory is the
+         * one at the path. */
+        validate = group->source == OVC_FILE_WATCH_SOURCE_NATIVE;
+        held_before = ovc_file_watch_native_win32_holds(hub, group);
+        generation_before = group->native_generation;
+        /* See live_started_ns: a native scan within one interval of the
+         * last live scan's end, with no join since that scan started, keeps
+         * the last description of a file whose record has not changed. */
+        scan_started_ns = ovc_monotonic_ns();
+        if (validate && group->latest != NULL &&
+            group->live_started_ns >= group->joined_ns &&
+            scan_started_ns <
+                ovc_file_watch_deadline(group->live_ended_ns,
+                                        ovc_file_watch_group_interval(hub,
+                                                                      group))) {
+            hint = group->latest;
+            if (!ovc_file_reference_retain(&hint->references.value)) {
+                abort();
+            }
+        } else if (validate) {
+            ovc_file_watch_test_note_live_scan(group->live_ended_ns,
+                                               scan_started_ns);
+        }
+#endif
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+#if defined(__linux__)
+        if (arm) {
+            /* Before the snapshot, so nothing can change under the root
+             * between the scan reading it and the watch existing. */
+            ovc_file_watch_native_arm_root(hub, group->path, &arm_result);
+        }
+#elif defined(_WIN32)
+        if (arm) {
+            /* Before the snapshot, so the identity check below compares the
+             * opened directory with the one the scan read. */
+            ovc_file_watch_native_arm_root(hub, group->path, &arm_result);
+        }
+#endif
+#if defined(_WIN32)
+        if (validate && hint == NULL) {
+            ovc_file_watch_test_slow_live_scan();
+        }
+#endif
+        snapshot = ovc_file_watch_snapshot_new();
+        ovc_file_watch_scan_started(group->path);
+        scan_error = ovc_file_watch_snapshot_scan(layer, group->path,
+                                                  group->written_path,
+                                                  group->jail,
+                                                  group->recursive,
+#if defined(_WIN32)
+                                                  hint == NULL
+                                                      ? NULL
+                                                      : &hint->snapshot,
+#else
+                                                  NULL,
+#endif
+                                                  &snapshot->snapshot,
+#if defined(__linux__)
+                                                  collect_dirs ? &dirs : NULL
+#else
+                                                  NULL
+#endif
+                                                  );
+#if defined(_WIN32)
+        if (scan_error == NULL && (arm || validate)) {
+            identity_known = ovc_file_watch_win32_path_identity(group->path,
+                                                                identity);
+        }
+        if (scan_error != NULL &&
+            scan_error->code == OvStoragePlugin_ErrorCode_PermissionDenied) {
+            root_departed = ovc_file_watch_win32_entry_departed(group->path);
+        }
+        if (ovc_file_watch_test_take_root_denial(group->path)) {
+            ovc_file_error_destroy(scan_error);
+            scan_error = ovc_file_error(
+                OvStoragePlugin_ErrorCode_PermissionDenied,
+                "simulated denial of a delete-pending root");
+            root_departed = true;
+        }
+        arm_opened = arm_result.watch != NULL;
+#endif
+        ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+#if defined(__linux__)
+        if (arm) {
+            /* A root replaced between the arm and the scan leaves the group
+             * unarmed; the follow-up scan arms whatever stands there now. */
+            if (scan_error == NULL && arm_result.descriptor >= 0 &&
+                (arm_result.device != dirs.root_device ||
+                 arm_result.inode != dirs.root_inode)) {
+                ovc_file_watch_native_discard(hub, arm_result.descriptor);
+                group->wake_pending = true;
+            } else {
+                ovc_file_watch_native_arm_apply(hub, group, &arm_result,
+                                                add_epoch);
+            }
+            ovc_file_watch_native_adds_end(hub);
+        } else if (scan_error == NULL &&
+                   group->source == OVC_FILE_WATCH_SOURCE_NATIVE &&
+                   (group->native_dirs[0].device != dirs.root_device ||
+                    group->native_dirs[0].inode != dirs.root_inode)) {
+            /* The watched root inode is not the directory at the path any
+             * more (replaced while its IN_MOVE_SELF or IN_DELETE_SELF was
+             * lost to an overflow, say). Re-arm on the follow-up scan. */
+            ovc_file_watch_native_disarm(hub, group);
+            group->wake_pending = true;
+        }
+        /* Subdirectory watches are reconciled from the scan's own directory
+         * list; the kernel calls run without the hub lock, as the scan did. */
+        if (scan_error == NULL && collect_dirs && dirs.exhausted &&
+            group->source == OVC_FILE_WATCH_SOURCE_NATIVE &&
+            group->members != NULL) {
+            ovc_file_watch_native_fallback(
+                hub, group, "out of memory for inotify watches");
+        }
+        if (scan_error == NULL && collect_dirs && group->recursive &&
+            group->source == OVC_FILE_WATCH_SOURCE_NATIVE &&
+            group->members != NULL) {
+            ovc_file_native_plan plan;
+            if (ovc_file_watch_native_reconcile_plan(hub, group, &dirs,
+                                                     &plan) != 0) {
+                ovc_file_watch_native_fallback(
+                    hub, group, "out of memory for inotify watches");
+            } else if (plan.len > 0) {
+                add_epoch = ovc_file_watch_native_adds_begin(hub);
+                ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+                ovc_file_watch_native_reconcile_install(hub, &plan);
+                ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+                if (ovc_file_watch_native_reconcile_apply(hub, group, &plan,
+                                                          add_epoch)) {
+                    group->wake_pending = true;
+                }
+                ovc_file_watch_native_adds_end(hub);
+            }
+            ovc_file_watch_native_plan_clear(&plan);
+        }
+        ovc_file_watch_dirs_clear(&dirs);
+#elif defined(_WIN32)
+        if (arm && scan_error != NULL) {
+            /* A failed scan arms nothing: its members end, or it is retried
+             * below and the rescan arms. */
+            if (arm_result.watch != NULL) {
+                ovc_file_watch_native_win32_free(arm_result.watch);
+            }
+        } else if (arm) {
+            /* A directory replaced at the path between the open and the scan
+             * leaves the group unarmed; the follow-up scan arms whatever
+             * stands there now. */
+            if (arm_result.watch != NULL && identity_known &&
+                !ovc_file_watch_win32_same_identity(arm_result.watch,
+                                                    identity)) {
+                ovc_file_watch_native_win32_free(arm_result.watch);
+                group->wake_pending = true;
+            } else {
+                ovc_file_watch_native_arm_apply(hub, group, &arm_result);
+            }
+        } else if (validate && identity_known &&
+                   group->source == OVC_FILE_WATCH_SOURCE_NATIVE &&
+                   group->native_watch != NULL &&
+                   !ovc_file_watch_win32_same_identity(group->native_watch,
+                                                       identity)) {
+            /* The watched directory is not the one at the path any more: it
+             * was renamed away and another put in its place, which reports
+             * nothing to the old directory's read. Re-arm on the follow-up
+             * scan. */
+            ovc_file_watch_native_disarm(hub, group);
+            group->wake_pending = true;
+        }
+        if (scan_error != NULL &&
+            scan_error->code == OvStoragePlugin_ErrorCode_PermissionDenied &&
+            group->members != NULL && root_departed) {
+            bool ours = held_before || arm_opened ||
+                        group->native_generation != generation_before ||
+                        ovc_file_watch_native_win32_holds(hub, group);
+            /* The root refused the scan as a deleted directory does while a
+             * handle keeps its delete pending. If a handle of ours was open
+             * during the scan (or still is), withhold the denial once, let
+             * go of the handle and rescan once it is closed, which reports
+             * NotFound, or the denial again and then for good. A handle with
+             * no read outstanding is closed by the disarm and the rescan
+             * follows at once; one whose cancelled read is still out wakes
+             * the group when its completion closes it. Otherwise the read
+             * already ended with the delete and our handle closed before
+             * this scan: the deleter's or another process's handle keeps
+             * the name delete-pending. There is nothing of ours to release
+             * or await, and the directory cannot come back, so report
+             * NotFound as ovc_file_win32_stat_child does for delete-pending
+             * entries. */
+            if (!ours) {
+                ovc_file_error_destroy(scan_error);
+                scan_error = ovc_file_error(
+                    OvStoragePlugin_ErrorCode_NotFound,
+                    "watched directory %s was deleted", group->path);
+            } else if (!group->native_retried) {
+                group->native_retried = true;
+                ovc_file_watch_native_disarm(hub, group);
+                if (ovc_file_watch_native_win32_holds(hub, group)) {
+                    /* Any wake-up already queued, the backstop and a joining
+                     * member wait too: a rescan before the close would meet
+                     * the same delete-pending root. */
+                    group->native_awaiting_close = true;
+                    group->wake_pending = false;
+                } else {
+                    group->wake_pending = true;
+                }
+                ovc_file_watch_test_note_withheld_denial();
+                ovc_file_error_destroy(scan_error);
+                scan_error = NULL;
+                discard = true;
+            }
+        } else if (scan_error == NULL) {
+            group->native_retried = false;
+        }
+#endif
+        while (!discard) {
+            ovc_file_watch_member *member;
+            ovc_file_watch_changes changes;
+            OvStoragePlugin_Error *error;
+            bool terminal;
+            size_t index;
+            for (member = group->members; member != NULL; member = member->next) {
+                if ((member->ready || scan_error != NULL) &&
+                    member->state == OVC_FILE_WATCH_ACTIVE &&
+                    member->scan_serial != group->scan_serial) {
+                    break;
+                }
+            }
+            if (member == NULL) {
+                break;
+            }
+            member->scan_serial = group->scan_serial;
+            member->state = OVC_FILE_WATCH_DELIVERING;
+            ovc_file_watch_member_retain(member);
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+            if (scan_error != NULL && member->test_error_delivery_release != NULL) {
+                ovc_file_watch_sync_success(ovc_cond_broadcast(&member->changed));
+                ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+                ovc_file_watch_sync_success(ovc_completion_latch_wait(
+                    member->test_error_delivery_release));
+                ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+            }
+#endif
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            memset(&changes, 0, sizeof(changes));
+            /* File scan errors have only code/message, each member gets its
+             * own ABI allocation and may release it independently. */
+            error = scan_error == NULL
+                ? ovc_file_watch_diff(&member->last->snapshot,
+                                       &snapshot->snapshot, &changes)
+                : ovc_file_error(scan_error->code, "%.*s",
+                                  (int)scan_error->message_len,
+                                  scan_error->message_ptr);
+            if (error == NULL) {
+                ovc_file_watch_project_changes(member, &changes);
+                if (member->push) {
+                    for (index = 0; index < changes.len; ++index) {
+                        OvStoragePlugin_BackendChangeEvent event;
+                        bool canceled;
+                        ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+                        canceled = member->canceled;
+                        ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+                        if (canceled) {
+                            break;
+                        }
+                        ovc_file_watch_fill_change(&changes.items[index], &event);
+                        member->sink.on_event(member->sink.context, event);
+                    }
+                }
+            }
+            ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+            if (member->canceled) {
+                ovc_file_error_destroy(error);
+                error = NULL;
+            } else if (error == NULL && !member->push) {
+                error = ovc_file_watch_queue_changes(member, &changes);
+            }
+            ovc_file_watch_snapshot_release(member->last);
+            if (!ovc_file_reference_retain(&snapshot->references.value)) {
+                abort();
+            }
+            member->last = snapshot;
+            terminal = false;
+            if (member->canceled || error != NULL) {
+                terminal = ovc_file_watch_member_terminal(member, error);
+            } else {
+                member->state = OVC_FILE_WATCH_ACTIVE;
+            }
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            ovc_file_watch_changes_clear(&changes);
+            if (terminal) {
+                ovc_file_watch_push_terminal(member);
+            }
+            ovc_file_watch_member_release(member);
+            ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+        }
+#if defined(_WIN32)
+        if (!discard && scan_error == NULL && hint == NULL) {
+            group->live_started_ns = scan_started_ns;
+            group->live_ended_ns = ovc_monotonic_ns();
+        }
+        ovc_file_watch_snapshot_release(hint);
+#endif
+        ovc_file_error_destroy(scan_error);
+        if (discard) {
+            ovc_file_watch_snapshot_release(snapshot);
+        } else {
+            ovc_file_watch_snapshot_release(group->latest);
+            group->latest = snapshot;
+        }
+        group->scan_in_flight = false;
+        if (group->members == NULL) {
+            ovc_file_watch_group_destroy(hub, group);
+        } else if (group->wake_pending) {
+            /* Wake-ups that arrived during the scan coalesce into exactly
+             * one follow-up scan. */
+            group->wake_pending = false;
+            group->next_due_ns = 0;
+        } else {
+            uint64_t interval = ovc_file_watch_group_interval(hub, group);
+            group->next_due_ns = ovc_file_watch_deadline(ovc_monotonic_ns(),
+                                                         interval);
+#if defined(_WIN32)
+            if (group->source == OVC_FILE_WATCH_SOURCE_NATIVE) {
+                /* No later than one interval after the last live scan
+                 * ended. */
+                uint64_t live_due = ovc_file_watch_deadline(
+                    group->live_ended_ns, interval);
+                if (live_due < group->next_due_ns) {
+                    group->next_due_ns = live_due;
+                }
+            }
+#endif
+        }
+        ovc_file_watch_hub_wake(hub);
+    }
+}
+
+/* Called and returned with the hub locked. Failed startup joins its partial
+ * pool outside the lock; other openers wait until the hub is restartable.
+ * The opening member retains the Layer throughout this cleanup. */
+static int ovc_file_watch_hub_start(ovc_file_layer *layer)
+{
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    size_t count;
+    int result = 0;
+    while (hub->starting) {
+        ovc_file_watch_sync_success(ovc_cond_wait(&hub->changed, &hub->mutex));
+    }
+    if (hub->shutdown) {
+        return EIO;
+    }
+    if (hub->scheduler_started) {
+        return 0;
+    }
+#if defined(__linux__)
+    /* Without the eventfd the scheduler sleeps on the condition variable
+     * and the native source stays off: a watch that can poll still opens. */
+    hub->native_backstop_ms = ovc_file_watch_native_backstop_env_ms();
+    if (hub->wake_fd < 0 && ovc_file_watch_native_enabled()) {
+        hub->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (hub->wake_fd >= 0 && hub->native_fd < 0) {
+            hub->native_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        }
+        if (hub->native_fd < 0) {
+            ovc_host_log_emit(OVSTORAGE_PLUGIN_LOG_LEVEL_WARN,
+                              "ovstorage.file.watch",
+                              "inotify is unavailable; file watches on this "
+                              "Layer poll at the member interval");
+        }
+    }
+#elif defined(_WIN32)
+    /* Without the port the scheduler sleeps on the condition variable and
+     * the native source stays off: a watch that can poll still opens. One
+     * concurrent thread: only the scheduler dequeues. */
+    hub->native_backstop_ms = ovc_file_watch_native_backstop_env_ms();
+    if (hub->native_port == NULL && ovc_file_watch_native_enabled()) {
+        hub->native_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL,
+                                                  0, 1);
+        if (hub->native_port == NULL) {
+            ovc_host_log_emit(OVSTORAGE_PLUGIN_LOG_LEVEL_WARN,
+                              "ovstorage.file.watch",
+                              "an I/O completion port is unavailable; file "
+                              "watches on this Layer poll at the member "
+                              "interval");
+        }
+    }
+#endif
+    count = ovc_file_watch_scan_thread_count();
+    hub->scanners = (ovc_thread *)calloc(count, sizeof(*hub->scanners));
+    if (hub->scanners == NULL) {
+        return ENOMEM;
+    }
+    while (hub->scanner_count < count) {
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+        if (hub->test_fail_thread == hub->scanner_count + 1) {
+            result = EAGAIN;
+        } else
+#endif
+        result = ovc_thread_create(&hub->scanners[hub->scanner_count],
+                                   ovc_file_watch_scanner, layer);
+        if (result != 0) {
+            break;
+        }
+        ++hub->scanner_count;
+        ++hub->live_threads;
+    }
+    if (result == 0) {
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+        if (hub->test_fail_thread == hub->scanner_count + 1) {
+            result = EAGAIN;
+        } else
+#endif
+        result = ovc_thread_create(&hub->scheduler, ovc_file_watch_scheduler,
+                                   layer);
+        if (result == 0) {
+            hub->scheduler_started = true;
+            ++hub->live_threads;
+        }
+    }
+    if (result != 0) {
+        size_t index;
+        hub->starting = true;
+        hub->shutdown = true;
+        ovc_file_watch_sync_success(ovc_cond_broadcast(&hub->changed));
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+        for (index = 0; index < hub->scanner_count; ++index) {
+            ovc_file_watch_sync_success(ovc_thread_join(&hub->scanners[index]));
+        }
+        free(hub->scanners);
+        ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+        hub->scanners = NULL;
+        hub->scanner_count = 0;
+        hub->shutdown = false;
+        hub->starting = false;
+        ovc_file_watch_sync_success(ovc_cond_broadcast(&hub->changed));
+    }
+    return result;
+}
+
+/* Whether `member` can share `group`'s scans: the same directory, written
+ * the same way, held to the same jail. A scan checks what it descends into
+ * against the jails of the spelling its watches wrote, so watches that
+ * wrote the directory differently may be held to different roots below it
+ * and scan apart. */
+static bool ovc_file_watch_group_serves(const ovc_file_watch_group *group,
+                                        const ovc_file_watch_member *member)
+{
+    return group->recursive == member->recursive &&
+           strcmp(group->path, member->path) == 0 &&
+           strcmp(group->written_path, member->written_path) == 0 &&
+           (group->jail == NULL) == (member->jail == NULL) &&
+           (group->jail == NULL || strcmp(group->jail, member->jail) == 0);
+}
+
+static ovc_file_watch_member *ovc_file_watch_member_create(
+    ovc_file_layer *layer,
+    const char *address,
+    const OvStoragePlugin_WatchDirectoryOptions *options,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_Error **out_error)
+{
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    ovc_file_watch_member *member;
+    ovc_file_watch_group *group;
+    ovc_file_stat root_info;
+    int result;
+
+    *out_error = NULL;
+    member = (ovc_file_watch_member *)calloc(1, sizeof(*member));
+    if (member == NULL) {
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                                    "could not allocate file watch member");
+        return NULL;
+    }
+    if (ovc_cond_init(&member->changed) != 0) {
+        free(member);
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                                    "could not initialize file watch condition");
+        return NULL;
+    }
+    member->references.value = 1L;
+    member->layer = ovc_file_layer_retain(layer);
+    member->address = ovc_file_string_duplicate(address);
+    member->recursive = options->recursive;
+    member->poll_interval_ms = options->poll_interval_ms < OVC_FILE_MIN_WATCH_POLL_MS
+        ? OVC_FILE_MIN_WATCH_POLL_MS : options->poll_interval_ms;
+    member->push = sink != NULL;
+    if (sink != NULL) {
+        member->sink = *sink;
+    }
+    if (member->layer == NULL) {
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                                    "could not retain file Layer for watch");
+        goto failed;
+    }
+    if (cancel != NULL && cancel->state != NULL) {
+        if (cancel->is_canceled == NULL || cancel->register_callback == NULL ||
+            cancel->unregister_callback == NULL || cancel->clone == NULL ||
+            cancel->drop == NULL) {
+            *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                                        "file watch received an incomplete cancel token");
+            goto failed;
+        }
+        member->cancel = *cancel;
+        member->cancel.state = cancel->clone(cancel->state);
+        if (member->cancel.state == NULL) {
+            *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                                        "could not retain file watch cancel token");
+            goto failed;
+        }
+        member->has_cancel = true;
+        member->cancel_subscription = member->cancel.register_callback(
+            member->cancel.state, ovc_file_watch_cancel_callback, member);
+    }
+    /* The jail the address resolved under comes back with the path, from
+     * the one reading of the connections that chose both, and is kept for
+     * the scans: `path` is spelled by the root that serves it, and a jail
+     * the address met as written may not enclose that spelling. */
+    member->path = ovc_file_resolve_path_impl(layer, address, NULL, out_error,
+                                              NULL, &member->jail);
+    if (member->path == NULL) {
+        goto failed;
+    }
+    member->written_path = ovc_file_url_to_path(address, out_error);
+    if (member->written_path == NULL) {
+        goto failed;
+    }
+    ovc_file_watch_trim_separators(member->path);
+    ovc_file_watch_trim_separators(member->written_path);
+    if (ovc_file_native_stat_path(member->path, &root_info) != 0) {
+        *out_error = ovc_file_native_error(errno, "stat watched directory",
+                                            member->path);
+        goto failed;
+    }
+    if (!root_info.is_directory) {
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                                    "file watch prefix is not a directory");
+        goto failed;
+    }
+    if (member->has_cancel && member->cancel.is_canceled(member->cancel.state)) {
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
+                                    "file watch was cancelled");
+        goto failed;
+    }
+    /* A private baseline is mandatory even when a matching group exists. */
+    member->last = ovc_file_watch_snapshot_new();
+    *out_error = ovc_file_watch_snapshot_scan(layer, member->path,
+                                              member->written_path,
+                                              member->jail,
+                                              member->recursive, NULL,
+                                              &member->last->snapshot, NULL);
+    if (*out_error != NULL) {
+        goto failed;
+    }
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+    if (member->canceled) {
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
+                                    "file watch was cancelled");
+        goto failed;
+    }
+    result = ovc_file_watch_hub_start(layer);
+    if (result != 0 || member->canceled) {
+        ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+        *out_error = result != 0
+            ? ovc_file_native_error(result, "start file watch hub", member->path)
+            : ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
+                              "file watch was cancelled");
+        goto failed;
+    }
+    for (group = hub->groups; group != NULL; group = group->next) {
+        if (ovc_file_watch_group_serves(group, member)) {
+            break;
+        }
+    }
+    if (group == NULL) {
+        group = (ovc_file_watch_group *)ovc_file_callocate(1, sizeof(*group));
+        group->path = ovc_file_string_duplicate(member->path);
+        group->written_path =
+            ovc_file_string_duplicate(member->written_path);
+        group->jail = ovc_file_string_duplicate(member->jail);
+        group->recursive = member->recursive;
+        group->source = ovc_file_watch_source_initial(hub);
+        if (group->source == OVC_FILE_WATCH_SOURCE_POLLING) {
+            ovc_file_watch_test_record_source(hub, group, 0);
+        }
+        group->next = hub->groups;
+        hub->groups = group;
+    }
+    member->group = group;
+    member->next = group->members;
+    /* Joining an in-flight scan must not diff against an older snapshot
+     * than this member's baseline. It participates in the next scan. */
+    member->scan_serial = group->scan_serial;
+    group->members = member;
+#if defined(_WIN32)
+    /* The group's next scan is live (see live_started_ns). */
+    group->joined_ns = ovc_monotonic_ns();
+#endif
+    ovc_file_watch_member_retain(member);
+    ovc_file_watch_group_cadence(hub, group);
+    /* An unarmed group scans at once: that scan arms the native source and
+     * covers whatever changed between this member's baseline and arming. A
+     * native group scans at once too: a change between the baseline and
+     * this join may have been scanned before the member was linked, and
+     * nothing else would scan again before the backstop. Moving a deadline
+     * earlier never postpones a scan, so the cadence rule holds. */
+    if (group->source == OVC_FILE_WATCH_SOURCE_UNARMED) {
+        group->next_due_ns = 0;
+    }
+#if defined(__linux__) || defined(_WIN32)
+    else if (group->source == OVC_FILE_WATCH_SOURCE_NATIVE) {
+        ovc_file_watch_group_wake(group);
+    }
+#endif
+    ovc_file_watch_hub_wake(hub);
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    return member;
+
+failed:
+    ovc_file_watch_member_release(member);
+    return NULL;
 }
 
 #if defined(OVC_FILE_BACKEND_TEST_MAIN)
@@ -6944,23 +12973,80 @@ static unsigned int g_ovc_file_watch_test_drop_count;
 
 static void ovc_file_watch_drop(void *state)
 {
+    ovc_file_watch_member *member = (ovc_file_watch_member *)state;
 #if defined(OVC_FILE_BACKEND_TEST_MAIN)
     ++g_ovc_file_watch_test_drop_count;
 #endif
-    ovc_file_watcher_destroy((ovc_file_watcher *)state);
+    ovc_file_watch_cancel_callback(member);
+    ovc_file_watch_member_release(member);
 }
 
-static OvStoragePlugin_StreamStep ovc_file_watch_fail(
-    ovc_file_watcher *watcher,
-    OvStoragePlugin_Error *error,
+static uint32_t ovc_file_watch_next(
+    void *state,
+    OvStoragePlugin_BackendChangeEvent *out_item,
     OvStoragePlugin_Error *out_error)
 {
-    ovc_file_watch_sync_success(ovc_mutex_lock(&watcher->mutex));
-    watcher->exhausted = true;
-    ovc_file_watch_sync_success(ovc_mutex_unlock(&watcher->mutex));
+    ovc_file_watch_member *member = (ovc_file_watch_member *)state;
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    OvStoragePlugin_Error *error = NULL;
+    ovc_file_watch_sync_success(ovc_mutex_lock(&hub->mutex));
+#if defined(OVC_FILE_BACKEND_TEST_MAIN)
+    if (member->test_wait_entered != NULL) {
+        ovc_completion_latch *entered = member->test_wait_entered;
+        member->test_wait_entered = NULL;
+        ovc_file_watch_sync_success(ovc_completion_latch_complete(entered));
+    }
+#endif
+    for (;;) {
+        if (member->exhausted || member->canceled) {
+            member->exhausted = true;
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            return OvStoragePlugin_StreamStep_Ended;
+        }
+        if (member->lapsed_pending) {
+            if (out_item == NULL) {
+                error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                                        "file watch next needs item storage");
+                break;
+            }
+            memset(out_item, 0, sizeof(*out_item));
+            out_item->tag = OvStoragePlugin_BackendChangeEventTag_Lapsed;
+            out_item->lapsed.since_unix_ms.present = true;
+            out_item->lapsed.since_unix_ms.value = member->lapsed_since_unix_ms;
+            member->lapsed_pending = false;
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            return OvStoragePlugin_StreamStep_Yielded;
+        }
+        if (member->pending.next < member->pending.len) {
+            ovc_file_watch_change change;
+            if (out_item == NULL) {
+                error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                                        "file watch next needs item storage");
+                break;
+            }
+            change = member->pending.items[member->pending.next];
+            member->pending.items[member->pending.next++].address = NULL;
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            ovc_file_watch_fill_change(&change, out_item);
+            free(change.address);
+            return OvStoragePlugin_StreamStep_Yielded;
+        }
+        if (member->error != NULL) {
+            error = member->error;
+            member->error = NULL;
+            break;
+        }
+        if (member->state == OVC_FILE_WATCH_TERMINATED) {
+            member->exhausted = true;
+            ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+            return OvStoragePlugin_StreamStep_Ended;
+        }
+        ovc_file_watch_sync_success(ovc_cond_wait(&member->changed, &hub->mutex));
+    }
+    member->exhausted = true;
+    ovc_file_watch_sync_success(ovc_mutex_unlock(&hub->mutex));
+    ovc_file_watch_cancel_callback(member);
     if (out_error != NULL) {
-        /* The payload moves into the caller's storage; only the heap shell
-         * this file minted with the ABI allocator is released. */
         *out_error = *error;
         ovc_abi_free(error);
     } else {
@@ -6969,232 +13055,6 @@ static OvStoragePlugin_StreamStep ovc_file_watch_fail(
     return OvStoragePlugin_StreamStep_Failed;
 }
 
-static OvStoragePlugin_StreamStep ovc_file_watch_next(
-    void *state,
-    OvStoragePlugin_BackendChangeEvent *out_item,
-    OvStoragePlugin_Error *out_error)
-{
-    ovc_file_watcher *watcher;
-
-    watcher = (ovc_file_watcher *)state;
-    for (;;) {
-        int wait_error;
-        bool emit_lapsed;
-        const ovc_file_watch_change *change;
-        ovc_file_watch_snapshot next_snapshot;
-        ovc_file_watch_changes next_changes;
-        OvStoragePlugin_Error *error;
-
-        ovc_file_watch_sync_success(ovc_mutex_lock(&watcher->mutex));
-        if (watcher->exhausted || watcher->canceled) {
-            watcher->exhausted = true;
-            ovc_file_watch_sync_success(
-                ovc_mutex_unlock(&watcher->mutex));
-            return OvStoragePlugin_StreamStep_Ended;
-        }
-        emit_lapsed = watcher->emit_lapsed;
-        if (emit_lapsed) {
-            watcher->emit_lapsed = false;
-            ovc_file_watch_sync_success(
-                ovc_mutex_unlock(&watcher->mutex));
-            if (out_item == NULL) {
-                return ovc_file_watch_fail(
-                    watcher,
-                    ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                                   "file watch next needs item storage"),
-                    out_error);
-            }
-            ovc_file_watch_fill_lapsed(out_item);
-            return OvStoragePlugin_StreamStep_Yielded;
-        }
-        change = watcher->pending.next < watcher->pending.len
-                     ? &watcher->pending.items[watcher->pending.next]
-                     : NULL;
-        if (change != NULL) {
-            ++watcher->pending.next;
-            ovc_file_watch_sync_success(
-                ovc_mutex_unlock(&watcher->mutex));
-            if (out_item == NULL) {
-                return ovc_file_watch_fail(
-                    watcher,
-                    ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
-                                   "file watch next needs item storage"),
-                    out_error);
-            }
-            ovc_file_watch_fill_change(change, out_item);
-            return OvStoragePlugin_StreamStep_Yielded;
-        }
-
-        wait_error = ovc_file_watch_timed_wait_locked(watcher);
-        if (watcher->canceled) {
-            watcher->exhausted = true;
-            ovc_file_watch_sync_success(
-                ovc_mutex_unlock(&watcher->mutex));
-            return OvStoragePlugin_StreamStep_Ended;
-        }
-        ovc_file_watch_sync_success(ovc_mutex_unlock(&watcher->mutex));
-        if (wait_error != 0) {
-            return ovc_file_watch_fail(
-                watcher,
-                ovc_file_native_error(wait_error,
-                                      "wait for file watch poll",
-                                      watcher->path),
-                out_error);
-        }
-
-        memset(&next_snapshot, 0, sizeof(next_snapshot));
-        memset(&next_changes, 0, sizeof(next_changes));
-        error = ovc_file_watch_snapshot_scan(watcher, &next_snapshot);
-        if (error == NULL) {
-            error = ovc_file_watch_diff(&watcher->snapshot,
-                                        &next_snapshot,
-                                        &next_changes);
-        }
-
-        ovc_file_watch_sync_success(ovc_mutex_lock(&watcher->mutex));
-        if (watcher->canceled) {
-            watcher->exhausted = true;
-            ovc_file_watch_sync_success(
-                ovc_mutex_unlock(&watcher->mutex));
-            ovc_file_watch_snapshot_clear(&next_snapshot);
-            ovc_file_watch_changes_clear(&next_changes);
-            ovc_file_error_destroy(error);
-            return OvStoragePlugin_StreamStep_Ended;
-        }
-        if (error != NULL) {
-            ovc_file_watch_sync_success(
-                ovc_mutex_unlock(&watcher->mutex));
-            ovc_file_watch_snapshot_clear(&next_snapshot);
-            ovc_file_watch_changes_clear(&next_changes);
-            return ovc_file_watch_fail(watcher, error, out_error);
-        }
-        ovc_file_watch_snapshot_clear(&watcher->snapshot);
-        watcher->snapshot = next_snapshot;
-        ovc_file_watch_changes_clear(&watcher->pending);
-        watcher->pending = next_changes;
-        ovc_file_watch_sync_success(ovc_mutex_unlock(&watcher->mutex));
-    }
-}
-
-static ovc_file_watcher *ovc_file_watcher_create(
-    ovc_file_layer *layer,
-    const char *address,
-    const OvStoragePlugin_WatchDirectoryOptions *options,
-    const OvStoragePlugin_CancelTokenFFI *cancel,
-    OvStoragePlugin_Error **out_error)
-{
-    ovc_file_watcher *watcher;
-    ovc_file_stat root_info;
-    int result;
-
-    *out_error = NULL;
-    watcher = (ovc_file_watcher *)calloc(1, sizeof(*watcher));
-    if (watcher == NULL) {
-        *out_error = ovc_file_error(
-            OvStoragePlugin_ErrorCode_ResourceExhausted,
-            "could not allocate file watcher");
-        return NULL;
-    }
-    result = ovc_mutex_init(&watcher->mutex);
-    if (result != 0) {
-        free(watcher);
-        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
-                                    "could not initialize file watcher mutex");
-        return NULL;
-    }
-    result = ovc_cond_init(&watcher->changed);
-    if (result != 0) {
-        (void)ovc_mutex_destroy(&watcher->mutex);
-        free(watcher);
-        *out_error = ovc_file_error(
-            OvStoragePlugin_ErrorCode_Internal,
-            "could not initialize file watcher condition");
-        return NULL;
-    }
-    watcher->layer = ovc_file_layer_retain(layer);
-    watcher->address = ovc_file_string_duplicate(address);
-    watcher->recursive = options->recursive;
-    /* options->include_metadata_changes is accepted and has no effect: this
-     * backend stores no user metadata, so no MetadataChanged event exists. */
-    watcher->poll_interval_ms =
-        options->poll_interval_ms < OVC_FILE_MIN_WATCH_POLL_MS
-            ? OVC_FILE_MIN_WATCH_POLL_MS
-            : options->poll_interval_ms;
-    watcher->emit_lapsed = options->since.present;
-    if (watcher->layer == NULL) {
-        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
-                                    "could not retain file Layer for watch");
-        ovc_file_watcher_destroy(watcher);
-        return NULL;
-    }
-
-    if (cancel != NULL && cancel->state != NULL) {
-        if (cancel->is_canceled == NULL ||
-            cancel->register_callback == NULL ||
-            cancel->unregister_callback == NULL || cancel->clone == NULL ||
-            cancel->drop == NULL) {
-            *out_error = ovc_file_error(
-                OvStoragePlugin_ErrorCode_Internal,
-                "file watch received an incomplete cancel token");
-            ovc_file_watcher_destroy(watcher);
-            return NULL;
-        }
-        watcher->cancel = *cancel;
-        watcher->cancel.state = cancel->clone(cancel->state);
-        if (watcher->cancel.state == NULL) {
-            *out_error = ovc_file_error(
-                OvStoragePlugin_ErrorCode_Internal,
-                "could not retain file watch cancel token");
-            ovc_file_watcher_destroy(watcher);
-            return NULL;
-        }
-        watcher->has_cancel = true;
-        watcher->cancel_subscription =
-            watcher->cancel.register_callback(
-                watcher->cancel.state,
-                ovc_file_watch_cancel_callback,
-                watcher);
-    }
-
-    watcher->path = ovc_file_resolve_path(watcher->layer,
-                                          watcher->address,
-                                          NULL,
-                                          out_error);
-    if (watcher->path == NULL) {
-        ovc_file_watcher_destroy(watcher);
-        return NULL;
-    }
-    if (ovc_file_native_stat_path(watcher->path, &root_info) != 0) {
-        int native_error;
-
-        native_error = errno;
-        *out_error = ovc_file_native_error(native_error,
-                                            "stat watched directory",
-                                            watcher->path);
-        ovc_file_watcher_destroy(watcher);
-        return NULL;
-    }
-    if (!root_info.is_directory) {
-        *out_error = ovc_file_error(
-            OvStoragePlugin_ErrorCode_InvalidArgument,
-            "file watch prefix is not a directory");
-        ovc_file_watcher_destroy(watcher);
-        return NULL;
-    }
-    if (ovc_file_watcher_is_canceled(watcher)) {
-        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
-                                    "file watch was cancelled");
-        ovc_file_watcher_destroy(watcher);
-        return NULL;
-    }
-    *out_error = ovc_file_watch_snapshot_scan(watcher,
-                                               &watcher->snapshot);
-    if (*out_error != NULL) {
-        ovc_file_watcher_destroy(watcher);
-        return NULL;
-    }
-    return watcher;
-}
 
 static int ovc_file_layer_reserve_connections(ovc_file_layer *layer)
 {
@@ -7224,6 +13084,60 @@ static int ovc_file_layer_reserve_connections(ovc_file_layer *layer)
     return 0;
 }
 
+/* Complete the connection `pending` describes, whose root fields are set,
+ * from the request, and record it on the Layer.  Takes ownership of the
+ * strings `pending` holds and leaves it empty. */
+static OvStoragePlugin_Error *ovc_file_add_connection_record(
+    ovc_file_task *task,
+    ovc_file_connection *pending,
+    OvStoragePlugin_Connection **out)
+{
+    ovc_file_connection connection;
+    OvStoragePlugin_Connection *result;
+    char identifier[128];
+    int identifier_length;
+
+    connection = *pending;
+    memset(pending, 0, sizeof(*pending));
+    connection.display_name = ovc_file_string_duplicate(
+        task->payload.add_connection.display_name == NULL
+            ? OVC_FILE_DEFAULT_CONNECTION_NAME
+            : task->payload.add_connection.display_name);
+    connection.persisted = task->payload.add_connection.persisted;
+    connection.case_insensitive = task->payload.add_connection.case_insensitive;
+    connection.confine_to_root = task->payload.add_connection.confine_to_root;
+    connection.held_name_wait_ms =
+        task->payload.add_connection.held_name_wait_ms;
+    connection.last_probed_unix_ms = ovc_file_now_unix_ms();
+
+    ovc_file_layer_lock(task->layer);
+    identifier_length = snprintf(identifier,
+                                 sizeof(identifier),
+                                 "file-%lu-%llu",
+                                 ovc_file_process_id(),
+                                 (unsigned long long)
+                                     ovc_file_next_connection_id());
+    if (identifier_length < 0 ||
+        (size_t)identifier_length >= sizeof(identifier) ||
+        ovc_file_layer_reserve_connections(task->layer) != 0) {
+        (void)ovc_file_layer_unlock(task->layer);
+        ovc_file_connection_destroy(&connection);
+        return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
+                              "could not record file connection");
+    }
+    connection.id = ovc_file_string_duplicate(identifier);
+    task->layer->connections[task->layer->connection_count++] = connection;
+    result = (OvStoragePlugin_Connection *)
+        ovc_file_abi_callocate(1, sizeof(*result));
+    ovc_file_connection_to_ffi(
+        &task->layer->connections[task->layer->connection_count - 1],
+        task->layer->name,
+        result);
+    (void)ovc_file_layer_unlock(task->layer);
+    *out = result;
+    return NULL;
+}
+
 static OvStoragePlugin_Error *ovc_file_add_connection_result(
     ovc_file_task *task,
     OvStoragePlugin_Connection **out)
@@ -7233,10 +13147,7 @@ static OvStoragePlugin_Error *ovc_file_add_connection_result(
     char *canonical_root;
     ovc_file_stat root_info;
     ovc_file_connection connection;
-    OvStoragePlugin_Connection *result;
     OvStoragePlugin_Error *error;
-    char identifier[128];
-    int identifier_length;
 
     if (strcmp(task->payload.add_connection.target,
                task->layer->name) != 0) {
@@ -7253,6 +13164,18 @@ static OvStoragePlugin_Error *ovc_file_add_connection_result(
                               "file connection needs root config");
     }
     error = NULL;
+    memset(&connection, 0, sizeof(connection));
+    if (task->layer->synthetic_scheme_root &&
+        ovc_file_is_scheme_root(task->payload.add_connection.root)) {
+        /* Every spelling of the synthetic root is one root, published as
+         * `file:///`.  It names no native directory, so there is nothing to
+         * stat or canonicalize. */
+        connection.root_url = ovc_file_string_duplicate(OVC_FILE_SCHEME_ROOT);
+        connection.root_path = ovc_file_string_duplicate("");
+        connection.canonical_root = ovc_file_string_duplicate("");
+        connection.scheme_root = true;
+        return ovc_file_add_connection_record(task, &connection, out);
+    }
     root_url = ovc_file_root_url_from_config(
         task->payload.add_connection.root, &root_path, &error);
     if (root_url == NULL) {
@@ -7288,43 +13211,10 @@ static OvStoragePlugin_Error *ovc_file_add_connection_result(
         return error;
     }
 
-    memset(&connection, 0, sizeof(connection));
     connection.root_url = root_url;
     connection.root_path = root_path;
     connection.canonical_root = canonical_root;
-    connection.display_name = ovc_file_string_duplicate(
-        task->payload.add_connection.display_name == NULL
-            ? OVC_FILE_DEFAULT_CONNECTION_NAME
-            : task->payload.add_connection.display_name);
-    connection.persisted = task->payload.add_connection.persisted;
-    connection.last_probed_unix_ms = ovc_file_now_unix_ms();
-
-    (void)ovc_mutex_lock(&task->layer->mutex);
-    identifier_length = snprintf(identifier,
-                                 sizeof(identifier),
-                                 "file-%lu-%llu",
-                                 ovc_file_process_id(),
-                                 (unsigned long long)
-                                     ovc_file_next_connection_id());
-    if (identifier_length < 0 ||
-        (size_t)identifier_length >= sizeof(identifier) ||
-        ovc_file_layer_reserve_connections(task->layer) != 0) {
-        (void)ovc_mutex_unlock(&task->layer->mutex);
-        ovc_file_connection_destroy(&connection);
-        return ovc_file_error(OvStoragePlugin_ErrorCode_ResourceExhausted,
-                              "could not record file connection");
-    }
-    connection.id = ovc_file_string_duplicate(identifier);
-    task->layer->connections[task->layer->connection_count++] = connection;
-    result = (OvStoragePlugin_Connection *)
-        ovc_file_abi_callocate(1, sizeof(*result));
-    ovc_file_connection_to_ffi(
-        &task->layer->connections[task->layer->connection_count - 1],
-        task->layer->name,
-        result);
-    (void)ovc_mutex_unlock(&task->layer->mutex);
-    *out = result;
-    return NULL;
+    return ovc_file_add_connection_record(task, &connection, out);
 }
 
 static OvStoragePlugin_Error *ovc_file_remove_connection_result(
@@ -7341,7 +13231,7 @@ static OvStoragePlugin_Error *ovc_file_remove_connection_result(
     }
     memset(&removed, 0, sizeof(removed));
     found = false;
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    ovc_file_layer_lock(task->layer);
     for (index = 0; index < task->layer->connection_count; ++index) {
         if (strcmp(task->layer->connections[index].id,
                    task->payload.connection_key.id) == 0) {
@@ -7360,7 +13250,7 @@ static OvStoragePlugin_Error *ovc_file_remove_connection_result(
             break;
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    (void)ovc_file_layer_unlock(task->layer);
     if (!found) {
         return ovc_file_error(OvStoragePlugin_ErrorCode_NotFound,
                               "file connection was not found");
@@ -7382,7 +13272,7 @@ static OvStoragePlugin_Error *ovc_file_update_credentials_result(
                               "target file layer was not found");
     }
     result = NULL;
-    (void)ovc_mutex_lock(&task->layer->mutex);
+    ovc_file_layer_lock(task->layer);
     for (index = 0; index < task->layer->connection_count; ++index) {
         if (strcmp(task->layer->connections[index].id,
                    task->payload.connection_key.id) == 0) {
@@ -7396,7 +13286,7 @@ static OvStoragePlugin_Error *ovc_file_update_credentials_result(
             break;
         }
     }
-    (void)ovc_mutex_unlock(&task->layer->mutex);
+    (void)ovc_file_layer_unlock(task->layer);
     if (result == NULL) {
         return ovc_file_error(OvStoragePlugin_ErrorCode_NotFound,
                               "file connection was not found");
@@ -7408,36 +13298,49 @@ static OvStoragePlugin_Error *ovc_file_update_credentials_result(
 /* ------------------------------------------------------------------------- */
 /* Runtime tasks. */
 
-/* Introspection result builders.  Each runs on an io-task worker (never the
- * caller thread) and mints an ABI-owned success payload the receiver reclaims:
- * root_info_for yields a heap RootInfo; the two list slots yield the paired
- * snapshot+updates result envelope with a NULL update channel (this backend
- * publishes no change stream). */
+/* Root queries can probe inline; list snapshots run on I/O workers. */
 static OvStoragePlugin_Error *ovc_file_root_info_for_result(
-    ovc_file_task *task,
+    ovc_file_layer *layer,
+    const char *address,
+    bool *needs_io,
     OvStoragePlugin_RootInfo **out)
 {
     ovc_file_connection connection;
     char *path;
     OvStoragePlugin_Error *error;
     OvStoragePlugin_RootInfo *info;
+    bool serves_scheme_root;
 
-    if (task->address == NULL) {
+    if (address == NULL) {
         return ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
                               "root_info_for URL is invalid");
     }
     memset(&connection, 0, sizeof(connection));
     error = NULL;
-    path = ovc_file_resolve_path(task->layer,
-                                 task->address,
-                                 &connection,
-                                 &error);
-    free(path);
-    if (error != NULL) {
-        return error;
+    /* The synthetic root needs no resolution, and answers with the
+     * connection that owns it, if any; any other address must still name a
+     * valid path before the synthetic root claims it. */
+    serves_scheme_root = ovc_file_is_scheme_root(address) &&
+        ovc_file_layer_serves_scheme_root(layer, &connection, needs_io);
+    if (needs_io != NULL && *needs_io) {
+        return NULL;
+    }
+    if (!serves_scheme_root) {
+        path = ovc_file_resolve_path_impl(layer, address, &connection,
+                                          &error, needs_io, NULL);
+        free(path);
+        if (error != NULL || (needs_io != NULL && *needs_io)) {
+            return error;
+        }
     }
     info = (OvStoragePlugin_RootInfo *)ovc_file_abi_allocate(sizeof(*info));
-    ovc_file_root_info_fill(&connection, task->layer->name, info);
+    if (connection.root_url == NULL) {
+        /* No connection owns the address: the Layer is unscoped. */
+        ovc_file_scheme_root_info_fill(info);
+        *out = info;
+        return NULL;
+    }
+    ovc_file_root_info_fill(&connection, layer->name, info);
     ovc_file_connection_destroy(&connection);
     *out = info;
     return NULL;
@@ -7456,7 +13359,21 @@ static OvStoragePlugin_Error *ovc_file_list_address_roots_result(
         ovc_file_abi_allocate(sizeof(*envelope));
     memset(envelope, 0, sizeof(*envelope));
     envelope->updates = NULL;
-    (void)ovc_mutex_lock(&layer->mutex);
+    ovc_file_layer_lock(layer);
+    if (layer->synthetic_scheme_root &&
+        layer->connection_count == 0) {
+        /* An unscoped Layer publishes the synthetic root, not one route per
+         * drive. */
+        envelope->snapshot.roots.len = 1;
+        envelope->snapshot.roots.ptr =
+            (OvStoragePlugin_RootInfo *)ovc_file_abi_callocate(
+                1, sizeof(*envelope->snapshot.roots.ptr));
+        ovc_file_scheme_root_info_fill(&envelope->snapshot.roots.ptr[0]);
+        (void)ovc_file_layer_unlock(layer);
+        envelope->snapshot.updates = false;
+        *out = envelope;
+        return NULL;
+    }
     envelope->snapshot.roots.len = layer->connection_count;
     envelope->snapshot.roots.ptr =
         (OvStoragePlugin_RootInfo *)ovc_file_abi_callocate(
@@ -7467,7 +13384,7 @@ static OvStoragePlugin_Error *ovc_file_list_address_roots_result(
                                 layer->name,
                                 &envelope->snapshot.roots.ptr[index]);
     }
-    (void)ovc_mutex_unlock(&layer->mutex);
+    (void)ovc_file_layer_unlock(layer);
     envelope->snapshot.updates = false;
     *out = envelope;
     return NULL;
@@ -7486,7 +13403,7 @@ static OvStoragePlugin_Error *ovc_file_list_connections_result(
         ovc_file_abi_allocate(sizeof(*envelope));
     memset(envelope, 0, sizeof(*envelope));
     envelope->updates = NULL;
-    (void)ovc_mutex_lock(&layer->mutex);
+    ovc_file_layer_lock(layer);
     envelope->snapshot.connections.len = layer->connection_count;
     envelope->snapshot.connections.ptr = (OvStoragePlugin_Connection *)
         ovc_file_abi_callocate(layer->connection_count == 0
@@ -7497,10 +13414,24 @@ static OvStoragePlugin_Error *ovc_file_list_connections_result(
         ovc_file_connection_to_ffi(&layer->connections[index], layer->name,
                                    &envelope->snapshot.connections.ptr[index]);
     }
-    (void)ovc_mutex_unlock(&layer->mutex);
+    (void)ovc_file_layer_unlock(layer);
     envelope->snapshot.updates = false;
     *out = envelope;
     return NULL;
+}
+
+/* The operation ended (cancelled) between a held publish and its next
+ * attempt: the staged sibling is never published, so remove it and close
+ * the handle that carries its staging lock. */
+static void ovc_file_task_discard_staged(ovc_file_task *task)
+{
+    if (task->staged_temporary != NULL) {
+        (void)ovc_file_native_unlink(task->staged_temporary);
+        (void)ovc_file_native_close(task->staged_file);
+        free(task->staged_temporary);
+        task->staged_temporary = NULL;
+        task->staged_file = OVC_INVALID_FILE;
+    }
 }
 
 static void ovc_file_task_destroy(ovc_file_task *task)
@@ -7512,6 +13443,7 @@ static void ovc_file_task_destroy(ovc_file_task *task)
         task->cancel.drop != NULL) {
         task->cancel.drop(task->cancel.state);
     }
+    ovc_file_task_discard_staged(task);
     free(task->address);
     switch (task->kind) {
     case OVC_FILE_TASK_READ:
@@ -7525,9 +13457,6 @@ static void ovc_file_task_destroy(ovc_file_task *task)
          * ovc_abi_alloc, so it is released with ovc_abi_free. */
         ovc_abi_free(task->payload.write.bytes);
         free(task->payload.write.match_etag);
-        break;
-    case OVC_FILE_TASK_LIST:
-        free(task->payload.list.page_token);
         break;
     case OVC_FILE_TASK_DELETE:
         free(task->payload.delete_.if_match);
@@ -7548,9 +13477,6 @@ static void ovc_file_task_destroy(ovc_file_task *task)
             &task->payload.update_metadata.remove);
         free(task->payload.update_metadata.message);
         break;
-    case OVC_FILE_TASK_LIST_VERSIONS:
-        free(task->payload.list_versions.page_token);
-        break;
     case OVC_FILE_TASK_ADD_CONNECTION:
         free(task->payload.add_connection.target);
         free(task->payload.add_connection.backend_kind);
@@ -7566,6 +13492,8 @@ static void ovc_file_task_destroy(ovc_file_task *task)
     case OVC_FILE_TASK_CHECK_ACCESS:
     case OVC_FILE_TASK_CREATE_DIRECTORY:
     case OVC_FILE_TASK_DELETE_DIRECTORY:
+    case OVC_FILE_TASK_LIST:
+    case OVC_FILE_TASK_LIST_VERSIONS:
     default:
         break;
     }
@@ -7607,15 +13535,21 @@ static ovc_file_task *ovc_file_task_create(
     return task;
 }
 
-static void ovc_file_task_run(void *argument)
+/* One attempt at `task`. Returns true once the task completed (its callback
+ * ran and it is destroyed), false when a locked step met a transient hold
+ * and asked to run again at task->resume_at_ns
+ * (ovc_file_resume_after_hold). */
+static bool ovc_file_task_attempt(ovc_file_task *task)
 {
-    ovc_file_task *task;
     OvStoragePlugin_Error *error;
     void *result;
 
-    task = (ovc_file_task *)argument;
     error = NULL;
     result = NULL;
+    task->resume_pending = false;
+#if defined(_WIN32)
+    g_ovc_file_win32_error = NULL;
+#endif
     if (ovc_file_cancelled(task)) {
         error = ovc_file_error(OvStoragePlugin_ErrorCode_Cancelled,
                                "file operation was cancelled");
@@ -7625,11 +13559,22 @@ static void ovc_file_task_run(void *argument)
             OvStoragePlugin_ObjectInfo *typed_result;
 
             typed_result = NULL;
-            error = ovc_file_stat_result(task->layer,
-                                         task->address,
-                                         task->payload.stat.full_metadata,
-                                         true,
-                                         &typed_result);
+            if (ovc_file_is_scheme_root(task->address) &&
+                ovc_file_layer_serves_scheme_root(task->layer, NULL, NULL)) {
+                /* The synthetic root answers with the canonical spelling,
+                 * whichever one the caller used, as the Rust host does. */
+                typed_result = (OvStoragePlugin_ObjectInfo *)
+                    ovc_file_abi_callocate(1, sizeof(*typed_result));
+                ovc_file_synthetic_directory_info(typed_result,
+                                                  OVC_FILE_SCHEME_ROOT);
+            } else {
+                error = ovc_file_stat_result(
+                    task->layer,
+                    task->address,
+                    task->payload.stat.fields,
+                    true,
+                    &typed_result);
+            }
             result = typed_result;
             break;
         }
@@ -7650,7 +13595,7 @@ static void ovc_file_task_run(void *argument)
             break;
         }
         case OVC_FILE_TASK_LIST: {
-            OvStoragePlugin_ListPage *typed_result;
+            OvStoragePlugin_ListEntryStream *typed_result;
 
             typed_result = NULL;
             error = ovc_file_list_result(task, &typed_result);
@@ -7696,7 +13641,7 @@ static void ovc_file_task_run(void *argument)
             break;
         }
         case OVC_FILE_TASK_LIST_VERSIONS: {
-            OvStoragePlugin_VersionPage *typed_result;
+            OvStoragePlugin_ListEntryStream *typed_result;
 
             typed_result = NULL;
             error = ovc_file_list_versions_result(task, &typed_result);
@@ -7745,7 +13690,8 @@ static void ovc_file_task_run(void *argument)
             OvStoragePlugin_RootInfo *typed_result;
 
             typed_result = NULL;
-            error = ovc_file_root_info_for_result(task, &typed_result);
+            error = ovc_file_root_info_for_result(task->layer, task->address,
+                                              NULL, &typed_result);
             result = typed_result;
             break;
         }
@@ -7771,6 +13717,37 @@ static void ovc_file_task_run(void *argument)
             break;
         }
     }
+    if (task->resume_pending) {
+        return false;
+    }
+#if defined(_WIN32)
+    /* The same stage and Win32 error the message carries, as a debug line,
+     * so a log shows which call refused even when the caller drops the
+     * error. */
+    if (error != NULL && error == g_ovc_file_win32_error &&
+        error->message_len < SIZE_MAX - sizeof(OVC_FILE_WIN32_LOG_PREFIX)) {
+        char *line;
+
+        line = (char *)malloc(sizeof(OVC_FILE_WIN32_LOG_PREFIX) +
+                              error->message_len);
+        if (line != NULL) {
+            memcpy(line, OVC_FILE_WIN32_LOG_PREFIX,
+                   sizeof(OVC_FILE_WIN32_LOG_PREFIX) - 1);
+            memcpy(line + sizeof(OVC_FILE_WIN32_LOG_PREFIX) - 1,
+                   error->message_ptr, error->message_len);
+            line[sizeof(OVC_FILE_WIN32_LOG_PREFIX) - 1 + error->message_len] =
+                '\0';
+            ovc_host_log_emit(OVSTORAGE_PLUGIN_LOG_LEVEL_DEBUG,
+                              OVC_FILE_WIN32_LOG_TARGET,
+                              line);
+            free(line);
+        }
+    }
+    g_ovc_file_win32_error = NULL;
+#endif
+    /* Before the callback, so a caller that sees the result sees no staged
+     * sibling left behind by an earlier attempt. */
+    ovc_file_task_discard_staged(task);
     if (error == NULL) {
         task->on_complete(OvStoragePlugin_FFI_STATUS_OK,
                           result,
@@ -7783,6 +13760,32 @@ static void ovc_file_task_run(void *argument)
                           task->user_data);
     }
     ovc_file_task_destroy(task);
+    return true;
+}
+
+/* Run `task` on a runtime worker. An attempt that met a transient hold is
+ * queued again for its due time rather than waited for here, so the worker
+ * goes back to the queue. */
+static void ovc_file_task_run(void *argument)
+{
+    ovc_file_task *task;
+
+    task = (ovc_file_task *)argument;
+    while (!ovc_file_task_attempt(task)) {
+        uint64_t now;
+
+        if (ovc_runtime_submit_after(task->resume_at_ns,
+                                     ovc_file_task_run,
+                                     task) == 0) {
+            return;
+        }
+        /* The runtime could not queue the next attempt: wait for it here
+         * rather than abandon the operation. */
+        now = ovc_monotonic_ns();
+        if (task->resume_at_ns > now) {
+            ovc_sleep_ns(task->resume_at_ns - now);
+        }
+    }
 }
 
 static void ovc_file_submit_task(ovc_file_task *task)
@@ -7844,6 +13847,74 @@ static char *ovc_file_find_string_config(
     return result;
 }
 
+static bool ovc_file_case_insensitive_config(
+    const OvStoragePlugin_List_ConnectionConfigEntry *config,
+    bool *wrong_type)
+{
+    size_t index;
+    bool result = OVC_FILE_CASE_INSENSITIVE_DEFAULT;
+
+    *wrong_type = false;
+    for (index = 0; index < config->len; ++index) {
+        if (!ovc_file_slice_equals(&config->ptr[index].key, "case_insensitive")) {
+            continue;
+        }
+        if (config->ptr[index].value.tag != OvStoragePlugin_ConfigValueTag_Bool) {
+            *wrong_type = true;
+        } else {
+            result = config->ptr[index].value.bool_value;
+        }
+    }
+    return result;
+}
+
+/* The `confine_to_root` connection config: a boolean, false when absent. */
+static bool ovc_file_confine_to_root_config(
+    const OvStoragePlugin_List_ConnectionConfigEntry *config,
+    bool *wrong_type)
+{
+    size_t index;
+    bool result = false;
+
+    *wrong_type = false;
+    for (index = 0; index < config->len; ++index) {
+        if (!ovc_file_slice_equals(&config->ptr[index].key, "confine_to_root")) {
+            continue;
+        }
+        if (config->ptr[index].value.tag != OvStoragePlugin_ConfigValueTag_Bool) {
+            *wrong_type = true;
+        } else {
+            result = config->ptr[index].value.bool_value;
+        }
+    }
+    return result;
+}
+
+/* The `held_name_wait_ms` connection config: a non-negative integer, or the
+ * schema default when absent. */
+static int64_t ovc_file_held_name_wait_config(
+    const OvStoragePlugin_List_ConnectionConfigEntry *config,
+    bool *invalid)
+{
+    size_t index;
+    int64_t result = OVC_FILE_HELD_NAME_WAIT_MS_DEFAULT;
+
+    *invalid = false;
+    for (index = 0; index < config->len; ++index) {
+        if (!ovc_file_slice_equals(&config->ptr[index].key,
+                                   "held_name_wait_ms")) {
+            continue;
+        }
+        if (config->ptr[index].value.tag != OvStoragePlugin_ConfigValueTag_Int ||
+            config->ptr[index].value.int_value < 0) {
+            *invalid = true;
+        } else {
+            result = config->ptr[index].value.int_value;
+        }
+    }
+    return result;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Layer identity and the synchronous list_kinds introspection slot. */
 
@@ -7858,6 +13929,46 @@ static void ovc_file_layer_name(void *state, OvStoragePlugin_Str *out)
 
     layer = (ovc_file_layer *)state;
     *out = ovc_file_owned_string(layer->name);
+}
+
+/* The file backend has no runtime configuration. Only its own instance name
+ * answers Unsupported; any other name answers NotFound so a router keeps
+ * searching its later children for the target layer. */
+static void ovc_file_layer_update_layer_config(
+    void *state,
+    const OvStoragePlugin_UpdateLayerConfigRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    ovc_file_layer *layer;
+    bool owned;
+
+    (void)cancel;
+    if (request == NULL || request->struct_size < sizeof(*request)) {
+        ovstorage_plugin_update_layer_config_request_release(request);
+        ovc_file_complete_code(
+            on_complete,
+            user_data,
+            OvStoragePlugin_ErrorCode_InvalidArgument,
+            "update_layer_config request struct_size is too small");
+        return;
+    }
+    layer = (ovc_file_layer *)state;
+    owned = ovc_file_slice_equals(&request->target, layer->name);
+    ovstorage_plugin_update_layer_config_request_release(request);
+    if (owned) {
+        ovc_file_complete_code(
+            on_complete,
+            user_data,
+            OvStoragePlugin_ErrorCode_Unsupported,
+            "file Layer configuration is not mutable at runtime");
+        return;
+    }
+    ovc_file_complete_code(on_complete,
+                           user_data,
+                           OvStoragePlugin_ErrorCode_NotFound,
+                           "target layer not found");
 }
 
 static void ovc_file_layer_descriptor(
@@ -7926,10 +14037,37 @@ static void ovc_file_task_fail(ovc_file_task *task,
     ovc_file_complete_code(on_complete, user_data, code, message);
 }
 
+static bool ovc_file_layer_root_info_for_cached(
+    void *state,
+    const OvStoragePlugin_RootInfoForRequest *request,
+    OvStoragePlugin_RootInfo **out,
+    OvStoragePlugin_Error **out_error)
+{
+    char *address;
+    OvStoragePlugin_RootInfo *result = NULL;
+    OvStoragePlugin_Error *error;
+    bool needs_io = false;
+
+    if (request == NULL || request->struct_size < sizeof(*request)) {
+        *out_error = ovc_file_error(OvStoragePlugin_ErrorCode_InvalidArgument,
+                                    "root_info_for request struct_size is too small");
+        return true;
+    }
+    address = ovc_file_string_from_slice(&request->url);
+    error = ovc_file_root_info_for_result((ovc_file_layer *)state, address,
+                                          &needs_io, &result);
+    free(address);
+    if (needs_io) {
+        return false;
+    }
+    *out = result;
+    *out_error = error;
+    return true;
+}
+
 /* The three runtime-state introspection slots are async and cancellable like
- * the data ops: each validates the request prefix, then queues an io-task so
- * the plugin body never runs on the caller thread.  list_kinds stays
- * synchronous (fixed manifest metadata, no I/O). */
+ * the data ops: each async slot validates the request prefix, then queues an
+ * I/O task. list_kinds is synchronous (fixed manifest metadata, no I/O). */
 static void ovc_file_layer_root_info_for(
     void *state,
     const OvStoragePlugin_RootInfoForRequest *request,
@@ -8089,7 +14227,7 @@ static void ovc_file_layer_stat(
         return;
     }
     task->address = ovc_file_string_from_slice(&moved.address);
-    task->payload.stat.full_metadata = moved.options.full_metadata;
+    task->payload.stat.fields = moved.options.fields;
     ovc_file_str_clear(&moved.address);
     if (task->address == NULL) {
         ovc_file_task_fail(task,
@@ -8264,7 +14402,7 @@ static void ovc_file_layer_write(
     ovc_file_submit_task(task);
 }
 
-static void ovc_file_layer_list(
+static void ovc_file_layer_list_stream(
     void *state,
     const OvStoragePlugin_ListRequest *request,
     const OvStoragePlugin_CancelTokenFFI *cancel,
@@ -8308,18 +14446,7 @@ static void ovc_file_layer_list(
         invalid = true;
     }
     task->payload.list.recursive = moved.options.recursive;
-    task->payload.list.full_metadata = moved.options.full_metadata;
-    task->payload.list.has_max_results = moved.options.max_results.present;
-    if (task->payload.list.has_max_results) {
-        task->payload.list.max_results = moved.options.max_results.value;
-    }
-    if (moved.options.page_token.present) {
-        task->payload.list.page_token = ovc_file_string_from_slice(
-            &moved.options.page_token.value);
-        if (task->payload.list.page_token == NULL) {
-            invalid = true;
-        }
-    }
+    task->payload.list.fields = moved.options.fields;
     ovstorage_plugin_list_request_release(&moved);
     if (invalid) {
         ovc_file_task_fail(task,
@@ -8825,19 +14952,6 @@ static void ovc_file_layer_list_versions(
     if (task->address == NULL) {
         valid = false;
     }
-    task->payload.list_versions.has_max_results =
-        moved.options.max_results.present;
-    if (task->payload.list_versions.has_max_results) {
-        task->payload.list_versions.max_results =
-            moved.options.max_results.value;
-    }
-    if (moved.options.page_token.present) {
-        task->payload.list_versions.page_token =
-            ovc_file_string_from_slice(&moved.options.page_token.value);
-        if (task->payload.list_versions.page_token == NULL) {
-            valid = false;
-        }
-    }
     ovstorage_plugin_list_versions_request_release(&moved);
     if (!valid) {
         ovc_file_task_fail(task,
@@ -8848,17 +14962,18 @@ static void ovc_file_layer_list_versions(
     ovc_file_submit_task(task);
 }
 
-static void ovc_file_layer_watch_directory(
+static void ovc_file_layer_watch_open(
     void *state,
     const OvStoragePlugin_WatchDirectoryRequest *request,
     const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
     OvStoragePlugin_OnComplete on_complete,
     void *user_data)
 {
     OvStoragePlugin_WatchDirectoryRequest moved;
     OvStoragePlugin_WatchDirectoryOptions options;
     char *address;
-    ovc_file_watcher *watcher;
+    ovc_file_watch_member *watcher;
     OvStoragePlugin_BackendChangeStream *stream;
     OvStoragePlugin_Error *error;
 
@@ -8879,29 +14994,33 @@ static void ovc_file_layer_watch_directory(
     moved = *request;
     options = moved.options;
     address = ovc_file_string_from_slice(&moved.prefix);
-    if (moved.options.since.present &&
-        moved.options.since.value.bytes.ptr == NULL) {
-        free(address);
-        address = NULL;
-    }
     ovstorage_plugin_watch_directory_request_release(&moved);
     if (address == NULL) {
         ovc_file_complete_code(on_complete,
                                user_data,
                                OvStoragePlugin_ErrorCode_InvalidArgument,
-                               "watch_directory prefix or cursor is invalid");
+                               "watch_directory prefix is invalid");
         return;
     }
 
     error = NULL;
-    watcher = ovc_file_watcher_create((ovc_file_layer *)state,
+    watcher = ovc_file_watch_member_create((ovc_file_layer *)state,
                                       address,
                                       &options,
                                       cancel,
+                                      sink,
                                       &error);
     free(address);
     if (watcher == NULL) {
         ovc_file_complete_error(on_complete, user_data, error);
+        return;
+    }
+    if (sink != NULL) {
+        on_complete(OvStoragePlugin_FFI_STATUS_OK, NULL, NULL, user_data);
+        /* The creator pin spans completion, including cancellation in the
+         * completion callback. A sink cannot be touched before it returns. */
+        ovc_file_watch_member_activate(watcher);
+        ovc_file_watch_member_release(watcher);
         return;
     }
     /* The stream shell is returned across the ABI, so the host reclaims it
@@ -8910,7 +15029,8 @@ static void ovc_file_layer_watch_directory(
     stream = (OvStoragePlugin_BackendChangeStream *)ovc_abi_alloc(
         sizeof(*stream));
     if (stream == NULL) {
-        ovc_file_watcher_destroy(watcher);
+        ovc_file_watch_cancel_callback(watcher);
+        ovc_file_watch_member_release(watcher);
         ovc_file_complete_code(on_complete,
                                user_data,
                                OvStoragePlugin_ErrorCode_ResourceExhausted,
@@ -8921,10 +15041,40 @@ static void ovc_file_layer_watch_directory(
     stream->state = watcher;
     stream->next_fn = ovc_file_watch_next;
     stream->drop_fn = ovc_file_watch_drop;
+    ovc_file_watch_member_activate(watcher);
     on_complete(OvStoragePlugin_FFI_STATUS_OK,
                 stream,
                 NULL,
                 user_data);
+}
+
+static void ovc_file_layer_watch_directory(
+    void *state,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    ovc_file_layer_watch_open(state, request, cancel, NULL, on_complete, user_data);
+}
+
+static void ovc_file_layer_watch_directory_push(
+    const OvStoragePlugin_LayerHandle *owner,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    if (sink == NULL || sink->struct_size < sizeof(*sink) ||
+        sink->on_event == NULL || sink->on_terminal == NULL) {
+        ovstorage_plugin_watch_directory_request_release(request);
+        ovc_file_complete_code(on_complete, user_data,
+                               OvStoragePlugin_ErrorCode_InvalidArgument,
+                               "file watch needs a complete change sink");
+        return;
+    }
+    ovc_file_layer_watch_open(owner->state, request, cancel, sink, on_complete, user_data);
 }
 
 static void ovc_file_layer_create_directory(
@@ -9036,6 +15186,9 @@ static void ovc_file_layer_add_connection(
     ovc_file_task *task;
     bool invalid;
     bool wrong_type;
+    bool case_wrong_type;
+    bool confine_wrong_type;
+    bool held_name_wait_invalid;
     char *prefix;
     bool prefix_wrong_type;
     bool unsupported_prefix;
@@ -9076,6 +15229,13 @@ static void ovc_file_layer_add_connection(
     if (wrong_type) {
         invalid = true;
     }
+    task->payload.add_connection.case_insensitive = ovc_file_case_insensitive_config(
+        &moved.connection.config, &case_wrong_type);
+    task->payload.add_connection.confine_to_root = ovc_file_confine_to_root_config(
+        &moved.connection.config, &confine_wrong_type);
+    task->payload.add_connection.held_name_wait_ms =
+        ovc_file_held_name_wait_config(&moved.connection.config,
+                                       &held_name_wait_invalid);
     /* The Rust backend narrows the route and containment scope with the
      * `prefix` config. This backend does not implement that narrowing yet;
      * ignoring the key would silently widen access to the whole root, so a
@@ -9102,6 +15262,25 @@ static void ovc_file_layer_add_connection(
                            OvStoragePlugin_ErrorCode_InvalidArgument,
                            "the file connection `prefix` config is not "
                            "supported by the pure-C backend");
+        return;
+    }
+    if (case_wrong_type) {
+        ovc_file_task_fail(task,
+                           OvStoragePlugin_ErrorCode_InvalidArgument,
+                           "file connection `case_insensitive` must be a boolean");
+        return;
+    }
+    if (confine_wrong_type) {
+        ovc_file_task_fail(task,
+                           OvStoragePlugin_ErrorCode_InvalidArgument,
+                           "file connection `confine_to_root` must be a boolean");
+        return;
+    }
+    if (held_name_wait_invalid) {
+        ovc_file_task_fail(task,
+                           OvStoragePlugin_ErrorCode_InvalidArgument,
+                           "file connection `held_name_wait_ms` must be a "
+                           "non-negative integer");
         return;
     }
     if (invalid) {
@@ -9220,6 +15399,20 @@ static void ovc_file_layer_update_credentials(
 /* ------------------------------------------------------------------------- */
 /* Built-in factory and Registry seeding. */
 
+/* Whether a create_backend config entry carries the host's product identity
+ * rather than a file setting.  Every host stamps `ovstorage_product_name`
+ * and `ovstorage_product_version` into every backend layer config when the
+ * application declared an identity, so their presence never means the layer
+ * declared settings of its own.  The file backend emits no product token,
+ * so it validates the type and drops the pair; a non-string value is a
+ * caller error, matching the Rust `ProductIdentity::take` contract. */
+static bool ovc_file_config_entry_is_product_identity(
+    const OvStoragePlugin_ConnectionConfigEntry *entry)
+{
+    return ovc_file_slice_equals(&entry->key, "ovstorage_product_name") ||
+           ovc_file_slice_equals(&entry->key, "ovstorage_product_version");
+}
+
 static OvStoragePlugin_FfiStatus ovc_file_create_backend(
     void *plugin_state,
     const OvStoragePlugin_CreateBackendRequest *request,
@@ -9230,6 +15423,9 @@ static OvStoragePlugin_FfiStatus ovc_file_create_backend(
     char *kind;
     char *instance_id;
     ovc_file_layer *layer;
+    size_t index;
+    bool layer_config_present;
+    const OvStoragePlugin_ConnectionConfigEntry *wrong_typed_identity;
 
     (void)plugin_state;
     if (err != NULL) {
@@ -9249,22 +15445,54 @@ static OvStoragePlugin_FfiStatus ovc_file_create_backend(
     moved = *request;
     kind = ovc_file_string_from_slice(&moved.kind);
     instance_id = ovc_file_string_from_slice(&moved.instance_id);
+    layer_config_present = false;
+    wrong_typed_identity = NULL;
+    for (index = 0; index < moved.config.len; ++index) {
+        const OvStoragePlugin_ConnectionConfigEntry *entry;
+
+        entry = &moved.config.ptr[index];
+        if (!ovc_file_config_entry_is_product_identity(entry)) {
+            layer_config_present = true;
+        } else if (entry->value.tag != OvStoragePlugin_ConfigValueTag_String &&
+                   wrong_typed_identity == NULL) {
+            wrong_typed_identity = entry;
+        }
+    }
+    if (wrong_typed_identity != NULL) {
+        *err = ovc_file_error(
+            OvStoragePlugin_ErrorCode_InvalidArgument,
+            "product identity '%.*s' must be a string",
+            (int)(wrong_typed_identity->key.len > 64
+                      ? 64
+                      : wrong_typed_identity->key.len),
+            wrong_typed_identity->key.ptr);
+        free(kind);
+        free(instance_id);
+        ovc_file_create_request_clear(&moved);
+        return OvStoragePlugin_FFI_STATUS_ERR;
+    }
     if (kind == NULL || instance_id == NULL || instance_id[0] == '\0' ||
-        strcmp(kind, OVC_FILE_KIND) != 0 || moved.config.len != 0) {
+        strcmp(kind, OVC_FILE_KIND) != 0 || layer_config_present) {
         free(kind);
         free(instance_id);
         ovc_file_create_request_clear(&moved);
         *err = ovc_file_error(
             OvStoragePlugin_ErrorCode_InvalidArgument,
-            "file create_backend needs kind=file, a name, and no Layer config");
+            "file create_backend needs kind=file, a name, and no Layer config "
+            "beyond the reserved product identity keys");
         return OvStoragePlugin_FFI_STATUS_ERR;
     }
     free(kind);
     ovc_file_create_request_clear(&moved);
 
     layer = (ovc_file_layer *)ovc_file_callocate(1, sizeof(*layer));
+#if defined(__linux__)
+    layer->watch_hub.native_fd = -1;
+    layer->watch_hub.wake_fd = -1;
+#endif
     layer->references.value = 1L;
     layer->name = instance_id;
+    layer->synthetic_scheme_root = OVC_FILE_SYNTHETIC_SCHEME_ROOT;
     if (ovc_mutex_init(&layer->mutex) != 0) {
         free(layer->name);
         free(layer);
@@ -9273,6 +15501,25 @@ static OvStoragePlugin_FfiStatus ovc_file_create_backend(
         return OvStoragePlugin_FFI_STATUS_ERR;
     }
 
+    if (ovc_mutex_init(&layer->watch_hub.mutex) != 0) {
+        (void)ovc_mutex_destroy(&layer->mutex);
+        free(layer->name);
+        free(layer);
+        *err = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                              "could not initialize file watch hub mutex");
+        return OvStoragePlugin_FFI_STATUS_ERR;
+    }
+    if (ovc_cond_init(&layer->watch_hub.changed) != 0) {
+        (void)ovc_mutex_destroy(&layer->watch_hub.mutex);
+        (void)ovc_mutex_destroy(&layer->mutex);
+        free(layer->name);
+        free(layer);
+        *err = ovc_file_error(OvStoragePlugin_ErrorCode_Internal,
+                              "could not initialize file watch hub condition");
+        return OvStoragePlugin_FFI_STATUS_ERR;
+    }
+    ovc_file_watch_test_hub_remember(&layer->watch_hub);
+
     /* The copied default is the source of every unimplemented slot. */
     layer->vtable = OVSTORAGE_UNSUPPORTED_VTABLE;
     layer->vtable.drop = ovc_file_layer_drop;
@@ -9280,6 +15527,7 @@ static OvStoragePlugin_FfiStatus ovc_file_create_backend(
     layer->vtable.descriptor = ovc_file_layer_descriptor;
     layer->vtable.owned_targets = ovc_file_layer_owned_targets;
     layer->vtable.root_info_for = ovc_file_layer_root_info_for;
+    layer->vtable.root_info_for_cached = ovc_file_layer_root_info_for_cached;
     layer->vtable.list_kinds = ovc_file_layer_list_kinds;
     layer->vtable.list_address_roots = ovc_file_layer_list_address_roots;
     layer->vtable.stat = ovc_file_layer_stat;
@@ -9291,11 +15539,12 @@ static OvStoragePlugin_FfiStatus ovc_file_create_backend(
     layer->vtable.update_metadata = ovc_file_layer_update_metadata;
     layer->vtable.check_access = ovc_file_layer_check_access;
     layer->vtable.materialize = ovc_file_layer_materialize;
-    layer->vtable.list = ovc_file_layer_list;
+    layer->vtable.list_stream = ovc_file_layer_list_stream;
     layer->vtable.list_versions = ovc_file_layer_list_versions;
     layer->vtable.get_latest_version =
         ovc_file_layer_get_latest_version;
     layer->vtable.watch_directory = ovc_file_layer_watch_directory;
+    layer->vtable.watch_directory_push = ovc_file_layer_watch_directory_push;
     layer->vtable.create_directory = ovc_file_layer_create_directory;
     layer->vtable.delete_directory = ovc_file_layer_delete_directory;
     layer->vtable.add_connection = ovc_file_layer_add_connection;
@@ -9303,6 +15552,7 @@ static OvStoragePlugin_FfiStatus ovc_file_create_backend(
     layer->vtable.list_connections = ovc_file_layer_list_connections;
     layer->vtable.update_connection_credentials =
         ovc_file_layer_update_credentials;
+    layer->vtable.update_layer_config = ovc_file_layer_update_layer_config;
 
     out->state = layer;
     out->vtable = &layer->vtable;
@@ -9322,10 +15572,14 @@ static char g_ovc_file_root_display_name[] = "Root";
 static char g_ovc_file_root_help[] =
     "file:// root or absolute filesystem path exposed by this connection";
 static char g_ovc_file_root_example[] = "file:///tmp/ovstorage/";
+static char g_ovc_file_case_key[] = "case_insensitive";
+static char g_ovc_file_case_display_name[] = "Case insensitive";
+static char g_ovc_file_case_help[] =
+    "Match root paths with ASCII case folding; defaults to true on Windows";
 static OvStoragePlugin_CredentialField g_ovc_file_empty_credential_schema;
 static OvStoragePlugin_CredentialMethod g_ovc_file_empty_credential_methods;
 
-static OvStoragePlugin_ConfigField g_ovc_file_root_config_field = {
+static OvStoragePlugin_ConfigField g_ovc_file_config_fields[] = {{
     .key = {g_ovc_file_root_key, sizeof(g_ovc_file_root_key) - 1},
     .display_name = {g_ovc_file_root_display_name,
                      sizeof(g_ovc_file_root_display_name) - 1},
@@ -9336,7 +15590,16 @@ static OvStoragePlugin_ConfigField g_ovc_file_root_config_field = {
     .example = {
         true,
         {g_ovc_file_root_example, sizeof(g_ovc_file_root_example) - 1}},
-};
+}, {
+    .key = {g_ovc_file_case_key, sizeof(g_ovc_file_case_key) - 1},
+    .display_name = {g_ovc_file_case_display_name,
+                     sizeof(g_ovc_file_case_display_name) - 1},
+    .kind = {.tag = OvStoragePlugin_ConfigFieldKindTag_Bool},
+    .default_ = {true, {.tag = OvStoragePlugin_ConfigValueTag_Bool,
+                        .bool_value = OVC_FILE_CASE_INSENSITIVE_DEFAULT}},
+    .help = {true,
+             {g_ovc_file_case_help, sizeof(g_ovc_file_case_help) - 1}},
+}};
 
 static const OvStoragePlugin_LayerKindDescriptor
     g_ovc_file_builtin_descriptor = {
@@ -9351,7 +15614,7 @@ static const OvStoragePlugin_LayerKindDescriptor
         .description = {
             true,
             {g_ovc_file_description, sizeof(g_ovc_file_description) - 1}},
-        .config_schema = {&g_ovc_file_root_config_field, 1},
+        .config_schema = {g_ovc_file_config_fields, 2},
         .credential_schema = {&g_ovc_file_empty_credential_schema, 0},
         .credential_methods = {&g_ovc_file_empty_credential_methods, 0},
         .auth_capable = false,
@@ -9366,9 +15629,9 @@ static const OvStoragePlugin_PluginVTableV1 g_ovc_file_builtin_vtable = {
     .create_router = NULL,
 };
 
-OvStorage_Status ovstorage_c_register_builtin_kinds(
-    OvStorage_Registry *registry,
-    OvStorage_Error *out_error)
+ovstorage_status_t ovstorage_c_register_builtin_kinds(
+    ovstorage_registry_t *registry,
+    ovstorage_error_t *out_error)
 {
     return ovc_registry_register_builtin_kind(
         registry,
@@ -9403,19 +15666,19 @@ typedef struct ovc_file_test_completion {
 /* The production definition lives in registry.c.  The focused backend test
  * links no registry implementation, but file_backend.c's public seeding hook
  * still needs a definition at link time. */
-OvStorage_Status ovc_registry_register_builtin_kind(
-    OvStorage_Registry *registry,
+ovstorage_status_t ovc_registry_register_builtin_kind(
+    ovstorage_registry_t *registry,
     const OvStoragePlugin_LayerKindDescriptor *descriptor,
     void *plugin_state,
     const OvStoragePlugin_PluginVTableV1 *plugin_vtable,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     (void)registry;
     (void)descriptor;
     (void)plugin_state;
     (void)plugin_vtable;
     (void)out_error;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static void ovc_file_test_complete(int32_t status,
@@ -9516,6 +15779,26 @@ ovc_file_test_add_request(const char *root_url)
     return request;
 }
 
+/* `ovc_file_test_add_request` with `confine_to_root = true`. */
+static OvStoragePlugin_LayerConnectionRequest
+ovc_file_test_add_confined_request(const char *root_url)
+{
+    OvStoragePlugin_LayerConnectionRequest request;
+    OvStoragePlugin_ConnectionConfigEntry *config;
+
+    request = ovc_file_test_add_request(root_url);
+    config = (OvStoragePlugin_ConnectionConfigEntry *)ovc_file_abi_callocate(
+        2, sizeof(*config));
+    config[0] = request.connection.config.ptr[0];
+    config[1].key = ovc_file_owned_string("confine_to_root");
+    config[1].value.tag = OvStoragePlugin_ConfigValueTag_Bool;
+    config[1].value.bool_value = true;
+    ovc_abi_free(request.connection.config.ptr);
+    request.connection.config.ptr = config;
+    request.connection.config.len = 2;
+    return request;
+}
+
 static void ovc_file_test_write(OvStoragePlugin_LayerHandle *handle,
                                 const char *address,
                                 const uint8_t *bytes,
@@ -9567,6 +15850,7 @@ static void ovc_file_test_stat(OvStoragePlugin_LayerHandle *handle,
     request.struct_size = sizeof(request);
     request.address = ovc_file_owned_string(address);
     request.options.struct_size = sizeof(request.options);
+    request.options.fields = OvStoragePlugin_InfoFields_SIZE_BITS;
     ovc_file_test_completion_init(&completion);
     handle->vtable->stat(handle->state,
                          &request,
@@ -9577,6 +15861,7 @@ static void ovc_file_test_stat(OvStoragePlugin_LayerHandle *handle,
     result = (OvStoragePlugin_ObjectInfo *)completion.result;
     assert(result != NULL);
     assert(result->kind == OvStoragePlugin_ObjectKindV1_File);
+    assert(!result->user_metadata.present);
     assert(result->size.present);
     assert(result->size.value == expected_size);
     assert(result->mtime_unix_ms.present);
@@ -9666,95 +15951,132 @@ static void ovc_file_test_read(OvStoragePlugin_LayerHandle *handle,
     }
 }
 
-static void ovc_file_test_list(OvStoragePlugin_LayerHandle *handle,
-                               const char *root_url)
+/* Open the streamed listing the `list_stream` slot returns. */
+static OvStoragePlugin_ListEntryStream *ovc_file_test_list_open(
+    OvStoragePlugin_LayerHandle *handle,
+    const char *prefix,
+    uint32_t fields,
+    const OvStoragePlugin_CancelTokenFFI *cancel)
 {
     OvStoragePlugin_ListRequest request;
     ovc_file_test_completion completion;
-    OvStoragePlugin_ListPage *page;
-    char *next_token;
+    OvStoragePlugin_ListEntryStream *stream;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.prefix = ovc_file_owned_string(prefix);
+    request.options.struct_size = sizeof(request.options);
+    request.options.fields = fields;
+    ovc_file_test_completion_init(&completion);
+    handle->vtable->list_stream(handle->state,
+                                &request,
+                                cancel,
+                                ovc_file_test_complete,
+                                &completion);
+    ovc_file_test_expect_success("list", &completion);
+    stream = (OvStoragePlugin_ListEntryStream *)completion.result;
+    assert(stream != NULL);
+    assert(stream->state != NULL);
+    assert(stream->next_fn == ovc_file_list_stream_next);
+    assert(stream->drop_fn == ovc_file_list_stream_drop);
+    return stream;
+}
+
+/* Pull every entry until the stream ends, then release the stream the way
+ * the host does (drop_fn, then the ABI shell). A Failed step is a test
+ * failure: the callers here list directories that exist. */
+static void ovc_file_test_drain_list(OvStoragePlugin_ListEntryStream *stream,
+                                     ovc_file_item_vector *out)
+{
+    for (;;) {
+        OvStoragePlugin_ObjectInfo item;
+        OvStoragePlugin_Error error;
+        uint32_t step;
+
+        memset(&item, 0, sizeof(item));
+        memset(&error, 0, sizeof(error));
+        step = stream->next_fn(stream->state, &item, &error);
+        if (step == OvStoragePlugin_StreamStep_Ended) {
+            break;
+        }
+        assert(step == OvStoragePlugin_StreamStep_Yielded);
+        assert(ovc_file_item_vector_push(out, &item) == 0);
+    }
+    /* Ended is terminal: a further pull stays Ended. */
+    {
+        OvStoragePlugin_ObjectInfo item;
+        OvStoragePlugin_Error error;
+
+        memset(&item, 0, sizeof(item));
+        assert(stream->next_fn(stream->state, &item, &error) ==
+               OvStoragePlugin_StreamStep_Ended);
+    }
+    stream->drop_fn(stream->state);
+    ovc_abi_free(stream);
+}
+
+static void ovc_file_test_list(OvStoragePlugin_LayerHandle *handle,
+                               const char *root_url)
+{
+    OvStoragePlugin_ListEntryStream *stream;
+    ovc_file_item_vector listed;
     size_t index;
+    ovstorage_cancel_token_t *token;
+    OvStoragePlugin_CancelTokenFFI cancel;
+    OvStoragePlugin_ObjectInfo item;
+    OvStoragePlugin_Error error;
 
-    memset(&request, 0, sizeof(request));
-    request.struct_size = sizeof(request);
-    request.prefix = ovc_file_owned_string(root_url);
-    request.options.struct_size = sizeof(request.options);
-    request.options.max_results.present = true;
-    request.options.max_results.value = 1;
-    ovc_file_test_completion_init(&completion);
-    handle->vtable->list(handle->state,
-                         &request,
-                         NULL,
-                         ovc_file_test_complete,
-                         &completion);
-    ovc_file_test_expect_success("list", &completion);
-    page = (OvStoragePlugin_ListPage *)completion.result;
-    assert(page != NULL);
-    assert(page->items.len == 1);
-    assert(page->next_page_token.present);
-    next_token = ovc_file_string_from_slice(&page->next_page_token.value);
-    assert(next_token != NULL);
-    for (index = 0; index < page->items.len; ++index) {
-        assert(!page->items.ptr[index].versioned_address.present);
-        ovc_file_object_info_clear(&page->items.ptr[index]);
+    /* Every child arrives once, in byte order, each as its own entry. */
+    memset(&listed, 0, sizeof(listed));
+    stream = ovc_file_test_list_open(handle, root_url,
+                                     OvStoragePlugin_InfoFields_USER_METADATA_BITS,
+                                     NULL);
+    ovc_file_test_drain_list(stream, &listed);
+    assert(listed.len == 2);
+    for (index = 0; index < listed.len; ++index) {
+        assert(listed.items[index].user_metadata.present);
+        assert(listed.items[index].user_metadata.value.len == 0);
+        assert(!listed.items[index].versioned_address.present);
+        if (index > 0) {
+            assert(ovc_file_compare_items(&listed.items[index - 1],
+                                          &listed.items[index]) < 0);
+        }
     }
-    ovc_abi_free(page->items.ptr);
-    ovc_file_str_clear(&page->next_page_token.value);
-    ovc_abi_free(page);
+    ovc_file_item_vector_clear(&listed);
 
-    memset(&request, 0, sizeof(request));
-    request.struct_size = sizeof(request);
-    request.prefix = ovc_file_owned_string(root_url);
-    request.options.struct_size = sizeof(request.options);
-    request.options.max_results.present = true;
-    request.options.max_results.value = 1;
-    request.options.page_token.present = true;
-    request.options.page_token.value = ovc_file_owned_string(next_token);
-    free(next_token);
-    ovc_file_test_completion_init(&completion);
-    handle->vtable->list(handle->state,
-                         &request,
-                         NULL,
-                         ovc_file_test_complete,
-                         &completion);
-    ovc_file_test_expect_success("list", &completion);
-    page = (OvStoragePlugin_ListPage *)completion.result;
-    assert(page != NULL);
-    assert(page->items.len == 1);
-    assert(!page->next_page_token.present);
-    for (index = 0; index < page->items.len; ++index) {
-        assert(!page->items.ptr[index].versioned_address.present);
-        ovc_file_object_info_clear(&page->items.ptr[index]);
-    }
-    ovc_abi_free(page->items.ptr);
-    ovc_abi_free(page);
+    /* A token cancelled before the first pull ends the stream with
+     * Cancelled: the entries already collected are never presented as the
+     * whole directory. Dropping the stream releases what was not pulled. */
+    token = ovstorage_create_cancel_token();
+    assert(token != NULL);
+    cancel = ovc_cancel_token_mint(token);
+    stream = ovc_file_test_list_open(handle, root_url, 0, &cancel);
+    cancel.drop(cancel.state);
+    ovstorage_request_cancellation(token);
+    memset(&item, 0, sizeof(item));
+    memset(&error, 0, sizeof(error));
+    assert(stream->next_fn(stream->state, &item, &error) ==
+           OvStoragePlugin_StreamStep_Failed);
+    assert(error.code == OvStoragePlugin_ErrorCode_Cancelled);
+    ovc_pval_error_clear(&error);
+    assert(stream->next_fn(stream->state, &item, &error) ==
+           OvStoragePlugin_StreamStep_Ended);
+    stream->drop_fn(stream->state);
+    ovc_abi_free(stream);
+    ovstorage_destroy_cancel_token(token);
 }
 
 static void ovc_file_test_empty_list(OvStoragePlugin_LayerHandle *handle,
                                      const char *root_url)
 {
-    OvStoragePlugin_ListRequest request;
-    ovc_file_test_completion completion;
-    OvStoragePlugin_ListPage *page;
+    OvStoragePlugin_ListEntryStream *stream;
+    ovc_file_item_vector listed;
 
-    memset(&request, 0, sizeof(request));
-    request.struct_size = sizeof(request);
-    request.prefix = ovc_file_owned_string(root_url);
-    request.options.struct_size = sizeof(request.options);
-    ovc_file_test_completion_init(&completion);
-    handle->vtable->list(handle->state,
-                         &request,
-                         NULL,
-                         ovc_file_test_complete,
-                         &completion);
-    ovc_file_test_expect_success("empty_list", &completion);
-    page = (OvStoragePlugin_ListPage *)completion.result;
-    assert(page != NULL);
-    assert(page->items.ptr != NULL);
-    assert(page->items.len == 0);
-    assert(!page->next_page_token.present);
-    ovc_abi_free(page->items.ptr);
-    ovc_abi_free(page);
+    memset(&listed, 0, sizeof(listed));
+    stream = ovc_file_test_list_open(handle, root_url, 0, NULL);
+    ovc_file_test_drain_list(stream, &listed);
+    assert(listed.len == 0);
+    ovc_file_item_vector_clear(&listed);
 }
 
 static void ovc_file_test_introspection(
@@ -9778,7 +16100,20 @@ static void ovc_file_test_introspection(
     handle->vtable->descriptor(handle->state, &descriptor);
     assert(descriptor.layer_type == OvStoragePlugin_LayerType_Backend);
     assert(descriptor.accepts_connections);
-    assert(descriptor.config_schema.len == 1);
+    assert(descriptor.config_schema.len == 4);
+    assert(descriptor.config_schema.ptr[3].kind.tag ==
+           OvStoragePlugin_ConfigFieldKindTag_Bool);
+    assert(descriptor.config_schema.ptr[3].default_.present);
+    assert(!descriptor.config_schema.ptr[3].default_.value.bool_value);
+    assert(descriptor.config_schema.ptr[2].kind.tag ==
+           OvStoragePlugin_ConfigFieldKindTag_Integer);
+    assert(descriptor.config_schema.ptr[2].default_.value.int_value ==
+           OVC_FILE_HELD_NAME_WAIT_MS_DEFAULT);
+    assert(descriptor.config_schema.ptr[1].kind.tag ==
+           OvStoragePlugin_ConfigFieldKindTag_Bool);
+    assert(descriptor.config_schema.ptr[1].default_.present);
+    assert(descriptor.config_schema.ptr[1].default_.value.bool_value ==
+           OVC_FILE_CASE_INSENSITIVE_DEFAULT);
     ovc_file_descriptor_clear(&descriptor);
 
     memset(&owned, 0, sizeof(owned));
@@ -9817,6 +16152,11 @@ static void ovc_file_test_introspection(
         assert(result->snapshot.roots.len == 1);
         assert(result->snapshot.roots.ptr[0].root.len == strlen(root_url));
         for (index = 0; index < result->snapshot.roots.len; ++index) {
+            assert(result->snapshot.roots.ptr[index].case_insensitive ==
+                   OVC_FILE_CASE_INSENSITIVE_DEFAULT);
+            /* Every route this backend owns serves its bytes in place. */
+            assert(result->snapshot.roots.ptr[index].flags ==
+                   OvStoragePlugin_RootInfo_READS_IN_PLACE);
             ovc_file_root_info_clear(&result->snapshot.roots.ptr[index]);
         }
         ovc_abi_free(result->snapshot.roots.ptr);
@@ -9841,6 +16181,8 @@ static void ovc_file_test_introspection(
         result = (OvStoragePlugin_RootInfo *)completion.result;
         assert(result != NULL);
         assert(result->connection_id.present);
+        assert(result->case_insensitive == OVC_FILE_CASE_INSENSITIVE_DEFAULT);
+        assert(result->flags == OvStoragePlugin_RootInfo_READS_IN_PLACE);
         /* A connection-owned root reports its owning target = the layer
          * INSTANCE name ("files", deliberately different from the "file"
          * kind), NOT the descriptor kind; the clear below frees that owning
@@ -9855,16 +16197,15 @@ static void ovc_file_test_introspection(
     }
 }
 
-static char *ovc_file_test_connection_id(
+/* Add the connection `request` describes and return its id. */
+static char *ovc_file_test_connection_id_for(
     OvStoragePlugin_LayerHandle *handle,
-    const char *root_url)
+    OvStoragePlugin_LayerConnectionRequest request)
 {
-    OvStoragePlugin_LayerConnectionRequest request;
     ovc_file_test_completion completion;
     OvStoragePlugin_Connection *connection;
     char *id;
 
-    request = ovc_file_test_add_request(root_url);
     ovc_file_test_completion_init(&completion);
     handle->vtable->add_connection(handle->state,
                                    &request,
@@ -9889,6 +16230,50 @@ static char *ovc_file_test_connection_id(
     ovc_file_connection_ffi_clear(connection);
     ovc_abi_free(connection);
     return id;
+}
+
+static char *ovc_file_test_connection_id(
+    OvStoragePlugin_LayerHandle *handle,
+    const char *root_url)
+{
+    return ovc_file_test_connection_id_for(
+        handle, ovc_file_test_add_request(root_url));
+}
+
+/* A connection whose root folds letter case, as a `confine_to_root` jail
+ * when `confined`. */
+#if !defined(_WIN32)
+static char *ovc_file_test_folding_connection_id(
+    OvStoragePlugin_LayerHandle *handle,
+    const char *root_url,
+    bool confined)
+{
+    OvStoragePlugin_LayerConnectionRequest request =
+        confined ? ovc_file_test_add_confined_request(root_url)
+                 : ovc_file_test_add_request(root_url);
+    size_t len = request.connection.config.len;
+    OvStoragePlugin_ConnectionConfigEntry *config =
+        (OvStoragePlugin_ConnectionConfigEntry *)ovc_file_abi_callocate(
+            len + 1, sizeof(*config));
+
+    memcpy(config, request.connection.config.ptr, len * sizeof(*config));
+    config[len].key = ovc_file_owned_string("case_insensitive");
+    config[len].value.tag = OvStoragePlugin_ConfigValueTag_Bool;
+    config[len].value.bool_value = true;
+    ovc_abi_free(request.connection.config.ptr);
+    request.connection.config.ptr = config;
+    request.connection.config.len = len + 1;
+    return ovc_file_test_connection_id_for(handle, request);
+}
+#endif
+
+/* A connection whose root is a `confine_to_root` jail. */
+static char *ovc_file_test_confined_connection_id(
+    OvStoragePlugin_LayerHandle *handle,
+    const char *root_url)
+{
+    return ovc_file_test_connection_id_for(
+        handle, ovc_file_test_add_confined_request(root_url));
 }
 
 static void ovc_file_test_connections(OvStoragePlugin_LayerHandle *handle,
@@ -10073,7 +16458,7 @@ static void ovc_file_test_delete(OvStoragePlugin_LayerHandle *handle,
 typedef struct ovc_file_test_watch_next {
     OvStoragePlugin_BackendChangeStream *stream;
     ovc_completion_latch entered;
-    OvStoragePlugin_StreamStep step;
+    uint32_t step;
     OvStoragePlugin_BackendChangeEvent event;
     OvStoragePlugin_Error error;
 } ovc_file_test_watch_next;
@@ -10089,10 +16474,6 @@ static void ovc_file_test_watch_event_clear(
         if (event->object.version.present) {
             ovc_file_str_clear(&event->object.version.value);
         }
-        ovc_file_bytes_clear(&event->object.cursor.bytes, false);
-    } else if (event->tag ==
-               OvStoragePlugin_BackendChangeEventTag_Lapsed) {
-        ovc_file_bytes_clear(&event->lapsed.cursor.bytes, false);
     }
     memset(event, 0, sizeof(*event));
 }
@@ -10115,8 +16496,8 @@ static void ovc_file_test_watch_next_start(
     memset(call, 0, sizeof(*call));
     call->stream = stream;
     assert(ovc_completion_latch_init(&call->entered) == 0);
-    assert(((ovc_file_watcher *)stream->state)->test_wait_entered == NULL);
-    ((ovc_file_watcher *)stream->state)->test_wait_entered =
+    assert(((ovc_file_watch_member *)stream->state)->test_wait_entered == NULL);
+    ((ovc_file_watch_member *)stream->state)->test_wait_entered =
         &call->entered;
     assert(ovc_thread_create(thread,
                              ovc_file_test_watch_next_run,
@@ -10178,7 +16559,7 @@ static void ovc_file_test_watch_created(
     char *address;
 
     stream = ovc_file_test_watch_open(handle, root_url, 0, NULL);
-    assert(((ovc_file_watcher *)stream->state)->poll_interval_ms ==
+    assert(((ovc_file_watch_member *)stream->state)->poll_interval_ms ==
            OVC_FILE_MIN_WATCH_POLL_MS);
     ovc_file_test_watch_next_start(&call, stream, &thread);
     address = ovc_file_join_address(root_url, "watch-created.txt", false);
@@ -10229,7 +16610,7 @@ static void ovc_file_test_watch_cancel(
     OvStoragePlugin_LayerHandle *handle,
     const char *root_url)
 {
-    OvStorage_CancelToken *token;
+    ovstorage_cancel_token_t *token;
     OvStoragePlugin_CancelTokenFFI cancel;
     OvStoragePlugin_BackendChangeStream *stream;
     ovc_file_test_watch_next call;
@@ -10239,7 +16620,7 @@ static void ovc_file_test_watch_cancel(
     OvStoragePlugin_BackendChangeEvent event;
     OvStoragePlugin_Error error;
 
-    token = ovstorage_cancel_token_create();
+    token = ovstorage_create_cancel_token();
     assert(token != NULL);
     cancel = ovc_cancel_token_mint(token);
     stream = ovc_file_test_watch_open(handle,
@@ -10251,7 +16632,7 @@ static void ovc_file_test_watch_cancel(
     ovc_file_test_watch_next_start(&call, stream, &thread);
     started = ovc_monotonic_ns();
     assert(started != 0);
-    ovstorage_cancel_token_cancel(token);
+    ovstorage_request_cancellation(token);
     assert(ovc_thread_join(&thread) == 0);
     elapsed = ovc_monotonic_ns() - started;
     assert(call.step == OvStoragePlugin_StreamStep_Ended);
@@ -10262,7 +16643,7 @@ static void ovc_file_test_watch_cancel(
     assert(stream->next_fn(stream->state, &event, &error) ==
            OvStoragePlugin_StreamStep_Ended);
     ovc_file_test_watch_drop_once(stream);
-    ovstorage_cancel_token_destroy(token);
+    ovstorage_destroy_cancel_token(token);
 }
 
 /* An async op's task holds its own counted reference on the layer and
@@ -10304,13 +16685,160 @@ static void ovc_file_test_await_sole_layer_reference(
  * its own -- open, drop the Layer, drain, drop the stream -- and pins both
  * that the layer survives the Layer drop and that the stream drop is what
  * finally retires it. */
+/* Whether a plugin error's bounded message names `needle`. */
+static bool ovc_file_test_message_contains(const OvStoragePlugin_Error *error,
+                                           const char *needle)
+{
+    char *message;
+    bool found;
+
+    message = (char *)ovc_file_allocate(error->message_len + 1);
+    memcpy(message, error->message_ptr, error->message_len);
+    message[error->message_len] = '\0';
+    found = strstr(message, needle) != NULL;
+    free(message);
+    return found;
+}
+
+/* A create_backend request the host stamped with the product identity
+ * carries a non-empty config that holds no file setting.  The factory
+ * separates the reserved pair -- accepting the strings, refusing another
+ * type -- and still refuses a key the file backend does not accept. */
+static OvStoragePlugin_CreateBackendRequest
+ovc_file_test_create_backend_request_with_config(
+    const char *first_key,
+    const OvStoragePlugin_ConfigValue *first_value,
+    const char *second_key,
+    const OvStoragePlugin_ConfigValue *second_value)
+{
+    OvStoragePlugin_CreateBackendRequest request;
+
+    request = ovc_file_test_create_backend_request();
+    ovc_abi_free(request.config.ptr);
+    request.config.ptr = (OvStoragePlugin_ConnectionConfigEntry *)
+        ovc_file_abi_callocate(2, sizeof(*request.config.ptr));
+    request.config.len = second_key == NULL ? 1 : 2;
+    request.config.ptr[0].key = ovc_file_owned_string(first_key);
+    request.config.ptr[0].value = *first_value;
+    if (second_key != NULL) {
+        request.config.ptr[1].key = ovc_file_owned_string(second_key);
+        request.config.ptr[1].value = *second_value;
+    }
+    return request;
+}
+
+static void ovc_file_test_create_backend_separates_product_identity(void)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *factory_error;
+    OvStoragePlugin_FfiStatus factory_status;
+    OvStoragePlugin_ConfigValue name;
+    OvStoragePlugin_ConfigValue version;
+    OvStoragePlugin_ConfigValue number;
+
+    memset(&name, 0, sizeof(name));
+    name.tag = OvStoragePlugin_ConfigValueTag_String;
+    name.string_value = ovc_file_owned_string("Kit");
+    memset(&version, 0, sizeof(version));
+    version.tag = OvStoragePlugin_ConfigValueTag_String;
+    version.string_value = ovc_file_owned_string("107.1");
+    create = ovc_file_test_create_backend_request_with_config(
+        "ovstorage_product_name", &name, "ovstorage_product_version", &version);
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    factory_status = ovc_file_create_backend(NULL,
+                                             &create,
+                                             &handle,
+                                             &factory_error);
+    assert(factory_status == OvStoragePlugin_FFI_STATUS_OK);
+    assert(factory_error == NULL);
+    assert(handle.state != NULL);
+    handle.vtable->drop(handle.state);
+
+    /* A version alone is the shape a host declaring only a version stamps. */
+    memset(&version, 0, sizeof(version));
+    version.tag = OvStoragePlugin_ConfigValueTag_String;
+    version.string_value = ovc_file_owned_string("107.1");
+    create = ovc_file_test_create_backend_request_with_config(
+        "ovstorage_product_version", &version, NULL, NULL);
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    factory_status = ovc_file_create_backend(NULL,
+                                             &create,
+                                             &handle,
+                                             &factory_error);
+    assert(factory_status == OvStoragePlugin_FFI_STATUS_OK);
+    assert(factory_error == NULL);
+    assert(handle.state != NULL);
+    handle.vtable->drop(handle.state);
+
+    memset(&number, 0, sizeof(number));
+    number.tag = OvStoragePlugin_ConfigValueTag_Int;
+    number.int_value = 107;
+    create = ovc_file_test_create_backend_request_with_config(
+        "ovstorage_product_name", &number, NULL, NULL);
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    factory_status = ovc_file_create_backend(NULL,
+                                             &create,
+                                             &handle,
+                                             &factory_error);
+    assert(factory_status == OvStoragePlugin_FFI_STATUS_ERR);
+    assert(factory_error != NULL);
+    assert(factory_error->code == OvStoragePlugin_ErrorCode_InvalidArgument);
+    assert(ovc_file_test_message_contains(factory_error,
+                                          "'ovstorage_product_name'"));
+    assert(ovc_file_test_message_contains(factory_error, "must be a string"));
+    ovc_file_error_destroy(factory_error);
+    assert(handle.state == NULL);
+
+    memset(&name, 0, sizeof(name));
+    name.tag = OvStoragePlugin_ConfigValueTag_String;
+    name.string_value = ovc_file_owned_string("Kit");
+    memset(&version, 0, sizeof(version));
+    version.tag = OvStoragePlugin_ConfigValueTag_String;
+    version.string_value = ovc_file_owned_string("/data");
+    create = ovc_file_test_create_backend_request_with_config(
+        "ovstorage_product_name", &name, "root", &version);
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    factory_status = ovc_file_create_backend(NULL,
+                                             &create,
+                                             &handle,
+                                             &factory_error);
+    assert(factory_status == OvStoragePlugin_FFI_STATUS_ERR);
+    assert(factory_error != NULL);
+    assert(factory_error->code == OvStoragePlugin_ErrorCode_InvalidArgument);
+    assert(ovc_file_test_message_contains(factory_error, "no Layer config"));
+    ovc_file_error_destroy(factory_error);
+    assert(handle.state == NULL);
+}
+
+static void ovc_file_test_await_layer_destroy(long expected)
+{
+    ovc_mutex mutex;
+    ovc_cond condition;
+    uint64_t deadline = ovc_monotonic_ns() + UINT64_C(30000000000);
+    assert(ovc_mutex_init(&mutex) == 0);
+    assert(ovc_cond_init(&condition) == 0);
+    assert(ovc_mutex_lock(&mutex) == 0);
+    while (ovc_file_test_counter_load(&g_ovc_file_layer_test_destroy_count) != expected) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&condition, &mutex, UINT64_C(200000));
+    }
+    assert(ovc_mutex_unlock(&mutex) == 0);
+    assert(ovc_cond_destroy(&condition) == 0);
+    assert(ovc_mutex_destroy(&mutex) == 0);
+}
+
 static void ovc_file_test_watch_outlives_layer(const char *root_url)
 {
     OvStoragePlugin_CreateBackendRequest create;
     OvStoragePlugin_LayerHandle handle;
     OvStoragePlugin_Error *factory_error;
     OvStoragePlugin_FfiStatus factory_status;
-    OvStorage_CancelToken *token;
+    ovstorage_cancel_token_t *token;
     OvStoragePlugin_CancelTokenFFI cancel;
     OvStoragePlugin_BackendChangeStream *stream;
     ovc_file_test_watch_next call;
@@ -10334,7 +16862,7 @@ static void ovc_file_test_watch_outlives_layer(const char *root_url)
      * to the Layer handle alone. */
     ovc_file_test_await_sole_layer_reference(&handle);
 
-    token = ovstorage_cancel_token_create();
+    token = ovstorage_create_cancel_token();
     assert(token != NULL);
     cancel = ovc_cancel_token_mint(token);
     stream = ovc_file_test_watch_open(&handle,
@@ -10354,15 +16882,14 @@ static void ovc_file_test_watch_outlives_layer(const char *root_url)
 
     /* The stream still drives after the Layer handle is gone. */
     ovc_file_test_watch_next_start(&call, stream, &thread);
-    ovstorage_cancel_token_cancel(token);
+    ovstorage_request_cancellation(token);
     assert(ovc_thread_join(&thread) == 0);
     assert(call.step == OvStoragePlugin_StreamStep_Ended);
 
     ovc_file_test_watch_drop_once(stream);
     assert(g_ovc_file_watch_test_drop_count == dropped_before + 1);
-    assert(ovc_file_test_counter_load(&g_ovc_file_layer_test_destroy_count) ==
-           destroyed_before + 1);
-    ovstorage_cancel_token_destroy(token);
+    ovc_file_test_await_layer_destroy(destroyed_before + 1);
+    ovstorage_destroy_cancel_token(token);
     free(connection_id);
 }
 
@@ -10574,6 +17101,1169 @@ static void ovc_file_test_watch_directory_child(
     free(signal_address);
 }
 
+/* Completed once by the next settle that finds a scan in flight. */
+static ovc_completion_latch *g_ovc_file_test_settle_observed;
+
+/* Called with the hub locked: wait until no scan of the member's group is in
+ * flight, and return that group. When g_ovc_file_test_settle_observed is set
+ * and a scan is in flight, complete it before waiting, so a test can release
+ * a blocked scan only after a tick has observed it. */
+static ovc_file_watch_group *ovc_file_test_watch_settle_locked(
+    ovc_file_watch_member *member,
+    uint64_t deadline)
+{
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    ovc_file_watch_group *group = member->group;
+    if (group == NULL && member->error != NULL) {
+        fprintf(stderr, "file watch member ended with error %d: %.*s\n",
+                (int)member->error->code, (int)member->error->message_len,
+                member->error->message_ptr);
+    }
+    assert(group != NULL);
+    if (group->scan_in_flight && g_ovc_file_test_settle_observed != NULL) {
+        assert(ovc_completion_latch_complete(
+                   g_ovc_file_test_settle_observed) == 0);
+        g_ovc_file_test_settle_observed = NULL;
+    }
+    while (group->scan_in_flight) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(100000000));
+    }
+    assert(member->group == group);
+    return group;
+}
+
+/* Called with the hub locked: settle, then wait until nothing the test did
+ * earlier can still start a scan of the member's group: no wake pending or
+ * scheduled, and (native mode) no kernel event the scheduler has not read
+ * yet. inotify queues an event inside the syscall that caused it, so a
+ * filesystem operation that returned before this call is covered. Returns
+ * the group. */
+static ovc_file_watch_group *ovc_file_test_watch_quiesce_locked(
+    ovc_file_watch_member *member,
+    uint64_t deadline)
+{
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    ovc_file_watch_group *group;
+    /* The settle step first, for its handshake with a held scan. */
+    group = ovc_file_test_watch_settle_locked(member, deadline);
+    assert(ovc_file_watch_group_quiesce_locked(hub, group, deadline));
+    assert(member->group == group);
+    return group;
+}
+
+static void ovc_file_test_watch_quiesce(ovc_file_watch_member *member)
+{
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    (void)ovc_file_test_watch_quiesce_locked(
+        member, ovc_monotonic_ns() + UINT64_C(10000000000));
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+}
+
+/* A long cadence plus explicit deadlines makes scan-count and baseline
+ * assertions independent of machine speed. Production scheduler/pool paths
+ * still perform every tick.
+ *
+ * A scan of the group may already be in flight on entry: the scheduler
+ * starts one whenever the group falls due, and a scanner thread can still be
+ * finishing a scan an earlier step started. The tick lets that scan settle
+ * first (and, in native mode, lets any wake-up already queued run its scan),
+ * then forces one scan that begins after entry, so the caller's writes are
+ * always observed. */
+static void ovc_file_test_watch_tick(ovc_file_watch_member *member)
+{
+    ovc_file_watch_hub *hub = &member->layer->watch_hub;
+    ovc_file_watch_group *group;
+    uint64_t serial;
+    uint64_t deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    group = ovc_file_test_watch_quiesce_locked(member, deadline);
+    serial = group->scan_serial;
+    group->next_due_ns = 0;
+    ovc_file_watch_hub_wake(hub);
+    while (group->scan_serial == serial || group->scan_in_flight) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(100000000));
+    }
+    group->next_due_ns = UINT64_MAX;
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+}
+
+static void ovc_file_test_watch_expect_created(
+    OvStoragePlugin_BackendChangeStream *stream, const char *address)
+{
+    OvStoragePlugin_BackendChangeEvent event;
+    OvStoragePlugin_Error error;
+    memset(&event, 0, sizeof(event));
+    memset(&error, 0, sizeof(error));
+    assert(stream->next_fn(stream->state, &event, &error) ==
+           OvStoragePlugin_StreamStep_Yielded);
+    assert(event.tag == OvStoragePlugin_BackendChangeEventTag_Object);
+    assert(event.object.kind == OvStoragePlugin_ChangeKind_Created);
+    assert(event.object.address.len == strlen(address));
+    assert(memcmp(event.object.address.ptr, address, strlen(address)) == 0);
+    ovstorage_plugin_backend_change_event_free(&event);
+}
+
+static void ovc_file_test_watch_shared_baselines(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    static const uint8_t payload[] = "shared";
+    OvStoragePlugin_BackendChangeStream *first;
+    OvStoragePlugin_BackendChangeStream *late;
+    OvStoragePlugin_BackendChangeStream *fast;
+    ovc_file_watch_member *one;
+    ovc_file_watch_member *two;
+    ovc_file_watch_member *recursive;
+    ovc_file_watch_hub *hub = &((ovc_file_layer *)handle->state)->watch_hub;
+    OvStoragePlugin_WatchDirectoryOptions options;
+    OvStoragePlugin_Error *error = NULL;
+    OvStoragePlugin_Error *path_error = NULL;
+    ovc_completion_latch release;
+    char *root_path;
+    size_t before;
+    char *old_address = ovc_file_join_address(root_url, "hub-before.txt", false);
+    char *new_address = ovc_file_join_address(root_url, "hub-new.txt", false);
+
+    ovc_file_test_await_sole_layer_reference(handle);
+    first = ovc_file_test_watch_open(handle, root_url, 30000, NULL);
+    one = (ovc_file_watch_member *)first->state;
+    ovc_file_test_write(handle, old_address, payload, sizeof(payload) - 1);
+    /* A join wakes a native group, and the scan it triggers would hand the
+     * new member the shared snapshot; hold the group's scans across the
+     * join so the private baseline is observable. */
+    root_path = ovc_file_url_to_path(root_url, &path_error);
+    assert(root_path != NULL && path_error == NULL);
+    while (strlen(root_path) > 1 &&
+           ovc_path_is_separator(root_path[strlen(root_path) - 1])) {
+        root_path[strlen(root_path) - 1] = '\0';
+    }
+    assert(ovc_completion_latch_init(&release) == 0);
+    ovc_file_watch_test_block_scans(root_path, &release);
+    late = ovc_file_test_watch_open(handle, root_url, 30000, NULL);
+    two = (ovc_file_watch_member *)late->state;
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(one->group == two->group);
+    assert(one->last != two->last);
+    assert(hub->scheduler_started);
+    assert(hub->scanner_count == ovc_file_watch_scan_thread_count());
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    assert(ovc_completion_latch_complete(&release) == 0);
+    ovc_file_watch_test_block_scans(NULL, NULL);
+    ovc_file_test_write(handle, new_address, payload, sizeof(payload) - 1);
+    /* Native wake-ups from the writes above may still be scanning; the
+     * shared-scan count below is about the tick alone. The quiesce also
+     * outlasts the scan the latch released, so the latch is destroyed only
+     * once no scanner can still be inside its wait. */
+    ovc_file_test_watch_quiesce(one);
+    assert(ovc_completion_latch_destroy(&release) == 0);
+    free(root_path);
+#if defined(__linux__)
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(one->group->source == (hub->native_fd >= 0
+                                      ? OVC_FILE_WATCH_SOURCE_NATIVE
+                                      : OVC_FILE_WATCH_SOURCE_POLLING));
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+#endif
+    before = ovc_file_watch_scan_count();
+    ovc_file_test_watch_tick(one);
+    assert(ovc_file_watch_scan_count() == before + 1);
+    ovc_file_test_watch_expect_created(first, old_address);
+    ovc_file_test_watch_expect_created(first, new_address);
+    ovc_file_test_watch_expect_created(late, new_address);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(two->pending.next == two->pending.len);
+    assert(one->last == two->last && one->last == one->group->latest);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_watch_tick(one);
+    assert(ovc_file_watch_scan_count() == before + 2);
+
+    /* Cadence follows the fastest live member and rises again on removal. */
+    fast = ovc_file_test_watch_open(handle, root_url, 0, NULL);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(one->group == ((ovc_file_watch_member *)fast->state)->group);
+    assert(one->group->interval_ms == OVC_FILE_MIN_WATCH_POLL_MS);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_watch_drop_once(fast);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(one->group->interval_ms == 30000);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+
+    memset(&options, 0, sizeof(options));
+    options.struct_size = sizeof(options);
+    options.recursive = true;
+    options.poll_interval_ms = 30000;
+    recursive = ovc_file_watch_member_create((ovc_file_layer *)handle->state,
+                                             root_url, &options, NULL, NULL,
+                                             &error);
+    assert(recursive != NULL && error == NULL);
+    ovc_file_watch_member_activate(recursive);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(recursive->group != one->group);
+    assert(strcmp(recursive->group->path, one->group->path) == 0);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_watch_drop(recursive);
+    ovc_file_test_watch_drop_once(first);
+    ovc_file_test_watch_drop_once(late);
+    ovc_file_test_await_sole_layer_reference(handle);
+    ovc_file_test_delete(handle, old_address);
+    ovc_file_test_delete(handle, new_address);
+    free(old_address);
+    free(new_address);
+}
+
+typedef struct ovc_file_test_push_sink {
+    ovc_mutex mutex;
+    ovc_cond changed;
+    ovc_file_layer *layer;
+    bool completed;
+    bool in_event;
+    size_t events;
+    size_t terminals;
+    uint32_t step;
+    OvStoragePlugin_Error *error;
+    ovstorage_cancel_token_t *cancel_in_complete;
+    const char *remove_in_complete;
+    ovc_completion_latch *error_delivery_release;
+    ovc_completion_latch *event_entered;
+    ovc_completion_latch *event_release;
+} ovc_file_test_push_sink;
+
+static void ovc_file_test_push_event(void *context,
+                                     OvStoragePlugin_BackendChangeEvent event)
+{
+    ovc_file_test_push_sink *sink = (ovc_file_test_push_sink *)context;
+    size_t index;
+    bool scanner = false;
+    assert(ovc_mutex_lock(&sink->mutex) == 0);
+    assert(sink->completed && !sink->in_event && sink->terminals == 0);
+    for (index = 0; index < sink->layer->watch_hub.scanner_count; ++index) {
+        scanner = scanner || ovc_file_watch_thread_is_self(
+            &sink->layer->watch_hub.scanners[index]);
+    }
+    assert(scanner);
+    /* Scanner threads are started by this copy and run marked. */
+    assert(ovstorage_is_runtime_thread());
+    sink->in_event = true;
+    assert(ovc_mutex_unlock(&sink->mutex) == 0);
+    if (sink->event_entered != NULL) {
+        assert(ovc_completion_latch_complete(sink->event_entered) == 0);
+        assert(ovc_completion_latch_wait(sink->event_release) == 0);
+    }
+    ovstorage_plugin_backend_change_event_free(&event);
+    assert(ovc_mutex_lock(&sink->mutex) == 0);
+    ++sink->events;
+    sink->in_event = false;
+    assert(ovc_cond_broadcast(&sink->changed) == 0);
+    assert(ovc_mutex_unlock(&sink->mutex) == 0);
+}
+
+static void ovc_file_test_push_terminal(void *context,
+                                        uint32_t step,
+                                        OvStoragePlugin_Error *error)
+{
+    ovc_file_test_push_sink *sink = (ovc_file_test_push_sink *)context;
+    assert(ovc_mutex_lock(&sink->mutex) == 0);
+    assert(sink->completed && !sink->in_event && sink->terminals == 0);
+    ++sink->terminals;
+    sink->step = step;
+    sink->error = error;
+    assert(ovc_cond_broadcast(&sink->changed) == 0);
+    assert(ovc_mutex_unlock(&sink->mutex) == 0);
+}
+
+static void ovc_file_test_push_complete(OvStoragePlugin_FfiStatus status,
+                                        void *result,
+                                        OvStoragePlugin_Error *error,
+                                        void *context)
+{
+    ovc_file_test_push_sink *sink = (ovc_file_test_push_sink *)context;
+    assert(status == OvStoragePlugin_FFI_STATUS_OK && result == NULL && error == NULL);
+    if (sink->cancel_in_complete != NULL && sink->error_delivery_release == NULL) {
+        ovstorage_request_cancellation(sink->cancel_in_complete);
+    }
+    if (sink->remove_in_complete != NULL) {
+        ovc_file_watch_hub *hub = &sink->layer->watch_hub;
+        ovc_file_watch_group *group;
+        ovc_file_watch_member *member = NULL;
+        ovc_file_watch_state expected = sink->error_delivery_release == NULL
+            ? OVC_FILE_WATCH_TERMINATED : OVC_FILE_WATCH_DELIVERING;
+        uint64_t deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+        assert(ovc_mutex_lock(&hub->mutex) == 0);
+        for (group = hub->groups; group != NULL; group = group->next) {
+            for (member = group->members; member != NULL; member = member->next) {
+                if (member->push && member->sink.context == sink) {
+                    break;
+                }
+            }
+            if (member != NULL) {
+                break;
+            }
+        }
+        assert(member != NULL && !member->ready);
+        member->test_error_delivery_release = sink->error_delivery_release;
+        assert(ovc_file_native_rmdir(sink->remove_in_complete) == 0);
+        group->next_due_ns = 0;
+        ovc_file_watch_hub_wake(hub);
+        while (member->state != expected) {
+            assert(ovc_monotonic_ns() < deadline);
+            (void)ovc_cond_timedwait_ns(&member->changed, &hub->mutex,
+                                       UINT64_C(100000000));
+        }
+        if (sink->error_delivery_release == NULL) {
+            assert(member->error != NULL);
+            assert(member->error->code == OvStoragePlugin_ErrorCode_NotFound);
+        }
+        assert(ovc_mutex_unlock(&hub->mutex) == 0);
+        if (sink->error_delivery_release != NULL) {
+            assert(sink->cancel_in_complete != NULL);
+            ovstorage_request_cancellation(sink->cancel_in_complete);
+        }
+    }
+    assert(ovc_mutex_lock(&sink->mutex) == 0);
+    assert(!sink->completed && sink->events == 0 && sink->terminals == 0);
+    sink->completed = true;
+    assert(ovc_mutex_unlock(&sink->mutex) == 0);
+}
+
+static void ovc_file_test_push_init(ovc_file_test_push_sink *sink,
+                                    OvStoragePlugin_LayerHandle *handle)
+{
+    memset(sink, 0, sizeof(*sink));
+    sink->layer = (ovc_file_layer *)handle->state;
+    assert(ovc_mutex_init(&sink->mutex) == 0);
+    assert(ovc_cond_init(&sink->changed) == 0);
+}
+
+static void ovc_file_test_push_open(OvStoragePlugin_LayerHandle *handle,
+                                    const char *url,
+                                    ovstorage_cancel_token_t *token,
+                                    ovc_file_test_push_sink *sink)
+{
+    OvStoragePlugin_WatchDirectoryRequest request;
+    OvStoragePlugin_ChangeSink callbacks;
+    OvStoragePlugin_CancelTokenFFI cancel = ovc_cancel_token_mint(token);
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.prefix = ovc_file_owned_string(url);
+    request.options.struct_size = sizeof(request.options);
+    request.options.poll_interval_ms = 30000;
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.struct_size = sizeof(callbacks);
+    callbacks.context = sink;
+    callbacks.on_event = ovc_file_test_push_event;
+    callbacks.on_terminal = ovc_file_test_push_terminal;
+    handle->vtable->watch_directory_push(handle, &request, &cancel,
+                                          &callbacks, ovc_file_test_push_complete,
+                                          sink);
+    cancel.drop(cancel.state);
+}
+
+static void ovc_file_test_push_wait(ovc_file_test_push_sink *sink,
+                                    size_t events, size_t terminals)
+{
+    uint64_t deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    assert(ovc_mutex_lock(&sink->mutex) == 0);
+    while (sink->events < events || sink->terminals < terminals) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&sink->changed, &sink->mutex,
+                                   UINT64_C(100000000));
+    }
+    assert(ovc_mutex_unlock(&sink->mutex) == 0);
+}
+
+static void ovc_file_test_push_clear(ovc_file_test_push_sink *sink)
+{
+    assert(sink->terminals == 1);
+    ovc_file_error_destroy(sink->error);
+    assert(ovc_cond_destroy(&sink->changed) == 0);
+    assert(ovc_mutex_destroy(&sink->mutex) == 0);
+}
+
+static void ovc_file_test_watch_schedule_all(ovc_file_layer *layer)
+{
+    ovc_file_watch_group *group;
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    for (group = hub->groups; group != NULL; group = group->next) {
+        group->next_due_ns = 0;
+    }
+    ovc_file_watch_hub_wake(hub);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+}
+
+/* Open a pull and a push watch on `url` and require each to be refused with
+ * `code` and, when `needle` is not NULL, a message containing it. */
+static void ovc_file_test_watch_open_error(
+    OvStoragePlugin_LayerHandle *handle, const char *url,
+    const OvStoragePlugin_CancelTokenFFI *cancel, OvStoragePlugin_ErrorCode code,
+    const char *needle)
+{
+    size_t mode;
+    for (mode = 0; mode < 2; ++mode) {
+        OvStoragePlugin_WatchDirectoryRequest request;
+        ovc_file_test_completion completion;
+        ovc_file_test_push_sink sink;
+        OvStoragePlugin_ChangeSink callbacks;
+        memset(&request, 0, sizeof(request));
+        request.struct_size = sizeof(request);
+        request.prefix = ovc_file_owned_string(url);
+        request.options.struct_size = sizeof(request.options);
+        ovc_file_test_completion_init(&completion);
+        ovc_file_test_push_init(&sink, handle);
+        memset(&callbacks, 0, sizeof(callbacks));
+        callbacks.struct_size = sizeof(callbacks);
+        callbacks.context = &sink;
+        callbacks.on_event = ovc_file_test_push_event;
+        callbacks.on_terminal = ovc_file_test_push_terminal;
+        if (mode == 0) {
+            handle->vtable->watch_directory(handle->state, &request, cancel,
+                                            ovc_file_test_complete, &completion);
+        } else {
+            handle->vtable->watch_directory_push(handle, &request, cancel,
+                                                 &callbacks, ovc_file_test_complete,
+                                                 &completion);
+        }
+        ovc_file_test_completion_wait(&completion);
+        assert(completion.status == OvStoragePlugin_FFI_STATUS_ERR);
+        assert(completion.result == NULL && completion.error != NULL);
+        assert(completion.error->code == (uint32_t)code);
+        assert(needle == NULL ||
+               ovc_file_test_message_contains(completion.error, needle));
+        ovc_file_error_destroy(completion.error);
+        assert(sink.events == 0 && sink.terminals == 0);
+        assert(ovc_cond_destroy(&sink.changed) == 0);
+        assert(ovc_mutex_destroy(&sink.mutex) == 0);
+    }
+}
+
+static void ovc_file_test_watch_pending_before_error(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    static const uint8_t payload[] = "queued";
+    char *directory = ovc_file_join_address(root_url, "hub-pending", true);
+    char *first = ovc_file_join_address(directory, "first.txt", false);
+    char *second = ovc_file_join_address(directory, "second.txt", false);
+    OvStoragePlugin_BackendChangeStream *stream;
+    ovc_file_watch_member *member;
+    ovc_file_watch_hub *hub = &((ovc_file_layer *)handle->state)->watch_hub;
+    OvStoragePlugin_BackendChangeEvent event;
+    OvStoragePlugin_Error error;
+    OvStoragePlugin_Error *path_error = NULL;
+    ovc_completion_latch release;
+    char *path;
+    uint64_t deadline;
+
+    ovc_file_test_create_directory(handle, directory);
+    stream = ovc_file_test_watch_open(handle, directory, 30000, NULL);
+    member = (ovc_file_watch_member *)stream->state;
+    ovc_file_test_write(handle, first, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(member);
+    ovc_file_test_write(handle, second, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(member);
+    /* The three deletes must be seen by one scan, so that the queued Created
+     * events meet the NotFound terminal with nothing in between. A native
+     * wake-up from the first delete would otherwise scan at once; hold any
+     * scan of the directory until all three have happened. */
+    path = ovc_file_url_to_path(directory, &path_error);
+    assert(path != NULL && path_error == NULL);
+    while (strlen(path) > 1 && ovc_path_is_separator(path[strlen(path) - 1])) {
+        path[strlen(path) - 1] = '\0';
+    }
+    assert(ovc_completion_latch_init(&release) == 0);
+    ovc_file_watch_test_block_scans(path, &release);
+    ovc_file_test_delete(handle, first);
+    ovc_file_test_delete(handle, second);
+    ovc_file_test_delete_directory(handle, directory);
+    ovc_file_test_watch_schedule_all((ovc_file_layer *)handle->state);
+    assert(ovc_completion_latch_complete(&release) == 0);
+    deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    while (member->error == NULL) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&member->changed, &hub->mutex,
+                                   UINT64_C(100000000));
+    }
+    assert(member->state == OVC_FILE_WATCH_TERMINATED);
+    assert(member->pending.len - member->pending.next == 2);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_watch_test_block_scans(NULL, NULL);
+    assert(ovc_completion_latch_destroy(&release) == 0);
+    free(path);
+    ovc_file_test_watch_expect_created(stream, first);
+    ovc_file_test_watch_expect_created(stream, second);
+    memset(&event, 0, sizeof(event));
+    memset(&error, 0, sizeof(error));
+    assert(stream->next_fn(stream->state, &event, &error) ==
+           OvStoragePlugin_StreamStep_Failed);
+    assert(error.code == OvStoragePlugin_ErrorCode_NotFound);
+    ovc_pval_error_clear(&error);
+    assert(stream->next_fn(stream->state, &event, &error) ==
+           OvStoragePlugin_StreamStep_Ended);
+    ovc_file_test_watch_drop_once(stream);
+    ovc_file_test_await_sole_layer_reference(handle);
+    free(first);
+    free(second);
+    free(directory);
+}
+
+typedef struct ovc_file_test_release_handshake {
+    ovc_completion_latch observed;
+    ovc_completion_latch release;
+} ovc_file_test_release_handshake;
+
+/* Releases the blocked scan only once a tick has observed it in flight. */
+static void ovc_file_test_release_when_observed(void *argument)
+{
+    ovc_file_test_release_handshake *handshake =
+        (ovc_file_test_release_handshake *)argument;
+    assert(ovc_completion_latch_wait(&handshake->observed) == 0);
+    assert(ovc_completion_latch_complete(&handshake->release) == 0);
+}
+
+/* A tick entered while a scan of the group is in flight waits for that scan,
+ * then forces its own, and the caller's write is observed.  The scan stays
+ * blocked until the tick reports that it saw it in flight, so the overlap
+ * does not depend on timing; the serial and count checks require the tick's
+ * own scan, not only the released one. */
+static void ovc_file_test_watch_tick_during_scan(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    static const uint8_t payload[] = "in flight";
+    ovc_file_watch_hub *hub = &((ovc_file_layer *)handle->state)->watch_hub;
+    char *directory = ovc_file_join_address(root_url, "hub-in-flight", true);
+    char *address = ovc_file_join_address(directory, "new.txt", false);
+    OvStoragePlugin_BackendChangeStream *stream;
+    ovc_file_watch_member *member;
+    ovc_file_test_release_handshake handshake;
+    ovc_thread releaser;
+    OvStoragePlugin_Error *error = NULL;
+    char *path;
+    size_t count;
+    uint64_t blocked_serial;
+    uint64_t deadline;
+
+    ovc_file_test_create_directory(handle, directory);
+    stream = ovc_file_test_watch_open(handle, directory, 30000, NULL);
+    member = (ovc_file_watch_member *)stream->state;
+    /* The scans that arm a new group's native source must be over before
+     * the count below, so the blocked scan is the one this test forces. */
+    ovc_file_test_watch_quiesce(member);
+    path = ovc_file_url_to_path(directory, &error);
+    assert(path != NULL && error == NULL);
+    while (strlen(path) > 1 && ovc_path_is_separator(path[strlen(path) - 1])) {
+        path[strlen(path) - 1] = '\0';
+    }
+    assert(ovc_completion_latch_init(&handshake.observed) == 0);
+    assert(ovc_completion_latch_init(&handshake.release) == 0);
+    ovc_file_watch_test_block_scans(path, &handshake.release);
+    count = ovc_file_watch_scan_count();
+    deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    member->group->next_due_ns = 0;
+    ovc_file_watch_hub_wake(hub);
+    while (ovc_file_watch_scan_count() == count) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(1000000));
+    }
+    assert(member->group->scan_in_flight);
+    blocked_serial = member->group->scan_serial;
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_write(handle, address, payload, sizeof(payload) - 1);
+#if defined(__linux__)
+    /* With the native source armed, the write's notifications wake the
+     * blocked group. Let the scheduler consume them all into the one pending
+     * wake-up before the tick, so exactly one coalesced scan follows the
+     * blocked one; events read in two batches would otherwise run two. */
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    if (member->group->source == OVC_FILE_WATCH_SOURCE_NATIVE) {
+        for (;;) {
+            struct pollfd pending;
+            pending.fd = hub->native_fd;
+            pending.events = POLLIN;
+            pending.revents = 0;
+            if (member->group->wake_pending && poll(&pending, 1, 0) == 0) {
+                break;
+            }
+            assert(ovc_monotonic_ns() < deadline);
+            (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                       UINT64_C(1000000));
+        }
+    }
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+#endif
+    g_ovc_file_test_settle_observed = &handshake.observed;
+    assert(ovc_thread_create(&releaser, ovc_file_test_release_when_observed,
+                             &handshake) == 0);
+    ovc_file_test_watch_tick(member);
+    assert(ovc_thread_join(&releaser) == 0);
+    assert(g_ovc_file_test_settle_observed == NULL);
+    ovc_file_watch_test_block_scans(NULL, NULL);
+    assert(ovc_completion_latch_destroy(&handshake.release) == 0);
+    assert(ovc_completion_latch_destroy(&handshake.observed) == 0);
+    /* The blocked scan plus exactly one the tick forced, and the member took
+     * part in the forced one. With the native source armed the write above
+     * also woke the group during the blocked scan, and that coalesced
+     * wake-up ran exactly one scan before the tick forced its own. */
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    {
+        size_t woken =
+            member->group->source == OVC_FILE_WATCH_SOURCE_NATIVE ? 1 : 0;
+        assert(ovc_file_watch_scan_count() == count + 2 + woken);
+        assert(member->group->scan_serial == blocked_serial + 1 + woken);
+    }
+    assert(member->scan_serial == member->group->scan_serial);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_watch_expect_created(stream, address);
+    ovc_file_test_watch_drop_once(stream);
+    ovc_file_test_await_sole_layer_reference(handle);
+    ovc_file_test_delete(handle, address);
+    ovc_file_test_delete_directory(handle, directory);
+    free(path);
+    free(address);
+    free(directory);
+}
+
+static void ovc_file_test_watch_pull_backlog(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    static const uint8_t payload[] = "queued";
+    char *directory = ovc_file_join_address(root_url, "hub-backlog", true);
+    char *addresses[OVC_FILE_WATCH_PENDING_ENTRIES / 2];
+    char *boundary = ovc_file_join_address(directory, "boundary", false);
+    char *overflow = ovc_file_join_address(directory, "overflow", false);
+    char *gap = ovc_file_join_address(directory, "gap", false);
+    char *live = ovc_file_join_address(directory, "live", false);
+    OvStoragePlugin_BackendChangeStream *stream;
+    ovc_file_watch_member *member;
+    ovc_file_watch_hub *hub = &((ovc_file_layer *)handle->state)->watch_hub;
+    OvStoragePlugin_BackendChangeEvent event;
+    OvStoragePlugin_Error error;
+    int64_t since;
+    size_t index;
+
+    ovc_file_test_create_directory(handle, directory);
+    stream = ovc_file_test_watch_open(handle, directory, 30000, NULL);
+    member = (ovc_file_watch_member *)stream->state;
+    for (index = 0; index < OVC_FILE_WATCH_PENDING_ENTRIES / 2; ++index) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "item-%04u", (unsigned int)index);
+        addresses[index] = ovc_file_join_address(directory, name, false);
+        ovc_file_test_write(handle, addresses[index], payload, sizeof(payload) - 1);
+    }
+    ovc_file_test_watch_tick(member);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(member->pending.len == OVC_FILE_WATCH_PENDING_ENTRIES / 2);
+    since = member->pending.items[1].at_unix_ms;
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_watch_expect_created(stream, addresses[0]);
+    for (index = 0; index < OVC_FILE_WATCH_PENDING_ENTRIES / 2; ++index) {
+        ovc_file_test_delete(handle, addresses[index]);
+        free(addresses[index]);
+    }
+    ovc_file_test_watch_tick(member);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    /* Consumed entries are compacted, so capacity bounds live storage even
+     * when the consumer drains only part of each scan's changes. */
+    assert(member->pending.next == 0);
+    assert(member->pending.len == OVC_FILE_WATCH_PENDING_ENTRIES - 1);
+    assert(member->pending.capacity <= OVC_FILE_WATCH_PENDING_ENTRIES);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_write(handle, boundary, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(member);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(member->pending.len == OVC_FILE_WATCH_PENDING_ENTRIES);
+    assert(!member->lapsed_pending);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_write(handle, overflow, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(member);
+    ovc_file_test_write(handle, gap, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(member);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(member->lapsed_pending);
+    assert(member->pending.len == 0 && member->pending.capacity == 0);
+    assert(member->lapsed_since_unix_ms == since);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    memset(&event, 0, sizeof(event));
+    memset(&error, 0, sizeof(error));
+    assert(stream->next_fn(stream->state, &event, &error) ==
+           OvStoragePlugin_StreamStep_Yielded);
+    assert(event.tag == OvStoragePlugin_BackendChangeEventTag_Lapsed);
+    assert(event.lapsed.since_unix_ms.present);
+    assert(event.lapsed.since_unix_ms.value == since);
+    ovstorage_plugin_backend_change_event_free(&event);
+    ovc_file_test_write(handle, live, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(member);
+    ovc_file_test_watch_expect_created(stream, live);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(member->pending.next == member->pending.len);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_watch_drop_once(stream);
+    ovc_file_test_await_sole_layer_reference(handle);
+    ovc_file_test_delete(handle, boundary);
+    ovc_file_test_delete(handle, overflow);
+    ovc_file_test_delete(handle, gap);
+    ovc_file_test_delete(handle, live);
+    ovc_file_test_delete_directory(handle, directory);
+    free(boundary);
+    free(overflow);
+    free(gap);
+    free(live);
+    free(directory);
+}
+
+static void ovc_file_test_watch_start_retry(const char *root_url)
+{
+    size_t failure;
+    /* Fail each scanner creation and the scheduler creation, then retry a
+     * watch on the same Layer and require real event delivery. */
+    for (failure = 1; failure <= ovc_file_watch_scan_thread_count() + 1; ++failure) {
+        static const uint8_t payload[] = "retry";
+        OvStoragePlugin_CreateBackendRequest create = ovc_file_test_create_backend_request();
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *error = NULL;
+        OvStoragePlugin_WatchDirectoryOptions options;
+        OvStoragePlugin_BackendChangeStream *stream;
+        ovc_file_watch_hub *hub;
+        char *connection_id;
+        char *address = ovc_file_join_address(root_url, "hub-retry.txt", false);
+        assert(ovc_file_create_backend(NULL, &create, &handle, &error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(error == NULL);
+        connection_id = ovc_file_test_connection_id(&handle, root_url);
+        hub = &((ovc_file_layer *)handle.state)->watch_hub;
+        memset(&options, 0, sizeof(options));
+        options.struct_size = sizeof(options);
+        options.poll_interval_ms = 30000;
+        assert(ovc_mutex_lock(&hub->mutex) == 0);
+        hub->test_fail_thread = failure;
+        assert(ovc_mutex_unlock(&hub->mutex) == 0);
+        assert(ovc_file_watch_member_create((ovc_file_layer *)handle.state,
+                                             root_url, &options, NULL, NULL,
+                                             &error) == NULL);
+        assert(error != NULL);
+        ovc_file_error_destroy(error);
+        assert(ovc_mutex_lock(&hub->mutex) == 0);
+        assert(!hub->starting && !hub->shutdown && !hub->scheduler_started);
+        assert(hub->live_threads == 0 && hub->scanner_count == 0);
+        assert(hub->scanners == NULL);
+        hub->test_fail_thread = 0;
+        assert(ovc_mutex_unlock(&hub->mutex) == 0);
+        stream = ovc_file_test_watch_open(&handle, root_url, 30000, NULL);
+        ovc_file_test_write(&handle, address, payload, sizeof(payload) - 1);
+        ovc_file_test_watch_tick((ovc_file_watch_member *)stream->state);
+        ovc_file_test_watch_expect_created(stream, address);
+        ovc_file_test_watch_drop_once(stream);
+        ovc_file_test_delete(&handle, address);
+        ovc_file_test_await_sole_layer_reference(&handle);
+        handle.vtable->drop(handle.state);
+        free(connection_id);
+        free(address);
+    }
+}
+
+static void ovc_file_test_watch_missing_members(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    char *directory = ovc_file_join_address(root_url, "hub-removed", true);
+    OvStoragePlugin_BackendChangeStream *pull[2];
+    ovc_file_test_push_sink push[2];
+    ovstorage_cancel_token_t *token[2];
+    OvStoragePlugin_Error errors[2];
+    OvStoragePlugin_BackendChangeEvent event;
+    ovstorage_cancel_token_t *canceled;
+    OvStoragePlugin_CancelTokenFFI cancel;
+    static const uint8_t payload[] = "not a directory";
+    char *file = ovc_file_join_address(root_url, "hub-not-directory.txt", false);
+    size_t index;
+    ovc_file_test_create_directory(handle, directory);
+    for (index = 0; index < 2; ++index) {
+        pull[index] = ovc_file_test_watch_open(handle, directory, 30000, NULL);
+        token[index] = ovstorage_create_cancel_token();
+        assert(token[index] != NULL);
+        ovc_file_test_push_init(&push[index], handle);
+        ovc_file_test_push_open(handle, directory, token[index], &push[index]);
+    }
+    ovc_file_test_delete_directory(handle, directory);
+    ovc_file_test_watch_schedule_all((ovc_file_layer *)handle->state);
+    memset(errors, 0, sizeof(errors));
+    for (index = 0; index < 2; ++index) {
+        memset(&event, 0, sizeof(event));
+        assert(pull[index]->next_fn(pull[index]->state, &event, &errors[index]) ==
+               OvStoragePlugin_StreamStep_Failed);
+        assert(errors[index].code == OvStoragePlugin_ErrorCode_NotFound);
+        ovc_file_test_push_wait(&push[index], 0, 1);
+        assert(push[index].step == OvStoragePlugin_StreamStep_Failed);
+        assert(push[index].error->code == OvStoragePlugin_ErrorCode_NotFound);
+    }
+    assert(errors[0].message_ptr != errors[1].message_ptr);
+    assert(push[0].error != push[1].error);
+    assert(push[0].error->message_ptr != push[1].error->message_ptr);
+    for (index = 0; index < 2; ++index) {
+        ovc_pval_error_clear(&errors[index]);
+        assert(pull[index]->next_fn(pull[index]->state, &event, &errors[index]) ==
+               OvStoragePlugin_StreamStep_Ended);
+        ovc_file_test_watch_drop_once(pull[index]);
+        ovstorage_request_cancellation(token[index]);
+        ovstorage_destroy_cancel_token(token[index]);
+        ovc_file_test_push_clear(&push[index]);
+    }
+    ovc_file_test_watch_open_error(handle, directory, NULL,
+                                   OvStoragePlugin_ErrorCode_NotFound, NULL);
+    ovc_file_test_write(handle, file, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_open_error(handle, file, NULL,
+                                   OvStoragePlugin_ErrorCode_InvalidArgument,
+                                   NULL);
+    ovc_file_test_delete(handle, file);
+    free(file);
+    canceled = ovstorage_create_cancel_token();
+    assert(canceled != NULL);
+    ovstorage_request_cancellation(canceled);
+    cancel = ovc_cancel_token_mint(canceled);
+    ovc_file_test_watch_open_error(handle, root_url, &cancel,
+                                   OvStoragePlugin_ErrorCode_Cancelled, NULL);
+    cancel.drop(cancel.state);
+    ovstorage_destroy_cancel_token(canceled);
+    free(directory);
+    ovc_file_test_await_sole_layer_reference(handle);
+}
+
+static void ovc_file_test_watch_scan_isolation(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    static const uint8_t payload[] = "isolation";
+    ovc_file_layer *layer = (ovc_file_layer *)handle->state;
+    ovc_file_watch_hub *hub = &layer->watch_hub;
+    ovc_file_watch_group *group;
+    char *directory = ovc_file_join_address(root_url, "hub-blocked", true);
+    char *address = ovc_file_join_address(directory, "new.txt", false);
+    char *other_address = ovc_file_join_address(root_url, "hub-other.txt", false);
+    char *path;
+    OvStoragePlugin_Error *error = NULL;
+    ovstorage_cancel_token_t *tokens[2];
+    ovc_file_test_push_sink sinks[2];
+    OvStoragePlugin_BackendChangeStream *other;
+    ovc_file_watch_member *late;
+    OvStoragePlugin_BackendChangeStream *late_stream;
+    ovc_completion_latch release;
+    uint64_t deadline;
+    size_t count;
+    size_t index;
+
+    /* One scanner cannot demonstrate cross-group progress while blocked. */
+    if (ovc_file_watch_scan_thread_count() < 2) {
+        return;
+    }
+    ovc_file_test_create_directory(handle, directory);
+    for (index = 0; index < 2; ++index) {
+        tokens[index] = ovstorage_create_cancel_token();
+        assert(tokens[index] != NULL);
+        ovc_file_test_push_init(&sinks[index], handle);
+        ovc_file_test_push_open(handle, directory, tokens[index], &sinks[index]);
+    }
+    path = ovc_file_url_to_path(directory, &error);
+    assert(path != NULL && error == NULL);
+    while (strlen(path) > 1 && ovc_path_is_separator(path[strlen(path) - 1])) {
+        path[strlen(path) - 1] = '\0';
+    }
+    assert(ovc_completion_latch_init(&release) == 0);
+    deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    /* The scans the two opens started must be over before the hold, and the
+     * hub stays locked from here to the forced scan, so the scan counted
+     * below is the one this test forces. A scan still in flight would not
+     * be held, and its finish would push the group's due time back past
+     * the forced one, so no scan would start for the wait below. */
+    group = ovc_file_watch_group_find_locked(hub, path, false);
+    assert(group != NULL);
+    assert(ovc_file_watch_group_quiesce_locked(hub, group, deadline));
+    ovc_file_watch_test_block_scans(path, &release);
+    count = ovc_file_watch_scan_count();
+    for (group = hub->groups; group != NULL; group = group->next) {
+        group->next_due_ns = 0;
+    }
+    ovc_file_watch_hub_wake(hub);
+    while (ovc_file_watch_scan_count() == count) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(1000000));
+    }
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_write(handle, address, payload, sizeof(payload) - 1);
+    /* A join during the blocked scan takes its own baseline and skips that
+     * scan, even though the already joined sibling sees its Created event. */
+    late_stream = ovc_file_test_watch_open(handle, directory, 30000, NULL);
+    late = (ovc_file_watch_member *)late_stream->state;
+    other = ovc_file_test_watch_open(handle, root_url, 30000, NULL);
+    ovc_file_test_write(handle, other_address, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick((ovc_file_watch_member *)other->state);
+    ovc_file_test_watch_expect_created(other, other_address);
+    ovstorage_request_cancellation(tokens[0]);
+    ovc_file_test_push_wait(&sinks[0], 0, 1);
+    assert(sinks[0].step == OvStoragePlugin_StreamStep_Ended);
+    assert(ovc_mutex_lock(&sinks[1].mutex) == 0);
+    assert(sinks[1].terminals == 0 && sinks[1].events == 0);
+    assert(ovc_mutex_unlock(&sinks[1].mutex) == 0);
+    assert(ovc_completion_latch_complete(&release) == 0);
+    ovc_file_test_push_wait(&sinks[1], 1, 0);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    while (late->group->scan_in_flight) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(1000000));
+    }
+    assert(late->pending.len == 0);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_watch_test_block_scans(NULL, NULL);
+    assert(ovc_completion_latch_destroy(&release) == 0);
+    ovc_file_test_watch_tick(late);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    assert(late->pending.len == 0);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovstorage_request_cancellation(tokens[1]);
+    ovc_file_test_push_wait(&sinks[1], 1, 1);
+    ovc_file_test_watch_drop_once(other);
+    ovc_file_test_watch_drop_once(late_stream);
+    for (index = 0; index < 2; ++index) {
+        ovc_file_test_push_clear(&sinks[index]);
+        ovstorage_destroy_cancel_token(tokens[index]);
+    }
+    ovc_file_test_await_sole_layer_reference(handle);
+    ovc_file_test_delete(handle, address);
+    ovc_file_test_delete(handle, other_address);
+    ovc_file_test_delete_directory(handle, directory);
+    free(directory);
+    free(address);
+    free(other_address);
+    free(path);
+}
+
+static void ovc_file_test_watch_push_lifetime(const char *root_url)
+{
+    static const uint8_t payload[] = "delivery";
+    OvStoragePlugin_CreateBackendRequest create = ovc_file_test_create_backend_request();
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *error = NULL;
+    ovstorage_cancel_token_t *token;
+    ovc_file_test_push_sink sink;
+    ovc_completion_latch entered;
+    ovc_completion_latch release;
+    char *connection_id;
+    char *address = ovc_file_join_address(root_url, "hub-delivering.txt", false);
+    char *path;
+    long destroyed;
+    assert(ovc_file_create_backend(NULL, &create, &handle, &error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(error == NULL);
+    connection_id = ovc_file_test_connection_id(&handle, root_url);
+    token = ovstorage_create_cancel_token();
+    assert(token != NULL);
+    ovc_file_test_push_init(&sink, &handle);
+    sink.cancel_in_complete = token;
+    ovc_file_test_push_open(&handle, root_url, token, &sink);
+    ovc_file_test_push_wait(&sink, 0, 1);
+    assert(sink.step == OvStoragePlugin_StreamStep_Ended);
+    ovc_file_test_push_clear(&sink);
+    ovstorage_destroy_cancel_token(token);
+    ovc_file_test_await_sole_layer_reference(&handle);
+
+    token = ovstorage_create_cancel_token();
+    assert(token != NULL);
+    assert(ovc_completion_latch_init(&entered) == 0);
+    assert(ovc_completion_latch_init(&release) == 0);
+    ovc_file_test_push_init(&sink, &handle);
+    sink.event_entered = &entered;
+    sink.event_release = &release;
+    ovc_file_test_push_open(&handle, root_url, token, &sink);
+    ovc_file_test_write(&handle, address, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_schedule_all((ovc_file_layer *)handle.state);
+    assert(ovc_completion_latch_wait(&entered) == 0);
+    ovstorage_request_cancellation(token);
+    assert(ovc_mutex_lock(&sink.mutex) == 0);
+    assert(sink.in_event && sink.terminals == 0);
+    assert(ovc_mutex_unlock(&sink.mutex) == 0);
+    destroyed = ovc_file_test_counter_load(&g_ovc_file_layer_test_destroy_count);
+    handle.vtable->drop(handle.state);
+    assert(ovc_file_test_counter_load(&g_ovc_file_layer_test_destroy_count) == destroyed);
+    assert(ovc_completion_latch_complete(&release) == 0);
+    ovc_file_test_push_wait(&sink, 1, 1);
+    assert(sink.step == OvStoragePlugin_StreamStep_Ended);
+    ovc_file_test_await_layer_destroy(destroyed + 1);
+    ovc_file_test_push_clear(&sink);
+    assert(ovc_completion_latch_destroy(&entered) == 0);
+    assert(ovc_completion_latch_destroy(&release) == 0);
+    ovstorage_destroy_cancel_token(token);
+    path = ovc_file_url_to_path(address, &error);
+    assert(path != NULL && error == NULL);
+    assert(ovc_file_native_unlink(path) == 0);
+    free(path);
+    free(address);
+    free(connection_id);
+}
+
+static void ovc_file_test_watch_error_before_ready(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    char *directory = ovc_file_join_address(root_url, "hub-opening", true);
+    OvStoragePlugin_Error *error = NULL;
+    ovstorage_cancel_token_t *token = ovstorage_create_cancel_token();
+    ovc_file_test_push_sink sink;
+    char *path;
+    assert(token != NULL);
+    ovc_file_test_create_directory(handle, directory);
+    path = ovc_file_url_to_path(directory, &error);
+    assert(path != NULL && error == NULL);
+    ovc_file_test_push_init(&sink, handle);
+    sink.remove_in_complete = path;
+    ovc_file_test_push_open(handle, directory, token, &sink);
+    ovc_file_test_push_wait(&sink, 0, 1);
+    assert(sink.step == OvStoragePlugin_StreamStep_Failed);
+    assert(sink.error->code == OvStoragePlugin_ErrorCode_NotFound);
+    ovc_file_test_push_clear(&sink);
+    ovstorage_destroy_cancel_token(token);
+    ovc_file_test_await_sole_layer_reference(handle);
+    free(path);
+    free(directory);
+}
+
+static void ovc_file_test_watch_cancel_during_open_error(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    char *directory = ovc_file_join_address(root_url, "hub-opening-cancel", true);
+    OvStoragePlugin_Error *error = NULL;
+    ovstorage_cancel_token_t *token = ovstorage_create_cancel_token();
+    ovc_file_test_push_sink sink;
+    ovc_completion_latch release;
+    char *path;
+    assert(token != NULL);
+    assert(ovc_completion_latch_init(&release) == 0);
+    ovc_file_test_create_directory(handle, directory);
+    path = ovc_file_url_to_path(directory, &error);
+    assert(path != NULL && error == NULL);
+    ovc_file_test_push_init(&sink, handle);
+    sink.remove_in_complete = path;
+    sink.cancel_in_complete = token;
+    sink.error_delivery_release = &release;
+    ovc_file_test_push_open(handle, directory, token, &sink);
+    /* Activation leaves terminal delivery to the scanner holding the member. */
+    assert(ovc_mutex_lock(&sink.mutex) == 0);
+    assert(sink.completed && sink.events == 0 && sink.terminals == 0);
+    assert(ovc_mutex_unlock(&sink.mutex) == 0);
+    assert(ovc_completion_latch_complete(&release) == 0);
+    ovc_file_test_push_wait(&sink, 0, 1);
+    ovc_file_test_await_sole_layer_reference(handle);
+    assert(sink.events == 0 && sink.terminals == 1);
+    assert(sink.step == OvStoragePlugin_StreamStep_Ended && sink.error == NULL);
+    ovc_file_test_push_clear(&sink);
+    assert(ovc_completion_latch_destroy(&release) == 0);
+    ovstorage_destroy_cancel_token(token);
+    free(path);
+    free(directory);
+}
+
+static void ovc_file_test_watch_join_during_error_delivery(
+    OvStoragePlugin_LayerHandle *handle, const char *root_url)
+{
+    static const uint8_t payload[] = "late member";
+    char *directory = ovc_file_join_address(root_url, "hub-error-join", true);
+    char *address = ovc_file_join_address(directory, "created.txt", false);
+    OvStoragePlugin_Error *error = NULL;
+    ovstorage_cancel_token_t *first_token = ovstorage_create_cancel_token();
+    ovstorage_cancel_token_t *late_token = ovstorage_create_cancel_token();
+    ovc_file_watch_hub *hub = &((ovc_file_layer *)handle->state)->watch_hub;
+    ovc_file_watch_group *group;
+    ovc_file_watch_member *member;
+    ovc_file_watch_member *late_member;
+    ovc_file_test_push_sink first;
+    ovc_file_test_push_sink late;
+    ovc_completion_latch release;
+    uint64_t deadline;
+    char *path;
+
+    assert(first_token != NULL && late_token != NULL);
+    assert(ovc_completion_latch_init(&release) == 0);
+    ovc_file_test_await_sole_layer_reference(handle);
+    ovc_file_test_create_directory(handle, directory);
+    path = ovc_file_url_to_path(directory, &error);
+    assert(path != NULL && error == NULL);
+    ovc_file_test_push_init(&first, handle);
+    ovc_file_test_push_init(&late, handle);
+    ovc_file_test_push_open(handle, directory, first_token, &first);
+
+    /* Pause the failed scan after selecting its original member, then admit
+     * another member with a baseline from the recreated directory. */
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    group = hub->groups;
+    assert(group != NULL && group->next == NULL);
+    member = group->members;
+    assert(member != NULL && member->sink.context == &first);
+    member->test_error_delivery_release = &release;
+    assert(ovc_file_native_rmdir(path) == 0);
+    group->next_due_ns = 0;
+    ovc_file_watch_hub_wake(hub);
+    deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    while (member->state != OVC_FILE_WATCH_DELIVERING) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&member->changed, &hub->mutex,
+                                   UINT64_C(100000000));
+    }
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    ovc_file_test_create_directory(handle, directory);
+    ovc_file_test_push_open(handle, directory, late_token, &late);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    late_member = group->members;
+    assert(late_member != member && late_member->sink.context == &late);
+    assert(late_member->scan_serial == group->scan_serial);
+    ovc_file_watch_member_retain(late_member);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    assert(ovc_completion_latch_complete(&release) == 0);
+
+    ovc_file_test_push_wait(&first, 0, 1);
+    assert(first.step == OvStoragePlugin_StreamStep_Failed);
+    assert(first.error != NULL && first.error->code == OvStoragePlugin_ErrorCode_NotFound);
+    assert(ovc_mutex_lock(&hub->mutex) == 0);
+    deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+    /* The join woke a native group, so a follow-up scan may be delivering
+     * an empty diff to the late member right now; wait for the scan and
+     * that delivery, then require the member untouched by the error. */
+    while (group->scan_in_flight ||
+           late_member->state == OVC_FILE_WATCH_DELIVERING) {
+        assert(ovc_monotonic_ns() < deadline);
+        (void)ovc_cond_timedwait_ns(&hub->changed, &hub->mutex,
+                                   UINT64_C(100000000));
+    }
+    assert(late_member->state == OVC_FILE_WATCH_ACTIVE);
+    assert(late_member->group == group && late_member->error == NULL);
+    assert(ovc_mutex_unlock(&hub->mutex) == 0);
+    assert(ovc_mutex_lock(&late.mutex) == 0);
+    assert(late.completed && late.events == 0 && late.terminals == 0);
+    assert(ovc_mutex_unlock(&late.mutex) == 0);
+
+    ovc_file_test_write(handle, address, payload, sizeof(payload) - 1);
+    ovc_file_test_watch_tick(late_member);
+    ovc_file_test_push_wait(&late, 1, 0);
+    ovstorage_request_cancellation(late_token);
+    ovc_file_test_push_wait(&late, 1, 1);
+    assert(late.events == 1 && late.step == OvStoragePlugin_StreamStep_Ended);
+    assert(late.error == NULL);
+    ovc_file_watch_member_release(late_member);
+    ovc_file_test_await_sole_layer_reference(handle);
+    ovc_file_test_push_clear(&first);
+    ovc_file_test_push_clear(&late);
+    assert(ovc_completion_latch_destroy(&release) == 0);
+    ovstorage_destroy_cancel_token(first_token);
+    ovstorage_destroy_cancel_token(late_token);
+    ovc_file_test_delete(handle, address);
+    ovc_file_test_delete_directory(handle, directory);
+    free(path);
+    free(address);
+    free(directory);
+}
+
 /* Drive delete_directory and require it was refused with `expected`.  The
  * code is asserted, not merely the failure: a removal refused because the
  * directory holds something must not reach the caller as a retryable
@@ -10599,7 +18289,7 @@ static void ovc_file_test_delete_directory_refused(
                                      &completion);
     ovc_file_test_completion_wait(&completion);
     if (completion.status != OvStoragePlugin_FFI_STATUS_ERR ||
-        completion.error == NULL || completion.error->code != expected) {
+        completion.error == NULL || completion.error->code != (uint32_t)expected) {
         (void)fprintf(stderr,
                       "delete_directory of %s: status=%d code=%d "
                       "(expected refusal with code=%d)\n",
@@ -10613,7 +18303,7 @@ static void ovc_file_test_delete_directory_refused(
     }
     assert(completion.status == OvStoragePlugin_FFI_STATUS_ERR);
     assert(completion.error != NULL);
-    assert(completion.error->code == expected);
+    assert(completion.error->code == (uint32_t)expected);
     assert(completion.result == NULL);
     ovc_file_error_destroy(completion.error);
 }
@@ -10660,7 +18350,7 @@ static void ovc_file_test_delete_directory_refused_naming(
     ovc_file_test_completion_wait(&completion);
     assert(completion.status == OvStoragePlugin_FFI_STATUS_ERR);
     assert(completion.error != NULL);
-    assert(completion.error->code == expected);
+    assert(completion.error->code == (uint32_t)expected);
     message = (char *)ovc_file_allocate(completion.error->message_len + 1);
     memcpy(message, completion.error->message_ptr,
            completion.error->message_len);
@@ -10749,7 +18439,7 @@ static void ovc_file_test_write_with_options(
         completion.error == NULL ||
         (expected == OVC_FILE_TEST_ANY_ERROR_BUT_UNSUPPORTED
              ? completion.error->code == OvStoragePlugin_ErrorCode_Unsupported
-             : (int)completion.error->code != expected)) {
+             : completion.error->code != (uint32_t)expected)) {
         (void)fprintf(stderr,
                       "write of %s: status=%d code=%d (expected code=%d)\n",
                       address,
@@ -10765,7 +18455,7 @@ static void ovc_file_test_write_with_options(
     if (expected == OVC_FILE_TEST_ANY_ERROR_BUT_UNSUPPORTED) {
         assert(completion.error->code != OvStoragePlugin_ErrorCode_Unsupported);
     } else {
-        assert((int)completion.error->code == expected);
+        assert(completion.error->code == (uint32_t)expected);
     }
     assert(completion.result == NULL);
     ovc_file_error_destroy(completion.error);
@@ -10862,7 +18552,7 @@ static void ovc_file_test_write_empty_user_metadata(
     request.struct_size = sizeof(request);
     request.address = ovc_file_owned_string(address);
     request.options.struct_size = sizeof(request.options);
-    request.options.full_metadata = true;
+    request.options.fields = OvStoragePlugin_InfoFields_USER_METADATA_BITS;
     ovc_file_test_completion_init(&completion);
     handle->vtable->stat(handle->state,
                          &request,
@@ -10970,9 +18660,8 @@ static void ovc_file_test_metadata_directory_is_ordinary(
     char *directory_path;
     char *metadata_directory;
     OvStoragePlugin_Error *path_error;
-    OvStoragePlugin_ListRequest request;
-    ovc_file_test_completion completion;
-    OvStoragePlugin_ListPage *page;
+    OvStoragePlugin_ListEntryStream *stream;
+    ovc_file_item_vector page;
     const OvStoragePlugin_Str *listed;
     static const char suffix[] = ".ovstorage-meta/";
 
@@ -10985,32 +18674,17 @@ static void ovc_file_test_metadata_directory_is_ordinary(
     assert(metadata_directory != NULL);
     assert(ovc_file_native_mkdir(metadata_directory) == 0);
 
-    memset(&request, 0, sizeof(request));
-    request.struct_size = sizeof(request);
-    request.prefix = ovc_file_owned_string(directory_address);
-    request.options.struct_size = sizeof(request.options);
-    ovc_file_test_completion_init(&completion);
-    handle->vtable->list(handle->state,
-                         &request,
-                         NULL,
-                         ovc_file_test_complete,
-                         &completion);
-    ovc_file_test_expect_success("list metadata-holder", &completion);
-    page = (OvStoragePlugin_ListPage *)completion.result;
-    assert(page != NULL);
-    assert(page->items.len == 1);
-    assert(page->items.ptr[0].kind == OvStoragePlugin_ObjectKindV1_Directory);
-    listed = &page->items.ptr[0].address;
+    memset(&page, 0, sizeof(page));
+    stream = ovc_file_test_list_open(handle, directory_address, 0, NULL);
+    ovc_file_test_drain_list(stream, &page);
+    assert(page.len == 1);
+    assert(page.items[0].kind == OvStoragePlugin_ObjectKindV1_Directory);
+    listed = &page.items[0].address;
     assert(listed->len >= sizeof(suffix) - 1);
     assert(memcmp(listed->ptr + listed->len - (sizeof(suffix) - 1),
                   suffix,
                   sizeof(suffix) - 1) == 0);
-    ovc_file_object_info_clear(&page->items.ptr[0]);
-    ovc_abi_free(page->items.ptr);
-    if (page->next_page_token.present) {
-        ovc_file_str_clear(&page->next_page_token.value);
-    }
-    ovc_abi_free(page);
+    ovc_file_item_vector_clear(&page);
 
     ovc_file_test_delete_directory_refused(
         handle,
@@ -11073,7 +18747,8 @@ static void ovc_file_test_versions(OvStoragePlugin_LayerHandle *handle,
     OvStoragePlugin_ListVersionsRequest list_request;
     OvStoragePlugin_ReadRequest latest_request;
     ovc_file_test_completion completion;
-    OvStoragePlugin_VersionPage *page;
+    OvStoragePlugin_ListEntryStream *stream;
+    ovc_file_item_vector page;
     OvStoragePlugin_ObjectInfo *latest;
 
     memset(&list_request, 0, sizeof(list_request));
@@ -11087,14 +18762,14 @@ static void ovc_file_test_versions(OvStoragePlugin_LayerHandle *handle,
                                   ovc_file_test_complete,
                                   &completion);
     ovc_file_test_expect_success("versions", &completion);
-    page = (OvStoragePlugin_VersionPage *)completion.result;
-    assert(page != NULL);
-    assert(page->items.len == 1);
-    assert(!page->items.ptr[0].version.present);
-    assert(!page->items.ptr[0].versioned_address.present);
-    ovc_file_object_info_clear(&page->items.ptr[0]);
-    ovc_abi_free(page->items.ptr);
-    ovc_abi_free(page);
+    stream = (OvStoragePlugin_ListEntryStream *)completion.result;
+    assert(stream != NULL);
+    memset(&page, 0, sizeof(page));
+    ovc_file_test_drain_list(stream, &page);
+    assert(page.len == 1);
+    assert(!page.items[0].version.present);
+    assert(!page.items[0].versioned_address.present);
+    ovc_file_item_vector_clear(&page);
 
     memset(&latest_request, 0, sizeof(latest_request));
     latest_request.struct_size = sizeof(latest_request);
@@ -11274,19 +18949,1988 @@ static void ovc_file_test_readonly_access(
 }
 #endif
 
+#if defined(_WIN32)
 static FILE *ovc_file_test_fopen(const char *path, const char *mode)
 {
-#if defined(_WIN32)
     FILE *file = NULL;
-
-    if (fopen_s(&file, path, mode) != 0) {
+    /* Non-inheritable ("N"); the suite opens "rb" and "wb". */
+    if ((mode[0] == 'r' ? fopen_s(&file, path, "rbN")
+                        : fopen_s(&file, path, "wbN")) != 0) {
         return NULL;
     }
     return file;
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Unscoped Layer: the synthetic `file:///` root.  These mirror the Rust
+ * host's `*file_scheme_root*` tests so the two hosts answer alike.  The
+ * unscoped paths are platform-neutral; on POSIX the test turns them on with
+ * `synthetic_scheme_root` and a fixed drive mask, and on Windows they run
+ * with the platform default and the machine's real drives. */
+
+/* Wait for a refused op and require its code and, when given, a message
+ * fragment. */
+static void ovc_file_test_expect_error(const char *what,
+                                       ovc_file_test_completion *completion,
+                                       OvStoragePlugin_ErrorCode expected,
+                                       const char *needle)
+{
+    ovc_file_test_completion_wait(completion);
+    if (completion->status != OvStoragePlugin_FFI_STATUS_ERR ||
+        completion->error == NULL || completion->error->code != (uint32_t)expected ||
+        (needle != NULL &&
+         !ovc_file_test_message_contains(completion->error, needle))) {
+        (void)fprintf(stderr,
+                      "%s: status=%d code=%d message=%.*s "
+                      "(expected refusal with code=%d containing '%s')\n",
+                      what,
+                      (int)completion->status,
+                      completion->error == NULL
+                          ? -1
+                          : (int)completion->error->code,
+                      completion->error == NULL
+                          ? 0
+                          : (int)completion->error->message_len,
+                      completion->error == NULL
+                          ? ""
+                          : (const char *)completion->error->message_ptr,
+                      (int)expected,
+                      needle == NULL ? "" : needle);
+        (void)fflush(stderr);
+    }
+    assert(completion->status == OvStoragePlugin_FFI_STATUS_ERR);
+    assert(completion->error != NULL);
+    assert(completion->error->code == (uint32_t)expected);
+    assert(needle == NULL ||
+           ovc_file_test_message_contains(completion->error, needle));
+    assert(completion->result == NULL);
+    ovc_file_error_destroy(completion->error);
+}
+
+static void ovc_file_test_stat_call(OvStoragePlugin_LayerHandle *handle,
+                                    const char *address,
+                                    ovc_file_test_completion *completion)
+{
+    OvStoragePlugin_StatRequest request;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.address = ovc_file_owned_string(address);
+    request.options.struct_size = sizeof(request.options);
+    ovc_file_test_completion_init(completion);
+    handle->vtable->stat(handle->state,
+                         &request,
+                         NULL,
+                         ovc_file_test_complete,
+                         completion);
+}
+
+static void ovc_file_test_root_info_call(OvStoragePlugin_LayerHandle *handle,
+                                         const char *url,
+                                         ovc_file_test_completion *completion)
+{
+    OvStoragePlugin_RootInfoForRequest request;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.url = ovc_file_owned_string(url);
+    ovc_file_test_completion_init(completion);
+    handle->vtable->root_info_for(handle->state,
+                                  &request,
+                                  NULL,
+                                  ovc_file_test_complete,
+                                  completion);
+}
+
+static void ovc_file_test_list_call(OvStoragePlugin_LayerHandle *handle,
+                                    const char *prefix,
+                                    bool recursive,
+                                    ovc_file_test_completion *completion)
+{
+    OvStoragePlugin_ListRequest request;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    request.prefix = ovc_file_owned_string(prefix);
+    request.options.struct_size = sizeof(request.options);
+    request.options.recursive = recursive;
+    ovc_file_test_completion_init(completion);
+    handle->vtable->list_stream(handle->state,
+                                &request,
+                                NULL,
+                                ovc_file_test_complete,
+                                completion);
+}
+
+static OvStoragePlugin_ListAddressRootsResult *ovc_file_test_address_roots(
+    OvStoragePlugin_LayerHandle *handle)
+{
+    OvStoragePlugin_ListAddressRootsRequest request;
+    ovc_file_test_completion completion;
+    OvStoragePlugin_ListAddressRootsResult *result;
+
+    memset(&request, 0, sizeof(request));
+    request.struct_size = sizeof(request);
+    ovc_file_test_completion_init(&completion);
+    handle->vtable->list_address_roots(handle->state,
+                                       &request,
+                                       NULL,
+                                       ovc_file_test_complete,
+                                       &completion);
+    ovc_file_test_expect_success("list_address_roots", &completion);
+    result = (OvStoragePlugin_ListAddressRootsResult *)completion.result;
+    assert(result != NULL);
+    assert(result->updates == NULL);
+    return result;
+}
+
+static void ovc_file_test_address_roots_free(
+    OvStoragePlugin_ListAddressRootsResult *result)
+{
+    size_t index;
+
+    for (index = 0; index < result->snapshot.roots.len; ++index) {
+        ovc_file_root_info_clear(&result->snapshot.roots.ptr[index]);
+    }
+    ovc_abi_free(result->snapshot.roots.ptr);
+    ovc_abi_free(result);
+}
+
+/* The root an unscoped Layer publishes and answers root_info_for with. */
+static void ovc_file_test_assert_scheme_root(const OvStoragePlugin_RootInfo *info)
+{
+    assert(ovc_file_slice_equals(&info->root, OVC_FILE_SCHEME_ROOT));
+    assert(ovc_file_slice_equals(&info->layer_kind, OVC_FILE_KIND));
+    assert(info->case_insensitive == OVC_FILE_CASE_INSENSITIVE_DEFAULT);
+    /* The synthetic root's reads go to the file on disk, in place. */
+    assert(info->flags == OvStoragePlugin_RootInfo_READS_IN_PLACE);
+    assert(!info->connection_id.present);
+    assert(!info->owning_target.present);
+    assert(info->source.tag == OvStoragePlugin_RouteSourceTag_Static);
+    assert(info->source.layer == OvStoragePlugin_ConfigLayer_Programmatic);
+    assert(info->visible);
+    /* The root advertises the backend's recursive listing, which its drive
+     * descendants support; only the synthetic container refuses it. */
+    assert(info->capabilities.supports_recursive_list);
+}
+
+static void ovc_file_test_expect_scheme_root_for(
+    OvStoragePlugin_LayerHandle *handle,
+    const char *url)
+{
+    ovc_file_test_completion completion;
+    OvStoragePlugin_RootInfo *info;
+
+    ovc_file_test_root_info_call(handle, url, &completion);
+    ovc_file_test_expect_success("root_info_for (unscoped)", &completion);
+    info = (OvStoragePlugin_RootInfo *)completion.result;
+    assert(info != NULL);
+    ovc_file_test_assert_scheme_root(info);
+    ovc_file_root_info_clear(info);
+    ovc_abi_free(info);
+}
+
+/* A synthetic directory: address and kind, and no native metadata. */
+static void ovc_file_test_assert_synthetic_directory(
+    const OvStoragePlugin_ObjectInfo *info,
+    const char *address)
+{
+    assert(ovc_file_slice_equals(&info->address, address));
+    assert(info->kind == OvStoragePlugin_ObjectKindV1_Directory);
+    assert(!info->etag.present);
+    assert(!info->size.present);
+    assert(!info->mtime_unix_ms.present);
+    assert(!info->version.present);
+    assert(info->checksums.len == 0);
+}
+
+/* The drive-root addresses the synthetic root lists for `mask`. */
+static size_t ovc_file_test_expected_drives(uint32_t mask,
+                                            char addresses[26][16])
+{
+    size_t count;
+    unsigned int index;
+
+    count = 0;
+    for (index = 0; index < 26U; ++index) {
+        if ((mask & (UINT32_C(1) << index)) != 0) {
+            (void)snprintf(addresses[count],
+                           16,
+                           "file:///%c:/",
+                           (char)('A' + index));
+            ++count;
+        }
+    }
+    return count;
+}
+
+static void ovc_file_test_unscoped_scheme_root(const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *factory_error;
+    OvStoragePlugin_ListAddressRootsResult *roots;
+    OvStoragePlugin_ListEntryStream *stream;
+    ovc_file_test_completion completion;
+    ovc_file_item_vector listed;
+    OvStoragePlugin_ObjectInfo *info;
+    char expected[26][16];
+    size_t expected_count;
+    uint32_t mask;
+    size_t index;
+    char *child_address;
+    char *child_path;
+    OvStoragePlugin_Error *path_error;
+    static const uint8_t payload[] = "unscoped";
+
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(factory_error == NULL);
+#if defined(_WIN32)
+    assert(((ovc_file_layer *)handle.state)->synthetic_scheme_root);
 #else
-    return fopen(path, mode);
+    assert(!((ovc_file_layer *)handle.state)->synthetic_scheme_root);
+    ((ovc_file_layer *)handle.state)->synthetic_scheme_root = true;
+    /* C:, D:, and Z:, out of order in no sense but bit order. */
+    g_ovc_file_test_drive_mask =
+        (UINT32_C(1) << 2) | (UINT32_C(1) << 3) | (UINT32_C(1) << 25);
+#endif
+    assert(ovc_file_logical_drive_mask(&mask) == 0);
+    expected_count = ovc_file_test_expected_drives(mask, expected);
+    assert(expected_count != 0);
+
+    /* unscoped_file_scheme_root_lists_available_drive_roots: one published
+     * root, the synthetic `file:///`. */
+    roots = ovc_file_test_address_roots(&handle);
+    assert(roots->snapshot.roots.len == 1);
+    ovc_file_test_assert_scheme_root(&roots->snapshot.roots.ptr[0]);
+    ovc_file_test_address_roots_free(roots);
+
+    /* Listing it yields one uppercase `file:///X:/` directory per drive, in
+     * drive-letter order. */
+    memset(&listed, 0, sizeof(listed));
+    stream = ovc_file_test_list_open(&handle, OVC_FILE_SCHEME_ROOT, 0, NULL);
+    ovc_file_test_drain_list(stream, &listed);
+    assert(listed.len == expected_count);
+    for (index = 0; index < listed.len; ++index) {
+        ovc_file_test_assert_synthetic_directory(&listed.items[index],
+                                                 expected[index]);
+    }
+    ovc_file_item_vector_clear(&listed);
+
+    /* Every spelling of the scheme root lists the same drives. */
+    memset(&listed, 0, sizeof(listed));
+    stream = ovc_file_test_list_open(&handle, "file:/", 0, NULL);
+    ovc_file_test_drain_list(stream, &listed);
+    assert(listed.len == expected_count);
+    ovc_file_item_vector_clear(&listed);
+
+    /* unscoped_file_scheme_root_streams_available_drive_roots_without_
+     * pagination: a cancel after open ends the stream with Cancelled. */
+    {
+        ovstorage_cancel_token_t *token;
+        OvStoragePlugin_CancelTokenFFI cancel;
+        OvStoragePlugin_ObjectInfo item;
+        OvStoragePlugin_Error error;
+
+        token = ovstorage_create_cancel_token();
+        assert(token != NULL);
+        cancel = ovc_cancel_token_mint(token);
+        stream = ovc_file_test_list_open(&handle,
+                                         OVC_FILE_SCHEME_ROOT,
+                                         0,
+                                         &cancel);
+        cancel.drop(cancel.state);
+        ovstorage_request_cancellation(token);
+        memset(&item, 0, sizeof(item));
+        memset(&error, 0, sizeof(error));
+        assert(stream->next_fn(stream->state, &item, &error) ==
+               OvStoragePlugin_StreamStep_Failed);
+        assert(error.code == OvStoragePlugin_ErrorCode_Cancelled);
+        ovc_pval_error_clear(&error);
+        assert(stream->next_fn(stream->state, &item, &error) ==
+               OvStoragePlugin_StreamStep_Ended);
+        stream->drop_fn(stream->state);
+        ovc_abi_free(stream);
+        ovstorage_destroy_cancel_token(token);
+    }
+
+    /* unscoped_file_scheme_root_rejects_recursive_lists. */
+    ovc_file_test_list_call(&handle, OVC_FILE_SCHEME_ROOT, true, &completion);
+    ovc_file_test_expect_error(
+        "recursive list of the synthetic root",
+        &completion,
+        OvStoragePlugin_ErrorCode_Unsupported,
+        "recursive listing is not supported for the synthetic file root");
+
+    /* stat of the synthetic root answers a directory with no metadata, at
+     * the canonical spelling whichever one the caller used. */
+    ovc_file_test_stat_call(&handle, OVC_FILE_SCHEME_ROOT, &completion);
+    ovc_file_test_expect_success("stat synthetic root", &completion);
+    info = (OvStoragePlugin_ObjectInfo *)completion.result;
+    ovc_file_test_assert_synthetic_directory(info, OVC_FILE_SCHEME_ROOT);
+    ovc_file_object_info_clear(info);
+    ovc_abi_free(info);
+    {
+        static const char *const spellings[] = {
+            "FILE://localhost/", "file:", "file://", "file:///.",
+        };
+
+        for (index = 0; index < sizeof(spellings) / sizeof(spellings[0]);
+             ++index) {
+            ovc_file_test_stat_call(&handle, spellings[index], &completion);
+            ovc_file_test_expect_success("stat synthetic root", &completion);
+            info = (OvStoragePlugin_ObjectInfo *)completion.result;
+            ovc_file_test_assert_synthetic_directory(info,
+                                                     OVC_FILE_SCHEME_ROOT);
+            ovc_file_object_info_clear(info);
+            ovc_abi_free(info);
+            ovc_file_test_expect_scheme_root_for(&handle, spellings[index]);
+        }
+    }
+
+    /* The scheme root, a drive root, and any path below one all answer the
+     * synthetic root. */
+    ovc_file_test_expect_scheme_root_for(&handle, OVC_FILE_SCHEME_ROOT);
+    ovc_file_test_expect_scheme_root_for(&handle, expected[0]);
+    child_address = ovc_file_join_address(root_url, "unscoped.txt", false);
+    ovc_file_test_expect_scheme_root_for(&handle, child_address);
+
+    /* An address that names no valid path is refused before the synthetic
+     * root claims it. */
+    ovc_file_test_root_info_call(&handle, "file://server/share/", &completion);
+    ovc_file_test_expect_error("root_info_for a UNC address",
+                               &completion,
+                               OvStoragePlugin_ErrorCode_InvalidArgument,
+                               NULL);
+
+    /* Data operations route unscoped. */
+    ovc_file_test_write(&handle, child_address, payload, sizeof(payload) - 1);
+    ovc_file_test_stat(&handle, child_address, sizeof(payload) - 1);
+    ovc_file_test_read(&handle, child_address, payload, sizeof(payload) - 1);
+#if defined(_WIN32)
+    /* file_scheme_root_lowercase_drive_*: a lowercase drive spelling reaches
+     * the same file, answers with the caller's spelling, and belongs to the
+     * synthetic root. */
+    {
+        char *lowercase;
+        char lowercase_drive[16];
+
+        assert(strlen(child_address) > 10 && child_address[9] == ':');
+        lowercase = ovc_file_string_duplicate(child_address);
+        assert(lowercase[8] >= 'A' && lowercase[8] <= 'Z');
+        lowercase[8] = (char)(lowercase[8] - 'A' + 'a');
+        ovc_file_test_stat_call(&handle, lowercase, &completion);
+        ovc_file_test_expect_success("stat lowercase drive", &completion);
+        info = (OvStoragePlugin_ObjectInfo *)completion.result;
+        assert(ovc_file_slice_equals(&info->address, lowercase));
+        assert(info->size.present &&
+               info->size.value == sizeof(payload) - 1);
+        ovc_file_object_info_clear(info);
+        ovc_abi_free(info);
+        ovc_file_test_expect_scheme_root_for(&handle, lowercase);
+
+        (void)snprintf(lowercase_drive,
+                       sizeof(lowercase_drive),
+                       "file:///%c:/",
+                       lowercase[8]);
+        ovc_file_test_expect_scheme_root_for(&handle, lowercase_drive);
+        ovc_file_test_stat_call(&handle, lowercase_drive, &completion);
+        ovc_file_test_expect_success("stat lowercase drive root", &completion);
+        info = (OvStoragePlugin_ObjectInfo *)completion.result;
+        assert(ovc_file_slice_equals(&info->address, lowercase_drive));
+        assert(info->kind == OvStoragePlugin_ObjectKindV1_Directory);
+        ovc_file_object_info_clear(info);
+        ovc_abi_free(info);
+        free(lowercase);
+    }
+#endif
+    path_error = NULL;
+    child_path = ovc_file_url_to_path(child_address, &path_error);
+    assert(path_error == NULL);
+    assert(ovc_file_native_unlink(child_path) == 0);
+    free(child_path);
+    free(child_address);
+
+    /* file_scheme_root_is_refused_by_a_narrower_root: once the Layer has a
+     * narrower connection, the synthetic root is gone. */
+    {
+        char *connection_id;
+
+        connection_id = ovc_file_test_connection_id(&handle, root_url);
+        roots = ovc_file_test_address_roots(&handle);
+        assert(roots->snapshot.roots.len == 1);
+        assert(ovc_file_slice_equals(&roots->snapshot.roots.ptr[0].root,
+                                     root_url));
+        assert(roots->snapshot.roots.ptr[0].connection_id.present);
+        ovc_file_test_address_roots_free(roots);
+        ovc_file_test_list_call(&handle, OVC_FILE_SCHEME_ROOT, false,
+                                &completion);
+#if defined(_WIN32)
+        ovc_file_test_expect_error("list file:/// with a connection",
+                                   &completion,
+                                   OvStoragePlugin_ErrorCode_InvalidArgument,
+                                   "URL is not a valid file path");
+#else
+        /* On POSIX `file:///` is the native `/`, outside the connection. */
+        ovc_file_test_expect_error("list file:/// with a connection",
+                                   &completion,
+                                   OvStoragePlugin_ErrorCode_NoRoute,
+                                   NULL);
+#endif
+        free(connection_id);
+    }
+
+    handle.vtable->drop(handle.state);
+}
+
+/* A POSIX Layer with no connections routes nothing: no published root, and
+ * every address answers NoRoute. */
+#if !defined(_WIN32)
+static void ovc_file_test_posix_unconnected_routes_nothing(
+    const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *factory_error;
+    OvStoragePlugin_ListAddressRootsResult *roots;
+    ovc_file_test_completion completion;
+
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(factory_error == NULL);
+    roots = ovc_file_test_address_roots(&handle);
+    assert(roots->snapshot.roots.len == 0);
+    ovc_file_test_address_roots_free(roots);
+    ovc_file_test_stat_call(&handle, OVC_FILE_SCHEME_ROOT, &completion);
+    ovc_file_test_expect_error("stat file:/// unconnected",
+                               &completion,
+                               OvStoragePlugin_ErrorCode_NoRoute,
+                               NULL);
+    ovc_file_test_list_call(&handle, root_url, false, &completion);
+    ovc_file_test_expect_error("list unconnected",
+                               &completion,
+                               OvStoragePlugin_ErrorCode_NoRoute,
+                               NULL);
+    ovc_file_test_root_info_call(&handle, root_url, &completion);
+    ovc_file_test_expect_error("root_info_for unconnected",
+                               &completion,
+                               OvStoragePlugin_ErrorCode_NoRoute,
+                               NULL);
+    handle.vtable->drop(handle.state);
+}
+#endif
+
+/* The three spellings of the file scheme root, as a connection root and as
+ * an address. */
+static const char *const ovc_file_test_scheme_root_spellings[] = {
+    "file:", "file:/", "file:///",
+};
+#define OVC_FILE_TEST_SCHEME_ROOT_SPELLINGS                                   \
+    (sizeof(ovc_file_test_scheme_root_spellings) /                            \
+     sizeof(ovc_file_test_scheme_root_spellings[0]))
+
+typedef struct ovc_file_test_root_info_cached_probe {
+    OvStoragePlugin_LayerHandle *handle;
+    const char *child_address;
+    ovc_completion_latch completed;
+    bool ready[2];
+    OvStoragePlugin_RootInfo *results[2];
+    OvStoragePlugin_Error *errors[2];
+} ovc_file_test_root_info_cached_probe;
+
+static void ovc_file_test_root_info_cached_probe_run(void *argument)
+{
+    ovc_file_test_root_info_cached_probe *probe;
+    const char *addresses[2];
+    size_t index;
+
+    probe = (ovc_file_test_root_info_cached_probe *)argument;
+    addresses[0] = OVC_FILE_SCHEME_ROOT;
+    addresses[1] = probe->child_address;
+    for (index = 0; index < 2; ++index) {
+        OvStoragePlugin_RootInfoForRequest request;
+
+        memset(&request, 0, sizeof(request));
+        request.struct_size = sizeof(request);
+        request.url.ptr = (char *)addresses[index];
+        request.url.len = strlen(addresses[index]);
+        probe->ready[index] = probe->handle->vtable->root_info_for_cached(
+            probe->handle->state, &request,
+            &probe->results[index], &probe->errors[index]);
+    }
+    assert(ovc_completion_latch_complete(&probe->completed) == 0);
+}
+
+static void ovc_file_test_root_info_cached_does_not_wait(const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *factory_error;
+    ovc_file_layer *layer;
+    char *child_address;
+    char *connection_id;
+    size_t pass;
+
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    factory_error = NULL;
+    assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(factory_error == NULL);
+    layer = (ovc_file_layer *)handle.state;
+    layer->synthetic_scheme_root = true;
+    child_address = ovc_path_join(root_url, "sync-probe.usd");
+    assert(child_address != NULL);
+    connection_id = NULL;
+    for (pass = 0; pass < 2; ++pass) {
+        ovc_file_test_root_info_cached_probe probe;
+        ovc_thread thread;
+        uint64_t deadline;
+        bool completed_while_locked;
+        size_t index;
+
+        if (pass != 0) {
+            connection_id = ovc_file_test_connection_id(&handle,
+                                                       OVC_FILE_SCHEME_ROOT);
+        }
+        memset(&probe, 0, sizeof(probe));
+        memset(&thread, 0, sizeof(thread));
+        probe.handle = &handle;
+        probe.child_address = child_address;
+        assert(ovc_completion_latch_init(&probe.completed) == 0);
+        ovc_file_layer_lock(layer);
+        assert(ovc_thread_create(&thread,
+                                 ovc_file_test_root_info_cached_probe_run,
+                                 &probe) == 0);
+        deadline = ovc_monotonic_ns() + UINT64_C(10000000000);
+        assert(ovc_mutex_lock(&probe.completed.mutex) == 0);
+        while (!probe.completed.completed && ovc_monotonic_ns() < deadline) {
+            (void)ovc_cond_timedwait_ns(&probe.completed.condition,
+                                       &probe.completed.mutex,
+                                       UINT64_C(10000000));
+        }
+        completed_while_locked = probe.completed.completed != 0;
+        assert(ovc_mutex_unlock(&probe.completed.mutex) == 0);
+        (void)ovc_file_layer_unlock(layer);
+        assert(ovc_thread_join(&thread) == 0);
+        assert(completed_while_locked);
+        for (index = 0; index < 2; ++index) {
+            assert(!probe.ready[index]);
+            assert(probe.results[index] == NULL);
+            assert(probe.errors[index] == NULL);
+        }
+        memset(probe.ready, 0, sizeof(probe.ready));
+        ovc_file_test_root_info_cached_probe_run(&probe);
+        for (index = 0; index < 2; ++index) {
+            assert(probe.ready[index]);
+            assert(probe.errors[index] == NULL);
+            assert(probe.results[index] != NULL);
+            assert(ovc_file_slice_equals(&probe.results[index]->root,
+                                         OVC_FILE_SCHEME_ROOT));
+            assert(probe.results[index]->connection_id.present == (pass != 0));
+            ovc_file_root_info_clear(probe.results[index]);
+            ovc_abi_free(probe.results[index]);
+        }
+        assert(ovc_completion_latch_destroy(&probe.completed) == 0);
+    }
+    free(connection_id);
+    free(child_address);
+    handle.vtable->drop(handle.state);
+}
+
+/* The synthetic root as a connection owns it: the scheme-root scope, carrying
+ * that connection's id and the Layer instance name. */
+static void ovc_file_test_expect_connection_scheme_root_for(
+    OvStoragePlugin_LayerHandle *handle,
+    const char *url,
+    const char *connection_id)
+{
+    ovc_file_test_completion completion;
+    OvStoragePlugin_RootInfo *info;
+
+    ovc_file_test_root_info_call(handle, url, &completion);
+    ovc_file_test_expect_success("root_info_for (file:/// connection)",
+                                 &completion);
+    info = (OvStoragePlugin_RootInfo *)completion.result;
+    assert(info != NULL);
+    assert(ovc_file_slice_equals(&info->root, OVC_FILE_SCHEME_ROOT));
+    assert(ovc_file_slice_equals(&info->layer_kind, OVC_FILE_KIND));
+    assert(info->connection_id.present);
+    assert(ovc_file_slice_equals(&info->connection_id.value.id,
+                                 connection_id));
+    assert(info->owning_target.present);
+    assert(ovc_file_slice_equals(&info->owning_target.value, "files"));
+    assert(info->source.tag ==
+           OvStoragePlugin_RouteSourceTag_ConnectionContributed);
+    assert(info->capabilities.supports_recursive_list);
+    ovc_file_root_info_clear(info);
+    ovc_abi_free(info);
+}
+
+#if defined(_WIN32)
+/* read, write, delete, create_directory and watch_directory at the scheme
+ * root need a native path it does not name: each is refused with the Rust
+ * host's code and message, in every spelling. */
+static void ovc_file_test_scheme_root_refuses_native_operations(
+    OvStoragePlugin_LayerHandle *handle)
+{
+    size_t index;
+
+    for (index = 0; index < OVC_FILE_TEST_SCHEME_ROOT_SPELLINGS; ++index) {
+        const char *address;
+        ovc_file_test_completion completion;
+
+        address = ovc_file_test_scheme_root_spellings[index];
+        {
+            OvStoragePlugin_ReadRequest request;
+
+            memset(&request, 0, sizeof(request));
+            request.struct_size = sizeof(request);
+            request.address = ovc_file_owned_string(address);
+            request.options.struct_size = sizeof(request.options);
+            ovc_file_test_completion_init(&completion);
+            handle->vtable->read(handle->state, &request, NULL,
+                                 ovc_file_test_complete, &completion);
+            ovc_file_test_expect_error("read the scheme root", &completion,
+                                       OvStoragePlugin_ErrorCode_InvalidArgument,
+                                       "URL is not a valid file path");
+        }
+        {
+            OvStoragePlugin_WriteRequest request;
+
+            memset(&request, 0, sizeof(request));
+            request.struct_size = sizeof(request);
+            request.address = ovc_file_owned_string(address);
+            request.body.tag = OvStoragePlugin_BodyTag_Bytes;
+            request.body.bytes.ptr = (uint8_t *)ovc_file_abi_allocate(1);
+            request.body.bytes.ptr[0] = 'x';
+            request.body.bytes.len = 1;
+            request.options.struct_size = sizeof(request.options);
+            request.options.if_dest.tag =
+                OvStoragePlugin_IfDestExistsTag_Overwrite;
+            ovc_file_test_completion_init(&completion);
+            handle->vtable->write(handle->state, &request, NULL,
+                                  ovc_file_test_complete, &completion);
+            ovc_file_test_expect_error("write the scheme root", &completion,
+                                       OvStoragePlugin_ErrorCode_InvalidArgument,
+                                       "URL is not a valid file path");
+        }
+        {
+            OvStoragePlugin_DeleteRequest request;
+
+            memset(&request, 0, sizeof(request));
+            request.struct_size = sizeof(request);
+            request.address = ovc_file_owned_string(address);
+            request.options.struct_size = sizeof(request.options);
+            ovc_file_test_completion_init(&completion);
+            handle->vtable->delete_(handle->state, &request, NULL,
+                                    ovc_file_test_complete, &completion);
+            ovc_file_test_expect_error("delete the scheme root", &completion,
+                                       OvStoragePlugin_ErrorCode_InvalidArgument,
+                                       "URL is not a valid file path");
+        }
+        {
+            OvStoragePlugin_CreateDirectoryRequest request;
+
+            memset(&request, 0, sizeof(request));
+            request.struct_size = sizeof(request);
+            request.address = ovc_file_owned_string(address);
+            request.options.struct_size = sizeof(request.options);
+            ovc_file_test_completion_init(&completion);
+            handle->vtable->create_directory(handle->state, &request, NULL,
+                                             ovc_file_test_complete,
+                                             &completion);
+            ovc_file_test_expect_error("create_directory the scheme root",
+                                       &completion,
+                                       OvStoragePlugin_ErrorCode_InvalidArgument,
+                                       "URL is not a valid file path");
+        }
+        ovc_file_test_watch_open_error(handle, address, NULL,
+                                       OvStoragePlugin_ErrorCode_InvalidArgument,
+                                       "URL is not a valid file path");
+    }
+}
+#endif
+
+/* configured_file_scheme_root_serves_drive_listing_for_every_spelling: a
+ * connection whose root is any spelling of `file:///` answers as the
+ * connection-less Layer does at the scheme root -- the drive listing, the
+ * synthetic directory, and the scheme-root scope, owned by the connection.
+ * Paths under a drive resolve through it, a narrower connection keeps its own
+ * scope, and on Windows operations that need a native path at the root
+ * itself are refused.  On POSIX the test turns the synthetic root on with
+ * `synthetic_scheme_root` and a fixed drive mask, as the unscoped test
+ * does. */
+static void ovc_file_test_configured_scheme_root(const char *root_url)
+{
+    size_t spelling;
+
+    for (spelling = 0; spelling < OVC_FILE_TEST_SCHEME_ROOT_SPELLINGS;
+         ++spelling) {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error;
+        OvStoragePlugin_LayerConnectionRequest request;
+        OvStoragePlugin_Connection *connection;
+        OvStoragePlugin_ListAddressRootsResult *roots;
+        OvStoragePlugin_ListEntryStream *stream;
+        OvStoragePlugin_ObjectInfo *info;
+        ovc_file_test_completion completion;
+        ovc_file_item_vector listed;
+        char expected[26][16];
+        size_t expected_count;
+        uint32_t mask;
+        size_t index;
+        char *connection_id;
+        char *narrower_id;
+        char *child_address;
+        char *child_path;
+        OvStoragePlugin_Error *path_error;
+        static const uint8_t payload[] = "configured";
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        factory_error = NULL;
+        assert(ovc_file_create_backend(NULL, &create, &handle,
+                                       &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+#if !defined(_WIN32)
+        ((ovc_file_layer *)handle.state)->synthetic_scheme_root = true;
+        g_ovc_file_test_drive_mask =
+            (UINT32_C(1) << 2) | (UINT32_C(1) << 3) | (UINT32_C(1) << 25);
+#endif
+        assert(ovc_file_logical_drive_mask(&mask) == 0);
+        expected_count = ovc_file_test_expected_drives(mask, expected);
+        assert(expected_count != 0);
+
+        /* Every spelling is accepted and published as `file:///`. */
+        request = ovc_file_test_add_request(
+            ovc_file_test_scheme_root_spellings[spelling]);
+        ovc_file_test_completion_init(&completion);
+        handle.vtable->add_connection(handle.state, &request, NULL,
+                                      ovc_file_test_complete, &completion);
+        ovc_file_test_expect_success("add_connection file:///", &completion);
+        connection = (OvStoragePlugin_Connection *)completion.result;
+        assert(connection != NULL);
+        assert(connection->current_addresses.len == 1);
+        assert(ovc_file_slice_equals(&connection->current_addresses.ptr[0],
+                                     OVC_FILE_SCHEME_ROOT));
+        connection_id = ovc_file_string_from_slice(&connection->id.id);
+        assert(connection_id != NULL);
+        ovc_file_connection_ffi_clear(connection);
+        ovc_abi_free(connection);
+
+        roots = ovc_file_test_address_roots(&handle);
+        assert(roots->snapshot.roots.len == 1);
+        assert(ovc_file_slice_equals(&roots->snapshot.roots.ptr[0].root,
+                                     OVC_FILE_SCHEME_ROOT));
+        assert(roots->snapshot.roots.ptr[0].connection_id.present);
+        assert(ovc_file_slice_equals(
+            &roots->snapshot.roots.ptr[0].connection_id.value.id,
+            connection_id));
+        ovc_file_test_address_roots_free(roots);
+
+        /* Every spelling of the address lists the drives, stats as the
+         * synthetic directory, and answers the connection's root. */
+        for (index = 0; index < OVC_FILE_TEST_SCHEME_ROOT_SPELLINGS; ++index) {
+            const char *address;
+            size_t item;
+
+            address = ovc_file_test_scheme_root_spellings[index];
+            memset(&listed, 0, sizeof(listed));
+            stream = ovc_file_test_list_open(&handle, address, 0, NULL);
+            ovc_file_test_drain_list(stream, &listed);
+            assert(listed.len == expected_count);
+            for (item = 0; item < listed.len; ++item) {
+                ovc_file_test_assert_synthetic_directory(&listed.items[item],
+                                                         expected[item]);
+            }
+            ovc_file_item_vector_clear(&listed);
+
+            ovc_file_test_stat_call(&handle, address, &completion);
+            ovc_file_test_expect_success("stat file:/// connection root",
+                                         &completion);
+            info = (OvStoragePlugin_ObjectInfo *)completion.result;
+            ovc_file_test_assert_synthetic_directory(info,
+                                                     OVC_FILE_SCHEME_ROOT);
+            ovc_file_object_info_clear(info);
+            ovc_abi_free(info);
+
+            ovc_file_test_expect_connection_scheme_root_for(&handle, address,
+                                                            connection_id);
+
+            ovc_file_test_list_call(&handle, address, true, &completion);
+            ovc_file_test_expect_error(
+                "recursive list of the synthetic root",
+                &completion,
+                OvStoragePlugin_ErrorCode_Unsupported,
+                "recursive listing is not supported for the synthetic file "
+                "root");
+        }
+
+        /* A drive root and a path below one resolve through the
+         * connection. */
+        ovc_file_test_expect_connection_scheme_root_for(&handle, expected[0],
+                                                        connection_id);
+        child_address = ovc_file_join_address(root_url, "configured.txt",
+                                              false);
+        ovc_file_test_expect_connection_scheme_root_for(&handle,
+                                                        child_address,
+                                                        connection_id);
+        ovc_file_test_write(&handle, child_address, payload,
+                            sizeof(payload) - 1);
+        ovc_file_test_stat(&handle, child_address, sizeof(payload) - 1);
+        ovc_file_test_read(&handle, child_address, payload,
+                           sizeof(payload) - 1);
+
+        /* configured_file_scheme_root_yields_to_a_narrower_root. */
+        narrower_id = ovc_file_test_connection_id(&handle, root_url);
+        ovc_file_test_root_info_call(&handle, child_address, &completion);
+        ovc_file_test_expect_success("root_info_for under a narrower root",
+                                     &completion);
+        {
+            OvStoragePlugin_RootInfo *root;
+
+            root = (OvStoragePlugin_RootInfo *)completion.result;
+            assert(ovc_file_slice_equals(&root->root, root_url));
+            assert(root->connection_id.present);
+            assert(ovc_file_slice_equals(&root->connection_id.value.id,
+                                         narrower_id));
+            ovc_file_root_info_clear(root);
+            ovc_abi_free(root);
+        }
+        ovc_file_test_expect_connection_scheme_root_for(
+            &handle, OVC_FILE_SCHEME_ROOT, connection_id);
+        ovc_file_test_expect_connection_scheme_root_for(&handle, expected[0],
+                                                        connection_id);
+        free(narrower_id);
+
+#if defined(_WIN32)
+        ovc_file_test_scheme_root_refuses_native_operations(&handle);
+#endif
+
+        path_error = NULL;
+        child_path = ovc_file_url_to_path(child_address, &path_error);
+        assert(path_error == NULL);
+        assert(ovc_file_native_unlink(child_path) == 0);
+        free(child_path);
+        free(child_address);
+        free(connection_id);
+        handle.vtable->drop(handle.state);
+    }
+
+#if defined(_WIN32)
+    /* unscoped_file_scheme_root_refuses_native_operations. */
+    {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        factory_error = NULL;
+        assert(ovc_file_create_backend(NULL, &create, &handle,
+                                       &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        ovc_file_test_scheme_root_refuses_native_operations(&handle);
+        handle.vtable->drop(handle.state);
+    }
 #endif
 }
+
+#if !defined(_WIN32)
+static void ovc_file_test_posix_root_info_canonical_error(const char *root_url)
+{
+    char *loop_url;
+    char *address;
+    char *loop_path;
+    OvStoragePlugin_Error *path_error;
+    size_t pass;
+
+    loop_url = ovc_path_join(root_url, "root-info-loop");
+    assert(loop_url != NULL);
+    address = ovc_path_join(loop_url, "child.usd");
+    assert(address != NULL);
+    path_error = NULL;
+    loop_path = ovc_file_url_to_path(loop_url, &path_error);
+    assert(path_error == NULL && loop_path != NULL);
+    assert(symlink("root-info-loop", loop_path) == 0);
+    /* Pass 0 confines the native root, so its jail resolves the address and
+     * reports the loop. Pass 1 leaves it unconfined and pass 2 serves the
+     * route-only root: neither resolves anything, and both lookups answer. */
+    for (pass = 0; pass < 3; ++pass) {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error;
+        OvStoragePlugin_RootInfoForRequest request;
+        OvStoragePlugin_RootInfo *info;
+        OvStoragePlugin_Error *error;
+        ovc_file_test_completion completion;
+        char *connection_id;
+        bool ready;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        factory_error = NULL;
+        assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        ((ovc_file_layer *)handle.state)->synthetic_scheme_root = pass == 2;
+        connection_id = pass == 0
+            ? ovc_file_test_confined_connection_id(&handle,
+                                                   OVC_FILE_SCHEME_ROOT)
+            : ovc_file_test_connection_id(&handle, OVC_FILE_SCHEME_ROOT);
+        ovc_file_test_root_info_call(&handle, address, &completion);
+        if (pass == 0) {
+            ovc_file_test_expect_error("root_info_for a native-root symlink loop",
+                                       &completion,
+                                       OvStoragePlugin_ErrorCode_InvalidArgument,
+                                       "resolve file path");
+        } else {
+            ovc_file_test_expect_success("root_info_for an unjailed symlink loop",
+                                         &completion);
+            info = (OvStoragePlugin_RootInfo *)completion.result;
+            assert(ovc_file_slice_equals(&info->root, OVC_FILE_SCHEME_ROOT));
+            ovc_file_root_info_clear(info);
+            ovc_abi_free(info);
+        }
+        memset(&request, 0, sizeof(request));
+        request.struct_size = sizeof(request);
+        request.url.ptr = address;
+        request.url.len = strlen(address);
+        info = NULL;
+        error = NULL;
+        /* The jailed route declines without reporting an error. The async
+         * path above performs canonical validation and reports the loop. */
+        ready = handle.vtable->root_info_for_cached(handle.state, &request,
+                                                  &info, &error);
+        if (pass == 0) {
+            assert(!ready && info == NULL && error == NULL);
+        } else {
+            assert(ready);
+            assert(error == NULL);
+            assert(info != NULL);
+            assert(ovc_file_slice_equals(&info->root, OVC_FILE_SCHEME_ROOT));
+            ovc_file_root_info_clear(info);
+            ovc_abi_free(info);
+        }
+        free(connection_id);
+        handle.vtable->drop(handle.state);
+    }
+    assert(unlink(loop_path) == 0);
+    free(loop_path);
+    free(address);
+    free(loop_url);
+}
+
+/* The path of `name` under `root_url`, and its address in `out_url`. */
+static char *ovc_file_test_child_path(const char *root_url,
+                                      const char *name,
+                                      char **out_url)
+{
+    OvStoragePlugin_Error *path_error = NULL;
+    char *path;
+
+    *out_url = ovc_path_join(root_url, name);
+    assert(*out_url != NULL);
+    path = ovc_file_url_to_path(*out_url, &path_error);
+    assert(path_error == NULL && path != NULL);
+    return path;
+}
+
+/*
+ * Two roots whose spellings a case fold makes equal both match an address.
+ * The `confine_to_root` one serves it, whichever was added first, as in the
+ * Rust backend: the address is then spelled that root's way and its jail
+ * holds. Served by the other root, the path would be spelled that root's way
+ * and the jail would refuse a file that lies inside it.
+ */
+static void ovc_file_test_posix_equal_roots_prefer_the_confined(
+    const char *root_url)
+{
+    char *urls[2];
+    char *paths[2];
+    char *file_path;
+    char *address;
+    FILE *file;
+    size_t order;
+
+    paths[0] = ovc_file_test_child_path(root_url, "Fold", &urls[0]);
+    paths[1] = ovc_file_test_child_path(root_url, "fold", &urls[1]);
+    assert(mkdir(paths[0], 0700) == 0);
+    if (mkdir(paths[1], 0700) != 0) {
+        /* The file system folds case itself: the two are one directory. */
+        assert(errno == EEXIST);
+        assert(rmdir(paths[0]) == 0);
+        free(paths[0]);
+        free(paths[1]);
+        free(urls[0]);
+        free(urls[1]);
+        return;
+    }
+    file_path = ovc_path_join(paths[1], "scene.usd");
+    address = ovc_path_join(urls[1], "scene.usd");
+    assert(file_path != NULL && address != NULL);
+    file = fopen(file_path, "wb");
+    assert(file != NULL && fclose(file) == 0);
+
+    for (order = 0; order < 2; ++order) {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error = NULL;
+        OvStoragePlugin_RootInfo *info;
+        ovc_file_test_completion completion;
+        char *first_id;
+        char *second_id;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        first_id = ovc_file_test_folding_connection_id(
+            &handle, urls[order == 0 ? 0 : 1], order != 0);
+        second_id = ovc_file_test_folding_connection_id(
+            &handle, urls[order == 0 ? 1 : 0], order == 0);
+        ovc_file_test_root_info_call(&handle, address, &completion);
+        ovc_file_test_expect_success(
+            "root_info_for under two roots a case fold makes equal",
+            &completion);
+        info = (OvStoragePlugin_RootInfo *)completion.result;
+        assert(info->root.len == strlen(urls[1]) + 1 &&
+               memcmp(info->root.ptr, urls[1], strlen(urls[1])) == 0);
+        ovc_file_root_info_clear(info);
+        ovc_abi_free(completion.result);
+        free(first_id);
+        free(second_id);
+        handle.vtable->drop(handle.state);
+    }
+
+    {
+        /* One root URL published twice, unconfined first: the jail of the
+         * second holds, and the root is the first connection's. */
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error = NULL;
+        OvStoragePlugin_RootInfo *info;
+        ovc_file_test_completion completion;
+        char *link_path = ovc_path_join(paths[1], "out");
+        char *link_address = ovc_path_join(urls[1], "out/scene.usd");
+        char *first_id;
+        char *second_id;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        first_id = ovc_file_test_connection_id_for(
+            &handle, ovc_file_test_add_request(urls[1]));
+        second_id = ovc_file_test_confined_connection_id(&handle, urls[1]);
+        assert(strcmp(first_id, second_id) != 0);
+        ovc_file_test_root_info_call(&handle, address, &completion);
+        ovc_file_test_expect_success(
+            "root_info_for under one root URL published twice", &completion);
+        info = (OvStoragePlugin_RootInfo *)completion.result;
+        assert(info->connection_id.present &&
+               ovc_file_slice_equals(&info->connection_id.value.id, first_id));
+        assert(info->source.tag ==
+               OvStoragePlugin_RouteSourceTag_ConnectionContributed);
+        assert(info->source.connection_id.present &&
+               ovc_file_slice_equals(&info->source.connection_id.value.id,
+                                     first_id));
+        ovc_file_root_info_clear(info);
+        ovc_abi_free(completion.result);
+        assert(symlink(paths[0], link_path) == 0);
+        ovc_file_test_root_info_call(&handle, link_address, &completion);
+        ovc_file_test_expect_error(
+            "root_info_for through a link out of a root published twice",
+            &completion, OvStoragePlugin_ErrorCode_PermissionDenied,
+            "resolves outside the configured root");
+        assert(unlink(link_path) == 0);
+        free(link_address);
+        free(link_path);
+        free(first_id);
+        free(second_id);
+        handle.vtable->drop(handle.state);
+    }
+
+    assert(unlink(file_path) == 0);
+    free(file_path);
+    free(address);
+    for (order = 2; order-- > 0;) {
+        assert(rmdir(paths[order]) == 0);
+        free(paths[order]);
+        free(urls[order]);
+    }
+}
+
+/* What the replacement hooks of the test below act on. */
+static const char *g_ovc_file_test_swap_from;
+static const char *g_ovc_file_test_swap_aside;
+static const char *g_ovc_file_test_swap_target;
+
+/* Move the directory aside and leave a link to the target in its place. */
+static void ovc_file_test_swap_for_link(const char *canonical)
+{
+    (void)canonical;
+    assert(rename(g_ovc_file_test_swap_from, g_ovc_file_test_swap_aside) == 0);
+    assert(symlink(g_ovc_file_test_swap_target,
+                   g_ovc_file_test_swap_from) == 0);
+}
+
+/* Put a link to the target in the place of the directory's entry `name`. */
+static void ovc_file_test_swap_entry_for_link(const char *name)
+{
+    char *entry = ovc_path_join(g_ovc_file_test_swap_from, name);
+
+    assert(unlink(entry) == 0);
+    assert(symlink(g_ovc_file_test_swap_target, entry) == 0);
+    free(entry);
+}
+
+/* Move the directory aside and leave a directory in its place whose entry
+ * `name` is a link to the target. */
+static void ovc_file_test_swap_for_directory(const char *name)
+{
+    char *entry = ovc_path_join(g_ovc_file_test_swap_from, name);
+
+    assert(rename(g_ovc_file_test_swap_from, g_ovc_file_test_swap_aside) == 0);
+    assert(mkdir(g_ovc_file_test_swap_from, 0700) == 0);
+    assert(symlink(g_ovc_file_test_swap_target, entry) == 0);
+    free(entry);
+}
+
+/* A scan under a jail while the tree changes under it. A directory whose
+ * name is replaced by a link out of the jail, after its path was resolved,
+ * is not listed: the scan opens it by a lookup that follows no link. A link whose directory is replaced after it was opened is
+ * described by what the jail holds its target to, not by what the opened
+ * directory's link led to. A file that is replaced by a link out of the
+ * jail once it was seen to be a file is described as the file it was. */
+static void ovc_file_test_posix_watch_scan_survives_replacement(
+    const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *error = NULL;
+    ovc_file_watch_snapshot snapshot;
+    ovc_file_layer *layer;
+    char *jail_url;
+    char *out_url;
+    char *jail_path = ovc_file_test_child_path(root_url, "racejail",
+                                               &jail_url);
+    char *out_path = ovc_file_test_child_path(root_url, "raceout", &out_url);
+    char *directory = ovc_path_join(jail_path, "d");
+    char *aside = ovc_path_join(jail_path, "d.aside");
+    char *kept = ovc_path_join(directory, "kept");
+    char *link = ovc_path_join(directory, "l");
+    char *safe = ovc_path_join(jail_path, "safe");
+    char *secret = ovc_path_join(out_path, "secret");
+    char *canonical_jail;
+    char *canonical_directory;
+    char *root_id;
+    FILE *file;
+    size_t index;
+    size_t links = 0;
+    int descriptor;
+
+    assert(mkdir(jail_path, 0700) == 0 && mkdir(out_path, 0700) == 0);
+    assert(mkdir(directory, 0700) == 0);
+    file = fopen(kept, "wb");
+    assert(file != NULL && fclose(file) == 0);
+    file = fopen(safe, "wb");
+    assert(file != NULL && fputs("i", file) >= 0 && fclose(file) == 0);
+    file = fopen(secret, "wb");
+    assert(file != NULL && fputs("secret", file) >= 0 && fclose(file) == 0);
+    canonical_jail = realpath(jail_path, NULL);
+    canonical_directory = realpath(directory, NULL);
+    assert(canonical_jail != NULL && canonical_directory != NULL);
+
+    /* The root that serves the addresses does not confine: the jail is the
+     * one the scan is handed, as a watch keeps the jail it was opened
+     * under. */
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    assert(ovc_file_create_backend(NULL, &create, &handle, &error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(error == NULL);
+    layer = (ovc_file_layer *)handle.state;
+    root_id = ovc_file_test_connection_id_for(
+        &handle, ovc_file_test_add_request(root_url));
+
+    assert(ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                        canonical_jail, false, NULL,
+                                        &snapshot, NULL) == NULL);
+    assert(snapshot.len == 1);
+    ovc_file_watch_snapshot_clear(&snapshot);
+
+    /* The directory's name becomes a link out of the jail once its path is
+     * resolved. */
+    g_ovc_file_test_swap_from = directory;
+    g_ovc_file_test_swap_aside = aside;
+    g_ovc_file_test_swap_target = out_path;
+    g_ovc_file_watch_test_resolved = ovc_file_test_swap_for_link;
+    error = ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                         canonical_jail, false, NULL,
+                                         &snapshot, NULL);
+    assert(g_ovc_file_watch_test_resolved == NULL);
+    assert(error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    ovc_file_error_destroy(error);
+    error = NULL;
+    /* The path as it was resolved now leads out; the lookup does not
+     * follow it. */
+    descriptor = open(canonical_directory, O_RDONLY | O_DIRECTORY);
+    assert(descriptor >= 0 && close(descriptor) == 0);
+    descriptor = -1;
+    assert(ovc_file_jail_lookup(canonical_directory, NULL, &descriptor) !=
+           0);
+    assert(ovc_file_jail_lookup_replaced(errno) && descriptor < 0);
+    assert(unlink(directory) == 0 && rename(aside, directory) == 0);
+
+    /* The directory holds a link out of the jail and is replaced, once it
+     * is open, by one whose link of that name stays inside. */
+    assert(symlink(secret, link) == 0);
+    g_ovc_file_test_swap_target = safe;
+    g_ovc_file_watch_test_link = ovc_file_test_swap_for_directory;
+    error = ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                         canonical_jail, false, NULL,
+                                         &snapshot, NULL);
+    assert(g_ovc_file_watch_test_link == NULL);
+    assert(error == NULL && snapshot.len == 2);
+    for (index = 0; index < snapshot.len; ++index) {
+        const char *address = snapshot.items[index].address;
+        size_t length = strlen(address);
+
+        if (length >= 2 && strcmp(address + length - 2, "/l") == 0) {
+            ++links;
+            assert(snapshot.items[index].info.size == 1);
+        }
+    }
+    assert(links == 1);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    assert(unlink(link) == 0 && rmdir(directory) == 0);
+    assert(rename(aside, directory) == 0 && unlink(link) == 0);
+
+    /* The directory's one file becomes a link out of the jail after the
+     * scan saw that it is a file. */
+    g_ovc_file_test_swap_target = secret;
+    g_ovc_file_watch_test_entry = ovc_file_test_swap_entry_for_link;
+    error = ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                         canonical_jail, false, NULL,
+                                         &snapshot, NULL);
+    assert(g_ovc_file_watch_test_entry == NULL);
+    assert(error == NULL && snapshot.len == 1);
+    assert(snapshot.items[0].info.is_regular &&
+           snapshot.items[0].info.size == 0);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    /* The link is what the next scan finds, and refuses. */
+    error = ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                         canonical_jail, false, NULL,
+                                         &snapshot, NULL);
+    assert(error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    ovc_file_error_destroy(error);
+    error = NULL;
+
+    free(root_id);
+    handle.vtable->drop(handle.state);
+    assert(unlink(kept) == 0 && rmdir(directory) == 0);
+    assert(unlink(safe) == 0 && unlink(secret) == 0);
+    assert(rmdir(out_path) == 0 && rmdir(jail_path) == 0);
+    free(canonical_directory);
+    free(canonical_jail);
+    free(secret);
+    free(safe);
+    free(link);
+    free(kept);
+    free(aside);
+    free(directory);
+    free(out_url);
+    free(jail_url);
+    free(out_path);
+    free(jail_path);
+}
+
+/* A scan under a jail whose own directory lies two names below one that
+ * others can rename in: a root nested in a wider root, or below the watched
+ * directory. A name above the jail is replaced by a link, after the scanned
+ * path was resolved, that leads to a tree outside holding a directory of
+ * the jail's name. The lookup follows no link at any name of the resolved
+ * path, the jail's own included, so that directory is not listed. */
+static void ovc_file_test_posix_watch_scan_follows_no_link_above_its_jail(
+    const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *error = NULL;
+    ovc_file_watch_snapshot snapshot;
+    ovc_file_layer *layer;
+    char *outer_url;
+    char *out_url;
+    char *outer = ovc_file_test_child_path(root_url, "nestouter", &outer_url);
+    char *out_path = ovc_file_test_child_path(root_url, "nestout", &out_url);
+    char *sub = ovc_path_join(outer, "sub");
+    char *aside = ovc_path_join(outer, "sub.aside");
+    char *inner = ovc_path_join(sub, "inner");
+    char *directory = ovc_path_join(inner, "d");
+    char *kept = ovc_path_join(directory, "kept");
+    char *out_inner = ovc_path_join(out_path, "inner");
+    char *out_directory = ovc_path_join(out_inner, "d");
+    char *secret = ovc_path_join(out_directory, "secret");
+    char *canonical_jail;
+    char *root_id;
+    FILE *file;
+
+    assert(mkdir(outer, 0700) == 0 && mkdir(sub, 0700) == 0);
+    assert(mkdir(inner, 0700) == 0 && mkdir(directory, 0700) == 0);
+    assert(mkdir(out_path, 0700) == 0 && mkdir(out_inner, 0700) == 0);
+    assert(mkdir(out_directory, 0700) == 0);
+    file = fopen(kept, "wb");
+    assert(file != NULL && fclose(file) == 0);
+    file = fopen(secret, "wb");
+    assert(file != NULL && fputs("secret", file) >= 0 && fclose(file) == 0);
+    canonical_jail = realpath(inner, NULL);
+    assert(canonical_jail != NULL);
+
+    /* The root that serves the addresses does not confine: the jail is the
+     * one the scan is handed. */
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    assert(ovc_file_create_backend(NULL, &create, &handle, &error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(error == NULL);
+    layer = (ovc_file_layer *)handle.state;
+    root_id = ovc_file_test_connection_id_for(
+        &handle, ovc_file_test_add_request(root_url));
+
+    assert(ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                        canonical_jail, false, NULL,
+                                        &snapshot, NULL) == NULL);
+    assert(snapshot.len == 1 && snapshot.items[0].info.size == 0);
+    ovc_file_watch_snapshot_clear(&snapshot);
+
+    g_ovc_file_test_swap_from = sub;
+    g_ovc_file_test_swap_aside = aside;
+    g_ovc_file_test_swap_target = out_path;
+    g_ovc_file_watch_test_resolved = ovc_file_test_swap_for_link;
+    error = ovc_file_watch_snapshot_scan(layer, directory, NULL,
+                                         canonical_jail, false, NULL,
+                                         &snapshot, NULL);
+    assert(g_ovc_file_watch_test_resolved == NULL);
+    assert(error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    ovc_file_error_destroy(error);
+    error = NULL;
+    assert(unlink(sub) == 0 && rename(aside, sub) == 0);
+
+    free(root_id);
+    handle.vtable->drop(handle.state);
+    assert(unlink(kept) == 0 && rmdir(directory) == 0);
+    assert(rmdir(inner) == 0 && rmdir(sub) == 0 && rmdir(outer) == 0);
+    assert(unlink(secret) == 0 && rmdir(out_directory) == 0);
+    assert(rmdir(out_inner) == 0 && rmdir(out_path) == 0);
+    free(canonical_jail);
+    free(secret);
+    free(out_directory);
+    free(out_inner);
+    free(kept);
+    free(directory);
+    free(inner);
+    free(aside);
+    free(sub);
+    free(out_url);
+    free(outer_url);
+    free(out_path);
+    free(outer);
+}
+
+/* A recursive watch whose address spells its directory otherwise than the
+ * root that serves it: a root that folds case and does not confine. A
+ * `confine_to_root` root below, which matches only the spelling the watch
+ * wrote, refuses a stat of an entry under that spelling, and the watch
+ * reports its events under that spelling too. So the descent looks for the
+ * jails of both spellings, and watches that wrote the directory differently
+ * do not share a scan. */
+static void ovc_file_test_posix_watch_descent_holds_to_the_written_spelling(
+    const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *error = NULL;
+    ovc_file_watch_snapshot snapshot;
+    ovc_file_watch_group group;
+    ovc_file_watch_member member;
+    ovc_file_layer *layer;
+    char *parent_url;
+    char *written_url;
+    char *out_url;
+    char *parent_path = ovc_file_test_child_path(root_url, "wparent",
+                                                 &parent_url);
+    char *written_path = ovc_file_test_child_path(root_url, "WPARENT",
+                                                  &written_url);
+    char *out_path = ovc_file_test_child_path(root_url, "wout", &out_url);
+    char *private_path = ovc_path_join(parent_path, "private");
+    char *private_url = ovc_path_join(written_url, "private");
+    char *link = ovc_path_join(private_path, "link");
+    char *secret = ovc_path_join(out_path, "secret");
+    char *written_link = ovc_path_join(written_url, "private/link");
+    char *served_link = ovc_path_join(parent_url, "private/link");
+    char *resolved;
+    char *jail;
+    char *parent_id;
+    char *private_id;
+    FILE *file;
+
+    assert(mkdir(parent_path, 0700) == 0 && mkdir(private_path, 0700) == 0);
+    assert(mkdir(out_path, 0700) == 0);
+    /* On a file system that folds case the two spellings name one entry
+     * already; elsewhere a link stands in for the second spelling. The case
+     * is built on the link. */
+    if (symlink(parent_path, written_path) != 0) {
+        assert(errno == EEXIST);
+        assert(rmdir(out_path) == 0 && rmdir(private_path) == 0);
+        assert(rmdir(parent_path) == 0);
+        goto done;
+    }
+    file = fopen(secret, "wb");
+    assert(file != NULL && fclose(file) == 0);
+    assert(symlink(secret, link) == 0);
+
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    assert(ovc_file_create_backend(NULL, &create, &handle, &error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(error == NULL);
+    layer = (ovc_file_layer *)handle.state;
+    parent_id = ovc_file_test_folding_connection_id(&handle, parent_url,
+                                                    false);
+    private_id = ovc_file_test_confined_connection_id(&handle, private_url);
+
+    /* The watch's address is served by the folding root, under that root's
+     * spelling and no jail. */
+    jail = NULL;
+    resolved = ovc_file_resolve_path_impl(layer, written_url, NULL, &error,
+                                          NULL, &jail);
+    assert(resolved != NULL && error == NULL && jail == NULL);
+    assert(strcmp(resolved, parent_path) == 0);
+    free(resolved);
+    /* The link is refused under the spelling the watch wrote and followed
+     * under the folding root's own. */
+    resolved = ovc_file_resolve_path(layer, written_link, NULL, &error);
+    assert(resolved == NULL && error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    ovc_file_error_destroy(error);
+    error = NULL;
+    resolved = ovc_file_resolve_path(layer, served_link, NULL, &error);
+    assert(resolved != NULL && error == NULL);
+    free(resolved);
+
+    error = ovc_file_watch_snapshot_scan(layer, parent_path, written_path,
+                                         NULL, true, NULL, &snapshot, NULL);
+    assert(error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    ovc_file_error_destroy(error);
+    error = NULL;
+    assert(ovc_file_watch_snapshot_scan(layer, parent_path, NULL, NULL, true,
+                                        NULL, &snapshot, NULL) == NULL);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    assert(unlink(link) == 0);
+    assert(ovc_file_watch_snapshot_scan(layer, parent_path, written_path,
+                                        NULL, true, NULL, &snapshot,
+                                        NULL) == NULL);
+    assert(snapshot.len != 0);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    /* An entry whose written spelling cannot be built fails the scan: it
+     * does not go on under the other spelling alone, and nothing of the
+     * scan so far is kept. */
+    g_ovc_file_watch_test_fail_written_join = true;
+    error = ovc_file_watch_snapshot_scan(layer, parent_path, written_path,
+                                         NULL, true, NULL, &snapshot, NULL);
+    assert(!g_ovc_file_watch_test_fail_written_join);
+    assert(error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_Transient);
+    assert(snapshot.len == 0);
+    ovc_file_error_destroy(error);
+    error = NULL;
+
+    memset(&group, 0, sizeof(group));
+    memset(&member, 0, sizeof(member));
+    group.path = parent_path;
+    group.written_path = written_path;
+    group.recursive = true;
+    member.path = parent_path;
+    member.written_path = written_path;
+    member.recursive = true;
+    assert(ovc_file_watch_group_serves(&group, &member));
+    member.written_path = parent_path;
+    assert(!ovc_file_watch_group_serves(&group, &member));
+
+    free(private_id);
+    free(parent_id);
+    handle.vtable->drop(handle.state);
+    assert(unlink(secret) == 0 && unlink(written_path) == 0);
+    assert(rmdir(out_path) == 0 && rmdir(private_path) == 0);
+    assert(rmdir(parent_path) == 0);
+done:
+    free(served_link);
+    free(written_link);
+    free(secret);
+    free(link);
+    free(private_url);
+    free(private_path);
+    free(out_url);
+    free(written_url);
+    free(parent_url);
+    free(out_path);
+    free(written_path);
+    free(parent_path);
+}
+
+/* A watch scan under a jail. The jail a watch keeps is the one its address
+ * resolved under, handed back by that resolve. An entry is described from
+ * the path the scan listed, so that path and the directory listed are what
+ * the jail checks: an address may resolve to another entry, under a
+ * narrower root that folds case. Two jails neither of which encloses the
+ * other refuse the scan. */
+static void ovc_file_test_posix_watch_scan_holds_to_its_jail(
+    const char *root_url)
+{
+    OvStoragePlugin_CreateBackendRequest create;
+    OvStoragePlugin_LayerHandle handle;
+    OvStoragePlugin_Error *error = NULL;
+    ovc_file_watch_snapshot snapshot;
+    ovc_file_layer *layer;
+    char *jail_url;
+    char *out_url;
+    char *jail_path = ovc_file_test_child_path(root_url, "scanjail", &jail_url);
+    char *out_path = ovc_file_test_child_path(root_url, "scanout", &out_url);
+    char *upper = ovc_path_join(jail_path, "Sub");
+    char *lower = ovc_path_join(jail_path, "sub");
+    char *upper_url = ovc_path_join(jail_url, "Sub");
+    char *lower_url = ovc_path_join(jail_url, "sub");
+    char *inside = ovc_path_join(jail_path, "inside");
+    char *kept = ovc_path_join(inside, "kept");
+    char *secret = ovc_path_join(out_path, "secret");
+    char *link = ovc_path_join(upper, "entry");
+    char *plain = ovc_path_join(lower, "entry");
+    char *address = ovc_path_join(jail_url, "sub/entry");
+    char *out_address = ovc_path_join(out_url, "secret");
+    char *canonical_jail;
+    char *canonical_out;
+    char *canonical_upper;
+    char *resolved;
+    char *jail;
+    char *jail_id;
+    char *out_id;
+    char *upper_id;
+    char *root_id;
+    char *root_path;
+    char *lower_id = NULL;
+    FILE *file;
+    bool folds;
+
+    assert(mkdir(jail_path, 0700) == 0 && mkdir(out_path, 0700) == 0);
+    assert(mkdir(upper, 0700) == 0);
+    /* Where the file system folds case itself the two are one directory,
+     * and no address can be spelled as another entry. */
+    folds = mkdir(lower, 0700) != 0;
+    assert(!folds || errno == EEXIST);
+    file = fopen(secret, "wb");
+    assert(file != NULL && fclose(file) == 0);
+    canonical_jail = realpath(jail_path, NULL);
+    canonical_out = realpath(out_path, NULL);
+    canonical_upper = realpath(upper, NULL);
+    assert(canonical_jail != NULL && canonical_out != NULL &&
+           canonical_upper != NULL);
+
+    create = ovc_file_test_create_backend_request();
+    memset(&handle, 0, sizeof(handle));
+    assert(ovc_file_create_backend(NULL, &create, &handle, &error) ==
+           OvStoragePlugin_FFI_STATUS_OK);
+    assert(error == NULL);
+    layer = (ovc_file_layer *)handle.state;
+    jail_id = ovc_file_test_confined_connection_id(&handle, jail_url);
+    out_id = ovc_file_test_connection_id_for(
+        &handle, ovc_file_test_add_request(out_url));
+    root_id = ovc_file_test_connection_id_for(
+        &handle, ovc_file_test_add_request(root_url));
+    root_path = ovc_file_url_to_path(root_url, &error);
+    assert(root_path != NULL && error == NULL);
+
+    if (!folds) {
+        file = fopen(plain, "wb");
+        assert(file != NULL && fclose(file) == 0);
+        assert(symlink(secret, link) == 0);
+        lower_id = ovc_file_test_folding_connection_id(&handle, lower_url,
+                                                       false);
+        /* The narrower root spells `Sub/entry` as `sub/entry`, a file inside
+         * the jail, while the scan describes the link beside it. */
+        error = ovc_file_watch_snapshot_scan(layer, upper, NULL, canonical_jail,
+                                             false, NULL, &snapshot, NULL);
+        assert(error != NULL &&
+               error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+        ovc_file_error_destroy(error);
+        error = NULL;
+        /* A scan that starts above the jail, under a root that does not
+         * confine, takes the jail up where it descends into it. */
+        error = ovc_file_watch_snapshot_scan(layer, root_path, NULL, NULL, true,
+                                             NULL, &snapshot, NULL);
+        assert(error != NULL &&
+               error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+        ovc_file_error_destroy(error);
+        error = NULL;
+        assert(unlink(link) == 0);
+        assert(ovc_file_watch_snapshot_scan(layer, root_path, NULL, NULL, true,
+                                            NULL, &snapshot, NULL) == NULL);
+        ovc_file_watch_snapshot_clear(&snapshot);
+        /* The resolve hands back the jail it held the path to, also when a
+         * narrower root that does not confine serves the address. */
+        jail = NULL;
+        resolved = ovc_file_resolve_path_impl(layer, address, NULL, &error,
+                                              NULL, &jail);
+        assert(resolved != NULL && error == NULL);
+        assert(jail != NULL && strcmp(jail, canonical_jail) == 0);
+        free(resolved);
+        free(jail);
+        assert(unlink(plain) == 0);
+        /* The scanned directory is itself a link, which the narrower root
+         * spells as the directory beside it. Led inside the jail it is
+         * listed; redirected out of it, the ordinary files it then lists
+         * are not described. */
+        assert(rmdir(upper) == 0 && mkdir(inside, 0700) == 0);
+        file = fopen(kept, "wb");
+        assert(file != NULL && fclose(file) == 0);
+        assert(symlink(inside, upper) == 0);
+        error = ovc_file_watch_snapshot_scan(layer, upper, NULL, canonical_jail,
+                                             false, NULL, &snapshot, NULL);
+        assert(error == NULL && snapshot.len == 1);
+        ovc_file_watch_snapshot_clear(&snapshot);
+        assert(unlink(upper) == 0 && symlink(out_path, upper) == 0);
+        error = ovc_file_watch_snapshot_scan(layer, upper, NULL, canonical_jail,
+                                             false, NULL, &snapshot, NULL);
+        assert(error != NULL &&
+               error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+        ovc_file_error_destroy(error);
+        error = NULL;
+        assert(unlink(upper) == 0 && mkdir(upper, 0700) == 0);
+        assert(unlink(kept) == 0 && rmdir(inside) == 0);
+    }
+    jail = NULL;
+    resolved = ovc_file_resolve_path_impl(layer, jail_url, NULL, &error, NULL,
+                                          &jail);
+    assert(resolved != NULL && error == NULL);
+    assert(jail != NULL && strcmp(jail, canonical_jail) == 0);
+    free(resolved);
+    free(jail);
+    jail = canonical_out;
+    resolved = ovc_file_resolve_path_impl(layer, out_address, NULL, &error,
+                                          NULL, &jail);
+    assert(resolved != NULL && error == NULL && jail == NULL);
+    free(resolved);
+
+    /* A watch keeps its jail while the connections change. The jail it was
+     * opened under and the one that encloses its path now are held to
+     * together when one is inside the other, and refuse the scan when
+     * neither is, whichever is the longer. */
+    assert(ovc_file_watch_snapshot_scan(layer, jail_path, NULL, canonical_jail,
+                                        false, NULL, &snapshot, NULL) == NULL);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    error = ovc_file_watch_snapshot_scan(layer, jail_path, NULL, canonical_out,
+                                         false, NULL, &snapshot, NULL);
+    assert(error != NULL &&
+           error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    ovc_file_error_destroy(error);
+    {
+        const char *narrower = NULL;
+
+        assert(ovc_file_narrower_jail(NULL, NULL, &narrower) &&
+               narrower == NULL);
+        assert(ovc_file_narrower_jail(canonical_jail, NULL, &narrower) &&
+               narrower == canonical_jail);
+        assert(ovc_file_narrower_jail(canonical_upper, canonical_jail,
+                                      &narrower) &&
+               narrower == canonical_upper);
+        assert(ovc_file_narrower_jail(canonical_jail, canonical_upper,
+                                      &narrower) &&
+               narrower == canonical_upper);
+        assert(!ovc_file_narrower_jail(canonical_jail, canonical_out,
+                                       &narrower) &&
+               narrower == NULL);
+    }
+
+    /* The innermost of the jails around a path is the one inside all the
+     * others. Two roots that fold case both enclose the one spelling while
+     * they are two directories: neither is inside the other, so there is
+     * no innermost and the scan is refused. */
+    upper_id = ovc_file_test_folding_connection_id(&handle, upper_url, true);
+    jail = NULL;
+    assert(ovc_file_innermost_jail(layer, upper, upper, &jail));
+    assert(jail != NULL && strcmp(jail, canonical_upper) == 0);
+    free(jail);
+    if (!folds) {
+        char *other_id = ovc_file_test_folding_connection_id(&handle,
+                                                             lower_url, true);
+
+        jail = canonical_out;
+        assert(!ovc_file_innermost_jail(layer, upper, upper, &jail) &&
+               jail == NULL);
+        error = ovc_file_watch_snapshot_scan(layer, upper, NULL, NULL, false,
+                                             NULL, &snapshot, NULL);
+        assert(error != NULL &&
+               error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+        ovc_file_error_destroy(error);
+        free(other_id);
+    }
+
+    free(root_path);
+    free(root_id);
+    free(upper_id);
+    free(lower_id);
+    free(out_id);
+    free(jail_id);
+    handle.vtable->drop(handle.state);
+    assert(unlink(secret) == 0);
+    if (!folds) {
+        assert(rmdir(lower) == 0);
+    }
+    assert(rmdir(upper) == 0);
+    assert(rmdir(out_path) == 0 && rmdir(jail_path) == 0);
+    free(canonical_upper);
+    free(canonical_out);
+    free(canonical_jail);
+    free(out_address);
+    free(address);
+    free(plain);
+    free(link);
+    free(secret);
+    free(kept);
+    free(inside);
+    free(lower_url);
+    free(upper_url);
+    free(lower);
+    free(upper);
+    free(out_url);
+    free(jail_url);
+    free(out_path);
+    free(jail_path);
+}
+
+/*
+ * `confine_to_root` is the realpath jail, off unless a connection asks for
+ * it. An unconfined root follows a symlink that leaves it and answers the
+ * in-memory root lookup without touching the filesystem. A confined root
+ * refuses the same address, and its jail also holds for an address a
+ * narrower, unconfined root serves. A value that is not a boolean is refused.
+ */
+static void ovc_file_test_posix_confine_to_root(const char *root_url)
+{
+    static const char *const names[] = {"jail", "jail/inner", "outside"};
+    char *urls[3];
+    char *paths[3];
+    char *escape_url;
+    char *escape_path;
+    char *address;
+    size_t index;
+    size_t pass;
+
+    for (index = 0; index < 3; ++index) {
+        paths[index] = ovc_file_test_child_path(root_url, names[index],
+                                                &urls[index]);
+        assert(mkdir(paths[index], 0700) == 0);
+    }
+    escape_path = ovc_file_test_child_path(root_url, "jail/inner/escape",
+                                           &escape_url);
+    assert(symlink(paths[2], escape_path) == 0);
+    address = ovc_path_join(escape_url, "child.usd");
+    assert(address != NULL);
+
+    /* Pass 0: `jail` unconfined. Pass 1: `jail` confined. Pass 2: `jail`
+     * confined with the narrower `jail/inner` unconfined beside it. */
+    for (pass = 0; pass < 3; ++pass) {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error = NULL;
+        OvStoragePlugin_RootInfoForRequest request;
+        OvStoragePlugin_RootInfo *info = NULL;
+        OvStoragePlugin_Error *error = NULL;
+        ovc_file_test_completion completion;
+        char *jail_id;
+        char *inner_id = NULL;
+        bool ready;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        jail_id = pass == 0
+            ? ovc_file_test_connection_id(&handle, urls[0])
+            : ovc_file_test_confined_connection_id(&handle, urls[0]);
+        if (pass == 2) {
+            inner_id = ovc_file_test_connection_id(&handle, urls[1]);
+        }
+        memset(&request, 0, sizeof(request));
+        request.struct_size = sizeof(request);
+        request.url.ptr = address;
+        request.url.len = strlen(address);
+        ready = handle.vtable->root_info_for_cached(handle.state, &request,
+                                                  &info, &error);
+        ovc_file_test_root_info_call(&handle, address, &completion);
+        if (pass == 0) {
+            assert(ready && error == NULL && info != NULL);
+            assert(info->root.len == strlen(urls[0]) + 1);
+            ovc_file_root_info_clear(info);
+            ovc_abi_free(info);
+            ovc_file_test_expect_success(
+                "root_info_for through a link out of an unconfined root",
+                &completion);
+            ovc_file_root_info_clear(
+                (OvStoragePlugin_RootInfo *)completion.result);
+            ovc_abi_free(completion.result);
+        } else {
+            /* The jail has to resolve the link, so the in-memory lookup
+             * declines and the async one reports the refusal. */
+            assert(!ready && info == NULL && error == NULL);
+            ovc_file_test_expect_error(
+                pass == 1 ? "root_info_for through a link out of a confined root"
+                          : "root_info_for under a narrower root in a jail",
+                &completion,
+                OvStoragePlugin_ErrorCode_PermissionDenied,
+                "resolves outside the configured root");
+        }
+        {
+            /* What a watch scan checks its directories against: the jail,
+             * also under the narrower root that does not confine. */
+            char *jail = NULL;
+            char *expected = pass == 0 ? NULL : realpath(paths[0], NULL);
+
+            assert(ovc_file_innermost_jail((ovc_file_layer *)handle.state,
+                                           paths[1], paths[1], &jail));
+            assert((jail == NULL) == (expected == NULL));
+            assert(jail == NULL || strcmp(jail, expected) == 0);
+            free(expected);
+            free(jail);
+            jail = NULL;
+            assert(ovc_file_innermost_jail((ovc_file_layer *)handle.state,
+                                           paths[2], paths[2], &jail) &&
+                   jail == NULL);
+        }
+        free(inner_id);
+        free(jail_id);
+        handle.vtable->drop(handle.state);
+    }
+
+    {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error = NULL;
+        OvStoragePlugin_LayerConnectionRequest request;
+        ovc_file_test_completion completion;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        assert(ovc_file_create_backend(NULL, &create, &handle, &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        request = ovc_file_test_add_confined_request(urls[0]);
+        request.connection.config.ptr[1].value.tag =
+            OvStoragePlugin_ConfigValueTag_String;
+        request.connection.config.ptr[1].value.string_value =
+            ovc_file_owned_string("yes");
+        ovc_file_test_completion_init(&completion);
+        handle.vtable->add_connection(handle.state, &request, NULL,
+                                      ovc_file_test_complete, &completion);
+        ovc_file_test_expect_error("add_connection with a non-boolean jail",
+                                   &completion,
+                                   OvStoragePlugin_ErrorCode_InvalidArgument,
+                                   "`confine_to_root` must be a boolean");
+        handle.vtable->drop(handle.state);
+    }
+
+    assert(unlink(escape_path) == 0);
+    free(address);
+    free(escape_path);
+    free(escape_url);
+    for (index = 3; index-- > 0;) {
+        assert(rmdir(paths[index]) == 0);
+        free(paths[index]);
+        free(urls[index]);
+    }
+}
+
+/* On POSIX the scheme root is the native `/`: every spelling of it is one
+ * connection root, published as `file:///`, and one address under it. */
+static void ovc_file_test_posix_scheme_root_is_native_root(void)
+{
+    size_t spelling;
+
+    for (spelling = 0; spelling < OVC_FILE_TEST_SCHEME_ROOT_SPELLINGS;
+         ++spelling) {
+        OvStoragePlugin_CreateBackendRequest create;
+        OvStoragePlugin_LayerHandle handle;
+        OvStoragePlugin_Error *factory_error;
+        OvStoragePlugin_ListAddressRootsResult *roots;
+        ovc_file_test_completion completion;
+        char *connection_id;
+        size_t index;
+
+        create = ovc_file_test_create_backend_request();
+        memset(&handle, 0, sizeof(handle));
+        factory_error = NULL;
+        assert(ovc_file_create_backend(NULL, &create, &handle,
+                                       &factory_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(factory_error == NULL);
+        connection_id = ovc_file_test_connection_id(
+            &handle, ovc_file_test_scheme_root_spellings[spelling]);
+        roots = ovc_file_test_address_roots(&handle);
+        assert(roots->snapshot.roots.len == 1);
+        assert(ovc_file_slice_equals(&roots->snapshot.roots.ptr[0].root,
+                                     OVC_FILE_SCHEME_ROOT));
+        ovc_file_test_address_roots_free(roots);
+        for (index = 0; index < OVC_FILE_TEST_SCHEME_ROOT_SPELLINGS; ++index) {
+            OvStoragePlugin_RootInfo *root;
+            OvStoragePlugin_ObjectInfo *info;
+
+            ovc_file_test_root_info_call(
+                &handle, ovc_file_test_scheme_root_spellings[index],
+                &completion);
+            ovc_file_test_expect_success("root_info_for the native root",
+                                         &completion);
+            root = (OvStoragePlugin_RootInfo *)completion.result;
+            assert(ovc_file_slice_equals(&root->root, OVC_FILE_SCHEME_ROOT));
+            assert(root->connection_id.present);
+            assert(ovc_file_slice_equals(&root->connection_id.value.id,
+                                         connection_id));
+            ovc_file_root_info_clear(root);
+            ovc_abi_free(root);
+
+            ovc_file_test_stat_call(
+                &handle, ovc_file_test_scheme_root_spellings[index],
+                &completion);
+            ovc_file_test_expect_success("stat the native root", &completion);
+            info = (OvStoragePlugin_ObjectInfo *)completion.result;
+            assert(info->kind == OvStoragePlugin_ObjectKindV1_Directory);
+            assert(info->mtime_unix_ms.present);
+            ovc_file_object_info_clear(info);
+            ovc_abi_free(info);
+        }
+        free(connection_id);
+        handle.vtable->drop(handle.state);
+    }
+}
+#endif
 
 static void ovc_file_test_namespace_slots(
     OvStoragePlugin_LayerHandle *handle)
@@ -11301,6 +20945,198 @@ static void ovc_file_test_namespace_slots(
     assert(handle->vtable->write_stream ==
            OVSTORAGE_UNSUPPORTED_VTABLE.write_stream);
 }
+
+#if defined(_WIN32)
+static void ovc_file_test_win32_stat_primitives(OvStoragePlugin_LayerHandle *handle,
+                                                const char *directory,
+                                                const char *root_url)
+{
+    static const DWORD refusals[] = {
+        ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION
+    };
+    static const char *const refused_names[] = {
+        "absent.bin", "entry.*", "entry.?in", "entry<", "entry>", "entry\""
+    };
+    char *path = ovc_path_join(directory, "entry.bin");
+    char *address = ovc_file_join_address(root_url, "entry.bin", false);
+    char *sibling = ovc_file_join_address(root_url, "sibling.bin", false);
+    ovc_file_item_vector page = {0};
+    ovc_file_watch_snapshot snapshot, hinted;
+    ovc_file_test_completion completion;
+    wchar_t *wide;
+    HANDLE file;
+    DWORD written;
+    DWORD error;
+    DWORD attributes;
+    ovc_file_stat expected;
+    ovc_file_stat actual;
+    FILE_DISPOSITION_INFO disposition;
+    size_t i;
+
+    assert(path != NULL);
+    wide = ovc_file_utf8_to_wide(path);
+    assert(wide != NULL);
+    file = ovc_win32_create_file(wide, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 ovc_win32_transient_deadline());
+    assert(file != INVALID_HANDLE_VALUE);
+    assert(WriteFile(file, "abc", 3, &written, NULL) && written == 3);
+    assert(CloseHandle(file));
+    assert(ovc_file_native_stat_path(path, &expected) == 0);
+    assert(expected.is_regular && expected.size == 3);
+    ovc_file_test_write(handle, sibling, (const uint8_t *)"s", 1);
+    for (i = 0; i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+        ovc_file_test_win32_refuse_attributes("ENTRY.BIN", refusals[i]);
+        assert(ovc_file_native_stat_path_raw(path, &actual, &error, false) == -1);
+        assert(error == refusals[i] && errno == EACCES);
+        assert(ovc_file_native_stat_path_or_link(path, &actual, false) == -1);
+        assert(errno == EACCES);
+        assert(ovc_file_native_stat_path_ex(path, &actual, NULL) == 0);
+        assert(actual.is_regular && !actual.is_directory);
+        assert(actual.readonly == expected.readonly);
+        assert(actual.size == expected.size);
+        assert(actual.mtime_unix_nanos == expected.mtime_unix_nanos);
+        assert(ovc_file_native_stat_path(directory, &actual) == 0);
+        assert(ovc_file_native_realpath(path) == NULL && errno == EACCES);
+        assert(ovc_file_win32_stat_child(INVALID_HANDLE_VALUE, L"entry.bin",
+                                         &actual, &attributes, &error) == -1);
+        assert(error == refusals[i]);
+    }
+    ovc_file_test_stat(handle, address, 3);
+    ovc_file_test_drain_list(
+        ovc_file_test_list_open(handle, root_url, 0, NULL), &page);
+    assert(page.len == 2);
+    assert(ovc_file_slice_equals(&page.items[0].address, address));
+    assert(page.items[0].kind == OvStoragePlugin_ObjectKindV1_File);
+    assert(page.items[0].size.present && page.items[0].size.value == expected.size);
+    assert(page.items[0].mtime_unix_ms.present &&
+           page.items[0].mtime_unix_ms.value == expected.mtime_unix_ms);
+    assert(ovc_file_slice_equals(&page.items[1].address, sibling));
+    ovc_file_item_vector_clear(&page);
+    assert(ovc_file_watch_snapshot_scan(handle->state, directory, NULL, NULL,
+                                        false, NULL, &snapshot, NULL) == NULL);
+    assert(snapshot.len == 2 && strcmp(snapshot.items[1].address, sibling) == 0);
+    assert(strcmp(snapshot.items[0].address, address) == 0);
+    assert(snapshot.items[0].has_record && snapshot.items[0].info.is_regular);
+    assert(snapshot.items[0].info.size == expected.size);
+    assert(snapshot.items[0].info.mtime_unix_nanos == expected.mtime_unix_nanos);
+    for (i = 0; i < sizeof(refused_names) / sizeof(refused_names[0]); ++i) {
+        char *refused = ovc_path_join(directory, refused_names[i]);
+
+        assert(refused != NULL);
+        ovc_file_test_win32_refuse_attributes(refused_names[i],
+                                              ERROR_LOCK_VIOLATION);
+        assert(ovc_file_native_stat_path_ex(refused, &actual, &error) == -1);
+        assert(error == ERROR_LOCK_VIOLATION && errno == EACCES);
+        free(refused);
+    }
+    /* This code also maps to EACCES, but does not permit a record fallback. */
+    ovc_file_test_win32_refuse_attributes("entry.bin", ERROR_USER_MAPPED_FILE);
+    assert(ovc_file_native_stat_path_ex(path, &actual, &error) == -1);
+    assert(error == ERROR_USER_MAPPED_FILE && errno == EACCES);
+    /* A port-woken scan reuses the unchanged record even when a fresh stat
+     * would fail with this error. */
+    assert(ovc_file_watch_snapshot_scan(handle->state, directory, NULL, NULL,
+                                        false,
+                                        &snapshot, &hinted, NULL) == NULL);
+    assert(hinted.len == 2 && strcmp(hinted.items[0].address, address) == 0);
+    assert(hinted.items[0].info.size == expected.size);
+    ovc_file_watch_snapshot_clear(&hinted);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    ovc_file_test_win32_refuse_attributes(NULL, 0);
+    assert(ovc_file_native_stat_path(path, &actual) == 0);
+
+    /* The name still has a directory record while this handle holds the delete. */
+    file = ovc_win32_open_for_delete(wide, 0, 0);
+    assert(file != INVALID_HANDLE_VALUE);
+    disposition.DeleteFile = TRUE;
+    assert(ovc_win32_set_information(file, FileDispositionInfo,
+                                     &disposition, (DWORD)sizeof(disposition)));
+    assert(ovc_file_native_stat_path_raw(path, &actual, &error, false) == -1);
+    assert((error == ERROR_ACCESS_DENIED || error == ERROR_DELETE_PENDING) &&
+           errno == EACCES);
+    assert(ovc_file_native_stat_path_ex(path, &actual, &error) == -1);
+    assert(error == ERROR_FILE_NOT_FOUND && errno == ENOENT);
+    ovc_file_test_stat_call(handle, address, &completion);
+    ovc_file_test_expect_error("stat delete-pending file", &completion,
+                               OvStoragePlugin_ErrorCode_NotFound, NULL);
+    ovc_file_test_drain_list(
+        ovc_file_test_list_open(handle, root_url, 0, NULL), &page);
+    assert(page.len == 1 && ovc_file_slice_equals(&page.items[0].address, sibling));
+    ovc_file_item_vector_clear(&page);
+    assert(ovc_file_watch_snapshot_scan(handle->state, directory, NULL, NULL,
+                                        false, NULL, &snapshot, NULL) == NULL);
+    assert(snapshot.len == 1 && strcmp(snapshot.items[0].address, sibling) == 0);
+    ovc_file_watch_snapshot_clear(&snapshot);
+    assert(CloseHandle(file));
+    ovc_file_test_delete(handle, sibling);
+    free(sibling);
+    free(address);
+    free(wide);
+    free(path);
+}
+
+/* A primitive's stage and Win32 code reach the error built from its errno,
+ * after a path long enough to fill ovc_file_error's buffer; the record is
+ * read once; and an errno set by ovc_errno_set afterwards is never described
+ * by it. */
+static void ovc_file_test_win32_failure_detail(void)
+{
+    ovc_win32_failure failure;
+    ovc_win32_failure read_back;
+    OvStoragePlugin_Error *error;
+    char path[1400];
+    size_t index;
+
+    memset(&failure, 0, sizeof(failure));
+    failure.stage = OVC_WIN32_STAGE_OPEN_FOR_DELETE;
+    failure.error_code = ERROR_SHARING_VIOLATION;
+    failure.fallback_code = ERROR_NOT_SUPPORTED;
+    failure.attempts = 3;
+    failure.deadline_expired = 1;
+    memcpy(path, "C:\\held\\", 8);
+    for (index = 8; index < sizeof(path) - 1; ++index) {
+        path[index] = (char)('a' + index % 26);
+    }
+    path[sizeof(path) - 1] = '\0';
+
+    ovc_win32_transient_note_failure(ERROR_SHARING_VIOLATION, L"held", 0,
+                                     &failure);
+    ovc_win32_set_errno(ERROR_SHARING_VIOLATION);
+    error = ovc_file_native_error(errno, "delete file", path);
+    assert(error->code == OvStoragePlugin_ErrorCode_PermissionDenied);
+    assert(error->message_len > 1024);
+    {
+        static const char expected[] =
+            " (open for delete: Win32 error 32; fallback from Win32 error 50;"
+            " deadline passed after 3 attempts)";
+        size_t expected_len = sizeof(expected) - 1;
+
+        assert(error->message_len > expected_len);
+        assert(memcmp(error->message_ptr + error->message_len - expected_len,
+                      expected, expected_len) == 0);
+    }
+    ovc_file_error_destroy(error);
+    /* Read once. */
+    assert(!ovc_win32_errno_failure(EACCES, &read_back));
+
+    /* A later EACCES of the C source's own is not described by it. */
+    ovc_win32_transient_note_failure(ERROR_SHARING_VIOLATION, L"held", 0,
+                                     &failure);
+    ovc_win32_set_errno(ERROR_SHARING_VIOLATION);
+    ovc_errno_set(EACCES);
+    assert(!ovc_win32_errno_failure(EACCES, &read_back));
+    error = ovc_file_native_error(EACCES, "delete file", "C:\\other");
+    assert(memchr(error->message_ptr, '(', error->message_len) == NULL);
+    ovc_file_error_destroy(error);
+
+    /* Nor is a Win32 error that is not the primitive's. */
+    ovc_win32_transient_note_failure(ERROR_SHARING_VIOLATION, L"held", 0,
+                                     &failure);
+    ovc_win32_set_errno(ERROR_ACCESS_DENIED);
+    assert(!ovc_win32_errno_failure(EACCES, &read_back));
+}
+#endif
 
 int main(void)
 {
@@ -11327,6 +21163,9 @@ int main(void)
     static const uint8_t first_payload[] = "pure C file backend";
     static const uint8_t second_payload[] = "pagination";
 
+#if defined(_WIN32)
+    ovc_file_test_win32_failure_detail();
+#endif
     assert(ovc_file_is_internal_entry(".object.123.45.6.tmp"));
     assert(ovc_file_is_internal_entry(
         ".ovstorage-stage.123.45.6.tmp"));
@@ -11380,15 +21219,20 @@ int main(void)
      * publishes, which is the routing failure in the C host, and it made the
      * two hosts disagree about which addresses route.  A sibling whose name
      * merely starts with the root's is still outside it. */
-    assert(ovc_file_path_has_prefix("/data/root", "/data/root/"));
-    assert(ovc_file_path_has_prefix("/data/root/", "/data/root/"));
-    assert(ovc_file_path_has_prefix("/data/root/a.txt", "/data/root/"));
-    assert(ovc_file_path_has_prefix("/data/root", "/data/root"));
-    assert(ovc_file_path_has_prefix("/data/root/a.txt", "/data/root"));
-    assert(!ovc_file_path_has_prefix("/data/rootx", "/data/root/"));
-    assert(!ovc_file_path_has_prefix("/data/rootx", "/data/root"));
-    assert(!ovc_file_path_has_prefix("/data/roo", "/data/root/"));
-    assert(ovc_file_path_has_prefix("/anything", "/"));
+    assert(ovc_file_path_has_prefix("/data/root", "/data/root/", false));
+    assert(ovc_file_path_has_prefix("/data/root/", "/data/root/", false));
+    assert(ovc_file_path_has_prefix("/data/root/a.txt", "/data/root/", false));
+    assert(ovc_file_path_has_prefix("/data/root", "/data/root", false));
+    assert(ovc_file_path_has_prefix("/data/root/a.txt", "/data/root", false));
+    assert(!ovc_file_path_has_prefix("/data/rootx", "/data/root/", false));
+    assert(!ovc_file_path_has_prefix("/data/rootx", "/data/root", false));
+    assert(!ovc_file_path_has_prefix("/data/roo", "/data/root/", false));
+    assert(ovc_file_path_has_prefix("/anything", "/", false));
+    assert(ovc_file_path_has_prefix("/data/root/a", "/Data/Root/", true));
+    assert(!ovc_file_path_has_prefix("/data/root/a", "/Data/Root/", false));
+    assert(!ovc_file_path_has_prefix("/data/rootx/a", "/Data/Root/", true));
+    assert(!ovc_file_path_has_prefix("/data/roo", "/Data/Root/", true));
+    assert(!ovc_file_path_has_prefix("/data/\xc3\xa9/a", "/data/\xc3\x89/", true));
     assert(ovc_file_canonical_path_has_prefix("/data/root", "/data/root/"));
     assert(ovc_file_canonical_path_has_prefix("/data/root/a", "/data/root/"));
     assert(!ovc_file_canonical_path_has_prefix("/data/rootx", "/data/root/"));
@@ -11407,8 +21251,10 @@ int main(void)
                                 L"ovc",
                                 0,
                                 directory_wide) != 0);
-        assert(DeleteFileW(directory_wide));
-        assert(CreateDirectoryW(directory_wide, NULL));
+        assert(ovc_win32_delete_file(directory_wide, ovc_win32_transient_deadline_after(
+            OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS)));
+        assert(ovc_win32_create_directory(
+            directory_wide, NULL, ovc_win32_transient_deadline()));
         directory = ovc_file_wide_name_to_utf8(directory_wide);
         assert(directory != NULL);
     }
@@ -11431,18 +21277,134 @@ int main(void)
     assert(handle.state != NULL);
     assert(handle.vtable != NULL);
 
+#if defined(_WIN32)
+    /* The file layer is unscoped before a connection is added. */
+    ovc_file_test_win32_stat_primitives(&handle, directory, root_url);
+#endif
     connection_id = ovc_file_test_connection_id(&handle, root_url);
+#if defined(_WIN32)
+    /* The same entries now resolve through the connection's root. */
+    ovc_file_test_win32_stat_primitives(&handle, directory, root_url);
+    /* And through a `confine_to_root` jail, whose canonical check places an
+     * entry that refuses its attribute open by its parent. */
+    {
+        OvStoragePlugin_CreateBackendRequest confined_create =
+            ovc_file_test_create_backend_request();
+        OvStoragePlugin_LayerHandle confined;
+        OvStoragePlugin_Error *confined_error = NULL;
+        char *confined_id;
+
+        memset(&confined, 0, sizeof(confined));
+        assert(ovc_file_create_backend(NULL, &confined_create, &confined,
+                                       &confined_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(confined_error == NULL);
+        confined_id = ovc_file_test_confined_connection_id(&confined,
+                                                           root_url);
+        ovc_file_test_win32_stat_primitives(&confined, directory, root_url);
+        free(confined_id);
+        confined.vtable->drop(confined.state);
+    }
+#endif
     ovc_file_test_introspection(&handle, root_url);
     ovc_file_test_empty_list(&handle, root_url);
+    /* Every spelling `url` 2.x parses to host None and path `/`, which is
+     * the Rust host's is_file_scheme_root test. */
+    {
+        static const char *const roots[] = {
+            "file:",           "file:/",          "file://",
+            "file:///",        "file:////",       "file:///.",
+            "file:///..",      "file:///./",      "file:/.",
+            "file:.",          "file:./",         "file:///%2E",
+            "file:///%2e%2E/", "file:\\",        "file:///\\",
+            "file://localhost", "file://localhost/", "FILE://LOCALHOST/",
+            "file://localhost/.",
+        };
+        size_t root_index;
+
+        for (root_index = 0; root_index < sizeof(roots) / sizeof(roots[0]);
+             ++root_index) {
+            assert(ovc_file_is_scheme_root(roots[root_index]));
+        }
+    }
+    /* An ordinary segment a later `..` removes leaves the root. */
+    assert(ovc_file_is_scheme_root("file:///folder/.."));
+    assert(ovc_file_is_scheme_root("file:///a/b/../.."));
+    assert(ovc_file_is_scheme_root("file:///a/%2E%2e"));
+    assert(ovc_file_is_scheme_root("file:///../a/.."));
+    assert(ovc_file_is_scheme_root("file://localhost/a/.."));
+    assert(!ovc_file_is_scheme_root("file:///a/../b"));
+    assert(!ovc_file_is_scheme_root("file:///a/b/.."));
+    /* An interior empty segment is a segment: `..` removes it, not the
+     * segment before it.  Empty segments where the path is still empty are
+     * dropped, as `url` 2.x does. */
+    assert(!ovc_file_is_scheme_root("file:///folder//.."));
+    assert(!ovc_file_is_scheme_root("file:///a//.."));
+    assert(!ovc_file_is_scheme_root("file:///a/.//.."));
+    assert(!ovc_file_is_scheme_root("file:/a//.."));
+    assert(!ovc_file_is_scheme_root("file:a//.."));
+    assert(!ovc_file_is_scheme_root("file:////a"));
+    assert(!ovc_file_is_scheme_root("file:///a//"));
+    assert(ovc_file_is_scheme_root("file:///a//../.."));
+    assert(ovc_file_is_scheme_root("file:////a/.."));
+    assert(ovc_file_is_scheme_root("file://////.."));
+    assert(ovc_file_is_scheme_root("file:///a/..//"));
+    assert(ovc_file_is_scheme_root("file:///..//.."));
+    assert(ovc_file_is_scheme_root("file:///.//.."));
+    assert(ovc_file_is_scheme_root("file://localhost//a/.."));
+    assert(ovc_file_is_scheme_root("file:a/.."));
+    /* A drive-letter segment survives any later `..`. */
+    assert(!ovc_file_is_scheme_root("file:///C:/.."));
+    assert(!ovc_file_is_scheme_root("file:///c|/.."));
+    assert(!ovc_file_is_scheme_root("file:///a/C:/../.."));
+    assert(!ovc_file_is_scheme_root("file:///C:/"));
+    assert(!ovc_file_is_scheme_root("file:////server"));
+    assert(!ovc_file_is_scheme_root("file:///..x"));
+    assert(!ovc_file_is_scheme_root("file:///..."));
+    assert(!ovc_file_is_scheme_root("file://server/"));
+    assert(!ovc_file_is_scheme_root("file://localhost:80/"));
+    assert(!ovc_file_is_scheme_root("http:///"));
+    /* A query or a fragment is refused on every file address, the synthetic
+     * root included (see ovc_file_url_to_path). */
+    assert(!ovc_file_is_scheme_root("file:///?q"));
+    assert(!ovc_file_is_scheme_root("file:///#f"));
+    ovc_file_test_unscoped_scheme_root(root_url);
+    ovc_file_test_configured_scheme_root(root_url);
+    ovc_file_test_root_info_cached_does_not_wait(root_url);
+#if !defined(_WIN32)
+    ovc_file_test_posix_unconnected_routes_nothing(root_url);
+    ovc_file_test_posix_scheme_root_is_native_root();
+    ovc_file_test_posix_root_info_canonical_error(root_url);
+    ovc_file_test_posix_confine_to_root(root_url);
+    ovc_file_test_posix_equal_roots_prefer_the_confined(root_url);
+    ovc_file_test_posix_watch_scan_holds_to_its_jail(root_url);
+    ovc_file_test_posix_watch_descent_holds_to_the_written_spelling(root_url);
+    ovc_file_test_posix_watch_scan_survives_replacement(root_url);
+    ovc_file_test_posix_watch_scan_follows_no_link_above_its_jail(root_url);
+#endif
     /* This one runs first among the watch tests: it owns the Layer handle
      * it watches, so it observes a missing watcher-side layer reference as
      * a failed assertion rather than as the use-after-free the shared
      * handle below would suffer from the same defect. */
+    ovc_file_test_create_backend_separates_product_identity();
     ovc_file_test_watch_outlives_layer(root_url);
     ovc_file_test_watch_created(&handle, root_url);
     ovc_file_test_watch_directory_child(&handle, root_url);
     ovc_file_test_watch_cancel(&handle, root_url);
-    assert(g_ovc_file_watch_test_drop_count == 7);
+    ovc_file_test_watch_shared_baselines(&handle, root_url);
+    ovc_file_test_watch_missing_members(&handle, root_url);
+    ovc_file_test_watch_scan_isolation(&handle, root_url);
+    ovc_file_test_watch_push_lifetime(root_url);
+    ovc_file_test_watch_error_before_ready(&handle, root_url);
+    ovc_file_test_watch_cancel_during_open_error(&handle, root_url);
+    ovc_file_test_watch_join_during_error_delivery(&handle, root_url);
+    ovc_file_test_watch_pending_before_error(&handle, root_url);
+    ovc_file_test_watch_pull_backlog(&handle, root_url);
+    ovc_file_test_watch_start_retry(root_url);
+    assert(g_ovc_file_watch_test_drop_count ==
+           (ovc_file_watch_scan_thread_count() < 2 ? 13U : 15U) +
+               ovc_file_watch_scan_thread_count() + 3);
+    ovc_file_test_watch_tick_during_scan(&handle, root_url);
     first_address = ovc_file_join_address(root_url,
                                           "roundtrip.txt",
                                           false);
@@ -11931,14 +21893,24 @@ int main(void)
                                              ".\xFF.1.2.3.tmp");
                 assert(foreign_name != NULL);
                 foreign_handle = ovc_file_native_create_new(foreign_name);
-                assert(foreign_handle != OVC_INVALID_FILE);
-                assert(ovc_file_native_close(foreign_handle) == 0);
-                ovc_file_test_delete_directory_refused(
-                    &handle,
-                    staging_directory_address,
-                    OvStoragePlugin_ErrorCode_DirectoryNotEmpty);
-                assert(ovc_file_native_stat_path(foreign_name, &staging_info) == 0);
-                assert(ovc_file_native_unlink(foreign_name) == 0);
+                if (foreign_handle == OVC_INVALID_FILE && errno == EILSEQ) {
+                    /* APFS refuses names that are not UTF-8, so no such
+                     * object can exist there to keep. */
+                    (void)fprintf(stderr,
+                                  "skipping non-UTF-8 staging-shape name: "
+                                  "the filesystem refuses it\n");
+                    (void)fflush(stderr);
+                } else {
+                    assert(foreign_handle != OVC_INVALID_FILE);
+                    assert(ovc_file_native_close(foreign_handle) == 0);
+                    ovc_file_test_delete_directory_refused(
+                        &handle,
+                        staging_directory_address,
+                        OvStoragePlugin_ErrorCode_DirectoryNotEmpty);
+                    assert(ovc_file_native_stat_path(foreign_name,
+                                                     &staging_info) == 0);
+                    assert(ovc_file_native_unlink(foreign_name) == 0);
+                }
                 free(foreign_name);
             }
         }
@@ -12013,6 +21985,7 @@ int main(void)
         wchar_t *vlink_wide;
         DWORD link_attributes;
         ovc_file_stat target_info;
+        ovc_file_test_completion completion;
 
         /* Exercise the Win32 no-follow classifier, not just its tag helper:
          * delete_directory must open the directory symlink itself, identify
@@ -12046,6 +22019,34 @@ int main(void)
             SYMBOLIC_LINK_FLAG_DIRECTORY |
                 SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
 
+        /* A jail has to resolve the link to place it, so a link that
+         * refuses its attribute open is refused under `confine_to_root`. */
+        {
+            OvStoragePlugin_CreateBackendRequest confined_create =
+                ovc_file_test_create_backend_request();
+            OvStoragePlugin_LayerHandle confined;
+            OvStoragePlugin_Error *confined_error = NULL;
+            char *confined_id;
+
+            memset(&confined, 0, sizeof(confined));
+            assert(ovc_file_create_backend(NULL, &confined_create, &confined,
+                                           &confined_error) ==
+                   OvStoragePlugin_FFI_STATUS_OK);
+            assert(confined_error == NULL);
+            confined_id = ovc_file_test_confined_connection_id(&confined,
+                                                               root_url);
+            ovc_file_test_win32_refuse_attributes("vlink",
+                                                  ERROR_ACCESS_DENIED);
+            ovc_file_test_stat_call(&confined, vlink_address, &completion);
+            ovc_file_test_expect_error(
+                "stat refused reparse point", &completion,
+                OvStoragePlugin_ErrorCode_PermissionDenied,
+                "resolve file path");
+            ovc_file_test_win32_refuse_attributes(NULL, 0);
+            free(confined_id);
+            confined.vtable->drop(confined.state);
+        }
+
         ovc_file_test_delete_directory_refused(
             &handle,
             vlink_address,
@@ -12061,7 +22062,8 @@ int main(void)
                                          &target_info) == 0);
         assert(target_info.is_directory);
 
-        assert(RemoveDirectoryW(vlink_wide));
+        assert(ovc_win32_remove_directory(vlink_wide, ovc_win32_transient_deadline_after(
+            OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS)));
         assert(ovc_file_native_rmdir(real_target_sentinel) == 0);
         ovc_file_test_delete_directory(&handle, real_target_address);
         free(vlink_wide);
@@ -12382,75 +22384,83 @@ int main(void)
         free(source_address);
     }
 
-    /* Ask #1: a listing must not fail entirely because one entry (here, a
-     * dangling symlink) cannot be stat'd -- it should be skipped, and every
-     * other entry still reported. */
+    /* Unexaminable links are absent from both a listing and the changes
+     * reported against an empty watch baseline. */
     {
-        char *ok_address;
-        char *ok_path;
-        char *broken_address;
-        char *broken_path;
-        OvStoragePlugin_ListRequest request;
-        ovc_file_test_completion completion;
-        OvStoragePlugin_ListPage *page;
-        bool saw_ok_entry;
-        size_t index;
+        char *scan_dir = ovc_path_join(directory, "link-scan");
+        char *private_dir = ovc_path_join(directory, "link-targets");
+        char *target = ovc_path_join(private_dir, "target");
+        char *scan_url = ovc_file_path_to_url(scan_dir, true);
+        char *ok_url = ovc_file_join_address(scan_url, "ok", false);
+        char *link_url = ovc_file_join_address(scan_url, "target-link", false);
+        ovc_file_watch_snapshot before, after;
+        ovc_file_watch_changes changes;
+        ovc_file_item_vector page = {0};
+        struct stat info;
+        bool can_follow;
+        size_t expected;
+        int scan_fd;
+        int fd;
 
-        ok_address = ovc_file_join_address(root_url, "listing-ok.txt", false);
-        path_error = NULL;
-        ok_path = ovc_file_url_to_path(ok_address, &path_error);
-        assert(path_error == NULL);
-        {
-            FILE *f = fopen(ok_path, "wb");
-            assert(f != NULL);
-            assert(fclose(f) == 0);
+        assert(mkdir(scan_dir, 0700) == 0);
+        assert(mkdir(private_dir, 0700) == 0);
+        fd = open(target, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && close(fd) == 0);
+        assert(chmod(private_dir, 0000) == 0);
+        /* Privileged callers can still follow the link through mode 000. */
+        can_follow = stat(target, &info) == 0;
+        assert(can_follow || errno == EACCES);
+        expected = can_follow ? 2 : 1;
+
+        assert(ovc_file_watch_snapshot_scan(handle.state, scan_dir, NULL, NULL,
+                                            false,
+                                            NULL, &before, NULL) == NULL);
+        assert(before.len == 0);
+        scan_fd = open(scan_dir, O_RDONLY);
+        assert(scan_fd >= 0);
+        assert(symlinkat("../link-targets/target", scan_fd, "target-link") == 0);
+        assert(symlinkat("missing", scan_fd, "dangling") == 0);
+        fd = openat(scan_fd, "ok", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && close(fd) == 0);
+
+        ovc_file_test_drain_list(
+            ovc_file_test_list_open(&handle, scan_url, 0, NULL), &page);
+        assert(page.len == expected);
+        assert(ovc_file_slice_equals(&page.items[0].address, ok_url));
+        if (can_follow) {
+            assert(ovc_file_slice_equals(&page.items[1].address, link_url));
         }
+        ovc_file_item_vector_clear(&page);
 
-        broken_address =
-            ovc_file_join_address(root_url, "listing-broken-link", false);
-        path_error = NULL;
-        broken_path = ovc_file_url_to_path(broken_address, &path_error);
-        assert(path_error == NULL);
-        assert(symlink("missing-listing-target", broken_path) == 0);
-
-        memset(&request, 0, sizeof(request));
-        request.struct_size = sizeof(request);
-        request.prefix = ovc_file_owned_string(root_url);
-        request.options.struct_size = sizeof(request.options);
-        ovc_file_test_completion_init(&completion);
-        handle.vtable->list(handle.state,
-                            &request,
-                            NULL,
-                            ovc_file_test_complete,
-                            &completion);
-        ovc_file_test_expect_success("list with a dangling entry", &completion);
-        page = (OvStoragePlugin_ListPage *)completion.result;
-        assert(page != NULL);
-        saw_ok_entry = false;
-        for (index = 0; index < page->items.len; ++index) {
-            char *item_address =
-                ovc_file_string_from_slice(&page->items.ptr[index].address);
-            assert(item_address != NULL);
-            assert(strcmp(item_address, broken_address) != 0);
-            if (strcmp(item_address, ok_address) == 0) {
-                saw_ok_entry = true;
-            }
-            free(item_address);
-            ovc_file_object_info_clear(&page->items.ptr[index]);
+        assert(ovc_file_watch_snapshot_scan(handle.state, scan_dir, NULL, NULL,
+                                            false,
+                                            &before, &after, NULL) == NULL);
+        assert(ovc_file_watch_diff(&before, &after, &changes) == NULL);
+        assert(changes.len == expected);
+        assert(changes.items[0].kind == OvStoragePlugin_ChangeKind_Created);
+        assert(strcmp(changes.items[0].address, ok_url) == 0);
+        if (can_follow) {
+            assert(changes.items[1].kind == OvStoragePlugin_ChangeKind_Created);
+            assert(strcmp(changes.items[1].address, link_url) == 0);
         }
-        assert(saw_ok_entry);
-        ovc_abi_free(page->items.ptr);
-        if (page->next_page_token.present) {
-            ovc_file_str_clear(&page->next_page_token.value);
-        }
-        ovc_abi_free(page);
+        ovc_file_watch_changes_clear(&changes);
+        ovc_file_watch_snapshot_clear(&after);
+        ovc_file_watch_snapshot_clear(&before);
 
-        assert(unlink(broken_path) == 0);
-        assert(unlink(ok_path) == 0);
-        free(broken_path);
-        free(broken_address);
-        free(ok_path);
-        free(ok_address);
+        assert(unlinkat(scan_fd, "target-link", 0) == 0);
+        assert(unlinkat(scan_fd, "dangling", 0) == 0);
+        assert(unlinkat(scan_fd, "ok", 0) == 0);
+        assert(close(scan_fd) == 0);
+        assert(chmod(private_dir, 0700) == 0);
+        assert(unlink(target) == 0);
+        assert(rmdir(private_dir) == 0);
+        assert(rmdir(scan_dir) == 0);
+        free(link_url);
+        free(ok_url);
+        free(scan_url);
+        free(target);
+        free(private_dir);
+        free(scan_dir);
     }
 #endif
 
@@ -12593,8 +22603,16 @@ int main(void)
         char *out_link_address;
         char *out_link_path;
 
-        /* An in-root symlink resolving outside the configured root is
-         * SKIPPED by list rather than failing the enumeration. */
+        OvStoragePlugin_ListEntryStream *link_stream;
+        ovc_file_item_vector link_listed;
+        OvStoragePlugin_CreateBackendRequest confined_create;
+        OvStoragePlugin_LayerHandle confined;
+        OvStoragePlugin_Error *confined_error;
+        ovc_file_test_completion link_completion;
+        char *confined_id;
+
+        /* An in-root symlink resolving outside the root is part of the tree
+         * an unconfined root serves: it is listed and its address resolves. */
         out_link_address = ovc_file_join_address(root_url,
                                                  "out-link",
                                                  false);
@@ -12602,7 +22620,39 @@ int main(void)
         out_link_path = ovc_file_url_to_path(out_link_address, &path_error);
         assert(path_error == NULL);
         assert(symlink("/", out_link_path) == 0);
-        ovc_file_test_empty_list(&handle, root_url);
+        memset(&link_listed, 0, sizeof(link_listed));
+        link_stream = ovc_file_test_list_open(&handle, root_url, 0, NULL);
+        ovc_file_test_drain_list(link_stream, &link_listed);
+        assert(link_listed.len == 1);
+        ovc_file_item_vector_clear(&link_listed);
+        ovc_file_test_root_info_call(&handle, out_link_address,
+                                     &link_completion);
+        ovc_file_test_expect_success("root_info_for an escaping link",
+                                     &link_completion);
+        ovc_file_root_info_clear(
+            (OvStoragePlugin_RootInfo *)link_completion.result);
+        ovc_abi_free(link_completion.result);
+
+        /* Under `confine_to_root` the same link is refused, and list SKIPS
+         * it rather than failing the enumeration. */
+        confined_create = ovc_file_test_create_backend_request();
+        memset(&confined, 0, sizeof(confined));
+        confined_error = NULL;
+        assert(ovc_file_create_backend(NULL, &confined_create, &confined,
+                                       &confined_error) ==
+               OvStoragePlugin_FFI_STATUS_OK);
+        assert(confined_error == NULL);
+        confined_id = ovc_file_test_confined_connection_id(&confined, root_url);
+        ovc_file_test_empty_list(&confined, root_url);
+        ovc_file_test_root_info_call(&confined, out_link_address,
+                                     &link_completion);
+        ovc_file_test_expect_error(
+            "root_info_for an escaping link under confine_to_root",
+            &link_completion,
+            OvStoragePlugin_ErrorCode_PermissionDenied,
+            "resolves outside the configured root");
+        free(confined_id);
+        confined.vtable->drop(confined.state);
         assert(unlink(out_link_path) == 0);
         free(out_link_path);
         free(out_link_address);
@@ -12627,14 +22677,21 @@ int main(void)
         result =
             (OvStoragePlugin_ListAddressRootsResult *)completion.result;
         assert(result != NULL);
+#if defined(_WIN32)
+        /* Removing the last connection leaves the Layer unscoped again, so
+         * it publishes the synthetic root. */
+        assert(result->snapshot.roots.len == 1);
+        ovc_file_test_assert_scheme_root(&result->snapshot.roots.ptr[0]);
+#else
         assert(result->snapshot.roots.len == 0);
-        ovc_abi_free(result->snapshot.roots.ptr);
-        ovc_abi_free(result);
+#endif
+        ovc_file_test_address_roots_free(result);
     }
     handle.vtable->drop(handle.state);
 
 #if defined(_WIN32)
-    assert(RemoveDirectoryW(directory_wide));
+    assert(ovc_win32_remove_directory(directory_wide, ovc_win32_transient_deadline_after(
+            OVC_EMBEDDED_TEST_HELD_NAME_WAIT_NS)));
 #else
     assert(rmdir(directory) == 0);
 #endif

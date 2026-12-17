@@ -252,12 +252,10 @@ async fn update_metadata_re_stamps_with_current_writer() {
     assert!(!visible.contains_key(ATTRIBUTION_KEY_MODIFIED_BY));
 }
 
-/// The `file` backend stores no user metadata, so the broker composes no
-/// attribution wrapper over its branch and a brokered write to it carries no
-/// stamp: the reserved key never reaches the backend, and `stat` surfaces an
-/// empty `user_metadata`. (`modified_by` on this backend is the on-disk owner,
-/// resolved by the backend itself; it is not what the attribution overlay
-/// would have stamped.)
+/// The `file` backend stores no user metadata, so the broker composes a
+/// sanitize-only attribution wrapper over its branch. Reserved keys are
+/// stripped without stamping, and `stat` surfaces empty `user_metadata`.
+/// The backend resolves `modified_by` from the on-disk owner.
 #[tokio::test]
 async fn file_branch_is_unattributed() {
     let root = unique_temp_dir();
@@ -269,10 +267,9 @@ async fn file_branch_is_unattributed() {
         .build()
         .await;
 
-    // Composition: the file branch is the bare backend layer, and no
-    // attribution layer in the built graph wraps it. The auth-free inner stack
-    // is the one `build_stack` composed from the declared graph; the listener
-    // auth layer attached over it carries no spec of its own.
+    // Composition: exactly one sanitizer wraps the file backend. The auth-free
+    // inner stack is the one `build_stack` composed from the declared graph;
+    // the listener auth layer attached over it carries no spec of its own.
     let spec = composed.health_stack.spec();
     let layers: Vec<(&str, &str, Option<&str>, &[String])> = spec
         .layers
@@ -293,16 +290,19 @@ async fn file_branch_is_unattributed() {
         .unwrap_or_else(|| panic!("the broker graph forks at a router: {layers:?}"));
     assert_eq!(
         router.children,
-        vec!["file".to_string()],
-        "the router's file child is the backend layer itself: {layers:?}"
+        vec!["attribution_file".to_string()],
+        "the router's file child is the sanitizer: {layers:?}"
     );
-    assert!(
-        !spec
-            .layers
-            .iter()
-            .any(|layer| layer.kind == ovstorage_authz::ATTRIBUTION_KIND
-                && layer.inner.as_deref() == Some("file")),
-        "no attribution layer may wrap the file branch: {layers:?}"
+    let attribution: Vec<_> = spec
+        .layers
+        .iter()
+        .filter(|layer| layer.kind == ovstorage_authz::ATTRIBUTION_KIND)
+        .collect();
+    assert_eq!(attribution.len(), 1, "one sanitizer: {layers:?}");
+    assert_eq!(attribution[0].inner.as_deref(), Some("file"));
+    assert_eq!(
+        attribution[0].config.get("mode"),
+        Some(&ConfigValue::String("sanitize".into()))
     );
 
     // Behaviour: the write succeeds and nothing was stamped.
@@ -332,6 +332,39 @@ async fn file_branch_is_unattributed() {
         info.modified_by.as_deref(),
         Some(resolved_id("alice").as_str()),
         "the broker's principal is not stamped onto a file object"
+    );
+
+    // A planted-only map becomes empty before reaching file's metadata check.
+    let planted = "planted-file-writer";
+    let object = address::join_relative(&prefix, "planted.txt").unwrap();
+    broker
+        .write(
+            &context_for("alice"),
+            object.clone(),
+            Body::Bytes(b"planted".to_vec()),
+            WriteOptions {
+                user_metadata: Some(HashMap::from([(
+                    ATTRIBUTION_KEY_MODIFIED_BY.into(),
+                    planted.into(),
+                )])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let info = broker
+        .stat(&context_for("anyone"), object, StatOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        info.user_metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.is_empty())
+    );
+    assert_ne!(info.modified_by.as_deref(), Some(planted));
+    assert_ne!(
+        info.modified_by.as_deref(),
+        Some(resolved_id("alice").as_str())
     );
     std::fs::remove_dir_all(root).unwrap();
 }

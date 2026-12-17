@@ -6,17 +6,17 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/ar/asset.h>
 
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "ovstorage_usd_resolver/storage_bridge.hpp"
+#include "../../support/fake_lease.hpp"
 
 #include <atomic>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -31,67 +31,6 @@ using ObjectMap = std::map<std::string, std::vector<std::uint8_t>>;
 inline std::vector<std::uint8_t> bytes(std::string text)
 {
     return { text.begin(), text.end() };
-}
-
-// Fake `LocalLeaseHandle` — owns a temp file path and removes it on
-// destruction. Stands in for `::ovstorage::LocalDelegate` in tests
-// that need a bridge-produced local file without pulling in the real
-// ovstorage runtime.
-class FakeLocalLease final : public LocalLeaseHandle
-{
-public:
-    explicit FakeLocalLease(std::filesystem::path path)
-        : m_path(std::move(path))
-    {
-    }
-
-    ~FakeLocalLease() override
-    {
-        if (!m_path.empty())
-        {
-            std::error_code ec;
-            std::filesystem::remove(m_path, ec);
-        }
-    }
-
-    FakeLocalLease(const FakeLocalLease&) = delete;
-    FakeLocalLease& operator=(const FakeLocalLease&) = delete;
-
-private:
-    std::filesystem::path m_path;
-};
-
-// Unique within one test process only: this legacy fake uses a local
-// counter without exclusive creation. Cross-process collisions are tracked
-// separately; the concrete bridge uses detail::TemporaryFile instead.
-inline std::filesystem::path allocateFakeLeasePath(std::string_view identifier)
-{
-    static std::atomic<std::uint64_t> counter{ 0 };
-    const auto seq = counter.fetch_add(1, std::memory_order_relaxed);
-
-    std::string extension;
-    const auto lastDot = identifier.rfind('.');
-    const auto lastSlash = identifier.find_last_of("/\\");
-    if (lastDot != std::string_view::npos
-        && (lastSlash == std::string_view::npos || lastDot > lastSlash))
-    {
-        extension = std::string(identifier.substr(lastDot));
-        // Strip anything after ':' or '?' — SDF format args and query
-        // strings must not end up in a filename.
-        for (const auto delim : { ':', '?', '#', '[' })
-        {
-            const auto pos = extension.find(delim);
-            if (pos != std::string::npos)
-            {
-                extension.resize(pos);
-            }
-        }
-    }
-
-    std::string name = "ovstorage-usd-resolver-fake-lease-"
-        + std::to_string(seq)
-        + extension;
-    return std::filesystem::temp_directory_path() / name;
 }
 
 class FakeStorageBridge final : public StorageBridge
@@ -148,25 +87,27 @@ public:
         return m_writeRequests;
     }
 
+    bool routesIdentifier(std::string_view identifier) const override
+    {
+        m_routesIdentifierCalls.fetch_add(1, std::memory_order_relaxed);
+        return StorageBridge::routesIdentifier(identifier);
+    }
+
     StorageCapabilities capabilities() const override
     {
         StorageCapabilities caps;
         caps.canStat = true;
-        caps.canRead = true;
-        caps.canMaterialize = true;
+        caps.canRead = m_canRead;
+        caps.canMaterialize = m_canRead;
         caps.canWrite = m_canWrite;
         caps.canWriteNoOverwrite = m_canWrite;
         caps.canWriteIfMatch = m_canWrite;
         return caps;
     }
 
-    // Fake bridges don't have real routes. When `setCanWrite(true)` was
-    // called the bridge advertises write capability for any identifier;
-    // otherwise none. This matches the read-side behavior — every
-    // identifier is served from the same in-memory object map.
-    bool canWriteRoute(std::string_view /* identifier */) const override
+    void setCanRead(bool enabled)
     {
-        return m_canWrite;
+        m_canRead = enabled;
     }
 
     bool canWriteIfMatchRoute(std::string_view /* identifier */) const override
@@ -180,12 +121,125 @@ public:
         m_routeCanWriteIfMatch = enabled;
     }
 
+    // How the fake route treats a create-only (`Fail`) precondition.
+    // `Enforce` advertises the per-route capability and refuses an existing
+    // destination with `Conflict`. `Refuse` and `Ignore` both withdraw the
+    // per-route capability while the aggregate `canWriteNoOverwrite` bit stays
+    // advertised, to prove the selected route wins: `Refuse` answers a `Fail`
+    // precondition with `Unsupported`, the way a backend that cannot enforce
+    // it does; `Ignore` models a backend that silently drops the flag and
+    // overwrites whatever is there.
+    enum class NoOverwriteBehavior
+    {
+        Enforce,
+        Refuse,
+        Ignore,
+    };
+
+    bool canWriteNoOverwriteRoute(std::string_view /* identifier */) const override
+    {
+        return m_canWrite && m_noOverwriteBehavior == NoOverwriteBehavior::Enforce;
+    }
+
+    void setRouteNoOverwriteBehavior(NoOverwriteBehavior behavior)
+    {
+        m_noOverwriteBehavior = behavior;
+    }
+
     // Toggle the advertised write capability. Off by default when
     // callers construct the bridge without an explicit setter call;
     // most existing smokes are read-only.
     void setCanWrite(bool enabled)
     {
         m_canWrite = enabled;
+    }
+
+    void denyWriteAccess(std::string address, std::string reason)
+    {
+        m_deniedWriteAccess[std::move(address)] = std::move(reason);
+    }
+
+    void allowWriteAccess(std::string address)
+    {
+        m_allowedWriteAccess.insert(std::move(address));
+    }
+
+    void setWriteAccessStatusOverride(std::optional<StorageStatus> status)
+    {
+        m_writeAccessStatusOverride = std::move(status);
+    }
+
+    const std::vector<std::string>& writeAccessChecks() const
+    {
+        return m_writeAccessChecks;
+    }
+
+    void clearWriteAccessChecks()
+    {
+        m_writeAccessChecks.clear();
+    }
+
+    StorageWriteAccessResult checkWriteAccess(std::string_view identifier) override
+    {
+        std::string address(identifier);
+        m_writeAccessChecks.push_back(address);
+        if (m_writeAccessStatusOverride)
+        {
+            return StorageWriteAccessResult::error(*m_writeAccessStatusOverride);
+        }
+        const auto answer = [this](const std::string& candidate) {
+            const auto denied = m_deniedWriteAccess.find(candidate);
+            if (denied != m_deniedWriteAccess.end())
+            {
+                return StorageWriteAccessResult::denied(candidate, denied->second);
+            }
+            return m_allowedWriteAccess.count(candidate)
+                ? StorageWriteAccessResult::allowed()
+                : StorageWriteAccessResult::unreported();
+        };
+        auto result = answer(address);
+        if (result.outcome != StorageWriteAccessOutcome::Unreported ||
+            m_objects->count(address))
+        {
+            return result;
+        }
+
+        // The concrete bridge performs the same nearest-first parent walk,
+        // bounded at eight parents; this fake only models the answers.
+        // Query and fragment slashes do not delimit provider path prefixes.
+        const auto suffix = address.find_first_of("?#");
+        if (suffix != std::string::npos)
+        {
+            address.resize(suffix);
+        }
+        const auto scheme = address.find("://");
+        const auto rootSlash = scheme == std::string::npos
+            ? std::string::npos : address.find('/', scheme + 3);
+        if (rootSlash == std::string::npos)
+        {
+            return StorageWriteAccessResult::unreported();
+        }
+        const auto rootSize = rootSlash + 1;
+        for (std::size_t level = 0; level < 8 && address.size() > rootSize; ++level)
+        {
+            if (address.back() == '/')
+            {
+                address.pop_back();
+            }
+            address.resize(address.rfind('/') + 1);
+            m_writeAccessChecks.push_back(address);
+            result = answer(address);
+            if (result.outcome != StorageWriteAccessOutcome::Unreported)
+            {
+                return result;
+            }
+        }
+        return StorageWriteAccessResult::unreported();
+    }
+
+    std::size_t routesIdentifierCallCount() const
+    {
+        return m_routesIdentifierCalls.load(std::memory_order_relaxed);
     }
 
     std::size_t statCallCount() const
@@ -220,6 +274,21 @@ public:
         m_statStatusOverride = std::move(status);
     }
 
+    void setMaterializeStatusOverride(std::optional<StorageStatus> status)
+    {
+        m_materializeStatusOverride = std::move(status);
+    }
+
+    // Opt-in modification times. Off by default: `stat` reports no
+    // `mtimeUnixNanos`, which existing smokes rely on (D-0012's invalid
+    // `ArTimestamp`). Once called, every successful `write` stamps the
+    // written object with `unixNanos` until the next call, so a test
+    // chooses each mtime explicitly instead of reading a clock.
+    void stampWritesWithMtime(std::uint64_t unixNanos)
+    {
+        m_writeMtimeUnixNanos = unixNanos;
+    }
+
     StorageStatResult stat(std::string_view identifier) override
     {
         m_statCalls.fetch_add(1, std::memory_order_relaxed);
@@ -239,11 +308,19 @@ public:
         StorageObjectMetadata metadata;
         metadata.size = item->second.size();
         metadata.entityTag = fakeEtag(item->second);
+        if (const auto mtime = m_mtimes.find(item->first); mtime != m_mtimes.end())
+        {
+            metadata.mtimeUnixNanos = mtime->second;
+        }
         return { StorageStatus::success(), metadata };
     }
 
     StorageReadResult read(const StorageReadRequest& request) override
     {
+        if (!m_canRead)
+        {
+            return { StorageStatus::error(StorageErrorCode::Unsupported, "fake bridge cannot read"), {}, std::nullopt };
+        }
         const auto item = m_objects->find(request.identifier);
         if (item == m_objects->end())
         {
@@ -263,6 +340,15 @@ public:
     StorageMaterializeResult materialize(std::string_view identifier) override
     {
         m_materializeCalls.fetch_add(1, std::memory_order_relaxed);
+        if (!m_canRead)
+        {
+            return { StorageStatus::error(StorageErrorCode::Unsupported, "fake bridge cannot read"),
+                {}, nullptr, std::nullopt };
+        }
+        if (m_materializeStatusOverride.has_value())
+        {
+            return { *m_materializeStatusOverride, {}, nullptr, std::nullopt };
+        }
         const auto item = m_objects->find(std::string(identifier));
         if (item == m_objects->end())
         {
@@ -274,39 +360,19 @@ public:
             };
         }
 
-        // Write the object bytes to a fresh temp path and hand the
-        // caller a `FakeLocalLease` that unlinks the file on drop.
+        // Write the object bytes to a lease created exclusively per process
+        // and hand the caller a `FakeLocalLease` that unlinks the file on drop.
         // This matches the concrete ovstorage bridge's contract: the
         // bridge (not the resolver) owns the on-disk file; the
         // resolver holds a lease over it.
-        auto tempPath = allocateFakeLeasePath(identifier);
-        std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
-        if (!output.is_open())
+        std::error_code error;
+        auto file = createFakeLeaseFile(identifier, item->second, error);
+        if (!file)
         {
             return {
                 StorageStatus::error(
                     StorageErrorCode::BackendError,
-                    "fake bridge failed to open temp lease path"),
-                {},
-                nullptr,
-                std::nullopt
-            };
-        }
-        if (!item->second.empty())
-        {
-            output.write(
-                reinterpret_cast<const char*>(item->second.data()),
-                static_cast<std::streamsize>(item->second.size()));
-        }
-        output.close();
-        if (!output)
-        {
-            std::error_code ec;
-            std::filesystem::remove(tempPath, ec);
-            return {
-                StorageStatus::error(
-                    StorageErrorCode::BackendError,
-                    "fake bridge failed to write temp lease bytes"),
+                    "fake bridge could not create temp lease file: " + error.message()),
                 {},
                 nullptr,
                 std::nullopt
@@ -331,8 +397,8 @@ public:
 
         return {
             StorageStatus::success(),
-            tempPath.string(),
-            std::make_unique<FakeLocalLease>(std::move(tempPath)),
+            fakeLeasePathString(*file),
+            std::make_unique<FakeLocalLease>(std::move(file)),
             std::move(metadata)
         };
     }
@@ -394,8 +460,15 @@ public:
         }
         if (request.precondition.kind == StorageWritePrecondition::Kind::Fail)
         {
+            if (m_noOverwriteBehavior == NoOverwriteBehavior::Refuse)
+            {
+                return { StorageStatus::error(StorageErrorCode::Unsupported,
+                    "fake route does not support create-only"), std::nullopt };
+            }
+            // `Ignore` falls through to the unconditional store below.
             const auto existing = m_objects->find(request.identifier);
-            if (existing != m_objects->end())
+            if (m_noOverwriteBehavior == NoOverwriteBehavior::Enforce &&
+                existing != m_objects->end())
             {
                 return {
                     StorageStatus::error(
@@ -407,6 +480,10 @@ public:
         }
 
         (*m_objects)[request.identifier] = request.bytes;
+        if (m_writeMtimeUnixNanos.has_value())
+        {
+            m_mtimes[request.identifier] = *m_writeMtimeUnixNanos;
+        }
         StorageObjectMetadata metadata;
         metadata.size = request.bytes.size();
         metadata.entityTag = fakeEtag(request.bytes);
@@ -421,20 +498,30 @@ private:
     };
 
     std::shared_ptr<ObjectMap> m_objects;
+    bool m_canRead = true;
     bool m_canWrite = false;
     bool m_routeCanWriteIfMatch = true;
+    NoOverwriteBehavior m_noOverwriteBehavior = NoOverwriteBehavior::Enforce;
     std::optional<std::string> m_materializeEntityTagOverride;
+    mutable std::atomic<std::size_t> m_routesIdentifierCalls{ 0 };
     std::atomic<std::size_t> m_statCalls{ 0 };
     std::atomic<std::size_t> m_materializeCalls{ 0 };
     std::atomic<std::size_t> m_writeCalls{ 0 };
     bool m_materializeEntityTagEnabled = true;
     std::optional<StorageStatus> m_statStatusOverride;
+    std::optional<StorageStatus> m_materializeStatusOverride;
     std::optional<StorageStatus> m_queuedWriteFailure;
     std::optional<PendingReplacement> m_replacementAfterMaterialize;
     std::vector<StorageWriteRequest> m_writeRequests;
+    std::optional<std::uint64_t> m_writeMtimeUnixNanos;
+    std::map<std::string, std::uint64_t> m_mtimes;
+    std::map<std::string, std::string> m_deniedWriteAccess;
+    std::set<std::string> m_allowedWriteAccess;
+    std::optional<StorageStatus> m_writeAccessStatusOverride;
+    std::vector<std::string> m_writeAccessChecks;
 };
 
-inline ResolverRuntimeCreateResult makeRuntime(
+inline ResolverStorageCreateResult makeStorage(
     std::shared_ptr<ObjectMap> objects,
     bool writable = false)
 {
@@ -444,31 +531,36 @@ inline ResolverRuntimeCreateResult makeRuntime(
         bridge->setCanWrite(writable);
         return bridge;
     };
-    return createResolverRuntime(std::move(options));
+    return createResolverStorage(std::move(options));
 }
 
-// Variant that captures the FakeStorageBridge pointer the runtime's
+// Variant that captures the FakeStorageBridge pointer the storage's
 // factory produced. Necessary for tests that need to reach the shared
 // bridge after construction — e.g. to queue a write failure via
 // `queueWriteFailure` and prove the OpenUSD-level failure path.
 //
-// The runtime owns the bridge; the raw pointer is valid for the
-// lifetime of the returned runtime. Safe to null-check if the factory
+// The storage owns the bridge; the raw pointer is valid for the
+// lifetime of the returned storage. Safe to null-check if the factory
 // somehow doesn't run before use.
-struct RuntimeWithBridge
+struct StorageWithBridge
 {
-    ResolverRuntimeCreateResult result;
+    ResolverStorageCreateResult result;
     FakeStorageBridge* bridge = nullptr;
 
     bool ok() const { return result.ok() && bridge != nullptr; }
 };
 
-inline RuntimeWithBridge makeRuntimeCapturingBridge(
+inline StorageWithBridge makeStorageCapturingBridge(
     std::shared_ptr<ObjectMap> objects,
-    bool writable = false)
+    bool writable = false,
+    ResolverTraceSink traceSink = {})
 {
-    RuntimeWithBridge out;
+    StorageWithBridge out;
     auto options = defaultResolverOptions();
+    if (traceSink)
+    {
+        options.traceSink = std::move(traceSink);
+    }
     options.storageBridgeFactory =
         [objects = std::move(objects), writable, capture = &out.bridge]() {
             auto bridge = std::make_unique<FakeStorageBridge>(objects);
@@ -476,7 +568,7 @@ inline RuntimeWithBridge makeRuntimeCapturingBridge(
             *capture = bridge.get();
             return bridge;
         };
-    out.result = createResolverRuntime(std::move(options));
+    out.result = createResolverStorage(std::move(options));
     return out;
 }
 

@@ -19,7 +19,7 @@ pub fn config_value_to_ffi(value: ConfigValue) -> ffi::ConfigValue {
 /// [`config_value_to_ffi`].
 pub unsafe fn config_value_from_ffi(value: ffi::ConfigValue) -> Result<ConfigValue, Error> {
     unsafe {
-        let out = match value.tag {
+        let out = match discriminant::<ffi::ConfigValueTag>(value.tag)? {
             ffi::ConfigValueTag::String => {
                 let s = std::ptr::read(value.string_value.as_ptr());
                 std::mem::forget(value);
@@ -60,7 +60,7 @@ pub fn enum_source_to_ffi(value: EnumSource) -> ffi::EnumSource {
 /// [`enum_source_to_ffi`].
 pub unsafe fn enum_source_from_ffi(value: ffi::EnumSource) -> Result<EnumSource, Error> {
     unsafe {
-        match value.tag {
+        match discriminant::<ffi::EnumSourceTag>(value.tag)? {
             ffi::EnumSourceTag::Static => {
                 let list = std::ptr::read(value.static_choices.as_ptr());
                 std::mem::forget(value);
@@ -96,7 +96,7 @@ pub unsafe fn config_field_kind_from_ffi(
     value: ffi::ConfigFieldKind,
 ) -> Result<ConfigFieldKind, Error> {
     unsafe {
-        match value.tag {
+        match discriminant::<ffi::ConfigFieldKindTag>(value.tag)? {
             ffi::ConfigFieldKindTag::Url => {
                 std::mem::forget(value);
                 Ok(ConfigFieldKind::Url)
@@ -415,7 +415,7 @@ pub fn secret_value_to_ffi(value: SecretValue) -> ffi::SecretValue {
 /// `value` must be a valid [`ffi::SecretValue`].
 pub unsafe fn secret_value_from_ffi(value: ffi::SecretValue) -> Result<SecretValue, Error> {
     unsafe {
-        match value.tag {
+        match discriminant::<ffi::SecretValueTag>(value.tag)? {
             ffi::SecretValueTag::Bytes => {
                 let bytes = std::ptr::read(value.bytes.as_ptr());
                 std::mem::forget(value);

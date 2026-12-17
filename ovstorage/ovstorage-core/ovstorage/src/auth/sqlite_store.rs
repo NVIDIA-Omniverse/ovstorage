@@ -61,6 +61,24 @@ impl SqliteSecretStore {
             )
         })
     }
+
+    /// Release the OS handles this store holds on `auth.sqlite` (and its
+    /// `-wal`/`-shm` siblings) by dropping the file-backed connection and
+    /// swapping in a throwaway in-memory one.
+    ///
+    /// The process-global substrate never drops, so on Windows — where SQLite
+    /// opens these files without `FILE_SHARE_DELETE` — the handles would
+    /// otherwise block a test harness from removing its per-process auth root.
+    /// Swapping keeps the `Mutex<Connection>` type and every accessor unchanged;
+    /// this runs only at test-process exit, after which nothing reads the store.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn close_open_handles(&self) {
+        if let Ok(mut guard) = self.conn.lock()
+            && let Ok(empty) = Connection::open_in_memory()
+        {
+            *guard = empty;
+        }
+    }
 }
 
 /// The UTF-8 contract, applied before anything is written.

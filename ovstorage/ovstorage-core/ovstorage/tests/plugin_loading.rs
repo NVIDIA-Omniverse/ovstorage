@@ -15,10 +15,14 @@
 //! cdylibs, which turns an incomplete sweep into a hard error instead of
 //! vacuous green.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use ovstorage::{ErrorCode, LoadedLayerFactory};
+use ovstorage::{
+    ConfigValue, ConnectionAuthState, ConnectionRequest, ErrorCode, Extensions, Layer,
+    LayerConnectionRequest, LoadedLayerFactory, Request, SecretBundle, StatOptions, StatRequest,
+    address,
+};
 
 const INCOMPATIBLE_ABI_STEM: &str = "ovstorage_plugin_test_incompatible_abi";
 
@@ -69,6 +73,16 @@ fn plugin_stem(path: &Path) -> Option<String> {
     };
     stem.starts_with("ovstorage_plugin_")
         .then(|| stem.to_string())
+}
+
+fn plugin_filename(suffix: &str) -> String {
+    if cfg!(target_os = "windows") {
+        format!("ovstorage_plugin_{suffix}.dll")
+    } else if cfg!(target_os = "macos") {
+        format!("libovstorage_plugin_{suffix}.dylib")
+    } else {
+        format!("libovstorage_plugin_{suffix}.so")
+    }
 }
 
 fn plugin_artifacts() -> Vec<(String, PathBuf)> {
@@ -317,7 +331,7 @@ async fn first_party_plugins_load_current_layer_abi() {
         match stem.as_str() {
             "ovstorage_plugin_core" => assert_eq!(
                 kinds,
-                ["alias", "copy_rename_fallback", "retry", "router"]
+                ["alias", "copy_rename_fallback", "hide", "retry", "router"]
                     .into_iter()
                     .map(str::to_string)
                     .collect()
@@ -526,6 +540,307 @@ async fn incompatible_abi_is_rejected_directly_and_skipped_by_bulk_discovery() {
         kinds,
         ["mini-v2", "mini-wrapper", "mini-auth", "mini-router"]
     );
+}
+
+/// The production plugins Kit's storage stack loads work together as a
+/// directory even when no broker connection is configured. Only the Kit set is
+/// copied into the scan directory; the source list comes from the staging
+/// manifest generated from `_test_plugins.KIT_PLUGIN_STEMS`.
+#[tokio::test]
+async fn kit_plugin_set_loads_without_broker_connection() {
+    ovstorage::init_auth_substrate(None).expect("init auth substrate");
+    let staged_dir = profile_dir()
+        .parent()
+        .expect("target profile parent")
+        .join("test-plugins");
+    let manifest_path = staged_dir.join(STAGED_MANIFEST_NAME);
+    let missing = || {
+        assert!(
+            !require_env("OVSTORAGE_REQUIRE_TEST_PLUGINS"),
+            "Kit smoke artifacts or staging manifest are missing while \
+             OVSTORAGE_REQUIRE_TEST_PLUGINS is set; re-run `make build-test-plugins`"
+        );
+        eprintln!("skipping Kit directory-load smoke test: test plugins are not staged");
+    };
+    let Ok(raw) = std::fs::read(&manifest_path) else {
+        missing();
+        return;
+    };
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        missing();
+        return;
+    };
+    let Some(kit_stems) = manifest
+        .get("kit")
+        .and_then(serde_json::Value::as_array)
+        .filter(|stems| !stems.is_empty())
+    else {
+        missing();
+        return;
+    };
+    let temp = tempfile::tempdir().expect("Kit smoke directory");
+    for stem in kit_stems.iter().filter_map(serde_json::Value::as_str) {
+        let name = plugin_filename(stem.strip_prefix("ovstorage_plugin_").unwrap_or(stem));
+        let source = staged_dir.join(&name);
+        if !source.is_file() {
+            missing();
+            return;
+        }
+        std::fs::copy(&source, temp.path().join(&name)).expect("copy Kit plugin into smoke dir");
+    }
+
+    let factories = unsafe { ovstorage::load_layer_plugins_from_dir(temp.path(), false) }
+        .expect("the real Kit plugin set must load as a directory");
+    let kinds: BTreeSet<String> = factories
+        .iter()
+        .map(|factory| factory.descriptor().kind)
+        .collect();
+    for kind in [
+        "broker",
+        "byte_cache",
+        "metadata_cache",
+        "omniverse-storage-service",
+        "nucleus",
+        "s3",
+        "azure",
+        "gcs",
+        "huggingface",
+    ] {
+        assert!(
+            kinds.contains(kind),
+            "Kit plugin kind {kind} did not load: {kinds:?}"
+        );
+    }
+
+    // Build the representative Kit graph through a router so route selection
+    // exercises the actual loaded factories. The broker factory is registered,
+    // but the graph has no broker layer and no connection uses that factory.
+    let layers = [
+        ("routes", "router", None, vec!["nucleus", "s3", "services"]),
+        ("nucleus", "nucleus", None, vec![]),
+        ("s3", "s3", None, vec![]),
+        ("services", "omniverse-storage-service", None, vec![]),
+    ]
+    .into_iter()
+    .map(|(name, kind, inner, children)| {
+        (
+            name.to_string(),
+            ovstorage::LayerTable {
+                kind: Some(kind.to_string()),
+                inner: inner.map(str::to_string),
+                children: children.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            },
+        )
+    })
+    .collect();
+    let config = ovstorage::StackConfig {
+        root: Some("routes".into()),
+        layers,
+        ..Default::default()
+    };
+    let without_broker = ovstorage::host::build_stack(
+        &config,
+        factories
+            .iter()
+            .filter(|factory| factory.descriptor().kind != "broker")
+            .cloned()
+            .collect(),
+    )
+    .await
+    .expect("Kit paths build without broker plugin");
+    let stack = ovstorage::host::build_stack(&config, factories)
+        .await
+        .expect("Kit paths build with broker plugin loaded but unconfigured");
+    assert!(
+        Layer::list_connections(stack.as_ref(), &Extensions::new(), None)
+            .await
+            .expect("list configured connections")
+            .0
+            .connections
+            .is_empty()
+    );
+
+    for (baseline_stack, target, backend_kind, config) in [
+        (
+            without_broker.as_ref(),
+            "nucleus",
+            "nucleus",
+            HashMap::from([("server".into(), ConfigValue::String("nucleus.local".into()))]),
+        ),
+        (
+            without_broker.as_ref(),
+            "s3",
+            "s3",
+            HashMap::from([
+                ("bucket".into(), ConfigValue::String("kit-bucket".into())),
+                ("region".into(), ConfigValue::String("us-east-1".into())),
+            ]),
+        ),
+    ] {
+        baseline_stack
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: target.into(),
+                    connection: ConnectionRequest {
+                        backend_kind: backend_kind.into(),
+                        config,
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: None,
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("baseline {backend_kind} connection: {error}"));
+    }
+
+    let nucleus = stack
+        .add_connection(
+            Request::new(LayerConnectionRequest {
+                target: "nucleus".into(),
+                connection: ConnectionRequest {
+                    backend_kind: "nucleus".into(),
+                    config: HashMap::from([(
+                        "server".into(),
+                        ConfigValue::String("nucleus.local".into()),
+                    )]),
+                    credentials: SecretBundle::default(),
+                    persist: false,
+                    display_name: None,
+                },
+            }),
+            None,
+        )
+        .await
+        .expect("Nucleus direct connection is unaffected");
+    assert!(matches!(
+        nucleus.auth_state,
+        ConnectionAuthState::AwaitingAuth { .. }
+    ));
+    assert_eq!(
+        nucleus.current_addresses[0].as_str(),
+        "omniverse://nucleus.local/"
+    );
+
+    // Anonymous S3 supplies a config-derived root without network access.
+    let s3 = stack
+        .add_connection(
+            Request::new(LayerConnectionRequest {
+                target: "s3".into(),
+                connection: ConnectionRequest {
+                    backend_kind: "s3".into(),
+                    config: HashMap::from([
+                        ("bucket".into(), ConfigValue::String("kit-bucket".into())),
+                        ("region".into(), ConfigValue::String("us-east-1".into())),
+                    ]),
+                    credentials: SecretBundle::default(),
+                    persist: false,
+                    display_name: None,
+                },
+            }),
+            None,
+        )
+        .await
+        .expect("cloud-direct S3 path is unaffected");
+    assert_eq!(s3.current_addresses[0].as_str(), "s3://kit-bucket/");
+
+    // A services-client connection with no credentials stays parked and does
+    // not perform discovery. This is Kit's third, proxied access path.
+    let services_request = || {
+        Request::new(LayerConnectionRequest {
+            target: "services".into(),
+            connection: ConnectionRequest {
+                backend_kind: "omniverse-storage-service".into(),
+                config: HashMap::from([(
+                    "address".into(),
+                    ConfigValue::String("https://storage.example.com".into()),
+                )]),
+                credentials: SecretBundle::default(),
+                persist: false,
+                display_name: None,
+            },
+        })
+    };
+    let baseline_services = without_broker
+        .add_connection(services_request(), None)
+        .await
+        .expect("baseline services-client path");
+    let services = stack
+        .add_connection(services_request(), None)
+        .await
+        .expect("services-client path is unaffected");
+    assert!(matches!(
+        services.auth_state,
+        ConnectionAuthState::AwaitingAuth { .. }
+    ));
+    assert!(services.current_addresses.is_empty());
+    assert!(
+        matches!(
+            baseline_services.auth_state,
+            ConnectionAuthState::AwaitingAuth { .. }
+        ),
+        "baseline services-client path also awaits auth"
+    );
+    assert_eq!(
+        services.current_addresses, baseline_services.current_addresses,
+        "loading the unconfigured broker must not change services-client addresses"
+    );
+    assert_eq!(
+        Layer::list_connections(stack.as_ref(), &Extensions::new(), None)
+            .await
+            .expect("list connections after Kit paths configured")
+            .0
+            .connections
+            .len(),
+        3,
+        "only the three established Kit paths have connections; broker stays dormant"
+    );
+
+    // Each representative URL resolves to its original owning backend; none
+    // resolves to broker. These are the pre-broker Kit route assignments.
+    for (url, expected_kind) in [
+        (
+            "omniverse://nucleus.local/Users/alice/example.usd",
+            "nucleus",
+        ),
+        ("s3://kit-bucket/assets/example.usd", "s3"),
+    ] {
+        let root = address::parse(url).unwrap();
+        let with_broker = Layer::root_info_for(stack.as_ref(), &root, &Extensions::new(), None)
+            .await
+            .unwrap_or_else(|error| panic!("route {url} with broker plugin present: {error}"));
+        let baseline =
+            Layer::root_info_for(without_broker.as_ref(), &root, &Extensions::new(), None)
+                .await
+                .unwrap_or_else(|error| panic!("baseline route {url}: {error}"));
+        assert_eq!(with_broker.layer_kind, expected_kind, "Kit route for {url}");
+        assert_eq!(with_broker.layer_kind, baseline.layer_kind);
+        assert_eq!(with_broker.owning_target, baseline.owning_target);
+    }
+    let no_broker_route = Layer::root_info_for(
+        stack.as_ref(),
+        &address::parse("grpc://broker.example.com/").unwrap(),
+        &Extensions::new(),
+        None,
+    )
+    .await
+    .expect_err("broker address has no route without a broker connection");
+    assert_eq!(no_broker_route.code(), ErrorCode::NoRoute);
+
+    let stat = stack
+        .stat(
+            Request::new(StatRequest {
+                address: address::parse("omniverse://nucleus.local/Users/alice/example.usd")
+                    .unwrap(),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .expect_err("unauthenticated Nucleus stat remains gated as before");
+    assert_eq!(stat.code(), ErrorCode::AuthRequired);
 }
 
 /// Bulk dir discovery skips a loadable dylib that has no plugin manifest

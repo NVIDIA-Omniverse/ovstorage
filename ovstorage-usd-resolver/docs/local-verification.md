@@ -21,8 +21,8 @@ placeholders in docs and PR bodies.
 | Input | Expected shape | Notes |
 | --- | --- | --- |
 | NVIDIA Kit OpenUSD SDK | directory containing `bin/`, `cmake/`, `include/`, `lib/`, `plugin/`, `pxrConfig.cmake`, and related resources | Exact 0.1 target is the Linux x86_64 nopy monolithic package `0.25.11.kit.4-gl.21081`. |
-| ovstorage SDK/dist | ovstorage 0.3.x main-source or release-archive layout described below | Required only for concrete bridge and provider-backed CLI checks. |
-| Compiler | C++17 for core resolver; C++20-capable compiler for the concrete bridge path | CMake accepts GCC 13+, Clang 17+, or MSVC 19.40+ for the concrete bridge. The historical source baseline uses GCC 13 on Ubuntu 22.04 Linux x86_64. Wheel CI uses Clang 18 with GCC 11 headers on Ubuntu 22.04 for both Linux architectures and MSVC on Windows; accepted compiler floors are not qualification of every compiler version. |
+| ovstorage SDK/dist | ovstorage library 0.4.0 or newer (this revision is built and qualified against 0.5), in the main-source or release-archive layout described below | Required only for concrete bridge and provider-backed CLI checks. |
+| Compiler | C++17 throughout, including the concrete bridge via `ovstorage_cxx17.hpp` | CMake accepts GCC 11+, Clang 17+, Apple Clang 16+ (Xcode 16), or MSVC 19.38+ for the concrete bridge. These configure-time floors apply only to concrete-bridge configuration with user-supplied ovstorage sources or an SDK. macOS CI covers no-SDK core/CLI builds and does not exercise that bridge configuration. No Kit SDK, provider bundle, OpenUSD plugin, wheel, or prebuilt artifact is qualified on macOS. The historical source baseline uses GCC 13 on Ubuntu 22.04 Linux x86_64. Wheel CI uses Clang 18 with GCC 11 headers on Ubuntu 22.04 for both Linux architectures and MSVC on Windows; accepted compiler floors are not qualification of every compiler version. |
 | OpenGL development files | a discoverable `OpenGL::GL` CMake target | Required by the NVIDIA Kit OpenUSD SDK when linking the plugin. On Debian or Ubuntu Linux, install `libgl1-mesa-dev`; use the equivalent package elsewhere. |
 
 ## Kit OpenUSD SDK
@@ -77,20 +77,17 @@ Expected layout:
   scripts/
 ```
 
-The package identity matters. `PXR_VERSION` reports only `2511`; it does not
-identify NVIDIA's package revision or establish C++ ABI compatibility with
-another OpenUSD 25.11 build. CMake requires the Kit 25.11 monolithic library
-name and `usd_m` target. Other versions and split-library SDKs require build
-integration changes. Other SDKs satisfying these layout checks still need
-host-specific validation; they are not automatically qualified. See the
-[source build guide](building.md). No resolver wheels are published for this
-release; the optional local Python package is restricted to the pinned SDK.
+The package identity matters. `PXR_VERSION` reports only `2511`; it does not identify NVIDIA's package revision or establish C++ ABI compatibility with another OpenUSD 25.11 build.
+
+Other SDKs need no build-system changes to be tried. `cmake/DetectUsdSdk.cmake` derives the layout (monolithic `usd_m` or split per-module libraries), library names, C++ namespace and `PXR_VERSION` from the SDK's own files, and configuration accepts the qualified layout and version pairs listed in the [source build guide](building.md#select-the-host-sdk) (monolithic and split at `PXR_VERSION 2511`). Another recognized pair configures only with `-DOVS_USD_ALLOW_UNQUALIFIED_SDK=ON`, as an unqualified source port. Before anyone ships such a port, or a qualified pair built from an SDK other than the pinned one, run the combined OpenUSD plus ovstorage checks under [Required Local Checks](#required-local-checks) with `OVS_USD_SDK_ROOT` set to the host's exact SDK, then validate the plugin inside that host. No native resolver wheels are published (only the pure-Python front wheel is on PyPI); the optional local Python package is restricted to the pinned SDK.
 
 ## ovstorage SDK Layout
 
-`OVS_OVSTORAGE_SDK_ROOT` must point at ovstorage 0.3.x with the required C++
-facade. Two usable shapes are recognized, plus an unsupported legacy shape that
-is detected to produce an actionable error:
+`OVS_OVSTORAGE_SDK_ROOT` must point at an ovstorage library of at least 0.4.0
+(this revision is built and qualified against the 0.5 line) with
+the required header-only C++17 wrapper, `ovstorage_cxx17.hpp`. Two usable shapes
+are recognized, plus an unsupported legacy shape that is detected to produce
+an actionable error:
 
 **Main source checkout** (recommended for development):
 
@@ -98,6 +95,7 @@ is detected to produce an actionable error:
 <ovstorage-sdk>/
   ovstorage-c-source/
     include/ovstorage.hpp
+    include/ovstorage_cxx17.hpp
     include/ovstorage.h
     src/*.c
   plugins/libovstorage_plugin_*.so    # if a dist build is present
@@ -106,12 +104,13 @@ is detected to produce an actionable error:
 Point `OVS_OVSTORAGE_SDK_ROOT` at the storage component root (the directory
 containing `ovstorage-c-source/`), not the combined repository root.
 
-**ovstorage 0.3.x release archive**:
+**ovstorage release archive**:
 
 ```text
 <ovstorage-sdk>/
   c-source/
     include/ovstorage.hpp
+    include/ovstorage_cxx17.hpp
     src/*.c
   lib/libovstorage_capi.so
   plugins/libovstorage_plugin_*.so
@@ -127,16 +126,25 @@ containing `ovstorage-c-source/`), not the combined repository root.
 ```
 
 CMake configure prints a clear error if the detected header exposes the
-older `Library` facade instead of the current ovstorage classes.
+older `Library` facade instead of the current ovstorage classes. A C++20-only
+drop (no `ovstorage_cxx17.hpp`) is rejected at configure time; use an ovstorage
+library 0.4.0 or newer SDK containing that header. Public repository tag `v0.4.0`
+contains library 0.3.0 and is unsuitable; see
+[SDK availability](compatibility-matrix.md#ovstorage-version-and-api-floor).
 `OVS_OVSTORAGE_REQUIRED=ON` also fatal-errors when no SDK is detected at
 all, which CI should set to prevent silent skips.
 
 The concrete ovstorage bridge target additionally requires a compiler that
-supports the ovstorage C++20 coroutine wrapper: **GCC 13+, Clang 17+, or
-MSVC 19.40+**. CMake probes for this and disables the target (or hard-fails
-under `OVS_OVSTORAGE_REQUIRED`) if the compiler is below the floor. These are
-configure-time acceptance floors. The historical source proof uses GCC 13 on
-Ubuntu 22.04 Linux x86_64. Optional internal wheel validation uses
+supports the ovstorage header-only C++17 wrapper: **GCC 11+, Clang 17+, Apple Clang 16+
+(Xcode 16), or MSVC 19.38+**. CMake probes for this and disables the target
+(or hard-fails under `OVS_OVSTORAGE_REQUIRED`) if the compiler is below the floor. These are
+configure-time acceptance floors for the concrete bridge with user-supplied
+ovstorage sources or an SDK. Clang and MSVC retain their prior floors pending
+native minimum-version validation of the C++17 bridge; this port supplies no
+new test evidence for those compilers. macOS CI covers no-SDK core/CLI builds
+and does not exercise that bridge configuration. No Kit SDK, provider bundle, OpenUSD plugin,
+wheel, or prebuilt artifact is qualified on macOS. The historical source proof
+uses GCC 13 on Ubuntu 22.04 Linux x86_64. Optional internal wheel validation uses
 Clang 18/GCC 11 headers on both Linux architectures and MSVC on Windows to test
 the complete stack and installed consumers. Those maintainer runs are not
 included in this public checkout. Retain evidence when making a local package
@@ -144,14 +152,14 @@ compatibility claim; wheel qualification/publication is not a prerequisite for
 this source release. Provider-backed source qualification remains a separate
 gate; see [the build guide](building.md#build-and-test) for CTest discovery.
 
-The detected C++ facade must also expose `Error::code_name() const`,
-`LayerHandle::root_info_for()`,
-`LocalDelegate::info() const &`, and the `StackConfig` loader/build API. These
-are required for authoritative routing, coherent materialization metadata, and
+The detected C++17 wrapper must also expose `Status::code_name`,
+`StackRef::root_info_for()`, `LocalDelegate::info() const`,
+`StackConfig::from_toml_path()`, `StackConfig::from_default_path()`, and
+`Stack::build()`. These are required for authoritative routing, coherent materialization metadata, and
 the public `--stack-config` construction path. CMake reports a missing surface
 at configure time instead of allowing the bridge compile to fail later.
 
-If the ovstorage 0.3.x release provides C sources and provider plugins but
+If an ovstorage release provides C sources and provider plugins but
 not a prebuilt `libovstorage_capi.so`, build the C API library from the
 release's `c-source/` directory and assemble the release-archive layout above.
 
@@ -254,8 +262,8 @@ The combined suite covers:
 
 - plugin discovery and resolver construction through real OpenUSD;
 - the public `examples/embed_resolver` consumer binary in a separate process,
-  including StackConfig-to-`LayerHandle` construction, context binding, stage
-  opening, and a nonzero ovstorage resolver-open signal;
+  including StackConfig-to-`ovstorage_cxx17::Stack` construction, context binding,
+  stage opening, and a nonzero ovstorage resolver-open signal;
 - local filesystem resolver coexistence;
 - USDZ/package behavior through real OpenUSD;
 - concrete ovstorage `file://` provider stat/read/materialize through the
@@ -268,6 +276,10 @@ The combined suite covers:
 - concrete routed native-S3 graph construction with the core router, HTTP, and
   S3 plugins retained for the layer lifetime; route ownership is checked
   without provider IO (`host_s3_routed_stack`);
+- existence probes answered from one directory listing by ovstorage's
+  `metadata_cache` over the S3 provider, against a loopback S3-compatible
+  server and with no missing answer kept by the resolver
+  (`existence_probe_listing`; needs the S3, cache and HTTP provider plugins);
 - CLI `materialize`, `trace`, and `doctor` against a loopback HTTP backend via
   `--stack-config`;
 - strict OpenUSD composed HTTP stage loading across two address roots,
@@ -410,13 +422,13 @@ Do not add private endpoints or credentials to the repository.
 
 ## Troubleshooting
 
-If the concrete bridge fails to compile with coroutine-related diagnostics from
-`ovstorage.hpp`, check the compiler first. Some GCC 11 environments have hit
-coroutine-wrapper diagnostics in the ovstorage headers during empirical
-review. GCC 13 on Ubuntu 22.04 is the historical source baseline. For optional local wheel
-validation, reproduce the Clang 18/GCC 11 header configuration in
-[the local wheel guide](python-wheels.md); a newer compiler or standard library
-can raise the required runtime floor even if the source compiles.
+If configure reports a missing `ovstorage_cxx17.hpp`, the SDK lacks the required
+wrapper. Use an ovstorage library 0.4.0 or newer SDK containing the header in one of
+the usable layouts above; public repository tag `v0.4.0` contains library 0.3.0
+and does not meet this requirement. For optional local wheel validation, reproduce the
+Clang 18/GCC 11 header configuration in [the local wheel guide](python-wheels.md);
+a newer compiler or standard library can raise the required runtime floor even
+if the source compiles.
 
 If OpenUSD cannot discover the plugin:
 

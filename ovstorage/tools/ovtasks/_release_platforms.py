@@ -18,7 +18,8 @@ import zipfile
 from pathlib import Path
 from typing import BinaryIO
 
-from _repo import TaskError, capture, repo_root
+import _shipped_sbom
+from _repo import TaskError, capture, repo_root, require_tool
 
 REGISTRY = Path("tools/ovtasks/release_platforms.json")
 PLATFORM_DOC = Path("docs/public/platform-support.md")
@@ -29,7 +30,7 @@ DEFAULT_RELEASE_INPUT_PATHS = (
     "docs/public",
     "skills",
     "ovstorage-c-source",
-    "ovstorage-services",
+    "test-vectors",
 )
 
 
@@ -140,13 +141,57 @@ def _workflow_matrix_sets(text: str) -> list[set[str]]:
     ]
 
 
-def _workflow_runner_bindings(text: str) -> set[tuple[str, str]]:
-    return set(
-        re.findall(
-            r"matrix\.name\s*==\s*'([^']+)'\s*&&\s*'([^']+)'",
-            text,
-        )
+# The `runs-on` a dist job must carry for its `include` rows to mean anything:
+# the row binds a runner, this line is what applies it.
+RUNS_ON_FROM_MATRIX = "runs-on: ${{ fromJSON(matrix.runner) }}"
+_RUNS_ON_FROM_MATRIX = re.compile(
+    r"^\s+runs-on:\s*\$\{\{\s*fromJSON\(matrix\.runner\)\s*\}\}\s*$", re.M
+)
+
+
+def _workflow_dist_job(text: str, label: str) -> str:
+    """The `dist` job's body: from its key to the next top-level job or EOF.
+
+    The runner checks read only this block, so an `include` row or a
+    `runs-on` elsewhere in the file cannot stand in for the dist job's own.
+    """
+    match = re.search(
+        r"^  dist:\s*\n(.*?)(?=^  [a-z0-9_-]+:\s*$|\Z)", text, re.M | re.S
     )
+    if match is None:
+        raise TaskError(f"{label} has no top-level dist job")
+    return match.group(1)
+
+
+def _workflow_runner_bindings(text: str) -> dict[str, object]:
+    """Map each `dist` matrix leg to the `runs-on` value its `include` row binds.
+
+    The workflows spell the runner as a JSON document inside a single-quoted
+    YAML scalar (`runner: '["self-hosted", "omni-vm-win-x64-cpu"]'`) that
+    `runs-on: ${{ fromJSON(matrix.runner) }}` decodes. Decoding it here too
+    means the registry stores the runner as plain JSON and the comparison is
+    structural, not a string match against whitespace.
+    """
+    bindings: dict[str, object] = {}
+    for name, runner in re.findall(
+        r"^\s+- name:\s*([a-z0-9_-]+)\s*\n\s+runner:\s*'([^']+)'\s*$",
+        text,
+        re.M,
+    ):
+        # One row per leg: a second row for the same name would otherwise
+        # replace the first here while the workflow keeps both.
+        if name in bindings:
+            raise TaskError(
+                f"dist matrix row {name!r} appears more than once; the runner "
+                "binding is ambiguous"
+            )
+        try:
+            bindings[name] = json.loads(runner)
+        except json.JSONDecodeError as exc:
+            raise TaskError(
+                f"dist matrix row {name!r} has a runner that is not JSON: {runner!r} ({exc})"
+            ) from exc
+    return bindings
 
 
 def _kitmaker_platforms(text: str) -> tuple[str, ...]:
@@ -182,13 +227,23 @@ def verify_repository(root: Path | None = None) -> int:
         Path(".github/workflows/release-candidate.yml"),
     ):
         text = (root / rel).read_text(encoding="utf-8")
-        if expected_ids not in _workflow_matrix_sets(text):
-            raise TaskError(f"{rel} has no release matrix matching {REGISTRY}")
-        bindings = _workflow_runner_bindings(text)
+        dist = _workflow_dist_job(text, str(rel))
+        if expected_ids not in _workflow_matrix_sets(dist):
+            raise TaskError(
+                f"{rel}'s dist job has no release matrix matching {REGISTRY}"
+            )
+        if _RUNS_ON_FROM_MATRIX.search(dist) is None:
+            raise TaskError(
+                f"{rel}'s dist job does not run on `{RUNS_ON_FROM_MATRIX}`, so "
+                "the runner its include rows bind is not the one it uses"
+            )
+        bindings = _workflow_runner_bindings(dist)
         for item in platforms:
-            if (item["id"], item["runner"]) not in bindings:
+            if bindings.get(item["id"]) != item["runner"]:
                 raise TaskError(
-                    f"{rel} does not bind {item['id']} to {item['runner']}"
+                    f"{rel} does not bind {item['id']} to runner "
+                    f"{json.dumps(item['runner'])} (found "
+                    f"{json.dumps(bindings.get(item['id']))})"
                 )
 
     finalize = (root / ".github/workflows/release-finalize.yml").read_text(
@@ -279,6 +334,19 @@ def _digest_stream(stream: BinaryIO) -> str:
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def _digest_member(stream: BinaryIO, relative: str) -> tuple[str, bool]:
+    """An archive member's SHA-256, and whether it is an SBOM.
+
+    A data file's first bytes are read once, for both: `_shipped_sbom` decides
+    from them whether it declares a CycloneDX or SPDX document.
+    """
+    head = stream.read(_shipped_sbom.SNIFF_BYTES) if _shipped_sbom.is_data_file(relative) else b""
+    digest = hashlib.sha256(head)
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest(), _shipped_sbom.is_sbom(relative, head)
 
 
 def write_manifest(
@@ -376,6 +444,7 @@ def verify_archive(
     expected_source_sha: str,
 ) -> None:
     file_hashes: dict[str, str] = {}
+    sboms: list[str] = []
     manifest_bytes: bytes | None = None
     roots: set[str] = set()
 
@@ -402,7 +471,9 @@ def verify_archive(
                     if relative == MANIFEST_NAME:
                         manifest_bytes = stream.read()
                     else:
-                        file_hashes[relative] = _digest_stream(stream)
+                        file_hashes[relative], sbom = _digest_member(stream, relative)
+                        if sbom:
+                            sboms.append(relative)
     else:
         with tarfile.open(archive, "r:gz") as bundle:
             for info in bundle.getmembers():
@@ -428,10 +499,13 @@ def verify_archive(
                     if relative == MANIFEST_NAME:
                         manifest_bytes = stream.read()
                     else:
-                        file_hashes[relative] = _digest_stream(stream)
+                        file_hashes[relative], sbom = _digest_member(stream, relative)
+                        if sbom:
+                            sboms.append(relative)
 
     if len(roots) != 1 or manifest_bytes is None:
         raise TaskError(f"{archive} must contain one root and {MANIFEST_NAME}")
+    _shipped_sbom.refuse(archive.name, sboms)
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict):
         raise TaskError("embedded release manifest must be a JSON object")
@@ -462,15 +536,9 @@ def _glibc_versions(data: bytes) -> set[tuple[int, int]]:
     }
 
 
-def _glibc_versions_at(path: Path) -> set[tuple[int, int]]:
-    output = capture(
-        ["readelf", "--version-info", str(path)],
-        label="readelf --version-info",
-    )
-    return {
-        (int(major), int(minor))
-        for major, minor in re.findall(r"GLIBC_(\d+)\.(\d+)", output)
-    }
+def _required_glibc_versions(path: Path) -> set[str]:
+    output = capture(["readelf", "--version-info", str(path)], env={"LC_ALL": "C"})
+    return {version for prefix, version in parse_version_needs(output) if prefix == "GLIBC"}
 
 
 def _is_elf(path: Path) -> bool:
@@ -534,29 +602,36 @@ def _glibc_limit(value: str) -> tuple[int, int]:
 
 
 def verify_staging(staging: Path, platform: dict[str, str]) -> None:
-    """Verify the archive staging tree's imported-symbol compatibility.
-
-    Wheel checks live in `verify_wheel`: the wheel is built beside the staging
-    tree rather than inside it, so it is not reachable from here.
-    """
-    violations: list[str] = []
+    """Check the version-needs section of every ELF in the Linux archive staging tree."""
+    if platform["os"] != "Linux":
+        return
     archive_max = platform.get("archive_glibc_max")
-    if archive_max is not None:
-        archive_limit = _glibc_limit(archive_max)
-        for path in staging.rglob("*"):
-            if not path.is_file() or path.suffix == ".whl" or not _is_elf(path):
-                continue
-            name = path.relative_to(staging).as_posix()
-            violations.extend(
-                f"{name}: GLIBC_{major}.{minor} exceeds archive floor {archive_max}"
-                for major, minor in _glibc_versions_at(path)
-                if (major, minor) > archive_limit
-            )
+    if not archive_max:
+        raise TaskError(f"{platform['id']} has no archive_glibc_max")
+    archive_limit = _glibc_limit(archive_max)
+    require_tool("readelf", "your distribution's binutils package")
+    checked = 0
+    violations: list[str] = []
+    for path in sorted(staging.rglob("*")):
+        if not path.is_file() or not _is_elf(path):
+            continue
+        checked += 1
+        name = path.relative_to(staging).as_posix()
+        for version in _required_glibc_versions(path):
+            parts = version.split(".")
+            if (
+                not all(part.isdecimal() for part in parts)
+                or tuple(map(int, parts)) > archive_limit
+            ):
+                violations.append(f"{name}: GLIBC_{version} exceeds archive floor {archive_max}")
     if violations:
         raise TaskError(
             "release imports symbols newer than its declared glibc floor: "
             + ", ".join(sorted(violations))
+            + "\nIf you built natively first, Cargo may have reused host-linked artifacts "
+            "from target/. Run `cargo clean` from the workspace root, then retry `make release-archive`."
         )
+    print(f"ELF files checked against GLIBC_{archive_max}: {checked}")
 
 
 WHEEL_PLUGIN_DIR = "ovstorage/plugins"
@@ -684,7 +759,7 @@ def verify_wheel(
     expected: tuple[str, ...],
     inventory_name: str,
 ) -> None:
-    """Verify the wheel carries exactly the bundled plugins, unmodified.
+    """Verify the wheel carries exactly the bundled plugins, unmodified, and no SBOM.
 
     This is the gate against shipping a wheel that installs cleanly and has no
     backends -- the state 0.2.0 shipped in. `expected` is passed in rather than
@@ -697,6 +772,7 @@ def verify_wheel(
 
     prefix = f"{WHEEL_PLUGIN_DIR}/"
     with zipfile.ZipFile(wheel) as archive:
+        _shipped_sbom.check_wheel(archive, wheel.name)
         plugin_infos = [
             info
             for info in archive.infolist()

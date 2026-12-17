@@ -13,6 +13,14 @@
 //! s3 maps the `If-None-Match: *` refusal (HTTP 412) to the
 //! documented `ErrorCode::AlreadyExists`, so the
 //! `write-no-overwrite-existing` scenario drives.
+//! `rename-no-overwrite-existing` models a store that drops CopyObject
+//! destination conditionals: a destination HEAD must produce `AlreadyExists`
+//! before any copy or delete, leaving the existing destination untouched.
+//!
+//! `write-if-match-stale` and `delete-missing-is-ok` script the statuses S3
+//! itself answers (a `412` for the stale `If-Match` PutObject; `204` and,
+//! under `If-Match`, `404` for a DeleteObject of a missing key), so they prove
+//! the mapping of those answers, not which answer a given store sends.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -20,16 +28,21 @@ use std::time::Duration;
 use ovstorage_plugin::{
     BackendChangeEvent, BackendChangeStream, BackendFactory, BackendId, Body, CancellationToken,
     ConfigValue, ConnectionAuthState, ConnectionRequest, DeleteOptions, DeleteRequest, ErrorCode,
-    IfDestExists, LayerConfig, LayerConnectionRequest, LayerHandle, ListOptions, ListRequest,
-    ObjectKind, RenameOptions, RenameRequest, Request, ResolvedTarget, SecretBundle, SecretBytes,
-    SecretValue, StatOptions, StatRequest, UpdateMetadataOptions, UpdateMetadataRequest,
-    WatchDirectoryOptions, WatchDirectoryRequest, WriteOptions, WriteRequest, address,
+    ErrorContext, Extensions, IfDestExists, InfoFields, LayerConfig, LayerConnectionRequest,
+    LayerHandle, ListOptions, ListRequest, ObjectKind, RenameOptions, RenameRequest, Request,
+    ResolvedTarget, SecretBundle, SecretBytes, SecretValue, StatOptions, StatRequest,
+    UpdateMetadataOptions, UpdateMetadataRequest, WatchDirectoryOptions, WatchDirectoryRequest,
+    WriteOptions, WriteRequest, address,
 };
 use ovstorage_plugin_s3::{AwsCredentials, S3Backend, S3LayerFactory};
 use ovstorage_plugin_test::{
-    CannedHttpResponse, ConformanceReport, Scenario, ScenarioOutcome, ScenarioRegistry,
-    ScenarioReport, ScenarioRunner, ScriptedHttpServer,
+    CannedHttpResponse, ConformanceReport, OutcomePin, Scenario, ScenarioOutcome,
+    ScenarioOutcomeMap, ScenarioRegistry, ScenarioReport, ScenarioRunner, ScriptedHttpServer,
+    list_entry_fields_findings, request_has_header, request_header_names, request_target,
 };
+
+#[path = "../../../ovstorage-core/ovstorage/tests/support/identity_stack.rs"]
+mod identity_stack;
 
 mod support;
 use support::{GatedSqsFixture, SqsMessageSpec, notification_body};
@@ -56,7 +69,7 @@ const LIST_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
     <LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents>\
     <Contents><Key>team/file.txt</Key><Size>5</Size><ETag>\"f\"</ETag>\
     <LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents>\
-    <CommonPrefixes><Prefix>docs/</Prefix></CommonPrefixes>\
+    <CommonPrefixes><Prefix>zdocs/</Prefix></CommonPrefixes>\
     </ListBucketResult>";
 
 const LIST_STREAM_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -148,7 +161,13 @@ async fn credentialed_layer(
     status_line: &str,
     body: &str,
 ) -> (LayerHandle, ScriptedHttpServer, usize) {
-    let server = spawn_scripted_server(status_line, body);
+    credentialed_layer_with_server(spawn_scripted_server(status_line, body)).await
+}
+
+/// Credentialed layer using a supplied server, including response sequences.
+async fn credentialed_layer_with_server(
+    server: ScriptedHttpServer,
+) -> (LayerHandle, ScriptedHttpServer, usize) {
     let layer = empty_layer().await;
     let connection = add(
         &layer,
@@ -169,6 +188,19 @@ async fn credentialed_layer(
 
 fn object_address(key: &str) -> ovstorage_plugin::Url {
     address::parse(&format!("s3://bkt/{key}")).unwrap()
+}
+
+/// The path of a raw captured request's target, without the query the SDK
+/// appends to name its operation.
+fn request_path(raw: &str) -> Option<&str> {
+    request_target(raw).map(|target| target.split('?').next().unwrap_or(target))
+}
+
+/// Whether a raw captured request carries an `If-Match` header at all.
+fn sends_if_match(raw: &str) -> bool {
+    request_header_names(raw)
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("if-match"))
 }
 
 fn pass(scenario: &Scenario) -> ScenarioReport {
@@ -358,6 +390,219 @@ async fn drive_delete_existing_object(scenario: &Scenario) -> ScenarioReport {
     pass(scenario)
 }
 
+/// Deleting a key that does not exist answers `Ok(())` on both legs, each
+/// one DeleteObject. The script is what S3 answers for a missing key in an
+/// unversioned bucket: `204 No Content` for the unguarded delete, and `404
+/// NoSuchKey` for the one carrying `If-Match`, which the backend reads as the
+/// same no-op success. Credentialed s3 advertises `supports_if_match_delete`,
+/// so the guarded leg is part of the drive.
+async fn drive_delete_missing_is_ok(scenario: &Scenario) -> ScenarioReport {
+    let server = ScriptedHttpServer::spawn_sequence(vec![
+        // The connection verify.
+        Some(CannedHttpResponse::xml("200 OK", EMPTY_LIST_BODY)),
+        Some(CannedHttpResponse::new("204 No Content", "")),
+        Some(CannedHttpResponse::xml(
+            "404 Not Found",
+            s3_error_body("NoSuchKey"),
+        )),
+    ]);
+    let (layer, server, verify_hits) = credentialed_layer_with_server(server).await;
+    let target = object_address("never-written.txt");
+    let advertised = match layer.root_info_for(&target, &Extensions::new(), None).await {
+        Ok(root) => root.capabilities,
+        Err(err) => return fail(scenario, format!("root_info_for failed: {err}")),
+    };
+    if !advertised.supports_delete || !advertised.supports_if_match_delete {
+        return fail(
+            scenario,
+            "credentialed s3 must advertise supports_delete and supports_if_match_delete".into(),
+        );
+    }
+    if let Err(err) = layer
+        .delete(
+            Request::new(DeleteRequest {
+                address: target.clone(),
+                options: DeleteOptions::default(),
+            }),
+            None,
+        )
+        .await
+    {
+        return fail(
+            scenario,
+            format!(
+                "an unguarded delete of a missing key must be Ok(()), got {:?}: {err}",
+                err.code()
+            ),
+        );
+    }
+    if let Err(err) = layer
+        .delete(
+            Request::new(DeleteRequest {
+                address: target,
+                options: DeleteOptions {
+                    if_match: Some("any-etag".into()),
+                },
+            }),
+            None,
+        )
+        .await
+    {
+        return fail(
+            scenario,
+            format!(
+                "a delete with if_match of a missing key must be Ok(()), got {:?}: {err}",
+                err.code()
+            ),
+        );
+    }
+    let raw = server.requests();
+    let after_verify = &raw[verify_hits..];
+    if after_verify.len() != 2
+        || after_verify.iter().any(|request| {
+            !request.starts_with("DELETE ")
+                || request_path(request) != Some("/bkt/never-written.txt")
+        })
+    {
+        return fail(
+            scenario,
+            format!("each leg must be exactly one DeleteObject of the key: {after_verify:?}"),
+        );
+    }
+    if sends_if_match(&after_verify[0]) {
+        return fail(
+            scenario,
+            format!(
+                "the unguarded delete must send no If-Match: {}",
+                after_verify[0]
+            ),
+        );
+    }
+    if !request_has_header(&after_verify[1], "If-Match", "\"any-etag\"") {
+        return fail(
+            scenario,
+            format!(
+                "the guarded delete must send If-Match: \"any-etag\": {}",
+                after_verify[1]
+            ),
+        );
+    }
+    pass(scenario)
+}
+
+/// Drain one streamed listing into memory for a scenario assertion.
+async fn collect_listing(
+    layer: &LayerHandle,
+    prefix: ovstorage_plugin::Url,
+    options: ListOptions,
+) -> ovstorage_plugin::Result<Vec<ovstorage_plugin::ObjectInfo>> {
+    let stream = layer
+        .list_stream(Request::new(ListRequest { prefix, options }), None)
+        .await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
+}
+
+/// A `ListObjectsV2` entry and a `HeadObject` of the same key, as S3 answers
+/// them: `list_entry_fields` declares exactly the size, modification time
+/// and etag the entry carries as the HEAD does. The HEAD's content type and
+/// stored metadata are not in a listing entry, so neither side claims them.
+async fn drive_list_entry_fields_match_listing(scenario: &Scenario) -> ScenarioReport {
+    let listing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+        <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+        <Name>bkt</Name><Prefix>described/</Prefix><KeyCount>1</KeyCount>\
+        <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>\
+        <Contents><Key>described/scene.usd</Key><Size>0</Size><ETag>\"e7\"</ETag>\
+        <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+        <StorageClass>STANDARD</StorageClass></Contents>\
+        </ListBucketResult>";
+    let server = ScriptedHttpServer::spawn_sequence(vec![
+        // The connection verify.
+        Some(CannedHttpResponse::xml("200 OK", EMPTY_LIST_BODY)),
+        Some(CannedHttpResponse::xml("200 OK", listing)),
+        // The body is empty, so the rendered Content-Length is the size: 0.
+        Some(
+            CannedHttpResponse::new("200 OK", "")
+                .with_header("ETag", "\"e7\"")
+                .with_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT"),
+        ),
+    ]);
+    let (layer, _server, _verify_hits) = credentialed_layer_with_server(server).await;
+    let listed =
+        match collect_listing(&layer, object_address("described/"), ListOptions::default()).await {
+            Ok(items) => items,
+            Err(err) => return fail(scenario, format!("list failed: {err}")),
+        };
+    let [listed] = listed.as_slice() else {
+        return fail(scenario, format!("expected one listed entry: {listed:?}"));
+    };
+    let target = object_address("described/scene.usd");
+    let stat = match layer
+        .stat(
+            Request::new(StatRequest {
+                address: target.clone(),
+                options: StatOptions::default(),
+            }),
+            None,
+        )
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => return fail(scenario, format!("stat failed: {err}")),
+    };
+    let caps = match layer.root_info_for(&target, &Extensions::new(), None).await {
+        Ok(root) => root.capabilities,
+        Err(err) => return fail(scenario, format!("root_info_for failed: {err}")),
+    };
+    let findings = list_entry_fields_findings(&caps, listed, &stat, &[]);
+    if !findings.is_empty() {
+        return fail(scenario, findings.join("; "));
+    }
+    pass(scenario)
+}
+
+#[tokio::test]
+async fn bounded_layer_listing_fetches_head_fields_only_through_the_truncation_probe() {
+    let listing = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated>\
+        <Contents><Key>a</Key><Size>1</Size></Contents>\
+        <Contents><Key>b</Key><Size>1</Size></Contents>\
+        <Contents><Key>c</Key><Size>1</Size></Contents></ListBucketResult>";
+    let server = ScriptedHttpServer::spawn_sequence(vec![
+        Some(CannedHttpResponse::xml("200 OK", EMPTY_LIST_BODY)),
+        Some(CannedHttpResponse::xml("200 OK", listing)),
+        Some(CannedHttpResponse::new("200 OK", "")),
+        Some(CannedHttpResponse::new("200 OK", "")),
+        Some(CannedHttpResponse::new("403 Forbidden", "")),
+    ]);
+    let (layer, server, verify_hits) = credentialed_layer_with_server(server).await;
+    let stream = layer
+        .list_stream(
+            Request::new(ListRequest {
+                prefix: object_address(""),
+                options: ListOptions {
+                    fields: InfoFields::CONTENT_TYPE,
+                    ..Default::default()
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let result = ovstorage_plugin::collect_list_stream(stream, 1)
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].address, object_address("a"));
+    let requests = server.requests();
+    let after_verify = &requests[verify_hits..];
+    assert_eq!(after_verify.len(), 3);
+    assert!(after_verify[0].starts_with("GET "));
+    for (request, path) in after_verify[1..].iter().zip(["/bkt/a", "/bkt/b"]) {
+        assert!(request.starts_with("HEAD "));
+        assert_eq!(request_path(request), Some(path));
+    }
+}
+
 /// One-level vs recursive listing: the flat call sends `delimiter=/`,
 /// the recursive call omits it, and marker folding shapes the flat page
 /// (DirectoryMarker + File + DirectoryInferred). The single canned body
@@ -365,20 +610,11 @@ async fn drive_delete_existing_object(scenario: &Scenario) -> ScenarioReport {
 async fn drive_list_one_level_vs_recursive(scenario: &Scenario) -> ScenarioReport {
     let (layer, server, _verify_hits) = credentialed_layer("200 OK", LIST_BODY).await;
     let prefix = address::parse("s3://bkt/").unwrap();
-    let flat = match layer
-        .list(
-            Request::new(ListRequest {
-                prefix: prefix.clone(),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
-        .await
-    {
-        Ok(page) => page,
+    let flat = match collect_listing(&layer, prefix.clone(), ListOptions::default()).await {
+        Ok(items) => items,
         Err(err) => return fail(scenario, format!("flat list failed: {err}")),
     };
-    let kinds: Vec<ObjectKind> = flat.items.iter().map(|item| item.kind).collect();
+    let kinds: Vec<ObjectKind> = flat.iter().map(|item| item.kind).collect();
     if kinds
         != vec![
             ObjectKind::DirectoryMarker,
@@ -388,24 +624,20 @@ async fn drive_list_one_level_vs_recursive(scenario: &Scenario) -> ScenarioRepor
     {
         return fail(scenario, format!("unexpected flat list fold: {kinds:?}"));
     }
-    let recursive = match layer
-        .list(
-            Request::new(ListRequest {
-                prefix,
-                options: ListOptions {
-                    recursive: true,
-                    ..ListOptions::default()
-                },
-            }),
-            None,
-        )
-        .await
+    let recursive = match collect_listing(
+        &layer,
+        prefix,
+        ListOptions {
+            recursive: true,
+            ..ListOptions::default()
+        },
+    )
+    .await
     {
-        Ok(page) => page,
+        Ok(items) => items,
         Err(err) => return fail(scenario, format!("recursive list failed: {err}")),
     };
     if !recursive
-        .items
         .iter()
         .any(|item| item.address.as_str() == "s3://bkt/team/file.txt")
     {
@@ -505,16 +737,145 @@ async fn drive_write_no_overwrite_existing(scenario: &Scenario) -> ScenarioRepor
     }
 }
 
-/// `rename` is copy-then-delete on s3, and its `IfDestExists::Fail` rides
-/// the copy as `If-None-Match: *` — the canned 412 refusal surfaces
-/// exactly `AlreadyExists` (the contract on the copy path), and the
-/// source-delete never happens.
+/// A stale `IfDestExists::MatchEtag` against an existing object is refused
+/// with `PreconditionFailed` carrying `ErrorContext::Identity`, and commits
+/// nothing. The script is what S3 answers: `200` with the stored `ETag` for
+/// the seeding PutObject, then `412 PreconditionFailed` without an `ETag`
+/// header for the guarded one, so the context reports `new_etag: None`.
+/// Nothing is committed because the one request after the seed is the
+/// PutObject carrying `If-Match`, which the store evaluates together with the
+/// commit, and no request follows the refusal.
+async fn drive_write_if_match_stale(scenario: &Scenario) -> ScenarioReport {
+    let server = ScriptedHttpServer::spawn_sequence(vec![
+        // The connection verify.
+        Some(CannedHttpResponse::xml("200 OK", EMPTY_LIST_BODY)),
+        Some(CannedHttpResponse::new("200 OK", "").with_header("ETag", "\"seeded\"")),
+        Some(CannedHttpResponse::xml(
+            "412 Precondition Failed",
+            s3_error_body("PreconditionFailed"),
+        )),
+    ]);
+    let (layer, server, verify_hits) = credentialed_layer_with_server(server).await;
+    let target = object_address("guarded.txt");
+    match layer.root_info_for(&target, &Extensions::new(), None).await {
+        Ok(root) if root.capabilities.supports_if_match_write => {}
+        Ok(_) => {
+            return fail(
+                scenario,
+                "credentialed s3 must advertise supports_if_match_write".into(),
+            );
+        }
+        Err(err) => return fail(scenario, format!("root_info_for failed: {err}")),
+    }
+    let seeded = match layer
+        .write(
+            Request::new(WriteRequest {
+                address: target.clone(),
+                body: Body::Bytes(b"first".to_vec()),
+                options: WriteOptions::default(),
+            }),
+            None,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => return fail(scenario, format!("seed write failed: {err}")),
+    };
+    if seeded.info.etag.as_deref() != Some("seeded") {
+        return fail(
+            scenario,
+            format!(
+                "the seed write must report the stored etag, got {:?}",
+                seeded.info.etag
+            ),
+        );
+    }
+    let err = match layer
+        .write(
+            Request::new(WriteRequest {
+                address: target,
+                body: Body::Bytes(b"second".to_vec()),
+                options: WriteOptions {
+                    if_dest: IfDestExists::MatchEtag("stale".into()),
+                    ..WriteOptions::default()
+                },
+            }),
+            None,
+        )
+        .await
+    {
+        Err(err) => err,
+        Ok(result) => {
+            return fail(
+                scenario,
+                format!(
+                    "a stale MatchEtag write unexpectedly succeeded: {:?}",
+                    result.info
+                ),
+            );
+        }
+    };
+    if err.code() != ErrorCode::PreconditionFailed {
+        return fail(
+            scenario,
+            format!(
+                "expected PreconditionFailed on the stale MatchEtag write, got {:?}: {err}",
+                err.code()
+            ),
+        );
+    }
+    if err.context() != Some(&ErrorContext::Identity { new_etag: None }) {
+        return fail(
+            scenario,
+            format!(
+                "the refusal must carry ErrorContext::Identity with no etag (the 412 names \
+                 none), got {:?}",
+                err.context()
+            ),
+        );
+    }
+    let raw = server.requests();
+    let after_verify = &raw[verify_hits..];
+    if after_verify.len() != 2
+        || after_verify.iter().any(|request| {
+            !request.starts_with("PUT ") || request_path(request) != Some("/bkt/guarded.txt")
+        })
+    {
+        return fail(
+            scenario,
+            format!(
+                "the seed and the refused write must each be exactly one PutObject of the \
+                 key, with nothing after the refusal: {after_verify:?}"
+            ),
+        );
+    }
+    if !request_has_header(&after_verify[1], "If-Match", "\"stale\"") {
+        return fail(
+            scenario,
+            format!(
+                "the guarded write must send If-Match: \"stale\": {}",
+                after_verify[1]
+            ),
+        );
+    }
+    pass(scenario)
+}
+
+/// A store that drops CopyObject destination conditionals would accept the
+/// copy. `IfDestExists::Fail` must detect the existing destination via HEAD
+/// and return `AlreadyExists` without overwriting it or deleting the source.
 async fn drive_rename_no_overwrite_existing(scenario: &Scenario) -> ScenarioReport {
-    let (layer, server, verify_hits) = credentialed_layer(
-        "412 Precondition Failed",
-        &s3_error_body("PreconditionFailed"),
-    )
-    .await;
+    let server = ScriptedHttpServer::spawn_sequence(vec![
+        Some(CannedHttpResponse::xml("200 OK", EMPTY_LIST_BODY)),
+        Some(CannedHttpResponse::new("200 OK", "").with_header("ETag", "\"existing\"")),
+        Some(CannedHttpResponse::xml(
+            "200 OK",
+            "<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <ETag>\"copied\"</ETag>\
+             <LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>",
+        )),
+    ]);
+    let (layer, server, verify_hits) = credentialed_layer_with_server(server).await;
     let outcome = layer
         .rename(
             Request::new(RenameRequest {
@@ -533,18 +894,28 @@ async fn drive_rename_no_overwrite_existing(scenario: &Scenario) -> ScenarioRepo
             if server.hits() != verify_hits + 1 {
                 return fail(
                     scenario,
-                    "the refused rename must be exactly one CopyObject RPC (no delete)".into(),
+                    "the refused rename must be exactly one destination HEAD RPC".into(),
                 );
             }
             let raw = server.requests();
-            let copy = raw[verify_hits].to_ascii_lowercase();
-            if !copy.contains("if-none-match: *") || !copy.contains("x-amz-copy-source") {
+            if !raw[verify_hits].starts_with("HEAD ")
+                || request_target(&raw[verify_hits]) != Some("/bkt/move-dst.txt")
+            {
                 return fail(
                     scenario,
                     format!(
-                        "the rename's copy must send If-None-Match: * on a CopyObject: {}",
+                        "the refused rename must HEAD the destination: {}",
                         raw[verify_hits]
                     ),
+                );
+            }
+            if raw[verify_hits..]
+                .iter()
+                .any(|request| request.starts_with("PUT ") || request.starts_with("DELETE "))
+            {
+                return fail(
+                    scenario,
+                    "the refused rename must leave the destination and source untouched".into(),
                 );
             }
             pass(scenario)
@@ -943,6 +1314,187 @@ async fn drive_watch_concurrent_cross_prefix_no_split(scenario: &Scenario) -> Sc
     )
 }
 
+// === Stateful S3 endpoint for the identity sweep ===
+//
+// Path-style `/bkt/<key>` requests, as the connection's `force_path_style`
+// sends them. Every stored body gets a fresh strong ETag, so the same bytes
+// written twice still carry distinct identities. Wire semantics:
+// GetObject/HeadObject answer `ETag` and honour `If-Match` with 412
+// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html>);
+// PutObject honours `If-None-Match: *` and `If-Match`
+// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>);
+// CopyObject reads the source from `x-amz-copy-source`, honours
+// `x-amz-copy-source-if-match`, and answers a `CopyObjectResult` body
+// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html>);
+// DeleteObject answers 204 whether or not the key existed
+// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html>).
+
+/// Objects behind the scripted endpoint: key -> (body, quoted ETag).
+#[derive(Default)]
+struct S3Objects {
+    objects: std::collections::BTreeMap<String, (String, String)>,
+    generation: u64,
+}
+
+/// The value of header `name` in a raw captured request, trimmed.
+fn header_value<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let head = raw.split("\r\n\r\n").next().unwrap_or(raw);
+    head.lines().skip(1).find_map(|line| {
+        line.split_once(':')
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    })
+}
+
+/// Decode an `aws-chunked` body (`<hex-size>;chunk-signature=..\r\n<data>\r\n`
+/// frames, ending at a zero-size frame) into its payload.
+fn decode_aws_chunked(mut rest: &str) -> String {
+    let mut out = String::new();
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+            .unwrap_or(0);
+        if size == 0 || after.len() < size {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+    }
+    out
+}
+
+/// The payload of a raw PutObject request, decoded when the SDK framed it.
+fn request_payload(raw: &str) -> String {
+    let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    if header_value(raw, "content-encoding").is_some_and(|v| v.contains("aws-chunked")) {
+        decode_aws_chunked(body)
+    } else {
+        body.to_owned()
+    }
+}
+
+impl S3Objects {
+    fn next_etag(&mut self) -> String {
+        self.generation += 1;
+        format!("\"{:032x}\"", self.generation)
+    }
+
+    fn precondition_failed(current: Option<&str>) -> CannedHttpResponse {
+        let response = CannedHttpResponse::xml(
+            "412 Precondition Failed",
+            s3_error_body("PreconditionFailed"),
+        );
+        match current {
+            Some(etag) => response.with_header("ETag", etag),
+            None => response,
+        }
+    }
+
+    fn answer(&mut self, raw: &str) -> CannedHttpResponse {
+        let method = raw.split_whitespace().next().unwrap_or_default();
+        let target = request_target(raw).unwrap_or("/");
+        let path = target.split('?').next().unwrap_or(target);
+        let Some(key) = path.strip_prefix("/bkt/") else {
+            // Bucket-level probes (the connection verify) get an empty listing.
+            return CannedHttpResponse::xml("200 OK", EMPTY_LIST_BODY);
+        };
+        match method {
+            // HEAD carries no body on the wire; the scripted server sends the
+            // object bytes as the body so Content-Length is the object size.
+            "HEAD" => match self.objects.get(key) {
+                Some((body, etag)) => CannedHttpResponse::new("200 OK", body.clone())
+                    .with_header("ETag", etag.clone()),
+                None => CannedHttpResponse::new("404 Not Found", ""),
+            },
+            "GET" => match self.objects.get(key) {
+                None => CannedHttpResponse::xml("404 Not Found", s3_error_body("NoSuchKey")),
+                Some((body, etag)) => match header_value(raw, "if-match") {
+                    Some(if_match) if if_match != etag => Self::precondition_failed(Some(etag)),
+                    _ => CannedHttpResponse::new("200 OK", body.clone())
+                        .with_header("ETag", etag.clone()),
+                },
+            },
+            "PUT" => match header_value(raw, "x-amz-copy-source") {
+                Some(source) => self.copy(key, source, raw),
+                None => self.put(key, raw),
+            },
+            "DELETE" => {
+                let current = self.objects.get(key).map(|(_, etag)| etag.clone());
+                match (header_value(raw, "if-match"), current) {
+                    (Some(if_match), Some(etag)) if if_match != etag => {
+                        Self::precondition_failed(Some(&etag))
+                    }
+                    _ => {
+                        self.objects.remove(key);
+                        CannedHttpResponse::new("204 No Content", "")
+                    }
+                }
+            }
+            _ => {
+                CannedHttpResponse::xml("405 Method Not Allowed", s3_error_body("MethodNotAllowed"))
+            }
+        }
+    }
+
+    fn put(&mut self, key: &str, raw: &str) -> CannedHttpResponse {
+        let current = self.objects.get(key).map(|(_, etag)| etag.clone());
+        if header_value(raw, "if-none-match") == Some("*") && current.is_some() {
+            return Self::precondition_failed(None);
+        }
+        if let Some(if_match) = header_value(raw, "if-match")
+            && Some(if_match) != current.as_deref()
+        {
+            return Self::precondition_failed(current.as_deref());
+        }
+        let etag = self.next_etag();
+        self.objects
+            .insert(key.to_owned(), (request_payload(raw), etag.clone()));
+        CannedHttpResponse::xml("200 OK", "").with_header("ETag", etag)
+    }
+
+    fn copy(&mut self, dest: &str, source: &str, raw: &str) -> CannedHttpResponse {
+        // `x-amz-copy-source` is `/bkt/<key>[?versionId=..]`.
+        let source = source.trim_start_matches('/');
+        let source = source.strip_prefix("bkt/").unwrap_or(source);
+        let source = source.split('?').next().unwrap_or(source);
+        let Some((body, source_etag)) = self.objects.get(source).cloned() else {
+            return CannedHttpResponse::xml("404 Not Found", s3_error_body("NoSuchKey"));
+        };
+        if let Some(if_source) = header_value(raw, "x-amz-copy-source-if-match")
+            && if_source != source_etag
+        {
+            return Self::precondition_failed(Some(&source_etag));
+        }
+        let current = self.objects.get(dest).map(|(_, etag)| etag.clone());
+        if header_value(raw, "if-none-match") == Some("*") && current.is_some() {
+            return Self::precondition_failed(None);
+        }
+        if let Some(if_match) = header_value(raw, "if-match")
+            && Some(if_match) != current.as_deref()
+        {
+            return Self::precondition_failed(current.as_deref());
+        }
+        let etag = self.next_etag();
+        self.objects.insert(dest.to_owned(), (body, etag.clone()));
+        CannedHttpResponse::xml(
+            "200 OK",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                 <ETag>{etag}</ETag></CopyObjectResult>"
+            ),
+        )
+    }
+}
+
+/// One stateful endpoint and a credentialed connection to it, driven through
+/// the shared identity contracts.
+async fn drive_identity(scenario: &Scenario) -> ScenarioReport {
+    let mut objects = S3Objects::default();
+    let server = ScriptedHttpServer::spawn_handler(move |raw| objects.answer(raw));
+    let (layer, _server, _) = credentialed_layer_with_server(server).await;
+    identity_stack::drive(scenario, layer, object_address("identity.bin"), &()).await
+}
+
 // === Registry sweep ===
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -950,46 +1502,28 @@ async fn conformance_scenarios_cover_the_registry() {
     let registry = ScenarioRegistry::with_defaults();
     let runner = ScenarioRunner::new(&registry);
     let mut report = ConformanceReport::new();
-    let mut driven: Vec<&'static str> = Vec::new();
 
     for scenario in registry.iter() {
         let entry = match scenario.name {
-            "stat-basic-objectinfo" => {
-                driven.push(scenario.name);
-                drive_stat_basic_objectinfo(scenario).await
+            "stat-basic-objectinfo" => drive_stat_basic_objectinfo(scenario).await,
+            "stat-not-found" => drive_stat_not_found(scenario).await,
+            "pinned-read" | "byte-cache-outcome" | "strong-etag-content" => {
+                drive_identity(scenario).await
             }
-            "stat-not-found" => {
-                driven.push(scenario.name);
-                drive_stat_not_found(scenario).await
-            }
-            "write-done-inline" => {
-                driven.push(scenario.name);
-                drive_write_done_inline(scenario).await
-            }
+            "write-done-inline" => drive_write_done_inline(scenario).await,
             "write-creates-missing-ancestors" => {
-                driven.push(scenario.name);
                 drive_write_creates_missing_ancestors(scenario).await
             }
-            "delete-existing-object" => {
-                driven.push(scenario.name);
-                drive_delete_existing_object(scenario).await
+            "delete-existing-object" => drive_delete_existing_object(scenario).await,
+            "delete-missing-is-ok" => drive_delete_missing_is_ok(scenario).await,
+            "list-one-level-vs-recursive" => drive_list_one_level_vs_recursive(scenario).await,
+            "list-entry-fields-match-listing" => {
+                drive_list_entry_fields_match_listing(scenario).await
             }
-            "list-one-level-vs-recursive" => {
-                driven.push(scenario.name);
-                drive_list_one_level_vs_recursive(scenario).await
-            }
-            "list-stream-parity-and-cancel" => {
-                driven.push(scenario.name);
-                drive_list_stream_parity_and_cancel(scenario).await
-            }
-            "write-no-overwrite-existing" => {
-                driven.push(scenario.name);
-                drive_write_no_overwrite_existing(scenario).await
-            }
-            "rename-no-overwrite-existing" => {
-                driven.push(scenario.name);
-                drive_rename_no_overwrite_existing(scenario).await
-            }
+            "list-stream-parity-and-cancel" => drive_list_stream_parity_and_cancel(scenario).await,
+            "write-no-overwrite-existing" => drive_write_no_overwrite_existing(scenario).await,
+            "write-if-match-stale" => drive_write_if_match_stale(scenario).await,
+            "rename-no-overwrite-existing" => drive_rename_no_overwrite_existing(scenario).await,
             "copy-to-self-preserves-content" => runner.skip(
                 scenario.name,
                 "data preservation on a same-key CopyObject is service-enforced (S3 rejects \
@@ -997,21 +1531,18 @@ async fn conformance_scenarios_cover_the_registry() {
                  script, proving nothing about the provider",
             ),
             "capability-gate-update-metadata-unsupported" => {
-                driven.push(scenario.name);
                 drive_gate_update_metadata(scenario).await
             }
             "capability-gate-watch-directory-unsupported" => {
-                driven.push(scenario.name);
                 drive_gate_watch_directory(scenario).await
             }
             "watch-concurrent-cross-prefix-no-split" => {
-                driven.push(scenario.name);
                 drive_watch_concurrent_cross_prefix_no_split(scenario).await
             }
             "readonly-connection-rejects-mutations" => {
-                driven.push(scenario.name);
                 drive_readonly_rejects_mutations(scenario).await
             }
+            "read-if-match-stale" => drive_identity(scenario).await,
             "read-streamed-empty" => runner.skip(
                 scenario.name,
                 "s3 read returns ReadResult::Redirect (a presigned URL) only; the plugin never \
@@ -1093,25 +1624,50 @@ async fn conformance_scenarios_cover_the_registry() {
     );
     assert_eq!(report.failed(), 0);
 
-    // Pin the driven set so silently-lost coverage fails loudly.
-    driven.sort_unstable();
-    assert_eq!(
-        driven,
-        vec![
-            "capability-gate-update-metadata-unsupported",
-            "capability-gate-watch-directory-unsupported",
-            "delete-existing-object",
-            "list-one-level-vs-recursive",
-            "list-stream-parity-and-cancel",
-            "readonly-connection-rejects-mutations",
-            "rename-no-overwrite-existing",
-            "stat-basic-objectinfo",
-            "stat-not-found",
-            "watch-concurrent-cross-prefix-no-split",
-            "write-creates-missing-ancestors",
-            "write-done-inline",
-            "write-no-overwrite-existing",
+    ScenarioOutcomeMap::from_report(&report).assert_pinned(
+        &registry,
+        &[
+            ("capability-gate-check-access-unsupported", OutcomePin::Skip("s3 advertises supports_access_check=true and check_access probes the service over the wire; no self-gated refusal exists")),
+            ("capability-gate-create-directory-unsupported", OutcomePin::Skip("credentialed s3 always advertises this op; there is no unsupported configuration whose self-gate could be observed")),
+            ("capability-gate-delete-directory-unsupported", OutcomePin::Skip("credentialed s3 always advertises this op; there is no unsupported configuration whose self-gate could be observed")),
+            ("capability-gate-delete-unsupported", OutcomePin::Skip("credentialed s3 always advertises this op; there is no unsupported configuration whose self-gate could be observed")),
+            ("capability-gate-list-versions-unsupported", OutcomePin::Skip("credentialed s3 always advertises this op; there is no unsupported configuration whose self-gate could be observed")),
+            ("capability-gate-update-metadata-unsupported", OutcomePin::Pass),
+            ("capability-gate-watch-directory-unsupported", OutcomePin::Pass),
+            ("capability-gate-write-redirect-unsupported", OutcomePin::Skip("credentialed s3 always advertises this op; there is no unsupported configuration whose self-gate could be observed")),
+            ("compat-gates-v1-capability", OutcomePin::Skip("stable capability-gate scenario; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("copy-to-self-preserves-content", OutcomePin::Skip("data preservation on a same-key CopyObject is service-enforced (S3 rejects it without metadata changes); a canned mock can only echo the test's own script, proving nothing about the provider")),
+            ("delete-directory-on-file-type-mismatch", OutcomePin::Skip("requires DirectoriesReal: s3 is a flat namespace with marker folding (has_real_directories=false)")),
+            ("delete-existing-object", OutcomePin::Pass),
+            ("delete-missing-is-ok", OutcomePin::Pass),
+            ("delete-on-directory-type-mismatch", OutcomePin::Skip("requires DirectoriesReal: s3 is a flat namespace with marker folding (has_real_directories=false)")),
+            ("list-entry-fields-match-listing", OutcomePin::Pass),
+            ("list-on-file-type-mismatch", OutcomePin::Skip("requires DirectoriesReal: s3 is a flat namespace with marker folding (has_real_directories=false)")),
+            ("list-one-level-vs-recursive", OutcomePin::Pass),
+            ("list-stream-parity-and-cancel", OutcomePin::Pass),
+            ("materialize-unsupported-without-cache", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("metadata-unsupported-not-called", OutcomePin::Skip("recorder-based negative assertion; expected_calls verification is test-backend-only")),
+            ("protocol-slots-pass-through", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("read-if-match-stale", OutcomePin::Pass),
+            ("read-on-directory-type-mismatch", OutcomePin::Skip("requires DirectoriesReal: s3 is a flat namespace with marker folding (has_real_directories=false)")),
+            ("read-streamed-empty", OutcomePin::Skip("s3 read returns ReadResult::Redirect (a presigned URL) only; the plugin never streams object bytes itself")),
+            ("readonly-connection-rejects-mutations", OutcomePin::Pass),
+            ("rename-no-overwrite-existing", OutcomePin::Pass),
+            ("retry-never-replays-continue-write", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("stat-basic-objectinfo", OutcomePin::Pass),
+            ("stat-not-found", OutcomePin::Pass),
+            ("pinned-read", OutcomePin::Pass),
+            ("byte-cache-outcome", OutcomePin::Pass),
+            ("strong-etag-content", OutcomePin::Pass),
+            ("watch-concurrent-cross-prefix-no-split", OutcomePin::Pass),
+            ("watch-directory-option-superset", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("write-creates-missing-ancestors", OutcomePin::Pass),
+            ("write-done-inline", OutcomePin::Pass),
+            ("write-if-match-stale", OutcomePin::Pass),
+            ("write-no-overwrite-existing", OutcomePin::Pass),
+            ("write-redirect-commits-on-done", OutcomePin::Skip("host/wrapper-side protocol-slot contract; driven in ovstorage's conformance_protocol_slots.rs")),
+            ("write-redirect-nothing-observable-mid-flight", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+
         ],
-        "the driven scenario set changed; update the pin deliberately"
     );
 }

@@ -47,16 +47,24 @@ compile the IDL into typed Rust clients.
   - `persistence_id` (optional, `Text`): durable account
     discriminator. Set it when two connections point at one server
     but are meant for different accounts, and give each its own
-    value (`alice-work`, `ci-runner`). It is a durable key, not a
+    value (`alice-work`, `ci-runner`). This includes two components of
+    one application that do not know about each other, such as two plugins
+    of one host application with separate Stacks. It is a durable key, not a
     label — choose it once and leave it, since changing it moves the
     connection to a fresh credential and requires signing in again.
-  The full non-secret config plus `display_name` forms the stable
-  connection identity used for refresh-token persistence, and
+    The shared `validate_persistence_id` rule rejects surrounding whitespace
+    with `InvalidArgument` at connection creation; it does not trim the value.
+  A hash of the backend kind, non-secret config (excluding product
+  metadata), and `display_name` forms the stable connection identity used
+  for refresh-token persistence, and
   `persistence_id` is the discriminator to reach for when separating
   same-server SSO connections.
 
+  <a id="configuration-change-caveat"></a>
+
   Note the Nucleus-specific caveat: because the stable identity hashes
-  the whole config map *and* `display_name`, any change to either
+  the non-secret config (excluding product metadata) *and* `display_name`,
+  any change to those hashed values
   moves this connection to a fresh secret-store entry and orphans the old
   one — renaming a connection, adding `persistence_id` to an existing
   connection, or setting `persistence_id = ""` on a connection whose
@@ -64,11 +72,18 @@ compile the IDL into typed Rust clients.
   `omniverse-storage-service` and `broker` plugins key only on the
   endpoint, OIDC client, and `persistence_id`, so a rename is free
   there.) Choose these values when the connection is created.
+  The host application or operator that manages the secret store is
+  responsible for removing unused entries; changing these values does
+  not delete them.
 - **Credential methods.** Nucleus's auth shape predates the unified
   OAuth model used by the Omniverse Storage Service and the
-  cloud backends; the descriptor exposes three user-selectable
+  cloud backends; the descriptor exposes four user-selectable
   credential methods (see `nucleus_credential_methods()` and
   `nucleus_credential_schema()` in `src/config.rs`):
+  - **`access_token`** — an already-issued Nucleus access token. The plugin
+    passes it directly to ConnLib `Connection::authorize_token` without a
+    SOWS credential exchange. The caller supplies a replacement when the
+    token expires.
   - **`sso`** — Single sign-on (browser). Recommended. Binds no
     credential fields; the user authenticates by opening a URL in
     their browser and nothing secret is stored in connection
@@ -84,14 +99,10 @@ compile the IDL into typed Rust clients.
     automation path. The `Auth` envelope's `username` field is
     recorded as the authenticated principal.
 
-  Successful authentication via `sso` yields a refresh token the
-  plugin offers to the host's `secret_put` callback. Whether it is
-  stored at all turns on the session having an identifiable account
-  and on no sibling connection sharing this connection's derived
-  key; whether a later connect finds it turns additionally on that
-  derived key being unchanged (see the caveat above), on what the
-  host backs the callback with, and on how long that store keeps an
-  entry.
+  Successful authentication via `sso` yields a refresh token stored in an
+  atomic `oauth_pair` record through the host's `secret_put` callback.
+  A later connection can resume it when its derived key is unchanged
+  (see the caveat above) and the host's store retains the record.
 
   SSO (`SSO::*`) and DeviceFlow (`DeviceFlow::*`) are declared as
   target / deferred flows in the experiment surface; they are not
@@ -110,13 +121,22 @@ returns a transport descriptor; the plugin opens one transport
 connection per interface. `Profiles`, `SSO`, `DeviceFlow`, and
 `ServerFeatures` are not queried today — those flows are not wired.
 
-The auth handshake (`handshake::{establish_api_token,
-establish_username_password, establish_interactive_auth}`) returns
+The auth handshake (`handshake::{establish_access_token,
+establish_api_token, establish_username_password, establish_interactive_auth}`)
+returns
 an `Auth` envelope
 `{ status, access_token, refresh_token, username, profile, nonce }`.
-The plugin then opens the long-lived storage `Connection` socket
-over ConnLib framing and calls
+For `access_token`, discovery queries only the storage-side `Connection`
+interface: the supplied token is already an access token, so the plugin does
+not query `Credentials` or `Tokens`, and passes it unchanged to
+`Connection::authorize_token`. The other methods discover the auth-side
+interfaces as needed, then the plugin opens the long-lived storage
+`Connection` socket over ConnLib framing and calls
 `Connection::authorize_token(token, version, client_capabilities)`.
+Connection discovery and authorization both send Client Library 2's 42
+minimum capabilities, raising only `subscribe_list` to level 1 so watches
+can receive checkpoint-change events and entries can carry an optional
+`checkpoint_count`.
 The response (`Auth`) carries a `connection_id` (echoed on every
 LFT request as `X-OV-Connection-ID`), an optional
 `connection_id_signature` (sent as `Connection-Token` /
@@ -135,17 +155,104 @@ response on the same subscription carries the authentication
 result. `Progress`, `Succeeded`, `Failed`, and `Cancelled` ride the
 same `AuthEvent` stream the host already consumes. The plugin
 never touches raw passwords or 2FA challenges on this path.
-At connection registration, `ConnectionSet` loads an identity-scoped
-`refresh_token` from the secret store together with the record of the
-principal it was issued for. Warm continuation adopts it only after the
-handshake it drives comes back as that same principal; a handshake that
-authenticates as somebody else is refused and the connection prompts for
-an interactive sign-in. Warm continuation rediscovers
+At connection registration, `ConnectionSet` loads the `oauth_pair` record
+for the durable key and adopts its refresh token without an account identity
+check. Warm continuation rediscovers
 `tokens_url` from scratch and defers to `refresh_session` for the
 refresh-token grant. The set serializes load, one-time-token rotation,
 and successor persistence under the stable identity's cross-process
 lock; the per-shared token-generation epoch additionally collapses
 concurrent in-process recovery calls.
+Caller-supplied `access_token` sessions do not have a refresh-token grant;
+when the data path reports `AuthExpired`, provide a replacement
+`access_token` through the connection credential update flow.
+
+## Signed-in fallback
+
+By default an `omniverse://<host>/path` address that no connection serves
+returns `NoRoute`. A direct host can grant its Nucleus layer read-only
+access to unconfigured servers. An omitted or empty grant keeps the fallback
+off. The only accepted scheme is `omniverse`.
+
+```toml
+[ovstorage.layers.nucleus]
+signed_in_fallback = ["omniverse"]
+signed_in_fallback_max_sessions = 64       # default, 1 to 100000
+signed_in_fallback_mints_per_minute = 120  # default, 1 to 1000000
+```
+
+The layer publishes a hidden `omniverse:///` root with the marker
+`org.omniverse.ovstorage/scheme-fallback = "signed-in"` in its
+`user_metadata`. After every configured prefix misses, the shared route
+table uses this root for eligible addresses, including in `root_info_for`.
+Reads can use a checkpoint address returned by `list_versions` or
+`get_latest_version`. The signed-in route accepts `?&N`, `?checkpoint=N`,
+`?N` and `?branch&N`, where `N` is an unsigned checkpoint number.
+A fallback address with a username or
+password returns `InvalidArgument` before the layer looks up a session.
+
+The first read registers one connection for the host, even when several
+reads arrive together. It appears in `list_connections` as
+`Nucleus <host> (signed-in fallback)` with `visible = false`.
+The layer resumes a stored sign-in for that server when its credential
+key matches. Otherwise the read returns `AuthRequired` with the connection
+ID. The host passes that ID and its interactive capability to
+`authenticate_connection`, consumes the sign-in events, and retries the
+read after success, just as for a configured connection. Browser and
+headless (device-code-capable) hosts both receive the Nucleus login URL.
+A host without interactive capability sees `AuthRequired`.
+If the server rejects an existing session, the read returns `AuthRequired`
+for an unauthenticated session or `AuthExpired` when silent refresh cannot
+recover an expired token. Both errors give the host the connection ID for
+`authenticate_connection`.
+
+Only sign-in outcomes from a live fallback connection update the server's backoff. After a refused, failed or cancelled sign-in on that connection, reads for the server return `CredentialUnavailable` for 60 seconds without contacting the server. Dropping an unfinished sign-in stream counts as cancellation. LRU eviction preserves the deadline, and the error gives the remaining wait. The host can explicitly sign in during that interval. The read is refused for want of a credential, so the backoff answers with an authentication code rather than an outage code: a `byte_cache` placed directly over the Nucleus layer passes the error through instead of serving content it cached for the server, and a retry layer does not repeat the read. A `metadata_cache` between the `byte_cache` and the Nucleus layer can answer the `byte_cache`'s `stat` from a row it kept while the connection was signed in, and the `byte_cache` then serves the body it holds. The backoff error carries no connection ID, and unlike `AuthRequired` and `AuthExpired` it does not ask the host to sign in. The hidden connection's `last_attempt` keeps the error of the refused, failed or cancelled attempt.
+
+Even after sign-in, mutations and `watch_directory` return
+`Unsupported` with a next action naming the server root (`omniverse://<host>/`).
+`check_access` denies every requested write, delete and metadata update,
+even when the server ACL permits it. When the server supplies an ACL,
+stat and list report only the read permission it grants. An LFT redirect must
+match the scheme, host and port of the session's LFT endpoint. The endpoint must
+use the addressed Nucleus host, but its port may differ from the Nucleus port.
+Redirects require HTTPS unless Nucleus discovery treats that host as local.
+Even for a local host, an HTTP LFT origin requires a cleartext (`ws`) session.
+The fallback refuses redirects to instance-metadata hosts, including link-local
+addresses, even when they match the session's LFT origin.
+A fallback read returns `PermissionDenied` for a redirect outside these rules.
+Adding an explicit connection for that host takes over the route and retires
+the hidden connection.
+If the credential store fails to delete a stored sign-in during explicit
+removal, `remove_connection` still reports success. A later read of that
+server can resume the surviving sign-in.
+
+The layer reports registration, auth updates and retirement through the
+usual connection events. After each failed or cancelled interactive sign-in,
+including a terminal stream error, the hidden connection reports `AwaitingAuth`.
+Its `Updated` event carries the latest attempt in `last_attempt`, even after
+repeated failures. If the credential-store lock prevents a sign-in from
+committing, reads return `AuthRequired` with the connection ID after the
+backoff expires. A successful sign-in enables reads again.
+
+At the session limit the layer retires the least recently used connection.
+If a read needs sign-in and its session has been retired, it returns a
+retryable `Transient` error. Retry the read to resolve the current connection.
+The per-minute budget counts new session build attempts. Once exhausted,
+new builds return retryable `ResourceExhausted` while resident sessions
+remain available. Before building a session, the layer checks the server
+and its normalized discovery URL for a literal instance-metadata host and
+returns `PermissionDenied` on a match. The same check applies to the
+`Credentials`, `Tokens` and `Connection` URLs advertised by discovery and
+to the browser login URL after hostname substitution. Service URLs require
+`wss` and the login URL requires `https`. Destinations that Nucleus discovery
+classifies as local, such as loopback addresses, may use `ws` and `http`
+respectively. When resuming a stored sign-in, the plugin checks the destinations
+before sending the server's refresh token. A metadata or TLS refusal records a
+`PreconditionFailed` attempt and preserves the stored sign-in. IP addresses
+obtained through DNS resolution are outside this check.
+
+All `signed_in_fallback*` keys belong on the layer. A connection request
+that carries one returns `InvalidArgument` naming the key.
 
 ## URL handling
 
@@ -168,8 +275,10 @@ Checkpoint pins use Nucleus's native query form
 so the common spelling is an empty branch plus checkpoint — for
 example `foo.usd?&3` parses into
 `PathAtVersion { path: "foo.usd", branch: None, checkpoint: Some(3) }`.
-The pin is preserved byte-for-byte through route translation,
-whether the caller typed it or got it back from `list_versions`.
+The pin keeps its RFC-canonical spelling through route translation,
+whether the caller typed it or got it back from `list_versions`. Each `list_versions` item, and the item `get_latest_version` returns, also carries the checkpoint's message verbatim (including an empty string) under the `checkpoint.message` system-metadata key when present; when the checkpoint has no message, the key is absent. On a checkpoint-pinned address the message is optional: when `get_checkpoints` fails or does not list the pinned checkpoint, `get_latest_version` still returns the version, without the key. A `list_versions` item then has `system_metadata` `None`; a `get_latest_version` item keeps any [stat-derived keys](#system-metadata).
+
+Branch names in `?branch&N` selectors are UTF-8 text percent-encoded once (including literal `%` and `&`) and percent-decoded once for the Nucleus wire; literal `+` is not a space. For a saved pin whose branch name contains literal percent-escape text, use `%25` for the literal percent: `?release%252Bfix&7` selects `release%2Bfix`, whereas `?release%2Bfix&7` selects `release+fix`.
 
 `ObjectInfo.versioned_address` uses the same form. A `stat` or `list` with
 `versioned_address` set costs one `get_checkpoints` plus one `stat2` at the
@@ -177,7 +286,7 @@ newest checkpoint per file (per file entry, on `list`) and reports the file
 pinned at that checkpoint with that checkpoint's own facts, so a save landing
 between the two calls cannot leave the pin naming newer bytes than the etag
 and size describe; a `stat` of an address that already carries a
-`?branch&checkpoint` pin echoes it without either call. Folders, and files
+`?branch&checkpoint` pin echoes its canonical query without either call. Folders, and files
 with no checkpoints, answer `None` and keep their head facts.
 
 Mutating ops — `write`, `write_stream`, `write_redirect`, `delete`,
@@ -186,6 +295,31 @@ Mutating ops — `write`, `write_stream`, `write_redirect`, `delete`,
 pins a checkpoint with `InvalidArgument` rather than silently
 dropping the pin and writing to head. Read-side ops (`stat`, `read`,
 `list_versions`) honour the checkpoint pin on the wire.
+
+## System metadata
+
+`ObjectInfo.system_metadata` carries server facts that have no typed
+field. Every value is a string. When an item has none of these keys,
+`system_metadata` is `None`.
+
+| Key | Source | Carried by |
+|---|---|---|
+| `created` | `Stat2Result.created`, as the server spells it | items built from a `stat2`: `stat`, a `list` file entry pinned through `versioned_address`, `get_latest_version` |
+| `created_by` | `Stat2Result.created_by` | same |
+| `modified` | `Stat2Result.modified`, as the server spells it | same |
+| `modified_by` | `Stat2Result.modified_by` | same |
+| `locked_by` | `Stat2Result.locked_by` | same |
+| `lock_owner` | `Stat2Result.lock_owner` | same |
+| `lock_etag` | `Stat2Result.lock_etag` | same |
+| `lock_time` | `Stat2Result.lock_time` (`uint64`), in decimal | same |
+| `lock_duration` | `Stat2Result.lock_duration` (`float`), in decimal | same |
+| `checkpoint.message` | `Checkpoint.message` from `get_checkpoints`, verbatim, including an empty string | `list_versions` items and `get_latest_version` |
+
+Each key is present only when the server reports its field. `modified_by`
+also fills `ObjectInfo.modified_by`, which falls back to `created_by` when
+the server reports only that. A `list` entry keeps its `list2` facts and
+carries none of these keys unless `versioned_address` pins it to a
+checkpoint.
 
 ## Precondition shape
 
@@ -202,40 +336,32 @@ The plugin maps the Layer precondition fields onto the wire:
   the Layer — Nucleus uses its own ETag string format.
 - `WriteOptions::if_dest = IfDestExists::Fail` → create-only
   semantics (`create_asset` rather than `update_asset`).
-- `ReadOptions::if_match` (etag) → honored via the read-asset path
-  where supported; otherwise host-driven post-read comparison.
+- `ReadOptions::if_match` (etag) → checked by the plugin, not sent. omni1 has no read precondition: `read_asset_version`'s `etag` argument is a history cursor, and a cursor naming the current version returns no content. The plugin reads without one and compares the pin with the etag of the content frame it returns, before any byte or LFT redirect is handed out. A mismatch returns `PreconditionFailed` carrying that etag in `ErrorContext::Identity`. A pin is enforced only where the answer reports an etag: an answer without one (an entry under a mount) offers nothing to compare, so the read is served, the rule the http plugin and the redirect follower apply to a response without an `ETag`.
 - `DeleteOptions::if_match`, `UpdateMetadataOptions::if_match`,
   `CopyOptions::{if_source,if_dest}`,
   `RenameOptions::{if_source,if_dest}` → `Unsupported` (the
   underlying omni1 RPCs carry no conditional fields).
 
-omni1 etags remain `Unspecified` in object metadata. The wire exposes them as
-opaque precondition tokens but does not declare that equal values prove
-byte-identical content or are never reissued after copy, restore, or rollback.
-They remain usable for the precondition paths above, while trust-sensitive
-consumers such as the byte cache take the fail-safe path.
+omni1 etags are `Strong` in object metadata. The server mints every etag from one server-wide counter, kept in its metadata database, when an asset's content changes, so within one history of that database an etag is never issued again for other bytes: a copy or rename carries the etag along with identical content, and restoring a checkpoint as the current version mints a new one. Equal etags at one address therefore name the same bytes, which is what the byte cache keys content on, so Nucleus reads fill it and are served from it. `stat`, `list`, `read`, `get_latest_version` and `write` results report an etag this way. An empty etag, there or in a `watch_directory` event, is reported as no etag. Entries under a mount (S3-backed virtual folders) carry no etag on `stat`, `list` or `read`; they report none, and the byte cache does not store them.
 
-A purged or older checkpoint surfaces as `NotFound`. A stale etag
-on `update_asset` returns Nucleus's `InvalidETag`, which the plugin
-maps to `PreconditionFailed`; `ObjectModified` remains reserved for
-the host-driven etag-comparison post-read fallback. The read-side
-checkpoint pin is part of the resolved address, not `if_match` — it
-is preserved through the URL.
+The guarantee does not survive a reset of that database. Restoring the server's metadata from a snapshot, or reinstalling the server at the same address, restarts the counter, so an etag minted afterwards can repeat one minted before for other bytes, and a byte cache that kept content under the earlier etag serves that content as current. After either, clear the byte caches of the server's clients.
+
+A purged or older checkpoint surfaces as `NotFound`. A stale etag on `update_asset` returns Nucleus's `InvalidETag`, which the plugin maps to `PreconditionFailed`, the code a refused read pin returns too; `ObjectModified` is reserved for a change detected after bytes begin to flow. The read-side checkpoint pin is part of the resolved address, not `if_match` — it is preserved through the URL.
 
 ## Layer-to-omni1 mapping
 
 | Layer method | omni1 RPC |
 |---|---|
 | `instantiate` | (no remote call; validates the connection config, deferred auth/authorize to first data-path call) |
-| `stat` | `Connection::stat2(PathAtVersion)` → `Stat2Result` (`size`, `etag`, `transaction_id`, `hash_*`, `acl`, lock state, checkpoint flag). With `StatOptions::versioned_address` set, one `get_checkpoints` plus one `stat2` at the newest checkpoint add `versioned_address` (`?<branch>&<newest checkpoint_id>`) for a file and report that checkpoint's facts; a `?branch&checkpoint` pin is echoed without either call; folders and files without checkpoints answer `None`. |
-| `read` (asset, inline) | `Connection::read_asset_version(PathAtVersion, etag?)` — inline `content` for sub-threshold payloads |
-| `read` (asset, LFT) | `Connection::read_asset_version` returns `uri_redirection` → `ReadResult::Redirect` carrying the LFT URL plus `LftClient::auth_headers()` |
+| `stat` | `Connection::stat2(PathAtVersion)` → `Stat2Result` (`size`, `etag`, `transaction_id`, `hash_*`, `acl`, lock state, checkpoint flag). Without a trailing slash, the plugin probes the file spelling first and tries the folder spelling only if the file probe fails. A file takes one `stat2` round trip, and a folder or missing path takes two sequential round trips. With a trailing slash, the plugin probes the folder spelling once. With `StatOptions::versioned_address` set, one `get_checkpoints` plus one `stat2` at the newest checkpoint add `versioned_address` (`?<branch>&<newest checkpoint_id>`) for a file and report that checkpoint's facts; a `?branch&checkpoint` pin is echoed without either call; folders and files without checkpoints answer `None`. |
+| `read` (asset, inline) | `Connection::read_asset_version(PathAtVersion)`, never with the `etag` cursor — the `OK` frame's inline `content` for sub-threshold payloads. The server closes every successful answer with a `Latest` frame that carries no content; an answer that opens with it holds no content frame and returns `Transient`, never an empty read. An empty asset is an `OK` frame without content. The plugin reads only the first frame, as the Client Library does; omni1 delta updates are not written, so that frame is the asset's content. |
+| `read` (asset, LFT) | `Connection::read_asset_version` returns `uri_redirection` → `ReadResult::Redirect` with connection headers on the session's own LFT origin (`connection`), or only the configured `User-Agent` off-origin (`unspecified`). A `wss` session refuses a read to its own HTTP LFT origin. |
 | `write` / `write_stream` (asset, inline) | `Connection::create_asset` / `update_asset(PathAtBranch, content?, content_id?, ...)` with bytes inline; a write without an etag precondition creates missing ancestors via `create_directory` first (tracked per connection) |
 | `write_redirect` + `continue_write` | LFT presigned-PUT: `LftClient::generate_upload` mints one `WriteRedirect` per call; `continue_write` finalises via `create_asset` / `update_asset` with `content_id` set; for a write without an etag precondition, both the mint and the finalize create missing ancestors via `create_directory` first (tracked per connection) |
 | `delete` | `Connection::delete2(PathAtVersion[])` — batched on the wire, single-path through the Layer; non-recursive |
 | `list` | `Connection::list2(path, branches?, path_types?, show_hidden?)` → `List2Response.entries[]`; one-level only. With `ListOptions::versioned_address` set, one `get_checkpoints` plus one `stat2` per file entry (2N round-trips) fill `versioned_address` and replace the entry's facts with the pinned checkpoint's; folders answer `None`. |
-| `list_versions` | `Connection::get_checkpoints(PathAtBranch)` → `Checkpoint[]` (`checkpoint_id: uint64`, `message`); newest-first; `versioned_address` equals each item's own address |
-| `get_latest_version` | `get_checkpoints` filtered to the requested checkpoint, or the most recent; `versioned_address` equals the returned address; `Unsupported` when no checkpoints |
+| `list_versions` | `Connection::get_checkpoints(PathAtBranch)` → `Checkpoint[]` (`checkpoint_id: uint64`, `message`); newest-first; `versioned_address` equals each item's own address; each item carries the checkpoint's `message` verbatim as `checkpoint.message` system metadata (including an empty string); the key is absent when the checkpoint has no message |
+| `get_latest_version` | Unpinned: one `get_checkpoints` to choose the most recent checkpoint, then one `stat2` at it; `Unsupported` when no checkpoints. Pinned: one `stat2` at the requested checkpoint, then one `get_checkpoints` for its message, whose failure leaves the key absent. `versioned_address` equals the returned address; the item carries that checkpoint's `message` as `checkpoint.message` system metadata exactly as `list_versions` does, beside the `stat2`-derived keys |
 | `create_directory` | `Connection::create_directory(PathAtBranch)`, always issued for a requested target other than the root, which always exists; creates missing ancestors and is idempotent: the target's `ALREADY_EXISTS` is confirmed by one `stat2` and stays `AlreadyExists` when the node is a file |
 | `delete_directory` | `Connection::delete2` of an empty directory; non-recursive (recursive returns `Unsupported`; the host walks) |
 | `copy` | `Connection::copy2(PathsToCopy[])` — single-pair; on `NotFound`, confirms the source with `stat2`, then creates missing ancestors of the destination via `create_directory` and re-issues the pair once |
@@ -310,7 +436,8 @@ created lazily: the pair is issued first, and only a `NotFound` answer
 triggers the same forget, re-ensure and single re-issue. Because omni1
 answers one `NotFound` for a missing source and a missing destination
 folder alike, the source is first probed with `stat2` in both
-spellings; a missing source surfaces as that `NotFound` with nothing
+spellings; a missing source the probe can confirm surfaces as that
+`NotFound` with nothing
 created. A copy or rename that fails for any other reason leaves no
 folder behind.
 
@@ -323,6 +450,23 @@ the server's `AlreadyExists` and is never remembered as a folder. The
 root always exists, so `create_directory` on it succeeds with no RPC.
 
 ## Streaming guarantees
+
+An LFT redirect declares the omni1 etag from its `read_asset_version` frame as
+`ObjectInfo.etag` with `Strong` strength, so the byte cache stores the object
+as it does for inline reads. When the caller supplies that etag as `if_match`,
+the plugin checks it before returning the redirect, and the follower checks
+it again before exposing bytes.
+
+The LFT HTTP response carries neither `ETag` nor `Last-Modified`. The follower
+uses the declared strong omni1 etag to resume after a mid-stream failure and
+to fetch eligible reads in parallel ranged parts. A re-minted redirect must
+declare the same strong etag or the read fails with `ObjectModified`. See
+the [configuration guide](../configuration.md) for `parallel_read_part_bytes`
+and `parallel_read_max_in_flight`.
+
+For an entry under a mount, the redirect has no omni1 etag. Without a
+validator, the follower serves the read as one stream, cannot resume it, and
+has no etag against which to check a caller's pin.
 
 `write_redirect` emits one `WriteRedirect` per LFT part, all of them
 against the single upload URL minted by `LftClient::generate_upload`.
@@ -360,12 +504,27 @@ headers in errors / tracing, and never copies them into
 
 ## Redirect credential scope
 
-Both LFT redirect paths — the `read` that follows `uri_redirection`
-and every part of a `write_redirect` batch — declare
-`RedirectScope.credential = connection`. That is the honest reading of
-what they carry: an LFT redirect is authorized by the connection's own
-headers, not by a signature over the object being transferred.
-`LftClient::auth_headers` puts on each of them
+For a read, the plugin compares the server's `uri_redirection` with the
+session's LFT endpoint by scheme, host and effective port. A match authorizes
+the connection headers and the redirect declares `connection`. On an explicit
+connection, a redirect to any other origin (a CDN, a presigned S3 URL or an
+HTTP mount) carries only `User-Agent` when configured. It declares
+`unspecified` because the server chooses the URL and may embed a signature
+whose scope the plugin cannot determine.
+
+A cleartext (`ws`) Nucleus session may use its own HTTP LFT origin. If a TLS
+(`wss`) session receives a read redirect to its own HTTP LFT origin, the
+plugin refuses the read before issuing the redirect. The `PermissionDenied`
+message names the destination host and asks the operator to serve LFT over HTTPS.
+
+This downgrade check applies only to reads. If a `wss` session advertises an
+HTTP LFT endpoint, the plugin sends the connection headers in cleartext on
+the upload setup POST to `/content/`. Each write-part PUT to that endpoint
+also carries the connection headers. Serve LFT over HTTPS to protect them.
+
+Same-origin reads and every part of a `write_redirect` batch declare
+`connection`. Their `LftClient::auth_headers()` include the configured
+`User-Agent` and the following session headers as available:
 
 - `X-OV-Connection-ID` — the Nucleus `connection_id`;
 - `Authorization-Token` — the ConnLib session token;
@@ -379,7 +538,7 @@ Write parts add `Content-ID`, `Content-Start`, `Multipart-Chunk-Size`
 and `X-OV-URI` on top, which describe the transfer rather than
 authorizing it.
 
-A party that receives such a redirect therefore holds the connection's
+A party that receives a `connection` redirect therefore holds the connection's
 authentication, not a capability over one asset. That credential names
 no path, so it is not confined to the object the redirect points at (the
 `X-OV-URI` on a write part addresses the transfer, it does not bound
@@ -399,9 +558,9 @@ sets the key to `allow`. On the read path the
 host follows the redirect itself and returns the bytes as a stream, so
 the read still succeeds; on the write path `write_redirect` is refused
 and the body goes through the host instead. Setting the key to `allow`
-hands the redirect over with those headers on it, which is appropriate
-only where every client permitted to write is as trusted as the Nucleus
-account itself.
+hands over the server-chosen URL and, for a `connection` redirect,
+the session headers. Clients receiving those headers must be as trusted
+as the Nucleus account itself.
 
 ## ACL semantics
 
@@ -443,13 +602,15 @@ The backend advertises (true): `supports_if_match_write`,
 `supports_watch_directory`. The `watch_directory_kinds` set covers
 `created`, `modified`, `deleted`, and `metadata_changed`.
 
+`list_entry_fields` declares `SIZE`, `MTIME` and `ETAG`: a `list2` entry reports them from the same server record as `stat2`, the modification time in whole seconds on both, so a metadata cache can answer a stat that asks for them from the parent listing. A `list2` entry also reports a transaction id, an ACL and the last writer, but these are not declared: the transaction id is an integer in `list2` and a string in `stat2`, and the ACL and writer are not checked against `stat2` on a live server. A stat that asks for `VERSION`, `PERMISSIONS` or `MODIFIED_BY` reaches `stat2`.
+
 Notably **not** advertised (false): `supports_atomic_rename`
 (single-pair copy/rename only, no batch atomicity),
 `supports_recursive_list` (omni1 `list2` is one-level only),
 `supports_native_metadata_patch` (no caller-owned user-metadata
-patch on the wire), `supports_metadata_rewrite_emulation`,
-`watch_directory_resumable` (subscribe_list streams reset on
-reconnect; `Lapsed` signals the gap).
+patch on the wire), `supports_metadata_rewrite_emulation`.
+`subscribe_list` streams reset on reconnect; the plugin re-subscribes on
+its own and `Lapsed` signals the gap.
 
 `redirect_size_threshold` advertises `DEFAULT_LFT_THRESHOLD_BYTES`
 (16 MiB), matching the omni1 buffered-PUT upper bound for typical
@@ -473,13 +634,11 @@ server-advertised `lft_threshold` today.
   call without a known `size_hint` returns `Unsupported`; the host
   falls back to `write_stream` (which itself returns `Unsupported`
   above the LFT threshold, forcing the host to materialise).
-- **`list` refuses `recursive = true`.** The capability is
+- **`list_stream` refuses `recursive = true`.** The capability is
   advertised as false; the Layer entry point refuses the option with
   `Unsupported` rather than performing a host-side walk under the
-  plugin.
-- **`list` rejects `page_token`.** Nucleus's `list2` has no
-  continuation cursor; `ListOptions::page_token` is refused with
-  `Unsupported`. `max_results` is honoured by truncation.
+  plugin. Nucleus's `list2` answers one level in one response, and the
+  stream yields those entries as they are decoded.
 - **Read range refused.** `ReadOptions::range` is refused with
   `Unsupported`; range-aware LFT downloads are target work.
 - **Copy/rename conditionals refused.** `copy2` and `rename2` have
@@ -513,67 +672,162 @@ server-advertised `lft_threshold` today.
 
 ## Threat model
 
-The plugin holds the Nucleus `access_token` in process memory for
-the lifetime of the connection. The `refresh_token` lives in the
-secret store, keyed by `(backend_kind = "nucleus", connection_id =
-<stable-request-identity>, field = "refresh_token")`. The stable
-identity is a SHA-256 hash of a length-prefixed encoding of backend kind,
-sorted non-secret config, and `display_name`; it is not the host-minted
-`ConnectionId` (which is process-local). `ConnectionSet` alone calls the driver's
-persist/load/delete hooks, so a rotating grant publishes its successor
-under the same cross-process lock that serialized consumption.
+The plugin holds the Nucleus `access_token` in process memory for the lifetime
+of the connection.
 
-The plugin deliberately does not fall back to an entry keyed by server
-hostname alone: once two identities have collided on such an entry, no
-safe rule can assign its final token. The first identity-scoped persist
-or purge best-effort deletes an orphaned hostname-keyed entry, after
-which identities remain isolated.
+### Stored credentials are shared by persistence_id
 
-Alongside the token, the entry carries an identity record naming the
-server and the principal the credential was issued for. A stored
-credential without that record cannot be attributed to an account and
-is not adopted: the affected connection prompts for one interactive
-sign-in, after which the entry is rebound in place and warm
-continuation resumes. The secret is left where it is rather than
-deleted, so no credential that cannot be re-minted is lost. A record
-naming no principal at all is refused the same way, and never written.
+The secret store holds one atomic `oauth_pair` record under
+`(backend_kind = "nucleus", connection_id = <stable-request-identity>,
+field = "oauth_pair")`. The stable request identity is a SHA-256 hash of a
+length-prefixed encoding of backend kind, sorted non-secret config (including
+`persistence_id` and excluding product metadata), and `display_name`; it is
+separate from the host-minted, process-local `ConnectionId`.
+The record contains a refresh token, available expirations, and a generation.
+Its `sign_in_generation` marks the first generation of a sign-in: refresh
+rotations preserve it, while a new interactive sign-in or explicit credential
+replacement advances it.
+Nucleus stores an empty access-token field: a new or parked connection completes
+a session handshake before serving requests. A working connection keeps its
+session while observing refresh rotations within one sign-in, and completes a
+new handshake when it observes a peer's new sign-in.
 
-Where two connections without distinct `persistence_id` values are live
-**in one process**, neither can claim the shared entry: both sign in
-interactively, neither writes it — including the write an interactive
-sign-in itself performs — and a warning names the key. A connection that
-has shared its key stays in that state for as long as it is live, even
-after the sibling goes away — including a connection created onto a key
-another one already holds, which removing the older connection does not
-promote. Give the connections distinct `persistence_id` values and
-reconnect to clear it. That
-detection is process-local — two applications running as one OS user
-each believe they are the sole claimant, and the stored lineage's own
-principal cannot separate them either, since the second process
-warm-continues on that lineage and so authenticates as its owner. Set
-`persistence_id` whenever one server serves more than one account; it is
-the only discriminator that holds across processes.
+Hostname-only legacy entries are deleted on persist or purge, never adopted.
 
-Connections are restored one at a time, so the first of a same-key pair
-is genuinely the sole claimant at the moment it loads: it adopts the
-stored credential and begins serving on it before the second exists. When
-the second is restored and claims the key, that adoption is retracted —
-the first connection is refused at its next credential operation and
-signs in again, which binds it to whoever actually signs in.
+Set distinct, stable `persistence_id` values for two components of one
+application that do not know about each other — for example, two plugins
+of one host application, each with its own Stack and account.
 
-The bound on that: the first connection keeps serving on the adopted
-credential from its adoption until its **next credential operation**,
-which with a valid access token is typically up to that token's lifetime.
-It is not invalidated the instant the sibling appears. Setting
-`persistence_id` prevents the window entirely, because the two
-connections never derive the same key in the first place.
+Set the value once per Stack with Rust `StackBuilder::persistence_id`,
+Python `Stack(persistence_id=...)`, C `ovstorage_set_stack_persistence_id`,
+or C++ `Stack::set_persistence_id`.
+For stacks loaded from TOML, set `persistence_id` per connection in each
+`[ovstorage.connections.config]` table. Python `Stack.from_config()` does
+not accept a stack-level `persistence_id` option.
 
-Worth stating plainly, because it bounds what any amount of machinery can
-do here: without `persistence_id` the system has **no information**
-distinguishing the two connections. Detecting the collision when the
-sibling appears and forcing both to re-authenticate is the best available
-answer, not a way-station to a better one.
+The Stack supplies the stack-level value to connections
+whose backend kind declares `persistence_id`; an explicit per-connection
+value, including an empty string, takes precedence over the stack-level value.
+See the [eligibility and precedence rules](plugin-services-client.md#stored-credentials-are-shared-by-persistence_id)
+for host-specific limits on stack-level propagation.
+A stack-level value changes Nucleus's hashed key just like a
+per-connection value: first adding it costs one interactive sign-in. See
+the [configuration-change caveat](#configuration-change-caveat) above.
 
+The secret store is the source of truth. At each refresh wake, the connection
+re-reads its durable record under the host's cross-process refresh lock:
+
+- **Unchanged:** use the current refresh token when a grant is due.
+- **Changed:** if the sign-in generation is unchanged, keep a working session
+  and remember the rotated refresh credential for the next session refresh. A
+  new sign-in generation requires a handshake and adoption of the new session,
+  even while the current session still works. A 401 or a parked connection also
+  requires a handshake from the stored credential, including when an earlier
+  bring-up failed before establishing any session. The stored access-token field
+  is empty, so it cannot supply a session directly.
+- **Gone:** stop using the removed refresh token. Nucleus supplies no
+  client-known access-token expiry, so the current session can keep serving
+  until the server rejects it. Deletion alone does not stop the session or set
+  a client-side deadline; the connection keeps observing for a new sign-in.
+- **Read failed:** preserve the in-memory credential and retry later; a failed
+  read does not mean the record is gone.
+
+A refresh writes the complete record atomically only if the stored generation
+still matches the one it read. A connection with no stored record writes only
+if the key is still absent. This compare-and-swap is emulated with a read and
+write under the existing host refresh lock, without a plugin ABI extension.
+A conflict preserves the peer's record; the connection adopts that record
+instead of overwriting it. It establishes a session from the winning credential
+before publishing adoption; a session created for the discarded grant is not
+reused. A completed interactive sign-in publishes the chosen credential
+unconditionally under the same lock.
+
+Adoption performs no account identity check. A process restarting with this
+key also resumes whichever credential the store holds; a running connection
+uses the same rule. For connections to the same Nucleus server,
+`persistence_id` is the only account separator and the credential-sharing
+boundary. Giving two different accounts the same `persistence_id` is an
+operator configuration error: either connection can adopt the other's account.
+Use distinct, stable values for accounts that must stay separate.
+
+This applies across processes as well as across Stacks. A daemon and a CLI
+sharing the same durable key converge on whatever credential the store holds.
+If another process removes it, a connection can keep serving through its
+current session until the server rejects it. Nucleus supplies no client-known
+access-token expiry, so deletion alone does not impose a deadline. The timer
+keeps checking the store, parks at most once per episode, and never latches
+`AuthFailed` or permanently fails the connection. A later stored credential can
+resume it. A parked connection with a stable key observes the store every
+`min_refresh_delay` (30 seconds by default), including before its first stored
+credential. An authenticated connection without a known access-token expiry
+uses this cadence only after it has held a stored credential.
+An unchanged record on these observation wakes does not trigger a grant.
+A working session also learns a rotated refresh credential from the same sign-in
+without a handshake or another generation write. This keeps observing peers from
+repeatedly rotating the shared token in response to each other's writes. A new
+sign-in generation triggers a handshake on the next observation wake, so a shared
+daemon follows a CLI's account change without waiting for a 401.
+
+If a connection has never held a stored credential, its first sign-in can
+succeed only in memory when persistence fails. Without a known access expiry,
+this authenticated state has no store-observation or persistence-retry timer,
+even with persistence debt. It does not automatically discover a peer sign-in.
+After restoring storage, sign in again to establish a stored credential; a
+successful recovery triggered by a backend authentication error can also
+persist it. After a restart, another sign-in is needed if the store contains no
+usable credential.
+
+Upgrading from the legacy single-field layout requires one interactive sign-in.
+The legacy `refresh_token` and `identity_binding` fields are never read or
+migrated into the stored pair. Writing the new pair during sign-in leaves
+these fields in place under the same key; a later durable delete or purge
+removes them.
+
+A real trust boundary requires process separation. The broker provides a
+process boundary but is
+[not recommended for new deployments](plugin-broker.md#broker-storage-plugin-kind-broker).
+There is no recommended broker-based path for new deployments. Existing
+deployments can use the [broker operator guide](../broker-operator/README.md),
+with separate `ovstorage-broker` deployments for separate trust scopes.
+`persistence_id` provides credential hygiene within an application, not
+isolation from code sharing its process.
+
+### Token reads by the stack owner
+
+Every Nucleus connection reports the realm `nucleus:<server>/` in `Connection.realm`. The stack owner's credential authority (`ovstorage_get_access_token`, `ovstorage::CredentialAuthority::token_for`) reads the connection's current session access token, whichever credential shape established the session, refreshing it first inside the refresh skew; an anonymous connection answers `Unsupported` and a parked one `AuthRequired`. `ovstorage_watch_tokens` reports `Rotated` when a sign-in, a session refresh, or a credential update installs a new session token, and `Revoked` when the connection parks, is removed, or is closed. The refresh token never leaves the plugin.
+
+### Signing out
+
+Signing out has two host-facing operations:
+
+1. **Drop the local session:** drop or close the Stack. Nothing durable
+   changes; another connection can resume the stored credential.
+2. **Forget the stored credential on this machine:** call
+   `remove_connection`. The credential may remain stored if another live
+   connection in the same connection set shares its stable id, or if the
+   durable delete fails; the latter failure is recorded but does not make
+   removal fail. A successful removal therefore does not guarantee that the
+   durable credential was deleted. When deletion runs and succeeds, the
+   stored credential is gone from this machine. This does not revoke tokens
+   already issued: they remain valid at the identity provider until they
+   expire. Nucleus supplies no client-known access-token expiry, so other
+   processes may keep serving until the server rejects their sessions. To
+   invalidate credentials at the provider, use its revocation or account
+   tools.
+
+Deletion retains the non-secret `oauth_pair_generation` entry under the same
+key. This generation watermark prevents a later sign-in from reusing a deleted
+pair's generation, so a stale refresh cannot overwrite it. Keep the watermark
+when cleaning up secret-store entries. If deletion encounters an unreadable
+generation, it retains an exhausted watermark and future writes to that key
+fail closed with `CredentialUnavailable` (`OAuth pair generation exhausted`).
+Interactive sign-in can still succeed and serve requests from memory, but its
+credential is not saved; restarting requires another sign-in. The logs report
+`interactive credential reconciliation failed` on target `ovstorage.connection`
+with the generation-exhaustion error. After removing the corrupt credential,
+choose a new `persistence_id` and sign in again to resume durable storage.
+
+### LFT side-channel authentication
 
 LFT side-channel HTTP traffic carries the ConnLib session token
 bound to the Nucleus `connection_id` via the
@@ -590,9 +844,13 @@ own authentication, the `Authorization: Bearer <access token>` among
 them (see [Redirect credential scope](#redirect-credential-scope)).
 `LftClient::auth_headers` emits that header whenever the client holds an
 access token, and the plugin's session setup refuses to complete without
-one — `complete_session` fails with `AuthRequired` if the Tokens
-interface returned no `access_token` — so on every shipped auth path
-(`sso`, `userpass`, `api_token`) the bearer is there. What keeps those
+one, so on every shipped auth path (`access_token`, `sso`, `userpass`,
+`api_token`) the bearer is there. On the `sso` / `userpass` / `api_token`
+paths `complete_session` fails with `AuthRequired` if the Tokens interface
+returned no `access_token`; on the `access_token` path no Tokens interface
+is consulted, and the non-empty bearer is instead guaranteed up front by
+`access_token_from_bundle`, which rejects an empty or missing token before
+the handshake starts. What keeps those
 bytes inside the broker is the host's
 `redirect_credential_disclosure` default of `refuse`, which declines to
 delegate a redirect declared `connection`. Nucleus

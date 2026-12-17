@@ -38,6 +38,8 @@ pub enum MtimeFormat {
     UnixSeconds = 2,
 }
 
+abi_discriminant!(MtimeFormat: u32 { Rfc1123, Iso8601, UnixSeconds });
+
 /// One `(algorithm, header_name)` binding inside
 /// [`ResponseParsing::checksum_headers`]. Dedicated POD struct so
 /// cbindgen emits a stable C type rather than a generic
@@ -60,7 +62,8 @@ pub struct ResponseParsing {
     pub version_header: Optional<Str>,
     pub size_header: Optional<Str>,
     pub mtime_header: Optional<Str>,
-    pub mtime_format: MtimeFormat,
+    /// A [`MtimeFormat`] discriminant.
+    pub mtime_format: u32,
     pub system_metadata_headers: List<Str>,
     /// See `crate::ResponseParsing::content_checksum_header`.
     pub content_checksum_header: Optional<Str>,
@@ -69,7 +72,13 @@ pub struct ResponseParsing {
     /// See `crate::ResponseParsing::checksum_headers`.
     pub checksum_headers: List<ChecksumHeaderBinding>,
     /// See `crate::ResponseParsing::etag_strength`. Tail-appended in ABI v18.
-    pub etag_strength: EtagStrengthV1,
+    /// An [`EtagStrengthV1`] discriminant.
+    pub etag_strength: u8,
+    /// See `crate::ResponseParsing::user_metadata_header_prefixes`.
+    /// Tail-appended in ABI v22.
+    pub user_metadata_header_prefixes: List<Str>,
+    /// See `crate::ResponseParsing::declared_etag`. Tail-appended in ABI v29.
+    pub declared_etag: Optional<Str>,
 }
 
 unsafe impl Send for ResponseParsing {}
@@ -79,15 +88,11 @@ unsafe impl Send for ResponseParsing {}
 /// rationale; in short, a host cannot recover this by inspecting the redirect,
 /// because a blob-scoped signature and an account-wide one are the same shape.
 ///
-/// **The discriminant range is part of the ABI contract, not something the
-/// host revalidates.** Like every other `#[repr(C)]` enum crossing this
-/// boundary, a plugin writing a value outside `0..=3` here is undefined
-/// behaviour rather than a fail-safe demotion to `Unspecified`. Two other
-/// layers do validate and are the reason this is a contract rather than a
-/// hazard: the loader admits only an exact ABI-version match, and the pure-C
-/// application shim rejects an out-of-range discriminant in both directions
-/// before it reaches this struct. The wire protocol validates too, because
-/// there the peer is genuinely untrusted.
+/// **The discriminant range is checked, not demoted.** The field crosses as a
+/// raw `u32` (see [`AbiDiscriminant`]); a value outside `0..=3` fails the
+/// redirect's decode with an `Internal` error in the Rust host and the C
+/// runtime, rather than a fail-safe demotion to `Unspecified`. The wire
+/// protocol validates too, because there the peer is genuinely untrusted.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RedirectCredential {
@@ -103,6 +108,8 @@ pub enum RedirectCredential {
     Connection = 3,
 }
 
+abi_discriminant!(RedirectCredential: u32 { Unspecified, None, Request, Connection });
+
 /// Authorization scope a redirect carries.
 #[repr(C)]
 #[derive(Debug)]
@@ -110,7 +117,8 @@ pub struct RedirectScope {
     pub physical_url_prefix: Str,
     pub operations: AccessOps,
     pub expires_at_unix_ms: i64,
-    pub credential: RedirectCredential,
+    /// A [`RedirectCredential`] discriminant.
+    pub credential: u32,
 }
 
 unsafe impl Send for RedirectScope {}
@@ -139,6 +147,8 @@ pub enum RedirectBodySourceTag {
     Inline = 2,
 }
 
+abi_discriminant!(RedirectBodySourceTag: u32 { Empty, UserBytes, Inline });
+
 /// Parameters of [`RedirectBodySourceTag::UserBytes`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -153,7 +163,8 @@ pub struct RedirectBodyUserBytes {
 #[repr(C)]
 #[derive(Debug)]
 pub struct RedirectBodySource {
-    pub tag: RedirectBodySourceTag,
+    /// A [`RedirectBodySourceTag`] discriminant.
+    pub tag: u32,
     pub user_bytes: RedirectBodyUserBytes,
     pub inline: Bytes,
 }
@@ -163,7 +174,7 @@ unsafe impl Send for RedirectBodySource {}
 impl RedirectBodySource {
     pub fn empty() -> Self {
         Self {
-            tag: RedirectBodySourceTag::Empty,
+            tag: RedirectBodySourceTag::Empty.to_raw(),
             user_bytes: RedirectBodyUserBytes { offset: 0, len: 0 },
             inline: Bytes {
                 ptr: std::ptr::null_mut(),
@@ -174,7 +185,7 @@ impl RedirectBodySource {
 
     pub fn user_bytes(offset: u64, len: u64) -> Self {
         Self {
-            tag: RedirectBodySourceTag::UserBytes,
+            tag: RedirectBodySourceTag::UserBytes.to_raw(),
             user_bytes: RedirectBodyUserBytes { offset, len },
             inline: Bytes {
                 ptr: std::ptr::null_mut(),
@@ -185,7 +196,7 @@ impl RedirectBodySource {
 
     pub fn inline(bytes: Bytes) -> Self {
         Self {
-            tag: RedirectBodySourceTag::Inline,
+            tag: RedirectBodySourceTag::Inline.to_raw(),
             user_bytes: RedirectBodyUserBytes { offset: 0, len: 0 },
             inline: bytes,
         }

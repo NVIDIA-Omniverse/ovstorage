@@ -239,6 +239,14 @@ impl FakeHub {
         }
     }
 
+    /// Ends every live connection while the hub keeps listening, which is
+    /// what a reset connection looks like to a client: it can dial again at
+    /// once. Each connection releases the leases it held as it goes, exactly
+    /// as on [`FakeHub::shutdown`].
+    pub fn drop_connections(&self) {
+        self.state.drops.send_modify(|drops| *drops += 1);
+    }
+
     /// Stops the hub and starts serving the same store on the same address
     /// again.
     ///
@@ -325,6 +333,28 @@ impl FakeHub {
         path
     }
 
+    /// Evicts every committed entry no client holds a lease on, deleting its
+    /// file, and returns how many it evicted.
+    ///
+    /// This is capacity pressure at its most extreme: the hub reclaims all it
+    /// may. It never evicts an entry a client is holding, which is what makes
+    /// a read lease a pin, and it leaves pending writes alone.
+    pub fn evict_unleased(&self) -> usize {
+        let mut inner = lock(&self.state.inner);
+        let evictable: Vec<String> = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry.phase, Phase::Committed { .. }) && entry.readers == 0
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &evictable {
+            self.state.discard(&mut inner, key);
+        }
+        evictable.len()
+    }
+
     /// Arms a one-shot override on `key`: the next `OpenForRead` for it, on
     /// any connection, answers not-found regardless of the entry's actual
     /// state, then the override is consumed and later opens behave normally.
@@ -342,6 +372,22 @@ impl FakeHub {
             .insert(key.to_string());
     }
 
+    /// Arms an override on `key`: the next `times` `OpenForRead`s for it, on
+    /// any connection, answer pending-write regardless of the entry's actual
+    /// state, then later opens behave normally. A reader meets that answer
+    /// while another client re-writes the entry; this makes it deterministic.
+    /// Arming a key again adds to what is left; arming it zero times does
+    /// nothing.
+    pub fn answer_pending_write(&self, key: &str, times: usize) {
+        if times == 0 {
+            return;
+        }
+        *lock(&self.state.inner)
+            .pending_write
+            .entry(key.to_string())
+            .or_insert(0) += times;
+    }
+
     /// Arms a one-shot refusal on `key`: the next `Close` of a WRITE lease
     /// for it, on any connection, answers the hub's internal error instead
     /// of committing, then the override is consumed and later closes behave
@@ -357,6 +403,30 @@ impl FakeHub {
         lock(&self.state.inner)
             .refuse_close_once
             .insert(key.to_string());
+    }
+
+    /// Injects a refusal, a delayed response, or both into the next Remove
+    /// for this key.
+    /// A refusal retains the lease and entry; it is a synthetic error
+    /// scenario, not a claim about every native Hub error. A delayed
+    /// acknowledgment follows normal removal and is interrupted on stop.
+    pub fn fault_next_remove(&self, key: &str, refuse: bool, delay: Duration) {
+        lock(&self.state.inner)
+            .remove_faults
+            .insert(key.to_string(), (refuse, delay));
+    }
+
+    /// Holds the next Remove for this key before the hub acts on it, until
+    /// [`RemoveGate::release`]: the hub has read the frame and processes it
+    /// once released, whatever the client did meanwhile. The connection
+    /// reads nothing else while it waits, so it notices neither a client
+    /// that closed its end nor [`FakeHub::drop_connections`] until then.
+    pub fn hold_next_remove(&self, key: &str) -> RemoveGate {
+        let gate = RemoveGate::default();
+        lock(&self.state.inner)
+            .remove_gates
+            .insert(key.to_string(), gate.clone());
+        gate
     }
 
     /// Polls until `ready` holds.
@@ -413,6 +483,36 @@ impl std::fmt::Debug for FakeHub {
 // Serving
 // ---------------------------------------------------------------------------
 
+/// A one-byte frame body that is a truncated protobuf field key.
+const UNDECODABLE_FRAME: &[u8] = &[0, 0, 0, 1, 0xff];
+
+/// A Remove held by [`FakeHub::hold_next_remove`].
+#[derive(Clone, Default)]
+pub struct RemoveGate {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    undecodable: Arc<tokio::sync::Notify>,
+}
+
+impl RemoveGate {
+    /// Waits until the hub holds the Remove.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the hub act on the Remove.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Has the hub send, while it still holds the Remove, a response frame
+    /// no client can decode. The hub keeps the connection open and keeps
+    /// holding the Remove.
+    pub fn send_undecodable_response(&self) {
+        self.undecodable.notify_one();
+    }
+}
+
 /// Spawns the accept loop for `listener` and returns the handle that stops
 /// it. Dropping the returned sender stops the hub too, so a dropped
 /// [`FakeHub`] leaves no tasks behind.
@@ -444,6 +544,7 @@ async fn serve(
     mut stopped: watch::Receiver<bool>,
 ) {
     let _ = socket.set_nodelay(true);
+    let mut dropped = state.drops.subscribe();
     let mut connected = false;
     loop {
         if *stopped.borrow() {
@@ -452,6 +553,7 @@ async fn serve(
         let request = tokio::select! {
             biased;
             _ = stopped.changed() => break,
+            _ = dropped.changed() => break,
             frame = read_frame::<_, proto::Request>(&mut socket) => match frame {
                 Ok(Some(request)) => request,
                 // A closed or broken connection ends the conversation; the
@@ -459,7 +561,41 @@ async fn serve(
                 Ok(None) | Err(_) => break,
             },
         };
-        let response = state.answer(connection, &mut connected, request);
+        let (fault, gate) = request
+            .params
+            .as_ref()
+            .and_then(|params| params.params.as_ref())
+            .and_then(|params| match params {
+                WireParams::CacheAsideRemove(params) => {
+                    let mut inner = lock(&state.inner);
+                    let key = inner.leases.get(&params.handle)?.key.clone();
+                    Some((
+                        inner.remove_faults.remove(&key),
+                        inner.remove_gates.remove(&key),
+                    ))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            loop {
+                tokio::select! {
+                    () = gate.release.notified() => break,
+                    () = gate.undecodable.notified() => {
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, UNDECODABLE_FRAME).await;
+                    }
+                }
+            }
+        }
+        let (refuse, delay) = fault.unwrap_or_default();
+        let response = state.answer(connection, &mut connected, request, refuse);
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = stopped.changed() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
         if write_frame(&mut socket, &response).await.is_err() {
             break;
         }
@@ -478,6 +614,9 @@ struct HubState {
     /// Never held across an await point.
     inner: Mutex<Inner>,
     counters: Counters,
+    /// Bumped by [`FakeHub::drop_connections`]; every live connection ends
+    /// when it changes.
+    drops: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -498,10 +637,17 @@ struct Inner {
     /// `OpenForRead` for a key in this set answers not-found regardless of
     /// the entry's real state, then the key is removed from the set.
     not_cached_once: HashSet<String>,
+    /// Keys armed by [`FakeHub::answer_pending_write`], each with how many
+    /// more `OpenForRead`s for it answer pending-write regardless of the
+    /// entry's real state.
+    pending_write: HashMap<String, usize>,
     /// Keys armed by [`FakeHub::refuse_next_close`]: the next `Close` of a
     /// write lease for a key in this set answers the hub's internal error
     /// instead of committing, then the key is removed from the set.
     refuse_close_once: HashSet<String>,
+    remove_faults: HashMap<String, (bool, Duration)>,
+    /// Gates armed by [`FakeHub::hold_next_remove`].
+    remove_gates: HashMap<String, RemoveGate>,
 }
 
 /// One cache entry. The extension is recorded because it names the file the
@@ -562,6 +708,7 @@ impl HubState {
             config,
             inner: Mutex::new(Inner::default()),
             counters: Counters::default(),
+            drops: watch::Sender::new(0),
         }
     }
 
@@ -586,6 +733,7 @@ impl HubState {
         connection: u64,
         connected: &mut bool,
         request: proto::Request,
+        refuse_remove: bool,
     ) -> proto::Response {
         let params = request.params.and_then(|params| params.params);
         let result = match params {
@@ -622,7 +770,11 @@ impl HubState {
             }
             Some(WireParams::CacheAsideRemove(params)) => {
                 self.counters.removes.fetch_add(1, Ordering::Relaxed);
-                let code = self.release(connection, params.handle, Release::Remove);
+                let code = if refuse_remove {
+                    ResultCode::ErrorInternal
+                } else {
+                    self.release(connection, params.handle, Release::Remove)
+                };
                 WireResult::CacheAsideRemove(proto::CacheAsideRemoveResult {
                     result_code: code as i32,
                 })
@@ -668,6 +820,13 @@ impl HubState {
         let mut inner = lock(&self.inner);
         if inner.not_cached_once.remove(&params.key) {
             return read_result(ResultCode::ErrorNotFound, None, None);
+        }
+        if let Some(left) = inner.pending_write.get_mut(&params.key) {
+            *left -= 1;
+            if *left == 0 {
+                inner.pending_write.remove(&params.key);
+            }
+            return read_result(ResultCode::ErrorPendingWrite, None, None);
         }
         let Some(entry) = inner.entries.get(&params.key) else {
             return read_result(ResultCode::ErrorNotFound, None, None);
@@ -1211,6 +1370,34 @@ mod tests {
             .await;
 
         assert!(matches!(result, WireResult::ErrorInfo(_)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn answer_pending_write_answers_that_many_opens_then_normal_behavior() {
+        let (_dir, hub) = hub().await;
+        hub.seed_entry("k", "bin", b"bytes");
+        let mut client = RawClient::handshaked(&hub).await;
+        // Zero times arms nothing.
+        hub.answer_pending_write("k", 0);
+        let (code, handle) = client.open_for_read("k", "bin").await;
+        assert_eq!(code, ResultCode::Success);
+        assert_eq!(
+            client.close(handle.expect("a handle")).await,
+            ResultCode::Success
+        );
+
+        hub.answer_pending_write("k", 2);
+        for _ in 0..2 {
+            let (code, handle) = client.open_for_read("k", "bin").await;
+            assert_eq!(code, ResultCode::ErrorPendingWrite);
+            assert_eq!(handle, None);
+        }
+        let (code, handle) = client.open_for_read("k", "bin").await;
+        assert_eq!(code, ResultCode::Success);
+        assert_eq!(
+            client.close(handle.expect("a handle")).await,
+            ResultCode::Success
+        );
     }
 
     #[tokio::test]

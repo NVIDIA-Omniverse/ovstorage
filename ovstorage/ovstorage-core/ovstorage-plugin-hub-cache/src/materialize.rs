@@ -33,9 +33,10 @@ use tracing::debug;
 use crate::HubCacheWrapper;
 use crate::metrics::{self, AbortReason, BypassReason, MissReason, Op, Outcome};
 use crate::read::{
-    FillStart, FillTicket, ProbeOutcome, StagedFill, ValidatorProbe, cancelled_error,
+    Entry, FillStart, FillTicket, ProbeOutcome, StagedFill, ValidatorProbe, cancelled_error,
     fill_from_bytes, race_hub, scaled_deadline,
 };
+use crate::removal::{Opened, Opening};
 
 /// What a fill left behind, and so what answers the caller.
 enum Filled {
@@ -129,6 +130,7 @@ impl HubCacheWrapper {
             return self.inner.materialize(request, cancel).await;
         };
 
+        let opening = Opening::begin();
         match race_hub(
             cancel.as_ref(),
             self.client
@@ -138,7 +140,13 @@ impl HubCacheWrapper {
         {
             Ok(ReadOpen::Opened(handle)) => {
                 let served = self
-                    .serve_leased(handle, &probe, key.digest.as_deref(), cancel.as_ref())
+                    .serve_leased(
+                        Opened { handle, opening },
+                        &key,
+                        &probe,
+                        key.digest.as_deref(),
+                        cancel.as_ref(),
+                    )
                     .await;
                 // The serve paid filesystem waits the token may have fired
                 // during — including one that made the entry look unusable,
@@ -148,21 +156,27 @@ impl HubCacheWrapper {
                 if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
                     return Err(cancelled_error());
                 }
-                if let Some(delegate) = served {
-                    metrics::observe(Op::Materialize, Outcome::Hit, start);
-                    return Ok(delegate);
+                match served {
+                    Entry::Hit(delegate) => {
+                        metrics::observe(Op::Materialize, Outcome::Hit, start);
+                        return Ok(delegate);
+                    }
+                    Entry::Unusable => {
+                        metrics::observe(
+                            Op::Materialize,
+                            Outcome::Miss(MissReason::EntryUnusable),
+                            start,
+                        );
+                        return self.inner.materialize(request, cancel).await;
+                    }
+                    Entry::Refill => {
+                        metrics::observe(
+                            Op::Materialize,
+                            Outcome::Miss(MissReason::EntryRepaired),
+                            start,
+                        );
+                    }
                 }
-                // The entry answered but cannot be served: its file does not
-                // exist (the extension trap), or its length or content
-                // contradicts the identity the key claims. The key is
-                // taken, so a refill would only collect ALREADY_EXISTS:
-                // this is a miss that cannot be filled.
-                metrics::observe(
-                    Op::Materialize,
-                    Outcome::Miss(MissReason::EntryUnusable),
-                    start,
-                );
-                return self.inner.materialize(request, cancel).await;
             }
             // Another client is writing this key: nothing to serve and
             // nothing to fill, and no retry loop — the protocol's timeout
@@ -390,9 +404,13 @@ impl HubCacheWrapper {
     /// The fill's write handle is spent by its commit, so the entry is
     /// opened again for reading: handing back a path without a lease would
     /// let the hub evict the file between this answer and the caller's
-    /// `open`. An entry already collected, a racing writer, or a hub that
-    /// went away in between all answer `Ok(None)`, and nothing is retried —
-    /// `inner.materialize` is the fallback for all three.
+    /// `open`. An entry already collected, a racing writer, an entry that
+    /// cannot be served, or a hub that went away in between all answer
+    /// `Ok(None)`, and nothing is retried: `inner.materialize` is the
+    /// fallback for each. An entry proven invalid (a length that contradicts
+    /// the declared size, or bytes that fail the digest proof) is removed
+    /// from the hub as on any hit, but no refill follows on this path, so a
+    /// request makes at most one fill attempt.
     ///
     /// The reopen is raced against the caller's token and the answer is
     /// gated on it: a caller that cancelled while the entry was reopened
@@ -407,6 +425,7 @@ impl HubCacheWrapper {
         digest: Option<&[u8]>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<LocalDelegate>> {
+        let opening = Opening::begin();
         let opened = race_hub(
             cancel,
             self.client
@@ -414,7 +433,15 @@ impl HubCacheWrapper {
         )
         .await?;
         let served = match opened {
-            Ok(ReadOpen::Opened(handle)) => self.serve_leased(handle, probe, digest, cancel).await,
+            Ok(ReadOpen::Opened(handle)) => {
+                match self
+                    .serve_leased(Opened { handle, opening }, key, probe, digest, cancel)
+                    .await
+                {
+                    Entry::Hit(delegate) => Some(delegate),
+                    Entry::Unusable | Entry::Refill => None,
+                }
+            }
             Ok(ReadOpen::NotCached | ReadOpen::PendingWrite) | Err(_) => None,
         };
         if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -634,6 +661,66 @@ mod tests {
     use crate::testing::{
         ADDRESS, CONTENT, ETAG, MaterializeAnswer, collect, expected_key, fixture, read_request,
     };
+
+    /// A corrupt entry a delegate of this process holds is not removed: the
+    /// request falls back without a fill, and the first request after the
+    /// delegate drops repairs it.
+    #[tokio::test]
+    async fn a_shared_corrupt_entry_bounds_reopen_and_later_repairs() {
+        let fx = fixture(|_| {}).await;
+        fx.hub.seed_entry(&expected_key(), "bin", CONTENT);
+        let held = fx
+            .wrapper
+            .materialize(read_request(ADDRESS), None)
+            .await
+            .unwrap();
+        tokio::fs::write(&held.path, b"short").await.unwrap();
+        let error = fx
+            .wrapper
+            .materialize(read_request(ADDRESS), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        assert_eq!(tokio::fs::read(&held.path).await.unwrap(), b"short");
+        assert_eq!(fx.hub.counters().opens_for_write, 0);
+        assert_eq!(fx.hub.counters().removes, 0);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(fx.probe.materializes.load(Ordering::SeqCst), 1);
+        drop(held);
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.hub.committed_bytes(&expected_key()).unwrap(), b"short");
+        let repaired = fx
+            .wrapper
+            .materialize(read_request(ADDRESS), None)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&repaired.path).await.unwrap(), CONTENT);
+        drop(repaired);
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hub.counters().opens_for_write, 1);
+        assert_eq!(fx.hub.counters().removes, 1);
+        assert_eq!(fx.wrapper.client.pending_ops(), 0);
+        fx.hub.wait_for_open_handles(0).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_after_committed_race_is_not_removed() {
+        let fx = fixture(|_| {}).await;
+        fx.hub.seed_entry(&expected_key(), "usd", CONTENT);
+        fx.hub.answer_not_cached_once(&expected_key());
+        let error = fx
+            .wrapper
+            .materialize(read_request(ADDRESS), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.hub.counters().opens_for_write, 1);
+        assert_eq!(fx.hub.counters().removes, 0);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), 0);
+        fx.hub.wait_for_open_handles(0).await;
+    }
 
     #[tokio::test]
     async fn a_fill_race_lost_to_a_committed_entry_serves_it_after_one_reprobe() {
@@ -1194,10 +1281,11 @@ mod tests {
     }
 
     /// A foreign digest entry (omni.client passes `Content-MD5` through
-    /// unverified) whose bytes do not carry the claimed digest is unusable:
-    /// the caller gets the inner layer's answer, never the wrong body.
+    /// unverified) whose bytes do not carry the claimed digest is never
+    /// served: it is removed and refilled with bytes that carry the digest,
+    /// and the next materialize is a hit on the repaired entry.
     #[tokio::test]
-    async fn a_foreign_digest_entry_whose_bytes_do_not_match_its_key_falls_back() {
+    async fn a_foreign_digest_entry_whose_bytes_do_not_match_its_key_is_repaired() {
         let fx = fixture(|config| {
             config.insert(
                 "key_scheme".to_string(),
@@ -1219,13 +1307,27 @@ mod tests {
         .key;
         fx.hub.seed_entry(&key, "usd", &wrong);
 
-        let error = fx
+        let repaired = fx
             .wrapper
             .materialize(read_request(ADDRESS), None)
             .await
-            .expect_err("the poisoned entry is never served");
-        assert_eq!(error.code(), ErrorCode::Unsupported);
-        assert_eq!(fx.probe.materializes.load(Ordering::SeqCst), 1);
+            .expect("the refill serves the proven bytes");
+        assert_eq!(tokio::fs::read(&repaired.path).await.unwrap(), CONTENT);
+        drop(repaired);
+        fx.wrapper.client.quiesce().await;
+        assert_eq!(fx.hub.counters().removes, 1);
+        assert_eq!(fx.hub.committed_bytes(&key).as_deref(), Some(CONTENT));
+        let fetched = fx.probe.reads.load(Ordering::SeqCst);
+
+        let hit = fx
+            .wrapper
+            .materialize(read_request(ADDRESS), None)
+            .await
+            .expect("the repaired entry is a hit");
+        assert_eq!(tokio::fs::read(&hit.path).await.unwrap(), CONTENT);
+        drop(hit);
+        assert_eq!(fx.probe.reads.load(Ordering::SeqCst), fetched);
+        assert_eq!(fx.probe.materializes.load(Ordering::SeqCst), 0);
         fx.wrapper.client.quiesce().await;
         fx.hub.wait_for_open_handles(0).await;
     }

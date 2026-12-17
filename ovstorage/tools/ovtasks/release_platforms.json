@@ -5,12 +5,15 @@
       "id": "linux-x86_64",
       "os": "Linux",
       "architecture": "x86_64",
-      "runner": "ubuntu-latest",
+      "runner": [
+        "self-hosted",
+        "omni-vm-linux-x64-cpu"
+      ],
       "archive_format": "tar.gz",
       "wheel_tag": "manylinux_2_34_x86_64",
-      "archive_glibc_max": "2.39",
+      "archive_glibc_max": "2.35",
       "wheel_glibc_max": "2.34",
-      "runtime_floor": "glibc 2.39 (archive); glibc 2.34 (wheel)",
+      "runtime_floor": "glibc 2.35 (archive); glibc 2.34 (wheel)",
       "wheel_lib_allowlist": [
         "ld-linux-x86-64.so.2",
         "libGL.so.1",
@@ -165,12 +168,15 @@
       "id": "linux-arm64",
       "os": "Linux",
       "architecture": "ARM64 (aarch64)",
-      "runner": "ubuntu-24.04-arm",
+      "runner": [
+        "self-hosted",
+        "omni-vm-linux-arm-cpu"
+      ],
       "archive_format": "tar.gz",
       "wheel_tag": "manylinux_2_34_aarch64",
-      "archive_glibc_max": "2.39",
+      "archive_glibc_max": "2.35",
       "wheel_glibc_max": "2.34",
-      "runtime_floor": "glibc 2.39 (archive); glibc 2.34 (wheel)",
+      "runtime_floor": "glibc 2.35 (archive); glibc 2.34 (wheel)",
       "wheel_lib_allowlist": [
         "ld-linux-aarch64.so.1",
         "libGL.so.1",
@@ -307,7 +313,10 @@
       "id": "windows-x86_64",
       "os": "Windows",
       "architecture": "x86_64",
-      "runner": "windows-2025",
+      "runner": [
+        "self-hosted",
+        "omni-vm-win-x64-cpu"
+      ],
       "archive_format": "zip",
       "wheel_tag": "win_amd64",
       "runtime_floor": "Windows 10 or Windows Server 2016 and later"

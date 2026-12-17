@@ -11,8 +11,8 @@ use ovstorage_broker::{
     check_listen_override, install_recorders, load_broker_config_file,
     spawn_broker_discovery_http_listener, spawn_broker_grpc_named_pipe_listener_with_handle,
     spawn_broker_grpc_tcp_listener_with_handle_and_config,
-    spawn_broker_grpc_unix_socket_listener_with_handle, spawn_prometheus_listener,
-    validate_broker_config_for_startup, zero_config_broker_config,
+    spawn_broker_grpc_unix_socket_listener_with_handle, spawn_parked_connection_logger,
+    spawn_prometheus_listener, zero_config_broker_config,
 };
 
 #[tokio::main]
@@ -51,7 +51,13 @@ async fn run() -> ovstorage::Result<()> {
         }
     };
 
-    let (broker, mut config, source_path) = match resolved_config_path {
+    // Load the file (or zero-config) config first, then apply the `--listen`
+    // override, then build: the build's startup validation (listener shape,
+    // OAuth/listener compatibility, discovery's advertised endpoint) must judge
+    // the listener the broker will actually serve on, not the file's bind that
+    // the override replaces. SIGHUP reload builds from the same effective
+    // config (lifecycle.rs re-applies the override before validating).
+    let (mut config, source_path, zero_config_sandbox) = match resolved_config_path {
         Some(path) => {
             let config = load_broker_config_file(&path)?;
             // Fail fast on an empty stack: an operator config that declares no
@@ -61,32 +67,16 @@ async fn run() -> ovstorage::Result<()> {
             // Zero-config mode (the `None` arm) declares its own explicit forward
             // graph, so it passes the same guard.
             ovstorage::host::require_configured_stack(&config.ovstorage)?;
-            let broker = build_broker_from_config(&config).await?;
-            (broker, config, Some(path))
+            (config, Some(path), None)
         }
         None => {
             let (config, sandbox) = zero_config_broker_config()?;
-            println!(
-                "zero-config mode: serving file:/ from {} (alias: broker:///)",
-                sandbox.display()
-            );
-            tracing::info!(
-                target: "ovstorage.broker.lifecycle",
-                event = "zero_config",
-                sandbox = %sandbox.display(),
-                "no config file found; running with zero-config defaults"
-            );
-            let broker = build_zero_config_broker(&config, &sandbox).await?;
-            (broker, config, None)
+            (config, None, Some(sandbox))
         }
     };
 
     // CLI override stamps the listener bind so a single dev-time
-    // `--listen` flag still works without editing config. We re-run
-    // startup validation afterwards: build_broker_from_config*
-    // validated the original config, but the override above can
-    // introduce non-loopback plaintext binds or OAuth/listener
-    // mismatches that the unmodified config passed.
+    // `--listen` flag still works without editing config.
     if let Some(bind) = listen_override.clone() {
         // Fail closed BEFORE the listener is spawned: a zero-config broker
         // serves anonymous allow-all on a local socket, so a transport-changing
@@ -102,8 +92,29 @@ async fn run() -> ovstorage::Result<()> {
             &bind,
         )?;
         apply_listen_override(&mut config, bind);
-        validate_broker_config_for_startup(&config)?;
     }
+
+    // The recorder and its histogram Views are installed before each build
+    // below, so plugin instruments registered during construction are
+    // validated against the exporter's bucket schema. Both builds run
+    // validate_broker_config_for_startup on the effective (overridden) config.
+    let (prom_handle, _metrics_guard) = install_recorders(config.observability.as_ref())?;
+    let broker = match &zero_config_sandbox {
+        None => build_broker_from_config(&config).await?,
+        Some(sandbox) => {
+            println!(
+                "zero-config mode: serving file:/ from {} (alias: broker:///)",
+                sandbox.display()
+            );
+            tracing::info!(
+                target: "ovstorage.broker.lifecycle",
+                event = "zero_config",
+                sandbox = %sandbox.display(),
+                "no config file found; running with zero-config defaults"
+            );
+            build_zero_config_broker(&config, sandbox).await?
+        }
+    };
 
     let listener = config.listener.as_ref().ok_or_else(|| {
         invalid(
@@ -114,6 +125,8 @@ async fn run() -> ovstorage::Result<()> {
 
     let handle: BrokerHandle = broker_handle(broker);
     let server = spawn_listener(handle.clone(), listener)?;
+    // Warn once whenever a backend connection parks awaiting or refused auth.
+    let _parked_connections = spawn_parked_connection_logger(handle.clone());
     let endpoint = server.endpoint_url();
     println!("serving broker gRPC on {endpoint}");
     tracing::info!(
@@ -126,18 +139,11 @@ async fn run() -> ovstorage::Result<()> {
 
     let _discovery: Option<BrokerDiscoveryServer> = match config.discovery.bind.as_deref() {
         Some(bind) => {
-            let advertise = if server.endpoint_url().starts_with("grpc+tcp://")
-                || server.endpoint_url().starts_with("grpc+tls://")
-            {
-                server.endpoint_url()
-            } else {
-                config.discovery.broker_endpoint.clone().ok_or_else(|| {
-                    invalid(
-                        "[discovery] bind is set but the listener is not a gRPC TCP listener; \
-                         set [discovery] broker_endpoint to advertise an external endpoint",
-                    )
-                })?
-            };
+            // validate_broker_config_for_startup refused a fallback that is not
+            // a loopback TCP address, so the listener endpoint is dialable here.
+            let advertise = config
+                .discovery
+                .advertised_broker_endpoint(&server.endpoint_url());
             let state = BrokerDiscoveryState::new(config.discovery.clone(), advertise);
             let server = spawn_broker_discovery_http_listener(state, bind)?;
             println!("serving broker discovery on {}", server.base_url());
@@ -146,9 +152,9 @@ async fn run() -> ovstorage::Result<()> {
         None => None,
     };
 
-    // Install metrics recorder; Prometheus scrape is opt-in via
-    // `[observability] prometheus_bind`. OTLP push via `otlp_endpoint`.
-    let (prom_handle, _metrics_guard) = install_recorders(config.observability.as_ref())?;
+    // Prometheus scrape is opt-in via `[observability] prometheus_bind`;
+    // the recorder fan-out (and OTLP push via `otlp_endpoint`) is
+    // installed above, before the stack is built.
     let _prometheus: Option<PrometheusServer> = match config
         .observability
         .as_ref()

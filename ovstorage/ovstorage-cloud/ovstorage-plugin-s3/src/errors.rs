@@ -45,12 +45,13 @@ use ovstorage_plugin::{ConnectionId, Error, ErrorCode, ErrorContext, Url};
 /// have no captured response pass `b""`, and claiming a "0 byte body" would
 /// describe the call site rather than the provider.
 pub(crate) fn map_error_status(status: u16, body: &[u8]) -> Error {
-    let detail = match provider_code(body) {
-        Some(code) => Detail::code(&code),
+    let code = provider_code(body);
+    let detail = match code.as_ref() {
+        Some(code) => Detail::code(code),
         None if body.is_empty() => Detail::empty(),
         None => Detail::suppressed(body.len()),
     };
-    map_error_status_detail(status, &detail)
+    map_error_status_detail(status, &detail, code.as_ref())
 }
 
 /// A provider error-code token that has passed the allowlist filter.
@@ -155,18 +156,56 @@ fn provider_code(body: &[u8]) -> Option<SanitizedCode> {
     SanitizedCode::from_xml_body(body)
 }
 
+/// S3 error codes indicating retryable conditions.
+fn is_retryable_provider_code(code: &str) -> bool {
+    matches!(
+        code,
+        "InternalError" | "ServiceUnavailable" | "SlowDown" | "RequestTimeout" | "OperationAborted"
+    )
+}
+
+/// S3 error codes indicating expired or rejected session credentials.
+fn is_expired_credential_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ExpiredToken" | "TokenRefreshRequired" | "InvalidToken"
+    )
+}
+
 /// Status-to-`ErrorCode` mapping over an already-sanitized [`Detail`] trail.
 ///
 /// Taking `Detail` rather than `&str` is what keeps raw provider text out: the
 /// trail is interpolated verbatim into the message, and `Detail` has no
 /// constructor that accepts unsanitized input.
-fn map_error_status_detail(status: u16, detail: &Detail) -> Error {
+fn map_error_status_detail(
+    status: u16,
+    detail: &Detail,
+    provider_code: Option<&SanitizedCode>,
+) -> Error {
     let trail = if detail.as_str().is_empty() {
         String::new()
     } else {
         format!(": {}", detail.as_str())
     };
+    if provider_code
+        .map(SanitizedCode::as_str)
+        .is_some_and(is_expired_credential_code)
+    {
+        return Error::new(
+            ErrorCode::CredentialExpired,
+            format!("S3 returned HTTP {status}{trail}"),
+        );
+    }
+    let retryable_code = provider_code
+        .map(SanitizedCode::as_str)
+        .is_some_and(is_retryable_provider_code);
     match status {
+        // S3 sends `RequestTimeout` (and the other retryable codes) as HTTP 400
+        // when an upload stalls. Only this status needs the provider code: a
+        // 503 or 429 already maps to `ResourceExhausted` by status.
+        400 if retryable_code => {
+            Error::new(ErrorCode::Transient, format!("S3 returned HTTP 400{trail}"))
+        }
         // 401 → AuthRequired, which `default_classify` reads as
         // `NeedsInteractive`: the host does NOT silently retry it, it routes
         // the caller to an interactive re-auth. Behind the broker, the
@@ -239,7 +278,7 @@ fn map_error_status_detail(status: u16, detail: &Detail) -> Error {
             format!("S3 answered HTTP 307 (TemporaryRedirect){trail}"),
         ),
         status => Error::new(
-            ErrorCode::Transient,
+            ovstorage_plugin::http_status_error_code(status),
             format!("S3 returned unexpected HTTP {status}{trail}"),
         ),
     }
@@ -362,18 +401,20 @@ where
             "PreconditionFailed" => {
                 return Error::new(ErrorCode::PreconditionFailed, format!("{context}: {code}"));
             }
-            "InternalError" | "ServiceUnavailable" | "SlowDown" | "RequestTimeout"
-            | "OperationAborted" => {
+            code if is_retryable_provider_code(code) => {
                 return Error::new(ErrorCode::Transient, format!("{context}: {code}"));
+            }
+            code if is_expired_credential_code(code) => {
+                return Error::new(ErrorCode::CredentialExpired, format!("{context}: {code}"));
             }
             "InvalidPart" | "InvalidPartOrder" | "EntityTooSmall" => {
                 return Error::new(ErrorCode::ObjectModified, format!("{context}: {code}"));
             }
             // S3 answers HTTP 400 with this code when a SigV4 signature names a
-            // region other than the one serving the bucket. The status alone
-            // would fall to the catch-all as `Transient`, and a replay signed
-            // for the same region is refused the same way; the connection's
-            // `region` is what has to change.
+            // region other than the one serving the bucket. Left to the status
+            // rule it would be `InvalidArgument` as well, but a replay signed
+            // for the same region is refused the same way: the connection's
+            // `region` is what has to change, so the error names that remedy.
             "AuthorizationHeaderMalformed" => {
                 return Error::new(
                     ErrorCode::InvalidArgument,
@@ -422,7 +463,7 @@ where
         if modeled_code.is_some() && (200..300).contains(&status) {
             return Error::new(ErrorCode::Internal, summary.as_str());
         }
-        return map_error_status_detail(status, &summary);
+        return map_error_status_detail(status, &summary, code.as_ref());
     }
 
     match err {
@@ -431,10 +472,25 @@ where
             Error::new(ErrorCode::DeadlineExceeded, format!("{context}: timed out"))
         }
         // Connect / TLS / I/O failure before a response → Transient.
-        SdkError::DispatchFailure(inner) => Error::new(
-            ErrorCode::Transient,
-            format!("{context}: dispatch failure: {inner:?}"),
-        ),
+        SdkError::DispatchFailure(inner) => {
+            // An interceptor refusal (e.g. the cache transmit URL guard)
+            // arrives as `ConnectorError::other(InterceptorError(..))`.
+            let mut source = inner
+                .as_connector_error()
+                .map(|error| error as &(dyn std::error::Error + 'static));
+            while let Some(cause) = source {
+                if let Some(error) = cause.downcast_ref::<Error>()
+                    && error.code() == ErrorCode::InvalidArgument
+                {
+                    return error.clone();
+                }
+                source = cause.source();
+            }
+            Error::new(
+                ErrorCode::Transient,
+                format!("{context}: dispatch failure: {inner:?}"),
+            )
+        }
         // Request could not be constructed (config/credential wiring) — a
         // plugin-side problem, not an upstream failure.
         SdkError::ConstructionFailure(inner) => Error::new(
@@ -758,11 +814,51 @@ mod tests {
         assert_eq!(map_error_status(502, b"").code(), ErrorCode::Transient);
     }
 
-    /// Unknown statuses surface as Transient (not Internal): unknown gateway/proxy
-    /// errors are still upstream failures, not plugin logic bugs.
+    /// Unknown 4xx refusals are terminal; unknown server failures remain retryable.
     #[test]
-    fn map_error_status_unknown_is_transient() {
-        assert_eq!(map_error_status(418, b"").code(), ErrorCode::Transient);
+    fn map_error_status_unknown_4xx_is_invalid_argument_and_5xx_is_transient() {
+        assert_eq!(
+            map_error_status(418, b"").code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(map_error_status(599, b"").code(), ErrorCode::Transient);
+        assert_eq!(map_error_status(302, b"").code(), ErrorCode::Transient);
+    }
+
+    #[test]
+    fn map_error_status_preserves_retryable_s3_codes_on_http_400() {
+        for code in [
+            "RequestTimeout",
+            "SlowDown",
+            "InternalError",
+            "ServiceUnavailable",
+            "OperationAborted",
+        ] {
+            let body = format!("<Error><Code>{code}</Code></Error>");
+            assert_eq!(
+                map_error_status(400, body.as_bytes()).code(),
+                ErrorCode::Transient,
+                "{code} must remain retryable on HTTP 400"
+            );
+        }
+        assert_eq!(
+            map_error_status(400, b"<Error><Code>InvalidRequest</Code></Error>").code(),
+            ErrorCode::InvalidArgument
+        );
+        for code in ["ExpiredToken", "TokenRefreshRequired", "InvalidToken"] {
+            let body = format!("<Error><Code>{code}</Code></Error>");
+            assert_eq!(
+                map_error_status(400, body.as_bytes()).code(),
+                ErrorCode::CredentialExpired,
+                "{code} must preserve the expired-credential classification"
+            );
+            let sdk_err = service_error(400, Some(code), "");
+            assert_eq!(
+                map_sdk_error("s3 head_object", sdk_err).code(),
+                ErrorCode::CredentialExpired,
+                "{code} must map to CredentialExpired on SDK errors"
+            );
+        }
     }
 
     /// A 301 is a configuration answer: the request reached a region that does

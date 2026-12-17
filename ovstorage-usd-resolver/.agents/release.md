@@ -1,9 +1,23 @@
 # Verify source consumption and local installation
 
-No resolver wheels are published to PyPI or elsewhere for this release.
-The ovstorage library has its own published packages. This guide applies to the
-public resolver component; release promotion is a maintainer operation outside
-this checkout.
+The 0.1 release is source-consumed. The 0.2 pure-Python front publishes
+candidates to the internal index and finals there and to PyPI; see
+[Python wheels](../docs/python-wheels.md). The ovstorage library has its own
+published packages. This guide applies to the public resolver component;
+release promotion is a maintainer operation outside this checkout.
+
+In a maintainer checkout, release-tool changes run the same focused checks as
+`release-shape`, on Python 3.10, before a release dispatch:
+
+```sh
+python3 -m pip install py7zr cryptography uv==0.13.15
+python3 -m unittest discover -s tools/release/tests -p 'test_*.py' -v
+python3 -m unittest discover -s tools/dependencies/tests -p 'test_*.py' -v
+```
+
+The release tests include loopback-only pip/uv installs of candidate and final
+front wheels; they require no publication credentials. Release tooling is not
+part of the public source export.
 
 Read [building from source](../docs/building.md), the
 [compatibility matrix](../docs/compatibility-matrix.md) and

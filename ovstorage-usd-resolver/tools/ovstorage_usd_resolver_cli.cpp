@@ -3,13 +3,9 @@
 
 #include "ovstorage_usd_resolver/identifier.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 
-// Single source of truth for the URI scheme list: the generated header
-// carries `kBuildTimeRemoteUriSchemes` populated from the
-// `OVS_USD_RESOLVER_URI_SCHEMES` CMake variable; plugInfo, the compiled
-// claim gate, and CLI diagnostics all consume the same array so they
-// cannot disagree.
+// The CLI uses the core remote scheme list for identifier diagnostics.
 #include "ovstorage_usd_resolver/build_config.hpp"
 
 // ovstorage_stack_bridge.hpp itself is header-only and safe to include without
@@ -24,7 +20,7 @@
 // `UsdStage::Open(uri, context)` so create_identifier / resolve /
 // open_asset events surface for every layer in a composed stage.
 #ifdef OVS_USD_RESOLVER_HAS_OPENUSD
-#include "ovstorage_usd_resolver/openusd_context.hpp"
+#include "ovstorage_usd_resolver/openusd_host.hpp"
 
 #include <pxr/pxr.h>
 #include <pxr/base/plug/registry.h>
@@ -69,6 +65,12 @@ std::string resolverPluginResourceDirectory()
 #else
     return OVS_USD_RESOLVER_PLUGIN_RESOURCE_DIR;
 #endif
+}
+
+void registerAndPreferPrimaryResolver()
+{
+    PXR_NS::PlugRegistry::GetInstance().RegisterPlugins(resolverPluginResourceDirectory());
+    PXR_NS::ArSetPreferredResolver(ovstorage::usd_resolver::kPrimaryResolverTypeName);
 }
 #endif
 
@@ -117,7 +119,7 @@ struct DoctorOptions
     bool help = false;
 };
 
-// `put` writes a local file to a remote URL through the same runtime and
+// `put` writes a local file to a remote URL through the same storage and
 // storage bridge that `materialize` uses in reverse. The CLI exposes
 // last-writer-wins (`--overwrite`) and strict create-only
 // (`--if-none-match`) intent.
@@ -174,6 +176,7 @@ struct DoctorOperation
     std::optional<std::uint64_t> size;
     std::optional<std::string> entityTag;
     std::optional<std::string> version;
+    std::optional<ovstorage::usd_resolver::StorageRangeReadMode> rangeReadMode;
 };
 
 struct DoctorError
@@ -430,8 +433,7 @@ int failSchemeNotOwned(std::string_view command, bool json)
 
 std::string normalizedIdentifierFor(const ResolveOptions& options)
 {
-    if (!options.base.empty() && !ovstorage::usd_resolver::hasUriScheme(options.identifier) &&
-        options.identifier.rfind('/', 0) != 0)
+    if (!options.base.empty())
     {
         return ovstorage::usd_resolver::joinIdentifier(options.base, options.identifier);
     }
@@ -440,8 +442,7 @@ std::string normalizedIdentifierFor(const ResolveOptions& options)
 
 std::string normalizedIdentifierFor(const MaterializeOptions& options)
 {
-    if (!options.base.empty() && !ovstorage::usd_resolver::hasUriScheme(options.identifier) &&
-        options.identifier.rfind('/', 0) != 0)
+    if (!options.base.empty())
     {
         return ovstorage::usd_resolver::joinIdentifier(options.base, options.identifier);
     }
@@ -450,8 +451,7 @@ std::string normalizedIdentifierFor(const MaterializeOptions& options)
 
 std::string normalizedIdentifierFor(const TraceOptions& options)
 {
-    if (!options.base.empty() && !ovstorage::usd_resolver::hasUriScheme(options.identifier) &&
-        options.identifier.rfind('/', 0) != 0)
+    if (!options.base.empty())
     {
         return ovstorage::usd_resolver::joinIdentifier(options.base, options.identifier);
     }
@@ -460,8 +460,7 @@ std::string normalizedIdentifierFor(const TraceOptions& options)
 
 std::string normalizedIdentifierFor(const DoctorOptions& options)
 {
-    if (!options.base.empty() && !ovstorage::usd_resolver::hasUriScheme(options.identifier) &&
-        options.identifier.rfind('/', 0) != 0)
+    if (!options.base.empty())
     {
         return ovstorage::usd_resolver::joinIdentifier(options.base, options.identifier);
     }
@@ -470,8 +469,7 @@ std::string normalizedIdentifierFor(const DoctorOptions& options)
 
 std::string normalizedIdentifierFor(const BenchmarkOptions& options)
 {
-    if (!options.base.empty() && !ovstorage::usd_resolver::hasUriScheme(options.identifier) &&
-        options.identifier.rfind('/', 0) != 0)
+    if (!options.base.empty())
     {
         return ovstorage::usd_resolver::joinIdentifier(options.base, options.identifier);
     }
@@ -924,6 +922,7 @@ std::string categorizeStorageError(ovstorage::usd_resolver::StorageErrorCode cod
             return looksLikeConfigFailure(message) ? "configuration" : "backend";
         case Code::PermissionDenied:
         case Code::Timeout:
+        case Code::Cancelled:
             return "backend";
         case Code::AbiMismatch:
             return "plugin";
@@ -1002,16 +1001,8 @@ std::string bridgeBuildStatus()
 }
 
 
-// Report whether OpenUSD's PlugRegistry sees this resolver plugin and
-// its uriSchemes. Runs unconditionally — no-SDK and resolver-only SDK
-// builds fall through to the skipped branch so the doctor JSON always
-// carries a plugin-discovery status a fresh agent can read. When the
-// CLI is built with the OpenUSD plugin (`OVS_USD_RESOLVER_HAS_OPENUSD`),
-// we register the plugin's resource directory with PlugRegistry, look
-// up the `OvStorageUsdResolver` type, and read
-// `ArGetRegisteredURISchemes` to verify the resolver is wired
-// end-to-end with OpenUSD.
-void addOpenUsdPluginDiscoveryCheck(DoctorReport& report)
+// Check that OpenUSD discovered the plugin and selected its chained primary resolver.
+void addOpenUsdPluginDiscoveryCheck(DoctorReport& report, [[maybe_unused]] int& exitCode)
 {
 #ifndef OVS_USD_RESOLVER_HAS_OPENUSD
     addDoctorCheck(
@@ -1023,69 +1014,40 @@ void addOpenUsdPluginDiscoveryCheck(DoctorReport& report)
         "configure with OVS_USD_RESOLVER_BUILD_OPENUSD_PLUGIN=ON and "
         "OVS_USD_SDK_ROOT to enable OpenUSD-backed diagnostics");
 #else
-    PXR_NS::PlugRegistry::GetInstance().RegisterPlugins(resolverPluginResourceDirectory());
-    const PXR_NS::TfType resolverType = PXR_NS::TfType::FindByName("OvStorageUsdResolver");
+    const auto discoveryFailure = [&](std::string detail, std::string remediation) {
+        addDoctorCheck(report, "openusd_plugin_discovery", "error", detail, std::move(remediation));
+        addDoctorError(report, "openusd_primary_unavailable", std::move(detail),
+            "configuration", exitCode, kEnvironmentError);
+    };
+    registerAndPreferPrimaryResolver();
+    const PXR_NS::TfType resolverType =
+        PXR_NS::TfType::FindByName(ovstorage::usd_resolver::kPrimaryResolverTypeName);
     if (resolverType.IsUnknown())
     {
-        addDoctorCheck(
-            report,
-            "openusd_plugin_discovery",
-            "error",
-            "OpenUSD's PlugRegistry does not know the OvStorageUsdResolver type; "
+        discoveryFailure(
+            "OpenUSD's PlugRegistry does not know the OvStorageUsdPrimaryResolver type; "
             "the plugInfo.json was not registered or names a different TfType",
             "confirm the plugin resource directory is correct and matches the "
-            "OvStorageUsdResolver name in resources/plugInfo.json.in");
+            "OvStorageUsdPrimaryResolver name in resources/plugInfo.json.in");
         return;
     }
 
-    // Enumerate every registered URI scheme and report which of the
-    // three schemes this resolver claims are actually present. This
-    // catches misconfigurations where the plugin is discovered but the
-    // uriSchemes list drifts from resources/plugInfo.json.in.
-    const std::vector<std::string>& schemes = PXR_NS::ArGetRegisteredURISchemes();
-    const auto containsScheme = [&schemes](std::string_view scheme) {
-        return std::find(schemes.begin(), schemes.end(), std::string(scheme)) != schemes.end();
-    };
-    std::vector<std::string> missing;
-    std::vector<std::string> registered;
-    for (const auto scheme : ovstorage::usd_resolver::kBuildTimeRemoteUriSchemes)
+    const PXR_NS::TfType selected = PXR_NS::TfType::Find(PXR_NS::ArGetUnderlyingResolver());
+    if (selected != resolverType)
     {
-        if (containsScheme(scheme))
-        {
-            registered.emplace_back(scheme);
-        }
-        else
-        {
-            missing.emplace_back(scheme);
-        }
-    }
-    if (!missing.empty())
-    {
-        std::string detail = "build advertised URI schemes ";
-        detail += buildTimeRemoteSchemesJoined();
-        detail += " but ArGetRegisteredURISchemes() is missing: ";
-        for (std::size_t i = 0; i < missing.size(); ++i)
-        {
-            if (i > 0) { detail += ", "; }
-            detail += missing[i];
-        }
-        addDoctorCheck(
-            report,
-            "openusd_plugin_discovery",
-            "error",
-            detail,
-            "check the uriSchemes entry in resources/plugInfo.json.in and "
-            "that the plugin metadata was configured for this build");
+        discoveryFailure(
+            "OpenUSD discovered OvStorageUsdPrimaryResolver but selected " + selected.GetTypeName()
+                + " as its primary resolver",
+            "ensure nothing else sets a preferred resolver before OpenUSD initializes and "
+            "unset PXR_AR_DISABLE_PLUGIN_RESOLVER");
         return;
     }
 
-    std::string detail = "OpenUSD discovered OvStorageUsdResolver claiming URI schemes: ";
-    for (std::size_t i = 0; i < registered.size(); ++i)
-    {
-        if (i > 0) { detail += ", "; }
-        detail += registered[i];
-    }
-    addDoctorCheck(report, "openusd_plugin_discovery", "ok", detail);
+    addDoctorCheck(
+        report,
+        "openusd_plugin_discovery",
+        "ok",
+        "OpenUSD discovered OvStorageUsdPrimaryResolver and selected it as its primary resolver");
 #endif
 }
 
@@ -1136,7 +1098,9 @@ void printDoctorJson(const DoctorReport& report)
             << "      \"detail\": " << jsonString(operation.detail) << ",\n"
             << "      \"metadata_size\": " << metadataSizeJson(operation.size) << ",\n"
             << "      \"entity_tag\": " << (operation.entityTag.has_value() ? jsonString(*operation.entityTag) : "null") << ",\n"
-            << "      \"version\": " << (operation.version.has_value() ? jsonString(*operation.version) : "null") << "\n"
+            << "      \"version\": " << (operation.version.has_value() ? jsonString(*operation.version) : "null") << ",\n"
+            << "      \"range_read\": " << (operation.rangeReadMode.has_value()
+                ? jsonString(ovstorage::usd_resolver::toString(*operation.rangeReadMode)) : "null") << "\n"
             << "    }" << (index + 1 == report.operations.size() ? "\n" : ",\n");
     }
 
@@ -1176,6 +1140,11 @@ void printDoctorText(const DoctorReport& report)
         {
             std::cout << "  scheme: " << operation.scheme << '\n';
         }
+        if (operation.rangeReadMode.has_value())
+        {
+            std::cout << "  range read: "
+                << ovstorage::usd_resolver::toString(*operation.rangeReadMode) << '\n';
+        }
     }
     for (const auto& error : report.errors)
     {
@@ -1195,10 +1164,7 @@ int runDoctorProbe(const DoctorOptions& options, DoctorReport& report)
     operation.normalized = normalized;
     operation.resolved = storageIdentifier;
     operation.scheme = schemeFor(storageIdentifier);
-    // Ownership tracks the resolver's actual claim gate — an identifier
-    // whose scheme is not in `kBuildTimeRemoteUriSchemes` is not
-    // ovstorage-owned even if syntactically a URI (the resolver claims
-    // only what plugInfo advertises).
+    // The owner field follows the CLI's remote scheme list.
     operation.owner = ovstorage::usd_resolver::isRemoteIdentifier(storageIdentifier) ? "ovstorage" : "default";
 
     if (!identifierError.empty())
@@ -1214,9 +1180,8 @@ int runDoctorProbe(const DoctorOptions& options, DoctorReport& report)
     if (!ovstorage::usd_resolver::isRemoteIdentifier(storageIdentifier))
     {
         operation.status = "skipped";
-        operation.detail =
-            "identifier is not claimed by this build (not in advertised URI schemes: "
-            + buildTimeRemoteSchemesJoined() + "); this resolver will not claim it; OpenUSD dispatch remains outside ovstorage";
+        operation.detail = "The CLI probes only its core remote schemes (" + buildTimeRemoteSchemesJoined()
+            + "). In OpenUSD, the selected ovstorage primary can serve other schemes through matching storage routes.";
         addDoctorOperation(report, std::move(operation));
         return kSuccess;
     }
@@ -1269,6 +1234,7 @@ int runDoctorProbe(const DoctorOptions& options, DoctorReport& report)
         operation.size = statResult.metadata->size;
         operation.entityTag = statResult.metadata->entityTag;
         operation.version = statResult.metadata->version;
+        operation.rangeReadMode = statResult.metadata->rangeReadMode;
     }
     addDoctorOperation(report, std::move(operation));
     return kSuccess;
@@ -1311,7 +1277,7 @@ int runDoctor(int argc, char** argv)
     addDoctorCheck(report, "cli_binary", "ok", "ovstorage-usd-resolver CLI is runnable");
     addDoctorCheck(report, "supported_remote_schemes", "ok", buildTimeRemoteSchemesJoined());
 
-    addOpenUsdPluginDiscoveryCheck(report);
+    addOpenUsdPluginDiscoveryCheck(report, exitCode);
 
     const std::string bridgeStatus = bridgeBuildStatus();
     if (bridgeStatus == "available")
@@ -1569,7 +1535,7 @@ int runTrace(int argc, char** argv)
     resolverOptions.storageBridgeFactory = ovstorage::usd_resolver::ovStorageBridgeFactory(std::move(bridgeOptions));
 
     // Trace sink: append every event to a records vector under a mutex.
-    // The runtime documents traceSink as callable concurrently by
+    // The storage documents traceSink as callable concurrently by
     // resolver calls, so this stays thread-safe even though the current
     // materialize path only calls it from the calling thread.
     std::vector<TraceRecord> records;
@@ -1586,21 +1552,21 @@ int runTrace(int argc, char** argv)
         records.push_back(std::move(record));
     };
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        return fail("trace", "ovstorage_unavailable", runtime.status.message, kEnvironmentError, options.json, "configuration");
+        return fail("trace", "ovstorage_unavailable", storage.status.message, kEnvironmentError, options.json, "configuration");
     }
 
 #ifdef OVS_USD_RESOLVER_HAS_OPENUSD
     // Stage-open trace: drive UsdStage::Open with a bound ovstorage
     // context. The OpenUSD resolver's create_identifier, resolve, and
-    // open_asset hooks emit events through the runtime's trace sink
+    // open_asset hooks emit events through the storage's trace sink
     // for every layer OpenUSD composes, so the collected records
     // describe the full stage-open, not just a single materialize
     // call.
-    PXR_NS::PlugRegistry::GetInstance().RegisterPlugins(resolverPluginResourceDirectory());
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "cli-trace");
+    registerAndPreferPrimaryResolver();
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "cli-trace");
     ScopedRedactingOpenUsdDiagnostics diagnostics;
     auto stage = PXR_NS::UsdStage::Open(storageIdentifier, context, PXR_NS::UsdStage::LoadAll);
     if (!stage)
@@ -1614,10 +1580,10 @@ int runTrace(int argc, char** argv)
     }
 #else
     // No-OpenUSD build (no-SDK CI, resolver-only SDK builds). The
-    // stage-open path is unavailable; drive the runtime with a single
+    // stage-open path is unavailable; drive the storage with a single
     // materialize call so the trace sink still surfaces
     // open_asset.begin/end events.
-    auto materialized = runtime.runtime->materialize(storageIdentifier);
+    auto materialized = storage.storage->materialize(storageIdentifier);
     if (!materialized.ok() || !materialized.asset.valid())
     {
         const std::string code = std::string(ovstorage::usd_resolver::toString(materialized.status.code));
@@ -1673,13 +1639,13 @@ int runMaterialize(int argc, char** argv)
     auto resolverOptions = ovstorage::usd_resolver::defaultResolverOptions();
     resolverOptions.storageBridgeFactory = ovstorage::usd_resolver::ovStorageBridgeFactory(std::move(bridgeOptions));
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        return fail("materialize", "ovstorage_unavailable", runtime.status.message, kEnvironmentError, options.json, "configuration");
+        return fail("materialize", "ovstorage_unavailable", storage.status.message, kEnvironmentError, options.json, "configuration");
     }
 
-    auto materialized = runtime.runtime->materialize(storageIdentifier);
+    auto materialized = storage.storage->materialize(storageIdentifier);
     if (!materialized.ok() || !materialized.asset.valid())
     {
         const std::string code = std::string(ovstorage::usd_resolver::toString(materialized.status.code));
@@ -1862,7 +1828,7 @@ int runPut(int argc, char** argv)
         return parseResult;
     }
 
-    // Route + capability check happens at write time inside the runtime
+    // Route + capability check happens at write time inside the storage
     // + bridge. But we can short-circuit obvious CLI-input problems
     // before checking optional bridge availability: the target URL must have
     // a URI scheme this resolver claims in every build shape.
@@ -1922,10 +1888,10 @@ int runPut(int argc, char** argv)
     auto resolverOptions = ovstorage::usd_resolver::defaultResolverOptions();
     resolverOptions.storageBridgeFactory = ovstorage::usd_resolver::ovStorageBridgeFactory(std::move(bridgeOptions));
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        return fail("put", "ovstorage_unavailable", runtime.status.message,
+        return fail("put", "ovstorage_unavailable", storage.status.message,
             kEnvironmentError, options.json, "configuration");
     }
 
@@ -1936,10 +1902,10 @@ int runPut(int argc, char** argv)
     // setup failure as `not_writable`. Pick up the stored init status via
     // a benign `stat("")` when capabilities are empty.
     {
-        const auto caps = runtime.runtime->storageCapabilities();
+        const auto caps = storage.storage->storageCapabilities();
         if (!caps.canStat)
         {
-            const auto probe = runtime.runtime->stat("");
+            const auto probe = storage.storage->stat("");
             const std::string message = probe.status.message.empty()
                 ? std::string("ovstorage bridge is not usable")
                 : probe.status.message;
@@ -1960,7 +1926,7 @@ int runPut(int argc, char** argv)
     // destination scheme is read-only. `canWriteRoute` dispatches on
     // the address root's advertised capability and answers the
     // specific question this command needs.
-    if (!runtime.runtime->canWriteRoute(storageIdentifier))
+    if (!storage.storage->canWriteRoute(storageIdentifier))
     {
         return fail(
             "put",
@@ -1973,7 +1939,7 @@ int runPut(int argc, char** argv)
     // No-overwrite is a backend capability. The ovstorage API surface used by
     // 0.1 exposes this as an aggregate signal rather than a route-specific
     // query, so mixed-capability stacks cannot make a finer assertion here.
-    if (options.ifNoneMatch && !runtime.runtime->storageCapabilities().canWriteNoOverwrite)
+    if (options.ifNoneMatch && !storage.storage->storageCapabilities().canWriteNoOverwrite)
     {
         return fail(
             "put",
@@ -1995,7 +1961,7 @@ int runPut(int argc, char** argv)
         : ovstorage::usd_resolver::StorageWritePrecondition::overwrite();
 
     const std::size_t bytesWritten = request.bytes.size();
-    auto result = runtime.runtime->write(std::move(request));
+    auto result = storage.storage->write(std::move(request));
     if (!result.status.ok())
     {
         const std::string code = std::string(ovstorage::usd_resolver::toString(result.status.code));
@@ -2267,16 +2233,16 @@ int runBenchmark(int argc, char** argv)
         traceEventCounter.fetch_add(1, std::memory_order_relaxed);
     };
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        return fail("benchmark", "ovstorage_unavailable", runtime.status.message,
+        return fail("benchmark", "ovstorage_unavailable", storage.status.message,
             kEnvironmentError, options.json, "configuration");
     }
 
 #ifdef OVS_USD_RESOLVER_HAS_OPENUSD
-    PXR_NS::PlugRegistry::GetInstance().RegisterPlugins(resolverPluginResourceDirectory());
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "cli-benchmark");
+    registerAndPreferPrimaryResolver();
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "cli-benchmark");
     ScopedRedactingOpenUsdDiagnostics diagnostics;
 
     auto measureOnce = [&](int index) -> BenchmarkRun {
@@ -2297,11 +2263,11 @@ int runBenchmark(int argc, char** argv)
         return { index, wallMs, primCount, after - before, ok };
     };
 #else
-    // No-OpenUSD build: benchmark the runtime->materialize path only.
+    // No-OpenUSD build: benchmark the storage->materialize path only.
     auto measureOnce = [&](int index) -> BenchmarkRun {
         const auto before = traceEventCounter.load(std::memory_order_relaxed);
         const auto t0 = std::chrono::steady_clock::now();
-        auto result = runtime.runtime->materialize(storageIdentifier);
+        auto result = storage.storage->materialize(storageIdentifier);
         const auto t1 = std::chrono::steady_clock::now();
         const auto after = traceEventCounter.load(std::memory_order_relaxed);
         const double wallMs =

@@ -46,7 +46,7 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 
 use futures::FutureExt;
-use tracing::{Instrument, debug_span, error};
+use tracing::{Instrument, debug_span, error, warn};
 
 use crate::ffi;
 use crate::marshal;
@@ -65,6 +65,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .thread_name("ovs-plugin-rt")
+            .on_thread_start(crate::runtime_thread::mark_runtime_thread)
             .worker_threads(1)
             .enable_all()
             .build()
@@ -80,6 +81,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 /// ABI-safe outcome.
 pub(crate) fn guard_drop(what: &'static str, body: impl FnOnce()) {
     if std::panic::catch_unwind(AssertUnwindSafe(body)).is_err() {
+        // Error: the panic is swallowed, so no caller sees it in a result.
         error!(
             what = what,
             error.code = ?ErrorCode::Internal,
@@ -213,7 +215,8 @@ pub(crate) fn spawn_async_stream_thunk<R, MakeFut, Encode>(
             let result = match outcome {
                 Ok(result) => result,
                 Err(_panic) => {
-                    error!(op = op, error.code = ?ErrorCode::Internal, "plugin thunk panicked");
+                    // Warning: the panic is returned to the caller as `Internal`.
+                    warn!(op = op, error.code = ?ErrorCode::Internal, "plugin thunk panicked");
                     Err(Error::new(
                         ErrorCode::Internal,
                         format!("plugin panicked inside async stream thunk: {op}"),
@@ -233,6 +236,57 @@ pub(crate) fn spawn_async_stream_thunk<R, MakeFut, Encode>(
         .instrument(span),
     );
 }
+/// Open a push watch, completing admission before starting sink delivery.
+/// `deliver` retains the cancellation guard through the terminal callback.
+pub(crate) fn spawn_async_push_thunk<MakeFut, Deliver>(
+    op: &'static str,
+    cancel_local: Option<ffi::CancelTokenLocal>,
+    on_complete: ffi::OnComplete,
+    user_data: *mut core::ffi::c_void,
+    make_future: MakeFut,
+    deliver: Deliver,
+) where
+    MakeFut: FnOnce(
+            Option<tokio_util::sync::CancellationToken>,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = Result<crate::ChangeStream, Error>> + Send>,
+        > + Send
+        + 'static,
+    Deliver: FnOnce(crate::ChangeStream, Option<ffi::CancelTokenLocal>) + Send + 'static,
+{
+    let cancel_token = cancel_local.as_ref().map(|c| c.token_clone());
+    let user_data_send = SendUserData(user_data);
+    let span = debug_span!("plugin.thunk_async_push", op = op);
+    runtime().spawn(
+        async move {
+            let cancel_guard = cancel_local;
+            let user_data_send = user_data_send;
+            let outcome = AssertUnwindSafe(async move { make_future(cancel_token).await })
+                .catch_unwind()
+                .await;
+            let result = outcome.unwrap_or_else(|_| {
+                // Warning: the panic is returned to the caller as `Internal`.
+                warn!(op = op, error.code = ?ErrorCode::Internal, "plugin thunk panicked");
+                Err(Error::new(
+                    ErrorCode::Internal,
+                    format!("plugin panicked inside async push thunk: {op}"),
+                ))
+            });
+            match result {
+                Ok(stream) => {
+                    fire_complete_ok(None, on_complete, user_data_send.0);
+                    deliver(stream, cancel_guard);
+                }
+                Err(e) => {
+                    drop(cancel_guard);
+                    fire_complete_err(e, on_complete, user_data_send.0);
+                }
+            }
+        }
+        .instrument(span),
+    );
+}
+
 pub(crate) mod stream {
     //! Wrap a Rust iterator as the matching FFI stream shape
     //! (`AuthEventStream` / `BackendChangeStream`).
@@ -263,12 +317,13 @@ pub(crate) mod stream {
         out_error: *mut ffi::Error,
         panic_message: &'static str,
         encode: impl FnOnce(T) -> FfiT,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         unsafe {
             let state = &mut *(state as *mut StreamState<T>);
             if state.terminal {
-                return ffi::StreamStep::Ended;
+                return ffi::StreamStep::Ended.to_raw();
             }
+            let _marked = crate::runtime_thread::enter_runtime_thread();
             let encoded = std::panic::catch_unwind(AssertUnwindSafe(|| match state.iter.next() {
                 Some(Ok(item)) => EncodedStep::Yielded(encode(item)),
                 Some(Err(error)) => EncodedStep::Failed(marshal::error::to_ffi(&error)),
@@ -277,16 +332,16 @@ pub(crate) mod stream {
             match encoded {
                 Ok(EncodedStep::Yielded(item)) => {
                     std::ptr::write(out_item, item);
-                    ffi::StreamStep::Yielded
+                    ffi::StreamStep::Yielded.to_raw()
                 }
                 Ok(EncodedStep::Failed(error)) => {
                     std::ptr::write(out_error, error);
                     state.terminal = true;
-                    ffi::StreamStep::Failed
+                    ffi::StreamStep::Failed.to_raw()
                 }
                 Ok(EncodedStep::Ended) => {
                     state.terminal = true;
-                    ffi::StreamStep::Ended
+                    ffi::StreamStep::Ended.to_raw()
                 }
                 Err(_) => {
                     std::ptr::write(
@@ -294,13 +349,14 @@ pub(crate) mod stream {
                         marshal::error::to_ffi(&Error::new(ErrorCode::Internal, panic_message)),
                     );
                     state.terminal = true;
-                    ffi::StreamStep::Failed
+                    ffi::StreamStep::Failed.to_raw()
                 }
             }
         }
     }
 
     unsafe fn drop_state<T: 'static>(state: *mut core::ffi::c_void, what: &'static str) {
+        let _marked = crate::runtime_thread::enter_runtime_thread();
         guard_drop(what, || unsafe {
             let _ = Box::from_raw(state as *mut StreamState<T>);
         });
@@ -334,7 +390,7 @@ pub(crate) mod stream {
         state: *mut core::ffi::c_void,
         out_item: *mut ffi::AuthEvent,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         unsafe {
             next(
                 state,
@@ -378,7 +434,7 @@ pub(crate) mod stream {
         state: *mut core::ffi::c_void,
         out_item: *mut ffi::BackendChangeEvent,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         unsafe {
             next(
                 state,
@@ -420,7 +476,7 @@ pub(crate) mod stream {
                     |_: i32| -> i32 { panic!("encode failed") },
                 )
             };
-            assert_eq!(step, ffi::StreamStep::Failed);
+            assert_eq!(step, ffi::StreamStep::Failed.to_raw());
             let error = unsafe { marshal::error::from_ffi(error.assume_init()) };
             assert_eq!(error.code(), ErrorCode::Internal);
             assert_eq!(error.message(), "conversion panic");
@@ -435,7 +491,7 @@ pub(crate) mod stream {
                     |item| item,
                 )
             };
-            assert_eq!(step, ffi::StreamStep::Ended);
+            assert_eq!(step, ffi::StreamStep::Ended.to_raw());
             unsafe { drop_state::<i32>(state, "test stream") };
         }
     }
@@ -500,6 +556,62 @@ mod cancel_tests {
 mod tests {
     use super::*;
 
+    type MarkerLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>;
+
+    /// Records the marker when the host iterator holding it is released.
+    struct ReleaseProbe(MarkerLog);
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("drop", crate::runtime_thread::is_runtime_thread()));
+        }
+    }
+
+    /// An empty host iterator that records the marker on every pull and on drop.
+    fn marker_probe_iter<T>(log: MarkerLog) -> impl Iterator<Item = crate::Result<T>> + Send {
+        let probe = ReleaseProbe(std::sync::Arc::clone(&log));
+        let seen = log;
+        std::iter::from_fn(move || {
+            let _held = &probe;
+            seen.lock()
+                .unwrap()
+                .push(("next", crate::runtime_thread::is_runtime_thread()));
+            None
+        })
+    }
+
+    #[test]
+    fn foreign_pulls_and_releases_of_host_event_streams_run_marked() {
+        let log = MarkerLog::default();
+        let auth = stream::auth_event_stream_to_ffi_with_cancel(
+            Box::new(marker_probe_iter::<crate::AuthEvent>(log.clone())),
+            None,
+        );
+        let mut item = std::mem::MaybeUninit::<ffi::AuthEvent>::uninit();
+        let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
+        // SAFETY: the handle was just minted; dropping it runs `drop_fn` once.
+        let step = unsafe { (auth.next_fn)(auth.state, item.as_mut_ptr(), error.as_mut_ptr()) };
+        assert_eq!(step, ffi::StreamStep::Ended.to_raw());
+        drop(auth);
+        assert_eq!(*log.lock().unwrap(), [("next", true), ("drop", true)]);
+
+        let log = MarkerLog::default();
+        let watch = stream::change_stream_to_ffi_with_cancel(
+            Box::new(marker_probe_iter::<crate::BackendChangeEvent>(log.clone())),
+            None,
+        );
+        let mut item = std::mem::MaybeUninit::<ffi::BackendChangeEvent>::uninit();
+        // SAFETY: as above.
+        let step = unsafe { (watch.next_fn)(watch.state, item.as_mut_ptr(), error.as_mut_ptr()) };
+        assert_eq!(step, ffi::StreamStep::Ended.to_raw());
+        drop(watch);
+        assert_eq!(*log.lock().unwrap(), [("next", true), ("drop", true)]);
+        assert!(!crate::runtime_thread::is_runtime_thread());
+    }
+
     struct ParkedWatchStream {
         yielded_first: bool,
         cancel: tokio_util::sync::CancellationToken,
@@ -520,7 +632,6 @@ mod tests {
                     size: None,
                     mtime: None,
                     at: marshal::primitive::system_time_from_unix_ms(1_700_000_000_000),
-                    cursor: crate::WatchDirectoryCursor(vec![1]),
                 }));
             }
             loop {

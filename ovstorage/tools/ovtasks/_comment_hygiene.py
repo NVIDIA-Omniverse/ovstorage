@@ -59,7 +59,11 @@ ISSUE_REFERENCE = re.compile(r"#[0-9]{3,4}\b")
 _C_LIKE = {"rs", "c", "h", "hpp", "cpp", "cc"}
 _HASH_LIKE = {"py", "toml"}
 
-_EXCLUDED_COMPONENTS = {".git", "dist", "target", "_archive", "ovstorage-services"}
+_EXCLUDED_COMPONENTS = {".git", "dist", "target", "_archive"}
+# Vendored code copied verbatim from another repository. Its comments cite that
+# repository's tracker, which this rule cannot judge and which a local edit
+# would only obscure; the source and refresh procedure are recorded next to it.
+_VENDORED_PREFIXES = (".github/packman/",)
 
 
 def validate() -> None:
@@ -94,6 +98,8 @@ def validate() -> None:
 def _language(rel: str) -> str | None:
     path = PurePosixPath(rel)
     if any(part in _EXCLUDED_COMPONENTS for part in path.parts):
+        return None
+    if rel.startswith(_VENDORED_PREFIXES):
         return None
     ext = path.suffix[1:] if path.suffix else ""
     if ext in _C_LIKE:

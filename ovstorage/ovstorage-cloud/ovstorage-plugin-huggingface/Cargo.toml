@@ -5,24 +5,41 @@
 name = "ovstorage-plugin-huggingface"
 version.workspace = true
 edition = "2024"
-description = "Read-only Hugging Face Hub ovstorage backend crate."
+description = "Hugging Face Hub ovstorage backend crate: repositories and Storage Buckets."
 license = "Apache-2.0"
 
 [dependencies]
-ovstorage-plugin = { workspace = true }
+ovstorage-http = { workspace = true }
+ovstorage-plugin = { workspace = true, features = ["content-cache-http"] }
 async-trait = "0.1.89"
+base64 = "0.22.1"
 bytes = "1.11.1"
 futures = "0.3.32"
+# hf-xet is the Hub's own Xet client; Storage Bucket writes and streamed
+# repository writes upload through it to the CAS the Hub's write token names. `rustls-no-provider` keeps the tree
+# on the `ring` provider this crate installs itself, so `cargo tree -i
+# aws-lc-sys` stays empty; `no-default-cache` zeroes the download chunk cache
+# this plugin never reads from. The library is named `xet`.
+hf-xet = { version = "1.8", default-features = false, features = [
+    "rustls-no-provider",
+    "no-default-cache",
+] }
 httpdate = "1.0.3"
 parking_lot = "0.12.5"
-reqwest = { version = "0.12.28", default-features = false, features = [
-    "rustls-tls",
-    "json",
-    "stream",
-    "blocking",
-] }
+# `default-features = false` drops `http2`; keep it so an HTTPS content cache
+# negotiates h2 over ALPN, as the storage-core and client-library transports do.
+reqwest = { workspace = true, features = ["http2", "json", "stream", "blocking"] }
+# Named only for `rustls::crypto::ring::default_provider()`, installed before
+# the first CAS client is built: hf-xet's reqwest carries no provider of its
+# own. The same shape the S3 and HTTP plugins declare.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
+# The per-connection directory hf-xet stages shards in, removed with the
+# connection.
+tempfile = "3.27.0"
 time = { version = "0.3.47", features = ["parsing"] }
 tokio = { version = "1.52.3", features = [
     "fs",
@@ -34,14 +51,22 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
 ] }
+tokio-util = { version = "0.7.18", features = ["io"] }
 tracing = "0.1.44"
-url = "2.5.8"
+url = "2.5.9"
 urlencoding = "2.1.3"
 
 [dev-dependencies]
+ovstorage-plugin-core = { workspace = true }
 ovstorage = { workspace = true }
 ovstorage-plugin-http = { workspace = true }
 ovstorage-plugin-test = { workspace = true }
+ovstorage-test-log = { workspace = true }
+ovstorage-plugin-cache = { workspace = true }
+# The shard a write registers with the Xet store is decoded in the tests, so
+# the posted xet hash and the committed SHA-256 are checked against what hf-xet
+# wrote, not against themselves.
+xet-core-structures = "1.8.0"
 tokio = { version = "1.52.3", features = [
     "fs",
     "io-util",
@@ -60,3 +85,8 @@ crate-type = ["cdylib", "rlib"]
 
 [lints]
 workspace = true
+
+# hf-xet's lib name is `xet`, so cargo-machete's package-name match misses
+# its use in src/xet/.
+[package.metadata.cargo-machete]
+ignored = ["hf-xet"]

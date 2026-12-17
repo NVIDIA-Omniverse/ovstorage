@@ -26,7 +26,9 @@
 mod decision;
 mod rules;
 
-pub use decision::{apply_authz_access_decision, filter_list_batch, is_root_visible};
+pub use decision::{
+    apply_authz_access_decision, filter_list_batch, is_root_visible, root_visibility_for,
+};
 pub use rules::{
     Decision, Effect, Policy, TomlPolicyConfig, TomlPolicyEffect, TomlPolicyRule,
     default_plugin_name,

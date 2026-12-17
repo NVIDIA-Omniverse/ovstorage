@@ -44,9 +44,9 @@ scenario-authority-driven dispatch pattern documented under "URL format
 - **Scheme**: `test:` (current); `conformance:` is reserved (target design).
 - **Manifest**: `name = "ovstorage-plugin-test-abi"` (the macro pulls it from the exporting crate's `CARGO_PKG_NAME`, and the `ovstorage_layer_plugin!` export lives in the [`ovstorage-plugin-test-abi`](../ovstorage-plugin-test-abi/) cdylib crate), `version = "0.1.0"`, `test_only = true`. There is **no** `plugin_kind` or `schemes` field on `PluginManifestV1` — see [ovstorage-plugin § C-ABI surface](../ovstorage-plugin/README.md#c-abi-surface).
 - **Descriptor**: `supports_runtime_add = true`; tests can instantiate scenario backends through `add_connection`, not only from static startup config.
-- **Package policy**: workspace member, `publish = false`, `crate-type = ["rlib"]` (no FFI export symbols). The cdylib that ships in the release archive's `plugins/` directory is built from the sibling [`ovstorage-plugin-test-abi`](../ovstorage-plugin-test-abi/) crate (artifact `libovstorage_plugin_test_abi.so` / `.dylib` / `ovstorage_plugin_test_abi.dll`) so downstream host authors can drive their host through the conformance fixture; the host-level `allow_test_plugins` gate carries the safety story (bundle exclusion is intentionally not a layer — see Threat model below).
+- **Package policy**: workspace member, `publish = false`, `crate-type = ["rlib"]` (no FFI export symbols). The cdylib that ships in the release archive's `test-plugins/` directory, beside the production `plugins/`, is built from the sibling [`ovstorage-plugin-test-abi`](../ovstorage-plugin-test-abi/) crate (artifact `libovstorage_plugin_test_abi.so` / `.dylib` / `ovstorage_plugin_test_abi.dll`) so downstream host authors can drive their host through the conformance fixture; the host-level `allow_test_plugins` gate carries the safety story (bundle exclusion is intentionally not a layer — see Threat model below).
 - **Credential keys**: none. The plugin never accepts long-lived credentials, cloud keys, OAuth refresh tokens, or bearer tokens.
-- **Host gate**: the library and broker load the plugin only when the host opts in via `allow_test_plugins = true`. Direct loading returns `PluginRejected` when the host has not opted in. Directory discovery skips the plugin at debug-log level, so a default-posture deployment can scan a `plugins/` directory containing the bundled cdylib without failing startup.
+- **Host gate**: the library and broker load the plugin only when the host opts in via `allow_test_plugins = true`. Direct loading returns `PluginRejected` when the host has not opted in. Directory discovery skips the plugin at debug-log level, so a default-posture deployment can scan a plugins directory into which the cdylib has been copied without failing startup.
 
 ### Modules and types in place
 
@@ -62,10 +62,49 @@ the Stat / Read / Write / Delete / List boundary contracts. The
 the structured log alongside the `__test_meta/method_calls.json`
 counter map. `ovstorage_plugin_test::responder` ships a loopback-only
 HTTP responder (`Responder::start`) with `Route`, `ScriptedResponse`,
-and `CapturedRequest` for redirect-scenario verification.
+and `CapturedRequest` for redirect-scenario verification. `Route::new`
+answers every hit with one response; `Route::held` answers only once the
+test releases its `ResponseGate` or drops its last handle to it (the
+request is captured first, so a test can cancel or race the operation that
+sent it; a hold the test never ends is not answered late: after a generous
+backstop the responder closes the connection without a response and says so
+on stderr); `Route::sequence` answers its
+hits in order and repeats the last once the list is exhausted, so one
+method + path prefix can script `412` then `200`; `Route::answering_before_body`
+writes the answer after reading the request head, then immediately drains
+the body (the capture carries an empty body). Writing the answer first does
+not ensure the client observes it before the upload leaves in full.
+`Route::answering_before_body_with_drain_gate` holds that drain after writing
+the answer, until the test releases its `ResponseGate` or drops its last
+handle. Use a body larger than the sockets' buffering when the test needs
+upload bytes to remain unsent, and release the gate after observing the
+client's result.
+`ovstorage_plugin_test::polling_listener` ships `PollingListener`, the
+loopback listener every hand-written std fixture accepts through: its
+accept loop stops on the fixture's signal and every stream it returns is
+blocking on every platform (an accepted socket inherits the listener's
+non-blocking mode on macOS and Windows, not on Linux); the workspace
+`clippy.toml` disallows `set_nonblocking` on std listeners elsewhere.
 `ovstorage_plugin_test::runner` ships `ScenarioRunner`,
 `ConformanceReport`, `ScenarioReport`, and `ScenarioOutcome` with
-JSON / human report rendering.
+JSON / human report rendering. `ovstorage_plugin_test::forward_proxy`
+ships `ScriptedForwardProxy`, a loopback forward proxy that cannot
+`CONNECT`, modelled on the usd-content-cache nginx configuration:
+`ProxyMode::Relay` forwards to one upstream, `ProxyMode::CachingRelay`
+adds the nginx-like store (`X-Cache-Status` of `MISS` / `HIT` / `BYPASS`
+/ `EXPIRED`, per-entry TTLs). Like usd-content-cache's default
+(`requiresVersioning: true`), it looks up and stores only a `GET`
+carrying an `If-Match` value, keyed with that value, so a pinned read
+is the one that can be cached; a `GET` without `If-Match`, any `HEAD`,
+any write method, and any request with a `Cache-Control` value bypass
+the store and are never stored. `ProxyMode::Canned` answers every
+request itself; `ProxyTls` selects a plaintext or self-signed TLS
+listener. `spawn_refusing()` returns a `RefusingProxy` that accepts and
+drops every connection while counting the accepts, which is the
+deterministic way to assert a retry budget; `spawn_down()` reserves a
+port that refuses every connect, held by a connected socket so no parallel
+test can take it and nothing listens on it on any platform. Observers: `requests()`,
+`hits()`, `cache_statuses()`, `cached_entries()`, `host_mismatches()`.
 
 ### Surface boundary under test
 
@@ -88,7 +127,7 @@ The plugin is configured per backend instance. Capabilities are a property of th
 The implemented config keys (parsed in `src/config.rs`) are
 knob-shaped per-aspect toggles:
 
-`test_root`, `test_caps`, `test_caps_versioning`, `test_caps_server_copy`, `test_caps_server_rename`, `test_caps_copy`, `test_caps_rename`, `test_caps_watch`, `test_redirect_url`, `test_multipart_parts`, `test_continue_write_loops`, `test_redirect_ttl_seconds`, `test_write_returns_unsupported`, `test_write_stream_returns_unsupported`, `test_write_redirect_returns_unsupported`, `test_auth_flow`, `test_auth_drives_host_callbacks`, `test_watch_event_count`, `test_watch_lapsed_at`, `test_watch_keep_alive`, `test_watch_event_kind`, `test_inject_error_on`, `test_inject_error_code`, `test_inject_error_count`, `test_check_access_decision`, `test_read_delay_ms`, `test_panic_on_read_key`.
+`test_root`, `test_caps`, `test_caps_versioning`, `test_caps_server_copy`, `test_caps_server_rename`, `test_caps_copy`, `test_caps_rename`, `test_caps_watch`, `test_redirect_url`, `test_multipart_parts`, `test_continue_write_loops`, `test_redirect_ttl_seconds`, `test_write_returns_unsupported`, `test_write_stream_returns_unsupported`, `test_write_redirect_returns_unsupported`, `test_auth_flow`, `test_auth_drives_host_callbacks`, `test_watch_event_count`, `test_watch_lapsed_at`, `test_watch_keep_alive`, `test_watch_event_kind`, `test_inject_error_on`, `test_inject_error_code`, `test_inject_error_count`, `test_check_access_decision`, `test_read_delay_ms`, `test_panic_on_read_key`, `test_identity_fault`.
 
 `test_caps` selects from the `CapsPreset` enum's 4 variants
 (`Minimal`, `Full`, `ReadOnly`, `RedirectHeavy`) and the four
@@ -97,6 +136,10 @@ preset. `test_redirect_url` is the loopback redirect endpoint a
 scenario expects (the responder helper
 `start_responder_with_redirect` returns a matching
 `("test_redirect_url", ...)` config pair).
+
+`test_identity_fault` selects one negative control for the shared identity
+scenarios: `empty-match`, `bare-refusal`, `unchecked-redirect`, `split-spelling`,
+`unspecified`, or `reused-strong`. Leave it unset for the conforming fixture.
 
 #### Target keys (design — not implemented)
 
@@ -115,7 +158,7 @@ Free-form scenario scripts are not accepted in config. If a test needs a new beh
 
 ### Capability profiles (design)
 
-> Implemented: 4 `CapsPreset` variants (`Minimal`, `Full`, `ReadOnly`, `RedirectHeavy`) in `src/config.rs:107-113`, plus 6 boolean overrides (`test_caps_versioning`, `test_caps_server_copy`, `test_caps_server_rename`, `test_caps_copy`, `test_caps_rename`, `test_caps_watch`) — the availability knobs are independent of the server-side ones so a scenario can express available-but-not-server-side. The `Profile` enum in `src/scenarios.rs` adds 9 named scenario profiles (`Minimal`, `ConditionalWrites`, `MetadataNative`, `VersionsNewest`, `DirectoriesReal`, `AtomicRename`, `WatchDirectoryResumable`, `Redirects`, `LocalDelegate`) with `Profile::capabilities()` mapping each to a `Capabilities` value; ~10 of the ~20 design profiles below are unimplemented (e.g., `metadata_rewrite_only`, `metadata_unsupported`, `versions_oldest`/`versions_unordered`, `permissions_on_stat`, `access_check`, `watch_directory_non_resumable`, `directories_flat`, `server_side_copy`, `server_side_rename`). Per-instance capability immutability is partly enforced (`TestBackend::capabilities` snapshots at instantiate, `src/lib.rs:152`); profile-level scenario gating in the runner is implemented but not driven from the `TestConfig` knob layer.
+> Implemented: 4 `CapsPreset` variants (`Minimal`, `Full`, `ReadOnly`, `RedirectHeavy`) in `src/config.rs:107-113`, plus 6 boolean overrides (`test_caps_versioning`, `test_caps_server_copy`, `test_caps_server_rename`, `test_caps_copy`, `test_caps_rename`, `test_caps_watch`) — the availability knobs are independent of the server-side ones so a scenario can express available-but-not-server-side. The `Profile` enum in `src/scenarios.rs` adds 9 named scenario profiles (`Minimal`, `ConditionalWrites`, `MetadataNative`, `VersionsNewest`, `DirectoriesReal`, `AtomicRename`, `WatchDirectory`, `Redirects`, `LocalDelegate`) with `Profile::capabilities()` mapping each to a `Capabilities` value; ~10 of the ~20 design profiles below are unimplemented (e.g., `metadata_rewrite_only`, `metadata_unsupported`, `versions_oldest`/`versions_unordered`, `permissions_on_stat`, `access_check`, `directories_flat`, `server_side_copy`, `server_side_rename`). Per-instance capability immutability is partly enforced (`TestBackend::capabilities` snapshots at instantiate, `src/lib.rs:152`); profile-level scenario gating in the runner is implemented but not driven from the `TestConfig` knob layer.
 
 Each profile maps to a fixed `Capabilities` value. Tests choose profiles to verify that the host honors capability gating before plugin dispatch.
 
@@ -127,10 +170,9 @@ Each profile maps to a fixed `Capabilities` value. Tests choose profiles to veri
 | `metadata_rewrite_only` | Advertises `supports_metadata_rewrite_emulation = true` and native patch false; verifies `allow_rewrite_emulation`. |
 | `metadata_unsupported` | Advertises neither metadata-patch bit; `update_metadata` must not be called by a host path that first checked capabilities. |
 | `versions_newest`, `versions_oldest`, `versions_unordered` | Exercise `list_versions` ordering and caller-side sorting rules. |
-| `permissions_on_stat` | Advertises `populates_effective_permissions_on_stat = true`; `stat` and full-metadata list scenarios populate `ObjectInfo.effective_permissions`. |
+| `permissions_on_stat` | Advertises `populates_effective_permissions_on_stat = true`. Stat and list scenarios request `InfoFields::PERMISSIONS` and check `ObjectInfo.effective_permissions`. On MCP and REST, `full_metadata=true` requests permissions together with size, modification time, etag and last writer. |
 | `access_check` | Advertises `supports_access_check = true` and returns scripted `AccessDecision` values. |
-| `watch_directory_resumable` | Advertises resumable watch_directory streams and a bounded `watch_directory_max_lag`. |
-| `watch_directory_non_resumable` | Supports watch_directory but emits `Lapsed` when opened with `since`. |
+| `watch_directory` | Advertises `supports_watch_directory` with a bounded `watch_directory_max_lag`; the stream owns its own continuity and reports `Lapsed` when it is lost. |
 | `directories_real` | Reports `has_real_directories = true` and uses real-directory semantics inside the in-memory store. |
 | `directories_flat` | Reports flat-backend marker semantics for directory tests. |
 | `server_side_copy` | Advertises `supports_server_side_copy = true`; copy scenarios expect a single `Layer::copy` call instead of host read/write fallback. |
@@ -219,7 +261,7 @@ Preconditions follow the project contract: the etag is the opaque token the plug
 
 ### Redirect responder (design)
 
-> A loopback HTTP responder is implemented in `src/responder.rs` (`Responder::start` binds `127.0.0.1` on an ephemeral port; `Route` + `ScriptedResponse` declare matches; `CapturedRequest` records what the host actually sent). The crate-level `start_responder_with_redirect(routes)` helper returns the `Responder` plus a `("test_redirect_url", ConfigValue::String(<loopback>))` pair callers add to `ConnectionRequest.config`, so a single `add_connection` move points the plugin's redirect emission at the responder's loopback URL and the host's redirect follower fetches scripted responses end-to-end. The `read_redirect_points_at_loopback_responder` self-test in `lib.rs` pins this contract. The responder's body verification, status mapping, and loopback-only enforcement are wired; `BodySource` (`Empty` / `UserBytes` / `Inline`), `ResponseParsing`, and `ResultCapture` descriptors are not modeled in the responder's `Route` struct (a route can match on method + path-prefix and emit a scripted response, but cannot declare "the host MUST send these exact bytes" inline). The plugin honors `test_redirect_ttl_seconds = 0` to mint already-expired redirects.
+> A loopback HTTP responder is implemented in `src/responder.rs` (`Responder::start` binds `127.0.0.1` on an ephemeral port; `Route` + `ScriptedResponse` declare matches; `CapturedRequest` records what the host actually sent). `Route::new(method, prefix, response)` serves one `ScriptedResponse` on every hit; `Route::sequence(method, prefix, responses)` serves its list in order, one per hit, and keeps repeating the last entry, so a scenario can script a `412` followed by a `200` (or one header set followed by a changed one) on the same method and path prefix without replacing the route table mid-test. Routes still match in insertion order with first match winning, and each sequenced route keeps its own cursor. Status lines carry the standard reason phrase for the common 2xx/3xx/4xx/5xx codes and a generic one for anything else, so any status a scenario needs is writable. The crate-level `start_responder_with_redirect(routes)` helper returns the `Responder` plus a `("test_redirect_url", ConfigValue::String(<loopback>))` pair callers add to `ConnectionRequest.config`, so a single `add_connection` move points the plugin's redirect emission at the responder's loopback URL and the host's redirect follower fetches scripted responses end-to-end. The `read_redirect_points_at_loopback_responder` self-test in `lib.rs` pins this contract. The responder's body verification, status mapping, and loopback-only enforcement are wired; `BodySource` (`Empty` / `UserBytes` / `Inline`), `ResponseParsing`, and `ResultCapture` descriptors are not modeled in the responder's `Route` struct (a route can match on method + path-prefix and emit a scripted response, but cannot declare "the host MUST send these exact bytes" inline). The plugin honors `test_redirect_ttl_seconds = 0` to mint already-expired redirects.
 
 Redirect scenarios use a loopback HTTP responder owned by the harness. The plugin emits `ReadResult::Redirect` or `WriteStep::Redirects` pointing at that responder. Each redirect carries:
 
@@ -232,7 +274,7 @@ The responder validates that the host sent the expected method, headers, and bod
 
 ### Call recorder (design)
 
-> Implemented: `MethodCounters` (`src/store.rs:121`) — 19 `u64` fields, one per method, exposed as JSON via `__test_meta/method_calls.json`. A structured `ObservedCall` enum (`src/recorder.rs`) records each SPI call with the resolved-address target (and `byte_len` for `Write`, `recursive` for `List`, `src`/`dest` pairs for `Copy`/`Rename`); the log is exposed as JSON via `__test_meta/calls.json` and as a typed `Recorder` snapshot via `TestFactory::recorder_for(root)`. Variants do **not** carry the SPI options struct (`opts`) or a `body_shape` summary — additional context the design below specifies (`opts: ReadOptions`, `body_shape: BodyShape`, `since: Option<WatchDirectoryCursor>`, `ops: AccessOps`) is not modeled. URL/header redaction is not implemented; the recorder stores raw `Url`s as-is.
+> Implemented: `MethodCounters` (`src/store.rs:121`) — 19 `u64` fields, one per method, exposed as JSON via `__test_meta/method_calls.json`. A structured `ObservedCall` enum (`src/recorder.rs`) records each SPI call with the resolved-address target (and `byte_len` for `Write`, `recursive` for `List`, `src`/`dest` pairs for `Copy`/`Rename`); the log is exposed as JSON via `__test_meta/calls.json` and as a typed `Recorder` snapshot via `TestFactory::recorder_for(root)`. Variants do **not** carry the SPI options struct (`opts`) or a `body_shape` summary — additional context the design below specifies (`opts: ReadOptions`, `body_shape: BodyShape`, `ops: AccessOps`) is not modeled. URL/header redaction is not implemented; the recorder stores raw `Url`s as-is.
 
 Every SPI method records a compact event into a harness-owned recorder:
 
@@ -245,7 +287,7 @@ enum ObservedCall {
     UpdateMetadata { target: ResolvedTarget },
     List { prefix: ResolvedTarget, opts: ListOptions },
     CheckAccess { target: ResolvedTarget, ops: AccessOps },
-    WatchDirectory { prefix: ResolvedTarget, since: Option<WatchDirectoryCursor> },
+    WatchDirectory { prefix: ResolvedTarget, opts: WatchDirectoryOptions },
 }
 ```
 
@@ -334,7 +376,7 @@ plugin-conformance scenario `read-streamed-midstream-error`
 | `read-redirect-expired` | Emits `expires_at` in the past; host must reject before sending the HTTP request. |
 | `read-redirect-status-mismatch` | Responder returns a status outside the parsing descriptor; host maps it to the expected typed error. |
 | `read-redirect-checksum-mismatch` | Responder returns bytes that do not match `content_checksum_header`; host returns `ContentChecksumMismatch`. |
-| `read-post-response-if-match-mismatch` | `if_match` etag matches at request issue but the response carries a different etag (concurrent overwrite); host returns `ObjectModified`. |
+| `read-post-response-if-match-mismatch` | `if_match` etag matches at request issue but the response carries a different etag (concurrent overwrite); host returns `PreconditionFailed`. |
 | `read-cancelled-stream` | Caller drops the stream early; plugin observes cancellation, releases resources, and host does not log it as a backend failure. |
 | `read-redirect-sensitive-url-redaction` | Signed-looking query strings and headers are redacted in recorder output and traces. |
 
@@ -356,6 +398,8 @@ plugin-conformance scenario `read-streamed-midstream-error`
 | `write-non-idempotent-complete-dropped` | Final Complete response is dropped; host returns `Transient` without retrying the non-idempotent redirect. |
 | `write-if-match-success` | `conditional_writes` profile accepts a matching `IfDestExists::MatchEtag(etag)` and commits exactly one new version. |
 | `write-if-match-mismatch` | `conditional_writes` profile rejects a mismatched `IfDestExists::MatchEtag(etag)` before committing bytes. |
+| `read-if-match-stale` | Registered minimal-profile scenario writes an object, then reads with a stale `if_match`; the read returns `PreconditionFailed` before yielding bytes. |
+| `write-if-match-stale` | Registered minimal-profile scenario gated on `supports_if_match_write`: writes an object, then writes again with a stale `IfDestExists::MatchEtag(etag)`; the second write returns `PreconditionFailed` before committing bytes. Each driver also asserts `ErrorContext::Identity { new_etag }` and that the first write's object is unchanged. |
 | `write-no-overwrite-existing` | `conditional_writes` profile rejects `IfDestExists::Fail` when the key already exists. |
 | `write-continue-response-cardinality-mismatch` | Host or broker provides a response vector whose count differs from the redirect batch; write fails typed and the plugin does not commit. |
 | `write-continue-state-corrupt` | Opaque continuation state altered by a test host fails typed; plugin never treats malformed state as a valid upload. |
@@ -365,6 +409,7 @@ plugin-conformance scenario `read-streamed-midstream-error`
 | Scenario | Contract |
 |---|---|
 | `delete-existing-object` | Deletes an existing object and invalidates relevant host cache entries. |
+| `delete-missing-is-ok` | Registered minimal-profile scenario: `delete` of a target that does not exist returns `Ok(())`, never `NotFound`. A second delete carrying `if_match` against the same missing target also returns `Ok(())`; drivers run that leg only where the root advertises `supports_if_match_delete`. |
 | `delete-not-found` | Missing key returns the documented not-found behavior; host does not treat it as successful unless the public API explicitly says idempotent delete. |
 | `copy-same-backend-spi` | `server_side_copy` profile causes host to dispatch same-backend copy to `Layer::copy`; plugin returns a `WriteResult` without the host round-tripping bytes. |
 | `copy-fallback-read-write` | When plugin returns `Unsupported`, host fallback reads source then writes destination, preserving identity and cache semantics. |
@@ -390,7 +435,7 @@ plugin-conformance scenario `read-streamed-midstream-error`
 | `delete-directory-flat-marker-only` | Flat profile removes only the marker; contained objects remain and may still make the prefix appear in listings. |
 | `list-versions-preserve-query` | Existing query parameters survive when version selectors are appended. |
 | `list-versions-pinned-filter` | A version-pinned base URL returns at most the pinned version. |
-| `list-paging-boundary` | Repeated `(max_results, page_token)` calls produce the same sequence as unpaged streaming, without duplicates or gaps. |
+| `list-stream-parity-and-cancel` | Two `list_stream` walks of one prefix yield the same sequence without duplicates or gaps, and cancelling the open-time token ends a walk between entries with `Cancelled`. |
 
 ### Metadata, permissions, and capabilities
 
@@ -410,9 +455,7 @@ plugin-conformance scenario `read-streamed-midstream-error`
 | Scenario | Contract |
 |---|---|
 | `watch-directory-basic-events` | Emits `Created`, `Modified`, `Deleted`, and `MetadataChanged` under one prefix. |
-| `watch-directory-lapsed-then-resume` | Emits `Lapsed`, then resumes with a fresh cursor; host forwards both. |
-| `watch-directory-resume-from-cursor` | Resumable profile replays events from `since` rather than starting from "now". |
-| `watch-directory-nonresumable-since` | Non-resumable profile emits `Lapsed` first when opened with `since`. |
+| `watch-directory-lapsed-then-live` | Emits `Lapsed`, then continues with live events on the same stream; host forwards both. |
 | `watch-directory-one-level-filter` | `recursive = false` suppresses nested-key events; `recursive = true` includes them. |
 | `watch-directory-option-superset` | Recursive watches retain all non-recursive events, and metadata-inclusive watches retain all object events while adding metadata changes. |
 | `address-roots-absolute` | `address_roots` returns absolute `ObjectAddress` values; host does not prepend route prefixes. |
@@ -457,13 +500,13 @@ External dependencies stay test-oriented: `bytes`, `futures-core`, `tokio`, `tem
 
 ## Threat model (design)
 
-> Of the defense-in-depth claims below, the implemented layers are: the manifest carries `test_only: true` through `ovstorage_layer_plugin!(backend, TestLayerFactory::default, test_only)`, the host gates loading behind `allow_test_plugins`, directory discovery skips the cdylib when the host has not opted in, and `Cargo.toml` carries `publish = false`. The responder enforces loopback-only binds at `Responder::start`. Bundle exclusion is not a defense layer — the cdylib ships in the release archive so downstream host authors can opt in to it. **Unimplemented:** `scratch_dir` namespace (no per-instance scratch directory plumbing); responder-side body verification against `BodySource` / `ResponseParsing` / `ResultCapture` descriptors.
+> Of the defense-in-depth claims below, the implemented layers are: the manifest carries `test_only: true` through `ovstorage_layer_plugin!(backend, TestLayerFactory::default, test_only)`, the host gates loading behind `allow_test_plugins`, directory discovery skips the cdylib when the host has not opted in, and `Cargo.toml` carries `publish = false`. The responder enforces loopback-only binds at `Responder::start`. Bundle exclusion is not a defense layer — the cdylib ships in the release archive's `test-plugins/` directory, beside the production `plugins/`, so downstream host authors can opt in to it. **Unimplemented:** `scratch_dir` namespace (no per-instance scratch directory plumbing); responder-side body verification against `BodySource` / `ResponseParsing` / `ResultCapture` descriptors.
 
 This plugin is hostile to production by design. It can forge identities, emit arbitrary redirects, synthesize auth events, and return bytes unrelated to any real backend. The defense relies on the host gate:
 
 - The manifest carries `test_only = true`.
 - Direct loading returns `PluginRejected` when the host has not enabled test plugins.
-- Directory discovery skips the cdylib at debug-log level when the host has not opted in, so a default-posture broker / REST gateway can sweep a `plugins/` directory containing the bundled cdylib without failing startup or surfacing a backend that responds to `test://` URLs.
+- Directory discovery skips the cdylib at debug-log level when the host has not opted in, so a default-posture broker / REST gateway can sweep a plugins directory into which the cdylib has been copied without failing startup or surfacing a backend that responds to `test://` URLs.
 - The broker reads `OVSTORAGE_ALLOW_TEST_PLUGINS=1` to flip `allow_test_plugins`; production deployments leave the env unset, in which case the bundled cdylib is silently ignored.
 
 The plugin never accepts credentials. Auth scenarios use fake `SecretBundle` values that are shaped like credentials but contain deterministic non-secret bytes. Redirect scenarios may include signed-looking query strings to verify redaction, but those strings are generated by the harness and are not valid credentials.
@@ -482,7 +525,7 @@ This crate is mostly an input to other conformance suites, but it has its own se
 - Direct loading of the test cdylib returns `PluginRejected` when `allow_test_plugins` is off.
 - Directory discovery skips the test cdylib at debug-log level when `allow_test_plugins` is off; the scan succeeds and other plugins in the directory load normally.
 - A host that opts in via `allow_test_plugins(true)` accepts the cdylib and records the loaded manifest.
-- The cdylib ships in the release archive's `plugins/` directory; there is no bundle-exclusion check.
+- The cdylib ships in the release archive's `test-plugins/` directory, never in `plugins/`; [`tools/ovtasks/tests/test_dist.py`](../../tools/ovtasks/tests/test_dist.py) pins that split.
 
 **Scenario registry**
 - Every scenario in this document has a registry entry, a stable string name, and at least one harness test.

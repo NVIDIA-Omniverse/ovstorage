@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use futures::StreamExt;
 use url::Url;
 
 use crate::{Error, ErrorCode};
@@ -15,7 +16,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Substitute `${NAME}` references in `raw` with values from the process
 /// environment. Strict POSIX identifier grammar (`[A-Za-z_][A-Za-z0-9_]*`);
 /// anything that isn't a clean `${IDENT}` passes through literally.
-/// Returns `NotConfigured` if a referenced env var is unset.
+/// Returns `NotConfigured` if a referenced env var is unset. Successful
+/// substitutions emit an INFO event naming only the variable, never its value
+/// or the surrounding credential text. Substitution is single-pass.
 ///
 /// # Errors
 ///
@@ -38,6 +41,7 @@ pub fn resolve_env_refs(raw: &str) -> Result<String> {
                     format!("env var '{name}' is not set"),
                 )
             })?;
+            tracing::info!(env_var = name, "expanded credential environment reference");
             out.push_str(&value);
             cursor = end;
             i = end;
@@ -283,6 +287,101 @@ impl std::ops::BitAndAssign for EffectivePermissions {
     }
 }
 
+/// Metadata fields a caller needs from an [`ObjectInfo`]. The empty set asks
+/// for what a plain stat returns. A backend may return additional fields.
+/// A successful stat resolves every requested field. An absent requested
+/// field means the object has no value for it. [`Self::all`] requests the
+/// union of the named fields with the same requirements as any other mask.
+/// On a one-level listing, only [`Capabilities::list_entry_fields`] guarantees
+/// coverage. An absent field outside that set may require a stat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InfoFields(u32);
+
+impl InfoFields {
+    /// cbindgen:ignore
+    pub const SIZE: Self = Self(1 << 0);
+    /// cbindgen:ignore
+    pub const MTIME: Self = Self(1 << 1);
+    /// Both [`ObjectInfo::etag`] and [`ObjectInfo::etag_strength`].
+    /// cbindgen:ignore
+    pub const ETAG: Self = Self(1 << 2);
+    /// cbindgen:ignore
+    pub const VERSION: Self = Self(1 << 3);
+    /// The `content-type` entry of [`ObjectInfo::system_metadata`].
+    /// cbindgen:ignore
+    pub const CONTENT_TYPE: Self = Self(1 << 4);
+    /// The caller's [`ObjectInfo::effective_permissions`].
+    /// cbindgen:ignore
+    pub const PERMISSIONS: Self = Self(1 << 5);
+    /// cbindgen:ignore
+    pub const USER_METADATA: Self = Self(1 << 6);
+    /// The entire [`ObjectInfo::system_metadata`] map, including content type.
+    /// cbindgen:ignore
+    pub const SYSTEM_METADATA: Self = Self((1 << 7) | Self::CONTENT_TYPE.0);
+    /// cbindgen:ignore
+    pub const CHECKSUMS: Self = Self(1 << 8);
+    /// cbindgen:ignore
+    pub const MODIFIED_BY: Self = Self(1 << 9);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn all() -> Self {
+        Self((1 << 10) - 1)
+    }
+
+    /// Translate the legacy CLI, MCP, REST and broker `full_metadata` flag.
+    /// Its fixed field set keeps new metadata bits opt-in for older callers.
+    pub fn from_legacy_full_metadata(enabled: bool) -> Self {
+        if enabled {
+            Self::SIZE | Self::MTIME | Self::ETAG | Self::PERMISSIONS | Self::MODIFIED_BY
+        } else {
+            Self::empty()
+        }
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::all().0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for InfoFields {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for InfoFields {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for InfoFields {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BackendId(pub String);
 
@@ -364,6 +463,8 @@ pub struct AliasId(pub String);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddressRoot {
     pub address: Url,
+    /// Whether this root matches canonical paths with ASCII case folding.
+    pub case_insensitive: bool,
     pub display_name: Option<String>,
     pub backend_kind: String,
     pub connection_id: Option<ConnectionId>,
@@ -371,6 +472,11 @@ pub struct AddressRoot {
     pub source: RouteSource,
     pub visibility: AddressVisibility,
     pub user_metadata: UserMetadata,
+    /// Services associated with this root, as on [`RootInfo::services`].
+    pub services: Vec<crate::ServiceEntry>,
+    /// When the provider last obtained `services`, in nanoseconds since the
+    /// Unix epoch; 0 when it never did.
+    pub services_refreshed_at_unix_nanos: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,10 +527,18 @@ pub struct StorageBackendKindDescriptor {
     pub display_name: String,
     pub description: Option<String>,
     pub config_schema: Vec<ConfigField>,
+    /// Credential fields available to a methodless descriptor's per-field
+    /// walk. Default interactive mode includes only fields with
+    /// `advanced = false`; `--advanced` includes all fields. When methods
+    /// are declared, the host gathers only fields named by the selected
+    /// method.
     pub credential_schema: Vec<CredentialField>,
-    /// Named credential entry-points (e.g. "default_chain", "static_key", "sso").
-    /// Each method references a subset of `credential_schema` by key. Empty
-    /// means the host walks every credential field individually.
+    /// Named credential entry-points (e.g. "default_chain", "static_key",
+    /// "sso"). Each method references a subset of `credential_schema` by
+    /// key and remains the host's interaction model. Advanced mode expands
+    /// method visibility. Only an empty method list selects the per-field
+    /// schema walk; if no declared method is visible and applicable, the
+    /// host sends an empty bundle.
     pub credential_methods: Vec<CredentialMethod>,
     pub icon: Option<Vec<u8>>,
     pub supports_runtime_add: bool,
@@ -507,10 +621,11 @@ pub enum EnumSource {
 pub struct CredentialField {
     pub key: String,
     pub display_name: String,
-    /// Default value applied across every `CredentialMethod` that
-    /// references this field. Literal text, or a `${NAME}` reference
-    /// that `resolve_env_refs` substitutes from the process environment
-    /// at TOML-load time.
+    /// Suggested default shared by every `CredentialMethod` referencing this
+    /// field. The Rust host does not inject descriptor defaults into connections.
+    /// Credential strings containing `${NAME}` are expanded by
+    /// [`resolve_env_refs`] when TOML/session credentials become a request,
+    /// not when the descriptor or TOML is deserialized.
     pub default: Option<String>,
     pub help: Option<String>,
     pub advanced: bool,
@@ -647,6 +762,22 @@ pub struct Connection {
     /// treating `NotFound` as "not mine, try the next", and withdraw that scan
     /// entirely where the id is not unique in the graph.
     pub owning_target: Option<String>,
+    /// The stored value of [`AttributePatch::access_mode`], never a proxy
+    /// default. `None` means the owning Layer reports no stored value; it does
+    /// not say whether the Layer accepts this patch field.
+    pub access_mode: Option<String>,
+    /// The stored value of [`AttributePatch::visible`], never a proxy
+    /// default. `None` means the owning Layer reports no stored value; it does
+    /// not say whether the Layer accepts this patch field.
+    pub visible: Option<bool>,
+    /// The credential realm this connection signs in to, in the normalized
+    /// grammar [`crate::normalize_realm`] produces (`discovery:<root>/`,
+    /// `nucleus:<server>/`, `oidc:<issuer>/`). `None` means the owning Layer
+    /// names no realm: the connection's credential is not an access token
+    /// another component can reuse (static keys, IAM, anonymous access).
+    /// Fixed for the connection's id: a connection that signs in to another
+    /// realm is another connection, with a fresh id.
+    pub realm: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -910,15 +1041,21 @@ pub struct Capabilities {
     pub supports_write_redirect: bool,
     /// Gates `delete`.
     pub supports_delete: bool,
+    /// The `delete` slot honors [`DeleteOptions::if_match`] before removing
+    /// the object.
+    pub supports_if_match_delete: bool,
+    /// Gates `list_stream`, the directory-listing slot. A backend that
+    /// enumerates in pages follows its own continuation tokens inside the
+    /// stream; no token crosses this surface, and stopping a stream makes
+    /// no promise that the listing can be resumed.
     pub supports_list: bool,
-    /// Gates the unpaged, pull-based `list_stream` surface. This is a hint that
-    /// the layer streams natively instead of using the buffered `list` adapter.
-    ///
-    /// A stream does not return a mid-stream resumption cursor. Resumable
-    /// streaming remains a future, separately advertised capability, analogous
-    /// to [`Capabilities::watch_directory_resumable`].
-    pub supports_list_stream: bool,
     pub wants_list_backed_stat: bool,
+    /// Fields every [`ObjectKind::File`] entry in a non-recursive listing
+    /// carries. An empty set makes no guarantee beyond a plain answer.
+    pub list_entry_fields: InfoFields,
+    /// Fields a direct stat carries when the caller requests no fields.
+    /// An empty set makes no guarantee beyond a plain answer.
+    pub stat_fields: InfoFields,
     pub supports_recursive_list: bool,
     pub populates_subdirectory_metadata: bool,
     /// Gates `create_directory`.
@@ -931,7 +1068,6 @@ pub struct Capabilities {
     pub supports_access_check: bool,
     pub supports_watch_directory: bool,
     pub watch_directory_kinds: ChangeKindSet,
-    pub watch_directory_resumable: bool,
     pub watch_directory_max_lag: Option<Duration>,
     /// Smallest size at which `write_redirect` is worth calling. When
     /// the write's `size_hint` is `Some(n)` and `n < threshold`, the
@@ -961,9 +1097,11 @@ impl Capabilities {
             supports_write_stream: false,
             supports_write_redirect: false,
             supports_delete: false,
+            supports_if_match_delete: false,
             supports_list: false,
-            supports_list_stream: false,
             wants_list_backed_stat: false,
+            list_entry_fields: InfoFields::empty(),
+            stat_fields: InfoFields::empty(),
             supports_recursive_list: false,
             populates_subdirectory_metadata: false,
             supports_create_directory: false,
@@ -974,7 +1112,6 @@ impl Capabilities {
             supports_access_check: false,
             supports_watch_directory: false,
             watch_directory_kinds: ChangeKindSet::empty(),
-            watch_directory_resumable: false,
             watch_directory_max_lag: None,
             redirect_size_threshold: None,
         }
@@ -1007,6 +1144,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn info_fields_have_stable_bits() {
+        let mut known = InfoFields::empty();
+        for (field, bits) in [
+            (InfoFields::SIZE, 1 << 0),
+            (InfoFields::MTIME, 1 << 1),
+            (InfoFields::ETAG, 1 << 2),
+            (InfoFields::VERSION, 1 << 3),
+            (InfoFields::CONTENT_TYPE, 1 << 4),
+            (InfoFields::PERMISSIONS, 1 << 5),
+            (InfoFields::USER_METADATA, 1 << 6),
+            (InfoFields::SYSTEM_METADATA, (1 << 7) | (1 << 4)),
+            (InfoFields::CHECKSUMS, 1 << 8),
+            (InfoFields::MODIFIED_BY, 1 << 9),
+        ] {
+            assert_eq!(field.bits(), bits);
+            assert_eq!(InfoFields::from_bits_truncate(bits), field);
+            known |= field;
+        }
+        assert_eq!(InfoFields::all(), known);
+        assert_eq!(InfoFields::from_bits_truncate(u32::MAX), known);
+        assert!(InfoFields::from_bits_truncate(!known.bits()).is_empty());
+    }
+
+    #[test]
+    fn legacy_full_metadata_requests_a_fixed_set() {
+        assert_eq!(
+            InfoFields::from_legacy_full_metadata(false),
+            InfoFields::empty()
+        );
+        assert_eq!(
+            InfoFields::from_legacy_full_metadata(true),
+            InfoFields::SIZE
+                | InfoFields::MTIME
+                | InfoFields::ETAG
+                | InfoFields::PERMISSIONS
+                | InfoFields::MODIFIED_BY
+        );
+    }
+
+    #[test]
+    fn system_metadata_covers_a_content_type_request() {
+        let fields = InfoFields::SIZE | InfoFields::SYSTEM_METADATA;
+        assert!(InfoFields::SYSTEM_METADATA.contains(InfoFields::CONTENT_TYPE));
+        assert!(!InfoFields::CONTENT_TYPE.contains(InfoFields::SYSTEM_METADATA));
+        assert_eq!(fields & InfoFields::CONTENT_TYPE, InfoFields::CONTENT_TYPE);
+        assert!(fields.intersects(InfoFields::CONTENT_TYPE));
+        assert!(!fields.intersects(InfoFields::USER_METADATA));
+    }
+
+    #[test]
+    fn default_stat_and_list_options_request_no_fields() {
+        assert!(StatOptions::default().fields.is_empty());
+        assert!(ListOptions::default().fields.is_empty());
+    }
+
+    #[test]
     fn capability_bits_are_curated() {
         // The bit set is curated; a change here requires a matching row in
         // OWNERSHIP.md and design review per GOVERNANCE.md.
@@ -1026,9 +1219,11 @@ mod tests {
             supports_write_stream,
             supports_write_redirect,
             supports_delete,
+            supports_if_match_delete,
             supports_list,
-            supports_list_stream,
             wants_list_backed_stat,
+            list_entry_fields,
+            stat_fields,
             supports_recursive_list,
             populates_subdirectory_metadata,
             supports_create_directory,
@@ -1039,7 +1234,6 @@ mod tests {
             supports_access_check,
             supports_watch_directory,
             watch_directory_kinds: _,
-            watch_directory_resumable,
             watch_directory_max_lag: _,
             redirect_size_threshold: _,
         } = Capabilities::empty();
@@ -1059,9 +1253,11 @@ mod tests {
         assert!(!supports_write_stream);
         assert!(!supports_write_redirect);
         assert!(!supports_delete);
+        assert!(!supports_if_match_delete);
         assert!(!supports_list);
-        assert!(!supports_list_stream);
         assert!(!wants_list_backed_stat);
+        assert!(list_entry_fields.is_empty());
+        assert!(stat_fields.is_empty());
         assert!(!supports_recursive_list);
         assert!(!populates_subdirectory_metadata);
         assert!(!supports_create_directory);
@@ -1070,7 +1266,6 @@ mod tests {
         assert!(!populates_effective_permissions_on_stat);
         assert!(!supports_access_check);
         assert!(!supports_watch_directory);
-        assert!(!watch_directory_resumable);
     }
 
     /// Every `RedirectScope` literal in the workspace names `credential`.
@@ -1290,6 +1485,10 @@ mod tests {
             ("If-Match", "azure read redirect with a precondition"),
             // GCS resumable upload session.
             ("content-type", "gcs resumable session redirect"),
+            (
+                "x-goog-if-generation-match",
+                "gcs signed/anonymous read redirect with a precondition",
+            ),
             // `x-goog-content-length-range` is on the inert allowlist but not
             // in this list: no in-tree backend puts it on a redirect. GCS sends
             // the size as `X-Upload-Content-Length` on the session-*creation*
@@ -1345,6 +1544,37 @@ mod tests {
         assert_eq!(resolve_env_refs("AKIAEXAMPLE").unwrap(), "AKIAEXAMPLE");
         assert_eq!(resolve_env_refs("").unwrap(), "");
         assert_eq!(resolve_env_refs("just text").unwrap(), "just text");
+    }
+
+    #[test]
+    fn resolve_env_refs_logs_names_without_credential_text() {
+        let logs = ovstorage_test_log::ThreadLogs::start();
+        let name = "OVSTORAGE_TPL_TEST_LOGGING";
+        // SAFETY: this test is the only writer of this uniquely named variable.
+        unsafe { std::env::set_var(name, "sensitive-${DO_NOT_EXPAND}") };
+        assert_eq!(
+            resolve_env_refs(&format!("private-prefix-${{{name}}}-${{{name}}}")).unwrap(),
+            "private-prefix-sensitive-${DO_NOT_EXPAND}-sensitive-${DO_NOT_EXPAND}",
+        );
+        unsafe { std::env::remove_var(name) };
+        let events = logs.events();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event.level(), tracing::Level::INFO);
+            assert_eq!(event.field_text("env_var"), Some(name));
+            assert_eq!(
+                event.message(),
+                Some("expanded credential environment reference")
+            );
+            assert!(!event.rendered().contains("private-prefix"));
+            assert!(!event.rendered().contains("sensitive"));
+            assert!(!event.rendered().contains("DO_NOT_EXPAND"));
+        }
+        drop(logs);
+        let logs = ovstorage_test_log::ThreadLogs::start();
+        resolve_env_refs("literal-${env:NOT_A_REFERENCE}").unwrap();
+        assert!(resolve_env_refs("${OVSTORAGE_TPL_TEST_LOGGING}").is_err());
+        assert!(logs.events().is_empty());
     }
 
     #[test]
@@ -1498,9 +1728,68 @@ pub struct LayerConnectionRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerConfigUpdateRequest {
+    pub target: String,
+    pub key: String,
+    pub value: ConfigValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionKey {
     pub target: String,
     pub id: ConnectionId,
+}
+
+/// The access token a connection holds, as
+/// [`Layer::current_access_token`](crate::Layer::current_access_token) reports
+/// it. Never carries refresh material. `Debug` redacts the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessToken {
+    /// The bearer the connection presents to its backend.
+    pub access_token: SecretBytes,
+    /// When the token stops being accepted; `None` when it does not expire.
+    pub expires_at: Option<SystemTime>,
+    /// The connection's token generation: 1 for the first token it held,
+    /// plus one for every later rotation or revocation. See
+    /// [`TokenChangeReason`].
+    pub generation: u64,
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessToken")
+            .field("access_token", &self.access_token)
+            .field("expires_at", &self.expires_at)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// Why a connection's access token changed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TokenChangeReason {
+    /// The connection holds a new access token: first sign-in, refresh,
+    /// re-sign-in, or a credential update.
+    Rotated,
+    /// The connection no longer holds an access token: sign-out, removal,
+    /// replacement, or a rejected refresh that parked the connection.
+    Revoked,
+}
+
+/// One change to a connection's access token. Carries no token bytes.
+///
+/// `generation` is per connection key and process lifetime: it starts at 1
+/// and increases by one with every change, continuing across a re-add of the
+/// same key and from an incumbent to its `replace_connection` successor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenChange {
+    pub key: ConnectionKey,
+    /// The realm of the connection instance the change belongs to, as the
+    /// owning layer reported it with the change.
+    pub realm: Option<String>,
+    pub generation: u64,
+    pub expires_at: Option<SystemTime>,
+    pub reason: TokenChangeReason,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -1530,6 +1819,15 @@ pub struct UpdateConnectionCredentialsRequest {
     pub credentials: SecretBundle,
 }
 
+/// Atomically replace an incumbent connection with a fully specified successor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceConnectionRequest {
+    /// The incumbent's `(target, id)`.
+    pub key: ConnectionKey,
+    /// The successor's complete request, including config and credentials.
+    pub connection: ConnectionRequest,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootInfo {
     pub root: Url,
@@ -1549,6 +1847,31 @@ pub struct RootInfo {
     /// internal owning backend, not its outer root name. `None` for a route
     /// with no owning connection (a static route).
     pub owning_target: Option<String>,
+    /// Requests match this root with an ASCII fold of the canonical path
+    /// (see `case_fold_path`). The Rust file backend defaults to true on
+    /// Windows and false elsewhere, with a per-connection override; other
+    /// backends declare the case rule of their store.
+    /// The consumers are `RouteTable::lookup`, the alias layer's root-covers
+    /// checks, the file backend's scope selection, metadata cache keys and
+    /// invalidation, and the built-in auth Layer. The auth Layer resolves the
+    /// selected root and widens policy denies with ASCII path folding when
+    /// this bit is set, for any scheme; it never widens allows from this bit.
+    /// Fold on compare so returned addresses keep the caller's spelling.
+    pub case_insensitive: bool,
+    /// The root's content is local and a whole-object read of it is served in
+    /// place: the read hands back the stored file itself rather than a copy, so
+    /// caching its bytes would duplicate content the caller can already open.
+    /// A cache layer above such a root forwards reads and `materialize`
+    /// untouched — no validator `stat`, no index lookup, no fill, no watch
+    /// registration.
+    ///
+    /// Only the producer of a route states this; nothing is inferred from the
+    /// etag the backend synthesizes or from which result variant a read
+    /// returns. `false` — the default a route carries when its producer says
+    /// nothing — keeps ordinary caching behaviour. The file backend of each
+    /// host sets it on the roots it publishes; a brokered or remote route
+    /// never does, even where its reads hand back a local path.
+    pub reads_in_place: bool,
     pub capabilities: Capabilities,
     pub range_read_strategy: RangeReadStrategy,
     pub source: RouteSource,
@@ -1557,6 +1880,15 @@ pub struct RootInfo {
     pub alias_state: Option<AliasState>,
     pub icon: Option<Vec<u8>>,
     pub user_metadata: UserMetadata,
+    /// Services associated with this root (the Live Edit service, and
+    /// whatever else discovery lists). A flat list that consumers filter by
+    /// `(transport, kind)`. Providers fill it; the host stamps each entry's
+    /// realm at the public boundary
+    /// ([`stamp_services`](crate::services::stamp_services)).
+    pub services: Vec<crate::ServiceEntry>,
+    /// When the provider last obtained `services`, in nanoseconds since the
+    /// Unix epoch; 0 when it never did.
+    pub services_refreshed_at_unix_nanos: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -1629,7 +1961,236 @@ pub struct LayerKindDescriptor {
 /// capacity, never by object size.
 pub type ReadStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes>> + Send>>;
 pub type ListStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ObjectInfo>> + Send>>;
-pub type ChangeStream = Box<dyn Iterator<Item = Result<ChangeEvent>> + Send>;
+/// A directory change subscription backed by a Pull iterator or a Push stream.
+///
+/// Pull iterators block and must poll their cancellation token so they can stop
+/// while waiting for changes. Push streams are driven by the owner. Iterating
+/// a Push stream through [`Iterator`] blocks the calling thread and must run on
+/// a dedicated thread or blocking worker, not an async executor worker. Blocking
+/// the executor needed by the producer can deadlock. Async consumers must use
+/// [`Self::into_stream`] and await frames instead.
+pub struct ChangeStream {
+    form: ChangeStreamForm,
+}
+
+enum ChangeStreamForm {
+    Pull(Box<dyn Iterator<Item = Result<ChangeEvent>> + Send>),
+    Push(futures::stream::BoxStream<'static, Result<ChangeEvent>>),
+}
+
+impl ChangeStream {
+    /// Wrap a blocking iterator as a Pull subscription.
+    #[allow(clippy::should_implement_trait)] // FromIterator cannot bound IntoIter: Send + 'static.
+    pub fn from_iter<I>(iter: I) -> Self
+    where
+        I: Iterator<Item = Result<ChangeEvent>> + Send + 'static,
+    {
+        Self {
+            form: ChangeStreamForm::Pull(Box::new(iter)),
+        }
+    }
+
+    /// Wrap an owner-driven async stream as a Push subscription.
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: futures::Stream<Item = Result<ChangeEvent>> + Send + 'static,
+    {
+        Self {
+            form: ChangeStreamForm::Push(stream.boxed()),
+        }
+    }
+
+    /// Whether this subscription uses the owner-driven Push form.
+    pub fn is_push(&self) -> bool {
+        matches!(self.form, ChangeStreamForm::Push(_))
+    }
+
+    /// Map event or error frames while preserving the subscription's form.
+    pub fn map_events<F>(self, f: F) -> Self
+    where
+        F: FnMut(Result<ChangeEvent>) -> Result<ChangeEvent> + Send + 'static,
+    {
+        match self.form {
+            ChangeStreamForm::Pull(iter) => Self::from_iter(iter.map(f)),
+            ChangeStreamForm::Push(stream) => Self::from_stream(stream.map(f)),
+        }
+    }
+
+    /// Filter and map frames while preserving the subscription's form.
+    pub fn filter_map_events<F>(self, mut f: F) -> Self
+    where
+        F: FnMut(Result<ChangeEvent>) -> Option<Result<ChangeEvent>> + Send + 'static,
+    {
+        match self.form {
+            ChangeStreamForm::Pull(iter) => Self::from_iter(iter.filter_map(f)),
+            ChangeStreamForm::Push(stream) => {
+                Self::from_stream(stream.filter_map(move |event| futures::future::ready(f(event))))
+            }
+        }
+    }
+
+    /// Convert to an async stream, returning a Push stream directly.
+    ///
+    /// A Pull subscription starts one `ovs-change-bridge` producer thread on
+    /// its first poll. Blocking iterators therefore make progress independently.
+    /// Each consumer poll requests one `next` call, so idle consumers do not
+    /// accumulate events. Dropping the receiver wakes an idle producer without
+    /// waiting for an active `next`; that call must return before its iterator
+    /// and thread can be released. Owner-driven Push streams are returned
+    /// directly and do not create a bridge thread.
+    ///
+    /// If the producer thread cannot be spawned, the stream yields one
+    /// [`ErrorCode::Internal`] error and then ends.
+    pub fn into_stream(self) -> futures::stream::BoxStream<'static, Result<ChangeEvent>> {
+        match self.form {
+            ChangeStreamForm::Push(stream) => stream,
+            ChangeStreamForm::Pull(iter) => crate::change_stream_bridge::into_stream(iter),
+        }
+    }
+}
+
+impl From<Box<dyn Iterator<Item = Result<ChangeEvent>> + Send>> for ChangeStream {
+    fn from(iter: Box<dyn Iterator<Item = Result<ChangeEvent>> + Send>) -> Self {
+        Self {
+            form: ChangeStreamForm::Pull(iter),
+        }
+    }
+}
+
+/// Iterating a Push stream blocks the calling thread until its next frame.
+///
+/// Call `next` from a dedicated thread or blocking worker while the stream
+/// owner's executor remains able to run. Do not call it on an async executor
+/// worker: waiting here can prevent the producer from supplying the next frame
+/// and deadlock. Async consumers must use [`ChangeStream::into_stream`] and
+/// await [`futures::StreamExt::next`] instead.
+impl Iterator for ChangeStream {
+    type Item = Result<ChangeEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.form {
+            ChangeStreamForm::Pull(iter) => iter.next(),
+            ChangeStreamForm::Push(stream) => futures::executor::block_on(stream.next()),
+        }
+    }
+}
+
+impl fmt::Debug for ChangeStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.is_push() { "Push" } else { "Pull" })
+    }
+}
+
+#[cfg(test)]
+mod change_stream_tests {
+    use super::*;
+
+    fn frames() -> Vec<Result<ChangeEvent>> {
+        vec![
+            Ok(ChangeEvent::Opened),
+            Err(Error::new(ErrorCode::Transient, "watch interrupted")),
+            Ok(ChangeEvent::Lapsed { since: None }),
+        ]
+    }
+
+    #[test]
+    fn map_and_filter_map_preserve_form_and_transform_frames() {
+        for push in [false, true] {
+            let stream = if push {
+                ChangeStream::from_stream(futures::stream::iter(frames()))
+            } else {
+                ChangeStream::from_iter(frames().into_iter())
+            };
+            let mut mapped_count = 0;
+            let mapped = stream.map_events(move |frame| {
+                mapped_count += 1;
+                if mapped_count == 1 {
+                    Ok(ChangeEvent::Lapsed {
+                        since: Some(SystemTime::UNIX_EPOCH),
+                    })
+                } else {
+                    frame
+                }
+            });
+            assert_eq!(mapped.is_push(), push);
+            let mut filtered_count = 0;
+            let filtered = mapped.filter_map_events(move |frame| {
+                filtered_count += 1;
+                (filtered_count != 3).then_some(frame)
+            });
+            assert_eq!(filtered.is_push(), push);
+            let mut expected = frames();
+            expected[0] = Ok(ChangeEvent::Lapsed {
+                since: Some(SystemTime::UNIX_EPOCH),
+            });
+            expected.truncate(2);
+            assert_eq!(filtered.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn pull_into_stream_preserves_order_and_ends() {
+        let stream = ChangeStream::from_iter(frames().into_iter()).into_stream();
+        let actual = futures::executor::block_on(stream.collect::<Vec<_>>());
+        assert_eq!(actual, frames());
+    }
+
+    #[test]
+    fn push_into_stream_preserves_order_and_ends() {
+        let stream = ChangeStream::from_stream(futures::stream::iter(frames())).into_stream();
+        let actual = futures::executor::block_on(stream.collect::<Vec<_>>());
+        assert_eq!(actual, frames());
+    }
+
+    #[test]
+    fn iterator_over_push_yields_frames() {
+        let stream = ChangeStream::from_stream(futures::stream::iter(frames()));
+        assert_eq!(format!("{stream:?}"), "Push");
+        assert_eq!(stream.collect::<Vec<_>>(), frames());
+    }
+
+    #[test]
+    fn boxed_iterator_converts_to_pull() {
+        let iter: Box<dyn Iterator<Item = Result<ChangeEvent>> + Send> =
+            Box::new(frames().into_iter());
+        let stream = ChangeStream::from(iter);
+        assert!(!stream.is_push());
+        assert_eq!(format!("{stream:?}"), "Pull");
+        assert_eq!(stream.collect::<Vec<_>>(), frames());
+    }
+
+    #[test]
+    fn dropping_receiver_releases_pull_iterator() {
+        struct Repeating {
+            dropped: std::sync::mpsc::Sender<()>,
+        }
+
+        impl Iterator for Repeating {
+            type Item = Result<ChangeEvent>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                Some(Ok(ChangeEvent::Opened))
+            }
+        }
+
+        impl Drop for Repeating {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
+        }
+
+        let (dropped, receiver) = std::sync::mpsc::channel();
+        let mut stream = ChangeStream::from_iter(Repeating { dropped }).into_stream();
+        assert_eq!(
+            futures::executor::block_on(stream.next()),
+            Some(Ok(ChangeEvent::Opened))
+        );
+        drop(stream);
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("bridge must release its iterator when the receiver drops");
+    }
+}
 
 /// What the plugin or Layer's `read` returned.
 pub enum ReadResult {
@@ -1700,11 +2261,12 @@ pub enum BackendChangeEvent {
         size: Option<u64>,
         mtime: Option<std::time::SystemTime>,
         at: std::time::SystemTime,
-        cursor: WatchDirectoryCursor,
     },
+    /// Continuity was lost: changes may have gone unobserved since `since`
+    /// (or since the subscription opened, when `None`). A consumer rebuilds
+    /// derived state with a fresh listing while the watch stays open.
     Lapsed {
         since: Option<std::time::SystemTime>,
-        cursor: WatchDirectoryCursor,
     },
 }
 
@@ -1872,12 +2434,9 @@ pub struct ObjectInfo {
     pub user_metadata: Option<UserMetadata>,
     /// Identity of the last writer.
     ///
-    /// **Population is opt-in via [`StatOptions::full_metadata`] /
-    /// [`ListOptions::full_metadata`]** — populating this field can
-    /// cost extra round-trips on some backends (S3 needs a separate
-    /// `GetObjectAcl`, POSIX needs `getpwuid_r`, Windows needs
-    /// `GetSecurityInfo` + `LookupAccountSidW`). Default-stat callers
-    /// who only want etag/size pay nothing.
+    /// Request [`InfoFields::MODIFIED_BY`] in [`StatOptions::fields`] or
+    /// [`ListOptions::fields`] when the caller needs this identity. Resolving
+    /// it can require an extra lookup, such as `getpwuid_r` on POSIX.
     ///
     /// **Source by mode:**
     /// - *Direct-library mode*: whatever the plugin natively reports
@@ -1906,15 +2465,33 @@ pub struct ObjectInfo {
     /// alias wrapper projects it into caller space like any other address.
     ///
     /// **Population is a cost knob via [`StatOptions::versioned_address`] /
-    /// [`ListOptions::versioned_address`]**, with the same shape as
-    /// `full_metadata`: `false` returns the pin when the backend already has
-    /// it in hand, `true` pays for the version lookup where one is needed.
-    /// `None` means the backend does not version this object, or the caller
-    /// did not ask and the answer was not free. A `stat` of an address that
-    /// already carries an immutable pin echoes that pin whatever the flag
-    /// says; `list_versions` and `get_latest_version` entries carry their
-    /// own, already pinned, address here; every directory kind carries
-    /// `None`, as do write, `update_metadata` and `create_directory` results.
+    /// [`ListOptions::versioned_address`]**. With the flag clear, the backend
+    /// returns the pin when it already has one. Setting the flag asks the
+    /// backend to perform the version lookup where needed.
+    /// A flagged answer may describe the version named by the pin. Nucleus
+    /// and the Omniverse Storage Service client report that version's etag,
+    /// size and mtime. The metadata cache therefore keys rows on the flag
+    /// and reuses them only for requests with the same flag value.
+    /// On a `stat` or `list` answer, `None` means the backend does not
+    /// version this object, or the caller did not ask and the answer was not
+    /// free. A `stat` of an address that already carries an immutable pin
+    /// echoes that pin whatever the flag says; `list_versions` and
+    /// `get_latest_version` entries carry their own, already pinned, address
+    /// here; every directory kind carries `None`, as do `update_metadata`
+    /// and `create_directory` results.
+    ///
+    /// **A `write` or `copy` result may carry the pin** when the backend's
+    /// response to that operation names the version it created (S3
+    /// `x-amz-version-id`, Azure `x-ms-version-id`, the GCS generation of
+    /// the committed object), spelled exactly as `stat` spells it for that
+    /// version. It is the version that response named and never one that
+    /// only a later read reports, which may be another writer's.
+    ///
+    /// `None` on a `write` or `copy` result means that the result supplies
+    /// no known pin. It does not establish that the object is unversioned or
+    /// that versioning is off. A later `stat` reports the version that is
+    /// current at that time, which another writer may have created, so it
+    /// does not establish which version this operation created.
     pub versioned_address: Option<Url>,
 }
 
@@ -1965,17 +2542,33 @@ impl From<ObjectInfo> for BackendItemInfo {
     }
 }
 
+/// A local file standing in for an object.
+///
+/// A delegate whose [`guard`](Self::guard) is `Some` is *pinned*: for as long
+/// as it, or any clone of it, is held, ovstorage never unlinks, renames over,
+/// truncates or writes the file at [`path`](Self::path), and the file's bytes
+/// match [`info`](Self::info). The info describes the object the file holds
+/// a copy of, so its `mtime`, when present, is the object's modification
+/// time, not the file's own. The path may be opened, and memory-mapped read-only, for that
+/// whole lifetime. A layer that sets a guard takes on that
+/// guarantee. Processes outside ovstorage that modify a cache directory are
+/// outside it, and so is a second cache index over the same cache root.
+///
+/// A delegate with no guard is *unpinned*: its path names the live source file
+/// (a file backend's, or an inner layer's delegate a cache passes through),
+/// which other writers may replace or modify. ovstorage's own writes replace
+/// it atomically by rename.
 pub struct LocalDelegate {
     pub path: PathBuf,
     pub info: ObjectInfo,
-    /// Opaque RAII guard pinning the file against cache eviction for
-    /// as long as ANY clone of the delegate is held. `Arc` (not
-    /// `Box`) so `Clone` preserves the lease. Host-only state;
-    /// plugins set this to `None`. Type-erased to keep the SPI free
-    /// of an `ovstorage-cache` dependency.
+    /// Opaque RAII guard pinning the file for as long as ANY clone of the
+    /// delegate is held (see [`LocalDelegate`]). `Arc` (not `Box`) so
+    /// `Clone` preserves the lease. It crosses the plugin ABI as a
+    /// `LeaseHandle`, so a cache plugin's delegate keeps its pin. Type-erased
+    /// to keep the SPI free of an `ovstorage-cache` dependency.
     /// A `None` guard does not mean the producing layer is a backend: a host
     /// wrapper that materializes without pinning a cache entry also returns
-    /// `None`. The guard indicates cache-eviction pinning, not ownership.
+    /// `None`. The guard indicates pinning, not ownership.
     pub guard: Option<std::sync::Arc<dyn Send + Sync>>,
 }
 
@@ -2068,20 +2661,28 @@ pub struct WriteResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct StatOptions {
-    pub full_metadata: bool,
+    /// Metadata fields the caller needs from the stat.
+    pub fields: InfoFields,
     /// Ask for [`ObjectInfo::versioned_address`] even when the backend must
     /// pay for it (S3 `list` switches to `ListObjectVersions`, Azure `list`
     /// adds `include=versions` or a per-blob properties call, the Omniverse
-    /// Storage Service and Nucleus make their version lookup). A cost knob,
-    /// not an inclusion list, like `full_metadata`: a backend may still
-    /// populate the field when it is free.
+    /// Storage Service and Nucleus make their version lookup). A backend may
+    /// also populate the field when it is free. Since a flagged stat may describe
+    /// the version named by [`ObjectInfo::versioned_address`], the metadata
+    /// cache reuses the answer only for requests with the same flag value.
     pub versioned_address: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ReadOptions {
     /// Etag the caller expects the object to have. When `Some`, a
-    /// mismatch surfaces `ErrorCode::ObjectModified`.
+    /// mismatch surfaces `ErrorCode::PreconditionFailed`.
+    ///
+    /// When the host routes reads through a content cache, an unpinned read is
+    /// fetched fresh, and a read pinned to an etag is the one the cache may
+    /// store, keyed with that etag where the backend sends it as `If-Match`
+    /// (S3, Azure), so a stored answer can only be the pinned bytes. See
+    /// "Content cache" in the configuration guide.
     pub if_match: Option<String>,
     pub range: Option<ByteRange>,
     /// Optional host-side cap on buffered read size.
@@ -2117,23 +2718,34 @@ pub struct DeleteOptions {
     pub if_match: Option<String>,
 }
 
+/// Options for the directory-listing stream. There is no page window: a
+/// backend that enumerates in pages follows its own continuation tokens
+/// inside the stream, and a caller that wants a bounded buffer collects the
+/// stream with an explicit limit (see `collect_list_stream`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ListOptions {
     pub recursive: bool,
-    pub max_results: Option<u32>,
-    pub page_token: Option<String>,
-    pub full_metadata: bool,
+    /// Metadata fields to request for listing entries. Backends can enrich a
+    /// listing, subject to provider support and permissions. Each field has
+    /// the same meaning in a subset and in [`InfoFields::all`]. For example,
+    /// S3 issues one HEAD per consumed file when either mask names content
+    /// type, user metadata, system metadata or checksums.
+    /// Use a stat to resolve an absent field outside [`Capabilities::list_entry_fields`].
+    pub fields: InfoFields,
     /// Ask for [`ObjectInfo::versioned_address`] on every file entry even
     /// when the backend must pay for it; see
     /// [`StatOptions::versioned_address`]. Directory entries carry `None`.
+    /// Since a file entry may describe the version named by
+    /// [`ObjectInfo::versioned_address`], the metadata cache reuses listing
+    /// rows only for requests with the same flag value.
     pub versioned_address: bool,
 }
 
+/// Options for the version-enumeration stream. Version history streams the
+/// same way a directory does: the backend follows its own continuation
+/// tokens and the caller sees only entries.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct ListVersionsOptions {
-    pub max_results: Option<u32>,
-    pub page_token: Option<String>,
-}
+pub struct ListVersionsOptions {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CreateDirectoryOptions {}
@@ -2272,6 +2884,11 @@ impl RedirectCredential {
     }
 }
 
+/// GCS generation precondition carried by signed and anonymous read redirects.
+/// This header is inert for credential disclosure, but a URL-only handoff must
+/// follow the redirect locally or refuse it to preserve the precondition.
+pub const GCS_IF_GENERATION_MATCH_HEADER: &str = "x-goog-if-generation-match";
+
 /// Headers a redirect legitimately needs in order to address, condition or
 /// describe the transfer. Everything else is presumed to carry a credential.
 ///
@@ -2331,6 +2948,7 @@ fn header_is_inert(name: &str) -> bool {
         "x-amz-request-payer",
         "x-amz-sdk-checksum-algorithm",
         "x-goog-content-length-range",
+        GCS_IF_GENERATION_MATCH_HEADER,
         "x-ms-blob-content-type",
         "x-ms-blob-type",
         "x-ms-version",
@@ -2407,13 +3025,23 @@ pub struct ResponseParsing {
     /// derives strength from the wire syntax when `etag_header` names the
     /// standard HTTP `ETag` header; custom headers have no such grammar, so
     /// their producer must declare what equality promises. `Unspecified` is
-    /// the fail-safe default.
+    /// the fail-safe default. This declaration also governs whether
+    /// [`Self::declared_etag`] can guard resume and parallel parts.
+    ///
+    /// For the standard `ETag`, an explicit `Weak` declaration opts out of
+    /// comparing the response to the caller's read pin when the producer has
+    /// already enforced a distinct validator upstream. The wire ETag still
+    /// supplies its own [`ObjectInfo::etag_strength`] and can guard resume.
+    /// `Unspecified` and `Strong` compare a strong wire ETag with the pin.
     pub etag_strength: EtagStrength,
     pub version_header: Option<String>,
     pub size_header: Option<String>,
     pub mtime_header: Option<String>,
     pub mtime_format: MtimeFormat,
     pub system_metadata_headers: Vec<String>,
+    /// Header name prefixes whose suffix/value pairs become
+    /// [`ObjectInfo::user_metadata`] on redirected reads.
+    pub user_metadata_header_prefixes: Vec<String>,
     /// Header carrying the wire-integrity checksum to verify against
     /// the streamed body. The host surfaces
     /// `ErrorCode::ContentChecksumMismatch` at end-of-stream on
@@ -2427,6 +3055,22 @@ pub struct ResponseParsing {
     /// Additional algorithm→header bindings folded into
     /// `ObjectInfo.checksums` without verification — propagation only.
     pub checksum_headers: HashMap<ChecksumAlgorithm, String>,
+    /// Validator the producer asserts for the bytes the redirect fetches, in
+    /// the backend's own identity space so a later `if_match` accepts it.
+    /// The producer guarantees that the redirect serves the exact object
+    /// version this identity names; the follower trusts that assertion.
+    ///
+    /// When nonempty, the follower reports this as [`ObjectInfo::etag`] in place
+    /// of any response header, with [`Self::etag_strength`] as its declaration.
+    /// The token is opaque: whitespace and quotes are preserved verbatim.
+    /// The fail-safe [`EtagStrength::Unspecified`] default makes it metadata
+    /// only. Declare [`EtagStrength::Strong`] only when one value never names
+    /// two byte sequences, which lets a byte cache store under this identity.
+    /// A pinned read is compared exactly against this value when declared `Strong`.
+    /// A declared Strong etag guards mid-stream resume and parallel parts.
+    /// Each re-minted redirect used for those bytes must declare the same Strong
+    /// value, including when the response supplies a separate wire validator.
+    pub declared_etag: Option<String>,
 }
 
 impl Default for ResponseParsing {
@@ -2439,9 +3083,11 @@ impl Default for ResponseParsing {
             mtime_header: Some("last-modified".into()),
             mtime_format: MtimeFormat::Rfc1123,
             system_metadata_headers: Vec::new(),
+            user_metadata_header_prefixes: Vec::new(),
             content_checksum_header: None,
             content_checksum_algorithm: None,
             checksum_headers: HashMap::new(),
+            declared_etag: None,
         }
     }
 }
@@ -2597,19 +3243,11 @@ pub fn validate_redirect_results(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListPage {
-    pub items: Vec<ObjectInfo>,
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VersionPage {
-    pub items: Vec<ObjectInfo>,
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangeEvent {
+    /// The backend watch is established. This is yielded before object or
+    /// `Lapsed` events so callers can start their initial listing with a live
+    /// subscription covering concurrent changes.
+    Opened,
     Object {
         address: Url,
         kind: ChangeKind,
@@ -2629,12 +3267,14 @@ pub enum ChangeEvent {
         /// the backend surfaces it on the notification.
         mtime: Option<SystemTime>,
         at: SystemTime,
-        cursor: WatchDirectoryCursor,
     },
-    Lapsed {
-        since: Option<SystemTime>,
-        cursor: WatchDirectoryCursor,
-    },
+    /// Continuity was lost: changes may have gone unobserved since `since`
+    /// (or since the subscription opened, when `None`). The stream stays
+    /// live; the consumer relists to rebuild derived state and keeps
+    /// consuming. Stopping and reopening a watch never resumes from a prior
+    /// position, so a fresh subscription is followed by a listing the same
+    /// way.
+    Lapsed { since: Option<SystemTime> },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2645,14 +3285,15 @@ pub enum ChangeKind {
     MetadataChanged,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct WatchDirectoryCursor(pub Vec<u8>);
-
+/// Options for a live change subscription. A subscription always starts
+/// from "now": there is no caller-supplied resume position. A backend that
+/// needs a reconnect token to keep one subscription alive holds it
+/// privately and reports a `Lapsed` event when it cannot maintain
+/// continuity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchDirectoryOptions {
     pub recursive: bool,
     pub include_metadata_changes: bool,
-    pub since: Option<WatchDirectoryCursor>,
     pub poll_interval: Duration,
 }
 
@@ -2661,7 +3302,6 @@ impl Default for WatchDirectoryOptions {
         Self {
             recursive: false,
             include_metadata_changes: true,
-            since: None,
             poll_interval: Duration::from_secs(1),
         }
     }

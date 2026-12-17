@@ -44,9 +44,14 @@ brackets. A non-empty third segment must be exactly `test_only`; other flags
 produce `compile_error!`.
 
 Package name and version come from `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` at
-the invocation site. The expansion registers host callbacks, installs the log
-Layer, constructs each factory once, and passes the factory vector to ABI-v2
-thunk installation.
+the invocation site. The expansion first calls `bind_host_or_refuse`: one mapped
+plugin image binds to the first host's state and callback code. Equivalent
+tables are accepted and re-stored, including Library and Broker tables sharing
+that identity. A different host receives a null-state init result and an Error
+diagnostic through its own callback table, before log Layer installation or
+factory construction. Exactly one runtime copy loads a plugin file; other
+copies import handles. On acceptance, init installs the log Layer, constructs
+each factory once, and passes the factory vector to ABI-v2 thunk installation.
 
 ## Cross-links
 

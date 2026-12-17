@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, debug, debug_span, field, warn};
 
-use ovstorage_layer::{Error, ErrorCode, Result};
+use ovstorage_layer::{CancellationToken, Error, ErrorCode, Result};
 
 /// cbindgen:ignore
 /// Observability identifier, not part of the C ABI.
@@ -157,7 +157,21 @@ pub enum RetryStep<T> {
     RetryAfter(Error, Option<Duration>),
 }
 
-pub async fn with_http_retry_async<T, F, Fut>(config: &RetryConfig, mut operation: F) -> Result<T>
+pub async fn with_http_retry_async<T, F, Fut>(config: &RetryConfig, operation: F) -> Result<T>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = RetryStep<T>>,
+{
+    with_http_retry_async_cancellable(config, None, operation).await
+}
+
+/// As [`with_http_retry_async`], with cancellation during backoff. Each attempt
+/// manages its own cancellation so it can finish any credential recovery.
+pub async fn with_http_retry_async_cancellable<T, F, Fut>(
+    config: &RetryConfig,
+    cancel: Option<&CancellationToken>,
+    mut operation: F,
+) -> Result<T>
 where
     F: FnMut(u32) -> Fut,
     Fut: std::future::Future<Output = RetryStep<T>>,
@@ -219,7 +233,16 @@ where
                         error.code = ?code,
                         "retrying"
                     );
-                    tokio::time::sleep(delay).await;
+                    let wait = tokio::time::sleep(delay);
+                    if let Some(cancel) = cancel {
+                        if cancel.run_until_cancelled(wait).await.is_none() {
+                            tracing::Span::current().record("retry.attempt", attempt);
+                            tracing::Span::current().record("outcome", "err");
+                            return Err(Error::new(ErrorCode::Cancelled, "cancelled by host"));
+                        }
+                    } else {
+                        wait.await;
+                    }
                     next_delay = (next_delay * 2).min(max_delay);
                 }
             }
@@ -251,5 +274,35 @@ fn error_code_label(code: ErrorCode) -> &'static str {
         ErrorCode::NoRoute => "no_route",
         ErrorCode::IntegrityFailure => "integrity_failure",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cap_exceeded_is_not_retried() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let config = RetryConfig {
+            max_attempts: 3,
+            initial_delay_ms: 0,
+            max_delay_ms: 0,
+        };
+        let mut calls = 0;
+        let err = runtime
+            .block_on(with_retry_async(&config, || {
+                calls += 1;
+                async { Err::<(), _>(Error::new(ErrorCode::ReadCapExceeded, "cap")) }
+            }))
+            .unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::ReadCapExceeded);
+        assert_eq!(calls, 1);
+        assert!(!is_retryable(ErrorCode::ReadCapExceeded));
+        assert!(is_retryable(ErrorCode::ResourceExhausted));
     }
 }

@@ -21,7 +21,7 @@ pub fn auth_reason_to_ffi(value: AuthReason) -> ffi::AuthReason {
 /// [`auth_reason_to_ffi`].
 pub unsafe fn auth_reason_from_ffi(value: ffi::AuthReason) -> Result<AuthReason, Error> {
     unsafe {
-        match value.tag {
+        match discriminant::<ffi::AuthReasonTag>(value.tag)? {
             ffi::AuthReasonTag::NeverAuthenticated => {
                 std::mem::forget(value);
                 Ok(AuthReason::NeverAuthenticated)
@@ -122,7 +122,7 @@ pub unsafe fn connection_auth_state_from_ffi(
     value: ffi::ConnectionAuthState,
 ) -> Result<ConnectionAuthState, Error> {
     unsafe {
-        let state = match value.tag {
+        let state = match discriminant::<ffi::ConnectionAuthStateTag>(value.tag)? {
             ffi::ConnectionAuthStateTag::Authenticated => {
                 let payload = std::ptr::read(value.authenticated.as_ptr());
                 std::mem::forget(value);
@@ -185,6 +185,9 @@ pub fn connection_to_ffi(value: Connection) -> ffi::Connection {
         ),
         user_metadata: primitive::key_value_list_to_ffi(value.user_metadata),
         owning_target: primitive::optional_to_ffi(value.owning_target, primitive::str_to_ffi),
+        access_mode: primitive::optional_to_ffi(value.access_mode, primitive::str_to_ffi),
+        visible: primitive::optional_to_ffi(value.visible, u8::from),
+        realm: primitive::optional_to_ffi(value.realm, primitive::str_to_ffi),
     }
 }
 
@@ -207,6 +210,9 @@ pub unsafe fn connection_from_ffi(value: ffi::Connection) -> Result<Connection, 
         // correctly, but silently lost, with nothing on the FFI side failing to
         // compile. `connection_round_trip_preserves_full_payload` is the guard.
         let owning_target_ffi = value.owning_target;
+        let access_mode_ffi = value.access_mode;
+        let visible_ffi = value.visible;
+        let realm_ffi = value.realm;
 
         let id = connection::connection_id_from_ffi(id_ffi);
         let backend_kind = primitive::str_from_ffi(backend_kind_ffi);
@@ -237,6 +243,16 @@ pub unsafe fn connection_from_ffi(value: ffi::Connection) -> Result<Connection, 
         // `RootInfo::owning_target` decodes through the same helper, so the two
         // decoders of this one field cannot disagree about what absence means.
         let owning_target = primitive::optional_str_unset_as_none(owning_target_ffi);
+        let access_mode = primitive::optional_str_unset_as_none(access_mode_ffi);
+        let realm = primitive::optional_str_unset_as_none(realm_ffi);
+        let visible = primitive::optional_from_ffi(visible_ffi, |raw| match raw {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "FFI Connection.visible must be 0 or 1",
+            )),
+        });
 
         Ok(Connection {
             id: id?,
@@ -249,6 +265,9 @@ pub unsafe fn connection_from_ffi(value: ffi::Connection) -> Result<Connection, 
             last_probed: last_probed?,
             user_metadata: user_metadata?,
             owning_target: owning_target?,
+            access_mode: access_mode?,
+            visible: visible?,
+            realm: realm?,
         })
     }
 }
@@ -295,7 +314,7 @@ pub fn auth_event_to_ffi(value: AuthEvent) -> ffi::AuthEvent {
 /// `value` must be a valid [`ffi::AuthEvent`].
 pub unsafe fn auth_event_from_ffi(value: ffi::AuthEvent) -> Result<AuthEvent, Error> {
     unsafe {
-        let event = match value.tag {
+        let event = match discriminant::<ffi::AuthEventTag>(value.tag)? {
             ffi::AuthEventTag::OpenBrowser => {
                 let payload = std::ptr::read(value.open_browser.as_ptr());
                 std::mem::forget(value);
@@ -410,23 +429,29 @@ impl Iterator for AuthEventStream {
         let step = unsafe {
             (self.inner.next_fn)(self.inner.state, item.as_mut_ptr(), error.as_mut_ptr())
         };
-        match step {
-            ffi::StreamStep::Yielded => {
+        match ffi::StreamStep::from_raw(step) {
+            Some(ffi::StreamStep::Yielded) => {
                 // SAFETY: `Yielded` means `out_item` was written.
                 let item = unsafe { item.assume_init() };
                 Some(unsafe { auth_event_from_ffi(item) })
             }
-            ffi::StreamStep::Ended => {
+            Some(ffi::StreamStep::Ended) => {
                 self.finished = true;
                 None
             }
             // The auth-event stream is terminal-on-error; `TransientError`
             // is treated identically to `Failed` here.
-            ffi::StreamStep::Failed | ffi::StreamStep::TransientError => {
+            Some(ffi::StreamStep::Failed | ffi::StreamStep::TransientError) => {
                 self.finished = true;
                 // SAFETY: both error variants mean `out_error` was written.
                 let error = unsafe { error.assume_init() };
                 Some(Err(unsafe { error::from_ffi(error) }))
+            }
+            // A step no variant carries: neither out-pointer is known to be
+            // written, so nothing is read or freed, and the stream ends.
+            None => {
+                self.finished = true;
+                Some(Err(unknown_discriminant::<ffi::StreamStep>(step)))
             }
         }
     }
@@ -455,5 +480,56 @@ pub fn interactive_auth_capability_from_ffi(
         ffi::InteractiveAuthCapabilityV1::None => crate::InteractiveAuthCapability::None,
         ffi::InteractiveAuthCapabilityV1::Headless => crate::InteractiveAuthCapability::Headless,
         ffi::InteractiveAuthCapabilityV1::Browser => crate::InteractiveAuthCapability::Browser,
+    }
+}
+
+/// Encode an [`AccessToken`] result. The plaintext is copied into the ABI
+/// buffer and the source wrapper zeroes its own bytes on drop.
+pub fn access_token_to_ffi(value: AccessToken) -> ffi::AccessToken {
+    let bytes = value.access_token.as_bytes();
+    let ptr = crate::ffi::abi_alloc::abi_slice_into_raw(bytes);
+    ffi::AccessToken {
+        struct_size: std::mem::size_of::<ffi::AccessToken>(),
+        access_token: ffi::Str {
+            ptr: ptr as *mut std::os::raw::c_char,
+            len: bytes.len(),
+        },
+        expires_at_unix_nanos: crate::token_events::unix_nanos(value.expires_at),
+        generation: value.generation,
+        _reserved: [std::ptr::null_mut(); 4],
+    }
+}
+
+/// Decode an [`ffi::AccessToken`] result, zeroing the ABI copy of the token
+/// before its buffer is released.
+///
+/// # Safety
+///
+/// `value` must be a valid [`ffi::AccessToken`] whose buffers came from the
+/// ABI allocator.
+pub unsafe fn access_token_from_ffi(value: ffi::AccessToken) -> AccessToken {
+    let token = if value.access_token.ptr.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the producer wrote `len` initialized bytes at `ptr`.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(
+                value.access_token.ptr.cast::<u8>(),
+                value.access_token.len,
+            );
+            let copied = slice.to_vec();
+            slice.fill(0);
+            copied
+        }
+    };
+    let expires_at = (value.expires_at_unix_nanos != 0).then(|| {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(value.expires_at_unix_nanos)
+    });
+    let generation = value.generation;
+    // `value` drops here and releases the zeroed buffer.
+    AccessToken {
+        access_token: SecretBytes(token),
+        expires_at,
+        generation,
     }
 }

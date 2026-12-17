@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from typing import NoReturn
+from typing import AsyncIterator, Iterable, NoReturn, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -55,6 +55,12 @@ def _fetch_json(path: str) -> object:
         _raise_http_error(error)
 
 
+async def _entries(infos: Iterable[ovstorage.Info]) -> AsyncIterator[ovstorage.Info]:
+    """Yield already-fetched entries as the async stream a listing returns."""
+    for info in infos:
+        yield info
+
+
 def _redact_address(address: str) -> str:
     """Remove userinfo, query, and fragment before an address reaches a log."""
     parts = urlsplit(address)
@@ -62,19 +68,22 @@ def _redact_address(address: str) -> str:
     return urlunsplit((parts.scheme, authority, parts.path, "", ""))
 
 
-def _info(item: dict[str, object]) -> SimpleNamespace:
+def _info(item: dict[str, object]) -> ovstorage.Info:
     """Adapt one GitHub entry to the attributes expected from list items."""
     kind = "directory" if item["type"] == "dir" else "file"
     path = quote(str(item["path"]), safe="/")
-    return SimpleNamespace(
-        address=ROOT + path + ("/" if kind == "directory" else ""),
-        kind=kind,
-        size=item.get("size"),
-        mtime_unix_nanos=None,
-        etag=item.get("sha"),
-        version=item.get("sha"),
-        system_metadata={},
-        user_metadata={},
+    return cast(
+        ovstorage.Info,
+        SimpleNamespace(
+            address=ROOT + path + ("/" if kind == "directory" else ""),
+            kind=kind,
+            size=item.get("size"),
+            mtime_unix_nanos=None,
+            etag=item.get("sha"),
+            version=item.get("sha"),
+            system_metadata={},
+            user_metadata={},
+        ),
     )
 
 
@@ -86,50 +95,30 @@ class GitHubRepository(ovstorage.LayerBase):
     those methods without changing callers or the surrounding graph.
     """
 
-    async def list(
+    async def list_stream(
         self,
         prefix: str,
         recursive: bool = False,
-        max_results: int | None = None,
-        page_token: str | None = None,
-        full_metadata: bool = False,
+        fields: int = 0,
         # Unversioned backend, so None is its honest answer either way.
         versioned_address: bool = False,
-    ) -> SimpleNamespace:
+    ) -> AsyncIterator[ovstorage.Info]:
         # Be explicit about this tutorial's capability boundary. Silently
         # ignoring an option would give callers a result with the wrong meaning.
-        if recursive or full_metadata:
+        if recursive or fields:
             raise ovstorage.UnsupportedError(
                 "this tutorial backend supports only shallow, basic listings"
             )
-        # Tokens are opaque to callers. This backend encodes a simple offset,
-        # validates it here, and returns the next offset with the result page.
-        try:
-            offset = int(page_token) if page_token is not None else 0
-        except ValueError:
-            raise ovstorage.InvalidArgumentError(
-                "GitHub page token is not valid"
-            ) from None
-        if offset < 0:
-            raise ovstorage.InvalidArgumentError(
-                "GitHub page token is not valid"
-            )
-        if max_results is not None and max_results <= 0:
-            raise ovstorage.InvalidArgumentError(
-                "max_results must be greater than zero"
-            )
-        # Translate the storage prefix to a repository-relative API path. urllib
-        # is blocking, so to_thread keeps it off the asyncio event-loop thread.
+        # A listing is a stream: entries are yielded as the backend produces
+        # them, and a backend that pages natively follows its own continuation
+        # here rather than handing tokens to the caller. Translate the storage
+        # prefix to a repository-relative API path. urllib is blocking, so
+        # to_thread keeps it off the asyncio event-loop thread.
         path = unquote(prefix.removeprefix(ROOT).rstrip("/"))
         payload = await asyncio.to_thread(_fetch_json, path)
         if not isinstance(payload, list):
             raise ovstorage.InvalidArgumentError("GitHub path is not a directory")
-        end = len(payload) if max_results is None else offset + max_results
-        next_page_token = str(end) if end < len(payload) else None
-        return SimpleNamespace(
-            items=[_info(item) for item in payload[offset:end]],
-            next_page_token=next_page_token,
-        )
+        return _entries(_info(item) for item in payload)
 
     async def read(
         self,
@@ -147,12 +136,11 @@ class GitHubRepository(ovstorage.LayerBase):
         if not isinstance(payload, dict) or not isinstance(payload.get("download_url"), str):
             raise ovstorage.InvalidArgumentError("GitHub path is not a file")
         # The Git blob SHA is this backend's object validator, so it implements
-        # ovstorage's conditional-read contract for if_match. The read path
-        # reports ObjectModified, not PreconditionFailed: a backend may only
-        # detect the mismatch once bytes are moving, so the read side keeps one
-        # code for both. Write-side preconditions are PreconditionFailed.
+        # ovstorage's conditional-read contract for if_match. A refused caller
+        # precondition reports PreconditionFailed on every verb. ObjectModified
+        # is reserved for changes detected after an operation starts.
         if if_match is not None and payload.get("sha") != if_match:
-            raise ovstorage.ObjectModifiedError(
+            raise ovstorage.PreconditionFailedError(
                 "GitHub object does not match if_match"
             )
 
@@ -181,7 +169,7 @@ class GitHubRepository(ovstorage.LayerBase):
             except HTTPError as error:
                 _raise_http_error(error)
             if max_bytes is not None and len(data) > max_bytes:
-                raise ovstorage.ResourceExhaustedError(
+                raise ovstorage.ReadCapExceededError(
                     f"GitHub read exceeds max_bytes={max_bytes}"
                 )
             return data
@@ -198,9 +186,11 @@ class RequestLogger(ovstorage.LayerBase):
         # inner Layer. Returning its result preserves normal read semantics.
         return await super().read(address, **kwargs)
 
-    async def list(self, prefix: str, **kwargs: object) -> object:
+    async def list_stream(
+        self, prefix: str, **kwargs: object
+    ) -> AsyncIterator[ovstorage.Info]:
         print(f"[native Python] list {_redact_address(prefix)}")
-        return await super().list(prefix, **kwargs)
+        return await super().list_stream(prefix, **kwargs)
 
 
 async def main() -> None:
@@ -232,10 +222,18 @@ async def main() -> None:
 
     # Both calls enter through `log`, so the wrapper prints each operation
     # before Router dispatches it to the native backend.
-    page = await storage.list(ROOT)
+    entries = await storage.list_stream(ROOT)
     print("repository root:")
-    for item in page.items[:8]:
-        print(f"  {item.kind:9} {item.address}")
+    shown = 0
+    try:
+        async for item in entries:
+            if shown == 8:
+                print("  ...")
+                break
+            print(f"  {item.kind:9} {item.address}")
+            shown += 1
+    finally:
+        await entries.aclose()
     readme, _info_result = await storage.read(ROOT + "README.md", max_bytes=128 * 1024)
     print("\nREADME preview:")
     print("\n".join(readme.decode().splitlines()[:6]))

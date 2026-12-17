@@ -8,11 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ovstorage_plugin::{
     AccessDecision, AccessOps, AddressRoot, AddressVisibility, Body, ByteRange, ChecksumAlgorithm,
     ChecksumSet, ConnectionId, CopyOptions, CreateDirectoryOptions, DeleteDirectoryOptions,
-    DeleteOptions, EffectivePermissions, Error, ErrorCode, EtagStrength, IfDestExists,
-    InteractiveAuthCapability, ListOptions, ListPage, ListVersionsOptions, ObjectInfo, ObjectKind,
+    DeleteOptions, EffectivePermissions, Error, ErrorCode, EtagStrength, IfDestExists, InfoFields,
+    InteractiveAuthCapability, ListOptions, ListVersionsOptions, ObjectInfo, ObjectKind,
     ReadOptions, RedirectBodySource, RedirectResult, RedirectResultBatch, RedirectScope,
-    RenameOptions, RouteSource, StatOptions, UpdateMetadataOptions, Url, WatchDirectoryCursor,
-    WatchDirectoryOptions, WriteOptions, WriteRedirect, WriteRedirectBatch, WriteResult, address,
+    RenameOptions, RouteSource, StatOptions, UpdateMetadataOptions, Url, WatchDirectoryOptions,
+    WriteOptions, WriteRedirect, WriteRedirectBatch, WriteResult, address,
 };
 use prost::Message;
 
@@ -22,6 +22,10 @@ use prost::Message;
 pub mod pb {
     tonic::include_proto!("ovstorage.v2");
 }
+
+/// The broker's fully-qualified gRPC service name, as advertised in a
+/// schema-version 2 discovery document and matched by the broker client.
+pub const BROKER_SERVICE_NAME: &str = pb::broker_service_server::SERVICE_NAME;
 
 #[allow(clippy::large_enum_variant)]
 pub mod health_pb {
@@ -125,7 +129,7 @@ pub fn object_info_from_proto(
     Ok(ObjectInfo {
         etag_strength: etag_strength_from_proto(info.etag_strength),
         address: object_address_from_proto(info.address)?,
-        kind: object_kind_from_proto(info.kind),
+        kind: object_kind_from_proto(info.kind)?,
         etag: info.etag,
         version: info.version,
         size: info.size,
@@ -171,14 +175,16 @@ fn object_kind_to_proto(kind: ObjectKind) -> pb::ObjectKind {
     }
 }
 
-fn object_kind_from_proto(value: i32) -> ObjectKind {
+fn object_kind_from_proto(value: i32) -> ovstorage_plugin::Result<ObjectKind> {
     match pb::ObjectKind::try_from(value) {
-        Ok(pb::ObjectKind::File) => ObjectKind::File,
-        Ok(pb::ObjectKind::Directory) => ObjectKind::Directory,
-        Ok(pb::ObjectKind::DirectoryMarker) => ObjectKind::DirectoryMarker,
-        Ok(pb::ObjectKind::DirectoryInferred) => ObjectKind::DirectoryInferred,
-        // Unknown discriminant: default to File (matches `ObjectKind::default()`).
-        _ => ObjectKind::File,
+        Ok(pb::ObjectKind::File) => Ok(ObjectKind::File),
+        Ok(pb::ObjectKind::Directory) => Ok(ObjectKind::Directory),
+        Ok(pb::ObjectKind::DirectoryMarker) => Ok(ObjectKind::DirectoryMarker),
+        Ok(pb::ObjectKind::DirectoryInferred) => Ok(ObjectKind::DirectoryInferred),
+        // An omitted kind must not read as a file: refuse it.
+        Ok(pb::ObjectKind::Unspecified) => Err(invalid_argument("ObjectInfo.kind is unspecified")),
+        // Unknown discriminant (a newer peer's kind): decoded as a file, as before.
+        Err(_) => Ok(ObjectKind::File),
     }
 }
 
@@ -202,12 +208,16 @@ fn if_dest_exists_to_proto(if_dest: &IfDestExists) -> pb::IfDestExists {
 fn if_dest_exists_from_proto(
     value: Option<pb::IfDestExists>,
 ) -> ovstorage_plugin::Result<IfDestExists> {
-    // Absent message → `Overwrite`: the wire-default zero bytes
-    // round-trip through `IfDestExists::default()`.
+    // Absent message → `Overwrite`, matching `IfDestExists::default()`. A
+    // present message must name its kind: an omitted one is refused rather
+    // than read as `Overwrite`.
     let Some(value) = value else {
         return Ok(IfDestExists::Overwrite);
     };
     match pb::IfDestExistsKind::try_from(value.kind) {
+        Ok(pb::IfDestExistsKind::Unspecified) => {
+            Err(invalid_argument("IfDestExists.kind is unspecified"))
+        }
         Ok(pb::IfDestExistsKind::Overwrite) => Ok(IfDestExists::Overwrite),
         Ok(pb::IfDestExistsKind::Fail) => Ok(IfDestExists::Fail),
         Ok(pb::IfDestExistsKind::MatchEtag) => match value.match_etag {
@@ -269,9 +279,18 @@ fn effective_permissions_from_proto(permissions: pb::AccessOps) -> EffectivePerm
     out
 }
 
+fn requested_fields_from_proto(fields: u32, full_metadata: bool) -> InfoFields {
+    if fields == 0 {
+        InfoFields::from_legacy_full_metadata(full_metadata)
+    } else {
+        InfoFields::from_bits_truncate(fields)
+    }
+}
+
 pub fn stat_options_to_proto(options: &StatOptions) -> pb::StatOptions {
     pb::StatOptions {
-        full_metadata: options.full_metadata,
+        full_metadata: !options.fields.is_empty(),
+        fields: options.fields.bits(),
         versioned_address: options.versioned_address,
     }
 }
@@ -279,7 +298,7 @@ pub fn stat_options_to_proto(options: &StatOptions) -> pb::StatOptions {
 pub fn stat_options_from_proto(options: Option<pb::StatOptions>) -> StatOptions {
     let options = options.unwrap_or_default();
     StatOptions {
-        full_metadata: options.full_metadata,
+        fields: requested_fields_from_proto(options.fields, options.full_metadata),
         versioned_address: options.versioned_address,
     }
 }
@@ -343,9 +362,8 @@ pub fn delete_options_from_proto(options: Option<pb::DeleteOptions>) -> DeleteOp
 pub fn list_options_to_proto(options: &ListOptions) -> pb::ListOptions {
     pb::ListOptions {
         recursive: options.recursive,
-        max_results: options.max_results,
-        page_token: options.page_token.clone().unwrap_or_default(),
-        full_metadata: options.full_metadata,
+        full_metadata: !options.fields.is_empty(),
+        fields: options.fields.bits(),
         versioned_address: options.versioned_address,
     }
 }
@@ -354,28 +372,41 @@ pub fn list_options_from_proto(options: Option<pb::ListOptions>) -> ListOptions 
     let options = options.unwrap_or_default();
     ListOptions {
         recursive: options.recursive,
-        max_results: options.max_results,
-        page_token: nonempty(options.page_token),
-        full_metadata: options.full_metadata,
+        fields: requested_fields_from_proto(options.fields, options.full_metadata),
         versioned_address: options.versioned_address,
     }
 }
 
 pub fn list_versions_options_to_proto(options: &ListVersionsOptions) -> pb::ListVersionsOptions {
-    pb::ListVersionsOptions {
-        max_results: options.max_results,
-        page_token: options.page_token.clone().unwrap_or_default(),
-    }
+    let ListVersionsOptions {} = options;
+    pb::ListVersionsOptions {}
 }
 
 pub fn list_versions_options_from_proto(
     options: Option<pb::ListVersionsOptions>,
 ) -> ListVersionsOptions {
-    let options = options.unwrap_or_default();
-    ListVersionsOptions {
-        max_results: options.max_results,
-        page_token: nonempty(options.page_token),
-    }
+    let _ = options;
+    ListVersionsOptions {}
+}
+
+/// Entries per `List` / `ListVersions` frame the daemon sends. A frame is the
+/// unit of backpressure on the wire: the daemon does not pull the next entry
+/// from its stack until the previous frame has been accepted by the channel.
+pub const LIST_FRAME_ENTRIES: usize = 256;
+
+/// Decode one streamed `List` / `ListVersions` frame into its entries.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`]
+/// when an entry's address does not parse or its kind is unspecified.
+pub fn list_frame_items_from_proto(
+    items: Vec<pb::ObjectInfo>,
+) -> ovstorage_plugin::Result<Vec<ObjectInfo>> {
+    items
+        .into_iter()
+        .map(|item| object_info_from_proto(Some(item)))
+        .collect()
 }
 
 pub fn create_directory_options_to_proto(
@@ -570,28 +601,10 @@ pub fn access_decision_from_proto(decision: Option<pb::AccessDecision>) -> Acces
     }
 }
 
-pub fn list_page_to_proto(page: &ListPage) -> pb::ListPage {
-    pb::ListPage {
-        items: page.items.iter().map(object_info_to_proto).collect(),
-        next_page_token: page.next_page_token.clone().unwrap_or_default(),
-    }
-}
-
-pub fn list_page_from_proto(page: Option<pb::ListPage>) -> ovstorage_plugin::Result<ListPage> {
-    let page = page.unwrap_or_default();
-    Ok(ListPage {
-        items: page
-            .items
-            .into_iter()
-            .map(|item| object_info_from_proto(Some(item)))
-            .collect::<ovstorage_plugin::Result<Vec<_>>>()?,
-        next_page_token: nonempty(page.next_page_token),
-    })
-}
-
 pub fn address_root_to_proto(root: &AddressRoot) -> pb::AddressRoot {
     pb::AddressRoot {
         address: object_address_to_proto(&root.address),
+        case_insensitive: root.case_insensitive,
         display_name: root.display_name.clone().unwrap_or_default(),
         backend_kind: root.backend_kind.clone(),
         connection_id: root
@@ -613,7 +626,12 @@ pub fn address_root_from_proto(root: pb::AddressRoot) -> ovstorage_plugin::Resul
         .transpose()?
         .unwrap_or_else(ovstorage_plugin::Capabilities::empty);
     Ok(AddressRoot {
+        // The broker wire has no per-root services field (9 and 10 are
+        // reserved); a pre-change broker's values for them are ignored.
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
         address: object_address_from_proto(root.address)?,
+        case_insensitive: root.case_insensitive,
         display_name: nonempty(root.display_name),
         backend_kind: if root.backend_kind.is_empty() {
             "broker".into()
@@ -686,6 +704,8 @@ pub fn address_roots_change_from_proto(
 /// per-route profile, not a generic always-true mask.
 pub fn capabilities_to_proto(caps: &ovstorage_plugin::Capabilities) -> pb::Capabilities {
     pb::Capabilities {
+        list_entry_fields: caps.list_entry_fields.bits(),
+        stat_fields: caps.stat_fields.bits(),
         supports_if_match_write: caps.supports_if_match_write,
         supports_no_overwrite_write: caps.supports_no_overwrite_write,
         supports_native_metadata_patch: caps.supports_native_metadata_patch,
@@ -713,13 +733,13 @@ pub fn capabilities_to_proto(caps: &ovstorage_plugin::Capabilities) -> pb::Capab
         supports_access_check: caps.supports_access_check,
         supports_watch_directory: caps.supports_watch_directory,
         watch_directory_kinds: Some(change_kind_set_to_proto(&caps.watch_directory_kinds)),
-        watch_directory_resumable: caps.watch_directory_resumable,
         watch_directory_max_lag_millis: caps.watch_directory_max_lag.map(|d| d.as_millis() as u64),
         redirect_size_threshold: caps.redirect_size_threshold,
         supports_write: caps.supports_write,
         supports_write_stream: caps.supports_write_stream,
         supports_write_redirect: caps.supports_write_redirect,
         supports_delete: caps.supports_delete,
+        supports_if_match_delete: Some(caps.supports_if_match_delete),
         supports_create_directory: caps.supports_create_directory,
         supports_delete_directory: caps.supports_delete_directory,
     }
@@ -734,6 +754,11 @@ pub fn capabilities_from_proto(
             match pb::VersionListOrder::try_from(value)
                 .map_err(|_| invalid_argument("unknown VersionListOrder"))?
             {
+                // Absence already means "no order declared"; a present value that
+                // names none is malformed, not a stand-in for `Newest`.
+                pb::VersionListOrder::Unspecified => {
+                    return Err(invalid_argument("VersionListOrder is unspecified"));
+                }
                 pb::VersionListOrder::Newest => ovstorage_plugin::VersionListOrder::Newest,
                 pb::VersionListOrder::Oldest => ovstorage_plugin::VersionListOrder::Oldest,
                 pb::VersionListOrder::Unordered => ovstorage_plugin::VersionListOrder::Unordered,
@@ -741,6 +766,8 @@ pub fn capabilities_from_proto(
         ),
     };
     Ok(ovstorage_plugin::Capabilities {
+        list_entry_fields: InfoFields::from_bits_truncate(caps.list_entry_fields),
+        stat_fields: InfoFields::from_bits_truncate(caps.stat_fields),
         supports_if_match_write: caps.supports_if_match_write,
         supports_no_overwrite_write: caps.supports_no_overwrite_write,
         supports_native_metadata_patch: caps.supports_native_metadata_patch,
@@ -756,9 +783,6 @@ pub fn capabilities_from_proto(
         supports_atomic_rename: caps.supports_atomic_rename,
         has_real_directories: caps.has_real_directories,
         supports_list: caps.supports_list,
-        // Streaming is a client-side adaptation of this unchanged unary List
-        // protocol and therefore has no independent wire field.
-        supports_list_stream: false,
         wants_list_backed_stat: caps.wants_list_backed_stat,
         supports_recursive_list: caps.supports_recursive_list,
         populates_subdirectory_metadata: caps.populates_subdirectory_metadata,
@@ -771,7 +795,6 @@ pub fn capabilities_from_proto(
             .watch_directory_kinds
             .map(change_kind_set_from_proto)
             .unwrap_or_else(ovstorage_plugin::ChangeKindSet::empty),
-        watch_directory_resumable: caps.watch_directory_resumable,
         watch_directory_max_lag: caps
             .watch_directory_max_lag_millis
             .map(std::time::Duration::from_millis),
@@ -780,6 +803,9 @@ pub fn capabilities_from_proto(
         supports_write_stream: caps.supports_write_stream,
         supports_write_redirect: caps.supports_write_redirect,
         supports_delete: caps.supports_delete,
+        supports_if_match_delete: caps
+            .supports_if_match_delete
+            .unwrap_or(caps.supports_delete),
         supports_create_directory: caps.supports_create_directory,
         supports_delete_directory: caps.supports_delete_directory,
     })
@@ -915,11 +941,6 @@ pub fn watch_directory_request_to_proto(
         prefix: object_address_to_proto(prefix),
         recursive: options.recursive,
         include_metadata_changes: options.include_metadata_changes,
-        since: options
-            .since
-            .as_ref()
-            .map(|cursor| cursor.0.clone())
-            .unwrap_or_default(),
         poll_interval_millis: options.poll_interval.as_millis() as u64,
     }
 }
@@ -930,13 +951,13 @@ pub fn watch_directory_options_from_proto(
     WatchDirectoryOptions {
         recursive: request.recursive,
         include_metadata_changes: request.include_metadata_changes,
-        since: (!request.since.is_empty()).then_some(WatchDirectoryCursor(request.since.clone())),
         poll_interval: Duration::from_millis(request.poll_interval_millis.max(1)),
     }
 }
 
 pub fn change_event_to_proto(event: &ovstorage_plugin::ChangeEvent) -> pb::ChangeEvent {
     let event = match event {
+        ovstorage_plugin::ChangeEvent::Opened => pb::change_event::Event::Opened(pb::Empty {}),
         ovstorage_plugin::ChangeEvent::Object {
             address,
             kind,
@@ -945,7 +966,6 @@ pub fn change_event_to_proto(event: &ovstorage_plugin::ChangeEvent) -> pb::Chang
             size,
             mtime,
             at,
-            cursor,
         } => pb::change_event::Event::Object(pb::ObjectChange {
             address: object_address_to_proto(address),
             kind: change_kind_to_proto(*kind) as i32,
@@ -954,12 +974,10 @@ pub fn change_event_to_proto(event: &ovstorage_plugin::ChangeEvent) -> pb::Chang
             size: *size,
             mtime_unix_millis: mtime.map(system_time_to_millis),
             at_unix_millis: system_time_to_millis_u64(*at),
-            cursor: cursor.0.clone(),
         }),
-        ovstorage_plugin::ChangeEvent::Lapsed { since, cursor } => {
+        ovstorage_plugin::ChangeEvent::Lapsed { since } => {
             pb::change_event::Event::Lapsed(pb::LapsedChange {
                 since_unix_millis: since.map(system_time_to_millis_u64),
-                cursor: cursor.0.clone(),
             })
         }
     };
@@ -982,12 +1000,11 @@ pub fn change_event_from_proto(
             size: object.size,
             mtime: object.mtime_unix_millis.map(millis_to_system_time),
             at: millis_to_system_time_u64(object.at_unix_millis),
-            cursor: WatchDirectoryCursor(object.cursor),
         }),
         pb::change_event::Event::Lapsed(lapsed) => Ok(ovstorage_plugin::ChangeEvent::Lapsed {
             since: lapsed.since_unix_millis.map(millis_to_system_time_u64),
-            cursor: WatchDirectoryCursor(lapsed.cursor),
         }),
+        pb::change_event::Event::Opened(_) => Ok(ovstorage_plugin::ChangeEvent::Opened),
     }
 }
 
@@ -1189,6 +1206,7 @@ fn error_code_to_status_code(code: ErrorCode) -> tonic::Code {
         | ErrorCode::CredentialExpired
         | ErrorCode::CredentialUnavailable => tonic::Code::Unauthenticated,
         ErrorCode::InvalidArgument => tonic::Code::InvalidArgument,
+        ErrorCode::ReadCapExceeded => tonic::Code::InvalidArgument,
         ErrorCode::Unsupported => tonic::Code::Unimplemented,
         ErrorCode::BrokerUnavailable
         | ErrorCode::Transient
@@ -1465,12 +1483,14 @@ fn write_redirect_from_proto(
 
 fn response_parsing_to_proto(parsing: &ovstorage_plugin::ResponseParsing) -> pb::ResponseParsing {
     pb::ResponseParsing {
+        declared_etag: parsing.declared_etag.clone(),
         etag_header: parsing.etag_header.clone(),
         version_header: parsing.version_header.clone(),
         size_header: parsing.size_header.clone(),
         mtime_header: parsing.mtime_header.clone(),
         mtime_format: mtime_format_to_proto(parsing.mtime_format) as i32,
         system_metadata_headers: parsing.system_metadata_headers.clone(),
+        user_metadata_header_prefixes: parsing.user_metadata_header_prefixes.clone(),
         content_checksum_header: parsing.content_checksum_header.clone(),
         content_checksum_algorithm: parsing
             .content_checksum_algorithm
@@ -1501,12 +1521,14 @@ fn response_parsing_from_proto(
         .map(ChecksumAlgorithm::new)
         .transpose()?;
     Ok(ovstorage_plugin::ResponseParsing {
+        declared_etag: parsing.declared_etag,
         etag_header: parsing.etag_header,
         version_header: parsing.version_header,
         size_header: parsing.size_header,
         mtime_header: parsing.mtime_header,
         mtime_format: mtime_format_from_proto(parsing.mtime_format)?,
         system_metadata_headers: parsing.system_metadata_headers,
+        user_metadata_header_prefixes: parsing.user_metadata_header_prefixes,
         content_checksum_header: parsing.content_checksum_header,
         content_checksum_algorithm,
         checksum_headers,
@@ -1524,6 +1546,9 @@ fn mtime_format_to_proto(format: ovstorage_plugin::MtimeFormat) -> pb::MtimeForm
 
 fn mtime_format_from_proto(value: i32) -> ovstorage_plugin::Result<ovstorage_plugin::MtimeFormat> {
     match pb::MtimeFormat::try_from(value) {
+        Ok(pb::MtimeFormat::Unspecified) => Err(invalid_argument(
+            "ResponseParsing.mtime_format is unspecified",
+        )),
         Ok(pb::MtimeFormat::Rfc1123) => Ok(ovstorage_plugin::MtimeFormat::Rfc1123),
         Ok(pb::MtimeFormat::Iso8601) => Ok(ovstorage_plugin::MtimeFormat::Iso8601),
         Ok(pb::MtimeFormat::UnixSeconds) => Ok(ovstorage_plugin::MtimeFormat::UnixSeconds),
@@ -1611,8 +1636,11 @@ fn address_visibility_from_proto(visibility: i32) -> AddressVisibility {
     match pb::AddressVisibility::try_from(visibility) {
         Ok(pb::AddressVisibility::Visible) => AddressVisibility::Visible,
         Ok(pb::AddressVisibility::Hidden) => AddressVisibility::Hidden,
-        Ok(pb::AddressVisibility::Suppressed) => AddressVisibility::Suppressed,
-        Err(_) => AddressVisibility::Suppressed,
+        // An omitted or unknown visibility fails closed: a root nobody declared
+        // visible is not offered to callers.
+        Ok(pb::AddressVisibility::Suppressed | pb::AddressVisibility::Unspecified) | Err(_) => {
+            AddressVisibility::Suppressed
+        }
     }
 }
 
@@ -1627,6 +1655,9 @@ fn change_kind_to_proto(kind: ovstorage_plugin::ChangeKind) -> pb::ChangeKind {
 
 fn change_kind_from_proto(kind: i32) -> ovstorage_plugin::Result<ovstorage_plugin::ChangeKind> {
     match pb::ChangeKind::try_from(kind) {
+        Ok(pb::ChangeKind::Unspecified) => {
+            Err(invalid_argument("ObjectChange.kind is unspecified"))
+        }
         Ok(pb::ChangeKind::Created) => Ok(ovstorage_plugin::ChangeKind::Created),
         Ok(pb::ChangeKind::Modified) => Ok(ovstorage_plugin::ChangeKind::Modified),
         Ok(pb::ChangeKind::Deleted) => Ok(ovstorage_plugin::ChangeKind::Deleted),
@@ -1727,6 +1758,7 @@ fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::ContentChecksumMismatch => "ContentChecksumMismatch",
         ErrorCode::PluginRejected => "PluginRejected",
         ErrorCode::PartialCompletion => "PartialCompletion",
+        ErrorCode::ReadCapExceeded => "ReadCapExceeded",
         // Defensive: a future ErrorCode variant surfaces as a generic
         // wire name rather than failing to compile a published binary.
         // Add the explicit arm above when the variant lands.
@@ -1777,6 +1809,7 @@ fn error_code_from_name(name: &str) -> Option<ErrorCode> {
         "ContentChecksumMismatch" => Some(ErrorCode::ContentChecksumMismatch),
         "PluginRejected" => Some(ErrorCode::PluginRejected),
         "PartialCompletion" => Some(ErrorCode::PartialCompletion),
+        "ReadCapExceeded" => Some(ErrorCode::ReadCapExceeded),
         _ => None,
     }
 }
@@ -1804,9 +1837,144 @@ fn status_code_to_error_code(code: tonic::Code) -> ErrorCode {
 mod tests {
     use super::*;
 
+    /// A wire `ObjectInfo` that names its kind, so a test about another field is
+    /// not decided by the kind a default-built message leaves unspecified.
+    fn wire_object_info(address: &str) -> pb::ObjectInfo {
+        pb::ObjectInfo {
+            address: address.into(),
+            kind: pb::ObjectKind::File as i32,
+            ..Default::default()
+        }
+    }
+
+    /// A wire `ResponseParsing` that names its mtime format, for the same reason.
+    fn wire_response_parsing() -> pb::ResponseParsing {
+        pb::ResponseParsing {
+            mtime_format: pb::MtimeFormat::Rfc1123 as i32,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn protocol_version_is_v2() {
         assert_eq!(PROTOCOL_V2, ProtocolVersion { major: 2, minor: 0 });
+    }
+
+    #[test]
+    fn address_root_case_rule_survives_wire_encoding() {
+        use prost::Message;
+
+        for case_insensitive in [false, true] {
+            let wire = pb::AddressRoot {
+                address: "file:///C:/Data/".into(),
+                case_insensitive,
+                ..Default::default()
+            };
+            let decoded = pb::AddressRoot::decode(wire.encode_to_vec().as_slice()).unwrap();
+            let root = address_root_from_proto(decoded).unwrap();
+            assert_eq!(root.case_insensitive, case_insensitive);
+            assert_eq!(
+                address_root_to_proto(&root).case_insensitive,
+                case_insensitive
+            );
+        }
+    }
+
+    /// A broker built before fields 9 and 10 were reserved sent a root's
+    /// services there. Its `AddressRoot` still decodes, and those fields are
+    /// ignored: the decoded root has no services and a zero refresh time.
+    #[test]
+    fn address_root_from_a_pre_reservation_broker_ignores_fields_9_and_10() {
+        use prost::Message;
+
+        let mut bytes = pb::AddressRoot {
+            address: "https://storage.example/".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // Field 9, length-delimited: an old `ServiceEntry` whose field 1
+        // (`kind`) is "live".
+        let entry = [0x0a, 0x04, b'l', b'i', b'v', b'e'];
+        bytes.push(9 << 3 | 2);
+        bytes.push(entry.len() as u8);
+        bytes.extend_from_slice(&entry);
+        // Field 10, varint: `services_refreshed_at_unix_nanos` = 42.
+        bytes.extend_from_slice(&[10 << 3, 42]);
+
+        let decoded = pb::AddressRoot::decode(bytes.as_slice()).expect("the old encoding decodes");
+        assert_eq!(decoded.address, "https://storage.example/");
+        let root = address_root_from_proto(decoded).unwrap();
+        assert!(root.services.is_empty());
+        assert_eq!(root.services_refreshed_at_unix_nanos, 0);
+        assert_eq!(root.address.as_str(), "https://storage.example/");
+    }
+
+    #[test]
+    fn address_root_without_case_field_decodes_as_exact() {
+        use prost::Message;
+
+        // A producer predating tag 8 sends only the address (tag 1) here.
+        let address = b"file:///C:/Data/";
+        let mut bytes = vec![0x0a, address.len() as u8];
+        bytes.extend_from_slice(address);
+        let wire = pb::AddressRoot::decode(bytes.as_slice()).unwrap();
+        assert!(!address_root_from_proto(wire).unwrap().case_insensitive);
+    }
+
+    #[test]
+    fn capability_field_sets_round_trip_and_default_to_empty() {
+        let absent = capabilities_from_proto(through_wire(&pb::Capabilities::default())).unwrap();
+        assert_eq!(absent.list_entry_fields, InfoFields::empty());
+        assert_eq!(absent.stat_fields, InfoFields::empty());
+
+        let mut caps = ovstorage_plugin::Capabilities::empty();
+        caps.list_entry_fields = InfoFields::SIZE | InfoFields::ETAG;
+        caps.stat_fields = InfoFields::USER_METADATA;
+        let mut proto = capabilities_to_proto(&caps);
+        assert_eq!(proto.list_entry_fields, caps.list_entry_fields.bits());
+        assert_eq!(proto.stat_fields, caps.stat_fields.bits());
+        proto.list_entry_fields |= 1 << 31;
+        proto.stat_fields |= 1 << 31;
+        let decoded = capabilities_from_proto(through_wire(&proto)).unwrap();
+        assert_eq!(decoded.list_entry_fields, caps.list_entry_fields);
+        assert_eq!(decoded.stat_fields, caps.stat_fields);
+    }
+
+    #[test]
+    fn missing_if_match_delete_capability_decodes_as_delete_available() {
+        let mut proto = pb::Capabilities {
+            supports_delete: true,
+            ..Default::default()
+        };
+        proto.supports_if_match_delete = None;
+
+        let caps = capabilities_from_proto(proto).unwrap();
+        assert!(caps.supports_delete);
+        assert!(caps.supports_if_match_delete);
+
+        let explicit_false = pb::Capabilities {
+            supports_delete: true,
+            supports_if_match_delete: Some(false),
+            ..Default::default()
+        };
+        let caps = capabilities_from_proto(explicit_false).unwrap();
+        assert!(caps.supports_delete);
+        assert!(!caps.supports_if_match_delete);
+    }
+
+    #[test]
+    fn read_options_pin_and_range_survive_protobuf_wire() {
+        let options = ReadOptions {
+            if_match: Some("opaque:version/42".into()),
+            range: Some(ovstorage_plugin::ByteRange {
+                start: 3,
+                end_inclusive: Some(7),
+            }),
+            ..Default::default()
+        };
+        let decoded = read_options_from_proto(Some(through_wire(&read_options_to_proto(&options))));
+        assert_eq!(decoded.if_match, options.if_match);
+        assert_eq!(decoded.range, options.range);
     }
 
     #[test]
@@ -1852,10 +2020,9 @@ mod tests {
             (2, EtagStrength::Weak),
         ] {
             let proto = pb::ObjectInfo {
-                address: "file:///tmp/x".into(),
                 etag: Some("e1".into()),
                 etag_strength: raw_strength,
-                ..Default::default()
+                ..wire_object_info("file:///tmp/x")
             };
 
             let info = object_info_from_proto(Some(proto)).unwrap();
@@ -1933,12 +2100,9 @@ mod tests {
     fn object_info_proto_defaults_decode_fail_safe() {
         // A peer that omits `etag_strength` leaves prost's enum zero value. It
         // must remain untrusted on decode, and an omitted `versioned_address`
-        // means "no pin" rather than an empty one.
-        let proto = pb::ObjectInfo {
-            address: "file:///tmp/x".into(),
-            ..Default::default()
-        };
-        let info = object_info_from_proto(Some(proto)).unwrap();
+        // means "no pin" rather than an empty one. The kind is named on the
+        // wire here because an omitted one is refused, which another test pins.
+        let info = object_info_from_proto(Some(wire_object_info("file:///tmp/x"))).unwrap();
         assert_eq!(info.kind, ObjectKind::File);
         assert_eq!(info.etag_strength, EtagStrength::Unspecified);
         assert_eq!(info.versioned_address, None);
@@ -1946,11 +2110,13 @@ mod tests {
 
     #[test]
     fn malformed_versioned_address_fails_decode() {
+        // The same message without a pin decodes, so each failure below is the
+        // pin's and not something else the message leaves unset.
+        assert!(object_info_from_proto(Some(wire_object_info("file:///tmp/x"))).is_ok());
         for malformed in ["", "not a url"] {
             let proto = pb::ObjectInfo {
-                address: "file:///tmp/x".into(),
                 versioned_address: Some(malformed.into()),
-                ..Default::default()
+                ..wire_object_info("file:///tmp/x")
             };
             assert!(
                 object_info_from_proto(Some(proto)).is_err(),
@@ -1960,27 +2126,35 @@ mod tests {
     }
 
     #[test]
-    fn stat_and_list_options_round_trip_versioned_address() {
+    fn stat_and_list_options_round_trip_fields_and_versioned_address() {
         assert!(!stat_options_from_proto(None).versioned_address);
         assert!(!list_options_from_proto(None).versioned_address);
-        for full_metadata in [false, true] {
+        for fields in [
+            InfoFields::empty(),
+            InfoFields::SIZE,
+            InfoFields::CHECKSUMS,
+            InfoFields::ETAG | InfoFields::MTIME,
+            InfoFields::all(),
+        ] {
             for versioned_address in [false, true] {
                 let stat = StatOptions {
-                    full_metadata,
+                    fields,
                     versioned_address,
                 };
-                let proto = stat_options_to_proto(&stat);
+                let proto = through_wire(&stat_options_to_proto(&stat));
+                assert_eq!(proto.fields, fields.bits());
+                assert_eq!(proto.full_metadata, !fields.is_empty());
                 assert_eq!(proto.versioned_address, versioned_address);
                 assert_eq!(stat_options_from_proto(Some(proto)), stat);
 
                 let list = ListOptions {
                     recursive: true,
-                    max_results: Some(3),
-                    page_token: Some("token".into()),
-                    full_metadata,
+                    fields,
                     versioned_address,
                 };
-                let proto = list_options_to_proto(&list);
+                let proto = through_wire(&list_options_to_proto(&list));
+                assert_eq!(proto.fields, fields.bits());
+                assert_eq!(proto.full_metadata, !fields.is_empty());
                 assert_eq!(proto.versioned_address, versioned_address);
                 assert_eq!(list_options_from_proto(Some(proto)), list);
             }
@@ -1988,11 +2162,45 @@ mod tests {
     }
 
     #[test]
+    fn stat_and_list_use_legacy_full_metadata_only_when_fields_is_zero() {
+        let unknown = 1 << 31;
+        let legacy_fields = InfoFields::SIZE
+            | InfoFields::MTIME
+            | InfoFields::ETAG
+            | InfoFields::PERMISSIONS
+            | InfoFields::MODIFIED_BY;
+        for (fields, full_metadata, expected) in [
+            (0, true, legacy_fields),
+            (0, false, InfoFields::empty()),
+            (unknown, true, InfoFields::empty()),
+            (unknown | InfoFields::ETAG.bits(), false, InfoFields::ETAG),
+        ] {
+            let stat = pb::StatOptions {
+                fields,
+                full_metadata,
+                ..Default::default()
+            };
+            assert_eq!(
+                stat_options_from_proto(Some(through_wire(&stat))).fields,
+                expected
+            );
+            let list = pb::ListOptions {
+                fields,
+                full_metadata,
+                ..Default::default()
+            };
+            assert_eq!(
+                list_options_from_proto(Some(through_wire(&list))).fields,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn unknown_etag_strength_decodes_as_unspecified() {
         let proto = pb::ObjectInfo {
-            address: "file:///tmp/x".into(),
             etag_strength: 99,
-            ..Default::default()
+            ..wire_object_info("file:///tmp/x")
         };
         let info = object_info_from_proto(Some(proto)).unwrap();
         assert_eq!(info.etag_strength, EtagStrength::Unspecified);
@@ -2099,6 +2307,7 @@ mod tests {
             "x-amz-checksum-crc32c".into(),
         );
         let parsing = ResponseParsing {
+            declared_etag: Some("identity-1".into()),
             etag_header: Some("x-amz-etag".into()),
             etag_strength: EtagStrength::Strong,
             version_header: Some("x-amz-version-id".into()),
@@ -2106,6 +2315,7 @@ mod tests {
             mtime_header: Some("x-amz-mtime".into()),
             mtime_format: MtimeFormat::Iso8601,
             system_metadata_headers: vec!["x-meta-storage-class".into()],
+            user_metadata_header_prefixes: vec!["x-amz-meta-".into()],
             content_checksum_header: Some("x-amz-content-sha256".into()),
             content_checksum_algorithm: Some(ChecksumAlgorithm::new("sha256").unwrap()),
             checksum_headers,
@@ -2136,7 +2346,7 @@ mod tests {
     fn response_parsing_unknown_etag_strength_is_unspecified() {
         let parsing = pb::ResponseParsing {
             etag_strength: i32::MAX,
-            ..Default::default()
+            ..wire_response_parsing()
         };
 
         let parsing = response_parsing_from_proto(parsing).unwrap();
@@ -2479,6 +2689,7 @@ mod tests {
             (ErrorCode::IntegrityFailure, tonic::Code::DataLoss),
             (ErrorCode::CacheCorrupt, tonic::Code::DataLoss),
             (ErrorCode::Internal, tonic::Code::Internal),
+            (ErrorCode::ReadCapExceeded, tonic::Code::InvalidArgument),
         ];
         for (code, expected) in cases {
             let status = error_to_status(Error::new(*code, "x"));
@@ -2493,6 +2704,10 @@ mod tests {
 
     #[test]
     fn unknown_address_visibility_falls_closed_to_suppressed() {
+        assert_eq!(
+            address_visibility_from_proto(pb::AddressVisibility::Unspecified as i32),
+            AddressVisibility::Suppressed
+        );
         assert_eq!(
             address_visibility_from_proto(i32::MAX),
             AddressVisibility::Suppressed
@@ -2526,7 +2741,6 @@ mod tests {
                 size: None,
                 mtime_unix_millis: None,
                 at_unix_millis: 0,
-                cursor: vec![],
             })),
         };
         let err = change_event_from_proto(Some(proto)).unwrap_err();
@@ -2545,7 +2759,6 @@ mod tests {
             size: Some(4096),
             mtime: Some(mtime),
             at,
-            cursor: WatchDirectoryCursor(b"cur".to_vec()),
         };
         let wire = change_event_to_proto(&original);
         let restored = change_event_from_proto(Some(wire)).unwrap();
@@ -2631,5 +2844,452 @@ mod tests {
         assert_eq!(proto.mtime_unix_millis, Some(-12_345));
         let back = object_info_from_proto(Some(proto)).unwrap();
         assert_eq!(back.mtime, Some(pre_epoch));
+    }
+
+    #[test]
+    fn change_event_opened_round_trips() {
+        let wire = change_event_to_proto(&ovstorage_plugin::ChangeEvent::Opened);
+        let restored = change_event_from_proto(Some(wire)).unwrap();
+        assert_eq!(restored, ovstorage_plugin::ChangeEvent::Opened);
+    }
+
+    /// Encode then decode, so a field the sender left at its zero is absent from
+    /// the bytes, as it is from a peer that never set it.
+    fn through_wire<M: Message + Default>(message: &M) -> M {
+        M::decode(message.encode_to_vec().as_slice())
+            .expect("a prost message decodes its own encoding")
+    }
+
+    /// The enums declared in `proto`, or why one of them does not reserve zero
+    /// for an `_UNSPECIFIED` member. A layout the scan cannot read (an enum
+    /// closed on its opening line, say) is an error, never a pass.
+    fn enums_reserving_zero_for_unspecified(proto: &str) -> Result<Vec<String>, String> {
+        // The enum being read and how many zero members it has declared so far.
+        let mut current: Option<(String, usize)> = None;
+        let mut enums = Vec::new();
+        for raw in proto.lines() {
+            let line = raw.split("//").next().unwrap_or_default().trim();
+            let mut words = line.split_whitespace();
+            if words.next() == Some("enum") {
+                let name = words
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches('{')
+                    .to_string();
+                if current.is_some() {
+                    return Err(format!("enum {name} opens inside another enum"));
+                }
+                enums.push(name.clone());
+                current = Some((name, 0));
+            } else if line.starts_with('}') {
+                if let Some((name, zeros)) = current.take()
+                    && zeros != 1
+                {
+                    return Err(format!(
+                        "enum {name} declares {zeros} zero members, not exactly one"
+                    ));
+                }
+            } else if let Some((name, zeros)) = current.as_mut()
+                && let Some((member, tag)) = line.trim_end_matches(';').split_once('=')
+                && tag.split_whitespace().next() == Some("0")
+            {
+                if !member.trim().ends_with("_UNSPECIFIED") {
+                    return Err(format!(
+                        "enum {name} has {} at zero, which every peer that omits the field appears to send",
+                        member.trim()
+                    ));
+                }
+                *zeros += 1;
+            }
+        }
+        match current {
+            Some((name, _)) => Err(format!("enum {name} is never closed")),
+            None => Ok(enums),
+        }
+    }
+
+    #[test]
+    fn the_zero_scan_rejects_every_layout_that_hides_a_real_zero() {
+        for (what, proto) in [
+            (
+                "a real value at zero",
+                "enum Kind {\n  KIND_FILE = 0;\n  KIND_DIR = 1;\n}\n",
+            ),
+            (
+                "tab-separated keyword",
+                "enum\tKind {\n\tKIND_FILE = 0;\n}\n",
+            ),
+            (
+                "a field option on the zero",
+                "enum Kind {\n  KIND_FILE = 0 [deprecated = true];\n}\n",
+            ),
+            (
+                "no zero member",
+                "enum Kind {\n  KIND_UNSPECIFIED = 1;\n}\n",
+            ),
+            (
+                "two zero members",
+                "enum Kind {\n  KIND_UNSPECIFIED = 0;\n  KIND_FILE = 0;\n}\n",
+            ),
+            (
+                "closed on its opening line",
+                "enum Kind { KIND_FILE = 0; }\n",
+            ),
+        ] {
+            assert!(
+                enums_reserving_zero_for_unspecified(proto).is_err(),
+                "the scan accepted {what}"
+            );
+        }
+        assert_eq!(
+            enums_reserving_zero_for_unspecified(
+                "enum Kind {\n  KIND_UNSPECIFIED = 0; // not set\n  KIND_FILE = 1;\n}\n"
+            ),
+            Ok(vec!["Kind".to_string()])
+        );
+    }
+
+    #[test]
+    fn every_enum_in_the_broker_proto_has_an_unspecified_zero() {
+        // Proto3 cannot tell an omitted field from its zero value, so a real value
+        // at zero is what every peer that omits the field appears to have sent.
+        const PROTO: &str = include_str!("../proto/ovstorage/v2/broker.proto");
+        let enums =
+            enums_reserving_zero_for_unspecified(PROTO).unwrap_or_else(|why| panic!("{why}"));
+        for name in [
+            "ObjectKind",
+            "IfDestExistsKind",
+            "VersionListOrder",
+            "AddressVisibility",
+            "MtimeFormat",
+            "ChangeKind",
+        ] {
+            assert!(
+                enums.iter().any(|seen| seen == name),
+                "the scan did not reach enum {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_is_the_unspecified_arm_of_the_renumbered_enums() {
+        // Independent of how the proto text is laid out: what the generated code
+        // reads zero as.
+        assert!(matches!(
+            pb::ObjectKind::try_from(0),
+            Ok(pb::ObjectKind::Unspecified)
+        ));
+        assert!(matches!(
+            pb::IfDestExistsKind::try_from(0),
+            Ok(pb::IfDestExistsKind::Unspecified)
+        ));
+        assert!(matches!(
+            pb::VersionListOrder::try_from(0),
+            Ok(pb::VersionListOrder::Unspecified)
+        ));
+        assert!(matches!(
+            pb::AddressVisibility::try_from(0),
+            Ok(pb::AddressVisibility::Unspecified)
+        ));
+        assert!(matches!(
+            pb::MtimeFormat::try_from(0),
+            Ok(pb::MtimeFormat::Unspecified)
+        ));
+        assert!(matches!(
+            pb::ChangeKind::try_from(0),
+            Ok(pb::ChangeKind::Unspecified)
+        ));
+    }
+
+    #[test]
+    fn renumbered_enums_keep_every_tag_but_the_zero() {
+        // The value that was zero moved to the next free tag and nothing else
+        // moved, so a peer on the previous schema never reads one value as another.
+        assert_eq!(
+            [
+                pb::ObjectKind::Unspecified as i32,
+                pb::ObjectKind::Directory as i32,
+                pb::ObjectKind::DirectoryMarker as i32,
+                pb::ObjectKind::DirectoryInferred as i32,
+                pb::ObjectKind::File as i32,
+            ],
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            [
+                pb::IfDestExistsKind::Unspecified as i32,
+                pb::IfDestExistsKind::Fail as i32,
+                pb::IfDestExistsKind::MatchEtag as i32,
+                pb::IfDestExistsKind::Overwrite as i32,
+            ],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            [
+                pb::VersionListOrder::Unspecified as i32,
+                pb::VersionListOrder::Oldest as i32,
+                pb::VersionListOrder::Unordered as i32,
+                pb::VersionListOrder::Newest as i32,
+            ],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            [
+                pb::AddressVisibility::Unspecified as i32,
+                pb::AddressVisibility::Hidden as i32,
+                pb::AddressVisibility::Suppressed as i32,
+                pb::AddressVisibility::Visible as i32,
+            ],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            [
+                pb::MtimeFormat::Unspecified as i32,
+                pb::MtimeFormat::Iso8601 as i32,
+                pb::MtimeFormat::UnixSeconds as i32,
+                pb::MtimeFormat::Rfc1123 as i32,
+            ],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            [
+                pb::ChangeKind::Unspecified as i32,
+                pb::ChangeKind::Modified as i32,
+                pb::ChangeKind::Deleted as i32,
+                pb::ChangeKind::MetadataChanged as i32,
+                pb::ChangeKind::Created as i32,
+            ],
+            [0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn an_explicit_overwrite_is_written_to_the_wire() {
+        // `Overwrite` is no longer the zero value, so it is sent: a present
+        // message with no kind is refused, not read as `Overwrite`.
+        let overwrite = if_dest_exists_to_proto(&IfDestExists::Overwrite).encode_to_vec();
+        assert_eq!(overwrite, [0x08, 0x03]);
+        let fail = if_dest_exists_to_proto(&IfDestExists::Fail).encode_to_vec();
+        assert_eq!(fail, [0x08, 0x01]);
+    }
+
+    #[test]
+    fn spi_values_map_to_their_pinned_wire_tags() {
+        // The table above pins the generated tags; these tie each SPI value to its
+        // tag, so a mapping that is wrong the same way in both directions still fails.
+        assert_eq!(object_kind_to_proto(ObjectKind::File) as i32, 4);
+        assert_eq!(object_kind_to_proto(ObjectKind::Directory) as i32, 1);
+        assert_eq!(if_dest_exists_to_proto(&IfDestExists::Overwrite).kind, 3);
+        assert_eq!(if_dest_exists_to_proto(&IfDestExists::Fail).kind, 1);
+        assert_eq!(
+            address_visibility_to_proto(AddressVisibility::Visible) as i32,
+            3
+        );
+        assert_eq!(
+            address_visibility_to_proto(AddressVisibility::Hidden) as i32,
+            1
+        );
+        assert_eq!(
+            mtime_format_to_proto(ovstorage_plugin::MtimeFormat::Rfc1123) as i32,
+            3
+        );
+        assert_eq!(
+            mtime_format_to_proto(ovstorage_plugin::MtimeFormat::Iso8601) as i32,
+            1
+        );
+        assert_eq!(
+            change_kind_to_proto(ovstorage_plugin::ChangeKind::Created) as i32,
+            4
+        );
+        assert_eq!(
+            change_kind_to_proto(ovstorage_plugin::ChangeKind::Modified) as i32,
+            1
+        );
+        let mut caps = capabilities_from_proto(pb::Capabilities::default()).unwrap();
+        caps.version_list_order = Some(ovstorage_plugin::VersionListOrder::Newest);
+        assert_eq!(capabilities_to_proto(&caps).version_list_order, Some(3));
+        caps.version_list_order = Some(ovstorage_plugin::VersionListOrder::Oldest);
+        assert_eq!(capabilities_to_proto(&caps).version_list_order, Some(1));
+    }
+
+    #[test]
+    fn an_unknown_object_kind_still_decodes_as_a_file() {
+        // A kind a newer peer adds reads as a file, as it did before the zero was
+        // freed; only the unspecified zero is refused.
+        assert_eq!(object_kind_from_proto(i32::MAX).unwrap(), ObjectKind::File);
+        assert_eq!(object_kind_from_proto(-1).unwrap(), ObjectKind::File);
+    }
+
+    #[test]
+    fn copy_and_rename_options_refuse_an_if_dest_that_names_no_kind() {
+        let kindless = Some(pb::IfDestExists::default());
+        let copy = through_wire(&pb::CopyOptions {
+            if_dest: kindless.clone(),
+            ..Default::default()
+        });
+        assert_eq!(
+            copy_options_from_proto(Some(copy)).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+        let rename = through_wire(&pb::RenameOptions {
+            if_dest: kindless,
+            ..Default::default()
+        });
+        assert_eq!(
+            rename_options_from_proto(Some(rename)).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // Absent options and an absent `if_dest` still mean overwrite.
+        assert_eq!(
+            copy_options_from_proto(None).unwrap().if_dest,
+            IfDestExists::Overwrite
+        );
+        assert_eq!(
+            rename_options_from_proto(None).unwrap().if_dest,
+            IfDestExists::Overwrite
+        );
+        assert_eq!(
+            copy_options_from_proto(Some(pb::CopyOptions::default()))
+                .unwrap()
+                .if_dest,
+            IfDestExists::Overwrite
+        );
+
+        // A named kind passes through both.
+        for original in [
+            IfDestExists::Overwrite,
+            IfDestExists::Fail,
+            IfDestExists::MatchEtag("etag-x".into()),
+        ] {
+            let copy = through_wire(&pb::CopyOptions {
+                if_dest: Some(if_dest_exists_to_proto(&original)),
+                ..Default::default()
+            });
+            assert_eq!(
+                copy_options_from_proto(Some(copy)).unwrap().if_dest,
+                original
+            );
+            let rename = through_wire(&pb::RenameOptions {
+                if_dest: Some(if_dest_exists_to_proto(&original)),
+                ..Default::default()
+            });
+            assert_eq!(
+                rename_options_from_proto(Some(rename)).unwrap().if_dest,
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_enum_fields_are_refused_or_fail_closed() {
+        let info = through_wire(&pb::ObjectInfo {
+            address: "file:///tmp/x".into(),
+            ..Default::default()
+        });
+        assert_eq!(info.kind, pb::ObjectKind::Unspecified as i32);
+        assert_eq!(
+            object_info_from_proto(Some(info)).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // A present `IfDestExists` that names no kind; an absent one stays `Overwrite`.
+        let options = through_wire(&pb::WriteOptions {
+            if_dest: Some(pb::IfDestExists::default()),
+            ..Default::default()
+        });
+        assert!(
+            options.if_dest.is_some(),
+            "an empty message is still present on the wire"
+        );
+        assert_eq!(
+            write_options_from_proto(Some(options)).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // A declared order of zero names none; an absent order is still "none declared".
+        let caps = through_wire(&pb::Capabilities {
+            version_list_order: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            caps.version_list_order,
+            Some(pb::VersionListOrder::Unspecified as i32)
+        );
+        assert_eq!(
+            capabilities_from_proto(caps).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+        let caps = through_wire(&pb::Capabilities::default());
+        assert_eq!(
+            capabilities_from_proto(caps).unwrap().version_list_order,
+            None
+        );
+
+        let root = through_wire(&pb::AddressRoot {
+            address: "file:///tmp/".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            address_root_from_proto(root).unwrap().visibility,
+            AddressVisibility::Suppressed
+        );
+
+        let parsing = through_wire(&pb::ResponseParsing::default());
+        assert_eq!(
+            response_parsing_from_proto(parsing).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+
+        let change = through_wire(&pb::ChangeEvent {
+            event: Some(pb::change_event::Event::Object(pb::ObjectChange {
+                address: "file:///tmp/x".into(),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(
+            change_event_from_proto(Some(change)).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn explicit_values_of_the_renumbered_enums_round_trip() {
+        for visibility in [
+            AddressVisibility::Visible,
+            AddressVisibility::Hidden,
+            AddressVisibility::Suppressed,
+        ] {
+            let wire = address_visibility_to_proto(visibility) as i32;
+            assert_eq!(address_visibility_from_proto(wire), visibility);
+        }
+        for format in [
+            ovstorage_plugin::MtimeFormat::Rfc1123,
+            ovstorage_plugin::MtimeFormat::Iso8601,
+            ovstorage_plugin::MtimeFormat::UnixSeconds,
+        ] {
+            let wire = mtime_format_to_proto(format) as i32;
+            assert_eq!(mtime_format_from_proto(wire).unwrap(), format);
+        }
+        for kind in [
+            ovstorage_plugin::ChangeKind::Created,
+            ovstorage_plugin::ChangeKind::Modified,
+            ovstorage_plugin::ChangeKind::Deleted,
+            ovstorage_plugin::ChangeKind::MetadataChanged,
+        ] {
+            let wire = change_kind_to_proto(kind) as i32;
+            assert_eq!(change_kind_from_proto(wire).unwrap(), kind);
+        }
+        for order in [
+            ovstorage_plugin::VersionListOrder::Newest,
+            ovstorage_plugin::VersionListOrder::Oldest,
+            ovstorage_plugin::VersionListOrder::Unordered,
+        ] {
+            let mut caps = capabilities_from_proto(pb::Capabilities::default()).unwrap();
+            caps.version_list_order = Some(order.clone());
+            let back =
+                capabilities_from_proto(through_wire(&capabilities_to_proto(&caps))).unwrap();
+            assert_eq!(back.version_list_order, Some(order));
+        }
     }
 }

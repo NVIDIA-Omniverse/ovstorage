@@ -30,7 +30,7 @@ static bool ovc_conn_string_is_utf8(const char *value)
     return value != NULL && ovc_utf8_is_valid(value, strlen(value));
 }
 
-static bool ovc_config_entries_reserve(OvStorage_ConnectionRequest *request)
+static bool ovc_config_entries_reserve(ovstorage_connection_request_t *request)
 {
     size_t capacity;
     ovc_config_entry *entries;
@@ -55,7 +55,7 @@ static bool ovc_config_entries_reserve(OvStorage_ConnectionRequest *request)
     return true;
 }
 
-static bool ovc_secret_entries_reserve(OvStorage_SecretBundle *bundle)
+static bool ovc_secret_entries_reserve(ovstorage_secret_bundle_t *bundle)
 {
     size_t capacity;
     ovc_secret_entry *entries;
@@ -78,7 +78,7 @@ static bool ovc_secret_entries_reserve(OvStorage_SecretBundle *bundle)
     return true;
 }
 
-static size_t ovc_config_entry_find(const OvStorage_ConnectionRequest *request,
+static size_t ovc_config_entry_find(const ovstorage_connection_request_t *request,
                                     const char *key)
 {
     size_t index;
@@ -91,7 +91,7 @@ static size_t ovc_config_entry_find(const OvStorage_ConnectionRequest *request,
     return SIZE_MAX;
 }
 
-static size_t ovc_secret_entry_find(const OvStorage_SecretBundle *bundle,
+static size_t ovc_secret_entry_find(const ovstorage_secret_bundle_t *bundle,
                                     const char *key)
 {
     size_t index;
@@ -132,7 +132,7 @@ static void ovc_secret_bytes_clear(ovc_secret_bytes *bytes)
     bytes->len = 0;
 }
 
-static void ovc_secret_bundle_clear(OvStorage_SecretBundle *bundle)
+static void ovc_secret_bundle_clear(ovstorage_secret_bundle_t *bundle)
 {
     size_t index;
 
@@ -141,7 +141,7 @@ static void ovc_secret_bundle_clear(OvStorage_SecretBundle *bundle)
     }
     for (index = 0; index < bundle->len; ++index) {
         free(bundle->entries[index].key);
-        ovstorage_secret_value_destroy(bundle->entries[index].value);
+        ovstorage_destroy_secret_value(bundle->entries[index].value);
     }
     free(bundle->entries);
     bundle->entries = NULL;
@@ -165,14 +165,36 @@ static void ovc_metadata_entries_destroy(const ovc_metadata_entry *entries,
     free((void *)entries);
 }
 
-static OvStorage_SecretValue *ovc_secret_value_create_bytes_kind(
+void ovc_service_entries_destroy(const ovstorage_service_entry_t *entries,
+                                 size_t len)
+{
+    size_t index;
+
+    if (entries == NULL) {
+        return;
+    }
+    for (index = 0; index < len; ++index) {
+        free((void *)entries[index].kind);
+        free((void *)entries[index].endpoint);
+        free((void *)entries[index].transport);
+        free((void *)entries[index].auth_realm);
+        free((void *)entries[index].auth_owning_target);
+        free((void *)entries[index].auth_connection_id);
+        free((void *)entries[index].provider);
+        ovc_metadata_entries_destroy(entries[index].metadata,
+                                     entries[index].metadata_len);
+    }
+    free((void *)entries);
+}
+
+static ovstorage_secret_value_t *ovc_secret_value_create_bytes_kind(
     ovc_secret_value_kind kind,
     const uint8_t *data,
     size_t len)
 {
-    OvStorage_SecretValue *value;
+    ovstorage_secret_value_t *value;
 
-    value = (OvStorage_SecretValue *)calloc(1, sizeof(*value));
+    value = (ovstorage_secret_value_t *)calloc(1, sizeof(*value));
     if (value == NULL) {
         return NULL;
     }
@@ -184,7 +206,7 @@ static OvStorage_SecretValue *ovc_secret_value_create_bytes_kind(
     return value;
 }
 
-OvStorage_SecretValue *ovstorage_secret_value_create_bytes(
+ovstorage_secret_value_t *ovstorage_create_secret_value_from_bytes(
     const uint8_t *data,
     size_t len)
 {
@@ -193,7 +215,7 @@ OvStorage_SecretValue *ovstorage_secret_value_create_bytes(
                                               len);
 }
 
-OvStorage_SecretValue *ovstorage_secret_value_create_file(
+ovstorage_secret_value_t *ovstorage_create_secret_value_from_file(
     const uint8_t *data,
     size_t len)
 {
@@ -202,7 +224,7 @@ OvStorage_SecretValue *ovstorage_secret_value_create_file(
                                               len);
 }
 
-OvStorage_SecretValue *ovstorage_secret_value_create_oauth_token(
+ovstorage_secret_value_t *ovstorage_create_secret_value_from_oauth_token(
     const uint8_t *token,
     size_t token_len,
     const uint8_t *refresh,
@@ -211,9 +233,9 @@ OvStorage_SecretValue *ovstorage_secret_value_create_oauth_token(
     uint64_t expires_at_unix_nanos,
     bool has_expires_at)
 {
-    OvStorage_SecretValue *value;
+    ovstorage_secret_value_t *value;
 
-    value = (OvStorage_SecretValue *)calloc(1, sizeof(*value));
+    value = (ovstorage_secret_value_t *)calloc(1, sizeof(*value));
     if (value == NULL) {
         return NULL;
     }
@@ -229,21 +251,21 @@ OvStorage_SecretValue *ovstorage_secret_value_create_oauth_token(
          !ovc_secret_bytes_copy(&value->payload.oauth_token.refresh,
                                 refresh,
                                 refresh_len))) {
-        ovstorage_secret_value_destroy(value);
+        ovstorage_destroy_secret_value(value);
         return NULL;
     }
     return value;
 }
 
-OvStorage_SecretValue *ovstorage_secret_value_create_mtls_cert_pair(
+ovstorage_secret_value_t *ovstorage_create_secret_value_from_mtls_cert_pair(
     const uint8_t *cert_pem,
     size_t cert_len,
     const uint8_t *key_pem,
     size_t key_len)
 {
-    OvStorage_SecretValue *value;
+    ovstorage_secret_value_t *value;
 
-    value = (OvStorage_SecretValue *)calloc(1, sizeof(*value));
+    value = (ovstorage_secret_value_t *)calloc(1, sizeof(*value));
     if (value == NULL) {
         return NULL;
     }
@@ -254,24 +276,24 @@ OvStorage_SecretValue *ovstorage_secret_value_create_mtls_cert_pair(
         !ovc_secret_bytes_copy(&value->payload.mtls_cert_pair.key_pem,
                                key_pem,
                                key_len)) {
-        ovstorage_secret_value_destroy(value);
+        ovstorage_destroy_secret_value(value);
         return NULL;
     }
     return value;
 }
 
-OvStorage_SecretValue *ovstorage_secret_value_create_system_identity(void)
+ovstorage_secret_value_t *ovstorage_create_secret_value_for_system_identity(void)
 {
-    OvStorage_SecretValue *value;
+    ovstorage_secret_value_t *value;
 
-    value = (OvStorage_SecretValue *)calloc(1, sizeof(*value));
+    value = (ovstorage_secret_value_t *)calloc(1, sizeof(*value));
     if (value != NULL) {
         value->kind = OVC_SECRET_VALUE_SYSTEM_IDENTITY;
     }
     return value;
 }
 
-void ovstorage_secret_value_destroy(OvStorage_SecretValue *value)
+void ovstorage_destroy_secret_value(ovstorage_secret_value_t *value)
 {
     if (value == NULL) {
         return;
@@ -295,10 +317,10 @@ void ovstorage_secret_value_destroy(OvStorage_SecretValue *value)
     free(value);
 }
 
-OvStorage_ConnectionRequest *ovstorage_connection_request_create(
+ovstorage_connection_request_t *ovstorage_create_connection_request(
     const char *backend_kind)
 {
-    OvStorage_ConnectionRequest *request;
+    ovstorage_connection_request_t *request;
     char *kind_copy;
 
     if (backend_kind == NULL || !ovc_conn_string_is_utf8(backend_kind)) {
@@ -308,7 +330,7 @@ OvStorage_ConnectionRequest *ovstorage_connection_request_create(
     if (kind_copy == NULL) {
         return NULL;
     }
-    request = (OvStorage_ConnectionRequest *)calloc(1, sizeof(*request));
+    request = (ovstorage_connection_request_t *)calloc(1, sizeof(*request));
     if (request == NULL) {
         free(kind_copy);
         return NULL;
@@ -317,7 +339,7 @@ OvStorage_ConnectionRequest *ovstorage_connection_request_create(
     return request;
 }
 
-void ovstorage_connection_request_destroy(OvStorage_ConnectionRequest *request)
+void ovstorage_destroy_connection_request(ovstorage_connection_request_t *request)
 {
     size_t index;
 
@@ -326,7 +348,7 @@ void ovstorage_connection_request_destroy(OvStorage_ConnectionRequest *request)
     }
     for (index = 0; index < request->config_len; ++index) {
         free(request->config[index].key);
-        ovstorage_config_value_destroy(request->config[index].value);
+        ovstorage_destroy_config_value(request->config[index].value);
     }
     free(request->config);
     ovc_secret_bundle_clear(&request->credentials);
@@ -335,8 +357,8 @@ void ovstorage_connection_request_destroy(OvStorage_ConnectionRequest *request)
     free(request);
 }
 
-void ovstorage_connection_request_set_display_name(
-    OvStorage_ConnectionRequest *request,
+void ovstorage_set_connection_request_display_name(
+    ovstorage_connection_request_t *request,
     const char *display_name)
 {
     char *copy;
@@ -360,8 +382,8 @@ void ovstorage_connection_request_set_display_name(
     request->display_name = copy;
 }
 
-void ovstorage_connection_request_set_persist(
-    OvStorage_ConnectionRequest *request,
+void ovstorage_set_connection_request_persist(
+    ovstorage_connection_request_t *request,
     bool persist)
 {
     if (request != NULL && !request->consumed) {
@@ -369,10 +391,10 @@ void ovstorage_connection_request_set_persist(
     }
 }
 
-bool ovstorage_connection_request_add_config(
-    OvStorage_ConnectionRequest *request,
+bool ovstorage_add_config_to_connection_request(
+    ovstorage_connection_request_t *request,
     const char *key,
-    OvStorage_ConfigValue *value)
+    ovstorage_config_value_t *value)
 {
     size_t index;
     char *key_copy;
@@ -383,7 +405,7 @@ bool ovstorage_connection_request_add_config(
     }
     index = ovc_config_entry_find(request, key);
     if (index != SIZE_MAX) {
-        ovstorage_config_value_destroy(request->config[index].value);
+        ovstorage_destroy_config_value(request->config[index].value);
         request->config[index].value = value;
         return true;
     }
@@ -401,14 +423,14 @@ bool ovstorage_connection_request_add_config(
     return true;
 }
 
-bool ovstorage_connection_request_add_credential(
-    OvStorage_ConnectionRequest *request,
+bool ovstorage_add_credential_to_connection_request(
+    ovstorage_connection_request_t *request,
     const char *key,
-    OvStorage_SecretValue *value)
+    ovstorage_secret_value_t *value)
 {
     size_t index;
     char *key_copy;
-    OvStorage_SecretBundle *credentials;
+    ovstorage_secret_bundle_t *credentials;
 
     if (request == NULL || request->consumed || key == NULL ||
         value == NULL || !ovc_conn_string_is_utf8(key)) {
@@ -417,7 +439,7 @@ bool ovstorage_connection_request_add_credential(
     credentials = &request->credentials;
     index = ovc_secret_entry_find(credentials, key);
     if (index != SIZE_MAX) {
-        ovstorage_secret_value_destroy(credentials->entries[index].value);
+        ovstorage_destroy_secret_value(credentials->entries[index].value);
         credentials->entries[index].value = value;
         return true;
     }
@@ -435,13 +457,13 @@ bool ovstorage_connection_request_add_credential(
     return true;
 }
 
-OvStorage_SecretBundle *ovstorage_secret_bundle_create(void)
+ovstorage_secret_bundle_t *ovstorage_create_secret_bundle(void)
 {
-    return (OvStorage_SecretBundle *)calloc(1,
-                                            sizeof(OvStorage_SecretBundle));
+    return (ovstorage_secret_bundle_t *)calloc(1,
+                                            sizeof(ovstorage_secret_bundle_t));
 }
 
-void ovstorage_secret_bundle_destroy(OvStorage_SecretBundle *bundle)
+void ovstorage_destroy_secret_bundle(ovstorage_secret_bundle_t *bundle)
 {
     if (bundle == NULL) {
         return;
@@ -450,9 +472,9 @@ void ovstorage_secret_bundle_destroy(OvStorage_SecretBundle *bundle)
     free(bundle);
 }
 
-bool ovstorage_secret_bundle_add(OvStorage_SecretBundle *bundle,
-                                 const char *key,
-                                 OvStorage_SecretValue *value)
+bool ovstorage_add_secret_to_secret_bundle(ovstorage_secret_bundle_t *bundle,
+                                           const char *key,
+                                           ovstorage_secret_value_t *value)
 {
     size_t index;
     char *key_copy;
@@ -463,7 +485,7 @@ bool ovstorage_secret_bundle_add(OvStorage_SecretBundle *bundle,
     }
     index = ovc_secret_entry_find(bundle, key);
     if (index != SIZE_MAX) {
-        ovstorage_secret_value_destroy(bundle->entries[index].value);
+        ovstorage_destroy_secret_value(bundle->entries[index].value);
         bundle->entries[index].value = value;
         return true;
     }
@@ -481,7 +503,7 @@ bool ovstorage_secret_bundle_add(OvStorage_SecretBundle *bundle,
     return true;
 }
 
-bool ovc_connection_request_mark_consumed(OvStorage_ConnectionRequest *request)
+bool ovc_connection_request_mark_consumed(ovstorage_connection_request_t *request)
 {
     if (request == NULL || request->consumed) {
         return false;
@@ -490,7 +512,7 @@ bool ovc_connection_request_mark_consumed(OvStorage_ConnectionRequest *request)
     return true;
 }
 
-bool ovc_secret_bundle_mark_consumed(OvStorage_SecretBundle *bundle)
+bool ovc_secret_bundle_mark_consumed(ovstorage_secret_bundle_t *bundle)
 {
     if (bundle == NULL || bundle->consumed) {
         return false;
@@ -499,7 +521,7 @@ bool ovc_secret_bundle_mark_consumed(OvStorage_SecretBundle *bundle)
     return true;
 }
 
-void ovc_connection_clear(OvStorage_Connection *connection)
+void ovc_connection_clear(ovstorage_connection_t *connection)
 {
     size_t index;
 
@@ -521,10 +543,12 @@ void ovc_connection_clear(OvStorage_Connection *connection)
     free((void *)connection->auth_failed_message);
     free((void *)connection->awaiting_auth_unknown_details);
     free((void *)connection->owning_target);
+    free((void *)connection->access_mode);
+    free((void *)connection->realm);
     memset(connection, 0, sizeof(*connection));
 }
 
-void ovstorage_connection_destroy(OvStorage_Connection *connection)
+void ovstorage_destroy_connection(ovstorage_connection_t *connection)
 {
     if (connection == NULL) {
         return;
@@ -533,15 +557,15 @@ void ovstorage_connection_destroy(OvStorage_Connection *connection)
     free(connection);
 }
 
-void ovstorage_connection_list_destroy(OvStorage_ConnectionList *list)
+void ovstorage_destroy_connection_list(ovstorage_connection_list_t *list)
 {
-    OvStorage_Connection *items;
+    ovstorage_connection_t *items;
     size_t index;
 
     if (list == NULL) {
         return;
     }
-    items = (OvStorage_Connection *)(void *)list->items;
+    items = (ovstorage_connection_t *)(void *)list->items;
     if (items != NULL) {
         for (index = 0; index < list->len; ++index) {
             ovc_connection_clear(&items[index]);
@@ -551,43 +575,48 @@ void ovstorage_connection_list_destroy(OvStorage_ConnectionList *list)
     free(list);
 }
 
-void ovstorage_auth_event_destroy(OvStorage_AuthEvent *event)
+void ovstorage_destroy_auth_event(ovstorage_auth_event_t *event)
 {
     if (event == NULL) {
         return;
     }
     switch (event->kind) {
-    case OvStorage_AuthEventKind_OpenBrowser:
+    case OVSTORAGE_AUTH_EVENT_KIND_OPEN_BROWSER:
         free((void *)event->as.open_browser.url);
         break;
-    case OvStorage_AuthEventKind_DeviceCode:
+    case OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE:
         free((void *)event->as.device_code.user_code);
         free((void *)event->as.device_code.verification_url);
         break;
-    case OvStorage_AuthEventKind_Progress:
+    case OVSTORAGE_AUTH_EVENT_KIND_PROGRESS:
         free((void *)event->as.progress.message);
         break;
-    case OvStorage_AuthEventKind_Succeeded:
-        ovstorage_connection_destroy(
-            (OvStorage_Connection *)(void *)event->as.succeeded.connection);
-        ovstorage_secret_bundle_destroy(event->as.succeeded.credentials);
+    case OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED:
+        ovstorage_destroy_connection(
+            (ovstorage_connection_t *)(void *)event->as.succeeded.connection);
+        ovstorage_destroy_secret_bundle(event->as.succeeded.credentials);
         break;
-    case OvStorage_AuthEventKind_Failed:
+    case OVSTORAGE_AUTH_EVENT_KIND_FAILED:
         free((void *)event->as.failed.message);
         break;
-    case OvStorage_AuthEventKind_Cancelled:
+    case OVSTORAGE_AUTH_EVENT_KIND_TOKEN_CHANGED:
+        free((void *)event->as.token_changed.realm);
+        free((void *)event->as.token_changed.owning_target);
+        free((void *)event->as.token_changed.connection_id);
+        break;
+    case OVSTORAGE_AUTH_EVENT_KIND_CANCELLED:
     default:
         break;
     }
     free(event);
 }
 
-OvStorage_SecretBundle *ovstorage_auth_event_take_succeeded_credentials(
-    OvStorage_AuthEvent *event)
+ovstorage_secret_bundle_t *ovstorage_take_succeeded_credentials(
+    ovstorage_auth_event_t *event)
 {
-    OvStorage_SecretBundle *taken;
+    ovstorage_secret_bundle_t *taken;
 
-    if (event == NULL || event->kind != OvStorage_AuthEventKind_Succeeded) {
+    if (event == NULL || event->kind != OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED) {
         return NULL;
     }
     taken = event->as.succeeded.credentials;
@@ -595,7 +624,7 @@ OvStorage_SecretBundle *ovstorage_auth_event_take_succeeded_credentials(
     return taken;
 }
 
-void ovc_root_info_clear(OvStorage_RootInfo *info)
+void ovc_root_info_clear(ovstorage_root_info_t *info)
 {
     if (info == NULL) {
         return;
@@ -613,10 +642,11 @@ void ovc_root_info_clear(OvStorage_RootInfo *info)
     ovc_metadata_entries_destroy(info->user_metadata,
                                  info->user_metadata_len);
     free((void *)info->icon);
+    ovc_service_entries_destroy(info->services, info->services_len);
     memset(info, 0, sizeof(*info));
 }
 
-void ovstorage_root_info_destroy(OvStorage_RootInfo *info)
+void ovstorage_destroy_root_info(ovstorage_root_info_t *info)
 {
     if (info == NULL) {
         return;
@@ -625,15 +655,15 @@ void ovstorage_root_info_destroy(OvStorage_RootInfo *info)
     free(info);
 }
 
-void ovstorage_root_info_list_destroy(OvStorage_RootInfoList *list)
+void ovstorage_destroy_root_info_list(ovstorage_root_info_list_t *list)
 {
-    OvStorage_RootInfo *items;
+    ovstorage_root_info_t *items;
     size_t index;
 
     if (list == NULL) {
         return;
     }
-    items = (OvStorage_RootInfo *)(void *)list->items;
+    items = (ovstorage_root_info_t *)(void *)list->items;
     if (items != NULL) {
         for (index = 0; index < list->len; ++index) {
             ovc_root_info_clear(&items[index]);
@@ -652,22 +682,20 @@ void ovstorage_root_info_list_destroy(OvStorage_RootInfoList *list)
 #error "OVC_VALUES_CONN_TEST_MAIN requires assertions to be enabled"
 #endif
 
-static void ovc_values_conn_test_info_clone_and_inline_list(void)
+static void ovc_values_conn_test_info_clone(void)
 {
-    OvStorage_Info *clone;
-    OvStorage_Info *items;
-    OvStorage_Info *source;
-    OvStorage_List *list;
-    OvStorage_MetadataEntry *metadata;
+    ovstorage_info_t *clone;
+    ovstorage_info_t *source;
+    ovstorage_metadata_entry_t *metadata;
 
-    source = (OvStorage_Info *)calloc(1, sizeof(*source));
+    source = (ovstorage_info_t *)calloc(1, sizeof(*source));
     metadata =
-        (OvStorage_MetadataEntry *)calloc(1, sizeof(*metadata));
+        (ovstorage_metadata_entry_t *)calloc(1, sizeof(*metadata));
     assert(source != NULL);
     assert(metadata != NULL);
     source->address = ovc_conn_string_duplicate("file:///source");
     source->etag = ovc_conn_string_duplicate("etag-1");
-    source->kind = OvStorage_ObjectKind_File;
+    source->kind = OVSTORAGE_OBJECT_KIND_FILE;
     source->has_size = true;
     source->size = 42;
     metadata[0].key = ovc_conn_string_duplicate("owner");
@@ -679,172 +707,156 @@ static void ovc_values_conn_test_info_clone_and_inline_list(void)
     assert(metadata[0].key != NULL);
     assert(metadata[0].value != NULL);
 
-    clone = ovstorage_info_clone(source);
+    clone = ovstorage_clone_info(source);
     assert(clone != NULL);
     assert(clone != source);
     assert(clone->address != source->address);
     assert(clone->user_metadata != source->user_metadata);
     assert(clone->user_metadata[0].key != source->user_metadata[0].key);
-    ovstorage_info_destroy(source);
+    ovstorage_destroy_info(source);
     assert(strcmp(clone->address, "file:///source") == 0);
     assert(strcmp(clone->etag, "etag-1") == 0);
     assert(strcmp(clone->user_metadata[0].key, "owner") == 0);
 
-    list = (OvStorage_List *)calloc(1, sizeof(*list));
-    items = (OvStorage_Info *)calloc(2, sizeof(*items));
-    assert(list != NULL);
-    assert(items != NULL);
-    items[0].address = ovc_conn_string_duplicate("file:///one");
-    items[1].address = ovc_conn_string_duplicate("file:///two");
-    assert(items[0].address != NULL);
-    assert(items[1].address != NULL);
-    list->items = items;
-    list->len = 2;
-    assert(&list->items[1] == list->items + 1);
-    source = ovstorage_info_clone(&list->items[1]);
-    assert(source != NULL);
-    ovstorage_list_destroy(list);
-    assert(strcmp(source->address, "file:///two") == 0);
-    ovstorage_info_destroy(source);
-    ovstorage_info_destroy(clone);
+    ovstorage_destroy_info(clone);
 }
 
 static void ovc_values_conn_test_auth_event_variants(void)
 {
-    OvStorage_AuthEvent *event;
-    OvStorage_Connection *connection;
+    ovstorage_auth_event_t *event;
+    ovstorage_connection_t *connection;
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_OpenBrowser;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_OPEN_BROWSER;
     event->as.open_browser.url = ovc_conn_string_duplicate("https://auth");
     assert(event->as.open_browser.url != NULL);
-    ovstorage_auth_event_destroy(event);
+    ovstorage_destroy_auth_event(event);
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_DeviceCode;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE;
     event->as.device_code.user_code = ovc_conn_string_duplicate("ABCD");
     event->as.device_code.verification_url =
         ovc_conn_string_duplicate("https://verify");
     assert(event->as.device_code.user_code != NULL);
     assert(event->as.device_code.verification_url != NULL);
-    ovstorage_auth_event_destroy(event);
+    ovstorage_destroy_auth_event(event);
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_Progress;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_PROGRESS;
     event->as.progress.message = ovc_conn_string_duplicate("waiting");
     assert(event->as.progress.message != NULL);
-    ovstorage_auth_event_destroy(event);
+    ovstorage_destroy_auth_event(event);
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     connection =
-        (OvStorage_Connection *)calloc(1, sizeof(*connection));
+        (ovstorage_connection_t *)calloc(1, sizeof(*connection));
     assert(event != NULL);
     assert(connection != NULL);
     connection->id = ovc_conn_string_duplicate("connection");
     assert(connection->id != NULL);
-    event->kind = OvStorage_AuthEventKind_Succeeded;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED;
     event->as.succeeded.connection = connection;
-    ovstorage_auth_event_destroy(event);
+    ovstorage_destroy_auth_event(event);
 
-    /* Succeeded with credentials, never taken: ovstorage_auth_event_destroy
+    /* Succeeded with credentials, never taken: ovstorage_destroy_auth_event
      * must free the bundle itself, or the sanitizer leak check this suite
      * runs under would catch it. */
     {
-        OvStorage_SecretValue *value;
-        OvStorage_SecretBundle *taken;
+        ovstorage_secret_value_t *value;
+        ovstorage_secret_bundle_t *taken;
 
-        event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
-        connection = (OvStorage_Connection *)calloc(1, sizeof(*connection));
+        event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
+        connection = (ovstorage_connection_t *)calloc(1, sizeof(*connection));
         assert(event != NULL);
         assert(connection != NULL);
         connection->id = ovc_conn_string_duplicate("connection");
         assert(connection->id != NULL);
-        event->kind = OvStorage_AuthEventKind_Succeeded;
+        event->kind = OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED;
         event->as.succeeded.connection = connection;
-        event->as.succeeded.credentials = ovstorage_secret_bundle_create();
+        event->as.succeeded.credentials = ovstorage_create_secret_bundle();
         assert(event->as.succeeded.credentials != NULL);
-        value = ovstorage_secret_value_create_bytes(
+        value = ovstorage_create_secret_value_from_bytes(
             (const uint8_t *)"token-bytes", 11);
         assert(value != NULL);
-        assert(ovstorage_secret_bundle_add(
+        assert(ovstorage_add_secret_to_secret_bundle(
             event->as.succeeded.credentials, "oauth", value));
-        ovstorage_auth_event_destroy(event);
+        ovstorage_destroy_auth_event(event);
 
         /* Taken exactly once: the caller now owns it, and a second take on
          * the same event answers NULL rather than double-handing it out. */
-        event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
-        connection = (OvStorage_Connection *)calloc(1, sizeof(*connection));
+        event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
+        connection = (ovstorage_connection_t *)calloc(1, sizeof(*connection));
         assert(event != NULL);
         assert(connection != NULL);
         connection->id = ovc_conn_string_duplicate("connection");
         assert(connection->id != NULL);
-        event->kind = OvStorage_AuthEventKind_Succeeded;
+        event->kind = OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED;
         event->as.succeeded.connection = connection;
-        event->as.succeeded.credentials = ovstorage_secret_bundle_create();
+        event->as.succeeded.credentials = ovstorage_create_secret_bundle();
         assert(event->as.succeeded.credentials != NULL);
-        value = ovstorage_secret_value_create_bytes(
+        value = ovstorage_create_secret_value_from_bytes(
             (const uint8_t *)"token-bytes", 11);
         assert(value != NULL);
-        assert(ovstorage_secret_bundle_add(
+        assert(ovstorage_add_secret_to_secret_bundle(
             event->as.succeeded.credentials, "oauth", value));
 
-        taken = ovstorage_auth_event_take_succeeded_credentials(event);
+        taken = ovstorage_take_succeeded_credentials(event);
         assert(taken != NULL);
         assert(event->as.succeeded.credentials == NULL);
-        assert(ovstorage_auth_event_take_succeeded_credentials(event) ==
+        assert(ovstorage_take_succeeded_credentials(event) ==
                NULL);
         /* Destroying the event now must not touch `taken`: ownership
          * already left. Freeing `taken` separately is what proves it. */
-        ovstorage_auth_event_destroy(event);
-        ovstorage_secret_bundle_destroy(taken);
+        ovstorage_destroy_auth_event(event);
+        ovstorage_destroy_secret_bundle(taken);
     }
 
     /* Take on the wrong event kind, and on NULL, both answer NULL rather
      * than reading an inactive union member. */
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_Progress;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_PROGRESS;
     event->as.progress.message = ovc_conn_string_duplicate("waiting");
     assert(event->as.progress.message != NULL);
-    assert(ovstorage_auth_event_take_succeeded_credentials(event) == NULL);
-    assert(ovstorage_auth_event_take_succeeded_credentials(NULL) == NULL);
-    ovstorage_auth_event_destroy(event);
+    assert(ovstorage_take_succeeded_credentials(event) == NULL);
+    assert(ovstorage_take_succeeded_credentials(NULL) == NULL);
+    ovstorage_destroy_auth_event(event);
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_Failed;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_FAILED;
     event->as.failed.message = ovc_conn_string_duplicate("denied");
     assert(event->as.failed.message != NULL);
-    ovstorage_auth_event_destroy(event);
+    ovstorage_destroy_auth_event(event);
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_Cancelled;
-    ovstorage_auth_event_destroy(event);
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_CANCELLED;
+    ovstorage_destroy_auth_event(event);
 
     /*
      * OOM conversion failures destroy partially initialized active variants.
      * The tag must therefore select exactly the payloads allocated so far.
      */
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_DeviceCode;
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE;
     event->as.device_code.user_code = ovc_conn_string_duplicate("ABCD");
     assert(event->as.device_code.user_code != NULL);
-    ovstorage_auth_event_destroy(event);
+    ovstorage_destroy_auth_event(event);
 
-    event = (OvStorage_AuthEvent *)calloc(1, sizeof(*event));
+    event = (ovstorage_auth_event_t *)calloc(1, sizeof(*event));
     assert(event != NULL);
-    event->kind = OvStorage_AuthEventKind_Succeeded;
-    ovstorage_auth_event_destroy(event);
+    event->kind = OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED;
+    ovstorage_destroy_auth_event(event);
 }
 
 int main(void)
 {
-    ovc_values_conn_test_info_clone_and_inline_list();
+    ovc_values_conn_test_info_clone();
     ovc_values_conn_test_auth_event_variants();
     printf("values_conn suite passed\n");
     return 0;

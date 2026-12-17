@@ -4,15 +4,12 @@
 use std::env;
 use std::path::PathBuf;
 
-/// Canonical protos for the Storage API live in
-/// `ovstorage-services/apis/storage-api/proto/` — these are the
-/// in-repo vendored contracts (`ovstorage-services/` is treated as
-/// vendored source-of-truth; modify upstream and re-sync, never edit
-/// in place).
-const STORAGE_ROOT: &str = "../../ovstorage-services/apis/storage-api/proto";
+/// Vendored Storage API contracts. `proto/README.md` names their upstream and
+/// version; refresh them from that upstream, never edit them in place.
+const STORAGE_ROOT: &str = "proto/storage-api";
 
-/// The notifications consumer proto lives in a sibling api dir.
-const NOTIF_ROOT: &str = "../../ovstorage-services/apis/notifications-api/consumer/protos";
+/// Vendored Notifications API consumer contract, from the same upstream.
+const NOTIF_ROOT: &str = "proto/notifications-consumer";
 
 const STORAGE_SERVICES: &[(&str, &[&str])] = &[
     (

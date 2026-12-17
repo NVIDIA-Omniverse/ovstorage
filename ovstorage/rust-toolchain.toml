@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Cargo 1.96.0 retries no failed registry request (rust-lang/cargo#17131,
+# released in 1.96.1), so CI's CARGO_NET_RETRY has no effect with it.
+# `make verify-cargo-retry` fails on a pinned cargo that does not retry.
 [toolchain]
-channel = "1.96.0"
+channel = "1.96.1"
 components = ["clippy", "rustfmt"]

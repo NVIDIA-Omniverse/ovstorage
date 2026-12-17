@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Declarative `[ovstorage]` Stack schema. A deployment describes its
-//! Stack as data: a `root` layer name, a set of named
-//! `[ovstorage.layers.<name>]` tables, and its `connections`.
+//! Stack as data: a `root` layer name, an optional content-cache policy, a set
+//! of named `[ovstorage.layers.<name>]` tables, and its `connections`.
 //!
 //! The stack shape is 100% layer config: `kind`, `inner`, and
 //! `children` are the only structural keys in a layer table; every other
 //! key is flat layer config captured by `#[serde(flatten)]` and marshaled
 //! to [`ovstorage_plugin::ConfigValue`] on conversion to a [`StackSpec`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -22,8 +22,15 @@ use crate::{ConnectionConfig, LayerSpec, LayerType, StackSpec};
 /// The `[ovstorage]` table: an explicit Stack + its connections.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq)]
 pub struct StackConfig {
+    /// Product identity forwarded to every backend and connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_cache: Option<ContentCacheTable>,
     // `layers` is a `HashMap`, whose iteration order is nondeterministic.
     // Serialize the `[ovstorage.layers.*]` tables in sorted layer-name order so
     // re-emitting the same stack (e.g. a committed config) is byte-stable and
@@ -36,6 +43,18 @@ pub struct StackConfig {
     pub layers: HashMap<String, LayerTable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<ConnectionConfig>,
+}
+
+/// The optional `[ovstorage.content_cache]` forward-proxy configuration.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct ContentCacheTable {
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub tls_verify: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Serialize the layer tables in sorted layer-name order so `to_toml_string`
@@ -69,6 +88,26 @@ pub struct LayerTable {
     pub children: Vec<String>,
     #[serde(flatten)]
     pub config: HashMap<String, toml::Value>,
+}
+
+impl LayerTable {
+    /// The factory kind the layer named `name` instantiates: its `kind` key
+    /// when set, else the layer name itself.
+    pub fn resolved_kind<'a>(&'a self, name: &'a str) -> &'a str {
+        self.kind.as_deref().unwrap_or(name)
+    }
+}
+
+impl StackConfig {
+    /// Every factory kind the declared layer graph instantiates, sorted and
+    /// deduplicated. A host builds the Stack only when a loaded factory
+    /// provides each of them.
+    pub fn layer_kinds(&self) -> BTreeSet<&str> {
+        self.layers
+            .iter()
+            .map(|(name, table)| table.resolved_kind(name))
+            .collect()
+    }
 }
 
 /// A migration message for a layer kind this release REMOVED, as opposed to one
@@ -128,7 +167,7 @@ pub fn stack_config_to_spec(
 
     let mut layers = Vec::with_capacity(config.layers.len());
     for (name, table) in &config.layers {
-        let kind = table.kind.clone().unwrap_or_else(|| name.clone());
+        let kind = table.resolved_kind(name).to_string();
         let layer_type = *factory_types.get(&kind).ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidArgument,
@@ -522,7 +561,10 @@ mod tests {
     #[test]
     fn non_empty_layers_without_root_errs() {
         let cfg = StackConfig {
+            product_name: None,
+            product_version: None,
             root: None,
+            content_cache: None,
             layers: HashMap::from([("file".to_string(), LayerTable::default())]),
             connections: Vec::new(),
         };
@@ -533,7 +575,10 @@ mod tests {
     #[test]
     fn to_toml_string_round_trips_and_nests_under_ovstorage() {
         let cfg = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("alias".into()),
+            content_cache: None,
             layers: HashMap::from([
                 (
                     "alias".to_string(),
@@ -576,7 +621,10 @@ mod tests {
         // sorted name order — otherwise a committed config churns its diff.
         let names = ["zebra", "alpha", "mango"];
         let make = |order: &[&str]| StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("alpha".into()),
+            content_cache: None,
             layers: order
                 .iter()
                 .map(|n| {
@@ -623,6 +671,61 @@ mod tests {
         assert_eq!(cfg.root.as_deref(), Some("file"));
         assert_eq!(cfg.layers.len(), 1);
         assert!(cfg.layers.contains_key("file"));
+    }
+
+    #[test]
+    fn content_cache_table_round_trips_and_defaults_tls_verification() {
+        let cfg = StackConfig::from_toml_str(
+            r#"
+                [ovstorage.content_cache]
+                url = "https://cache.example:8443"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.content_cache,
+            Some(ContentCacheTable {
+                url: "https://cache.example:8443".into(),
+                tls_verify: true,
+            })
+        );
+
+        let emitted = cfg.to_toml_string().unwrap();
+        let reparsed = StackConfig::from_toml_str(&emitted).unwrap();
+        assert_eq!(reparsed, cfg);
+        assert!(emitted.contains("tls_verify = true"), "emitted: {emitted}");
+    }
+
+    #[test]
+    fn from_toml_str_rejects_wrong_typed_content_cache_fields() {
+        for invalid in [
+            "[ovstorage.content_cache]\nurl = 7\n",
+            "[ovstorage.content_cache]\nurl = \"http://cache.example\"\ntls_verify = \"yes\"\n",
+            "[ovstorage]\ncontent_cache = \"http://cache.example\"\n",
+        ] {
+            let error = StackConfig::from_toml_str(invalid).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn absent_content_cache_does_not_change_serialized_output() {
+        let emitted = StackConfig {
+            root: Some("file".into()),
+            product_name: None,
+            product_version: None,
+            content_cache: None,
+            layers: HashMap::from([("file".into(), LayerTable::default())]),
+            connections: Vec::new(),
+        }
+        .to_toml_string()
+        .unwrap();
+
+        assert_eq!(
+            emitted,
+            "[ovstorage]\nroot = \"file\"\n\n[ovstorage.layers.file]\n"
+        );
     }
 
     #[test]
@@ -704,7 +807,10 @@ mod tests {
     #[test]
     fn a_removed_layer_kind_explains_the_migration() {
         let cfg = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("directory_normalize".into()),
+            content_cache: None,
             layers: HashMap::from([("directory_normalize".to_string(), LayerTable::default())]),
             connections: Vec::new(),
         };
@@ -726,13 +832,41 @@ mod tests {
     #[test]
     fn unknown_kind_errs() {
         let cfg = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("mystery".into()),
+            content_cache: None,
             layers: HashMap::from([("mystery".to_string(), LayerTable::default())]),
             connections: Vec::new(),
         };
         let err = stack_config_to_spec(&cfg, &factory_types()).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert!(err.message().contains("unknown layer kind 'mystery'"));
+    }
+
+    #[test]
+    fn layer_kinds_resolve_each_layer_once() {
+        let toml_str = r#"
+            [ovstorage]
+            root = "front"
+
+            [ovstorage.layers.front]
+            kind = "alias"
+            inner = "router"
+
+            [ovstorage.layers.router]
+            children = ["file", "second_file"]
+
+            [ovstorage.layers.file]
+
+            [ovstorage.layers.second_file]
+            kind = "file"
+        "#;
+        let cfg = toml::from_str::<Wrapper>(toml_str).unwrap().ovstorage;
+        assert_eq!(
+            cfg.layer_kinds().into_iter().collect::<Vec<_>>(),
+            ["alias", "file", "router"]
+        );
     }
 
     #[test]
@@ -772,5 +906,78 @@ mod tests {
             env_key_to_config_path("Layers__File__Root"),
             "ovstorage.layers.file.root"
         );
+    }
+
+    #[test]
+    fn env_key_maps_the_content_cache_table() {
+        // `OVSTORAGE__CONTENT_CACHE__URL` / `__TLS_VERIFY` overlay the
+        // `[ovstorage.content_cache]` table exactly as `LAYERS__FILE__ROOT`
+        // overlays a layer key: figment strips the prefix, `__` becomes `.`.
+        assert_eq!(
+            env_key_to_config_path("CONTENT_CACHE__URL"),
+            "ovstorage.content_cache.url"
+        );
+        assert_eq!(
+            env_key_to_config_path("CONTENT_CACHE__TLS_VERIFY"),
+            "ovstorage.content_cache.tls_verify"
+        );
+        // The loader's presence gate admits the overlay even when the file has
+        // no `[ovstorage]` table at all.
+        assert!(os_env_key_has_ovstorage_prefix(OsStr::new(
+            "OVSTORAGE__CONTENT_CACHE__URL"
+        )));
+    }
+
+    /// The overlay supplies the whole table to a file that lacks it, with the
+    /// env string `"false"` landing as the typed boolean the table requires.
+    ///
+    /// Hermetic by construction: figment's `Env` provider parses every value
+    /// with `Value::from_str` and nests it at the mapped dotted path, so this
+    /// feeds exactly that parse and nesting through `Serialized::default`
+    /// instead of mutating the process environment (a `set_var` racing another
+    /// parallel test's `getenv` is UB on glibc — the same reason the mapping
+    /// tests above stay pure).
+    #[test]
+    fn env_overlay_supplies_a_typed_content_cache_table_to_a_file_without_one() {
+        use figment::{
+            Figment,
+            providers::{Format, Serialized, Toml},
+            value::Value,
+        };
+
+        let tls_verify: Value = "false"
+            .parse()
+            .expect("figment value parsing is infallible");
+        assert!(
+            matches!(tls_verify, Value::Bool(_, false)),
+            "the env string \"false\" must parse as a boolean, got {tls_verify:?}"
+        );
+
+        let file = "[listener]\nbind = \"0.0.0.0:8080\"\n";
+        let mut figment = Figment::new().merge(Toml::string(file));
+        for (key, raw) in [
+            (
+                "OVSTORAGE__CONTENT_CACHE__URL",
+                "https://cache.example:8443",
+            ),
+            ("OVSTORAGE__CONTENT_CACHE__TLS_VERIFY", "false"),
+        ] {
+            assert!(env_key_path_is_supported(key), "{key}");
+            let path = env_key_to_config_path(&key[OVSTORAGE_ENV_PREFIX.len()..]);
+            let value: Value = raw.parse().expect("figment value parsing is infallible");
+            figment = figment.merge(Serialized::default(&path, value));
+        }
+        let cfg: StackConfig = figment.extract_inner("ovstorage").unwrap();
+
+        assert_eq!(
+            cfg.content_cache,
+            Some(ContentCacheTable {
+                url: "https://cache.example:8443".into(),
+                tls_verify: false,
+            })
+        );
+        assert!(cfg.root.is_none());
+        assert!(cfg.layers.is_empty());
+        assert!(cfg.connections.is_empty());
     }
 }

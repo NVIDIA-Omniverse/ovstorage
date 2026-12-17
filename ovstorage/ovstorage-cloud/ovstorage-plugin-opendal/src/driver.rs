@@ -344,6 +344,8 @@ mod tests {
             InteractiveAuthCapability, UserMetadata,
         };
         let connection = Connection {
+            access_mode: None,
+            visible: None,
             id: ConnectionId("c1".into()),
             backend_kind: "opendal".into(),
             display_name: "opendal".into(),
@@ -354,6 +356,7 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            realm: None,
         };
         // Every capability, because the claim is that there is no flow under
         // any of them — not that the default happens to be refused.

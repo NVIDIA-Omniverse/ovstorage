@@ -6,8 +6,8 @@ compatibility reference for `ovstorage-usd-resolver`.
 ## Build and install
 
 - [building.md](building.md): build the resolver for the host SDK, configure
-  schemes/providers and verify integration. No resolver wheels are distributed
-  for this release.
+  provider routes and verify integration. No native resolver wheels
+  are distributed; only the pure-Python front wheel is published to PyPI.
 - [native-package.md](native-package.md): optional local CMake installation.
 - [python-wheels.md](python-wheels.md): optional locally built Python package
   and bootstrap API, restricted to the pinned SDK.
@@ -19,6 +19,10 @@ compatibility reference for `ovstorage-usd-resolver`.
   `UsdStage::Open`.
 - [architecture.md](architecture.md): library boundaries, resolver
   registration posture, and integration with ovstorage.
+- [primary-resolver-host-guide.md](primary-resolver-host-guide.md): host
+  integration of the chained primary resolver type: when to use it, the
+  startup order, choosing the downstream resolver, and the context-binding
+  contract OVStage relies on.
 - [api-stability.md](api-stability.md): public-header inventory and the exact
   source, ABI, CLI, trace, and packaging compatibility commitments.
 - [configuration.md](configuration.md): standalone and embedded
@@ -40,9 +44,8 @@ compatibility reference for `ovstorage-usd-resolver`.
 
 The resolver:
 
-- routes build-advertised non-local schemes through configured ovstorage
-  providers, including the default `https://`, `s3://`, and `hf://` profile as
-  well as provider-backed schemes selected by downstream builds;
+- serves remote identifiers through the stack routes that claim them,
+  including routes for additional provider-backed schemes;
 - allows local USD files to continue working without ovstorage installed;
 - avoids hidden omniclient dependencies;
 - exposes clear diagnostics when ovstorage is unavailable, misconfigured, or
@@ -59,9 +62,8 @@ In 0.1, the resolver does not:
 
 ## Implementation status
 
-The identifier module, URI resolver plugin (advertised schemes set at
-build time via `OVS_USD_RESOLVER_URI_SCHEMES`; shipping default
-`s3;http;https;hf`), concrete scheme-agnostic ovstorage bridge (including
+The plugin registers one chained primary resolver, `OvStorageUsdPrimaryResolver`.
+The identifier module, chained primary, concrete scheme-agnostic ovstorage bridge (including
 0.1-tested graphs composed from file, HTTP, S3, and read-only Hugging Face
 providers), lease-based
 materialization (the bridge owns

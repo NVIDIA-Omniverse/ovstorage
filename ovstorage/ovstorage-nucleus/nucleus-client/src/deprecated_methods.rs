@@ -120,7 +120,7 @@ mod tests {
                 tx.send(r).await.unwrap();
             }
             drop(tx);
-            let (stop_tx, _stop_rx) = mpsc::channel(4);
+            let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
             let finished = Arc::new(AtomicBool::new(false));
             Ok(Subscription::new(rx, 1, stop_tx, finished))
         }

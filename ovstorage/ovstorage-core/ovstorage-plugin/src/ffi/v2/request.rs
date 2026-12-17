@@ -18,10 +18,9 @@
 //!
 //! The three runtime-state introspection requests
 //! ([`RootInfoForRequest`], [`ListAddressRootsRequest`],
-//! [`ListConnectionsRequest`]) carry the same prefix so `root_info_for` /
-//! `list_address_roots` / `list_connections` cross the ABI as always-async,
-//! cancellable ops like the data ops; the two `list_*` requests take no
-//! address, only the request-context `extensions`.
+//! [`ListConnectionsRequest`]) carry the same prefix for their cancellable
+//! async slots. The optional synchronous root-info slot borrows the same
+//! request. The two `list_*` requests take only request-context `extensions`.
 
 use super::super::*;
 
@@ -208,14 +207,25 @@ pub struct DeleteDirectoryRequest {
 
 unsafe impl Send for DeleteDirectoryRequest {}
 
+/// Runtime configuration update for a named Layer instance.
+#[repr(C)]
+pub struct UpdateLayerConfigRequest {
+    pub struct_size: usize,
+    pub extensions: *const Extensions,
+    pub target: Str,
+    pub key: Str,
+    pub value: ConfigValue,
+    pub _reserved: [*mut core::ffi::c_void; 8],
+}
+
+unsafe impl Send for UpdateLayerConfigRequest {}
+
 // ---------------------------------------------------------------------
 // Runtime-state introspection request payloads
 //
-// The three runtime-state queries (`root_info_for`, `list_address_roots`,
-// `list_connections`) are always-async and cancellable, so — unlike the
-// synchronous `list_kinds` — they take a `*const Request` envelope like the
-// data ops. `root_info_for` also carries the resolved URL to introspect;
-// the two `list_*` slots take no address.
+// The three runtime-state queries take a `*const Request` envelope like the
+// data ops. Both root-info slots take the URL to introspect; the two
+// `list_*` slots take no address.
 // ---------------------------------------------------------------------
 
 /// `root_info_for` request. Mirrors the `(url, cx)` arguments of

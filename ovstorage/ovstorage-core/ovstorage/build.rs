@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Builds the example Rust plugin into a private target directory so
+//! The self dev-dependency enables `test-fixtures` for tests. With that
+//! feature, build the example Rust plugin into a private target directory so
 //! `tests/dlopen_plugin.rs` can `dlopen` it without depending on the
 //! caller running `cargo build --workspace`. The path of the produced
 //! cdylib artifact is exposed to the test crate as
@@ -27,6 +28,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    // A parent build script can pass its own CARGO_FEATURE_* variables to nested Cargo.
+    if !cfg!(feature = "test-fixtures") {
+        return;
+    }
+
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=OVSTORAGE_EXAMPLE_PLUGIN_RUST_SO_OVERRIDE");
 

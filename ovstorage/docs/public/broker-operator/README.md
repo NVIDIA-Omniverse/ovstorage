@@ -50,12 +50,34 @@ Optional flags:
   local runs. Per-listener TLS and the `auth` block still come from the
   config file.
 
-`make dist` from the repo root assembles the daemon, the REST
+`make dist` from the component root assembles the daemon, the REST
 gateway, the CLI, and every cdylib plugin into `dist/bin/` and
 `dist/plugins/`. systemd, Docker, Kubernetes, and Helm packaging are
 **not** provided; operators run the binary with their existing
 process-management tooling and ship `OVSTORAGE_PLUGIN_DIR` into the
 unit so the loader picks up the right backend cdylibs.
+
+For a binary-only build from the component root:
+
+```sh
+cargo build --release -p ovstorage-broker -p ovstorage-rest
+```
+
+These commands leave the broker and REST build scripts' test-fixture staging
+disabled. Runtime backend plugins are built and deployed separately, or
+included by `make dist`. Keep `--all-features` and `--features test-fixtures`
+off packaging commands: `test-fixtures` enables the cdylib staging used by
+the test suites.
+
+`cargo test -p ovstorage-broker` and `cargo test -p ovstorage-rest` enable
+`test-fixtures` automatically through each crate's self dev-dependency,
+covering library, binary, and integration tests. Their build scripts stage
+fixtures in private directories under Cargo's target directory. For the
+workspace CI gate, `make test` (or `make test-ci`) builds plugins once and
+supplies `OVSTORAGE_BROKER_TEST_PLUGIN_DIR_OVERRIDE` and
+`OVSTORAGE_REST_TEST_PLUGIN_DIR_OVERRIDE` from `target/test-plugins/broker`
+and `target/test-plugins/rest`. A custom prebuild may supply those overrides
+too; each directory must contain only that host's fixture plugin set.
 
 A minimal systemd unit (illustrative, not provided in-tree):
 
@@ -100,8 +122,9 @@ starting point.
 # /etc/ovstorage/broker.toml
 
 # Trust-boundary attribution for `modified_by`: `user_metadata` (default)
-# stamps the authenticated principal; `passthrough` forwards an upstream
-# broker's stamp. Top-level key read by `BrokerConfig`, NOT `[listener]` —
+# stamps on carrying branches; `passthrough` preserves upstream stamps there.
+# Declining branches sanitize inbound reserved keys under either strategy.
+# Top-level key read by `BrokerConfig`, NOT `[listener]` —
 # keep it above the first table header so TOML does not nest it.
 attribution_strategy = "user_metadata"
 
@@ -131,7 +154,10 @@ anonymous_http_fallback = "refuse"
 [listener]
 bind = "0.0.0.0:8787"
 trusted_proxy = false                   # set true only when behind a trusted proxy
-# trusted_peers = ["10.0.0.0/8"]        # required when trusted_proxy = true on TCP
+# trusted_peers = ["10.0.0.0/8"]        # TCP only: the only peers that may connect;
+                                        # required when trusted_proxy = true
+# allow_plaintext = true                # serve plaintext TCP beyond loopback: no
+                                        # transport security (replaces [listener.tls])
 
 [listener.tls]
 cert_path = "/etc/ovstorage/broker.crt"
@@ -172,16 +198,33 @@ prefix    = "https://assets.example.com/team/"
 
 # ---- Discovery (optional) ----
 [discovery]
-bind = "0.0.0.0:443"                    # serves /api/v1/services + /api/v1/auth-config
+# Plaintext HTTP: bind locally and serve non-local clients through a
+# TLS-terminating proxy (see Discovery below).
+bind = "127.0.0.1:8080"                 # serves /api/v2/services + /api/v1/auth-config
+# With no [[discovery.services]], the document publishes one entry named
+# `name` for this broker at `external_endpoint`. Only a loopback TCP listener
+# may omit it (the bind-derived URL is advertised); otherwise startup refuses.
 name = "Acme Production"
+external_endpoint = "grpc+tls://broker.example.com:8787"
+
+# Entries take the shape of a schema-version 2 services entry. One must list
+# ovstorage.v2.BrokerService in grpc_services. Broker clients publish every
+# other listed service on each root they serve from this broker: each
+# grpc_services name as a `grpc` service, and an entry with only a rest_url as
+# an `http` service named by `name`.
+[[discovery.services]]
+name          = "acme-broker"
+grpc_url      = "grpc+tls://broker.example.com:8787"
+grpc_services = ["ovstorage.v2.BrokerService"]
 
 [[discovery.services]]
-type     = "ovstorage-broker"
-endpoint = "grpc+tls://broker.example.com:8787"
+name          = "acme-live"
+grpc_url      = "grpc+tls://live.example.com:443"
+grpc_services = ["nvidia.omniverse.live.v1alpha.LiveService"]
 
 [[discovery.services]]
-type     = "ovstorage-rest"
-endpoint = "https://rest.example.com/v1"
+name     = "acme-rest"
+rest_url = "https://rest.example.com/v1"
 
 [discovery.auth_config]
 openid_configuration = "https://login.example.com/.well-known/openid-configuration"
@@ -225,7 +268,6 @@ inner = "byte_cache"
 [ovstorage.layers.byte_cache]
 inner            = "metadata_cache"
 cache_root       = "/var/lib/ovstorage/broker/cache"
-state_root       = "/var/lib/ovstorage/broker/state"
 max_object_bytes = 1048576
 
 [ovstorage.layers.metadata_cache]
@@ -276,7 +318,7 @@ kind = "s3"
 backend_kind = "s3"
 display_name = "prod-assets"
 config       = { bucket = "prod-assets", region = "us-east-1" }
-credentials  = { access_key_id = "${AWS_ACCESS_KEY_ID}", secret_access_key = "${AWS_SECRET_ACCESS_KEY}" }
+credentials  = { aws_access_key_id = "${AWS_ACCESS_KEY_ID}", aws_secret_access_key = "${AWS_SECRET_ACCESS_KEY}" }
 ```
 
 Without a byte cache, the canonical broker graph sets `follow_reads = false`
@@ -328,8 +370,12 @@ that another registration committed concurrently. A second `401` is returned
 as `AuthRequired`; the broker does not loop or apply this recovery to unrelated
 backend errors.
 
-Each `[oauth_providers.<name>]` entry requires HTTPS authorization and token
-endpoints. Literal `http://127.0.0.1/...` and `http://[::1]/...` endpoints are
+Each `[oauth_providers.<name>]` entry requires an HTTPS `token_endpoint` and
+the HTTPS endpoint its `kind` starts at: `authorization_endpoint` (where the
+browser is sent) for `kind = "pkce"`, and `device_authorization_endpoint`
+(RFC 8628 section 3.1) for `kind = "device"`. Each kind reads only its own key;
+a device provider never posts to `authorization_endpoint`. Literal
+`http://127.0.0.1/...` and `http://[::1]/...` endpoints are
 accepted only for local development and hermetic test IdPs. A deployment whose
 private IdP serves non-loopback HTTP must provision TLS before using this
 configuration validation.
@@ -378,13 +424,13 @@ unresolvable secret refs without binding any sockets). Validate an explicit
 
 ### Where credentials are stored
 
-Three names in this file are close enough to be worth separating, and only one of them is this:
+Two names in this file are close enough to be worth separating, and only one of them is this:
 
 - **`[auth] state_root`** — the auth directory. `auth.sqlite`, the advisory refresh locks, and the credential bytes the broker uses to authenticate *to backends*. It must not be deleted casually: deleting it signs every connection out.
-- **`[ovstorage.layers.byte_cache] state_root`** — byte-cache index state. Layer config, a different setting that happens to share a name, and safe to delete while the broker is stopped.
 - **`[listener] auth`** — the per-listener authentication policy, which decides who may talk *to* the broker. Nothing to do with credential storage.
 
 Resolution order for the auth directory is `[auth] state_root`, then `OVSTORAGE_AUTH_DIR`, then the platform per-user data directory (`$XDG_DATA_HOME/ovstorage/auth`, `~/Library/Application Support/ovstorage/auth`, `%LOCALAPPDATA%\ovstorage\auth`). The config key sits ahead of the environment variable deliberately: a broker running as its own service user is configured by a file you own, and an inherited environment variable should not silently redirect where its credentials land.
+When the environment fallback is used, an empty or relative `OVSTORAGE_AUTH_DIR` is refused at startup with `InvalidArgument` across the C and Rust hosts, the same rule applied to a relative `[auth] state_root`.
 
 The directory is created `0700` and the database `0600`, with an owner-only DACL on Windows, and both are corrected on every start rather than only on the one that creates them — so a directory left permissive by an earlier release is tightened before any credential is written into it. That permission is the whole of the protection: it stops another OS user on the host reading the credentials, and it stops them landing in a backup or disk image readable by someone else. It does not stop a process running as the same user, and nothing here claims otherwise.
 
@@ -392,25 +438,30 @@ The directory is created `0700` and the database `0600`, with an owner-only DACL
 
 ## Where attribution sits
 
-The attribution overlay stamps the authenticated principal into the
-reserved `user_metadata` key `ovstorage_modified_by` on every mutating
-call **that carries caller metadata** — `write`, `write_stream`,
+Both remote hosts compose exactly one attribution instance directly above
+every backend, below the router and other branch wrappers. Its per-instance
+mode follows the kind's `supports_user_metadata` declaration: `true` takes
+stamp mode; `false` or unset takes sanitize-only mode.
+
+In stamp mode under the `user_metadata` strategy, the overlay stamps the
+authenticated principal into the reserved `user_metadata` key
+`ovstorage_modified_by` on every mutating call **that carries caller metadata** — `write`, `write_stream`,
 `write_redirect` and `update_metadata` — and harvests it back into the
-typed `modified_by` on read. It sits **below the router, one instance
-per branch** — not at the root of the graph — and only on branches whose
-backend can carry that key.
+typed `modified_by` on read. A sanitize-only instance strips inbound
+`ovstorage_*` keys without stamping, asserting, harvesting or hiding,
+under both `user_metadata` and `passthrough`.
 
 `continue_write` — the call a client makes to finalize a redirect write —
 carries no caller metadata to stamp, and what its commit applies or reports
 travelled out to the client inside the plugin's continuation or came back as
-a captured response. So under `user_metadata` the overlay stamps the principal
-on the result itself, and asserts it on the request for the plugin to use in
+a captured response. In stamp mode under `user_metadata`, the overlay stamps
+the principal on the result itself, and asserts it on the request for the plugin to use in
 place of whatever came back when the plugin is the one writing it.
 
 The two halves of that sit in different places. What the finalize call
 **reports** is asserted by the overlay itself, so it is right for every branch
-that carries the overlay, including `broker` branches and backends this build
-has never heard of. What the backend **persists** can only be asserted by the
+in stamp mode under `user_metadata`, including `broker` branches and backends
+this build has never heard of. What the backend **persists** can only be asserted by the
 plugin, because only the plugin can decode its own continuation — so that is
 the one obligation a backend carries, and a backend that binds its metadata
 when the redirect is minted does not even carry that.
@@ -430,12 +481,12 @@ The per-branch table below says which each backend does.
 
 Two things follow from that placement, and both are why it is there.
 
-**An emulated copy or rename is attributed.** The `copy_rename_fallback`
+**An emulated copy or rename passes through attribution.** The `copy_rename_fallback`
 wrapper serves a backend that declines a copy by fabricating a write and
 issuing it through its own `inner`. Only a layer *below* that wrapper is
 in the fabricated write's path, so a branch-level instance stamps the
-destination of an emulated copy and an instance at the graph root does
-not.
+destination in stamp mode under `user_metadata`, or strips reserved keys
+in sanitize mode. An instance at the graph root cannot intercept that write.
 
 **The broker does not manufacture metadata that a backend has declared it
 cannot keep.** A backend with no caller-owned user-metadata facet is
@@ -443,27 +494,26 @@ required to reject a non-empty `user_metadata` rather than silently drop
 it (see the plugin CONFORMANCE guide, *Write options* and
 *`update_metadata`*). A broker that stamps every write from the root
 therefore makes every write to such a backend fail, for objects nobody
-asked to carry metadata. Omitting the layer on that branch is what fixes
-it. A client that supplies `user_metadata` of its own still reaches that
-backend and is still refused — correctly, because that request did ask.
+asked to carry metadata. Sanitize-only mode avoids adding that stamp and
+strips inbound reserved keys. A client that supplies ordinary `user_metadata`
+still reaches that backend and is still refused if the backend cannot store it.
+A map containing only reserved keys reaches the backend as an empty map.
 
 **Each backend kind answers this for itself.** A plugin declares
 `supports_user_metadata` on its kind descriptor, and the broker composes
-the attribution layer only over a branch whose backend declares that it
-accepts the host's stamp. A kind that declares nothing gets no layer, so a
-third-party plugin is not handed a reserved key it would have to refuse.
+a stamp instance over a branch whose backend declares that it accepts the
+host's stamp. A kind that declares `false` or leaves the field unset gets a
+sanitize-only instance, so a third-party plugin receives no host-generated stamp.
 The table below records what each shipped backend kind declares and why.
 
-**That omission has a second effect, and it is not protective.** The
-attribution layer is also the only thing on the path that strips inbound
-`ovstorage_*` keys, so a branch without it does no sanitizing: a client's
-own value for the reserved `ovstorage_modified_by` key reaches the backend
-unaltered. Whether it is stored is that backend's business, and the
-declaration does not settle it — declining says the kind will not take the
-host's stamp, not that it refuses metadata a caller supplies. Read
-[What a branch without the layer gives up](#what-a-branch-without-the-layer-gives-up)
-before you put a broker in front of a host with declining branches; the
-consequence lands on the outer broker, not on the branch itself.
+**Declining branches still sanitize inbound reserved keys.** A kind may
+store caller metadata while declining the host's stamp. Its sanitize-only
+instance strips `ovstorage_*` keys from `write`, `write_stream`,
+`write_redirect` and the set map of `update_metadata`, even under
+`passthrough`. A client cannot plant a reserved value through these paths
+for an outer broker to harvest later. See
+[What a sanitize-only branch does](#what-a-sanitize-only-branch-does)
+for the limits on stored metadata and native transfers.
 
 Two limits are worth stating. The declaration is per **kind**, not per
 root, so a kind serving roots that disagree has to pick one answer for
@@ -475,36 +525,51 @@ deviation from that rule. Declining
 means no branch of that kind is stamped even where the root could have
 kept the key, which is what `opendal` chooses. And **declaring a branch
 without the layer does not help**: the guarantee fills an empty position, so the
-layer comes back on a branch whose backend declares support.
+host composes an instance on every branch, in the mode its kind declares.
 
 If you run a backend that declines and your graph explicitly declares an
-`attribution_<kind>` layer over it, the broker **refuses to start** with
+`attribution_<kind>` layer over it with no `mode` or with `mode = "stamp"`,
+the broker **refuses to start** with
 `misplaced attribution layer ... sits over '<backend>', whose kind declares no
-user-metadata support (supports_user_metadata = false); that branch takes no
-attribution layer at all`.
-Delete that layer's table **and** re-point whatever named it — a router's
-`children` entry, another layer's `inner`, or `root` where the graph forks
-nowhere — at the backend layer directly. Deleting the table alone leaves a
-dangling reference and a second startup failure reading `layer '<name>' is
-referenced but not declared`.
+user-metadata support (supports_user_metadata = false); an attribution layer there
+must declare mode = "sanitize"`.
+A table directly above that backend with `mode = "sanitize"` is accepted:
+
+```toml
+[ovstorage.layers.attribution_file]
+kind = "attribution"
+inner = "file"
+mode = "sanitize"
+```
+
+Point the router child (or the enclosing `inner` or `root`) at
+`attribution_file`. Alternatively, delete the attribution table and re-point
+its references at the backend to let the host compose the sanitizer.
+Deleting the table alone leaves a dangling reference and a startup failure
+reading `layer '<name>' is referenced but not declared`. Conversely, a carrying
+kind requires stamp mode: omit `mode` or set `mode = "stamp"`.
 
 If you need a branch that declares support to stop being stamped, the
 only lever is process-wide:
 
 **`attribution_strategy = "passthrough"`, and it costs more than it
-looks.** Every stamp function returns early under
-`passthrough`, and the inbound sanitizer has no other caller — so the
-flag disables the stamp, the harvest **and** the inbound `ovstorage_*`
-sanitizing for every branch in the process, not just the one with the
-problem. Clients on your `s3`, `gcs` and `azure` branches can
-then plant reserved keys of their own. Reaching for it to fix an
-availability problem on one branch trades a much larger guarantee for it.
+looks.** On carrying branches, `passthrough` disables stamping, assertions,
+harvesting, hiding **and** inbound `ovstorage_*` sanitizing. Clients on your
+`s3`, `gcs` and `azure` branches can then plant reserved keys of their own.
+Sanitize-only instances on declining branches keep stripping inbound reserved
+keys under `passthrough`, including stamps sent by an upstream broker.
+Reaching for it to fix an availability problem on one branch trades a much
+larger guarantee for it.
 The branch with the problem need not be a third-party one: the declaration
 is per backend kind, so a kind whose roots disagree declares one answer for
 all of them, and `omniverse-storage-service` is a shipped kind that declares
 support and can still meet a root that cannot store the key.
 
 ### How a copy is attributed
+
+Stamping and harvesting in this section apply to stamp instances under
+`user_metadata`. Sanitize-only instances strip reserved keys from fabricated
+writes and leave results unchanged.
 
 `copy`, `rename` and `create_directory` are the exceptions, and they
 are structural: neither `CopyOptions` nor `RenameOptions` has a
@@ -542,93 +607,85 @@ have.
 
 ### Which branches carry it
 
-| Branch kind | Carries attribution | Why |
+Stamp behavior below assumes `user_metadata` unless otherwise stated.
+
+| Branch kind | Attribution mode | Why |
 | --- | --- | --- |
-| `file` | **no** | Stores no user metadata and refuses a non-empty map with `Unsupported`, so the branch carries no attribution layer: a brokered write's principal is not stamped as `ovstorage_modified_by`, and `modified_by` on `file` reflects the filesystem owner of the file — the broker process's user, for a brokered write. |
-| `s3` | yes | `x-amz-meta-*` on `PutObject`, on multipart, and signed into the presigned URL. What a multipart redirect write persists is bound when the upload is created and a single-PUT redirect's is bound by the presign signature, so the client never holds either, and this branch owes nothing at the finalize. For the multipart shape the `ObjectInfo` the finalize call reports is rebuilt from the continuation the client echoed back, and the overlay stamps it with the principal the broker authenticated on that call; the single-PUT shape reports no user metadata at all. Where one principal drives the whole upload those are the same value; where a different principal finalizes, the report names the finalizer and the object keeps the minter. |
-| `gcs` | yes | Object `metadata` on upload and on the resumable-session initiation behind a redirect write, so what a redirect write persists is committed before the client uploads at all and the client never holds it. The `ObjectInfo` the finalize call reports is parsed from the response body the client captured and handed back, and the overlay stamps it with the principal the broker authenticated on that call. Where one principal drives the whole upload those are the same value; where a different principal finalizes, the report names the finalizer and the object keeps the minter. |
-| `azure` | yes | `x-ms-meta-*` on Put Blob, on the presigned PUT, and at Put Block List. A **staged** redirect write commits through the broker's own `Put Block List`. Under `user_metadata` that commit stamps the principal the broker authenticated on the finalize call, so the metadata the client held cannot decide it; under `passthrough` — including on the deeper brokers of a chain, which this page tells you to set that way — nothing is stamped there and the metadata the client held is what lands. **Caveat, on the inline redirect only:** those headers accompany the presigned request, Azure's SAS signs no headers, and the client's own PUT is the commit — there is no later call of the broker's to write with, so a client taking that redirect can rewrite or drop the stamp on the object. Under `user_metadata` the `modified_by` the finalize call reports for such a write is stamped by the overlay, so a report cannot name a writer that broker did not authenticate even though the object can; under `passthrough` nothing is stamped there either. S3 signs its metadata into the presigned URL and GCS commits it server-side at session start; Azure does neither. This is a property of the plugin's presign, not of where the layer sits. |
-| `omniverse-storage-service` | yes | Records it through the metadata service after the write, including after a redirect finalizes, where under `user_metadata` it stamps the principal the broker authenticated on the finalize call rather than the copy the client held — and under `passthrough`, including on the deeper brokers of a chain, the copy the client held is what lands. Best-effort **for the reserved keys**: where every key that failed is one of the host's own, a metadata-service failure there is logged and discarded, so the object write still succeeds and the key keeps whatever value the object carried before (a caller's own key failing still fails the write, where "own" means outside the reserved namespace — the split is made by `is_reserved_metadata_key`, so a caller-supplied reserved key is exempted too) — while the finalize call's own response still reports the principal this broker authenticated, so a failed stash shows up as that response disagreeing with a later `stat` of the same object. Discarding it is a deviation from the multi-stage durability rule, which asks for a failure of a later durability stage to be surfaced to the caller; the plugin's own page records that. |
-| `broker` | yes | Forwards `WriteOptions` verbatim to the upstream. This is what preserves the original principal across a `user_metadata → passthrough` broker chain: a `broker` branch without the layer hands the upstream nothing to forward, and a `passthrough` upstream stamps nothing of its own, so the object lands with no attribution at all. |
-| `nucleus` | **no** | Rejects a non-empty `user_metadata` with `Unsupported` on `write`, `write_stream` and `write_redirect`. It also never returns user metadata, so the branch gives up no harvest. |
-| `opendal` | **no** | Rejects a non-empty `user_metadata` on presigned writes outright, so a stamped branch loses the redirect path for every OpenDAL connection whose driver presigns at all — silently, because the follower catches `Unsupported` and falls back to an ordinary write, pulling every byte through the broker. On the buffered and streaming slots it keeps the key when the connection's driver supports it and **refuses the write otherwise**, per the reject-rather-than-drop rule cited above. Whether a stamp survives is therefore a per-connection fact one branch cannot settle: stamping costs a metadata-capable driver its presigned path and fails every write to a driver without metadata support. |
-| `http` | **no** | Read-only: every mutating verb is unsupported, and `stat` reports an empty user-metadata map. |
-| `huggingface` | **no** | Read-only: every mutating verb is unsupported, so there is no write for a stamp to ride on. |
-| anything else | whatever it declares | A kind that declares nothing carries no attribution layer. |
+| `file` | sanitize only | Stores no user metadata and refuses a non-empty map with `Unsupported`; the sanitizer strips reserved keys without adding a stamp, and `modified_by` reflects the filesystem owner (the broker process's user for a brokered write). |
+| `s3` | stamp | `x-amz-meta-*` on `PutObject`, on multipart, and signed into the presigned URL. What a multipart redirect write persists is bound when the upload is created and a single-PUT redirect's is bound by the presign signature, so the client never holds either, and this branch owes nothing at the finalize. For the multipart shape the `ObjectInfo` the finalize call reports is rebuilt from the continuation the client echoed back, and the overlay stamps it with the principal the broker authenticated on that call; the single-PUT shape reports no user metadata at all. Where one principal drives the whole upload those are the same value; where a different principal finalizes, the report names the finalizer and the object keeps the minter. |
+| `gcs` | stamp | Object `metadata` on upload and on the resumable-session initiation behind a redirect write, so what a redirect write persists is committed before the client uploads at all and the client never holds it. The `ObjectInfo` the finalize call reports is parsed from the response body the client captured and handed back, and the overlay stamps it with the principal the broker authenticated on that call. Where one principal drives the whole upload those are the same value; where a different principal finalizes, the report names the finalizer and the object keeps the minter. |
+| `azure` | stamp | `x-ms-meta-*` on Put Blob, on the presigned PUT, and at Put Block List. A **staged** redirect write commits through the broker's own `Put Block List`. Under `user_metadata` that commit stamps the principal the broker authenticated on the finalize call, so the metadata the client held cannot decide it; under `passthrough` — including on the deeper brokers of a chain, which this page tells you to set that way — nothing is stamped there and the metadata the client held is what lands. **Caveat, on the inline redirect only:** those headers accompany the presigned request, Azure's SAS signs no headers, and the client's own PUT is the commit — there is no later call of the broker's to write with, so a client taking that redirect can rewrite or drop the stamp on the object. Under `user_metadata` the `modified_by` the finalize call reports for such a write is stamped by the overlay, so a report cannot name a writer that broker did not authenticate even though the object can; under `passthrough` nothing is stamped there either. S3 signs its metadata into the presigned URL and GCS commits it server-side at session start; Azure does neither. This is a property of the plugin's presign, not of where the layer sits. |
+| `omniverse-storage-service` | stamp | Records it through the metadata service after the write, including after a redirect finalizes, where under `user_metadata` it stamps the principal the broker authenticated on the finalize call rather than the copy the client held — and under `passthrough`, including on the deeper brokers of a chain, the copy the client held is what lands. Best-effort **for the reserved keys**: where every key that failed is one of the host's own, a metadata-service failure there is logged and discarded, so the object write still succeeds and the key keeps whatever value the object carried before (a caller's own key failing still fails the write, where "own" means outside the reserved namespace — the split is made by `is_reserved_metadata_key`, so a caller-supplied reserved key is exempted too) — while the finalize call's own response still reports the principal this broker authenticated, so a failed stash shows up as that response disagreeing with a later `stat` of the same object. Discarding it is a deviation from the multi-stage durability rule, which asks for a failure of a later durability stage to be surfaced to the caller; the plugin's own page records that. |
+| `broker` | stamp | Forwards `WriteOptions` verbatim to the upstream. A `user_metadata → passthrough` chain preserves the original principal on carrying branches; a declining branch at the receiving host sanitizes that stamp. |
+| `nucleus` | sanitize only | Rejects a non-empty `user_metadata` with `Unsupported` on `write`, `write_stream` and `write_redirect`. It also never returns user metadata, so the branch gives up no harvest. |
+| `opendal` | sanitize only | Presigned writes reject non-empty user metadata, and ordinary writes depend on the connection driver; sanitizing avoids adding a stamp that would disable redirects or fail writes. |
+| `http` | sanitize only | Read-only: every mutating verb is unsupported, and `stat` reports an empty user-metadata map. |
+| `huggingface` | sanitize only | Stores no per-object user metadata: a repository write is one Hub commit carrying the file alone, and a Storage Bucket write is one batch line carrying a path, a content hash and an `mtime`, so the plugin refuses a non-empty map with `Unsupported` on both and `stat` reports no user metadata; the sanitizer strips reserved keys without adding a stamp. An anonymous or `read_only` connection, and a repository connection on a commit sha or `refs/` revision, have no write at all. |
+| anything else | stamp or sanitize only | `true` selects stamp mode; `false` or unset selects sanitize only, stripping reserved keys without requiring the kind to store a stamp. |
 
 For a **chained broker** — this broker fronting another one — the branch
 carrying attribution is only half the answer; the other half is
 `attribution_strategy`. Leave it `user_metadata` on the broker your
 users authenticate to, and set `passthrough` on the brokers behind it,
-so the first broker's stamp survives to the backend instead of each hop
-re-stamping with the previous hop's service account. Two
+so the first broker's stamp survives on carrying branches instead of each
+hop re-stamping with the previous hop's service account. A declining branch
+on a deeper broker strips that stamp even under `passthrough`. Two
 `user_metadata` brokers in a chain lose the original principal at the
 deeper one.
 
-`opendal` and `broker` are the honest hard cases: one branch fronts many
-connections whose behaviour differs, so neither answer is right for all
-of them. `opendal` comes off, which costs a connection whose driver
-*can* store user metadata its stamp and its harvest. `broker` stays on,
-which costs a connection whose upstream ultimately lands on a
-metadata-less backend the write itself — `Unsupported`, the same failure
-a direct `nucleus` branch would have raised.
+`opendal` and `broker` each front connections whose behaviour differs.
+`opendal` takes sanitize-only mode, so even a driver that stores metadata
+gets no stamp or harvest. `broker` takes stamp mode to carry attribution
+across hops. A receiving host's sanitizer strips that stamp before a declining
+backend, allowing a reserved-only metadata map to reach it empty; ordinary
+caller metadata still follows the backend's own support rules.
 
-### What a branch without the layer gives up
+### What a sanitize-only branch does
 
-The layer is the only sanitizer and the only harvester on the path. A
-branch that omits it gives up both:
+Every declining branch carries a sanitizer, including third-party kinds that
+leave `supports_user_metadata` unset. Declining the stamp does not imply that
+a backend cannot store caller metadata: `opendal` drivers, for example, vary
+in what they can keep.
 
-- **Harvest.** A reserved `ovstorage_*` key already stored on one of that
-  branch's objects is surfaced to clients verbatim inside
-  `user_metadata`, instead of being promoted to the typed `modified_by`
-  and hidden.
-- **Inbound sanitizing.** A client's own value for the reserved key
-  reaches that backend unaltered. On that branch it stays a raw
-  `user_metadata` entry, and `modified_by` reports whatever the backend
-  natively knows, if anything.
+- **Inbound sanitizing.** Under both supported strategies, the instance strips
+  case-insensitive `ovstorage_*` keys from `write`, `write_stream`,
+  `write_redirect` and `update_metadata`'s set map. Ordinary metadata,
+  including hyphenated `ovstorage-*` keys and `x_ov_message`, is unchanged.
+  Metadata removals and request extensions pass through unchanged.
+- **No stamp or assertion.** The instance adds no reserved key and asserts
+  no principal on a request or result, including `continue_write`.
+- **No harvest or hiding.** Results pass through unchanged. Reserved keys
+  already stored on an object remain visible in `user_metadata`, and the
+  typed `modified_by` reports whatever the backend natively knows, if anything.
 
-**That second consequence does not stay on the branch, and it is the one
-to weigh.** A `broker` branch carries the layer — deliberately, so an
-upstream stamp survives a chain — and harvests whatever the host beneath
-it returned. So a value planted on an unsanitized branch of broker B is
-promoted to the attested `modified_by` when read through a broker A that
-fronts B, and a client of A cannot tell it from a real one.
-**`modified_by` from a chained broker is only as trustworthy as the
-sanitizing on every branch beneath it.** No policy decision reads
-`modified_by`, so the impact is on display and audit integrity rather
-than access control — but it is a narrowing of what the field means.
+A client writing through broker B cannot plant `ovstorage_modified_by` on a
+declining branch through those sanitized paths for broker A to harvest later
+through its stamp-mode `broker` branch. No policy decision reads `modified_by`;
+this protects display and audit integrity.
 
-The raw keys that surface are also worth naming: they are principal ids,
-often email-like, moving out of a hidden reserved namespace into the
-generic `user_metadata` channel that ordinary clients read.
-
-**Which branches this reaches is not a fixed list.** Of the shipped kinds,
-`nucleus` and `http` are safe on their own behaviour rather than on the
-declaration: neither stores nor returns user metadata, so neither can
-happen there. On `opendal` over a driver that persists metadata, both can.
-But the set is whatever declares `false` or leaves the field unset, so it
-extends to any third-party kind a deployment loads — including one that
-stores `user_metadata` perfectly well and declines only the host's stamp,
-which is what `opendal` itself does, and one whose author never set the
-field at all. **Audit the declining branches of every host you front**,
-rather than reading this as a property of three known kinds. Closing it in
-the host rather than per deployment needs a sanitize-only mode of the
-attribution layer, composed over declining branches, which this release
-does not have.
+**Audit the stored metadata and other write paths of every host you front.**
+Native server-side copy/rename requests carry no caller metadata to strip and
+may propagate reserved keys already stored on the source. Out-of-band writes
+directly to the store bypass the sanitizer. Sanitize mode does not hide or
+remove such keys on reads, so an outer stamp instance under `user_metadata`
+can still harvest them as `modified_by`. Raw reserved values, often email-like
+principal ids, also remain visible to clients in `user_metadata` on the
+declining branch. Sanitizing inbound writes does not scrub existing objects.
 
 ### Two properties of the mechanism worth knowing
 
-**The strategy is process-wide.** `attribution_strategy` is injected into
-the one factory that builds every instance, so a graph varies
-attribution's *placement* per branch but never its *behaviour*.
-`passthrough` on one branch and `user_metadata` on another is not
-expressible; a branch that must not stamp omits the layer.
+**The strategy is process-wide; the mode is per instance.**
+`attribution_strategy` is injected into the one factory that builds every
+instance. `passthrough` on one branch and `user_metadata` on another is not
+expressible. Each instance's `mode` follows its backend kind's declaration:
+stamp for `true`, sanitize for `false` or unset. The sanitizer runs under
+both strategies.
 
 **The placement is canonical, and the broker enforces it.** An attribution
-layer belongs directly above a backend that can carry the key. The
-broker adds one wherever that position is empty, and **refuses to start**
-if the graph declares one anywhere else — over the router, or part-way up
-a branch — naming the layer and where it belongs.
+layer belongs directly above every backend. The broker adds one wherever
+that position is empty, and **refuses to start** if the graph declares one
+anywhere else — over the router, or part-way up a branch — or with a mode
+that contradicts its kind's declaration, naming the layer and the correction.
 
 One exception, in the safe direction: a layer nothing routes through
 stamps nothing, so an attribution layer unreachable from the graph root
@@ -653,14 +710,13 @@ it at the layer it wrapped — in the canonical chain, restore
 `watch_limit.inner = "alias"`. Deleting the table on its own leaves an
 `inner` edge naming a layer that does not exist, and you get a second startup
 failure on the same restart, about a missing layer, with no mention of
-attribution. With both edits done, an instance is placed on every branch that
-can carry the key, which is what you want.
-Declaring them yourself works too, one directly above each capable
-backend.
+attribution. With both edits done, an instance is placed directly above
+every backend. Declaring them yourself works too, with the mode required
+by each kind.
 
-A branch whose kind cannot carry the key is left with nothing above it,
-which is why a broker connected only to such backends ends up with no
-attribution layer at all. That is the design, not an oversight.
+A broker connected only to declining kinds carries sanitize-only attribution
+instances on every branch. It strips inbound reserved keys without adding
+stamps or changing the metadata its backends return.
 
 ## Authn front-end
 
@@ -672,16 +728,42 @@ TCP. Authenticated TCP listeners select an `authn_mode` in
 `[listener.auth.config]`. Omitting it means signed JWT when all three
 `jwt_*` settings are present, and anonymous TCP when none are present.
 TCP listeners can run with TLS by setting `[listener.tls]`.
-Plaintext TCP is valid for loopback / local deterministic use; a
-non-loopback plaintext TCP bind is accepted only when `trusted_proxy =
-true` and `trusted_peers = [...]` records the expected proxy peers.
-The CIDR list is enforced by the auth layer before it consumes trusted
-forwarded headers or an unsigned JWT; use a firewall or proxy ACL to
-enforce the same boundary for other authn modes.
+Plaintext TCP is valid for loopback / local deterministic use. A
+non-loopback plaintext TCP bind is refused unless the listener says what
+it is giving up, in one of two ways:
+
+- `allow_plaintext = true` — the listener serves plaintext TCP beyond
+  loopback with **no transport security**: credentials and data cross the
+  network in clear, so rely on a network policy (or a service mesh) to
+  decide who can reach it. This is the shape of an in-cluster broker
+  behind a Kubernetes Service with no TLS proxy. See
+  [Plaintext inside a cluster](#plaintext-inside-a-cluster).
+- `trusted_proxy = true` with `trusted_peers = [...]` — a TLS-terminating
+  proxy sits in front of the broker and `trusted_peers` records its
+  addresses. Claim this only when the proxy exists.
+
+Terminating TLS at the broker with `[listener.tls]` needs neither. The
+broker logs one `WARN` (`event="plaintext_listener"`) when it binds a
+`allow_plaintext` listener beyond loopback.
+
+`trusted_peers` is an access list in **every** authn mode, anonymous
+included. An empty or absent list restricts nobody. A non-empty list admits
+only TCP peers inside one of its CIDRs: any other peer is refused with
+`Unauthenticated` before its credential is read, whichever auth form the
+listener runs, built-in or plugin. The refusal names the list
+(`... is not in this listener's trusted_peers allowlist`). A listener that
+captures forwarded identity headers is always gated, so it requires a
+non-empty list.
+
+The list matches the address the broker sees on the connection. Behind a
+NAT, a node-port or a load balancer that rewrites the source address, that
+is the node or load-balancer address and not the client's; list what the
+broker observes, and use the network policy for per-client rules.
 
 The daemon gathers the caller's credential material (transport tag +
 peer creds + any bearer token) and hands it to the auth layer, which
-resolves the principal per transport:
+resolves the principal per transport. A non-empty `trusted_peers` list
+applies to every TCP row below, before the row's own authn runs:
 
 | Transport | Authn | Configured by |
 |---|---|---|
@@ -691,6 +773,35 @@ resolves the principal per transport:
 | TCP with mutual TLS | SHA-256 fingerprint of the verified leaf certificate, as `mtls:sha256:<lowercase hex>`. | `authn_mode = "mtls"`, server cert/key, and `client_ca_path` in `[listener.tls]`. |
 | UDS / named pipe | OS peer-credential identity (`uid:{uid}` / `sid:{sid}`). | Automatic for UDS / npipe binds. |
 | UDS / named pipe (dev) | The host's current OS user, instead of the peer's credentials. Local-development convenience. | `peer_dev_current_user = true` in `[listener.auth.config]`. Avoid in production. |
+
+### `jwt_verify` key fetch, rotation, and startup ordering
+
+In `jwt_verify` mode, the auth layer fetches the JWKS from `jwt_jwks_url`
+once while it builds the listener. This happens at broker startup and again
+on each SIGHUP rebuild. The fetch is **fail-closed**. If the JWKS cannot be
+fetched or parsed within 10 s, the listener fails to build and the broker
+does not start, instead of admitting unauthenticated callers. A failed
+rebuild keeps the previous configuration. **The identity provider
+that serves the JWKS must therefore be reachable before the broker starts.**
+Under an orchestrator, order the broker after the issuer, for example with a
+dependency or init container that waits for `jwt_jwks_url`, or let the
+broker restart until the issuer is up.
+
+Once the listener is up, a background task re-fetches the JWKS every
+300 s (5 minutes), so a rotated signing key is normally picked up during the
+IdP's key-overlap window. A failed periodic re-fetch keeps the previous key
+set. An outage of the issuer after startup therefore does not reject tokens
+signed with keys the broker already holds.
+
+When a bearer token names a `kid` that is not in the current key set, the
+request waits for an immediate re-fetch, then retries verification once.
+Concurrent requests share re-fetches, and a waiting request continues as soon
+as any completed re-fetch has loaded its key. The wait lasts at most 20 s,
+which covers a re-fetch already in progress plus one full re-fetch (each
+bounded by 10 s). The first request signed with a newly rotated key therefore
+succeeds unless the identity provider is slower than that. A
+`kid` that is still absent after the re-fetch is refused with
+`Unauthenticated`.
 
 For example, a proxy-authenticated listener can map metadata into policy
 attributes as follows:
@@ -762,12 +873,67 @@ attributes (JWT claims). On allow the auth layer stamps
 `ext::PRINCIPAL_ID` (and the display name) downstream; downstream cache
 scoping and attribution read it.
 
-`trusted_proxy = true` is rejected at startup for UDS / npipe
-transports because they carry no peer IP for `trusted_peers` to
-constrain. Startup validates each IPv4/IPv6 CIDR, and the auth layer
-rejects trusted forwarded-header or unsigned-JWT credentials unless the
-captured connection peer is in that allowlist. Keep a network-layer
+`trusted_proxy = true`, a non-empty `trusted_peers` and `allow_plaintext = true`
+are rejected at startup for UDS / npipe transports because they carry no peer
+IP for the list to constrain. Startup validates each IPv4/IPv6 CIDR. The
+gRPC listener refuses a TCP peer outside a non-empty `trusted_peers` before any
+credential is gathered, and the built-in auth layer repeats the check in every
+authn mode, so the list holds for plugin auth and for embedders that reach the
+layer directly. The `grpc.health.v1` service is not gated: it carries no
+credential and reports only whether the broker is serving, so a kubelet or load
+balancer probe from outside the list keeps working. Keep a network-layer
 firewall or proxy ACL as defense in depth.
+
+`trusted_peers` is read at startup. SIGHUP rejects a changed list, as it does a
+changed bind or TLS material; restart the broker to apply it.
+
+### Plaintext inside a cluster
+
+A broker behind a Kubernetes Service, with no TLS proxy in front of it, has
+two honest ways to start. Terminate TLS at the broker with `[listener.tls]`
+(the end state when clients leave the cluster), or say plainly that the
+listener carries no transport security:
+
+```toml
+[listener]
+bind = "0.0.0.0:8787"
+allow_plaintext = true                  # no transport security; see below
+trusted_peers = ["10.244.0.0/16"]       # the pod CIDR: only in-cluster callers connect
+
+[listener.auth]
+kind = "builtin-auth"
+
+[listener.auth.config]
+authn_mode = "jwt_verify"
+jwt_issuer   = "https://login.example.com"
+jwt_audience = "ovstorage"
+jwt_jwks_url = "https://login.example.com/.well-known/jwks.json"
+```
+
+`allow_plaintext = true` names what it gives up. Bearer tokens, object bytes
+and metadata cross the network unencrypted, and anything able to read the pod
+network can read them. It does not claim a proxy, so it needs no
+`trusted_proxy`. It is refused together with `[listener.tls]` (the listener is
+not plaintext) and on a UDS / npipe bind (those never cross a network), and is
+accepted without effect on a loopback bind, where plaintext needs no opt-in.
+
+Pair it with controls the broker cannot provide:
+
+- A `NetworkPolicy` that admits the broker's port only from the namespaces or
+  pods that need it. `trusted_peers` is a second, in-process list and not a
+  substitute: it sees the connection's source address, which a Service,
+  node port or load balancer may have rewritten.
+- A real authn mode for anything but a lab. `auth = "anonymous"` on a plaintext
+  listener admits every peer `trusted_peers` lets through, as every principal.
+- A service mesh or CNI encryption if the data must not cross the cluster
+  network in clear.
+
+The legacy shape, `trusted_proxy = true` with `trusted_peers`, still starts a
+plaintext non-loopback listener, and is the right claim when a TLS-terminating
+proxy really fronts the broker. Do not use it to silence the refusal when no
+proxy exists: `trusted_proxy = true` is what permits the trusted authn modes
+and forwarded-header capture, which believe an identity header or an unsigned
+token that any direct client could forge.
 
 ## TLS
 
@@ -780,8 +946,36 @@ Certificate hot-reload is not implemented. A cert rotation requires a
 process restart; SIGHUP rejects changed listener TLS material rather than
 reporting a reload that the bound listener did not apply.
 
+A TCP listener with neither `[listener.tls]` nor a TLS-terminating proxy in
+front of it is plaintext; beyond loopback it must say so with
+`allow_plaintext = true` (see [Plaintext inside a cluster](#plaintext-inside-a-cluster)).
+
 For UDS / npipe listeners, TLS is not used; trust is OS-level (file
 permissions for UDS, ACLs for named pipes).
+
+## Discovery
+
+`[discovery] bind` serves `/api/v2/services` and `/api/v1/auth-config` over
+plaintext HTTP; put a TLS-terminating proxy in front of it to serve
+non-local clients. With no `[[discovery.services]]`, the services document
+publishes one entry for this broker at `[discovery] external_endpoint` (the
+older key `broker_endpoint` is accepted as an alias). Set it to the gRPC URL
+clients dial, for example `grpc+tls://broker.example.com:8787`. Only a
+loopback TCP listener may leave it unset, in which case the bind-derived URL
+(`grpc+tcp://127.0.0.1:8787`) is advertised. A non-loopback listener such as
+`0.0.0.0:8787`, or a UDS / named-pipe listener, with a discovery bind and no
+`external_endpoint` refuses to start (and SIGHUP refuses such a reload)
+rather than publishing an address no client can dial. An `external_endpoint`
+with an unspecified host (`0.0.0.0`, `[::]`) is refused too. The check judges
+the effective listener, after any `--listen` override.
+
+One document serves one vantage point. The broker's endpoint and the
+`auth_config` issuer are fixed strings, so a document written for host
+clients names addresses a pod may not reach, and one written for in-cluster
+clients names addresses the host may not reach. Run one discovery
+configuration per audience, or have clients read the content-services
+Discovery, which serves separate internal and external APIs, instead of the
+broker's own document.
 
 ## Auth layer
 
@@ -811,7 +1005,8 @@ cdylib and no separate authz ABI.
 
 For either auth form, forwarded metadata is available only on a TCP listener
 with `trusted_proxy = true` and a non-empty, valid `trusted_peers` CIDR list.
-The broker rejects an unallowlisted connection before dispatch. A plugin auth
+The broker rejects an unallowlisted connection before dispatch, as it does for
+any listener with a non-empty `trusted_peers`. A plugin auth
 config may set `forwarded_identity_header` (default `x-forwarded-user`) and a
 `forwarded_claim_headers` string map; the host captures only those names,
 preserves duplicates and input order, and passes the fields unchanged to the
@@ -833,8 +1028,9 @@ wrapper authenticates before delegating, so either auth form rejects an
 unauthorized streaming write before its body is drained. After an allow, the
 broker coalesces an empty or sub-threshold upload into replayable bytes and
 keeps an over-threshold upload streaming, matching the built-in-auth body
-selection and backend capability behavior. Size limits continue to bound the
-allowed streaming path.
+selection and backend capability behavior. The allowed streaming path has no
+cumulative size limit; it holds a bounded window of the body, as described
+under [Large writes without redirects](#large-writes-without-redirects).
 
 `copy` and `rename` decompose into their primitive `Read` / `Write` /
 `Delete` checks; `list` and `watch_directory` post-filter entries /
@@ -1005,6 +1201,8 @@ credential fields, and puts no address userinfo on the wire.
 
 ## Broker-side byte cache
 
+The shipped configuration leaves `max_bytes` unset, so the cache is evicted back toward the 50 GiB default. If `lost_backing_fallback` needs a larger working set during an outage, set a larger `max_bytes` before upgrading.
+
 Broker-side caching is the `byte_cache` layer in the `[ovstorage]` graph,
 not a per-route knob. `max_object_bytes` gates and caps what the cache
 stores:
@@ -1013,9 +1211,10 @@ stores:
 [ovstorage.layers.byte_cache]
 inner            = "metadata_cache"
 cache_root       = "/var/lib/ovstorage/broker/cache"
-state_root       = "/var/lib/ovstorage/broker/state"
 max_object_bytes = 1048576              # cache threshold; 0 disables
 ```
+
+Keep `cache_root` on local disk. The store lives in `<cache_root>/ovcache-1` and its index in `<cache_root>/ovcache-1/state`. Startup refuses a `state_root` key. An earlier index is not carried over.
 
 Requests carrying broker-resolved OAuth credentials bypass byte-cache lookup
 and fill because that cache is principal-agnostic. Their `stat` requests also
@@ -1148,25 +1347,30 @@ one.
 | Backend | Mode | Declares | What the client would hold |
 |---|---|---|---|
 | S3 | anonymous (public bucket) | `none` | A plain unsigned object URL. |
-| S3 | credentialed read, and every write redirect | `request` | A SigV4 query presign over one key, one method, one 5-minute TTL. Carries the access-key id, never the secret. |
+| S3 | credentialed read, and every write redirect | `request` | A SigV4 query presign over one key, one method, one 5-minute TTL (a read presign is valid for 5 to 10 minutes when `[ovstorage.content_cache]` is configured). Carries the access-key id, never the secret. |
 | GCS | anonymous / public bucket | `none` | A plain unsigned object URL. |
-| GCS | service-account read | `request` | A V4 signature over one object and one method, 5 minutes. |
+| GCS | service-account read | `request` | A V4 signature over one object and one method, 5 minutes (5 to 10 minutes with a content cache configured). |
 | GCS | write | `request` | A per-object resumable session URL: narrow, but comparatively long-lived. |
 | Azure | `Anonymous` | `none` | Nothing; writes refuse this mode before a redirect is minted. |
-| Azure | Shared Key | `request` | A freshly minted Service SAS scoped to the single blob, with only the permissions that operation needs and a five-minute expiry. |
+| Azure | Shared Key | `request` | A freshly minted Service SAS scoped to the single blob, with only the permissions that operation needs and a five-minute expiry (5 to 10 minutes for reads with a content cache configured). |
 | Azure | operator-supplied `sas_token` | `connection` | Exactly the token you minted, forwarded verbatim — the plugin holds no account key and a SAS cannot be attenuated without one, so it can neither read its scope nor narrow it. |
 | Azure | Entra OAuth (client secret or federated) | `connection` | **The storage-account bearer.** Account-scoped rather than object-scoped, and it outlives the request. |
-| Nucleus | LFT read and write | `connection` | The connection's own auth headers, which name no object, range or operation. |
+| Nucleus | Read on the session's LFT origin and every LFT write | `connection` | The connection's own auth headers, which name no object, range or operation. |
+| Nucleus | Read outside the session's LFT origin | `unspecified` | Only the configured `User-Agent` header and the server-chosen URL, which may embed a signature of unknown scope. |
 | OpenDAL | every presigning driver | `unspecified` | A header set OpenDAL's driver returned, which this plugin did not mint and cannot classify. |
 | Omniverse Storage Service | read and write | `unspecified` | Headers copied verbatim out of the service's response, whose scope is not this plugin's to state. |
 
 Two entries deserve a second read before you set `allow`. **Azure
 under Entra OAuth hands over an account-scoped bearer** — a completely
 different exposure from a narrow, short-lived signed URL, and the one
-worth checking your trust boundary against. **Nucleus LFT** is the
-same shape: its credentials ride in `Authorization-Token`,
+worth checking your trust boundary against. **Nucleus LFT writes and reads on the session's LFT
+origin** carry reusable credentials in `Authorization-Token`,
 `Connection-Token`/`Connection-Signature` and, when the deployment
-populates an access token, a literal `Authorization: Bearer`.
+populates an access token, `Authorization: Bearer`. For reads the scheme,
+host and effective port must match the LFT endpoint to receive these headers.
+A cleartext (`ws`) session may read from its own HTTP LFT origin. On a TLS
+(`wss`) session the plugin refuses that read with `PermissionDenied`, naming
+the host and asking the operator to serve LFT over HTTPS.
 
 If you run Azure behind a broker and can choose the mode, **Shared Key
 is the mode to run**: it is the only Azure mode whose redirects are
@@ -1198,36 +1402,38 @@ degrading. In a stock composition it never fires.
 
 The cost lands on **writes**. A refused write redirect comes back as
 `Unsupported`, which the client-side follower turns into a body write
-through the broker — so the write still completes, proxied. That
-proxied body is capped at 64 MiB, on cumulative length, streaming
-included. Above that the write fails; there is no size at which it
-recovers.
+through the broker. The broker imposes no cumulative gRPC size cap on
+that proxied body — it streams the bytes to the plugin through a
+bounded window (see
+[Large writes without redirects](#large-writes-without-redirects)) —
+at the cost of the bytes passing through the broker instead of going
+straight to storage. Whether the write itself succeeds still depends
+on the backend's own inline-write limits and failure handling (for
+example, Nucleus without LFT refuses inline streams above its 16 MiB
+buffered-write ceiling, and with LFT enabled still refuses
+unknown-size or over-ceiling inline streams).
 
 So on a connection whose redirects are declared `connection` or
 `unspecified` — Azure under Entra OAuth or an operator `sas_token`,
-Nucleus LFT, every OpenDAL presigning driver, the storage-service
-client — brokered writes over 64 MiB
-do not work under the default. Your options are to move that
-connection to a mode whose redirects are request-scoped, to keep those
-writes under 64 MiB, or to set
+Nucleus LFT writes, every OpenDAL presigning driver, the storage-service
+client — every brokered write under the default carries its body
+through the broker. Your options, if that traffic matters, are to move
+that connection to a mode whose redirects are request-scoped, or to set
 `redirect_credential_disclosure = "allow"` if the clients are inside
 your trust boundary.
 
-**That failure does not name the setting.** The refusal itself is
+**The fallback does not name the setting.** The refusal itself is
 invisible: the client asks for a write redirect, the broker answers
 `Unsupported`, and the client-side follower quietly retries as a body
-write through the broker. What you see is that body write hitting the
-cap —
-
-```
-ResourceExhausted: write body exceeded broker buffer cap of 67108864 bytes
-```
-
-— which reads like a broker sizing limit, because that is the layer it
-came from. So the symptom to match on is `ResourceExhausted` with that
-message, on a write above 64 MiB, on a connection in the list above.
-Reads on the same connections are unaffected, which is a useful way to
-tell this apart from a credential or connectivity problem.
+write through the broker. The broker imposes no cumulative object-size
+cap on that path. Each decoded gRPC message is limited to 8 MiB,
+including protobuf overhead: an oversized message fails at the broker's
+decoder, even for a small object, and calls for smaller client chunk
+frames. Separately, the backend may refuse an inline write under its
+own limits or return another write error. When the backend accepts the
+inline stream, its bytes pass through the broker, and
+`broker_redirect_emissions_total{kind="write"}` does not count it, which
+looks the same as a plugin that cannot mint write redirects.
 
 **One limitation of `allow` on the REST gateway specifically.** A `307`
 carries the redirect URL and nothing else — the gateway does not
@@ -1237,7 +1443,7 @@ tell a client "and send these headers". So a redirect whose target
 client cannot execute, and the client sees the origin's rejection
 rather than a gateway error. That covers the header-bearing backends in
 the table above whose *reads* are redirected — Azure under Entra OAuth,
-Nucleus LFT and the storage-service client. (OpenDAL is in that table
+same-origin Nucleus LFT reads and the storage-service client. (OpenDAL is in that table
 for its presigned writes; it mints no read redirect, and REST surfaces
 no write redirect, so it never reaches this projection.) The default
 `refuse` does not have this problem for those three, because it
@@ -1308,6 +1514,38 @@ The per-mode detail is on each plugin page, under "Redirect credential
 scope" — for example the
 [Azure plugin page](../plugin-storage/plugin-azure.md#redirect-credential-scope).
 
+### Large writes without redirects
+
+A write whose plugin mints no redirect, or whose redirect the broker
+refuses, sends its body through the broker. A body up to 1 MiB is
+collected into replayable bytes, so a retrying layer can resend it. A
+larger body streams to the plugin as it arrives, with no broker
+cumulative size limit (the backend's own inline-write limits and write
+outcomes still apply). The gRPC bridge holds an 8 MiB window plus at
+most one frame waiting to enter it. On plugin-auth listeners, body
+selection can retain up to another 1 MiB of prefix outside that window.
+When the plugin reads slower than the client sends, the window fills,
+the broker stops reading the request, and HTTP/2 flow control holds the
+client back until the plugin catches up.
+
+A streamed body is read once. If the client aborts, the connection
+drops, or the plugin fails part-way, the write fails; the broker does
+not replay it.
+
+These figures are per write. The broker does not limit how many
+streamed writes run at once, so its write memory grows with the
+number of concurrent large writes; size the broker, or bound
+concurrency in front of it, accordingly.
+
+The bridge bounds what the broker holds, not what the plugin holds. A
+write's `size_hint` comes from the client and is advisory: the broker
+does not check it, and a plugin must not size a buffer from it alone. A
+plugin that collects a streamed body before sending it, for example to
+use a single-request upload for small objects, must stop collecting at
+its own limit and stream or fail past it. Earlier broker releases ended
+every body at 64 MiB, which hid a plugin that did not. The first-party
+plugins bound their buffers this way.
+
 ### What an anonymous fallback reaches
 
 An `s3://`, `gs://` or `azure://` address that no configured connection
@@ -1345,8 +1583,10 @@ arbitrary origin: the caller controls the whole host, so turning it on
 makes the broker an anonymous proxy for its callers — every client the
 policy admits reaches anything this broker can reach. That switch is
 `anonymous_http_fallback`, default `refuse`, and **`allow` is refused at
-startup in this release**, in which the http tier is not available: a
-grant that did nothing would be worse than one that fails loud.
+startup in this release**: the http tier serves only a direct library
+host, which fetches from its own network position for itself, and
+whether a broker should fetch arbitrary origins for its callers is not
+decided by this release.
 
 The graph must be able to carry a granted scheme. The backend layer of
 each listed scheme's kind (`[ovstorage.layers.s3]`,
@@ -1422,7 +1662,10 @@ same name.
 Two limits are worth knowing. The predicate judges the host as written,
 so a DNS name that resolves to a link-local address passes it; only a
 connector that resolves and then checks the resolved address before
-dialing closes that gap, and none does in this release. And a
+dialing closes that gap. The `http` plugin's connections and the Hugging
+Face plugin's direct route do; the redirect follower, the other backends'
+own clients, and any request sent through a proxy or the content cache, do
+not. And a
 configured connection whose endpoint names one of these hosts is
 honoured with a warning, because an operator wrote it. This refusal is
 a guard against the literal forms every published exploit reaches for
@@ -1497,6 +1740,62 @@ fallback read needs three things in place: this broker's grant, the
 client's grant, and a principal who holds both a bare-scheme rule, to
 receive the root, and a bucket rule, to read through it.
 
+**Advertise roots under the published URL spelling.** When this broker
+fronts content that v1 clients authored, advertise its roots under the
+same `https://<store-host>/<root>/` spelling that content already uses.
+The client routes by the root as advertised and maps nothing, so an
+asset keeps one identity and v1 stages open through the broker without
+rewriting. An `https://` root routes to this broker ahead of the
+anonymous `http`/`https` fallback tier, for every address under it,
+and a versioned address under it reaches this broker unchanged.
+
+A broker connection is trusted for every root its broker advertises, on
+any origin. The client applies no scope of its own to those roots, so
+configure a broker connection only for a broker that is the authority
+for the origins it advertises. A more-specific broker root takes precedence
+over a configured root in another layer. The broker receives full addresses,
+including query strings, for requests routed under its roots; those queries
+can contain credentials such as presigned-URL signatures.
+
+### Client configuration for Kit hosts
+
+For a Kit host that loads the ovstorage broker plugin, the ovstorage
+Stack configuration below selects a discovery address and the sign-in client
+published in `/api/v1/auth-config`. Merge the broker layer and connection into
+the host's existing ovstorage graph, adding `broker` to its router children;
+keep the existing Nucleus, cloud, and service-client layers and connections.
+This is ovstorage TOML, not a Kit settings key or an extension-enable command.
+The host must load this configuration and expose interactive sign-in.
+
+```toml
+[ovstorage]
+root = "routes"
+
+[ovstorage.layers.routes]
+kind = "router"
+children = ["broker"]
+
+[ovstorage.layers.broker]
+kind = "broker"
+
+[[ovstorage.connections]]
+backend_kind = "broker"
+target = "broker"
+display_name = "Content broker"
+
+[ovstorage.connections.config]
+address = "https://discovery.example.com"
+oidc_client_name = "kit"
+```
+
+Replace the address and `kit` with deployment values. Use HTTPS for remote
+discovery. Omit static credentials for interactive sign-in; selecting an OAuth
+client does not itself authenticate the user. See the
+[broker-client discovery and auth contract](../plugin-storage/plugin-broker.md#discovery-and-auth)
+for discovery formats and authentication modes. Stage-open, read/write, and
+regression checks for Kit's other access paths require the Kit host test suite.
+This repository's routing tests do not exercise USD or Kit integration.
+
 ### Serving through a backing-store outage
 
 The shipped `ovstorage-broker.toml` sets `lost_backing_fallback = true`
@@ -1507,13 +1806,7 @@ with this key set that includes a `stat` answering `NotFound`. See
 [`configuration.md`](../configuration.md#byte_cache-availability-fallback)
 for the full error-shape breakdown.
 
-The fallback requires a nonempty etag declared `Strong`, because only strong
-validators can publish the availability row that identifies the last proven
-content. Backends returning `Weak` or `Unspecified` validators bypass byte-cache
-lookup and fill, so they have no fallback row to serve. In particular, the
-built-in `file:` backend declares its synthesized size-plus-mtime validator
-`Weak`; a broker serving a `file:` root returns the backing-store error during
-an outage, including `NotFound`, instead of stale cached bytes.
+Whole-object fallback can use a nonempty `Strong` or `Weak` etag, or a qualifying size and mtime when the etag is absent. A present `Unspecified` etag cannot supply a fallback validator. The built-in `file:` backend reads in place, so a broker serving such a root returns the backing-store error during an outage, including `NotFound`.
 
 One bound is worth an operator's attention. A backend mutation and the
 cache invalidation that follows it are two stores with no shared
@@ -1524,22 +1817,11 @@ answers stats; the first backing-store outage after such a restart can
 serve the pre-mutation body — or a deleted object — as current, and
 that state persists until the address is written again.
 
-**The operational answer is to wipe the cache after an unclean
-shutdown.** Remove `cache_root` before the broker restarts: deletion is
-supported while no process holds the root, and the next open drops
-every index row whose bytes are gone. This is the only step that ends
-the exposure rather than narrowing it.
+**Wipe the store after an unclean shutdown.** Remove `<cache_root>/ovcache-1` while no process uses it, before the broker restarts. This clears both the index and the cached bytes.
 
-The automatic repairs are weaker than they look, and the shipped config
-enables none of them. A read repairs an address only if it misses the
-cache. Eviction fires only above `max_bytes` and takes the
-least-recently-accessed rows first, while a fallback read refreshes the
-access time on both the stale validator row and the body it names — so
-a hot address survives eviction that reclaims colder rows around it,
-and `max_bytes` bounds total cache size rather than the life of any
-row. `watch_invalidation` covers out-of-band changes reported after the
-drain opens, so it cannot repair the row the crash left. Both are
-worth setting for their own sake; neither substitutes for the wipe.
+The shipped configuration enables size-based eviction. The cache removes eligible rows in least-recently-used order to bring the indexed total back toward the effective target. A zero target removes all eligible rows, including empty entries.
+
+A read repairs an address only on a cache miss. A fallback hit refreshes the access time of both the stale validator row and its body. With a positive target, frequently read rows can survive eviction indefinitely as the cache reclaims colder rows. `max_bytes` sets no expiration time. Watch invalidation covers changes reported after the drain opens, so it cannot reliably repair a row left by a crash.
 
 Setting `max_bytes` needs a **process restart**, not a SIGHUP. The
 `Cache` is interned in a process-global map keyed by `cache_root` and
@@ -1547,7 +1829,7 @@ reused for the life of the process — the same interning that keeps the
 tee-resurrection guard intact across a reload — so a reload that
 changes `max_bytes` while keeping `cache_root` runs on the original
 cap. Nothing removes an entry from that map, so every cache-lifecycle
-change — the cap, the roots, the wipe above — is restart-only.
+change — the cap, the root, the wipe above — is restart-only.
 
 ## Policy management
 
@@ -1565,8 +1847,9 @@ live broker pointer. New RPCs see the swapped broker immediately;
 in-flight RPCs continue against the snapshot `Arc<Broker>` they
 captured at dispatch (so the old broker is dropped only after its last
 in-flight RPC completes). A failed reload logs and leaves the old
-broker live. Listener bind, TLS material, and forwarded-header capture
-changes require a process restart and are rejected by the reload guard.
+broker live. Listener bind, TLS material, `trusted_peers`, and
+forwarded-header capture changes require a process restart and are rejected by
+the reload guard.
 
 Plugin auth kinds do not implement the built-in layer's in-place policy
 hot-reload operation. SIGHUP reconstructs the plugin auth layer from its
@@ -1605,8 +1888,14 @@ Prometheus `/metrics` is opt-in via `[observability] prometheus_bind =
 The broker defines eleven metric families. Event-driven series appear after
 their first observation unless noted otherwise:
 
-- `broker_rpc_seconds` (histogram, label `op`) — RPC latency. Dormant
-  (no observation sites in the current broker).
+- `broker_rpc_seconds` (histogram, labels `op` and `status`) — latency of
+  each broker gRPC call, observed on every listener. `op` is the method in
+  snake_case (`stat`, `read`, `list`, …), or `unknown` for any path that is
+  not a `BrokerService` method, and `status` the gRPC status in
+  snake_case (`ok`, `not_found`, `permission_denied`, …). A call the client
+  abandons before the handler answers (a deadline or cancellation) is
+  recorded once with `status="cancelled"`. For a streaming RPC the duration
+  and status cover opening the stream, not its full lifetime.
 - `broker_cache_metadata_hits_total` — metadata-cache hits.
 - `broker_cache_object_hits_total` — object-byte-cache hits.
 - `broker_cache_object_fills_total` — object-byte-cache fills.
@@ -1636,7 +1925,9 @@ Standard `grpc.health.v1` on the same gRPC endpoint as the rest of the
 broker API. `Health/Check` reports `Serving` whenever structural backend-kind
 introspection on the active auth-free inner Stack succeeds. The health
 protocol carries no caller credential, so readiness does not invoke the
-listener auth wrapper. Readiness is not flipped during drain (the gRPC server
+listener auth wrapper, and a listener's `trusted_peers` list does not gate it:
+a kubelet or load-balancer probe from outside the list is still answered.
+Readiness is not flipped during drain (the gRPC server
 stops accepting new connections via `serve_with_incoming_shutdown` but
 `Health/Check` keeps the last reported state until the server thread exits) or
 failed reload (the controller logs and keeps the old broker live).
@@ -1662,6 +1953,37 @@ sink would consume:
 - `cache.hit` and `redirect.kind` where applicable.
 - `outcome` (`allow|deny|error`) on the `ovstorage_auth_decisions_total`
   counter.
+
+Operational log events (enable with `RUST_LOG`):
+
+- `ovstorage.broker.access` at `debug` — one access-log event per broker
+  gRPC call with `op`, `principal`, `status`, `duration_ms`, `transport`
+  (`tcp|uds|named_pipe`) and `audit_id` when the request carries one.
+  `principal` is the id the listener's built-in auth layer verified,
+  `<unresolved>` when authentication failed, or `<none>` when the call never
+  reached authentication (for example an unknown method); it is never read
+  from an unverified token.
+  `RUST_LOG=ovstorage.broker.access=debug` turns it on alone.
+- `ovstorage.auth` at `warn` — `authentication failed` whenever the
+  built-in auth layer cannot authenticate a caller (the
+  `outcome="error"` decision), with `error_code`, `error`, `transport`
+  and, for a JWT bearer, its unverified `issuer` (`iss`) and header
+  `kid` (each cut to 128 characters). The token itself is never logged, and
+  `error` is escaped so token text quoted in it cannot start a new log line.
+  This includes a write refused by the broker's pre-body write check.
+- `ovstorage.broker.lifecycle` at `warn` — `plaintext_listener` once each time
+  a TCP listener binds beyond loopback with `allow_plaintext = true` and no
+  `[listener.tls]`, with `bind` and `trusted_peers` (the number of CIDRs in the
+  access list, `0` when it is unrestricted). The listener has no transport
+  security; the event is the operator's reminder to hold it behind a network
+  policy.
+- `ovstorage.broker.connections` at `warn` — `backend connection parked`
+  once each time a backend connection enters `awaiting_auth` or
+  `auth_failed`, with `connection_id`, `owning_target`, `backend_kind`,
+  `display_name`,
+  `state`, `reason`, `last_error_code`, `last_error` and (for
+  `auth_failed`) `attempts`. It logs again only after the connection
+  leaves the parked state or changes parked state.
 
 `route.id` and `backend.id` are **not** stamped on per-RPC tracing
 spans today: the broker does not stamp routes and does not expose the
@@ -1693,7 +2015,10 @@ raw bearer tokens, credential bytes, or usable signed URLs.
    config (bad policy TOML, a partial `jwt_*` set, an unknown auth
    kind), a missing backend plugin, bad route binding, unavailable
    state root, unavailable cache root, or listener bind failure. The
-   error is typed and names the offending field.
+   error is typed and names the offending field. A plaintext TCP bind
+   beyond loopback is refused unless the listener sets `allow_plaintext = true`,
+   serves TLS (`[listener.tls]`), or records a trusted proxy; the message names
+   the bind and these three ways out.
 3. Confirm the cdylibs are where the loader expects them
    (`OVSTORAGE_PLUGIN_DIR`). A configured plugin auth kind must be present as a
    wrapper descriptor with `auth_capable = true`; `builtin-auth` needs no
@@ -1736,13 +2061,29 @@ raw bearer tokens, credential bytes, or usable signed URLs.
    inbound stream) from RST_STREAM(CANCEL) (`Err(status)` with
    `status.code() == Cancelled`). Look for `broker.write` spans
    ending in `Status::cancelled` — that's the client-side abort path.
-2. Inline upload size is bounded by `WRITE_BODY_BYTE_CAP` (64 MiB)
-   after authz. Larger writes must use the redirect branch (S3
-   multipart, GCS resumable, etc.); the plugin must mint redirects
-   via `WriteStep::Redirects`.
+2. An inline upload has no broker cumulative size limit, though the
+   backend's own inline-write limits and error handling still apply.
+   Above 1 MiB it streams to the plugin through an 8 MiB window, so a
+   plugin that reads slowly slows the client down, and a mid-stream
+   failure fails the write rather than being retried. See
+   [Large writes without redirects](#large-writes-without-redirects).
 3. Check `broker_redirect_emissions_total{kind="write"}` — a missing
    redirect emission means the plugin can't mint redirects for that
-   route, and the broker is falling back to inline upload.
+   route (or the broker refused them), and the broker is falling back
+   to inline upload. Cumulative object size is not a broker refusal
+   reason. A decoded gRPC message above 8 MiB (including protobuf
+   overhead) fails at the broker's decoder; send smaller client chunk
+   frames. A backend inline-write limit is a separate refusal: inspect
+   the backend's error and its upload limits.
+
+### "A client is refused with `is not in this listener's trusted_peers allowlist`"
+
+The listener has a non-empty `trusted_peers` list and the connection's source
+address is outside it. The list matches the address the broker sees, so behind a
+NAT, node port or load balancer that is the node or balancer address and not the
+client's. Add the address the broker observes (the refusal names it), or empty
+the list to leave peer filtering to the network policy. The change needs a
+restart; SIGHUP rejects it.
 
 ### "Lifecycle: reload didn't pick up my change"
 
@@ -1782,7 +2123,7 @@ to the longest legitimate request your workload tolerates.
   and redirect envelopes only.
 - **OTLP push.** Field reserved; surfaces `Unsupported` if set.
 - **Certificate hot-reload.** Cert rotation requires a process restart;
-  SIGHUP rejects listener TLS changes.
+  SIGHUP rejects listener TLS changes, and a changed `trusted_peers` list.
 - **Crash-injection conformance.** Tests that crash the broker
   mid-redirect-issuance or mid-write are not implemented;
   partial-publish hardening rides on the `ovstorage-cache`

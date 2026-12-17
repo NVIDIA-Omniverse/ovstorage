@@ -4,7 +4,7 @@
 // Host-provided `LayerHandle` construction path. This smoke exercises:
 //
 //   1. Round-trip stat/read/materialize against a bridge built from a
-//      caller-composed `::ovstorage::Stack` + `LayerHandle`.
+//      caller-composed `ovstorage_cxx17::Stack`.
 //   2. Ownership: destroying the bridge destroys the handle. Verified by
 //      moving out of the source options, then observing the source is
 //      empty after construction.
@@ -17,11 +17,9 @@
 // The existing-options path is exercised by the pre-existing
 // `ovstorage_bridge_file` smoke.
 
-#include "../support/platform.hpp"
+#include "support/host_stack_builder.hpp"
 
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-
-#include "ovstorage.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -33,6 +31,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace test_support = ovstorage::usd_resolver::test_support;
 
 namespace
 {
@@ -63,65 +63,6 @@ std::string readTextFile(const std::filesystem::path& path)
     };
 }
 
-// Small helper mirroring the shape of the "file" branch in the concrete
-// bridge's composition block (src/ovstorage_stack_bridge.cpp:288-350),
-// but living outside the resolver — this is the "host builds its own
-// Stack" scenario the host-provided construction path unlocks. Returns
-// a built LayerHandle, or an empty (default-constructed) LayerHandle if
-// any step fails; on failure a diagnostic message is written to
-// `outMessage`.
-::ovstorage::LayerHandle buildHostFileStack(
-    ::ovstorage::Registry& registry,
-    const std::filesystem::path& fileRoot,
-    std::string& outMessage)
-{
-    ::ovstorage::Stack stack;
-
-    auto addLayer = stack.add_layer(registry, "files", "file");
-    if (!addLayer)
-    {
-        outMessage = "host stack: add_layer(file) failed: " + addLayer.error().message();
-        return {};
-    }
-
-    // ovstorage's file backend addresses paths under a `file://<abs>/`
-    // root URL; the resolver's own `detail::fileRootUrl` performs the
-    // percent-encoding + trailing slash. To avoid dragging an internal
-    // header into a test, hand-roll the canonical Linux form here — the
-    // smoke is Linux-only anyway.
-    const std::string rootUrl =
-        ovstorage::usd_resolver::test_support::fileRootUrl(fileRoot);
-
-    ::ovstorage::ConnectionRequest request("file");
-    if (!request.add_config("root", ::ovstorage::ConfigValue::string_(rootUrl)))
-    {
-        outMessage = "host stack: add_config(root) rejected " + rootUrl;
-        return {};
-    }
-    auto addConn = stack.add_connection("files", std::move(request));
-    if (!addConn)
-    {
-        outMessage = "host stack: add_connection failed: " + addConn.error().message();
-        return {};
-    }
-
-    auto setRoot = stack.set_root("files");
-    if (!setRoot)
-    {
-        outMessage = "host stack: set_root failed: " + setRoot.error().message();
-        return {};
-    }
-
-    auto built = ::ovstorage::sync_wait(stack.build());
-    if (!built)
-    {
-        outMessage = "host stack: build failed: " + built.error().message();
-        return {};
-    }
-
-    return std::move(built).value();
-}
-
 } // namespace
 
 int main(int argc, char** /*argv*/)
@@ -148,12 +89,12 @@ int main(int argc, char** /*argv*/)
 
     // -------- Host-provided stack round-trip --------
     {
-        ::ovstorage::Registry registry;
         std::string buildMessage;
-        auto handle = buildHostFileStack(registry, root, buildMessage);
-        require(handle.get() != nullptr,
+        auto registry = test_support::createHostRegistry(buildMessage);
+        auto handle = test_support::buildHostFileStack(registry, root, buildMessage);
+        require(handle.valid(),
             "host builds a file-backed LayerHandle: " + buildMessage);
-        if (handle.get() == nullptr)
+        if (!handle.valid())
         {
             std::filesystem::remove_all(root);
             return EXIT_FAILURE;
@@ -165,7 +106,7 @@ int main(int argc, char** /*argv*/)
         // original `handle` local is now empty. Verify the ownership
         // handoff visible via the moved-from LayerHandle: the caller's
         // handle is empty after the move.
-        require(handle.get() == nullptr,
+        require(!handle.valid(),
             "source LayerHandle is empty after moving into options");
 
         auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
@@ -224,12 +165,12 @@ int main(int argc, char** /*argv*/)
     // into a bridge inside a scope, let the scope end. A second bridge
     // built from a freshly-composed handle should still succeed —
     // proving the first bridge's destruction did not leak a shared
-    // runtime state that would poison later constructions.
+    // storage state that would poison later constructions.
     {
-        ::ovstorage::Registry registryA;
         std::string messageA;
-        auto handleA = buildHostFileStack(registryA, root, messageA);
-        require(handleA.get() != nullptr,
+        auto registryA = test_support::createHostRegistry(messageA);
+        auto handleA = test_support::buildHostFileStack(registryA, root, messageA);
+        require(handleA.valid(),
             "scoped bridge: second host handle built: " + messageA);
 
         {
@@ -248,10 +189,10 @@ int main(int argc, char** /*argv*/)
         // After the scope: nothing observable, but a second
         // freshly-composed bridge must still work. This exercises the
         // "destroying the bridge destroys the handle" ownership shape.
-        ::ovstorage::Registry registryB;
         std::string messageB;
-        auto handleB = buildHostFileStack(registryB, root, messageB);
-        require(handleB.get() != nullptr,
+        auto registryB = test_support::createHostRegistry(messageB);
+        auto handleB = test_support::buildHostFileStack(registryB, root, messageB);
+        require(handleB.valid(),
             "post-scope: third host handle built: " + messageB);
         ovstorage::usd_resolver::OvStorageBridgeOptions options;
         options.layerHandle = std::move(handleB);
@@ -265,22 +206,20 @@ int main(int argc, char** /*argv*/)
 
     // -------- Empty-address-roots construction --------
     // Build a LayerHandle whose underlying Stack has no `add_connection`
-    // calls — `list_address_roots()` on it returns an empty list. This
-    // path does not consume `list_address_roots()`, but the bridge
-    // must still CONSTRUCT successfully with such a handle. The
-    // capability reduction from address roots is covered by a separate
-    // smoke; here we only verify that the bridge object is created and
-    // reports the init status as ok.
+    // calls. The bridge must CONSTRUCT successfully with such a handle;
+    // the capability reduction from address roots is covered by
+    // address_root_discovery.
     {
-        ::ovstorage::Registry registry;
-        ::ovstorage::Stack stack;
-        auto addLayer = stack.add_layer(registry, "files", "file");
-        require(static_cast<bool>(addLayer),
+        std::string buildMessage;
+        auto registry = test_support::createHostRegistry(buildMessage);
+        ovstorage_cxx17::StackBuilder stack;
+        stack.add_layer(registry, "files", "file");
+        require(stack.ok(),
             "empty-roots stack: add_layer succeeds");
-        auto setRoot = stack.set_root("files");
-        require(static_cast<bool>(setRoot),
+        stack.set_root("files");
+        require(stack.ok(),
             "empty-roots stack: set_root succeeds");
-        auto built = ::ovstorage::sync_wait(stack.build());
+        auto built = stack.build();
         require(static_cast<bool>(built),
             "empty-roots stack: build succeeds");
         if (!built)
@@ -294,20 +233,24 @@ int main(int argc, char** /*argv*/)
         auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
         require(static_cast<bool>(bridge),
             "empty-roots bridge is constructed");
-        // This path leaves `capabilities()` on the scheme-fallback path;
-        // for an empty-roots host-handle bridge this means `canWrite`
-        // reads `!m_options.fileRoots.empty() || m_options.enableS3` —
-        // both false — so `canWrite` is false. A separate address-root
-        // reduction path replaces this later; the contract here is
-        // only that construction does not surface an error.
+        // Capabilities follow the stack's address roots. On POSIX a
+        // connection-less file layer publishes none, so nothing is
+        // writable. On Windows ovstorage's file backend serves the whole
+        // local filesystem from such a layer through one synthetic
+        // `file:///` root (plugin-file.md, "Serving the whole filesystem"),
+        // which advertises the backend's write support.
         const auto caps = bridge->capabilities();
+#if defined(_WIN32)
+        require(caps.canWrite,
+            "connection-less file layer (Windows) bridge advertises the synthetic root's write capability");
+#else
         require(!caps.canWrite,
-            "empty-roots bridge advertises no write capability on the "
-            "scheme-fallback capabilities path");
+            "empty-roots bridge advertises no write capability");
+#endif
     }
 
     // -------- Engaged-null LayerHandle rejection --------
-    // A `std::optional<LayerHandle>` can be engaged while wrapping a
+    // A `std::optional<ovstorage_cxx17::Stack>` can be engaged while wrapping a
     // null handle (default-constructed via `.emplace()`, moved-from, or
     // reused after a factory consumed it). Without the constructor
     // guard, the resulting bridge reported success + full capabilities
@@ -321,7 +264,7 @@ int main(int argc, char** /*argv*/)
         options.layerHandle.emplace(); // default-constructed → handle_ == nullptr
         require(options.layerHandle.has_value(),
             "engaged-null fixture: optional is engaged before construction");
-        require(options.layerHandle->get() == nullptr,
+        require(!options.layerHandle->valid(),
             "engaged-null fixture: wrapped handle is null before construction");
 
         auto bridge = ovstorage::usd_resolver::createOvStorageBridge(std::move(options));
@@ -350,12 +293,12 @@ int main(int argc, char** /*argv*/)
     // `UnavailableStorageBridge` (a bridge with all-false capabilities
     // whose `stat`/`read` return `StorageErrorCode::Unavailable`).
     {
-        ::ovstorage::Registry registry;
         std::string buildMessage;
-        auto handle = buildHostFileStack(registry, root, buildMessage);
-        require(handle.get() != nullptr,
+        auto registry = test_support::createHostRegistry(buildMessage);
+        auto handle = test_support::buildHostFileStack(registry, root, buildMessage);
+        require(handle.valid(),
             "single-shot fixture: host stack built: " + buildMessage);
-        if (handle.get() == nullptr)
+        if (!handle.valid())
         {
             std::filesystem::remove_all(root);
             return EXIT_FAILURE;

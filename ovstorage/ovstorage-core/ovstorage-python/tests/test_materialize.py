@@ -42,6 +42,52 @@ async def test_materialize_returns_local_delegate(
     assert delegate.closed is True
 
 
+async def test_materialize_checks_if_match(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "conditional.bin"
+    path.write_bytes(b"original")
+    stack = await _build_file_stack(tmp_path)
+    address = path.as_uri()
+    original = await stack.stat(address)
+    assert original.etag is not None
+
+    async with await stack.materialize(address, if_match=original.etag) as delegate:
+        assert pathlib.Path(delegate).read_bytes() == b"original"
+
+    # A different size changes the file validator even on coarse-mtime filesystems.
+    path.write_bytes(b"changed contents")
+    current = await stack.stat(address)
+    assert current.etag is not None
+    assert current.etag != original.etag
+    with pytest.raises(ovstorage.PreconditionFailedError):
+        await stack.materialize(address, if_match=original.etag)
+
+    for if_match in (None, current.etag):
+        async with await stack.materialize(address, if_match=if_match) as delegate:
+            assert pathlib.Path(delegate).read_bytes() == b"changed contents"
+            assert delegate.info.etag == current.etag
+
+
+async def test_materialize_refuses_a_byte_range(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "ranged.bin"
+    path.write_bytes(b"original")
+    stack = await _build_file_stack(tmp_path)
+    address = path.as_uri()
+
+    # The delegate is the whole file, so a window is refused rather than
+    # answered with every byte. The refusal precedes the stat: a missing file
+    # reports the range, not NotFound.
+    for target in (address, (tmp_path / "missing.bin").as_uri()):
+        for range_end_inclusive in (3, None):
+            with pytest.raises(ovstorage.InvalidArgumentError, match="byte range") as exc_info:
+                await stack.materialize(
+                    target, range_start=1, range_end_inclusive=range_end_inclusive
+                )
+            assert exc_info.value.code == "InvalidArgument"
+
+    async with await stack.materialize(address) as delegate:
+        assert pathlib.Path(delegate).read_bytes() == b"original"
+
+
 async def test_async_context_manager_releases_on_exit(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "context.bin"
     path.write_bytes(b"world")

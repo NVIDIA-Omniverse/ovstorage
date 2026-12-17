@@ -23,7 +23,7 @@ import pytest
 
 import conftest
 import ovstorage
-from conftest import make_test_connection_request
+from conftest import make_test_connection_request, shared_library_name
 
 pytestmark = pytest.mark.asyncio
 
@@ -62,7 +62,7 @@ async def _build_from(entry: pathlib.Path, *, allow_test_plugins: bool = True) -
 async def test_directory_holding_one_plugin_is_loaded(tmp_path: pathlib.Path) -> None:
     plugins = tmp_path / "plugins"
     plugins.mkdir()
-    _stage(plugins, "libovstorage_plugin_test_abi.so")
+    _stage(plugins, shared_library_name("ovstorage_plugin_test_abi"))
 
     built = await _build_from(plugins)
     assert built is not None
@@ -78,9 +78,9 @@ async def test_directory_holding_several_libraries_loads_every_usable_one(
     plugins.mkdir()
     _stage(
         plugins,
-        "libovstorage_plugin_test_abi.so",
-        "libovstorage_plugin_test_layer.so",
-        "libovstorage_plugin_test_incompatible_abi.so",
+        shared_library_name("ovstorage_plugin_test_abi"),
+        shared_library_name("ovstorage_plugin_test_layer"),
+        shared_library_name("ovstorage_plugin_test_incompatible_abi"),
     )
 
     built = await _build_from(plugins)
@@ -92,9 +92,9 @@ async def test_directory_rejects_duplicate_kinds_across_plugins(
 ) -> None:
     plugins = tmp_path / "plugins"
     plugins.mkdir()
-    plugin = _plugin("libovstorage_plugin_test_abi.so")
-    shutil.copy(plugin, plugins / "libovstorage_plugin_duplicate_a.so")
-    shutil.copy(plugin, plugins / "libovstorage_plugin_duplicate_b.so")
+    plugin = _plugin(shared_library_name("ovstorage_plugin_test_abi"))
+    shutil.copy(plugin, plugins / shared_library_name("ovstorage_plugin_duplicate_a"))
+    shutil.copy(plugin, plugins / shared_library_name("ovstorage_plugin_duplicate_b"))
 
     with pytest.raises(ovstorage.InvalidArgumentError) as excinfo:
         await _build_from(plugins)
@@ -106,13 +106,15 @@ async def test_files_that_are_not_plugin_libraries_are_ignored(
 ) -> None:
     plugins = tmp_path / "plugins"
     plugins.mkdir()
-    _stage(plugins, "libovstorage_plugin_test_abi.so")
+    _stage(plugins, shared_library_name("ovstorage_plugin_test_abi"))
     (plugins / "README.md").write_text("release notes")
     (plugins / "plugins.json").write_text("{}")
-    # Not a plugin by name: no `libovstorage_plugin_` prefix, and a versioned
-    # suffix. Neither is opened.
-    (plugins / "libssl.so").write_bytes(b"\x7fELF not really")
-    (plugins / "libovstorage_plugin_versioned.so.1").write_bytes(b"\x7fELF not really")
+    # The SSL library lacks the platform-specific plugin stem
+    # (ovstorage_plugin_ on Windows, libovstorage_plugin_ elsewhere);
+    # the versioned library lacks a supported suffix. Neither is opened.
+    (plugins / shared_library_name("ssl")).write_bytes(b"\x7fELF not really")
+    versioned = plugins / (shared_library_name("ovstorage_plugin_versioned") + ".1")
+    versioned.write_bytes(b"\x7fELF not really")
 
     built = await _build_from(plugins)
     assert built is not None
@@ -121,7 +123,7 @@ async def test_files_that_are_not_plugin_libraries_are_ignored(
 async def test_nested_directories_are_not_scanned(tmp_path: pathlib.Path) -> None:
     plugins = tmp_path / "plugins"
     (plugins / "nested").mkdir(parents=True)
-    _stage(plugins / "nested", "libovstorage_plugin_test_abi.so")
+    _stage(plugins / "nested", shared_library_name("ovstorage_plugin_test_abi"))
 
     with pytest.raises(ovstorage.InvalidArgumentError) as excinfo:
         await _build_from(plugins)
@@ -151,7 +153,7 @@ async def test_directory_whose_plugins_are_all_refused_is_reported(
     in; a directory left with nothing usable still reports."""
     plugins = tmp_path / "plugins"
     plugins.mkdir()
-    _stage(plugins, "libovstorage_plugin_test_abi.so")
+    _stage(plugins, shared_library_name("ovstorage_plugin_test_abi"))
 
     with pytest.raises(ovstorage.InvalidArgumentError) as excinfo:
         await _build_from(plugins, allow_test_plugins=False)
@@ -168,5 +170,5 @@ async def test_path_that_does_not_exist_is_reported(tmp_path: pathlib.Path) -> N
 
 async def test_single_library_file_still_loads(tmp_path: pathlib.Path) -> None:
     """The file form the released binding already accepted is unchanged."""
-    built = await _build_from(_plugin("libovstorage_plugin_test_abi.so"))
+    built = await _build_from(_plugin(shared_library_name("ovstorage_plugin_test_abi")))
     assert built is not None

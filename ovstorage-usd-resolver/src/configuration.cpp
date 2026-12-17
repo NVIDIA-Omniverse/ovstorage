@@ -5,6 +5,8 @@
 
 #include "ovstorage_usd_resolver/build_config.hpp"
 
+#include "blocking_wait.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <memory>
@@ -90,28 +92,23 @@ StorageStatus validateResolverOptions(const ResolverOptions& options)
         }
         if (normalized.size() < 2)
         {
-            // Matches the CMake configure-time restriction: one-character
-            // schemes are reserved because they collide with Windows
-            // drive-letter path semantics.
+            // One-character schemes collide with Windows drive-letter paths.
             return StorageStatus::error(
                 StorageErrorCode::InvalidArgument,
                 "one-character URI schemes are reserved for platform path semantics (e.g. Windows drive letters)");
         }
-        // Runtime schemes may narrow or inspect the build-time
-        // advertisement but must not widen past it. OpenUSD's `Ar` reads
-        // plugInfo at plugin discovery and locks its URI dispatch table
-        // there; a runtime scheme not in the compiled list would silently
-        // never receive dispatch. Reject at validation instead so the
-        // embedder learns immediately.
-        const bool advertised = std::any_of(
+        // A storage may narrow the core's fixed scheme list. Other schemes
+        // need no entry here and are served when a storage route claims them.
+        const bool isBuildScheme = std::any_of(
             kBuildTimeRemoteUriSchemes.begin(),
             kBuildTimeRemoteUriSchemes.end(),
             [&normalized](std::string_view built) { return built == normalized; });
-        if (!advertised)
+        if (!isBuildScheme)
         {
             return StorageStatus::error(
                 StorageErrorCode::InvalidArgument,
-                "remote URI scheme is not advertised by this build's plugInfo");
+                "scheme is not one of this build's remote URI schemes. "
+                "Other schemes need no entry and are served when a storage route claims them");
         }
     }
 
@@ -159,7 +156,13 @@ std::unique_ptr<StorageBridge> createStorageBridge(const ResolverOptions& option
         return std::make_unique<UnavailableStorageBridge>("storage bridge factory is not configured");
     }
 
-    auto bridge = options.storageBridgeFactory();
+    // Construction can block too (for example, listing an adopted stack's
+    // roots), before a BridgeCall exists. No resolver lock is held here.
+    std::unique_ptr<StorageBridge> bridge;
+    {
+        const detail::BlockingWaitScope wait;
+        bridge = options.storageBridgeFactory();
+    }
     if (!bridge)
     {
         return std::make_unique<UnavailableStorageBridge>("storage bridge factory returned no bridge");

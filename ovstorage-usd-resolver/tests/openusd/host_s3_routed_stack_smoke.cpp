@@ -7,10 +7,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
-#include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace
 {
@@ -49,11 +47,15 @@ int main(int argc, char** argv)
     constexpr const char* kHttpAddress =
         "https://resolver-s3-stack.invalid/dependencies/material.usda";
 
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> pinnedPlugins;
-    ::ovstorage::LayerHandle handle;
+    ovstorage_cxx17::Stack handle;
     std::string buildMessage;
     {
-        ::ovstorage::Registry registry;
+        auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(buildMessage);
+        if (!registry.valid())
+        {
+            std::cerr << "host registry creation failed: " << buildMessage << '\n';
+            return EXIT_FAILURE;
+        }
         support::HostS3Connection connection;
         connection.bucket = kBucket;
         connection.region = "us-east-1";
@@ -61,25 +63,18 @@ int main(int argc, char** argv)
             registry,
             std::filesystem::path(argv[1]),
             { connection },
-            pinnedPlugins,
             buildMessage,
             { kHttpRoot });
-    }
-
-    require(
-        handle.get() != nullptr,
-        "builds a routed S3 and HTTP stack: " + buildMessage);
-    require(
-        pinnedPlugins.size() == 3,
-        "pins the core, HTTP, and S3 plugins for the built stack lifetime");
-    for (const auto& plugin : pinnedPlugins)
-    {
         require(
-            plugin != nullptr && plugin->get() != nullptr,
-            "retains a loaded plugin after the registry and builder are destroyed");
+            registry.loaded().size() == 3,
+            "loads the core, HTTP, and S3 plugins into the registry");
     }
 
-    if (handle.get() != nullptr)
+    require(
+        handle.valid(),
+        "builds a routed S3 and HTTP stack: " + buildMessage);
+    // The registry and builder are destroyed before routing through the surviving stack.
+    if (handle.valid())
     {
         ovstorage::usd_resolver::OvStorageBridgeOptions options;
         options.layerHandle = std::move(handle);

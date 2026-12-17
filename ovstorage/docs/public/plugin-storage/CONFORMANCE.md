@@ -1,6 +1,6 @@
 # Plugin Storage Conformance
 
-Behavioral contract for every operational `OvStorage_LayerVTable` slot a
+Behavioral contract for every operational `OvStoragePlugin_LayerVTableV1` slot a
 storage backend implements. Read once before implementing a new backend;
 refer back when an edge case bites. Slot names coincide with the Rust
 `Layer` trait method names, so the contracts below apply unchanged
@@ -27,13 +27,13 @@ backend; one branch is always correct.
 ## Which version this describes
 
 This document describes the conformance contract in the current source tree,
-which is at Layer ABI 19 (`OVSTORAGE_PLUGIN_ABI_V2_VERSION`, the canonical
+which is at Layer ABI 30 (`OVSTORAGE_PLUGIN_ABI_V2_VERSION`, the canonical
 constant this restates). The ovstorage 0.2.1 artifacts use Layer ABI 15. The
 loader requires an exact ABI match, so a plugin built against a different ABI
 version is refused rather than run against these rules.
 
 One convention for reading the prose that follows: **"ABI-v2" is the plugin
-ABI family, not a release.** Its version number is 19 in the current source
+ABI family, not a release.** Its version number is 30 in the current source
 tree and 15 in ovstorage 0.2.1, with a family floor of 5. Nothing here spelled
 `v2` refers to the ovstorage package version.
 
@@ -76,13 +76,11 @@ The operational vtable slots split into three groups:
 
 - **Optional slots** default to `Unsupported` unless noted below, and
   plugins opt in by overriding that default. Each has a corresponding
-  capability bit. The `list_stream` default is the compatibility adapter
-  noted below rather than `Unsupported`:
-  - `delete` — `supports_delete`
-  - `list` — `supports_list`
-  - `list_stream` — `supports_list_stream` (a native-streaming hint;
-    the slot remains callable through its buffered compatibility adapter
-    when this bit is false)
+  capability bit:
+  - `delete` — `supports_delete`; conditional `delete(if_match)` —
+    `supports_if_match_delete`
+  - `list_stream` — `supports_list` (the one listing slot; every
+    listing is the stream)
   - `create_directory` — `supports_create_directory`
   - `delete_directory` — `supports_delete_directory`
   - `write` — `supports_write` (buffered single-shot path)
@@ -91,8 +89,8 @@ The operational vtable slots split into three groups:
     path; `continue_write` is gated implicitly by the same bit
     since it only runs after a redirect)
   - `list_versions`, `get_latest_version` — `supports_version_listing`
-  - `copy` — `supports_server_side_copy`
-  - `rename` — `supports_server_side_rename`
+  - `copy` — `supports_copy`
+  - `rename` — `supports_rename`
   - `update_metadata` — `supports_native_metadata_patch`
   - `check_access` — `supports_access_check`
   - `watch_directory` — `supports_watch_directory`
@@ -102,16 +100,31 @@ The operational vtable slots split into three groups:
   whose root set is static returns the snapshot with no stream and
   the host never polls; see the `list_address_roots` section below.
 
-- **Host-owned slots** have a default `Unsupported` implementation,
-  but a backend MUST leave that default in place. The host wrapper
-  that owns the behavior supplies it when the Stack is composed:
-  - `materialize` — `ByteCacheWrapper` and
+- **Host-owned slots** have a default implementation a backend MUST
+  leave in place. The host layer that owns the behavior supplies it
+  when the Stack is composed, and what the default answers is each
+  slot's own contract — the two slots differ:
+  - `materialize` — defaults to `Unsupported`. `ByteCacheWrapper` and
     `RedirectFollowerWrapper` produce local files; `FileBackend`
     returns the path it already owns.
+  - `invalidate_cached_metadata_subtree` — defaults to a **successful
+    forward** to the layer below, which is a successful no-op at the
+    bottom of a chain (the vtable's unsupported entry likewise returns
+    success). Cache wrappers and routing layers override it:
+    `MetadataCacheWrapper` forwards the sweep to the layer below
+    first, then clears its own rows — bottom-up, so a concurrent miss
+    above cannot refill from a cache the sweep has not reached yet —
+    and the router and alias wrappers fan the sweep out or project its
+    prefix. A backend holds no host cache rows to answer for and
+    keeps the successful no-op default.
 
   A backend MUST NOT implement `materialize`. Local availability is a
   property of the composed Stack, not a backend capability, so there
-  is no capability bit for it.
+  is no capability bit for it. A backend MUST NOT implement
+  `invalidate_cached_metadata_subtree` either: the verb names cache
+  state held by the layers composed above and below, and there is no
+  capability bit for it — the sweep succeeds on every stack, cache or
+  no cache.
 
 The three write bits are independent. A plugin that only supports
 streaming uploads sets `supports_write_stream = true` and leaves
@@ -121,18 +134,14 @@ dispatcher then picks `write_stream` regardless of `size_hint` or
 `write` vs `write_redirect` when both bits are true.
 
 If you don't implement an optional op, leave the default impl in
-place and the bit false; the host returns `Unsupported` to callers
-without invoking the slot. `list_stream` is the exception: its Layer
-default adapts `list`, so a layer with `supports_list = true` remains
-correct but buffered when `supports_list_stream = false`. If an optional
-bit is true the host expects the slot to behave per this contract — no
-half-implementations.
+place and the bit false. A capability-aware dispatcher can return
+`Unsupported` without invoking the slot. If an optional bit is true the
+host expects the slot to behave per this contract — no half-implementations.
 
 A plugin that exposes a single read-only resource per address (e.g.,
-the HTTP plugin) advertises `Capabilities::empty()` — every bit
-false. The host calls only `stat` and `read`; every other op is
-short-circuited at the dispatcher to `Unsupported` before it reaches
-the plugin.
+the HTTP plugin) leaves every optional operation bit false (`..Capabilities::empty()`)
+and advertises `ETAG`, `SIZE`, and `MTIME` in `stat_fields`. It still implements
+`stat` and `read`; optional object slots answer `Unsupported` if called.
 
 Capabilities are advertised per root (`RootInfo.capabilities`) and are
 immutable for the owning connection's lifetime. Decide once when the
@@ -188,25 +197,55 @@ this section or returns `Unsupported` — never partial work, never
 `Unsupported` from a slot call the same as a false capability bit at
 the call site, so callers see consistent behavior either way.
 
-**`wants_list_backed_stat` semantics.** When `wants_list_backed_stat =
-true` (and `supports_list = true`), the host may satisfy an
-unversioned, non-directory `stat` with both cost flags clear
-(`full_metadata = false`, `versioned_address = false`) from a cached
-or freshly fetched one-level parent `list` entry, bypassing the
-backend's `stat` slot. A `stat` with `versioned_address` set is answered
-from a cached parent listing only when that listing was itself asked
-for the pin; a `full_metadata` stat always reaches your `stat`, because
-no listing carries the per-object metadata that flag pays for, so a
-listing's rows never vouch for it. Neither buys a fresh listing of its
-own: the flag pays for this object, not for its directory.
+**`wants_list_backed_stat` semantics.** For a non-directory stat at an unpinned address, the metadata cache may reuse a one-level parent listing when its `versioned_address` value matches and its held fields cover the request. A backend declares `list_entry_fields` and `stat_fields` on each root. Each cached file entry covers `list_entry_fields` plus requested fields whose values the entry supplied. An omitted optional value outside the declaration remains unresolved. A direct-stat row holds the fields resolved upstream. A successful all-fields stat resolves every field, so its row covers any subset on the same cache key. An empty checksum set in that answer means the object has no whole-object digest. The empty set requests a plain stat. On a miss, the host may fetch the parent listing if `supports_list` and `wants_list_backed_stat` are true and `list_entry_fields` covers the request. A stat with `versioned_address = true` never fetches a listing.
 Directory-form addresses (trailing slash) and version-pinned URLs
-always dispatch to the backend's `stat`. Set the bit when your
-backend's `list` entries already carry the same metadata fields as
-`stat` (etag, version, size, mtime, and, where the listing carries a
-version id, the same `versioned_address`), so the parent-list shortcut
-is metadata-correct without an extra round trip. Leave it false if
-`list` returns thinner entries than `stat` does — the host won't
-synthesize the missing fields.
+always dispatch to the backend's `stat`. A URL counts as version-pinned
+when it has a query or a fragment, or when its object name contains a
+`;` (percent-encoded or not), the Omniverse Storage Service's path-suffixed
+version spelling (`dir/file.usd;2`). Set `wants_list_backed_stat` when a fresh parent listing is a suitable way to answer an eligible object stat on the route. Declare a field in `list_entry_fields` only when every file entry in a one-level listing can answer for it. An empty declaration still covers a plain stat. The `list-entry-fields-match-listing` scenario checks the declaration of a backend that sets `wants_list_backed_stat`: its driver lists one object and stats it, with every field the protocol carries, and passes both to `list_entry_fields_findings` from `ovstorage-plugin-test`. A declared field must be on the entry with the value the stat reports. A field the entry carries as the stat does must be declared, or named with a reason; the size, modification time and etag take no reason. A root that sets `wants_list_backed_stat` cannot skip the scenario: a runner built with `ScenarioRunner::for_roots` reports the skip as a failure when a tested root opts in, and a runner built with `ScenarioRunner::new` states no roots, so it cannot skip the scenario at all. A listed `File` entry answers for its size, modification time and etag only when it carries them: a stat that asks for one the entry lacks reaches the backend, because a listing protocol may omit from one entry a fact a direct stat reports. A `File`
+entry with no etag, size or mtime never answers a `stat` and never seeds
+a cached stat row, so the stat of an object the listing names without
+describing reaches the backend, while the listing still answers absence.
+
+### What a host may call
+
+Capability bits describe available behavior; they are not a promise that a
+vtable slot is unreachable. The Rust `Stack` forwards object calls, and an
+adapter or direct Layer consumer may try an optional slot even when its bit
+is false. In particular, the Storage Service adapter can call
+`delete_directory` without first checking `supports_delete_directory`.
+
+- `stat` and `read` are the unconditional object-I/O floor.
+- `descriptor`, `list_kinds`, `owned_targets`, `root_info_for`,
+  `list_address_roots`, and `list_connections` are introspection, not object-capability-gated operations. Supply truthful
+  snapshots (or the documented empty/default response) even on a read-only
+  backend. Connection lifecycle slots (`probe`, `add_connection`,
+  `remove_connection`, `authenticate_connection`,
+  `update_connection_credentials`, and connection attribute/replacement slots)
+  are independent of object capability bits too. `accepts_connections`
+  describes runtime connection enrollment; `auth_capable` describes listener
+  authentication composition, not credential support. Unsupported flows use
+  the trait's typed refusal. See [Connection plumbing](connection-plumbing.md).
+- Every optional object slot may be attempted. A false matching bit requires
+  `Unsupported` **before provider I/O or mutation**, not a panic or partial
+  work. A true bit requires this slot's complete contract. Mechanism bits such
+  as `supports_server_side_copy` do not gate basic copy availability.
+- `delete` can receive a folder-shaped address such as `dir/`. It is a
+  single-address delete, never an implicit recursive walk. On a flat store
+  that address can name a marker object: delete that object only, leaving
+  children untouched. On a real-directory backend, refuse a directory target
+  with `InvalidArgument` and point the caller at `delete_directory`, whether
+  the directory is empty or not. This is the `Layer::delete` error contract,
+  and the `delete-on-directory-type-mismatch` scenario checks it. Do not
+  silently strip a trailing slash to delete a different key. Use
+  `delete_directory` for the portable empty-directory contract below.
+
+The marker-only `delete` case differs from `delete_directory`: removing a
+marker can leave the directory inferred from children, so a directory-shaped
+`stat` may still succeed. The `delete` postcondition below is about the
+addressed stored object, not inferred prefix visibility. `delete_directory`
+must check for children and refuse `DirectoryNotEmpty` before deleting a
+flat-store marker. Neither operation recursively deletes children.
 
 ### Address inputs
 
@@ -235,21 +274,54 @@ address namespace and must stay inside the requested prefix or target
 scope. The host projects them back into the caller-facing namespace.
 `ObjectInfo.versioned_address`, when present, is projected the same
 way: it is a full resolved backend address whose route prefix the host
-rewrites and whose query — the pin — it leaves intact.
+rewrites and whose query — the pin — it preserves up to RFC percent-encoding normalization.
 If a returned address escapes that scope, treat it as a plugin bug:
 surface `Internal`, not a best-effort filtered child. Display labels
 are derived from the parent/child addresses; they are not returned as
 separate fields.
 
 **Don't re-parse, re-canonicalize, or re-validate** the URL syntax — the
-host has already done it.
+host has already done it. ovstorage canonicalizes every address on entry
+(`address::parse` and `Stack` entry), so callers and plugins do not
+canonicalize addresses themselves, and callers compare addresses ovstorage
+returned (`ObjectInfo.address`, `ObjectInfo.versioned_address`,
+`RootInfo.address_root`) rather than ones they computed.
 
-The host *does* normalize the path before the plugin sees it: escapes
-are decoded, runs of `/` collapsed, dot segments resolved, the fragment
-dropped, and the result re-encoded once. The host lowercases the scheme
-and host and strips a default port. What it does **not** touch is the
-trailing slash, in either direction — see the next section — and it does
-not reorder or rewrite the query.
+Addresses are hierarchical RFC 3986 URLs. Relative references resolve per
+RFC 3986 §5.2 unchanged, with no pin-specific case and no per-backend
+exception: under §5.2.2, a reference with a non-empty path drops the base's
+query, a reference with an explicit query replaces it, and a reference with
+an empty path and no query (including `""` and a fragment-only reference
+such as `"#mesh"`) keeps the base's query only if the reference also has no
+scheme and no authority. A network-path reference (`//other.example`) takes
+its own query, not the base's. A child reference with a non-empty path
+writes a version pin such as `?versionId=`, `?revision=` or `?&3` itself
+when it wants one, and pinning a set of reads is done in the stack rather
+than by address resolution.
+
+References resolve by the same rule: `%2F` in the base or reference path is a separator, unreserved escapes decode (`%2e` is a dot, `%43` is `C`), and dot segments are removed the way a browser does, so `%2e/../asset` against `s3://bucket/scenes/` resolves to `s3://bucket/asset`, the node the absolute address `s3://bucket/scenes/%2e/../asset` names. A reference is refused with `InvalidArgument` exactly where the absolute address it spells is: `../../c.usd` against `s3://bucket/a/b.usd` climbs above the root, as `/%43:/../asset` against `file:///C:/work/` climbs above the drive. Resolution never adds an authority: `%2Fevil/y` against `broker:/x` resolves to `broker:/evil/y`.
+
+Canonicalization is RFC 3986 normalization plus a coarser equivalence, departing from RFC 3986 in one deliberate place: `%2F` in a path is a separator, so `a%2F..%2Fb` names `b` where RFC 3986 keeps one opaque segment:
+
+- **Additional equivalences:** the host lowercases the scheme and host (a
+  non-ASCII host is IDN-punycoded for `http`, `https`, `ws`, `wss`, `ftp`
+  and `file`, and percent-encoded for every other scheme), strips a default
+  port, gives an empty path under an authority a `/`, and drops the
+  fragment; in the path, percent-escapes are decoded (on `http` and `https`, only unreserved escapes and `%2F` decode, and every other escape such as `%2B` stays escaped with uppercase hex, because the origin may give the two spellings different meanings), runs of `/` collapse
+  to one (`a//b` → `a/b`), `%2F` is treated as a segment separator (`a%2Fb`
+  → `a/b`), dot segments are resolved the way a browser resolves them, after `%2F` and `%2e` decode (an empty segment is a segment, so `a//../b` → `a/b`, `a%2F..%2Fb` → `b` and `s3://b/a/b/%2e%2e/c/%2e/d` → `s3://b/a/c/d`), and the result is
+  re-encoded once. What it does **not** touch is the
+  trailing slash, in either direction — see the next section — and it does
+  not reorder query parameters or change reserved escapes. Unreserved escapes
+  and escape hex case normalize as described below; `with_query_pair` explicitly
+  mutates query parameters.
+- **Refused inputs (`InvalidArgument`):** the host refuses an opaque URL (such as `mailto:user@example.com`); an address whose dot segments climb above its root once `%2F` is decoded to a separator, however it is spelled (`s3://b/a/../../x`, `s3://b/a%2F..%2F..%2Fx`, and on `file:` a `..` above a leading drive letter such as `file:///C:/../x`); and an authority-less path whose dot-segment removal, read the way a URL parser reads it (`%2F` opaque), leaves a leading `//` that parser would take for a host (`file:/work/..//srv/x`). Every other dot segment normalizes rather than being refused. A named `file:` host must also survive parsing and RFC normalization: `file://srv/C:/x` and `file://srv/%43:/x` are refused rather than selecting a local drive.
+
+For non-special hosts, userinfo and queries, escapes normalize per RFC 3986 §6.2.2: unreserved octets (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) decode and remaining escape hex digits uppercase. Userinfo and query letter case, query parameter order, reserved escapes and literal `+` are preserved; `%41lice@` becomes `Alice@`, and `?revision=%41` becomes `?revision=A`. Special-scheme hosts (such as `https:`) use WHATWG domain parsing; raw addresses whose reserved host escapes would be decoded, such as `https://a%2Bb.example/x`, are refused. Malformed percent-escapes in these components are refused with `InvalidArgument`, including `s3://%6%32ucket/key` and `s3://%6%31/key`, so another canonicalization cannot decode a newly manufactured host escape.
+
+The shared test vectors for reference resolution, canonicalization and refused
+inputs are published at `test-vectors/addresses.json` in the repository and the
+release archive.
 
 A key that cannot be named by a URI path — one containing a dot segment,
 a doubled separator, or a literal `/` inside a segment — is
@@ -284,16 +356,7 @@ should not crash if a caller supplies one — translate to your backend's
 preferred shape and proceed (or reject with `InvalidArgument` if the
 shape is genuinely ambiguous on your backend).
 
-`stat` is the explicit exception — it may receive either form. The
-trailing slash is a *hint* the caller wants directory metadata; absent
-it, prefer the file shape and fall back to directory. The Nucleus plugin's
-dual-probe (`ovstorage-nucleus/ovstorage-plugin-nucleus/src/backend/spi.rs`)
-fires both queries in parallel; an alternative is sequential probing or
-caching the last-known shape per address. Pick what your backend
-supports cheapest. When both probes fail, prefer the file-shape error
-in the surfaced result (the file shape is the more common case and
-gives a clearer error class for callers); cache the last-known shape
-if your backend supports it.
+`stat` accepts either spelling. A trailing slash hints that the caller wants directory metadata. Without it, prefer the file spelling and fall back to the folder spelling. The Nucleus plugin (`ovstorage-nucleus/ovstorage-plugin-nucleus/src/backend/spi.rs`) probes the file spelling first and sends the folder probe only if the file probe fails, including on a transport error. Other backends may probe both spellings in parallel or cache the last-known shape per address, depending on cost. When both probes fail, surface the file-shape error.
 
 ### User-metadata keys
 
@@ -485,32 +548,31 @@ which code you return. Some common confusions:
 | Situation                                | Code                  | Why |
 |-----------------------------------------|-----------------------|-----|
 | Path doesn't exist                       | `NotFound`            | Triggers idempotent-delete handling, cache eviction. |
-| `if_match` mismatch                      | `PreconditionFailed`  | Tells the caller "the object changed under you." |
-| Object changed during op                 | `ObjectModified`      | Object changed *during* a streaming operation (typically read; only meaningful when bytes had already flowed when the change was detected). Don't use `ObjectModified` for write-side `if_match` mismatches — those are `PreconditionFailed`, since no work happened. |
+| Caller identity precondition mismatch, any verb | `PreconditionFailed` | An evaluated `if_match` on read, delete, or update_metadata; `if_source` on copy or rename; or `if_dest = IfDestExists::MatchEtag(etag)` on write, copy, or rename is refused before bytes are delivered or changes committed. Carries `ErrorContext::Identity { new_etag }`, including when the observed etag is unavailable (`None`). `IfDestExists::Fail` against an existing destination reports `AlreadyExists`. |
+| Object changed after the operation started | `ObjectModified` | A change is detected after bytes flow, after a copy is staged, on a resumed range, or at S3 multipart commit (`InvalidPart` / `EntityTooSmall`). Carries the same identity context; never use it for a precondition refusal at open. |
 | Caller supplied bad input                | `InvalidArgument`     | Won't be retried. |
 | Backend can't do this op                 | `Unsupported`         | See *Scope of `Unsupported`* note. Don't conflate with `InvalidArgument`. |
 | Caller has no permission                 | `PermissionDenied`    | Distinct from `AuthRequired` (no creds) / `AuthExpired` (creds need refresh). |
 | Network blip / 5xx / throttle            | `Transient`           | Host retries with backoff. |
 | Plugin bug / unhandled state             | `Internal`            | An unhandled state or a genuine bug; surfaces to operators as "plugin bug". |
-| Plugin's own fixed local bound hit        | `Internal`            | A deliberate cap on what one call may hold or do, such as a buffered `list` budget. Not `ResourceExhausted`: see below. |
+| Plugin's own fixed local bound hit        | `Internal`            | A deliberate cap on what one call may hold or do, such as a per-page buffer budget. Not `ResourceExhausted`: see below. |
+| Caller's `ReadOptions::max_bytes` exceeded | `ReadCapExceeded` | In the `Invalid` bucket; never retried. Raise the limit, narrow the range, or use `read_stream` with a larger or unset cap. |
 
 **A plugin's own fixed bound is `Internal`, not `ResourceExhausted`.** The
 names point the other way, so this is worth stating: `ResourceExhausted` is one
 of the two retryable buckets, and retryability here is exactly bucket
-membership. A bound the plugin sets itself — "this buffered `list` call may hold at most N
-entries" — is reached identically on every attempt, so a retryable code makes a
-host with `RetryWrapper` composed in repeat the whole operation to fail the same
-way, N times, paying the full cost each time. Do not carry buffered `list` item
-or page budgets onto `list_stream`; that surface is bounded by resident state,
-not by refusing a large total traversal. Reserve `ResourceExhausted` for
+membership. A bound the plugin sets itself — "one page of this walk may hold
+at most N entries" — is reached identically on every attempt, so a retryable
+code makes a host with `RetryWrapper` composed in repeat the whole operation to
+fail the same way, N times, paying the full cost each time. `list_stream` is
+bounded by resident state, not by refusing a large total traversal: never cap
+the number of entries a stream may yield. Reserve `ResourceExhausted` for
 exhaustion outside this call that can clear on its own: a quota window, a rate
 limit, a concurrency slot, a store's own `429`. Use `Internal` for a limit that
 is a property of this build, and say in the message which limit was hit and what
 the caller can narrow.
 
-A limit the caller supplied — `ReadOptions::max_bytes`, for instance — is a
-third case and keeps `ResourceExhausted`: the argument is the caller's to
-change, so the code names something they can act on directly.
+The caller-supplied `ReadOptions::max_bytes` limit is a third case: exceeding it reports `ReadCapExceeded`, in the `Invalid` bucket, and is never retried. The caller can raise the limit or narrow the read. This code is distinct from `ResourceExhausted`, which represents retryable exhaustion such as throttling or quota limits.
 
 **Not every in-tree bound follows this rule**, and the page says so rather
 than implying uniformity: `copy_rename_fallback`'s buffered-transfer cap is a fixed
@@ -547,14 +609,13 @@ reason.
 **Post-redirect failure mapping.** When a plugin's `continue_write` (or
 any path that interprets `RedirectResultBatch`) sees a non-2xx HTTP
 status, it MUST decode it into the typed error code, not blanket-
-`Transient`. Map 404 → `NotFound`, 412 → `PreconditionFailed` (or
-`ObjectModified` if the response indicates the body was partially
-observed before the failure), 403 → `PermissionDenied`, 401 →
+`Transient`. Map 404 → `NotFound`, 412 → `PreconditionFailed` for an initial precondition refusal,
+403 → `PermissionDenied`, 401 →
 `AuthRequired` / `AuthExpired`, 409 → `Conflict`, 410 → `NotFound`,
 416 → `InvalidArgument`. `Transient` is for connection errors and for
 5xx. The host's retry policy depends on this mapping; lumping 412 into
 `Transient` triggers useless backoff retries on a deterministic
-precondition failure.
+precondition failure. A 412 received while resuming a read after bytes have been delivered reports `ObjectModified`, because it detects a change during the transfer; delivered bytes are not rolled back.
 
 Two finer distinctions are **permitted and recommended**, not required,
 because they depend on how much the provider's own statuses mean:
@@ -596,7 +657,18 @@ reaches your `continue_write` whatever the method and whatever the body. The
 practical rule is to implement the mapping unconditionally and assume nothing
 screened it. (Read redirects never reach `continue_write` at all, and are
 governed separately: a 403 there can be read as a stale presigned URL and
-retried once against a freshly minted redirect.)
+resent once, within the same retry attempt, against a freshly minted
+redirect. The follower classifies a read that still fails from the
+sanitized provider `<Code>` in the first KiB of its body, then from its
+status. The code takes precedence, whatever the status: a rejected signing
+credential (`InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`) is
+`AuthRequired`, and an expired one (`ExpiredToken`, `TokenRefreshRequired`) is
+`CredentialExpired`. Otherwise a 403 is `PermissionDenied`, a 405
+`Unsupported`, a 409 `Conflict`, a 423 `Locked`, and any other 4xx without a
+dedicated mapping `InvalidArgument`, except a 400 carrying S3's
+`RequestTimeout` or whose body did not arrive, which stays `Transient`. A
+status the follower retries (408, 429, 5xx) stays `Transient` when the retry
+budget runs out, and its message keeps the provider code.)
 
 Implement the mapping unconditionally, and do not rely on a brokered caller
 observing your typed code for a non-2xx redirect.
@@ -912,15 +984,24 @@ Per-op guidance:
 - `copy` — reject if `dst` is pinned (copy-to-version is nonsense).
   For `src`, honor it on backends that support copy-from-version
   natively; reject when the wire can't carry the source version.
-- `update_metadata` — head-only on every primary backend that exposes
-  user-metadata patch; reject if the target address is pinned.
+- `update_metadata` — head-only on every primary backend that defines its
+  own version-selector syntax and exposes user-metadata patch; reject if
+  the target address is pinned.
 - `delete_directory`, `create_directory` — reject if the address is
   pinned. Directories don't have version-modifier semantics.
-- `versioned_address` returned by `stat` / `list` is exactly such a
-  pinned address. A caller that turns around and mutates through it
-  hits the guards above; that refusal is the contract, not a defect.
+- `versioned_address` returned by `stat` / `list`, or on a `write` /
+  `copy` result, is exactly such a pinned address. A caller that turns
+  around and mutates through it hits the guards above; that refusal is
+  the contract, not a defect.
   `stat` on an address the caller already pinned echoes the caller's
   pin as `versioned_address` regardless of `opts.versioned_address`.
+
+This client-side pinned-address guard applies only to backends that
+define their own selector syntax. When the version selector is part of a
+server-defined address and is opaque to the plugin
+(`ovstorage-plugin-services-client`), the plugin cannot tell whether an
+address is pinned and forwards the address as given — including on
+`update_metadata` — leaving the service to honor or reject it.
 
 Meta-plugins (`ovstorage-plugin-broker-client`) forward the address
 verbatim to the broker; the downstream plugin applies its own
@@ -965,7 +1046,10 @@ whether equal tokens guarantee byte-identical content from a token's spelling.
 Derive `ObjectInfo::etag_strength` from what the backend actually promises, not
 from a hash-like shape, length, or other string inspection. A weak declaration
 does not make the opaque token unusable as a backend precondition; it says only
-that consumers cannot use it as proof of byte identity.
+that consumers cannot use it as proof of byte identity. `strong-etag-content`
+checks every Strong `(address, etag)` observed across content changes against
+its bytes; `byte-cache-outcome` checks what the declaration buys a caller: a
+second whole-object read that does not reach the plugin.
 
 Producers receiving an HTTP-derived etag use the shared
 `normalize_wire_etag` helper. It removes surrounding quotes and the `W/` marker
@@ -975,10 +1059,15 @@ declares `Strong`. A bare or malformed unmarked value declares `Unspecified`.
 The producer stores the normalized token and declaration together so stat,
 read, list, and client-side precondition comparisons use the same spelling.
 
-`Unspecified` is the undeclared zero value. Every consumer treats it as `Weak`
-for trust decisions, so omission fails safely. In particular, the byte cache
-keys content only on `Strong`; `Weak` and `Unspecified` validators take the
-untrusted path.
+`Unspecified` is the undeclared zero value; its token does not prove byte
+identity. For unpinned whole-object reads and materialization, the byte cache
+accepts a nonempty `Strong` or `Weak` etag. A present `Unspecified` etag bypasses lookup and fill. Only when the etag is absent does the cache use size and mtime in whole Unix seconds if both are
+present, filling only once the mtime meets the age guard (HTTP `Date` at least
+60 seconds after floored `Last-Modified` per RFC 9110 §8.8.2.2, or read start
+at least 2 seconds after floored `mtime` when no `Date` header is present).
+Ranged reads require a nonempty `Strong` etag. The HTTP follower resumes a
+stream mid-transfer only under a strong wire validator (RFC 9110 §15.3.7.3).
+Roots that declare `reads_in_place`, such as `file`, bypass the byte cache.
 
 | Backend | Etag strength declaration |
 |---|---|
@@ -986,8 +1075,8 @@ untrusted path.
 | S3 | Derived from the provider's object etag by `normalize_wire_etag`; conformant quoted S3 etags are `Strong`, an explicit `W/` marker is `Weak`, and a bare or malformed value is `Unspecified`. |
 | GCS | `Strong` for the numeric object generation used as the etag. |
 | Azure | Raw HTTP `ETag` headers use `normalize_wire_etag`: conformant quoted values are `Strong`, an explicit `W/` marker is `Weak`, and a bare or malformed value is `Unspecified`. A nonempty bare typed etag member in List Blobs XML or List Paths JSON is provider-declared `Strong`; an explicit `W/` remains `Weak`. |
-| Hugging Face Hub | `Strong` for the provider's content-addressed LFS SHA-256 and Git object IDs. Direct response `ETag` values use `normalize_wire_etag`, including the quoted/weak/bare rules above. |
-| Nucleus | `Unspecified`: omni1 exposes an opaque precondition token but does not declare that equality proves byte identity or that a token is never reissued for changed bytes. |
+| Hugging Face Hub | `Strong` for the provider's content-addressed LFS SHA-256 and Git object IDs, and for a Storage Bucket file's Xet content hash (a content address, though not a SHA-256 of the object, so it is never published as a checksum; a bucket write's result reports the `xetHash` the Hub registered as that etag). Direct response `ETag` values use `normalize_wire_etag`, including the quoted/weak/bare rules above. |
+| Nucleus | `Strong`: the server mints every etag from one server-wide counter, kept in its metadata database, when an asset's content changes, so within one history of that database an etag is never issued again for other bytes and equal etags at one address name the same bytes. Restoring that database from a snapshot, or reinstalling the server at the same address, restarts the counter, so an etag minted afterwards can repeat one a client cached for other bytes. Entries under a mount carry no etag, and an empty etag is reported as none. |
 | Omniverse Storage Service client | `Strong` for a present `ResourceIdentity.encoded_identity`: the Storage API contract explicitly marks the identity suitable as a cache key, so one encoded identity is not rebound to different bytes. Different identities may name the same bytes, which does not weaken the one-way strength promise. |
 | OpenDAL | Derived from the driver's wire etag by `normalize_wire_etag`, including the quoted/weak/bare rules above. |
 | HTTP(S) | Derived from the response `ETag` by `normalize_wire_etag`, including the quoted/weak/bare rules above. |
@@ -995,31 +1084,49 @@ untrusted path.
 
 **A versioned address is a pin, not an identity.**
 `ObjectInfo::versioned_address` names *this* version of the object in the
-backend's own pin spelling. `None` means the backend does not version this
-object, or the caller did not ask and the answer was not free. It is not a
-capability (it grants nothing the unpinned address does not), not a durable
-key (retention and alias rules decide how long it resolves), and never a
-mutation target (see *Address-modifier rejection*). Every directory kind
-carries `None`, as do `write`, `update_metadata` and `create_directory`
-results. Populate it from what the backend returned for this object — a
-version id, a generation, a commit sha, a checkpoint, a server-supplied
-`resource_address` — never by deriving it from `etag`.
+backend's own pin spelling. On a `stat` or `list` answer, `None` means the
+backend does not version this object, or the caller did not ask and the
+answer was not free. A pin is not a capability (it grants nothing the
+unpinned address does not), not a durable key (retention and alias rules
+decide how long it resolves), and never a mutation target (see
+*Address-modifier rejection*). Every directory kind carries `None`, as do
+`update_metadata` and `create_directory` results. Populate it from what the
+backend returned for this object — a version id, a generation, a commit
+sha, a checkpoint, a server-supplied `resource_address` — never by deriving
+it from `etag`.
+
+A `write`, `write_stream`, `continue_write` or `copy` result MAY carry the
+pin when the backend's response to that operation names the version it
+created, spelled exactly as `stat` spells it for that version. `None` there
+means that the result supplies no known pin. It does not establish that the
+object is unversioned or that versioning is off. A later `stat` reports the
+version that is current at that time, which another writer may have
+created, so it does not establish which version this operation created.
+
+A result never carries a pin that the response to its own operation did not
+name. A plugin that builds the result from a later read of the object takes
+the pin from that read only when it has tied the read to its own operation
+and the read names the version the operation's own response named;
+otherwise the result carries `None`, because a later read can describe
+another writer's version. Among the in-tree backends S3, Azure and GCS fill
+the pin; their pages name the response each write path takes the id from.
 
 `StatOptions::versioned_address` and `ListOptions::versioned_address` are
-cost knobs with the same shape as `full_metadata`: set, a versioning backend
-MUST populate the pin even when that costs a version lookup; clear, a backend
-MAY populate it when the answer is free. Over-delivery is allowed in both
-directions.
+independent of the requested metadata fields. With the flag set, a versioning backend
+MUST populate the pin even when that costs a version lookup. With the flag clear, a backend
+MAY populate it when the answer is free. A flagged answer may describe the version named by the pin, so
+the host reuses a stat or listing only when the new request has the same
+`versioned_address` value.
 
 | Backend | `versioned_address` spelling | `stat` cost | `list` cost | `None` cases |
 |---|---|---|---|---|
 | `file` | none | always `None` | always `None` | the filesystem has no versions |
-| S3 | `?versionId=<id>` | free: `x-amz-version-id` rides `HeadObject`. The literal `null` id of an unversioned or suspended bucket is not a pin. | flag set: `ListObjectsV2` becomes `ListObjectVersions` filtered to `IsLatest`; a key whose newest entry is a delete marker is omitted, as `ListObjectsV2` omits it. Each common prefix is verified with one `ListObjectsV2` probe and dropped when it holds no current object, so both listings agree on which directories exist. Needs `s3:ListBucketVersions` (and `s3:ListBucket` for the probes); a connection without them answers the wire's denial rather than falling back. `MaxKeys` counts every version, so pages may be short. Flag clear: `None`. | unversioned or suspended bucket; directories |
+| S3 | `?versionId=<id>` | `HeadObject` supplies the pin for free. A stat naming `CHECKSUMS` enables checksum mode and surfaces a denial. | Naming `VERSION` or requesting a pin selects `ListObjectVersions` and requires `s3:ListBucketVersions`. The walk keeps current files and probes each common prefix with `ListObjectsV2`, which requires `s3:ListBucket`. Fields supplied by HEAD are fetched per file as the consumer advances. An explicit all-fields listing does both. A 404 for a vanished unversioned key skips the entry when no pin was requested. A 404 on a requested pin or specific version fails the listing. | ordinary listing pages, unversioned objects or a literal `null` version ID, and directories |
 | GCS | `?generation=<n>` | free: the generation is on every object resource | free: every list entry carries `generation`, so the pin is populated whether or not the flag is set | directories |
-| Azure | `?versionid=<id>` | free: `x-ms-version-id` rides `Get Blob Properties` | flag set: a recursive listing adds `include=versions` kept to the current version (`IsCurrentVersion`); a non-recursive listing keeps its delimiter and issues one `Get Blob Properties` call per blob, whose facts replace the listed entry's, because the service refuses `include=versions` together with a delimiter. Flag clear: `None`. | container versioning disabled; HNS (Data Lake) listings and stats; directories |
-| Hugging Face Hub | `?revision=<commit sha>` | flag set: the request carries `expand=true` (the same request `full_metadata` makes) and the pin is `?revision=<lastCommit.id>`. A 40-hex sha the caller already pinned is echoed for free; a ref such as `main` is not a pin and is not echoed. | same as `stat`, per file entry | repository root and directories |
+| Azure | `?versionid=<id>` | free: `x-ms-version-id` rides `Get Blob Properties` | Naming `VERSION` or requesting a pin selects versions on flat listings. This includes explicit all-fields listings. A recursive listing adds `include=versions` and keeps current versions. A non-recursive listing keeps its delimiter and issues one `Get Blob Properties` request per file pulled. The properties replace the listed facts with those of the selected version. | container versioning disabled, HNS (Data Lake) listings and stats, and directories |
+| Hugging Face Hub | `?revision=<commit sha>` | flag set: the request carries `expand=true` (also requested for `MTIME`, `VERSION` or `SYSTEM_METADATA`) and the pin is `?revision=<lastCommit.id>`. A 40-hex sha the caller already pinned is echoed for free; a ref such as `main` is not a pin and is not echoed. | same as `stat`, per file entry | repository root and directories; every Storage Bucket object, whatever the flags, because a bucket keeps no history |
 | Nucleus | `?<branch>&<checkpoint>` (native form, e.g. `?&3`) | flag set: one `get_checkpoints` plus one `stat2` at the chosen checkpoint, whose facts are reported; a `?branch&checkpoint` pin is echoed without either | flag set: one `get_checkpoints` plus one `stat2` per file entry | folders; files without checkpoints |
-| Omniverse Storage Service client | the server's `VersionInfo.resource_address` verbatim | flag set: one `EnumerateVersions` reports the newest `resource_address` and the entry's facts come from that version's `resource_info`; an address the service rejects as already a version address is echoed. Flag clear: `None`, because `Stat` carries no version. | flag set: one `EnumerateVersions` per file entry with the same fact rule, failing the page on error (the policy the `full_metadata` metadata fetch follows). Flag clear: `None`, because `ListStat` carries no version. | objects with no versions; subfolders |
+| Omniverse Storage Service client | the server's `VersionInfo.resource_address` verbatim | flag set: one `EnumerateVersions` reports the newest `resource_address` and the entry's facts come from that version's `resource_info`; an address the service rejects as already a version address is echoed. Flag clear: `None`, because `Stat` carries no version. | flag set: one `EnumerateVersions` per file entry with the same fact rule, failing the page on error (the same policy applies when fetching user metadata). Flag clear: `None`, because `ListStat` carries no version. | objects with no versions; subfolders |
 | OpenDAL | none | always `None` | always `None` | the adapter cannot serve a read at a pinned address |
 | HTTP(S) | none | always `None` | no `list` | every answer |
 | Broker client | forwarded | transparent: forwards the field and both cost flags untouched | transparent | whatever the downstream plugin answers |
@@ -1114,20 +1221,16 @@ known, system metadata, optionally `user_metadata` and
 
 **Edge cases.**
 
-- `opts.full_metadata` is a cost knob, not an inclusion list. `false`
-  means *populate whatever you can cheaply* (e.g. fields already on a
-  list-entry response, no extra round-trips); `true` means *populate as
-  much as you can, regardless of cost*. Callers asking for the cheap
-  shape may still receive `user_metadata` / `system_metadata` if your
-  backend hands those back for free.
-- `opts.versioned_address` is the second cost knob and has the same
-  shape: `false` means *return the pin if you already have it in hand*;
+- `opts.fields` names the requested metadata fields. Backends may return additional fields that they already have on hand.
+- `opts.versioned_address` controls the cost of obtaining a pin independently. `false` means *return the pin if you already have it in hand*;
   `true` means *I will pay — a versioning backend MUST return it for
   every versioned object even if that costs a version lookup*.
   Over-delivery is permitted: a backend that has the pin for free
   returns it under either value. `None` under the flag means the
   backend does not version this object. A `stat` on an address the
-  caller already pinned echoes that pin regardless of the flag.
+  caller already pinned echoes that pin regardless of the flag. A flagged
+  answer may describe the version named by the pin, so the host reuses
+  an answer only for requests with the same `versioned_address` value.
 - `effective_permissions: None` means *"didn't compute"* (capability
   `populates_effective_permissions_on_stat = false`).
   `Some(EffectivePermissions::empty())` means *"explicitly denied
@@ -1142,9 +1245,9 @@ known, system metadata, optionally `user_metadata` and
 - *If your backend is flat (S3-style):* a non-trailing-slash address
   always names the object; a trailing-slash address names a logical
   directory. To resolve a logical directory: HEAD the optional `dir/`
-  marker; if absent (404), issue a bounded list under the prefix
-  (for example `max_results: 2`). If the probe returns the marker
-  itself, return marker info; otherwise, if any descendant exists,
+  marker; if absent (404), stream under the prefix and stop after enough
+  entries to distinguish marker-only from non-empty descendants. If the probe
+  returns the marker itself, return marker info; otherwise, if any descendant exists,
   return synthetic info for the directory. If the bounded list is
   denied, propagate the permission/auth error rather than guessing.
 
@@ -1169,8 +1272,7 @@ return (or at the version pinned by the address).
 
 **Edge cases.**
 
-- `opts.if_match` — fail with `ObjectModified` *before* yielding bytes.
-  Don't stream half a wrong object then error.
+- `opts.if_match` — refuse a stale caller precondition with `PreconditionFailed` and `ErrorContext::Identity { new_etag }` *before* yielding bytes. `pinned-read` checks matching and stale pins against the bytes and identity the caller observes. If the read reports no etag to compare, return the data. If a change is detectable only after streaming begins, terminate the stream with `ObjectModified` and the same identity context; bytes already delivered are not rolled back.
 - `opts.range` — follows HTTP/RFC 7233 semantics. Open-ended ranges
   (`start..` with no end) are valid. A range that *partially* extends
   past the end of the object is clamped to the available bytes (HTTP
@@ -1185,6 +1287,14 @@ return (or at the version pinned by the address).
 - *Pinned-version address* (`?versionId=X`, `?checkpoint=N`, etc.) —
   return that version's bytes. The address is read-only; mutation guards
   belong on the write paths, not here.
+- *Cancellation of a returned stream* — the token passed to `read` stays
+  connected to the host's token for the lifetime of a returned
+  `ReadResult::Stream`. Observe it while waiting for the next chunk, and
+  end the stream with `Cancelled` when it fires. Across the plugin ABI, the
+  SDK's stream bridge also enforces it: a pull that starts after a host
+  cancel returns `Cancelled`, even when chunks are already buffered, and the
+  bridge drops the stream, even while its source is stalled or the bridge's
+  buffer is full. Dropping the stream on the host side drops it too.
 
 **Branch points.**
 
@@ -1230,7 +1340,13 @@ stores. Every other field of `result.info`, and every other verb's
 - `opts.if_dest = IfDestExists::MatchEtag(etag)` — precondition;
   fail with `PreconditionFailed` before any bytes commit. The etag
   string is opaque to the host; map it to whatever conditional your
-  wire carries.
+  wire carries. The refusal carries `ErrorContext::Identity { new_etag }`:
+  the etag the target holds, or `None` when your wire does not report
+  it. The `write-if-match-stale` conformance scenario pins this refusal
+  on a root that advertises `supports_if_match_write`: it writes an
+  object, then writes again with an etag the object does not have. The
+  registry entry fixes the two `write` calls and the code; each driver
+  also asserts the identity context and that nothing was committed.
 - `IfDestExists::MatchEtag(etag)` against a non-existent target —
   return `NotFound`. The precondition implicitly asserts existence;
   absence is a precondition violation. (Distinct from
@@ -1341,17 +1457,21 @@ which is what the paragraph above is about.
 
 ### `delete`
 
-**Contract.** After `Ok(())`, a subsequent `stat` against the same
-address returns `NotFound` (modulo a concurrent writer re-creating it).
-Conversely, a non-`Ok` return means the object may still exist.
+**Contract.** After `Ok(())`, the addressed stored object is absent (modulo
+a concurrent writer re-creating it). A subsequent `stat` returns `NotFound`
+except when a removed flat-store directory marker is still inferred from its
+children; see **What a host may call**. Conversely, a non-`Ok` return means
+the object may still exist.
 
 **Edge cases.**
 
 - `delete` against a non-existent target — return `Ok(())`. Many
   backends can't distinguish "deleted just now" from "already gone" and
   return success for both; the contract mirrors that. The cleaner framing
-  is also better for callers: "`Ok` ⇒ `stat` returns `NotFound`" is a
-  uniform post-condition. Don't return `NotFound` from `delete`.
+  is also better for callers: "`Ok` ⇒ the addressed object is gone" holds
+  for every call (a following `stat` returns `NotFound`, except for the
+  inferred flat-store directory case in the contract above). Don't return
+  `NotFound` from `delete`.
 - `opts.if_match` — precondition; an opaque etag string. If your
   backend's delete API accepts an etag, use it; on mismatch, return
   `PreconditionFailed`. If your backend's delete API has no etag
@@ -1362,6 +1482,15 @@ Conversely, a non-`Ok` return means the object may still exist.
 - `opts.if_match` against a non-existent target — return `Ok(())` (the
   post-condition holds vacuously and matches `delete`'s idempotent
   shape).
+- The `delete-missing-is-ok` conformance scenario pins both
+  missing-target answers in two legs against one absent target. The
+  unguarded leg (`DeleteOptions::default()`) runs on every root with a
+  `delete` slot. The guarded leg (`if_match` set) runs where the root
+  advertises `supports_if_match_delete`. A root without that bit
+  answers `Unsupported` to any `if_match` before it looks at the
+  target, per the `opts.if_match` bullet above, so its sweep drives
+  the unguarded leg alone. The scenario does not list the bit as a
+  requirement, which keeps the unguarded leg driven on those roots.
 - *Pinned-version address* — honor when the backend wire accepts a
   version pin (S3 `versionId`, GCS `generation`, Azure
   `versionid`, omnistorage equivalent); reject with `InvalidArgument`
@@ -1402,9 +1531,14 @@ moves the source to the destination atomically (when possible).
 
 **Branch points.**
 
-- *If your backend supports server-side copy:* implement; advertise
-  `supports_server_side_copy`. Otherwise leave the bit false; the host
-  falls back to read+write.
+- *If your backend implements copy or rename:* advertise `supports_copy` /
+  `supports_rename`. These gate the operation and its conformance scenarios.
+  Advertise `supports_server_side_copy` / `supports_server_side_rename` only
+  when the implementation also offers that mechanism; consumers use those
+  bits to distinguish provider-side work from byte transfer through the host.
+  A missing server-side bit does not skip copy/rename correctness tests.
+  If the operation is unavailable, leave its availability bit false and
+  return `Unsupported`; a host with `copy_rename_fallback` can emulate it.
 - *Availability vs mechanism:* `supports_copy` / `supports_rename` say
   the operation can be **attempted**; `supports_server_side_copy` /
   `supports_server_side_rename` say the bytes stay on the server, and
@@ -1440,18 +1574,20 @@ moves the source to the destination atomically (when possible).
   different refusal.
 - `opts.message` — see **Versioning model decision tree**.
 
-### `list` and `list_stream`
+### `list_stream`
 
-**Contract.** `list` is the buffered surface: return a `ListPage` of
-`ObjectInfo` values under the prefix. `list_stream` is the unpaged,
-pull-based surface: yield each `ObjectInfo` as it becomes available, retaining
-only bounded traversal, current-page, and folding state. A native-paginated
-backend drives its continuation pages internally and only when downstream
-demand advances the stream; a traversal backend advances its own iterator the
-same way. Neither streaming implementation materializes the whole prefix.
+**Contract.** `list_stream` is the one listing slot and it is a pull-based
+stream: yield each `ObjectInfo` under the prefix as it becomes available,
+retaining only bounded traversal, current-page, and folding state. A
+native-paginated backend drives its continuation pages internally and only
+when downstream demand advances the stream; a traversal backend advances its
+own iterator the same way. No implementation materializes the whole prefix,
+and no continuation token crosses the slot: a caller that wants a bounded
+collection stops pulling, and the host's collection helpers report that stop
+as `truncated` rather than presenting the prefix as the whole directory.
 
-The ABI-v17 slot uses the established pull-iterator stream shape. See the v17
-ABI changelog entry in the shipped `ovstorage_plugin.h` (generated from
+The slot uses the established pull-iterator stream shape. See the ABI
+changelog in the shipped `ovstorage_plugin.h` (generated from
 `ovstorage-core/ovstorage-plugin/src/ffi/v2/mod.rs`) for its layout and
 ownership mechanics rather than duplicating them here.
 
@@ -1479,10 +1615,9 @@ ownership mechanics rather than duplicating them here.
   backend reports the same address as both a concrete directory fact
   (`Directory` or `DirectoryMarker`) and an inferred prefix, emit only
   the concrete fact.
-- `opts.max_results` / `opts.page_token` are buffered-`list` fields. The host's
-  `max_results` page window and continuation token apply only to `list`.
-  `list_stream` MUST refuse either populated field with `InvalidArgument`; it
-  never turns a page window into an early-stopped stream.
+- `ListOptions` carries no page window and no continuation token. A bound is
+  the consumer's business: it stops pulling, and the stream's drop releases
+  the walk.
 - The cancellation token passed when `list_stream` is opened has a watch-style
   lifetime: retain and observe that same token for the stream's entire
   lifetime, including while waiting for the next backend page or traversal
@@ -1493,10 +1628,8 @@ ownership mechanics rather than duplicating them here.
   optional: a backend can implement bounded streaming from any incremental
   traversal, with or without a resumable store cursor.
 - Stopping or dropping a stream promises no resumption. `list_stream` returns
-  no cursor, and a later call starts a new walk. A resumable streaming contract
-  would require a separate capability, analogous to
-  `watch_directory_resumable`; do not interpret `supports_list_stream` or
-  `supports_list` as such a promise.
+  no cursor, and a later call starts a new walk; do not interpret
+  `supports_list` as a resumption promise.
 - Ordering is mode-conditional. A **recursive stream from a flat backend** MUST
   yield backend entries in lexicographic byte order by decoded provider key,
   not by the percent-encoded URL serialization; incremental inferred-ancestor
@@ -1517,9 +1650,8 @@ ownership mechanics rather than duplicating them here.
   directory address `foo/` for the prefix `""`).
 - *If your backend can't recursively list cheaply* (e.g. Nucleus's
   omni1 `list2` only returns one level per call): leave
-  `supports_recursive_list = false`. If a caller invokes `list` with
-  `opts.recursive: true` anyway, or opens `list_stream` with that option,
-  return `Unsupported` — do **not**
+  `supports_recursive_list = false`. If a caller opens `list_stream` with
+  `opts.recursive: true` anyway, return `Unsupported` — do **not**
   fan out internally into N one-level calls. That decision belongs to
   the caller (who can budget the round-trips); silently amplifying a
   single slot call into many backend calls is a cost-attribution
@@ -1536,13 +1668,6 @@ ownership mechanics rather than duplicating them here.
 > `supports_recursive_list` decides whether the host can pass
 > `recursive: true` through.
 
-> **Note on `supports_list_stream`.** This bit says the layer implements the
-> bounded streaming path above rather than relying on the default adapter that
-> calls buffered `list`. It is an optimization/capability hint, not a gate on
-> calling `list_stream`, and it does not advertise pagination or resumption.
-> A backend does not need a native pagination API to set it: an incremental
-> filesystem or service traversal is sufficient.
-
 ### `list_versions`
 
 **Contract.** Return a stream of `ObjectInfo` values, each with a
@@ -1556,7 +1681,9 @@ Some(address)`.
   The host projects only the route prefix.
 - `versioned_address` equals `address` for every entry: the address is
   already the pin. It is populated with no flag — `ListVersionsOptions`
-  has none. The one exception is a version id that selects mutable
+  has none. The stream follows the backend's own version markers
+  internally; no page token crosses the slot, and a caller that stops
+  pulling has a prefix of the history, not the whole of it. The one exception is a version id that selects mutable
   content, S3's literal `null`: its entry carries `None`.
 - `list_versions` always returns the full version history. It does
   **not** filter to a single version when the input address carries a
@@ -1645,11 +1772,21 @@ backend.
 On flat-marker backends (S3 with `dir/` markers, etc.), a directory
 can already appear in listings whenever it has children — there's no
 explicit empty-directory record to begin with. `create_directory`
-writes a marker so the empty directory is still listable; conversely,
-`delete_directory` only removes the marker. If children remain, the
-directory stays implicitly listable. "Delete" here means "remove the
-marker, leaving the prefix to disappear from listings only when its
-last child does."
+writes a marker so the empty directory is still listable.
+`delete_directory` first checks for children, excluding the marker itself.
+If any child remains, return `DirectoryNotEmpty` without removing the marker,
+even when no explicit marker exists. Only an empty prefix may have its marker
+removed. Use a bounded prefix listing that distinguishes the marker from
+children; a HEAD of the marker alone cannot establish emptiness. A flat store
+without an atomic emptiness-and-delete primitive can race a concurrent writer;
+never claim atomic directory deletion from a preflight list.
+
+> **Known gap in the in-tree flat backends.** The GCS plugin performs this
+> emptiness check. The S3 plugin, the Azure plugin without a hierarchical
+> namespace and the flat OpenDAL profiles do not yet: their
+> `delete_directory` deletes the marker without listing for children. No
+> registered conformance scenario covers a non-empty flat prefix yet. Follow
+> this section, not those implementations, for the emptiness rule.
 
 **Edge cases.**
 
@@ -1670,8 +1807,10 @@ last child does."
 - *If your backend has real directories (filesystem):* recursively
   create parents on `create_directory`; require empty for
   `delete_directory` (`rmdir(2)` already enforces this).
-- *If your backend is flat-marker (S3 with `dir/` markers):* write or
-  delete only the marker. Parent inference happens at list time.
+- *If your backend is flat-marker (S3 with `dir/` markers):* write only the
+  marker on create; on directory delete, check for children and then delete
+  only the marker if empty. Parent inference happens at list time. Ordinary
+  `delete` of the marker object is a separate, marker-only operation.
 
 ### `update_metadata`
 
@@ -1740,7 +1879,8 @@ perform.
 ### `watch_directory`
 
 **Contract.** Stream `BackendChangeEvent`s describing object/directory
-mutations under the prefix. Emit `Lapsed` on any gap or stream restart.
+mutations under the prefix. Emit `Lapsed` on any gap, and on a stream
+restart whose continuity the backend cannot establish.
 
 **Edge cases.**
 
@@ -1753,9 +1893,10 @@ mutations under the prefix. Emit `Lapsed` on any gap or stream restart.
   not alternate directory-rollup events.
 - `opts.include_metadata_changes: true` is likewise a strict event superset of
   `false`; enabling it adds metadata events without replacing object events.
-- `opts.since: Option<WatchDirectoryCursor>` — resume from cursor when
-  `watch_directory_resumable` is advertised; otherwise emit `Lapsed`
-  immediately.
+- A subscription always starts from "now"; `WatchDirectoryOptions` carries
+  no resume position. A backend that needs a reconnect token to keep one
+  subscription alive holds it privately, re-subscribes on a recoverable
+  loss, and emits `Lapsed` when continuity could not be kept.
 - `BackendChangeEvent::Object` carries a full resolved backend address
   under the watched prefix; the host projects it into the
   caller-facing namespace.
@@ -1764,8 +1905,7 @@ mutations under the prefix. Emit `Lapsed` on any gap or stream restart.
 
 - *If your backend has push notifications (S3 events, Nucleus
   `subscribe`):* implement and advertise `supports_watch_directory =
-  true`. If your backend supports resumable cursors, also set
-  `watch_directory_resumable`.
+  true`, and own reconnection inside the stream.
 - *Otherwise:* leave `supports_watch_directory = false`. The contract
   does not include a polling mode — callers that want polling can drive
   `list` themselves on whatever cadence they choose, which avoids
@@ -1804,7 +1944,8 @@ the bit reflects the instance, not the plugin's general capability.)
    automatically (S3 versioning, GCS object generations)?**
    → Transparent. Enable versioning on the backend; `list_versions`
    returns what the backend stored, and `versioned_address` is free on
-   `stat`: the id rides the HEAD response.
+   `stat`, where the id rides the HEAD response, and on a `write` or
+   `copy` result, where it rides the response that commits the object.
 
 2. **Does your backend have a per-call switch that gates whether a
    version is recorded?**
@@ -1847,6 +1988,52 @@ it: the annotation stays visible as an ordinary user-metadata entry. A
 backend that can keep neither discards the message explicitly with a
 code comment — see the "Dropping `opts.message` silently" anti-pattern
 below.
+
+The Hugging Face Hub plugin is the worked example of the native slot.
+Every repository `write` and `delete` is one git commit, and the commit
+header is where the annotation goes: the first line of `opts.message`
+is the commit `summary`, the remaining lines are its `description`,
+and a missing or blank first line takes the default `Upload <path>
+with ovstorage` (a delete, which carries no message, commits as
+`Delete <path> with ovstorage`), because the Hub requires a non-empty
+summary on every commit. A repository `copy` and `rename` record
+`opts.message` the same way, defaulting to `Copy <src> to <dst> with
+ovstorage` and `Rename <src> to <dst> with ovstorage`. The message
+decides nothing about whether the
+version exists — the commit is the version, message or not — and it is
+never stashed as `x_ov_message`, since the Hub keeps no per-object user
+metadata (`supports_user_metadata = false`, and a non-empty
+`user_metadata` map is refused with `Unsupported`). `list_versions`
+reads the summary back as `hf.commit.title` system metadata. A
+tokened repository root on a branch also drives
+`copy-to-self-preserves-content`, where a copy whose two ends are one
+path is refused with `Conflict` before any request, and
+`rename-no-overwrite-existing`, where a rename under
+`IfDestExists::Fail` onto a destination that exists is refused with
+`AlreadyExists` at the branch head and no commit is sent. See
+[plugin-huggingface.md](plugin-huggingface.md) under "Writes are
+commits".
+
+The same plugin's Storage Bucket write is the worked example of the
+explicit discard. A bucket write binds a path to a content hash with
+one line on the Hub's bucket batch API, and that line has no
+annotation slot; the Hub keeps no per-object user metadata for a bucket
+either, so there is nowhere to stash `x_ov_message`. The plugin drops
+`opts.message` with a code comment saying so and refuses a non-empty
+`user_metadata` map with `Unsupported`, exactly as on a repository. A
+bucket copy and rename drop `opts.message` the same way: their
+`copyFile` and `deleteFile` lines have no slot either. The
+bucket batch API also carries no precondition, so a tokened bucket root
+leaves `supports_no_overwrite_write`, `supports_if_match_write` and
+`supports_if_match_delete` false and answers `Unsupported` to a
+non-`Overwrite` `if_dest` or a delete's `if_match` before any request —
+the rule under *Scope of `Unsupported`* above — and the host's
+`write-no-overwrite-existing` and `write-if-match-stale` scenarios skip
+against it, each citing its missing bit. The `delete-missing-is-ok`
+scenario drives its unguarded leg alone on that root. The same root
+drives `copy-to-self-preserves-content`: a copy whose two ends are one
+path is refused with `Conflict` before any request. See [plugin-huggingface.md](plugin-huggingface.md) under
+"Writes and deletes" and "Copy and rename".
 
 ---
 
@@ -1913,9 +2100,20 @@ Three harnesses verify your plugin against this contract:
    drive the `ScenarioRegistry` against your `Layer` (each first-party
    provider crate's `tests/conformance_scenarios.rs` is the template).
    The sweep drives every scenario your local mocks can prove and
-   skips the rest with a concrete reason; pin the driven-name set so
-   lost coverage fails loudly. Recorder-backed `expected_calls`
-   assertions stay with the test backend.
+   skips the rest with a concrete reason; pin the whole outcome map — every
+   reported scenario name with the outcome it must produce, skip reasons
+   included — through `ovstorage_plugin_test::ScenarioOutcomeMap`, so lost or
+   reworded coverage fails loudly. For each inline, streamed, or redirected
+   read path, supply a state-backed fixture to the shared `pinned-read`,
+   `byte-cache-outcome`, and `strong-etag-content` drivers. Where a closed
+   range selects a different delivery path, run the pin and Strong-etag probes
+   with a range spanning the fixture object as well as without a range. The
+   cache probe always reads the whole object without a range. Put the redirect
+   follower over the plugin, and for the cache probe put a cold byte cache
+   over that follower. Count reads reaching the plugin and report the cache's
+   first-fill diagnostic when the second read misses. Pin partial coverage
+   as a skip, for example when `strong-etag-content` observes no Strong etag.
+   Recorder-backed `expected_calls` assertions stay with the test backend.
 2. **In-tree controllable test plugin** — `ovstorage-core/ovstorage-plugin-test`
    (see its README) is used by the host's tests; doesn't run *against*
    your plugin but demonstrates the expected behavior. Its ABI-v2

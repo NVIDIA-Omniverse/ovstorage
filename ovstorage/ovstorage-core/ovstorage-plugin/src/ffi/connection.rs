@@ -26,6 +26,8 @@ pub enum ConfigLayer {
     Machine = 4,
 }
 
+abi_discriminant!(ConfigLayer: u32 { Programmatic, Env, Project, User, Machine });
+
 /// Tag for [`ConnectionSource`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,11 +37,14 @@ pub enum ConnectionSourceTag {
     BrokerDelivered = 2,
 }
 
+abi_discriminant!(ConnectionSourceTag: u32 { Static, Runtime, BrokerDelivered });
+
 /// `ConnectionSource::Static` payload.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ConnectionSourceStatic {
-    pub layer: ConfigLayer,
+    /// A [`ConfigLayer`] discriminant.
+    pub layer: u32,
 }
 
 /// `ConnectionSource::Runtime` payload.
@@ -62,7 +67,8 @@ unsafe impl Send for ConnectionSourceBrokerDelivered {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct ConnectionSource {
-    pub tag: ConnectionSourceTag,
+    /// A [`ConnectionSourceTag`] discriminant.
+    pub tag: u32,
     pub static_: core::mem::MaybeUninit<ConnectionSourceStatic>,
     pub runtime: core::mem::MaybeUninit<ConnectionSourceRuntime>,
     pub broker_delivered: core::mem::MaybeUninit<ConnectionSourceBrokerDelivered>,
@@ -71,9 +77,9 @@ pub struct ConnectionSource {
 unsafe impl Send for ConnectionSource {}
 
 impl ConnectionSource {
-    pub fn from_static(layer: ConfigLayer) -> Self {
+    pub fn from_static(layer: u32) -> Self {
         Self {
-            tag: ConnectionSourceTag::Static,
+            tag: ConnectionSourceTag::Static.to_raw(),
             static_: core::mem::MaybeUninit::new(ConnectionSourceStatic { layer }),
             runtime: core::mem::MaybeUninit::uninit(),
             broker_delivered: core::mem::MaybeUninit::uninit(),
@@ -82,7 +88,7 @@ impl ConnectionSource {
 
     pub fn from_runtime(value: ConnectionSourceRuntime) -> Self {
         Self {
-            tag: ConnectionSourceTag::Runtime,
+            tag: ConnectionSourceTag::Runtime.to_raw(),
             static_: core::mem::MaybeUninit::uninit(),
             runtime: core::mem::MaybeUninit::new(value),
             broker_delivered: core::mem::MaybeUninit::uninit(),
@@ -91,7 +97,7 @@ impl ConnectionSource {
 
     pub fn from_broker(value: ConnectionSourceBrokerDelivered) -> Self {
         Self {
-            tag: ConnectionSourceTag::BrokerDelivered,
+            tag: ConnectionSourceTag::BrokerDelivered.to_raw(),
             static_: core::mem::MaybeUninit::uninit(),
             runtime: core::mem::MaybeUninit::uninit(),
             broker_delivered: core::mem::MaybeUninit::new(value),
@@ -102,10 +108,14 @@ impl ConnectionSource {
 impl Drop for ConnectionSource {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                ConnectionSourceTag::Static => self.static_.assume_init_drop(),
-                ConnectionSourceTag::Runtime => self.runtime.assume_init_drop(),
-                ConnectionSourceTag::BrokerDelivered => self.broker_delivered.assume_init_drop(),
+            match ConnectionSourceTag::from_raw(self.tag) {
+                Some(ConnectionSourceTag::Static) => self.static_.assume_init_drop(),
+                Some(ConnectionSourceTag::Runtime) => self.runtime.assume_init_drop(),
+                Some(ConnectionSourceTag::BrokerDelivered) => {
+                    self.broker_delivered.assume_init_drop()
+                }
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
@@ -128,13 +138,16 @@ pub enum ConfigValueTag {
     Toml = 3,
 }
 
+abi_discriminant!(ConfigValueTag: u32 { String, Int, Bool, Toml });
+
 /// Configuration value carried by a [`ConnectionRequest::config`]
 /// entry. Top-level TOML scalars use the matching variant; tables and
 /// arrays arrive as `Toml` (reserialized to a TOML string).
 #[repr(C)]
 #[derive(Debug)]
 pub struct ConfigValue {
-    pub tag: ConfigValueTag,
+    /// A [`ConfigValueTag`] discriminant.
+    pub tag: u32,
     pub string_value: core::mem::MaybeUninit<Str>,
     pub int_value: i64,
     pub bool_value: bool,
@@ -146,7 +159,7 @@ unsafe impl Send for ConfigValue {}
 impl ConfigValue {
     pub fn from_string(value: Str) -> Self {
         Self {
-            tag: ConfigValueTag::String,
+            tag: ConfigValueTag::String.to_raw(),
             string_value: core::mem::MaybeUninit::new(value),
             int_value: 0,
             bool_value: false,
@@ -156,7 +169,7 @@ impl ConfigValue {
 
     pub fn from_int(value: i64) -> Self {
         Self {
-            tag: ConfigValueTag::Int,
+            tag: ConfigValueTag::Int.to_raw(),
             string_value: core::mem::MaybeUninit::uninit(),
             int_value: value,
             bool_value: false,
@@ -166,7 +179,7 @@ impl ConfigValue {
 
     pub fn from_bool(value: bool) -> Self {
         Self {
-            tag: ConfigValueTag::Bool,
+            tag: ConfigValueTag::Bool.to_raw(),
             string_value: core::mem::MaybeUninit::uninit(),
             int_value: 0,
             bool_value: value,
@@ -176,7 +189,7 @@ impl ConfigValue {
 
     pub fn from_toml(value: Str) -> Self {
         Self {
-            tag: ConfigValueTag::Toml,
+            tag: ConfigValueTag::Toml.to_raw(),
             string_value: core::mem::MaybeUninit::uninit(),
             int_value: 0,
             bool_value: false,
@@ -188,10 +201,12 @@ impl ConfigValue {
 impl Drop for ConfigValue {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                ConfigValueTag::String => self.string_value.assume_init_drop(),
-                ConfigValueTag::Toml => self.toml_value.assume_init_drop(),
-                ConfigValueTag::Int | ConfigValueTag::Bool => {}
+            match ConfigValueTag::from_raw(self.tag) {
+                Some(ConfigValueTag::String) => self.string_value.assume_init_drop(),
+                Some(ConfigValueTag::Toml) => self.toml_value.assume_init_drop(),
+                Some(ConfigValueTag::Int | ConfigValueTag::Bool) => {}
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
@@ -205,11 +220,14 @@ pub enum EnumSourceTag {
     Discovered = 1,
 }
 
+abi_discriminant!(EnumSourceTag: u32 { Static, Discovered });
+
 /// Enum-field choice list source.
 #[repr(C)]
 #[derive(Debug)]
 pub struct EnumSource {
-    pub tag: EnumSourceTag,
+    /// An [`EnumSourceTag`] discriminant.
+    pub tag: u32,
     pub static_choices: core::mem::MaybeUninit<List<Str>>,
 }
 
@@ -218,14 +236,14 @@ unsafe impl Send for EnumSource {}
 impl EnumSource {
     pub fn from_static(choices: List<Str>) -> Self {
         Self {
-            tag: EnumSourceTag::Static,
+            tag: EnumSourceTag::Static.to_raw(),
             static_choices: core::mem::MaybeUninit::new(choices),
         }
     }
 
     pub fn discovered() -> Self {
         Self {
-            tag: EnumSourceTag::Discovered,
+            tag: EnumSourceTag::Discovered.to_raw(),
             static_choices: core::mem::MaybeUninit::uninit(),
         }
     }
@@ -233,7 +251,7 @@ impl EnumSource {
 
 impl Drop for EnumSource {
     fn drop(&mut self) {
-        if let EnumSourceTag::Static = self.tag {
+        if let Some(EnumSourceTag::Static) = EnumSourceTag::from_raw(self.tag) {
             unsafe {
                 self.static_choices.assume_init_drop();
             }
@@ -253,11 +271,14 @@ pub enum ConfigFieldKindTag {
     Path = 5,
 }
 
+abi_discriminant!(ConfigFieldKindTag: u32 { Url, Text, Integer, Bool, Enum, Path });
+
 /// `ConfigField`'s kind. The `Enum` variant carries an [`EnumSource`].
 #[repr(C)]
 #[derive(Debug)]
 pub struct ConfigFieldKind {
-    pub tag: ConfigFieldKindTag,
+    /// A [`ConfigFieldKindTag`] discriminant.
+    pub tag: u32,
     pub enum_source: core::mem::MaybeUninit<EnumSource>,
 }
 
@@ -266,42 +287,42 @@ unsafe impl Send for ConfigFieldKind {}
 impl ConfigFieldKind {
     pub fn url() -> Self {
         Self {
-            tag: ConfigFieldKindTag::Url,
+            tag: ConfigFieldKindTag::Url.to_raw(),
             enum_source: core::mem::MaybeUninit::uninit(),
         }
     }
 
     pub fn text() -> Self {
         Self {
-            tag: ConfigFieldKindTag::Text,
+            tag: ConfigFieldKindTag::Text.to_raw(),
             enum_source: core::mem::MaybeUninit::uninit(),
         }
     }
 
     pub fn integer() -> Self {
         Self {
-            tag: ConfigFieldKindTag::Integer,
+            tag: ConfigFieldKindTag::Integer.to_raw(),
             enum_source: core::mem::MaybeUninit::uninit(),
         }
     }
 
     pub fn bool_kind() -> Self {
         Self {
-            tag: ConfigFieldKindTag::Bool,
+            tag: ConfigFieldKindTag::Bool.to_raw(),
             enum_source: core::mem::MaybeUninit::uninit(),
         }
     }
 
     pub fn enum_kind(source: EnumSource) -> Self {
         Self {
-            tag: ConfigFieldKindTag::Enum,
+            tag: ConfigFieldKindTag::Enum.to_raw(),
             enum_source: core::mem::MaybeUninit::new(source),
         }
     }
 
     pub fn path() -> Self {
         Self {
-            tag: ConfigFieldKindTag::Path,
+            tag: ConfigFieldKindTag::Path.to_raw(),
             enum_source: core::mem::MaybeUninit::uninit(),
         }
     }
@@ -309,7 +330,7 @@ impl ConfigFieldKind {
 
 impl Drop for ConfigFieldKind {
     fn drop(&mut self) {
-        if let ConfigFieldKindTag::Enum = self.tag {
+        if let Some(ConfigFieldKindTag::Enum) = ConfigFieldKindTag::from_raw(self.tag) {
             unsafe {
                 self.enum_source.assume_init_drop();
             }

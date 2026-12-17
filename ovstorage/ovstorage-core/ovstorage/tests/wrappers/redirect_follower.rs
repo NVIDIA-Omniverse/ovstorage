@@ -314,16 +314,15 @@ fn read_redirect_to(url: String) -> ReadRedirect {
     }
 }
 
-/// GCS-shaped redirect backend: stat and redirect response both identify the
-/// bytes with one numeric generation, so a cache above the follower can prove
-/// that the custom-header declaration survives the complete stack.
-struct GenerationRedirectProbe {
+/// A redirecting backend whose stat identity is independent of HTTP headers.
+struct ValidatorRedirectProbe {
+    stat: ObjectInfo,
     redirect: ReadRedirect,
     reads: AtomicUsize,
 }
 
 #[async_trait]
-impl Layer for GenerationRedirectProbe {
+impl Layer for ValidatorRedirectProbe {
     fn name(&self) -> &str {
         "backend"
     }
@@ -337,10 +336,10 @@ impl Layer for GenerationRedirectProbe {
         request: Request<StatRequest>,
         _cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
-        let mut info = object_info(request.input.address, 16);
-        info.etag = Some("1600000000000001".into());
-        info.etag_strength = EtagStrength::Strong;
-        Ok(info)
+        Ok(ObjectInfo {
+            address: request.input.address,
+            ..self.stat.clone()
+        })
     }
 
     async fn read(
@@ -514,15 +513,10 @@ fn follower_config(follow_reads: bool, max_bytes: Option<i64>) -> LayerConfig {
 
 fn byte_cache_config(dir: &std::path::Path) -> LayerConfig {
     std::fs::create_dir_all(dir.join("cache")).unwrap();
-    std::fs::create_dir_all(dir.join("state")).unwrap();
     let mut config = LayerConfig::new();
     config.insert(
         "cache_root".into(),
         ConfigValue::String(dir.join("cache").to_string_lossy().into_owned()),
-    );
-    config.insert(
-        "state_root".into(),
-        ConfigValue::String(dir.join("state").to_string_lossy().into_owned()),
     );
     config
 }
@@ -641,7 +635,11 @@ async fn declared_custom_redirect_validator_is_admitted_to_byte_cache() {
     let mut redirect = read_redirect_to(format!("{}/obj", server.uri()));
     redirect.response_parsing.etag_header = Some("x-goog-generation".into());
     redirect.response_parsing.etag_strength = EtagStrength::Strong;
-    let backend = Arc::new(GenerationRedirectProbe {
+    let mut stat = object_info(Url::parse("probe:///obj").unwrap(), 16);
+    stat.etag = Some("1600000000000001".into());
+    stat.etag_strength = EtagStrength::Strong;
+    let backend = Arc::new(ValidatorRedirectProbe {
+        stat,
         redirect,
         reads: AtomicUsize::new(0),
     });
@@ -764,6 +762,171 @@ async fn redirect_follower_materializes_by_following_read_redirect() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&local.path).unwrap(), b"redirected-bytes");
+}
+
+/// A Nucleus-shaped stat and an etag-less HTTP response agree only when the
+/// response's Last-Modified matches the stat's mtime at whole-second precision,
+/// and admission requires a valid Date at least 60 seconds after Last-Modified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirected_read_size_and_mtime_identity_is_admitted_to_byte_cache() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SIZE: u64 = 16;
+    let body = vec![0xABu8; SIZE as usize];
+
+    // A fresh origin per arm, so each GET count is measured against exactly
+    // that arm's redirect target.
+    for (last_modified, date, seconds, address, expected_gets) in [
+        (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:50:37 GMT",
+            784_111_777u64,
+            "probe:///obj-match",
+            1usize,
+        ),
+        (
+            "Sun, 06 Nov 1994 08:49:38 GMT",
+            "Sun, 06 Nov 1994 08:50:38 GMT",
+            784_111_778u64,
+            "probe:///obj-mismatch",
+            2usize,
+        ),
+        (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:50:36 GMT",
+            784_111_777u64,
+            "probe:///obj-too-young",
+            2usize,
+        ),
+        (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "not-an-http-date",
+            784_111_777u64,
+            "probe:///obj-malformed-date",
+            2usize,
+        ),
+        (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "bad-\u{00ff}",
+            784_111_777u64,
+            "probe:///obj-non-ascii-date",
+            2usize,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/obj"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified", last_modified)
+                    .insert_header("Date", date)
+                    .set_body_bytes(body.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        // The stat mtime carries sub-second precision; the cache key floors
+        // it to the whole second the response's Last-Modified names.
+        let response_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let stat_mtime = SystemTime::UNIX_EPOCH + Duration::from_millis(784_111_777_789);
+        let mut stat = object_info(Url::parse(address).unwrap(), SIZE);
+        stat.mtime = Some(stat_mtime);
+        let backend = Arc::new(ValidatorRedirectProbe {
+            redirect: read_redirect_to(format!("{}/obj", server.uri())),
+            stat,
+            reads: AtomicUsize::new(0),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let stack = build_two_wrapper_stack(
+            BYTE_CACHE_KIND,
+            Arc::new(ByteCacheWrapperFactory::default()),
+            byte_cache_config(tmp.path()),
+            REDIRECT_FOLLOWER_KIND,
+            Arc::new(RedirectFollowerWrapperFactory),
+            LayerConfig::new(),
+            backend.clone(),
+        )
+        .await
+        .unwrap();
+
+        let first = stack.read(read_request(address), None).await.unwrap();
+        let ReadResult::Stream { info, .. } = &first else {
+            panic!("redirect follower must return a stream");
+        };
+        // No etag is declared anywhere, so the only whole-object identity is
+        // the implicit size/mtime validator built from the followed
+        // response: its whole-second Last-Modified must reach the result
+        // info, and the size must carry through unchanged.
+        assert_eq!(info.etag, None);
+        assert_eq!(
+            info.mtime,
+            Some(response_mtime),
+            "the response's whole-second Last-Modified must reach the result info"
+        );
+        assert_eq!(info.size, Some(SIZE));
+        assert_eq!(collect(first).await, body);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "the fill must be one GET to the redirect target"
+        );
+
+        let second = stack.read(read_request(address), None).await.unwrap();
+        assert_eq!(collect(second).await, body);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), expected_gets);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            expected_gets
+        );
+    }
+}
+
+/// The temp file a `materialize` fallback stages is the delegate's own: it
+/// stays for as long as the delegate, or any clone of it, is held, and is
+/// deleted once the last one drops, rather than left in the temp dir for good.
+/// Nothing else knows the path, so the delegate is pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materialize_fallback_temp_file_is_removed_on_drop() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/obj"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"redirected-bytes".to_vec()))
+        .mount(&server)
+        .await;
+    let stack = build_stack(
+        REDIRECT_FOLLOWER_KIND,
+        Arc::new(RedirectFollowerWrapperFactory),
+        ProbeBackend::redirecting(read_redirect_to(format!("{}/obj", server.uri()))),
+        LayerConfig::new(),
+    )
+    .await
+    .unwrap();
+
+    let local = stack
+        .materialize(read_request("probe://obj"), None)
+        .await
+        .unwrap();
+    let staged = local.path.clone();
+    assert!(local.guard.is_some(), "the staged delegate reports pinned");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"redirected-bytes");
+
+    let clone = local.clone();
+    drop(local);
+    assert!(
+        staged.exists(),
+        "a clone of the delegate is still held, so its temp file must stay"
+    );
+    drop(clone);
+    assert!(
+        !staged.exists(),
+        "the staged temp file must be removed once the last delegate drops: {}",
+        staged.display()
+    );
 }
 
 /// A ranged `materialize` that falls back to following a redirect stages the
@@ -1885,12 +2048,15 @@ async fn redirect_follower_refuses_to_splice_object_versions_on_resume() {
 
 #[tokio::test]
 async fn redirect_follower_re_mints_mid_stream_when_the_presign_is_rejected() {
-    // A resume attempt whose presign the origin rejects (403)
-    // re-acquires a fresh redirect from the backend and completes against
-    // the new target.
+    const STALE: &str = "/object?versionId=123&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host\
+                         &X-Amz-Credential=first%2F20260101%2Fus-east-1%2Fs3%2Faws4_request\
+                         &X-Amz-Security-Token=old-token&X-Amz-Date=20260101T000000Z&X-Amz-Expires=60&X-Amz-Signature=old";
+    const FRESH: &str = "/object?versionId=123&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host\
+                         &X-Amz-Credential=second%2F20260101%2Fus-east-1%2Fs3%2Faws4_request\
+                         &X-Amz-Security-Token=new-token&X-Amz-Date=20260101T000100Z&X-Amz-Expires=60&X-Amz-Signature=new";
     let (port, captured) = spawn_scripted_origin(std::collections::HashMap::from([
         (
-            "/stale",
+            STALE,
             VecDeque::from([
                 OriginScript {
                     status: 200,
@@ -1909,22 +2075,27 @@ async fn redirect_follower_re_mints_mid_stream_when_the_presign_is_rejected() {
             ]),
         ),
         (
-            "/fresh",
+            FRESH,
             VecDeque::from([OriginScript {
                 status: 206,
                 etag: Some("v1"),
                 content_length: (RESUME_PAYLOAD.len() - 10) as u64,
                 body: RESUME_PAYLOAD[10..].to_vec(),
-                require_if_match: None,
+                require_if_match: Some("v1"),
             }]),
         ),
     ]))
     .await;
 
-    let backend = SequencedRedirectBackend::new(vec![
-        read_redirect_to(format!("http://127.0.0.1:{port}/stale")),
-        read_redirect_to(format!("http://127.0.0.1:{port}/fresh")),
-    ]);
+    let redirects = [STALE, FRESH].map(|target| {
+        let mut redirect = read_redirect_to(format!("http://127.0.0.1:{port}{target}"));
+        redirect.scope.credential = RedirectCredential::Request;
+        redirect.response_parsing.version_header = Some("x-amz-version-id".into());
+        redirect.response_parsing.declared_etag = Some("object-123".into());
+        redirect.response_parsing.etag_strength = EtagStrength::Strong;
+        redirect
+    });
+    let backend = SequencedRedirectBackend::new(redirects.into());
     let stack = build_stack(
         REDIRECT_FOLLOWER_KIND,
         Arc::new(RedirectFollowerWrapperFactory),
@@ -1955,12 +2126,95 @@ async fn redirect_follower_re_mints_mid_stream_when_the_presign_is_rejected() {
 }
 
 #[tokio::test]
+async fn redirect_follower_refuses_a_forwarded_grant_renewed_to_a_new_url_mid_stream() {
+    // A producer that forwards a credential it did not construct
+    // (`Unspecified`), such as a Nucleus mount entry, may renew to a new URL.
+    // Without a declared strong identity the follower cannot tie the new URL
+    // to the original object: the wire ETag identifies a version of the
+    // resource that issued it, and another URL may serve the same tag for
+    // different bytes. The resume fails before anything is sent to /fresh.
+    let (port, captured) = spawn_scripted_origin(std::collections::HashMap::from([
+        (
+            "/stale",
+            VecDeque::from([
+                OriginScript {
+                    status: 200,
+                    etag: Some("v1"),
+                    content_length: RESUME_PAYLOAD.len() as u64,
+                    body: RESUME_PAYLOAD[..10].to_vec(),
+                    require_if_match: None,
+                },
+                OriginScript {
+                    status: 403,
+                    etag: None,
+                    content_length: 0,
+                    body: Vec::new(),
+                    require_if_match: None,
+                },
+            ]),
+        ),
+        (
+            "/fresh",
+            VecDeque::from([OriginScript {
+                status: 206,
+                etag: Some("v1"),
+                content_length: (RESUME_PAYLOAD.len() - 10) as u64,
+                body: vec![b'!'; RESUME_PAYLOAD.len() - 10],
+                require_if_match: Some("v1"),
+            }]),
+        ),
+    ]))
+    .await;
+
+    let redirects = ["/stale", "/fresh"].map(|target| {
+        let mut redirect = read_redirect_to(format!("http://127.0.0.1:{port}{target}"));
+        redirect.scope.credential = RedirectCredential::Unspecified;
+        redirect
+    });
+    let backend = SequencedRedirectBackend::new(redirects.into());
+    let stack = build_stack(
+        REDIRECT_FOLLOWER_KIND,
+        Arc::new(RedirectFollowerWrapperFactory),
+        backend.clone(),
+        LayerConfig::new(),
+    )
+    .await
+    .unwrap();
+
+    let result = stack
+        .read(read_request("probe:///object.bin"), None)
+        .await
+        .unwrap();
+    let ReadResult::Stream { mut stream, .. } = result else {
+        panic!("redirect follow yields a stream");
+    };
+    use futures::StreamExt as _;
+    let mut received = Vec::new();
+    let mut error = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => received.extend_from_slice(&chunk),
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    assert_eq!(received, &RESUME_PAYLOAD[..10]);
+    let error = error.expect("the unproven renewal surfaces an error");
+    assert_eq!(error.code(), ErrorCode::ObjectModified, "{error}");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "nothing reaches the renewed URL");
+}
+
+#[tokio::test]
 async fn redirect_follower_mint_budget_is_once_per_read_across_phases() {
-    // The 403 re-mint budget is ONCE PER READ, shared between the header
-    // phase and mid-stream resumes: after the header phase consumed it
-    // (initial presign rejected 403 -> minted -> streamed), a later
-    // mid-stream 403 surfaces instead of minting again. Time-based expiry
-    // re-mints are separate and unaffected.
+    // One 403 re-mint is shared between the header phase and mid-stream
+    // resumes: after the header phase consumed it (initial presign rejected
+    // 403 -> minted -> streamed), a later mid-stream 403 surfaces instead of
+    // minting again. Renewing a grant for its age is separate and restores
+    // the re-mint.
     let (port, _captured) = spawn_scripted_origin(std::collections::HashMap::from([
         (
             "/stale",
@@ -3632,5 +3886,278 @@ async fn streaming_redirect_rejects_invalid_content_length_before_network_io() {
             captured.lock().unwrap().is_empty(),
             "{name} Content-Length reached the origin"
         );
+    }
+}
+
+// --- resumed bodies and cache identity across plugin and cache boundaries ---
+
+/// One raw HTTP response. A body shorter than `content_length`, followed by
+/// the closed connection, is a mid-stream failure. A `206` gets a
+/// `Content-Range` aligned with the request's `Range`.
+struct RawReply {
+    status: u16,
+    headers: &'static str,
+    content_length: u64,
+    body: &'static [u8],
+}
+
+/// Serves `replies` in order, one per connection, and records each request
+/// head. A request with no reply left is answered `503`.
+async fn spawn_raw_origin(replies: Vec<RawReply>) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_task = captured.clone();
+    let mut replies = VecDeque::from(replies);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match socket.read(&mut byte).await {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            captured_task.lock().unwrap().push(head.clone());
+            let reply = replies.pop_front().unwrap_or(RawReply {
+                status: 503,
+                headers: "",
+                content_length: 0,
+                body: b"",
+            });
+            let mut response = format!(
+                "HTTP/1.1 {} RAW\r\ncontent-length: {}\r\nconnection: close\r\n{}",
+                reply.status, reply.content_length, reply.headers
+            );
+            if reply.status == 206 {
+                let from = head
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('-').next())
+                    .and_then(|start| start.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let last = from + reply.content_length.saturating_sub(1);
+                let total = from + reply.content_length;
+                response.push_str(&format!("content-range: bytes {from}-{last}/{total}\r\n"));
+            }
+            response.push_str("\r\n");
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(reply.body).await;
+            let _ = socket.flush().await;
+        }
+    });
+    (format!("http://127.0.0.1:{port}/obj"), captured)
+}
+
+async fn try_collect(result: ReadResult) -> Result<Vec<u8>> {
+    use futures::StreamExt as _;
+    match result {
+        ReadResult::Stream { mut stream, .. } => {
+            let mut out = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                out.extend_from_slice(&chunk?);
+            }
+            Ok(out)
+        }
+        other => Ok(collect(other).await),
+    }
+}
+
+/// Byte cache over the follower through a forced-foreign plugin boundary, or
+/// byte cache over byte cache over the follower.
+async fn compose_cache_over_follower(
+    composition: &str,
+    backend: LayerHandle,
+    dir: &std::path::Path,
+) -> LayerHandle {
+    let follower = RedirectFollowerWrapperFactory
+        .create_wrapper("follower", &LayerConfig::new(), backend, None)
+        .await
+        .unwrap();
+    let inner = match composition {
+        "forced-foreign" => unsafe {
+            ovstorage_plugin::import_handle_force_foreign(ovstorage_plugin::export_handle(follower))
+        }
+        .unwrap(),
+        "nested-cache" => ByteCacheWrapperFactory::default()
+            .create_wrapper(
+                "inner-cache",
+                &byte_cache_config(&dir.join("inner")),
+                follower,
+                None,
+            )
+            .await
+            .unwrap(),
+        other => panic!("unknown composition {other}"),
+    };
+    ByteCacheWrapperFactory::default()
+        .create_wrapper(
+            "outer-cache",
+            &byte_cache_config(&dir.join("outer")),
+            inner,
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+/// Combining partial responses needs a strong validator (RFC 9110
+/// §15.3.7.3). A redirected body validated only by a weak or bare `ETag`, or a
+/// `Last-Modified` with no `Date` to qualify it, is therefore never resumed,
+/// so no spliced body can reach a byte cache under a weak or implicit
+/// identity, whatever plugin boundary or cache sits between them. The cache
+/// learns nothing from the failed transfer. A bare etag also excludes a
+/// complete body from the cache. A `Last-Modified` 60 seconds before `Date` guards the splice, and the
+/// resumed body then fills under its implicit identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_bodies_publish_only_under_a_strong_splice_guard_across_compositions() {
+    const SIZE: u64 = RESUME_PAYLOAD.len() as u64;
+    const LAST_MODIFIED: &str = "last-modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+    const VALIDATED: &str = concat!(
+        "last-modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+        "date: Sun, 06 Nov 1994 08:50:37 GMT\r\n"
+    );
+
+    struct Case {
+        label: &'static str,
+        headers: &'static str,
+        etag: Option<(&'static str, EtagStrength)>,
+        resumes: bool,
+    }
+    let cases = [
+        Case {
+            label: "weak etag",
+            headers: "etag: W/\"v1\"\r\n",
+            etag: Some(("v1", EtagStrength::Weak)),
+            resumes: false,
+        },
+        Case {
+            label: "bare etag and last-modified without date",
+            headers: concat!(
+                "etag: v1\r\n",
+                "last-modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+            ),
+            etag: Some(("v1", EtagStrength::Unspecified)),
+            resumes: false,
+        },
+        Case {
+            label: "last-modified without date",
+            headers: LAST_MODIFIED,
+            etag: None,
+            resumes: false,
+        },
+        Case {
+            label: "last-modified 60 s before date",
+            headers: VALIDATED,
+            etag: None,
+            resumes: true,
+        },
+    ];
+
+    for composition in ["forced-foreign", "nested-cache"] {
+        for case in &cases {
+            for materialize in [false, true] {
+                let label = format!(
+                    "{composition}, {}, {}",
+                    case.label,
+                    if materialize { "materialize" } else { "read" }
+                );
+                let mut replies = vec![RawReply {
+                    status: 200,
+                    headers: case.headers,
+                    content_length: SIZE,
+                    body: &RESUME_PAYLOAD[..10],
+                }];
+                if case.resumes {
+                    replies.push(RawReply {
+                        status: 206,
+                        headers: case.headers,
+                        content_length: SIZE - 10,
+                        body: &RESUME_PAYLOAD[10..],
+                    });
+                } else {
+                    replies.push(RawReply {
+                        status: 200,
+                        headers: case.headers,
+                        content_length: SIZE,
+                        body: RESUME_PAYLOAD,
+                    });
+                }
+                let bare = matches!(case.etag, Some((_, EtagStrength::Unspecified)));
+                const REPLACEMENT: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                if bare {
+                    replies.push(RawReply {
+                        status: 200,
+                        headers: concat!(
+                            "etag: v2\r\n",
+                            "last-modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+                        ),
+                        content_length: SIZE,
+                        body: REPLACEMENT,
+                    });
+                }
+                let (url, captured) = spawn_raw_origin(replies).await;
+
+                let address = "probe:///object.bin";
+                let mut stat = object_info(Url::parse(address).unwrap(), SIZE);
+                stat.mtime = Some(SystemTime::UNIX_EPOCH + Duration::from_millis(784_111_777_250));
+                if let Some((etag, strength)) = case.etag {
+                    stat.etag = Some(etag.into());
+                    stat.etag_strength = strength;
+                }
+                let backend = Arc::new(ValidatorRedirectProbe {
+                    stat,
+                    redirect: read_redirect_to(url),
+                    reads: AtomicUsize::new(0),
+                });
+                let tmp = tempfile::tempdir().unwrap();
+                let stack = compose_cache_over_follower(composition, backend, tmp.path()).await;
+
+                let fetch = |stack: LayerHandle| async move {
+                    if materialize {
+                        let local = stack.materialize(read_request(address), None).await?;
+                        Ok(tokio::fs::read(&local.path).await.unwrap())
+                    } else {
+                        try_collect(stack.read(read_request(address), None).await?).await
+                    }
+                };
+
+                let first = fetch(stack.clone()).await;
+                let heads = captured.lock().unwrap().clone();
+                if case.resumes {
+                    assert_eq!(first.unwrap(), RESUME_PAYLOAD, "{label}");
+                    assert_eq!(heads.len(), 2, "{label}: {heads:?}");
+                    assert!(heads[1].contains("range: bytes=10-"), "{label}: {heads:?}");
+                } else {
+                    let error = first.expect_err(&label);
+                    assert_ne!(error.code(), ErrorCode::ObjectModified, "{label}");
+                    assert_eq!(heads.len(), 1, "{label}: no resume may be sent: {heads:?}");
+                    assert!(!heads[0].contains("range:"), "{label}: {heads:?}");
+
+                    let second = fetch(stack.clone()).await.unwrap();
+                    assert_eq!(second, RESUME_PAYLOAD, "{label}");
+                    assert_eq!(captured.lock().unwrap().len(), 2, "{label}");
+                }
+
+                let third = fetch(stack.clone()).await.unwrap();
+                if bare {
+                    assert_eq!(third, REPLACEMENT, "{label}");
+                    assert_eq!(captured.lock().unwrap().len(), 3, "{label}: must refetch");
+                } else {
+                    assert_eq!(third, RESUME_PAYLOAD, "{label}");
+                    assert_eq!(
+                        captured.lock().unwrap().len(),
+                        2,
+                        "{label}: expected a cache hit"
+                    );
+                }
+            }
+        }
     }
 }

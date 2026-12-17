@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import gc
 import os
 import pathlib
@@ -444,8 +445,8 @@ class _HintedOverrideError(ovstorage.TransientError):
 
 
 class _HintedFailureLeaf(ovstorage.LayerBase):
-    async def stat(self, _address: str, full_metadata: bool = False) -> object:
-        del full_metadata
+    async def stat(self, _address: str, fields: int = 0) -> object:
+        del fields
         raise _HintedOverrideError("temporary bridge failure")
 
 
@@ -463,8 +464,8 @@ async def test_override_error_code_and_next_action_round_trip() -> None:
 
 
 class _DirectBindingFailureLeaf(ovstorage.LayerBase):
-    async def stat(self, _address: str, full_metadata: bool = False) -> object:
-        del full_metadata
+    async def stat(self, _address: str, fields: int = 0) -> object:
+        del fields
         raise self.error_type("direct binding exception")
 
 
@@ -475,6 +476,7 @@ class _DirectBindingFailureLeaf(ovstorage.LayerBase):
         (ovstorage.PermissionDeniedError, "PermissionDenied"),
         (ovstorage.TransientError, "Transient"),
         (ovstorage.PartialCompletionError, "PartialCompletion"),
+        (ovstorage.ReadCapExceededError, "ReadCapExceeded"),
     ],
 )
 async def test_direct_binding_exceptions_round_trip_with_their_code(
@@ -499,8 +501,8 @@ class _DuckCodedFailure(Exception):
 
 
 class _DuckCodedFailureLeaf(ovstorage.LayerBase):
-    async def stat(self, _address: str, full_metadata: bool = False) -> object:
-        del full_metadata
+    async def stat(self, _address: str, fields: int = 0) -> object:
+        del fields
         raise _DuckCodedFailure("not a binding error")
 
 
@@ -537,7 +539,17 @@ async def test_python_wrapper_preserves_native_connection_and_root_snapshots(
 
 
 async def test_rust_only_q7_riders_and_reserved_kinds_run_in_pytest_gate() -> None:
-    _ovstorage_native._verify_q7_snapshot_riders()
+    calls = 0
+
+    async def narrow_stat(address: str, fields: int = 0) -> str:
+        nonlocal calls
+        calls += 1
+        assert type(fields) is int and fields == 0
+        return address
+
+    result = await _ovstorage_native._verify_q7_snapshot_riders(narrow_stat)
+    assert result == "memory://gate/object"
+    assert calls == 1
     _ovstorage_native._verify_reserved_python_kinds()
 
 
@@ -547,11 +559,9 @@ class _RecordingOperations(ovstorage.LayerBase):
     def _record(self, slot: str, *args: object, **kwargs: object) -> None:
         self.calls.setdefault(slot, []).append((args, kwargs))
 
-    async def stat(
-        self, address: str, full_metadata: bool = False, **kwargs: object
-    ) -> object:
-        self._record("stat", address, full_metadata, **kwargs)
-        return await self._next("stat", address, full_metadata, **kwargs)
+    async def stat(self, address: str, **kwargs: object) -> object:
+        self._record("stat", address, **kwargs)
+        return await self._next("stat", address, **kwargs)
 
     async def read(self, address: str, **kwargs: object) -> object:
         self._record("read", address, **kwargs)
@@ -664,10 +674,7 @@ class _SuccessfulDecodeLeaf(ovstorage.LayerBase):
     async def list_versions(
         self, _address: str, **_kwargs: object
     ) -> object:
-        return SimpleNamespace(
-            items=[self.info],
-            next_page_token="next-version-page",
-        )
+        return SimpleNamespace(items=[self.info])
 
     async def probe(self, _target: str, _request: object) -> object:
         return self.connection
@@ -694,7 +701,7 @@ async def test_successful_version_page_and_connection_results_decode(
     stack = await ovstorage.Stack(root="successful-decode").backend(leaf).build()
 
     versions = await stack.list_versions(address)
-    assert versions.next_page_token == "next-version-page"
+    assert versions.truncated is False
     assert len(versions.items) == 1
     assert versions.items[0].address == expected_info.address
     assert versions.items[0].etag == expected_info.etag
@@ -818,8 +825,8 @@ async def test_python_info_versioned_address_is_optional_and_validated(
 class _ShortSignatureStatLeaf(ovstorage.LayerBase):
     """Declared without `versioned_address` and without `**kwargs`."""
 
-    async def stat(self, address: str, full_metadata: bool = False) -> object:
-        del full_metadata
+    async def stat(self, address: str, fields: int = 0) -> object:
+        del fields
         return await self.delegate.stat(address)
 
 
@@ -834,9 +841,9 @@ async def test_versioned_address_keyword_is_supplied_only_when_requested(
     stack, layer = await _recording_stack(tmp_path, position)
 
     await stack.stat(address)
-    assert layer.calls["stat"][-1] == ((address, False), {})
+    assert layer.calls["stat"][-1] == ((address,), {"fields": 0})
     await stack.stat(address, versioned_address=True)
-    assert layer.calls["stat"][-1] == ((address, False), {"versioned_address": True})
+    assert layer.calls["stat"][-1] == ((address,), {"fields": 0, "versioned_address": True})
 
     await stack.list(prefix)
     assert "versioned_address" not in layer.calls["list"][-1][1]
@@ -851,6 +858,30 @@ async def test_versioned_address_keyword_is_supplied_only_when_requested(
     leaf.delegate = await _native_file_stack(tmp_path)
     short = await ovstorage.Stack(root="short-stat").backend(leaf).build()
     assert (await short.stat(address)).address == address
+
+
+async def test_bridge_forwards_field_masks_and_rejects_positional_bools(
+    tmp_path: pathlib.Path,
+) -> None:
+    path = tmp_path / "fields.bin"
+    path.write_bytes(b"fields")
+    address = path.as_uri()
+    prefix = tmp_path.as_uri() + "/"
+    stack, layer = await _recording_stack(tmp_path, "leaf")
+    mask = ovstorage.INFO_FIELD_VERSION | ovstorage.INFO_FIELD_ETAG
+
+    for options in ({}, {"fields": mask}):
+        await stack.stat(address, **options)
+        await stack.list(prefix, **options)
+        for slot in ("stat", "list"):
+            received = layer.calls[slot][-1][1]["fields"]
+            assert type(received) is int
+            assert received == options.get("fields", 0)
+
+    with pytest.raises(TypeError, match="fields"):
+        await stack.stat(address, True)
+    with pytest.raises(TypeError, match="fields"):
+        await stack.list(prefix, False, True)
 
 
 async def test_native_file_backend_reports_no_versioned_address(
@@ -1012,7 +1043,7 @@ async def test_python_operation_overrides_round_trip_like_native_file_stack(
         "user_metadata": None,
         "message": None,
     }
-    assert layer.calls["stat"][-1][0] == (renamed, False)
+    assert layer.calls["stat"][-1] == ((renamed,), {"fields": 0})
     assert layer.calls["copy"][0][0][:2] == (source, copied)
     assert layer.calls["rename"][0][0][:2] == (copied, renamed)
     assert layer.calls["read"][0][1] == {
@@ -1040,14 +1071,9 @@ async def test_python_operation_overrides_round_trip_like_native_file_stack(
     }
     assert layer.calls["list"][0][1] == {
         "recursive": True,
-        "max_results": None,
-        "page_token": None,
-        "full_metadata": False,
+        "fields": 0,
     }
-    assert layer.calls["list_versions"][0][1] == {
-        "max_results": None,
-        "page_token": None,
-    }
+    assert layer.calls["list_versions"][0][1] == {}
     assert layer.calls["get_latest_version"][0][1] == {
         "if_match": None,
         "range_start": None,
@@ -1112,19 +1138,30 @@ async def test_forwarding_base_methods_preserve_preconditions_and_ranges(
         )
     assert (await stack.read(address))[0] == b"original"
 
-    delegate = await stack.materialize(
-        address,
-        if_match=created.etag,
-        range_start=1,
-        range_end_inclusive=4,
-        max_bytes=4,
-    )
-    assert pathlib.Path(delegate).read_bytes() == b"original"
-    delegate.close()
+    # The file leaf's delegate is the whole file, so it refuses a range. The
+    # refusal comes from the leaf, which shows the range crossed the wrapper;
+    # the unranged call that follows returns the file.
+    with pytest.raises(ovstorage.InvalidArgumentError, match="byte range"):
+        await stack.materialize(
+            address,
+            if_match=created.etag,
+            range_start=1,
+            range_end_inclusive=4,
+            max_bytes=4,
+        )
     assert layer.calls["materialize"][-1][1] == {
         "if_match": created.etag,
         "range_start": 1,
         "range_end_inclusive": 4,
+        "max_bytes": 4,
+    }
+    delegate = await stack.materialize(address, if_match=created.etag, max_bytes=4)
+    assert pathlib.Path(delegate).read_bytes() == b"original"
+    delegate.close()
+    assert layer.calls["materialize"][-1][1] == {
+        "if_match": created.etag,
+        "range_start": None,
+        "range_end_inclusive": None,
         "max_bytes": 4,
     }
 
@@ -1168,11 +1205,31 @@ async def test_materialize_rejects_delegate_for_a_different_address(
 class _OutOfScopePageLeaf(ovstorage.LayerBase):
     async def list(self, _prefix: str, **_kwargs: object) -> object:
         info = await self.delegate.stat(self.outside_address)
-        return SimpleNamespace(items=[info], next_page_token=None)
+        return SimpleNamespace(items=[info])
 
     async def list_versions(self, _address: str, **_kwargs: object) -> object:
         info = await self.delegate.stat(self.outside_address)
-        return SimpleNamespace(items=[info], next_page_token=None)
+        return SimpleNamespace(items=[info])
+
+
+class _TruncatedListingLeaf(ovstorage.LayerBase):
+    async def list(self, _prefix: str, **_kwargs: object) -> object:
+        return SimpleNamespace(items=[], truncated=True)
+
+
+async def test_list_rejects_truncated_python_layer_result(
+    tmp_path: pathlib.Path,
+) -> None:
+    root = tmp_path.as_uri() + "/"
+    layer = _TruncatedListingLeaf(
+        name="truncated-listing",
+        layer_type="backend",
+        roots=[root],
+    )
+    stack = await ovstorage.Stack(root="truncated-listing").backend(layer).build()
+
+    with pytest.raises(ovstorage.IncompatibleTypeError, match="truncated=True"):
+        await stack.list(root)
 
 
 async def test_list_results_reject_items_outside_the_request_scope(
@@ -1219,7 +1276,6 @@ class _RewrittenAddressPageLeaf(ovstorage.LayerBase):
                     user_metadata=info.user_metadata or {},
                 )
             ],
-            next_page_token=None,
         )
 
 
@@ -2361,6 +2417,10 @@ async def _typed_watch_events(root: pathlib.Path) -> list[ovstorage.ChangeEvent]
         "opening the typed-event seed watch",
     )
     try:
+        opened = await _watchdog(anext(stream), "pulling typed seed readiness")
+        assert opened.event_type == "opened"
+        assert opened.address is None
+        assert opened.kind is None
         events = []
         for index in range(2):
             pending = asyncio.ensure_future(anext(stream))
@@ -2371,6 +2431,31 @@ async def _typed_watch_events(root: pathlib.Path) -> list[ovstorage.ChangeEvent]
         return events
     finally:
         await _watchdog(stream.aclose(), "closing the typed-event seed watch")
+
+
+async def test_native_watch_exposes_opened_before_changes(
+    tmp_path: pathlib.Path,
+) -> None:
+    request = ovstorage.ConnectionRequest("file")
+    request.add_config("root", ovstorage.ConfigValue.string(str(tmp_path)))
+    stack = await _watchdog(
+        ovstorage.Stack(root="opened-watch")
+        .backend(FileBackend("opened-watch"))
+        .connection("opened-watch", request)
+        .build(),
+        "building opened-watch stack",
+    )
+    stream = await _watchdog(
+        stack.watch_directory(tmp_path.as_uri() + "/", poll_interval_seconds=0.0),
+        "opening native watch",
+    )
+    try:
+        opened = await _watchdog(anext(stream), "pulling watch readiness")
+        assert opened.event_type == "opened"
+        assert opened.address is None
+        assert opened.kind is None
+    finally:
+        await _watchdog(stream.aclose(), "closing native watch")
 
 
 class _ScopedWatchLeaf(ovstorage.LayerBase):
@@ -2599,6 +2684,10 @@ async def test_native_stream_objects_forward_unchanged_off_loop(
         stack.watch_directory(tmp_path.as_uri(), poll_interval_seconds=0.0),
         "forwarding a native watch stream through Python",
     )
+    opened = await _watchdog(
+        anext(watch), "pulling the forwarded native watch readiness"
+    )
+    assert opened.event_type == "opened"
     pending = asyncio.ensure_future(anext(watch))
     (tmp_path / "watch-event.bin").write_bytes(b"event")
     event = await _watchdog(pending, "pulling the forwarded native watch event")
@@ -4134,6 +4223,211 @@ atexit.register(_before_fence)
     assert result.returncode == 0, result.stderr
     assert "BEFORE-FENCE-OK" in result.stdout, result.stderr
     assert "AFTER-FENCE-REFUSED" in result.stdout, result.stderr
+    assert "Exception ignored in atexit callback" not in result.stderr, result.stderr
+
+
+async def test_foreign_call_admission_gate_is_not_dynamically_exported() -> None:
+    """The binding resolves its shutdown gate at link time, not by plugin lookup."""
+    extension = ctypes.CDLL(_ovstorage_native.__file__)
+    assert callable(extension.PyInit_ovstorage)
+    with pytest.raises(AttributeError, match="__ovstorage_python_close_foreign_call_admission"):
+        getattr(extension, "__ovstorage_python_close_foreign_call_admission")
+
+
+async def test_fence_closes_foreign_calls_independently_of_python_dispatch() -> None:
+    """A native caller cannot reopen the settled account after the fence.
+
+    The probe bypasses Python dispatch admission and reaches the foreign Layer
+    adapter directly. Its positive control counts a real producer slot call,
+    so refusing Python awaitable publication alone cannot satisfy this test.
+    """
+    _require_probe("_probe_foreign_call_admission")
+    script = r"""
+import ovstorage
+import ovstorage.ovstorage as native
+
+assert native._probe_foreign_call_admission() == 1
+assert native._quiesce_foreign_teardown(1.0)
+assert native._fence_bridge_gil() is True
+assert native._foreign_teardown_pending() == (0, 0)
+for _ in range(2):
+    try:
+        native._probe_foreign_call_admission()
+    except ovstorage.InternalError as error:
+        assert 'foreign Layer call refused: host is finalizing' in str(error), error
+    else:
+        raise AssertionError('foreign call admitted after the fence')
+    assert native._foreign_teardown_pending() == (0, 0)
+    assert native._live_export_count() == 0
+    assert native._export_drop_count() == 0
+print('FOREIGN-CALLS-CLOSED', flush=True)
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=_WATCHDOG_SECONDS * 2,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "FOREIGN-CALLS-CLOSED" in result.stdout, result.stdout
+    assert "RuntimeWarning" not in result.stderr, result.stderr
+    assert "Exception ignored in atexit callback" not in result.stderr, result.stderr
+
+
+async def test_fence_waits_for_late_foreign_calls_and_reports_final_account() -> None:
+    """A call admitted after the initial settle is waited on and reported.
+
+    The probe injects a blocked foreign slot call between the initial settle
+    and admission closing. This deterministically exercises the final wait and
+    diagnostic without depending on a scheduler race. The bridge itself drains;
+    the foreign call remains live until the probe releases it after the fence.
+    """
+    _require_probe("_probe_fence_with_late_foreign_call")
+    script = r"""
+import warnings
+
+import ovstorage.ovstorage as native
+
+with warnings.catch_warnings(record=True) as reports:
+    warnings.simplefilter('always', RuntimeWarning)
+    drained, elapsed, pending = native._probe_fence_with_late_foreign_call()
+
+assert drained is True
+assert elapsed >= 2.0, elapsed
+assert pending == (1, 0), pending
+assert len(reports) == 1, reports
+assert reports[0].category is RuntimeWarning, reports[0]
+assert '1 in-flight calls, 0 pending retirements' in str(reports[0].message), reports[0]
+assert native._foreign_teardown_pending() == (0, 0)
+assert native._live_export_count() == 0
+assert native._export_drop_count() == 0
+print('LATE-FOREIGN-CALL-REPORTED', flush=True)
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=_WATCHDOG_SECONDS * 2,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LATE-FOREIGN-CALL-REPORTED" in result.stdout, result.stdout
+    assert not result.stderr, result.stderr
+
+
+async def test_fence_waits_for_active_export_drop_without_host_calls() -> None:
+    """An active exported drop slot is waited on without a host CallPin.
+
+    The probe blocks the producer destructor on a separate thread at the
+    settle/close boundary. This models another image's retirement thread
+    releasing a host export and keeps teardown active until after the fence.
+    """
+    _require_probe("_probe_fence_with_active_export_drop")
+    script = r"""
+import warnings
+
+import ovstorage.ovstorage as native
+
+assert native._foreign_teardown_pending() == (0, 0)
+with warnings.catch_warnings(record=True) as reports:
+    warnings.simplefilter('always', RuntimeWarning)
+    drained, elapsed, active_drops = native._probe_fence_with_active_export_drop()
+
+assert drained is True
+assert elapsed >= 2.0, elapsed
+assert active_drops == 1, active_drops
+assert len(reports) == 1, reports
+assert reports[0].category is RuntimeWarning, reports[0]
+assert (
+    '0 in-flight calls, 0 pending retirements, and 1 active export drops'
+) in str(reports[0].message), reports[0]
+assert native._foreign_teardown_pending() == (0, 0)
+assert native._pending_export_count() == 0
+assert native._live_export_count() == 0
+assert native._export_drop_count() == 0
+print('ACTIVE-EXPORT-DROP-REPORTED', flush=True)
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=_WATCHDOG_SECONDS * 2,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ACTIVE-EXPORT-DROP-REPORTED" in result.stdout, result.stdout
+    assert not result.stderr, result.stderr
+
+
+async def test_atexit_live_export_report_does_not_panic() -> None:
+    """A retained export reports at exit without running Rust's panic hook.
+
+    Keep an export past the fence deliberately, so the diagnostic path is
+    exercised regardless of whether a cancelled read happens to retire late.
+    Backtraces are enabled because symbolizing a panic can hold shutdown open.
+    """
+    script = r"""
+import asyncio
+import atexit
+import gc
+import warnings
+
+def after_tripwire():
+    global exported
+    del exported
+    gc.collect()
+    assert native._live_export_count() == 0
+    assert native._pending_export_count() == 0
+    assert native._export_drop_count() == 0
+    print('AFTER-TRIPWIRE', flush=True)
+
+# Registered before import, so this runs after both native exit callbacks.
+atexit.register(after_tripwire)
+
+import ovstorage
+import ovstorage.ovstorage as native
+
+warnings.simplefilter('always', RuntimeWarning)
+
+async def make_export():
+    stack = await (ovstorage.Stack(root='files')
+        .backend(ovstorage.file.FileBackend('files'))
+        .build())
+    return stack.export_handle(capsule=True)
+
+exported = asyncio.run(make_export())
+assert native._pending_export_count() == 1
+assert native._export_drop_count() == 0
+print('LIVE-EXPORTS=' + str(native._live_export_count()), flush=True)
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script],
+        env={**os.environ, "RUST_BACKTRACE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=_WATCHDOG_SECONDS * 2,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "AFTER-TRIPWIRE" in result.stdout, result.stderr
+    assert "shutdown fence settle timed out" not in result.stderr, result.stderr
+    if "LIVE-EXPORTS=1" in result.stdout:
+        assert (
+            "RuntimeWarning: ovstorage Python interpreter finalization: "
+            "1 exported LayerHandle(s)"
+        ) in result.stderr, result.stderr
+    else:
+        # A retained handle is not teardown in progress. Release builds do not
+        # report it; the separate debug tripwire owns that diagnostic.
+        assert "LIVE-EXPORTS=0" in result.stdout, result.stdout
+        assert "RuntimeWarning" not in result.stderr, result.stderr
+    assert "panicked at" not in result.stderr, result.stderr
+    assert "stack backtrace:" not in result.stderr, result.stderr
     assert "Exception ignored in atexit callback" not in result.stderr, result.stderr
 
 

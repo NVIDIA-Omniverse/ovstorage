@@ -34,13 +34,12 @@ use axum::{Json, Router};
 use futures_core::Stream;
 use ovstorage::auth::{AuthRefreshLock, SecretStore, SqliteSecretStore};
 use ovstorage::{
-    AccessOps, Body, ChangeStream, CheckAccessRequest, Connection, ConnectionConfig,
-    ContinueWriteRequest, CopyRequest, CreateDirectoryRequest, DeleteDirectoryRequest,
-    DeleteRequest, Error, ErrorCode, Layer, ListRequest, ListVersionsRequest, ObjectInfo,
-    ReadRedirect, ReadRequest, ReadResult, RedirectResultBatch, RenameRequest, Stack, StatOptions,
-    StatRequest, StorageBackendKindDescriptor, UpdateMetadataRequest, Url, WatchDirectoryOptions,
+    AccessOps, Body, CheckAccessRequest, Connection, ConnectionConfig, ContinueWriteRequest,
+    CopyRequest, CreateDirectoryRequest, DeleteDirectoryRequest, DeleteRequest, Error, ErrorCode,
+    Layer, ListRequest, ListVersionsRequest, ObjectInfo, ReadRedirect, ReadRequest, ReadResult,
+    RedirectResultBatch, RenameRequest, Stack, StatOptions, StatRequest,
+    StorageBackendKindDescriptor, UpdateMetadataRequest, Url, WatchDirectoryOptions,
     WatchDirectoryRequest, WriteOptions, WriteRedirectBatch, WriteRequest, WriteResult, address,
-    canonicalize,
 };
 // Names consumed only by the in-crate test modules via `use super::*`
 // (production dispatch does not reference them directly).
@@ -64,9 +63,9 @@ use serde_json::json;
 #[cfg(windows)]
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
+use tokio_stream::wrappers::ReceiverStream;
 #[cfg(unix)]
 use tokio_stream::wrappers::UnixListenerStream;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response as GrpcResponse, Status};
 
 mod broker;
@@ -78,6 +77,8 @@ mod grpc;
 mod lifecycle;
 mod oauth_providers;
 mod observability;
+mod parked_connections;
+mod rpc_metrics;
 mod stack;
 mod trace;
 mod upstream_credential;
@@ -99,6 +100,7 @@ pub use ovstorage::{
     DisabledDispatcher, Invalidation, MetadataCache, MetadataCacheConfig, MetadataCacheKey,
     MetadataCachePayload, MetadataKind, NotificationDispatcher,
 };
+pub use parked_connections::spawn_parked_connection_logger;
 pub(crate) use stack::{BrokerGraphOptions, broker_stack_config, with_alias_rules};
 pub use stack::{BrokerJwtParams, BrokerStack, BrokerStackBuilder};
 pub use trace::RedactedUrl;
@@ -206,6 +208,7 @@ pub fn build_zero_config_struct(bind: String, sandbox: &Path) -> BrokerConfig {
             bind,
             tls: None,
             trusted_proxy: false,
+            allow_plaintext: false,
             trusted_peers: Vec::new(),
             // Zero-config is a local dev sandbox: opt the listener into the
             // explicit unauthenticated allow-all (fail-closed).
@@ -430,7 +433,7 @@ pub(crate) async fn build_broker_with_context(
     // can still fetch the bytes, so the value has to reach it. An operator who
     // also writes the layer key by hand gets a startup error naming the
     // top-level key rather than one of the two silently winning.
-    let stack_config = ovstorage::host::stamp_redirect_disclosure(
+    let stack_config = stamp_broker_host_config(
         stack_config,
         config.redirect_credential_disclosure.discloses(),
     )?;
@@ -463,7 +466,7 @@ pub(crate) async fn build_broker_with_context(
         // `secret_*` callbacks initialises on the per-user default while the
         // broker's own OAuth providers use the configured directory, so the
         // two halves of one broker's credentials land in different databases.
-        .auth_dir(broker_auth_state_root(config.auth.state_root.as_deref()));
+        .auth_dir(broker_auth_state_root(config.auth.state_root.as_deref())?);
     if let Some(watch_budget) = context.watch_budget {
         builder = builder.watch_budget(watch_budget);
     }
@@ -484,6 +487,65 @@ pub(crate) async fn build_broker_with_context(
     )
 }
 
+fn stamp_broker_host_config(
+    stack_config: ovstorage::StackConfig,
+    disclose_redirect_credentials: bool,
+) -> ovstorage::Result<ovstorage::StackConfig> {
+    let stack_config =
+        ovstorage::host::stamp_redirect_disclosure(stack_config, disclose_redirect_credentials)?;
+    ovstorage::host::stamp_content_cache(stack_config)
+}
+
+#[cfg(test)]
+mod content_cache_host_tests {
+    use super::*;
+
+    #[test]
+    fn nested_content_cache_reaches_broker_follower_and_connection_defaults() {
+        let config = parse_broker_config(
+            r#"
+[ovstorage]
+root = "follower"
+
+[ovstorage.content_cache]
+url = "https://cache.example:8443"
+tls_verify = false
+
+[ovstorage.layers.follower]
+kind = "redirect_follower"
+inner = "file"
+
+[ovstorage.layers.file]
+kind = "file"
+"#,
+        )
+        .expect("nested broker config parses");
+
+        let stamped = stamp_broker_host_config(config.ovstorage, false).unwrap();
+        // The defaults `build_stack` derives for the backend connections.
+        let defaults = ovstorage::host::content_cache_connection_defaults(&stamped);
+        let follower = &stamped.layers["follower"].config;
+        assert_eq!(
+            follower.get("content_cache_url"),
+            Some(&toml::Value::String("https://cache.example:8443".into()))
+        );
+        assert_eq!(
+            follower.get("content_cache_tls_verify"),
+            Some(&toml::Value::Boolean(false))
+        );
+        assert_eq!(
+            defaults.get("content_cache_url"),
+            Some(&ovstorage::ConfigValue::String(
+                "https://cache.example:8443".into()
+            ))
+        );
+        assert_eq!(
+            defaults.get("content_cache_tls_verify"),
+            Some(&ovstorage::ConfigValue::Bool(false))
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum BrokerListenerAuthPreflight {
     ResolvedBuiltin(ovstorage::LayerConfig),
@@ -492,23 +554,19 @@ pub(crate) enum BrokerListenerAuthPreflight {
 
 /// Host-owned metadata capture for a trusted-proxy listener.
 ///
-/// Header names are an explicit allowlist and values are copied only when the
-/// transport peer matches `trusted_peers`. Keeping the peer gate beside the
-/// capture prevents a plugin auth wrapper from ever receiving spoofed
-/// forwarded identity metadata from a direct client.
+/// Header names are an explicit allowlist. The gRPC service refuses any peer
+/// outside the listener's `trusted_peers` before it gathers a credential, so
+/// values are copied only when the transport peer matches `trusted_peers`.
+/// Keeping that peer gate ahead of the capture prevents a plugin auth wrapper
+/// from ever receiving spoofed forwarded identity metadata from a direct client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BrokerForwardedHeaderConfig {
     headers: ovstorage_authz_layer::ForwardedHeaderConfig,
-    trusted_peers: Vec<String>,
 }
 
 impl BrokerForwardedHeaderConfig {
     pub(crate) fn headers(&self) -> &ovstorage_authz_layer::ForwardedHeaderConfig {
         &self.headers
-    }
-
-    pub(crate) fn trusts_peer(&self, peer_addr: &str) -> bool {
-        ovstorage_authz_layer::is_trusted_peer(peer_addr, &self.trusted_peers).unwrap_or(false)
     }
 }
 
@@ -542,9 +600,8 @@ pub(crate) fn broker_listener_auth_preflight(
     // listener it is about rather than being unattributable.
     ovstorage_authz_layer::configure_listener_id(resolved.config_mut(), listener_name);
     if let Some(listener) = listener {
-        ovstorage_authz_layer::configure_trusted_proxy(
+        ovstorage_authz_layer::configure_trusted_peers(
             resolved.config_mut(),
-            listener.trusted_proxy,
             &listener.trusted_peers,
         )?;
     }
@@ -566,15 +623,8 @@ pub(crate) fn broker_listener_forwarded_header_config(
 ) -> ovstorage::Result<Option<BrokerForwardedHeaderConfig>> {
     match broker_listener_auth_preflight(listener)? {
         BrokerListenerAuthPreflight::ResolvedBuiltin(config) => {
-            ovstorage_authz_layer::forwarded_header_config(&config)?
-                .map(|headers| {
-                    let listener = listener.expect("resolved listener auth has a listener config");
-                    Ok(BrokerForwardedHeaderConfig {
-                        headers,
-                        trusted_peers: listener.trusted_peers.clone(),
-                    })
-                })
-                .transpose()
+            Ok(ovstorage_authz_layer::forwarded_header_config(&config)?
+                .map(|headers| BrokerForwardedHeaderConfig { headers }))
         }
         BrokerListenerAuthPreflight::NeedsPluginFactories => {
             let listener = listener.expect("plugin listener auth has a listener config");
@@ -604,7 +654,6 @@ pub(crate) fn broker_listener_forwarded_header_config(
             )?;
             Ok(Some(BrokerForwardedHeaderConfig {
                 headers: ovstorage_authz_layer::plugin_forwarded_header_config(&plugin_config)?,
-                trusted_peers: listener.trusted_peers.clone(),
             }))
         }
     }
@@ -645,12 +694,20 @@ pub async fn build_broker_from_config_str(contents: &str) -> ovstorage::Result<B
 pub fn build_oauth_providers_from_config(
     config: &BrokerConfig,
 ) -> ovstorage::Result<(Arc<OAuthProviderRegistry>, BrokerOAuthRouteBindings)> {
-    let (secret_store, refresh_lock) = cached_broker_substrate(config.auth.state_root.as_deref())?;
-    let registry = build_oauth_provider_registry(
-        &config.oauth_providers,
-        secret_store.clone(),
-        refresh_lock.clone(),
-    )?;
+    let registry = if config.oauth_providers.is_empty() {
+        pin_broker_substrate_root(config.auth.state_root.as_deref())?;
+        let registry = OAuthProviderRegistry::new();
+        registry.validate_backend_slots()?;
+        Arc::new(registry)
+    } else {
+        let (secret_store, refresh_lock) =
+            cached_broker_substrate(config.auth.state_root.as_deref())?;
+        build_oauth_provider_registry(
+            &config.oauth_providers,
+            secret_store.clone(),
+            refresh_lock.clone(),
+        )?
+    };
     let mut bindings = BrokerOAuthRouteBindings::new();
     // Two bindings whose prefixes differ only in spelling scope the same
     // addresses, so whichever is applied first silently decides which
@@ -672,36 +729,27 @@ pub fn build_oauth_providers_from_config(
         // in which the fragment still exists — `address::parse` strips one — so
         // a route key carrying a fragment would match a scope the operator did
         // not spell and nothing after the parse could see it.
-        if let Some(component) = ovstorage::address::refused_config_component(prefix) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "broker_oauth_routes: a prefix of {} bytes carries a {}; a route is \
-                     matched on scheme, authority and path alone",
-                    prefix.len(),
-                    component.name()
-                ),
-            ));
-        }
         // The second: the parse itself. Every refusal BELOW this point has a
         // `Url` and renders it through `RedactedUrl`, which is why the parse
         // comes before them. `err.message()` already
         // identifies the rule that refused it and names the scheme where there
         // is one — the same trade `address::parse` itself makes for this class.
-        let url = ovstorage::address::parse(prefix).map_err(|err| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "broker_oauth_routes: an invalid prefix of {} bytes: {}",
-                    prefix.len(),
-                    err.message()
-                ),
-            )
-        })?;
-        // Rendered redacted, like the duplicate-scope refusal below it. This
-        // one is the EASIER of the two to reach — no collision is needed, just
-        // a mistyped provider name — and the route is operator-written, so it
-        // may carry userinfo or a signed query.
+        let url = ovstorage::address::ConfigAddress::scope(prefix)
+            .map(ovstorage::address::ConfigAddress::into_url)
+            .map_err(|err| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "broker_oauth_routes: an invalid prefix of {} bytes: {}",
+                        prefix.len(),
+                        err.message()
+                    ),
+                )
+            })?;
+        // Rendered redacted, like the duplicate-scope refusal below it. The
+        // shared configuration-scope boundary has already refused userinfo,
+        // query, and fragment components, but this stays redacted because the
+        // route is still operator-written input.
         if !config.oauth_providers.contains_key(provider_name) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -783,6 +831,7 @@ pub fn validate_broker_config_for_startup(config: &BrokerConfig) -> ovstorage::R
     // local-trust-scope and a local attacker could route around the
     // network listener's auth.
     validate_oauth_providers_against_listeners(config)?;
+    validate_broker_discovery_for_startup(config)?;
     Ok(())
 }
 
@@ -835,6 +884,7 @@ pub fn apply_listen_override(config: &mut BrokerConfig, bind: String) {
                 bind,
                 tls: None,
                 trusted_proxy: false,
+                allow_plaintext: false,
                 trusted_peers: Vec::new(),
                 // The broker is composed with its resolved `auth` config, so this
                 // spawn-only listener carries no auth of its own.
@@ -873,38 +923,52 @@ pub fn default_context() -> RequestContext {
     RequestContext::default()
 }
 
+static BROKER_SUBSTRATE_CACHE: std::sync::OnceLock<(Arc<dyn SecretStore>, Arc<AuthRefreshLock>)> =
+    std::sync::OnceLock::new();
+static BROKER_CACHED_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static BROKER_SUBSTRATE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pin_broker_substrate_root(configured_root: Option<&Path>) -> ovstorage::Result<PathBuf> {
+    if let Some(root) = BROKER_CACHED_ROOT.get() {
+        check_cached_root(&BROKER_CACHED_ROOT, configured_root)?;
+        return Ok(root.clone());
+    }
+    let _guard = BROKER_SUBSTRATE_INIT_LOCK.lock().unwrap();
+    if let Some(root) = BROKER_CACHED_ROOT.get() {
+        check_cached_root(&BROKER_CACHED_ROOT, configured_root)?;
+        return Ok(root.clone());
+    }
+    let auth_root = broker_auth_state_root(configured_root)?;
+    let _ = BROKER_CACHED_ROOT.set(auth_root.clone());
+    Ok(auth_root)
+}
+
 /// Process-cached `(SecretStore, AuthRefreshLock)` pair. The host
 /// substrate is set-once-per-process at the plugin SPI, so every broker Stack
 /// reuses the same Arcs.
 pub(crate) fn cached_broker_substrate(
     configured_root: Option<&Path>,
 ) -> ovstorage::Result<&'static (Arc<dyn SecretStore>, Arc<AuthRefreshLock>)> {
-    static CACHE: std::sync::OnceLock<(Arc<dyn SecretStore>, Arc<AuthRefreshLock>)> =
-        std::sync::OnceLock::new();
-    static CACHED_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if let Some(s) = CACHE.get() {
+    if let Some(s) = BROKER_SUBSTRATE_CACHE.get() {
         // The substrate is process-global and already open. Handing it back
         // for a *different* configured root would report success while every
         // credential kept going to the first one — which is what a SIGHUP
         // rebuild with a changed `auth.state_root` looks like.
-        check_cached_root(&CACHED_ROOT, configured_root)?;
+        check_cached_root(&BROKER_CACHED_ROOT, configured_root)?;
         return Ok(s);
     }
+    let auth_root = pin_broker_substrate_root(configured_root)?;
     // OnceLock::get_or_init is closure-only; without the mutex two
     // concurrent callers can race two `AuthRefreshLock::open` calls on
     // the same SQLite db ("database is locked"). Serialize the fallible
     // init and double-check inside the lock.
-    let _guard = INIT_LOCK.lock().unwrap();
-    if let Some(s) = CACHE.get() {
-        check_cached_root(&CACHED_ROOT, configured_root)?;
+    let _guard = BROKER_SUBSTRATE_INIT_LOCK.lock().unwrap();
+    if let Some(s) = BROKER_SUBSTRATE_CACHE.get() {
         return Ok(s);
     }
-    let auth_root = broker_auth_state_root(configured_root);
-    let _ = CACHED_ROOT.set(auth_root.clone());
     let secret_store: Arc<dyn SecretStore> = Arc::new(SqliteSecretStore::open(&auth_root)?);
     let refresh_lock = Arc::new(AuthRefreshLock::open(&auth_root)?);
-    Ok(CACHE.get_or_init(|| (secret_store, refresh_lock)))
+    Ok(BROKER_SUBSTRATE_CACHE.get_or_init(|| (secret_store, refresh_lock)))
 }
 
 /// Refuse an auth root that is empty or relative.
@@ -963,9 +1027,10 @@ fn check_cached_root(
 /// running as its own service user is configured by a file an operator owns,
 /// and an inherited environment variable should not silently redirect where
 /// its credentials land.
-fn broker_auth_state_root(configured_root: Option<&Path>) -> PathBuf {
+/// The environment fallback rejects an empty or relative `OVSTORAGE_AUTH_DIR`.
+fn broker_auth_state_root(configured_root: Option<&Path>) -> ovstorage::Result<PathBuf> {
     match configured_root {
-        Some(path) => path.to_path_buf(),
+        Some(path) => Ok(path.to_path_buf()),
         None => ovstorage::auth::default_state_root(),
     }
 }
@@ -989,21 +1054,22 @@ pub(crate) fn byte_cache_is_interned(cache_root: &Path) -> bool {
 
 fn process_byte_cache(
     cache_root: &Path,
-    state_root: &Path,
     max_bytes: Option<u64>,
+    allow_network_filesystem: bool,
 ) -> ovstorage::Result<ByteCacheEntry> {
     let mut caches = byte_cache_intern_map().lock().unwrap();
     if let Some(entry) = caches.get(cache_root) {
         return Ok(entry.clone());
     }
     let cache = Arc::new(ovstorage_cache::Cache::open_with_options(
-        ovstorage_cache::CacheConfig {
-            state_root: state_root.to_path_buf(),
-            cache_root: cache_root.to_path_buf(),
-        },
+        ovstorage_cache::CacheConfig::new(cache_root),
         ovstorage_cache::CacheOptions {
-            max_bytes,
-            ..Default::default()
+            allow_network_filesystem,
+            application: ovstorage_cache::ApplicationIdentity {
+                name: Some("ovstorage-broker".into()),
+                version: Some(env!("CARGO_PKG_VERSION").into()),
+            },
+            ..ovstorage_plugin_cache::byte_cache_size_options(max_bytes)
         },
     )?);
     let entry = (cache, ByteCacheGenerations::new());
@@ -1048,9 +1114,19 @@ fn shared_byte_cache_factory(
     let Some(layer) = byte_cache_layer_config(config)? else {
         return Ok(None);
     };
-    let (Some(toml::Value::String(cache_root)), Some(toml::Value::String(state_root))) =
-        (layer.get("cache_root"), layer.get("state_root"))
-    else {
+    let cache_root = match layer.get("cache_root") {
+        Some(toml::Value::String(cache_root)) => Some(cache_root),
+        _ => None,
+    };
+    // The index lives in `<cache_root>/ovcache-1/state`; a `state_root` names a separate
+    // directory for it, which this cache does not have.
+    if layer.contains_key("state_root") {
+        return Err(ovstorage_cache::state_root_refusal(
+            "`state_root`",
+            cache_root.map(Path::new),
+        ));
+    }
+    let Some(cache_root) = cache_root else {
         return Ok(None);
     };
     let max_bytes = match layer.get("max_bytes") {
@@ -1063,11 +1139,57 @@ fn shared_byte_cache_factory(
             ));
         }
     };
+    let allow_network_filesystem = match layer.get(ovstorage_cache::ALLOW_NETWORK_FILESYSTEM_KEY) {
+        None => false,
+        Some(toml::Value::Boolean(value)) => *value,
+        Some(_) => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "byte_cache layer config `{}` must be a boolean",
+                    ovstorage_cache::ALLOW_NETWORK_FILESYSTEM_KEY
+                ),
+            ));
+        }
+    };
     let (cache, generations) =
-        process_byte_cache(Path::new(cache_root), Path::new(state_root), max_bytes)?;
+        process_byte_cache(Path::new(cache_root), max_bytes, allow_network_filesystem)?;
     Ok(Some(ovstorage::LoadedLayerFactory::Wrapper(Arc::new(
         ByteCacheWrapperFactory::with_cache_and_generations(cache, generations),
     ))))
+}
+
+/// Refuse a trusted authn mode on a listener that makes no proxy claim.
+///
+/// `trusted_unsigned_jwt` and `trusted_forwarded_headers` honour an identity
+/// the caller states about itself, vouched for only by the address it connects
+/// from. They mean something only when the operator says a proxy fronts the
+/// listener (`trusted_proxy = true`) and `trusted_peers` names it. The daemon's
+/// startup validator and [`BrokerStackBuilder::build`] both apply this rule, so
+/// a listener assembled through the builder is refused exactly as the same
+/// listener read from a config file is.
+pub(crate) fn require_trusted_proxy_for_authn_mode(
+    label: &str,
+    authn_mode: Option<ovstorage_authz_layer::AuthnMode>,
+    trusted_proxy: bool,
+) -> ovstorage::Result<()> {
+    let Some(
+        mode @ (ovstorage_authz_layer::AuthnMode::TrustedUnsignedJwt
+        | ovstorage_authz_layer::AuthnMode::TrustedForwardedHeaders),
+    ) = authn_mode
+    else {
+        return Ok(());
+    };
+    if trusted_proxy {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::InvalidArgument,
+        format!(
+            "{label} authn_mode = \"{}\" requires trusted_proxy = true",
+            mode.as_str()
+        ),
+    ))
 }
 
 fn validate_listener_for_startup(listener: &BrokerListenerConfig) -> ovstorage::Result<()> {
@@ -1079,22 +1201,7 @@ fn validate_listener_for_startup(listener: &BrokerListenerConfig) -> ovstorage::
         }
         BrokerListenerAuthPreflight::NeedsPluginFactories => None,
     };
-    let trusted_authn = matches!(
-        authn_mode,
-        Some(
-            ovstorage_authz_layer::AuthnMode::TrustedUnsignedJwt
-                | ovstorage_authz_layer::AuthnMode::TrustedForwardedHeaders
-        )
-    );
-    if trusted_authn && !listener.trusted_proxy {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "{label} authn_mode = \"{}\" requires trusted_proxy = true",
-                authn_mode.map(|mode| mode.as_str()).unwrap_or_default()
-            ),
-        ));
-    }
+    require_trusted_proxy_for_authn_mode(label, authn_mode, listener.trusted_proxy)?;
     // A permissive `trusted_unsigned_jwt` posture (no `jwt_audience`/`jwt_issuer`
     // to compare) is warned about by the auth layer when it builds, naming this
     // listener via the injected identity. This function is a pure predicate and
@@ -1137,20 +1244,58 @@ fn validate_listener_for_startup(listener: &BrokerListenerConfig) -> ovstorage::
             ),
         ));
     }
+    if !listener.trusted_peers.is_empty() && transport.is_local() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{label} sets trusted_peers on a unix-socket / named-pipe listener; those \
+                 transports carry no peer IP, so the list could not restrict anyone. Remove \
+                 trusted_peers, or serve over tcp"
+            ),
+        ));
+    }
     ovstorage_authz_layer::validate_trusted_peers(&listener.trusted_peers)?;
-    if let BrokerTransport::Tcp(addr) = &transport {
-        if listener.tls.is_none() && !addr.ip().is_loopback() {
-            if !listener.trusted_proxy || listener.trusted_peers.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "{label} plaintext TCP on a non-loopback bind requires trusted_proxy = \
-                         true and a non-empty trusted_peers list. trusted_proxy asserts an \
-                         external TLS-terminating proxy fronts the listener; trusted_peers is \
-                         enforced against the connection peer before trusted identity is used"
-                    ),
-                ));
-            }
+    if listener.allow_plaintext && transport.is_local() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{label} allow_plaintext = true is only valid on tcp listeners; unix-socket / \
+                 named-pipe transports never cross a network"
+            ),
+        ));
+    }
+    if listener.allow_plaintext && listener.tls.is_some() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{label} sets allow_plaintext = true and a [listener.tls] block; a listener \
+                 serves TLS or plaintext, not both. Remove allow_plaintext, or remove the TLS \
+                 block"
+            ),
+        ));
+    }
+    if let BrokerTransport::Tcp(addr) = &transport
+        && listener.tls.is_none()
+        && !addr.ip().is_loopback()
+    {
+        // Two ways to serve plaintext beyond loopback. `allow_plaintext` states
+        // the risk and is the listener's own responsibility. The proxy shape
+        // (`trusted_proxy` with a non-empty `trusted_peers`) asserts that a
+        // TLS-terminating proxy carries the network leg.
+        let behind_trusted_proxy = listener.trusted_proxy && !listener.trusted_peers.is_empty();
+        if !listener.allow_plaintext && !behind_trusted_proxy {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{label} plaintext TCP on the non-loopback bind {} has no transport \
+                     security: credentials and data would cross the network in clear. Add a \
+                     [listener.tls] block; or set allow_plaintext = true to accept plaintext \
+                     and rely on network policy and trusted_peers to protect the listener; or \
+                     front it with a TLS-terminating proxy and set trusted_proxy = true with a \
+                     non-empty trusted_peers list",
+                    listener.bind
+                ),
+            ));
         }
     }
 
@@ -1206,7 +1351,9 @@ fn status_for_error(code: ErrorCode) -> StatusCode {
         | ErrorCode::CredentialExpired
         | ErrorCode::CredentialUnavailable
         | ErrorCode::AuthorizationLeaseExpired => StatusCode::UNAUTHORIZED,
-        ErrorCode::InvalidArgument | ErrorCode::AliasChainTooLong => StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidArgument | ErrorCode::AliasChainTooLong | ErrorCode::ReadCapExceeded => {
+            StatusCode::BAD_REQUEST
+        }
         ErrorCode::AlreadyExists
         | ErrorCode::Conflict
         | ErrorCode::DirectoryNotEmpty

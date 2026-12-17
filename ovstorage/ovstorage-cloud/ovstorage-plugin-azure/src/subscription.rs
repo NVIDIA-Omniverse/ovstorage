@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
+use ovstorage_plugin::content_cache::RequestClass;
 use ovstorage_plugin::{
     BackendChangeEvent, BackendChangeStream, CancellationToken, ChangeKind, Error, ErrorCode,
-    ResolvedTarget, Result, WatchDirectoryCursor, WatchDirectoryOptions, address, cancel_on_drop,
-    race_cancel,
+    ResolvedTarget, Result, WatchDirectoryOptions, address, cancel_on_drop, race_cancel,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -22,7 +22,7 @@ use crate::client::{AzureClient, AzureRequest, map_status_to_error};
 use crate::config::{AzureAddress, AzureConnectionConfig};
 use crate::parse::parse_blob_list_xml;
 
-const CHANGE_FEED_CONTAINER: &str = "$blobchangefeed";
+pub(crate) const CHANGE_FEED_CONTAINER: &str = "$blobchangefeed";
 const CHANNEL_CAPACITY: usize = 256;
 const MIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CHANGE_FEED_SEGMENT_DURATION: Duration = Duration::from_secs(60 * 60);
@@ -55,8 +55,6 @@ pub async fn watch_directory(
             "azure watch prefix is outside the configured account/container",
         ));
     }
-    let emit_initial_lapsed = opts.since.is_some();
-
     let prefix_key = address::directory_key(&parsed.key);
     let filter = WatchFilter {
         container: backend.config.container.clone(),
@@ -85,7 +83,6 @@ pub async fn watch_directory(
         filter,
         poll_interval,
         segment_lag: Duration::from_secs(backend.config.change_feed_segment_lag_seconds),
-        emit_initial_lapsed,
     }));
 
     let iter = SubscriptionIter {
@@ -104,7 +101,6 @@ struct ProducerContext {
     filter: WatchFilter,
     poll_interval: Duration,
     segment_lag: Duration,
-    emit_initial_lapsed: bool,
 }
 
 async fn producer_loop(ctx: ProducerContext) {
@@ -116,21 +112,7 @@ async fn producer_loop(ctx: ProducerContext) {
         filter,
         poll_interval,
         segment_lag,
-        emit_initial_lapsed,
     } = ctx;
-    if emit_initial_lapsed
-        && !send_event(
-            &tx,
-            Ok(BackendChangeEvent::Lapsed {
-                since: None,
-                cursor: WatchDirectoryCursor::default(),
-            }),
-        )
-        .await
-    {
-        cancel.cancel();
-        return;
-    }
 
     let mut poll_state = PollState::default();
     let mut backoff = Duration::from_millis(250);
@@ -163,14 +145,7 @@ async fn producer_loop(ctx: ProducerContext) {
             }
             Err(err) if is_retryable(err.code()) => {
                 warn!(plugin = "azure", error = %err.message(), "Azure change-feed poll failed transiently");
-                let _ = send_event(
-                    &tx,
-                    Ok(BackendChangeEvent::Lapsed {
-                        since: None,
-                        cursor: WatchDirectoryCursor::default(),
-                    }),
-                )
-                .await;
+                let _ = send_event(&tx, Ok(BackendChangeEvent::Lapsed { since: None })).await;
                 tokio::select! {
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(backoff) => {}
@@ -205,10 +180,7 @@ async fn poll_once(
         let manifest = match client.segment_manifest(&segment, cancel).await {
             Ok(manifest) => manifest,
             Err(err) if err.code() == ErrorCode::NotFound => {
-                out.push(BackendChangeEvent::Lapsed {
-                    since: None,
-                    cursor: WatchDirectoryCursor::default(),
-                });
+                out.push(BackendChangeEvent::Lapsed { since: None });
                 continue;
             }
             Err(err) => return Err(err),
@@ -224,17 +196,8 @@ async fn poll_once(
                     Ok(bytes) => match decode_change_feed_records(&bytes) {
                         Ok(records) => {
                             let record_count = records.len();
-                            let chunk_events = map_decoded_chunk_records(
-                                records,
-                                filter,
-                                CursorParts {
-                                    segment: segment.clone(),
-                                    chunk_dir: chunk_dir.clone(),
-                                    chunk_file: chunk_file.clone(),
-                                    offset: 0,
-                                },
-                                previous_offset,
-                            )?;
+                            let chunk_events =
+                                map_decoded_chunk_records(records, filter, previous_offset)?;
                             progress.mark_decoded(chunk_file, record_count);
                             out.extend(chunk_events);
                         }
@@ -243,29 +206,13 @@ async fn poll_once(
                                 return Err(err);
                             }
                             warn!(plugin = "azure", error = %err.message(), "Azure change-feed Avro decode failed");
-                            out.push(BackendChangeEvent::Lapsed {
-                                since: None,
-                                cursor: cursor(CursorParts {
-                                    segment: segment.clone(),
-                                    chunk_dir: chunk_dir.clone(),
-                                    chunk_file: chunk_file.clone(),
-                                    offset: 0,
-                                }),
-                            });
+                            out.push(BackendChangeEvent::Lapsed { since: None });
                             progress.mark_terminal(chunk_file);
                         }
                     },
                     Err(err) => match chunk_get_error_disposition(&err)? {
                         ChunkDisposition::Complete => {
-                            out.push(BackendChangeEvent::Lapsed {
-                                since: None,
-                                cursor: cursor(CursorParts {
-                                    segment: segment.clone(),
-                                    chunk_dir: chunk_dir.clone(),
-                                    chunk_file: chunk_file.clone(),
-                                    offset: 0,
-                                }),
-                            });
+                            out.push(BackendChangeEvent::Lapsed { since: None });
                             progress.mark_terminal(chunk_file);
                         }
                         ChunkDisposition::Retry => return Err(err),
@@ -279,13 +226,7 @@ async fn poll_once(
     if should_emit_wall_clock_lapsed(state.last_poll_at, poll_finished_at, poll_interval)
         || should_emit_behind_lapsed(state.last_window_end, window)
     {
-        out.insert(
-            0,
-            BackendChangeEvent::Lapsed {
-                since: None,
-                cursor: WatchDirectoryCursor::default(),
-            },
-        );
+        out.insert(0, BackendChangeEvent::Lapsed { since: None });
     }
     progress.commit(&mut state.chunk_offsets, &mut state.last_window_end);
     state.last_poll_at = Some(poll_finished_at);
@@ -444,8 +385,17 @@ impl ChangeFeedClient {
             self.config.change_feed_canonical_prefix(),
             url_encode_path(path)
         );
+        // Metadata, not data, although these are blob bodies. The change feed
+        // is an append-only log whose current chunk grows while it is being
+        // read, and `Segments.json` moves every time a segment is finalised;
+        // a body the cache stored for its data TTL is a window of events
+        // nobody is told about. So every feed read says `no-cache, no-store`.
+        // It still goes through the cache rather than direct: the feed is a
+        // signed storage read like any other, with no token or control
+        // endpoint involved, and one egress path is the point of the cache.
         let req = AzureRequest {
             method: Method::GET,
+            class: RequestClass::Metadata,
             url,
             canonical_path: &canonical_path,
             canonical_query: Vec::new(),
@@ -488,6 +438,7 @@ impl ChangeFeedClient {
             );
             let req = AzureRequest {
                 method: Method::GET,
+                class: RequestClass::Metadata,
                 url,
                 canonical_path: &canonical_path,
                 canonical_query: query,
@@ -533,14 +484,6 @@ struct WatchFilter {
     prefix_key: String,
     recursive: bool,
     include_metadata_changes: bool,
-}
-
-#[derive(Clone)]
-struct CursorParts {
-    segment: String,
-    chunk_dir: String,
-    chunk_file: String,
-    offset: u64,
 }
 
 #[derive(Default)]
@@ -666,7 +609,6 @@ fn chunk_get_error_disposition(err: &Error) -> Result<ChunkDisposition> {
 fn map_record(
     record: ChangeFeedRecord,
     filter: &WatchFilter,
-    cursor_parts: CursorParts,
 ) -> Result<Option<BackendChangeEvent>> {
     let Some(kind) = map_event_kind(&record.event_type, filter.include_metadata_changes) else {
         return Ok(None);
@@ -727,14 +669,12 @@ fn map_record(
         size,
         mtime,
         at,
-        cursor: cursor(cursor_parts),
     }))
 }
 
 fn map_decoded_chunk_records(
     records: Vec<ChangeFeedRecord>,
     filter: &WatchFilter,
-    mut cursor_parts: CursorParts,
     previous_offset: u64,
 ) -> Result<Vec<BackendChangeEvent>> {
     let mut chunk_events = Vec::new();
@@ -743,8 +683,7 @@ fn map_decoded_chunk_records(
         if offset < previous_offset {
             continue;
         }
-        cursor_parts.offset = offset;
-        if let Some(event) = map_record(record, filter, cursor_parts.clone())? {
+        if let Some(event) = map_record(record, filter)? {
             chunk_events.push(event);
         }
     }
@@ -784,16 +723,6 @@ fn relative_key(key: &str, filter: &WatchFilter) -> Option<String> {
         return None;
     }
     Some(relative.to_string())
-}
-
-fn cursor(parts: CursorParts) -> WatchDirectoryCursor {
-    let mut body = HashMap::new();
-    body.insert("v", serde_json::json!(1));
-    body.insert("segment", serde_json::json!(parts.segment));
-    body.insert("chunk_dir", serde_json::json!(parts.chunk_dir));
-    body.insert("chunk_file", serde_json::json!(parts.chunk_file));
-    body.insert("offset", serde_json::json!(parts.offset));
-    WatchDirectoryCursor(serde_json::to_vec(&body).unwrap_or_default())
 }
 
 fn parse_rfc3339(value: &str) -> Option<SystemTime> {
@@ -950,15 +879,6 @@ mod tests {
         }
     }
 
-    fn parts() -> CursorParts {
-        CursorParts {
-            segment: "idx/segments/2026/05/12/1000/meta.json".into(),
-            chunk_dir: "$blobchangefeed/log/00/2026/05/12/1000/".into(),
-            chunk_file: "log/00/2026/05/12/1000/00000.avro".into(),
-            offset: 7,
-        }
-    }
-
     fn ts(value: &str) -> SystemTime {
         parse_rfc3339(value).unwrap()
     }
@@ -966,7 +886,7 @@ mod tests {
     #[test]
     fn maps_created_deleted_and_metadata_events() {
         let filter = filter("dir/", true, true);
-        let created = map_record(record("BlobCreated", "dir/a.txt"), &filter, parts())
+        let created = map_record(record("BlobCreated", "dir/a.txt"), &filter)
             .unwrap()
             .unwrap();
         let BackendChangeEvent::Object {
@@ -976,7 +896,6 @@ mod tests {
             version,
             size,
             mtime,
-            cursor,
             ..
         } = created
         else {
@@ -992,13 +911,8 @@ mod tests {
         // `mtime` is sourced from `eventTime` since Azure change feed
         // records do not carry a separate lastModified.
         assert_eq!(mtime, Some(ts("2026-05-12T10:00:00Z")));
-        assert!(
-            String::from_utf8(cursor.0)
-                .unwrap()
-                .contains("\"offset\":7")
-        );
 
-        let deleted = map_record(record("BlobDeleted", "dir/a.txt"), &filter, parts())
+        let deleted = map_record(record("BlobDeleted", "dir/a.txt"), &filter)
             .unwrap()
             .unwrap();
         let BackendChangeEvent::Object {
@@ -1012,19 +926,15 @@ mod tests {
         assert!(size.is_none());
         assert!(mtime.is_none());
 
-        let metadata = map_record(
-            record("BlobPropertiesUpdated", "dir/a.txt"),
-            &filter,
-            parts(),
-        )
-        .unwrap()
-        .unwrap();
+        let metadata = map_record(record("BlobPropertiesUpdated", "dir/a.txt"), &filter)
+            .unwrap()
+            .unwrap();
         let BackendChangeEvent::Object { kind, .. } = metadata else {
             panic!("expected object event");
         };
         assert_eq!(kind, ChangeKind::MetadataChanged);
 
-        let metadata = map_record(record("BlobTierChanged", "dir/a.txt"), &filter, parts())
+        let metadata = map_record(record("BlobTierChanged", "dir/a.txt"), &filter)
             .unwrap()
             .unwrap();
         let BackendChangeEvent::Object { kind, .. } = metadata else {
@@ -1033,7 +943,7 @@ mod tests {
         assert_eq!(kind, ChangeKind::MetadataChanged);
 
         assert!(
-            map_record(record("BlobMetadataUpdated", "dir/a.txt"), &filter, parts())
+            map_record(record("BlobMetadataUpdated", "dir/a.txt"), &filter)
                 .unwrap()
                 .is_none()
         );
@@ -1044,8 +954,7 @@ mod tests {
         assert!(
             map_record(
                 record("BlobCreated", "other/a.txt"),
-                &filter("dir/", true, true),
-                parts()
+                &filter("dir/", true, true)
             )
             .unwrap()
             .is_none()
@@ -1053,8 +962,7 @@ mod tests {
         assert!(
             map_record(
                 record("BlobCreated", "dir/sub/a.txt"),
-                &filter("dir/", false, true),
-                parts()
+                &filter("dir/", false, true)
             )
             .unwrap()
             .is_none()
@@ -1063,7 +971,6 @@ mod tests {
             map_record(
                 record("BlobTierChanged", "dir/a.txt"),
                 &filter("dir/", true, false),
-                parts(),
             )
             .unwrap()
             .is_none()
@@ -1072,7 +979,6 @@ mod tests {
             map_record(
                 record("BlobPropertiesUpdated", "dir/a.txt"),
                 &filter("dir/", true, false),
-                parts(),
             )
             .unwrap()
             .is_none()
@@ -1080,8 +986,7 @@ mod tests {
         assert!(
             map_record(
                 record("BlobRenamed", "dir/a.txt"),
-                &filter("dir/", true, true),
-                parts()
+                &filter("dir/", true, true)
             )
             .unwrap()
             .is_none()
@@ -1093,7 +998,6 @@ mod tests {
         let event = map_record(
             record("BlobCreated", "dir/a%20b%25%E2%98%83.txt"),
             &filter("dir/", true, true),
-            parts(),
         )
         .unwrap()
         .unwrap();
@@ -1112,7 +1016,7 @@ mod tests {
         record.subject = "/blobServices/default/containers/other/blobs/dir/a.txt".into();
         record.url =
             Some("https://acct.blob.core.windows.net/container/dir/a%20b%25%E2%98%83.txt".into());
-        let event = map_record(record, &filter("dir/", true, true), parts())
+        let event = map_record(record, &filter("dir/", true, true))
             .unwrap()
             .unwrap();
         let BackendChangeEvent::Object { address, .. } = event else {
@@ -1129,7 +1033,6 @@ mod tests {
         let event = map_record(
             record("BlobCreated", "dir%2Ffile.txt"),
             &filter("dir/", true, true),
-            parts(),
         )
         .unwrap()
         .unwrap();
@@ -1144,7 +1047,6 @@ mod tests {
         let event = map_record(
             record("BlobCreated", "dir%2Ffile.txt"),
             &filter("", true, true),
-            parts(),
         )
         .unwrap()
         .unwrap();
@@ -1159,7 +1061,7 @@ mod tests {
         let mut record = record("BlobCreated", "unmatched");
         record.subject = "/blobServices/default/containers/other/blobs/dir/file.txt".into();
         record.url = Some("https://acct.blob.core.windows.net/container/dir%2Ffile.txt".into());
-        let event = map_record(record, &filter("dir/", true, true), parts())
+        let event = map_record(record, &filter("dir/", true, true))
             .unwrap()
             .unwrap();
         let BackendChangeEvent::Object { address, .. } = event else {
@@ -1177,7 +1079,7 @@ mod tests {
             record("BlobCreated", "dir/b.txt"),
         ];
         let first_events =
-            map_decoded_chunk_records(first, &filter("dir/", true, true), parts(), 0).unwrap();
+            map_decoded_chunk_records(first, &filter("dir/", true, true), 0).unwrap();
         progress.mark_decoded(chunk_file.clone(), 2);
         assert_eq!(first_events.len(), 2);
         assert_eq!(progress.next_offset(&chunk_file), Some(2));
@@ -1190,7 +1092,6 @@ mod tests {
         let appended_events = map_decoded_chunk_records(
             appended,
             &filter("dir/", true, true),
-            parts(),
             progress.next_offset(&chunk_file).unwrap(),
         )
         .unwrap();
@@ -1328,11 +1229,8 @@ mod tests {
     fn subscription_iter_drains_queued_events_before_fatal() {
         let (tx, rx) = mpsc::sync_channel(2);
         let (fatal_tx, fatal_rx) = watch::channel(None);
-        tx.send(Ok(BackendChangeEvent::Lapsed {
-            since: None,
-            cursor: WatchDirectoryCursor::default(),
-        }))
-        .unwrap();
+        tx.send(Ok(BackendChangeEvent::Lapsed { since: None }))
+            .unwrap();
         tx.send(Ok(BackendChangeEvent::Object {
             address: address::parse("azure://acct/container/queued.txt").unwrap(),
             kind: ChangeKind::Created,
@@ -1341,7 +1239,6 @@ mod tests {
             size: None,
             mtime: None,
             at: SystemTime::UNIX_EPOCH,
-            cursor: WatchDirectoryCursor::default(),
         }))
         .unwrap();
         publish_fatal(&fatal_tx, Error::new(ErrorCode::Internal, "fatal"));

@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ovstorage_usd_resolver/host.hpp"
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/openusd_host.hpp"
 
-#include "ovstorage.hpp"
+#include "ovstorage_cxx17.hpp"
 
 #include <pxr/pxr.h>
-#include <pxr/base/plug/registry.h>
+#include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 
@@ -47,8 +47,7 @@ bool isProviderPlugin(const std::filesystem::path& path)
 
 bool loadProviderPlugins(
     const std::filesystem::path& directory,
-    ::ovstorage::Registry& registry,
-    std::vector<::ovstorage::Plugin>& pinnedPlugins,
+    ovstorage_cxx17::Registry& registry,
     std::string& message)
 {
     std::error_code error;
@@ -98,25 +97,15 @@ bool loadProviderPlugins(
         return false;
     }
 
-    pinnedPlugins.reserve(paths.size());
     for (const auto& path : paths)
     {
-        auto loaded = ::ovstorage::Plugin::load(path.string());
-        if (!loaded)
+        auto loaded = registry.load_plugin(path.string());
+        if (!loaded.ok())
         {
-            message = "Plugin::load failed for " + path.string() + ": "
-                + loaded.error().message();
+            message = "Registry::load_plugin failed for " + path.string() + ": "
+                + loaded.message;
             return false;
         }
-        auto plugin = std::move(loaded).value();
-        auto registered = registry.add_plugin(plugin);
-        if (!registered)
-        {
-            message = "Registry::add_plugin failed for " + path.string() + ": "
-                + registered.error().message();
-            return false;
-        }
-        pinnedPlugins.push_back(std::move(plugin));
     }
     return true;
 }
@@ -145,43 +134,48 @@ int main(int argc, char** argv)
     const std::filesystem::path providerPluginDirectory = argv[3];
     const std::filesystem::path resolverPluginResourceDirectory = argv[4];
 
-    ::ovstorage::Registry registry;
-    std::vector<::ovstorage::Plugin> pinnedPlugins;
+    auto createdRegistry = ovstorage_cxx17::Registry::create();
+    if (!createdRegistry.ok())
+    {
+        return fail("Registry::create failed: " + createdRegistry.status().message);
+    }
+    // The registry owns provider plugins and outlives the stack and storage.
+    auto registry = std::move(createdRegistry).value();
     std::string message;
     if (!loadProviderPlugins(
-            providerPluginDirectory, registry, pinnedPlugins, message))
+            providerPluginDirectory, registry, message))
     {
         return fail(message);
     }
 
     // StackConfig is ovstorage's declarative Stack builder. It keeps provider
     // topology and credentials outside the resolver integration code.
-    auto loadedConfig = ::ovstorage::StackConfig::from_toml_path(
+    auto loadedConfig = ovstorage_cxx17::StackConfig::from_toml_path(
         configPath.string());
-    if (!loadedConfig)
+    if (!loadedConfig.ok())
     {
         return fail("StackConfig::from_toml_path failed: "
-            + loadedConfig.error().message());
+            + loadedConfig.status().message);
     }
     auto stackConfig = std::move(loadedConfig).value();
-    auto builtLayer = ::ovstorage::sync_wait(stackConfig.build(registry));
-    if (!builtLayer)
+    auto built = ovstorage_cxx17::Stack::build(stackConfig, registry);
+    if (!built.ok())
     {
-        return fail("StackConfig::build failed: " + builtLayer.error().message());
+        return fail("Stack::build failed: " + built.status().message);
     }
-    auto layerHandle = std::move(builtLayer).value();
-    if (layerHandle.get() == nullptr)
+    if (!built.value().valid())
     {
-        return fail("StackConfig::build returned a null LayerHandle");
+        return fail("Stack::build returned a null Stack");
     }
 
-    ovstorage::usd_resolver::OvStorageBridgeOptions bridgeOptions;
-    bridgeOptions.layerHandle = std::move(layerHandle);
+    auto shared = built.value().share();
+    if (!shared.ok())
+    {
+        return fail("Stack::share failed: " + shared.status().message);
+    }
 
     std::atomic_size_t successfulAssetOpens{ 0 };
     auto resolverOptions = ovstorage::usd_resolver::defaultResolverOptions();
-    resolverOptions.storageBridgeFactory =
-        ovstorage::usd_resolver::ovStorageBridgeFactory(std::move(bridgeOptions));
     resolverOptions.traceSink = [&successfulAssetOpens](
                                     const ovstorage::usd_resolver::ResolverTraceEvent& event) {
         if (event.operation == "open_asset.end" && event.status.ok())
@@ -190,20 +184,36 @@ int main(int argc, char** argv)
         }
     };
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(
-        std::move(resolverOptions));
-    if (!runtime.ok() || !runtime.runtime)
+    const auto exported = shared.value().release();
+    auto storage = ovstorage::usd_resolver::createStorageForSharedStack(
+        exported, std::move(resolverOptions));
+    if (!storage.ok() || !storage.storage)
     {
-        return fail("createResolverRuntime failed: " + runtime.status.message);
+        if (storage.status.code == ovstorage::usd_resolver::StorageErrorCode::InvalidArgument)
+        {
+            // Only this result leaves the exported handle with the caller.
+            shared.value() = ovstorage_cxx17::SharedStack::from_raw(exported);
+        }
+        return fail("createStorageForSharedStack failed: " + storage.status.message);
     }
 
-    // Resolver discovery must happen before the first process-wide
-    // ArGetResolver() call. The thread-local bound context supplies this
-    // runtime to the URI resolver for every OpenUSD operation in this scope.
-    PlugRegistry::GetInstance().RegisterPlugins(
-        resolverPluginResourceDirectory.string());
+    // Select the primary before verification makes the first ArGetResolver() call.
+    const auto registration = ovstorage::usd_resolver::registerResolverPlugin(
+        resolverPluginResourceDirectory.string(), false);
+    if (!registration.ok())
+    {
+        return fail(registration.message);
+    }
+    PXR_NS::ArSetPreferredResolver(ovstorage::usd_resolver::kPrimaryResolverTypeName);
+    const auto dispatch = ovstorage::usd_resolver::verifyResolverDispatch();
+    if (!dispatch.ok())
+    {
+        return fail(dispatch.message);
+    }
+
+    // The bound context supplies storage to the chained primary resolver.
     ovstorage::usd_resolver::ScopedDefaultContext context(
-        runtime.runtime, "embed-resolver-example");
+        storage.storage, "embed-resolver-example");
     auto stage = UsdStage::Open(stageUri, UsdStage::LoadAll);
     if (!stage)
     {

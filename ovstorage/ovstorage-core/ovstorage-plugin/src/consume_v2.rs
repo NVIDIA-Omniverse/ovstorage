@@ -19,7 +19,8 @@
 use std::any::Any;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
@@ -49,6 +50,7 @@ where
     std::thread::Builder::new()
         .name(thread_name.into())
         .spawn(move || {
+            crate::runtime_thread::mark_runtime_thread();
             for item in iter {
                 if tx.blocking_send(item).is_err() {
                     break;
@@ -56,7 +58,27 @@ where
             }
         })
         .expect("update-stream bridge thread");
+    record_bridge_thread_start(thread_name);
     tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+/// Bridge threads started, by thread name. One increment per start, so the
+/// count is exact however briefly a thread lives: a consumer that should not
+/// be draining a stream can assert that its count does not move.
+///
+/// A Rust metric name, not part of the C ABI.
+/// cbindgen:ignore
+pub const BRIDGE_THREADS_STARTED_TOTAL: &str = "ovstorage_plugin_bridge_threads_started_total";
+
+fn record_bridge_thread_start(thread_name: &'static str) {
+    static DESCRIBED: std::sync::Once = std::sync::Once::new();
+    DESCRIBED.call_once(|| {
+        metrics::describe_counter!(
+            BRIDGE_THREADS_STARTED_TOTAL,
+            "Threads started to drain a plugin's blocking update stream, by thread name."
+        );
+    });
+    metrics::counter!(BRIDGE_THREADS_STARTED_TOTAL, "thread" => thread_name).increment(1);
 }
 
 pub fn cancel_ptr(handle: &Option<ffi::CancelTokenHandle>) -> *const ffi::CancelTokenFFI {
@@ -211,6 +233,20 @@ pub fn build_list_versions(request: Request<ListVersionsRequest>) -> ffi::ListVe
     }
 }
 
+pub fn build_update_layer_config(
+    request: Request<LayerConfigUpdateRequest>,
+) -> ffi::UpdateLayerConfigRequest {
+    let Request { extensions, input } = request;
+    ffi::UpdateLayerConfigRequest {
+        struct_size: std::mem::size_of::<ffi::UpdateLayerConfigRequest>(),
+        extensions: extensions_to_ffi(extensions),
+        target: marshal::primitive::str_to_ffi(input.target),
+        key: marshal::primitive::str_to_ffi(input.key),
+        value: marshal::descriptor::config_value_to_ffi(input.value),
+        _reserved: [std::ptr::null_mut(); 8],
+    }
+}
+
 pub fn build_watch_directory(
     request: Request<WatchDirectoryRequest>,
 ) -> ffi::WatchDirectoryRequest {
@@ -267,6 +303,32 @@ pub fn build_layer_connection(
         extensions: extensions_to_ffi(extensions),
         target: marshal::primitive::str_to_ffi(target),
         connection: marshal::descriptor::connection_request_to_ffi(connection),
+        _reserved: [std::ptr::null_mut(); 8],
+    }
+}
+
+pub fn build_replace_connection(
+    request: Request<ReplaceConnectionRequest>,
+) -> ffi::ReplaceConnectionRequest {
+    let Request { extensions, input } = request;
+    let ReplaceConnectionRequest { key, connection } = input;
+    ffi::ReplaceConnectionRequest {
+        struct_size: std::mem::size_of::<ffi::ReplaceConnectionRequest>(),
+        extensions: extensions_to_ffi(extensions),
+        key: build_connection_key(key),
+        connection: marshal::descriptor::connection_request_to_ffi(connection),
+        _reserved: [std::ptr::null_mut(); 8],
+    }
+}
+
+pub fn build_current_access_token(
+    request: Request<ConnectionKey>,
+) -> ffi::CurrentAccessTokenRequest {
+    let Request { extensions, input } = request;
+    ffi::CurrentAccessTokenRequest {
+        struct_size: std::mem::size_of::<ffi::CurrentAccessTokenRequest>(),
+        extensions: extensions_to_ffi(extensions),
+        key: build_connection_key(input),
         _reserved: [std::ptr::null_mut(); 8],
     }
 }
@@ -427,7 +489,7 @@ pub unsafe fn layer_kind_descriptor_from_ffi(
     } = value;
     Ok(LayerKindDescriptor {
         kind: unsafe { marshal::primitive::str_from_ffi(kind)? },
-        layer_type: crate::thunks_v2::layer_type_from_ffi(layer_type),
+        layer_type: crate::thunks_v2::layer_type_from_ffi(layer_type)?,
         display_name: unsafe { marshal::primitive::str_from_ffi(display_name)? },
         description: unsafe {
             marshal::primitive::optional_from_ffi(description, |s| {
@@ -460,49 +522,57 @@ pub unsafe fn layer_kind_descriptor_from_ffi(
     })
 }
 
-fn range_read_strategy_from_ffi(value: ffi::RangeReadStrategy) -> RangeReadStrategy {
-    match value {
-        ffi::RangeReadStrategy::Native => RangeReadStrategy::Native,
-        ffi::RangeReadStrategy::CachedReadThrough => RangeReadStrategy::CachedReadThrough,
-        ffi::RangeReadStrategy::MaterializeOnly => RangeReadStrategy::MaterializeOnly,
-        ffi::RangeReadStrategy::Unsupported => RangeReadStrategy::Unsupported,
-    }
+fn range_read_strategy_from_ffi(value: u32) -> Result<RangeReadStrategy> {
+    Ok(
+        match marshal::discriminant::<ffi::RangeReadStrategy>(value)? {
+            ffi::RangeReadStrategy::Native => RangeReadStrategy::Native,
+            ffi::RangeReadStrategy::CachedReadThrough => RangeReadStrategy::CachedReadThrough,
+            ffi::RangeReadStrategy::MaterializeOnly => RangeReadStrategy::MaterializeOnly,
+            ffi::RangeReadStrategy::Unsupported => RangeReadStrategy::Unsupported,
+        },
+    )
 }
 
-fn address_visibility_from_ffi(value: ffi::AddressVisibility) -> AddressVisibility {
-    match value {
-        ffi::AddressVisibility::Visible => AddressVisibility::Visible,
-        ffi::AddressVisibility::Hidden => AddressVisibility::Hidden,
-        ffi::AddressVisibility::Suppressed => AddressVisibility::Suppressed,
-    }
+fn address_visibility_from_ffi(value: u32) -> Result<AddressVisibility> {
+    Ok(
+        match marshal::discriminant::<ffi::AddressVisibility>(value)? {
+            ffi::AddressVisibility::Visible => AddressVisibility::Visible,
+            ffi::AddressVisibility::Hidden => AddressVisibility::Hidden,
+            ffi::AddressVisibility::Suppressed => AddressVisibility::Suppressed,
+        },
+    )
 }
 
 unsafe fn alias_source_from_ffi(value: ffi::AliasSource) -> Result<AliasSource> {
-    Ok(match value.tag {
-        ffi::AliasSourceTag::Static => AliasSource::Static {
-            layer: marshal::connection::config_layer_from_ffi(value.layer),
+    Ok(
+        match marshal::discriminant::<ffi::AliasSourceTag>(value.tag)? {
+            ffi::AliasSourceTag::Static => AliasSource::Static {
+                layer: marshal::connection::config_layer_from_ffi(value.layer)?,
+            },
+            ffi::AliasSourceTag::Runtime => AliasSource::Runtime {
+                persisted: value.persisted,
+            },
+            ffi::AliasSourceTag::BrokerDelivered => AliasSource::BrokerDelivered {
+                broker_principal: unsafe {
+                    marshal::primitive::optional_str_unset_as_none(value.broker_principal)?
+                }
+                .unwrap_or_default(),
+            },
         },
-        ffi::AliasSourceTag::Runtime => AliasSource::Runtime {
-            persisted: value.persisted,
-        },
-        ffi::AliasSourceTag::BrokerDelivered => AliasSource::BrokerDelivered {
-            broker_principal: unsafe {
-                marshal::primitive::optional_str_unset_as_none(value.broker_principal)?
-            }
-            .unwrap_or_default(),
-        },
-    })
+    )
 }
 
 unsafe fn alias_state_from_ffi(value: ffi::AliasState) -> Result<AliasState> {
-    Ok(match value.tag {
-        ffi::AliasStateTag::Live => AliasState::Live,
-        ffi::AliasStateTag::Dangling => AliasState::Dangling,
-        ffi::AliasStateTag::ChainTooLong => AliasState::ChainTooLong {
-            reason: unsafe { marshal::primitive::optional_str_unset_as_none(value.reason)? }
-                .unwrap_or_default(),
+    Ok(
+        match marshal::discriminant::<ffi::AliasStateTag>(value.tag)? {
+            ffi::AliasStateTag::Live => AliasState::Live,
+            ffi::AliasStateTag::Dangling => AliasState::Dangling,
+            ffi::AliasStateTag::ChainTooLong => AliasState::ChainTooLong {
+                reason: unsafe { marshal::primitive::optional_str_unset_as_none(value.reason)? }
+                    .unwrap_or_default(),
+            },
         },
-    })
+    )
 }
 
 unsafe fn route_source_from_ffi(value: ffi::RouteSource) -> Result<RouteSource> {
@@ -514,9 +584,9 @@ unsafe fn route_source_from_ffi(value: ffi::RouteSource) -> Result<RouteSource> 
         alias_to,
         alias_source,
     } = value;
-    Ok(match tag {
+    Ok(match marshal::discriminant::<ffi::RouteSourceTag>(tag)? {
         ffi::RouteSourceTag::Static => RouteSource::Static {
-            layer: marshal::connection::config_layer_from_ffi(layer),
+            layer: marshal::connection::config_layer_from_ffi(layer)?,
         },
         ffi::RouteSourceTag::ConnectionContributed => RouteSource::ConnectionContributed {
             connection_id: unsafe { decode_connection_id(connection_id)? },
@@ -622,6 +692,77 @@ fn root_from_ffi_str(raw: &str) -> Result<Url> {
     Ok(ovstorage_layer::canonicalize(url))
 }
 
+/// Checked conversion of a raw `tls` discriminant; `None` for a value no
+/// [`ffi::TransportSecurity`] variant carries.
+fn transport_security_from_ffi(value: u32) -> Option<crate::TransportSecurity> {
+    Some(match ffi::TransportSecurity::from_raw(value)? {
+        ffi::TransportSecurity::Default => crate::TransportSecurity::Default,
+        ffi::TransportSecurity::Required => crate::TransportSecurity::Required,
+        ffi::TransportSecurity::Plaintext => crate::TransportSecurity::Plaintext,
+    })
+}
+
+/// Checked conversion of a raw `source` discriminant; `None` for a value no
+/// [`ffi::ServiceSource`] variant carries.
+fn service_source_from_ffi(value: u32) -> Option<crate::ServiceSource> {
+    Some(match ffi::ServiceSource::from_raw(value)? {
+        ffi::ServiceSource::Discovered => crate::ServiceSource::Discovered,
+        ffi::ServiceSource::Declared => crate::ServiceSource::Declared,
+    })
+}
+
+/// Decode an owned `ffi::ServiceEntry`. The host-stamped fields start unset:
+/// a plugin cannot supply them, and the host stamps them at its public
+/// boundary. An entry whose `tls` or `source` is not a known discriminant is
+/// dropped with a WARN (`Ok(None)`); its payloads are still freed.
+///
+/// # Safety
+///
+/// `value` must be a valid `ffi::ServiceEntry` produced by an ovstorage call;
+/// this takes ownership of and frees its heap payloads.
+pub unsafe fn service_entry_from_ffi(
+    value: ffi::ServiceEntry,
+) -> Result<Option<crate::ServiceEntry>> {
+    let ffi::ServiceEntry {
+        kind,
+        endpoint,
+        transport,
+        tls,
+        source,
+        requested_realm,
+        metadata,
+        ..
+    } = value;
+    let kind = unsafe { marshal::primitive::str_from_ffi(kind)? };
+    let endpoint = unsafe { marshal::primitive::str_from_ffi(endpoint)? };
+    let transport = unsafe { marshal::primitive::str_from_ffi(transport)? };
+    let requested_realm =
+        unsafe { marshal::primitive::optional_str_unset_as_none(requested_realm)? };
+    let metadata = unsafe { marshal::metadata::user_metadata_from_ffi(metadata)? };
+    let (Some(tls_value), Some(source_value)) = (
+        transport_security_from_ffi(tls),
+        service_source_from_ffi(source),
+    ) else {
+        tracing::warn!(
+            kind = %kind,
+            tls,
+            source,
+            "dropped a service entry with an unknown tls or source discriminant"
+        );
+        return Ok(None);
+    };
+    Ok(Some(crate::ServiceEntry {
+        kind,
+        endpoint,
+        transport,
+        tls: tls_value,
+        source: source_value,
+        requested_realm,
+        metadata,
+        ..crate::ServiceEntry::default()
+    }))
+}
+
 /// Decode an owned `ffi::RootInfo` by moving its fields out.
 ///
 /// # Safety
@@ -630,11 +771,13 @@ fn root_from_ffi_str(raw: &str) -> Result<Url> {
 /// this takes ownership of and frees its heap payloads.
 pub unsafe fn root_info_from_ffi(value: ffi::RootInfo) -> Result<RootInfo> {
     let ffi::RootInfo {
+        struct_size: _,
         root,
         display_name,
         layer_kind,
         connection_id,
         owning_target,
+        case_insensitive,
         capabilities,
         range_read_strategy,
         source,
@@ -643,7 +786,9 @@ pub unsafe fn root_info_from_ffi(value: ffi::RootInfo) -> Result<RootInfo> {
         alias_state,
         icon,
         user_metadata,
-        ..
+        services,
+        services_refreshed_at_unix_nanos,
+        flags,
     } = value;
     let root_raw = unsafe { marshal::primitive::str_from_ffi(root)? };
     Ok(RootInfo {
@@ -702,11 +847,12 @@ pub unsafe fn root_info_from_ffi(value: ffi::RootInfo) -> Result<RootInfo> {
         // `Connection` through this same helper, so the two decoders of one
         // concept apply one rule from one definition.
         owning_target: unsafe { marshal::primitive::optional_str_unset_as_none(owning_target)? },
+        case_insensitive,
         capabilities: unsafe { marshal::capabilities::capabilities_from_ffi(capabilities)? },
-        range_read_strategy: range_read_strategy_from_ffi(range_read_strategy),
+        range_read_strategy: range_read_strategy_from_ffi(range_read_strategy)?,
         source: unsafe { route_source_from_ffi(source)? },
         visible,
-        visibility: address_visibility_from_ffi(visibility),
+        visibility: address_visibility_from_ffi(visibility)?,
         alias_state: unsafe {
             marshal::primitive::optional_from_ffi(alias_state, |s| alias_state_from_ffi(s))?
         },
@@ -716,6 +862,17 @@ pub unsafe fn root_info_from_ffi(value: ffi::RootInfo) -> Result<RootInfo> {
             })?
         },
         user_metadata: unsafe { marshal::metadata::user_metadata_from_ffi(user_metadata)? },
+        services: unsafe {
+            marshal::primitive::list_from_ffi(services, |entry| service_entry_from_ffi(entry))?
+                .into_iter()
+                .flatten()
+                .collect()
+        },
+        services_refreshed_at_unix_nanos,
+        // Only the bits this host knows are read; a bit a newer producer set
+        // for a property this build cannot act on is ignored, which is the same
+        // answer an older producer's zero gives.
+        reads_in_place: flags & ffi::RootInfo::READS_IN_PLACE != 0,
     })
 }
 
@@ -764,40 +921,6 @@ pub unsafe fn connection_snapshot_from_ffi(
     })
 }
 
-/// # Safety
-///
-/// `value` must be a valid `ffi::ListPage` produced by an ovstorage call;
-/// this takes ownership of and frees its heap payloads.
-pub unsafe fn list_page_from_ffi(value: ffi::ListPage) -> Result<ListPage> {
-    Ok(ListPage {
-        items: unsafe {
-            marshal::primitive::list_from_ffi(value.items, |o| {
-                marshal::metadata::object_info_from_ffi(o)
-            })?
-        },
-        next_page_token: unsafe {
-            marshal::primitive::optional_str_unset_as_none(value.next_page_token)?
-        },
-    })
-}
-
-/// # Safety
-///
-/// `value` must be a valid `ffi::VersionPage` produced by an ovstorage
-/// call; this takes ownership of and frees its heap payloads.
-pub unsafe fn version_page_from_ffi(value: ffi::VersionPage) -> Result<VersionPage> {
-    Ok(VersionPage {
-        items: unsafe {
-            marshal::primitive::list_from_ffi(value.items, |o| {
-                marshal::metadata::object_info_from_ffi(o)
-            })?
-        },
-        next_page_token: unsafe {
-            marshal::primitive::optional_str_unset_as_none(value.next_page_token)?
-        },
-    })
-}
-
 /// Wrap a host-consumed `ffi::BackendChangeStream` as a Rust `ChangeStream`
 /// of `ChangeEvent`. Drains the pull iterator on demand.
 ///
@@ -821,24 +944,30 @@ pub fn change_stream_from_ffi(stream: ffi::BackendChangeStream) -> ChangeStream 
             let step = unsafe {
                 (self.stream.next_fn)(self.stream.state, item.as_mut_ptr(), error.as_mut_ptr())
             };
-            match step {
-                ffi::StreamStep::Yielded => {
+            match ffi::StreamStep::from_raw(step) {
+                Some(ffi::StreamStep::Yielded) => {
                     let ev = unsafe {
                         marshal::change::backend_change_event_from_ffi(item.assume_init())
                     };
                     Some(ev.map(marshal::change::backend_change_event_to_change))
                 }
-                ffi::StreamStep::Ended => {
+                Some(ffi::StreamStep::Ended) => {
                     self.done = true;
                     None
                 }
                 // The backend change stream is terminal-on-error;
                 // `TransientError` folds into `Failed`.
-                ffi::StreamStep::Failed | ffi::StreamStep::TransientError => {
+                Some(ffi::StreamStep::Failed | ffi::StreamStep::TransientError) => {
                     self.done = true;
                     Some(Err(unsafe {
                         marshal::error::from_ffi(error.assume_init())
                     }))
+                }
+                // A step no variant carries: neither out-pointer is known to be
+                // written, so nothing is read or freed, and the stream ends.
+                None => {
+                    self.done = true;
+                    Some(Err(marshal::unknown_discriminant::<ffi::StreamStep>(step)))
                 }
             }
         }
@@ -846,7 +975,7 @@ pub fn change_stream_from_ffi(stream: ffi::BackendChangeStream) -> ChangeStream 
     // SAFETY: `Iter` owns the stream; the `ffi::BackendChangeStream` field's
     // own `Drop` runs the vtable `drop_fn` exactly once when `Iter` drops.
     unsafe impl Send for Iter {}
-    Box::new(Iter {
+    ChangeStream::from_iter(Iter {
         stream,
         done: false,
     })
@@ -876,19 +1005,25 @@ impl Iterator for ListEntryIter {
         let step = unsafe {
             (self.stream.next_fn)(self.stream.state, item.as_mut_ptr(), error.as_mut_ptr())
         };
-        match step {
-            ffi::StreamStep::Yielded => {
+        match ffi::StreamStep::from_raw(step) {
+            Some(ffi::StreamStep::Yielded) => {
                 Some(unsafe { marshal::metadata::object_info_from_ffi(item.assume_init()) })
             }
-            ffi::StreamStep::Ended => {
+            Some(ffi::StreamStep::Ended) => {
                 self.done = true;
                 None
             }
-            ffi::StreamStep::Failed | ffi::StreamStep::TransientError => {
+            Some(ffi::StreamStep::Failed | ffi::StreamStep::TransientError) => {
                 self.done = true;
                 Some(Err(unsafe {
                     marshal::error::from_ffi(error.assume_init())
                 }))
+            }
+            // A step no variant carries: neither out-pointer is known to be
+            // written, so nothing is read or freed, and the stream ends.
+            None => {
+                self.done = true;
+                Some(Err(marshal::unknown_discriminant::<ffi::StreamStep>(step)))
             }
         }
     }
@@ -914,6 +1049,7 @@ fn spawn_list_stream_thread(iter: ListEntryIter) -> Result<ListStreamReceiver> {
     std::thread::Builder::new()
         .name("ovs-list-stream".into())
         .spawn(move || {
+            crate::runtime_thread::mark_runtime_thread();
             for item in iter {
                 if tx.blocking_send(item).is_err() {
                     break;
@@ -1027,12 +1163,14 @@ fn bridge_list_stream_with_spawn(
 pub unsafe fn root_info_change_from_ffi(value: ffi::RootInfoChange) -> Result<RootInfoChange> {
     let ffi::RootInfoChange { tag, roots } = value;
     let roots = unsafe { marshal::primitive::list_from_ffi(roots, |r| root_info_from_ffi(r))? };
-    Ok(match tag {
-        ffi::RootInfoChangeTag::Snapshot => RootInfoChange::Snapshot(roots),
-        ffi::RootInfoChangeTag::Added => RootInfoChange::Added(roots),
-        ffi::RootInfoChangeTag::Removed => RootInfoChange::Removed(roots),
-        ffi::RootInfoChangeTag::Updated => RootInfoChange::Updated(roots),
-    })
+    Ok(
+        match marshal::discriminant::<ffi::RootInfoChangeTag>(tag)? {
+            ffi::RootInfoChangeTag::Snapshot => RootInfoChange::Snapshot(roots),
+            ffi::RootInfoChangeTag::Added => RootInfoChange::Added(roots),
+            ffi::RootInfoChangeTag::Removed => RootInfoChange::Removed(roots),
+            ffi::RootInfoChangeTag::Updated => RootInfoChange::Updated(roots),
+        },
+    )
 }
 
 /// Decode the `connection` field an `Added` / `Updated` `ConnectionChange`
@@ -1071,29 +1209,31 @@ pub unsafe fn connection_change_from_ffi(value: ffi::ConnectionChange) -> Result
         connections,
         removed_id,
     } = value;
-    Ok(match tag {
-        ffi::ConnectionChangeTag::Added => {
-            ConnectionChange::Added(unsafe { required_connection(connection, "Added")? })
-        }
-        ffi::ConnectionChangeTag::Updated => {
-            ConnectionChange::Updated(unsafe { required_connection(connection, "Updated")? })
-        }
-        ffi::ConnectionChangeTag::Removed => ConnectionChange::Removed {
-            id: unsafe {
-                marshal::primitive::optional_from_ffi(removed_id, |c| {
-                    marshal::connection::connection_id_from_ffi(c)
-                })?
+    Ok(
+        match marshal::discriminant::<ffi::ConnectionChangeTag>(tag)? {
+            ffi::ConnectionChangeTag::Added => {
+                ConnectionChange::Added(unsafe { required_connection(connection, "Added")? })
             }
-            .ok_or_else(|| {
-                Error::new(ErrorCode::Internal, "ConnectionChange::Removed missing id")
-            })?,
+            ffi::ConnectionChangeTag::Updated => {
+                ConnectionChange::Updated(unsafe { required_connection(connection, "Updated")? })
+            }
+            ffi::ConnectionChangeTag::Removed => ConnectionChange::Removed {
+                id: unsafe {
+                    marshal::primitive::optional_from_ffi(removed_id, |c| {
+                        marshal::connection::connection_id_from_ffi(c)
+                    })?
+                }
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "ConnectionChange::Removed missing id")
+                })?,
+            },
+            ffi::ConnectionChangeTag::Snapshot => ConnectionChange::Snapshot(unsafe {
+                marshal::primitive::list_from_ffi(connections, |c| {
+                    marshal::auth::connection_from_ffi(c)
+                })?
+            }),
         },
-        ffi::ConnectionChangeTag::Snapshot => ConnectionChange::Snapshot(unsafe {
-            marshal::primitive::list_from_ffi(connections, |c| {
-                marshal::auth::connection_from_ffi(c)
-            })?
-        }),
-    })
+    )
 }
 
 /// Drive one step of a plugin-emitted FFI pull iterator: invoke `next_fn`,
@@ -1112,35 +1252,37 @@ pub unsafe fn connection_change_from_ffi(value: ffi::ConnectionChange) -> Result
 /// `FfiItem` the plugin writes into `out_item` on `Yielded`.
 unsafe fn ffi_pull_step<FfiItem, T>(
     state: *mut std::ffi::c_void,
-    next_fn: unsafe extern "C" fn(
-        *mut std::ffi::c_void,
-        *mut FfiItem,
-        *mut ffi::Error,
-    ) -> ffi::StreamStep,
+    next_fn: unsafe extern "C" fn(*mut std::ffi::c_void, *mut FfiItem, *mut ffi::Error) -> u32,
     done: &mut bool,
     decode: unsafe fn(FfiItem) -> Result<T>,
 ) -> Option<Result<T>> {
     let mut item = MaybeUninit::<FfiItem>::uninit();
     let mut error = MaybeUninit::<ffi::Error>::uninit();
     let step = unsafe { next_fn(state, item.as_mut_ptr(), error.as_mut_ptr()) };
-    match step {
-        ffi::StreamStep::Yielded => Some(unsafe { decode(item.assume_init()) }),
-        ffi::StreamStep::Ended => {
+    match ffi::StreamStep::from_raw(step) {
+        Some(ffi::StreamStep::Yielded) => Some(unsafe { decode(item.assume_init()) }),
+        Some(ffi::StreamStep::Ended) => {
             *done = true;
             None
         }
-        ffi::StreamStep::TransientError => {
+        Some(ffi::StreamStep::TransientError) => {
             // Recoverable error: surface it but do NOT latch, so the watcher
             // resyncs and the next pull can still yield further items.
             Some(Err(unsafe {
                 marshal::error::from_ffi(error.assume_init())
             }))
         }
-        ffi::StreamStep::Failed => {
+        Some(ffi::StreamStep::Failed) => {
             *done = true;
             Some(Err(unsafe {
                 marshal::error::from_ffi(error.assume_init())
             }))
+        }
+        // A step no variant carries: neither out-pointer is known to be
+        // written, so nothing is read or freed, and the stream ends.
+        None => {
+            *done = true;
+            Some(Err(marshal::unknown_discriminant::<ffi::StreamStep>(step)))
         }
     }
 }
@@ -1501,8 +1643,104 @@ impl Drop for ForeignLayerState {
     }
 }
 
-/// One in-flight call's share of the foreign Layer state, held inside the
-/// `user_data` the producer carries and released by its `on_complete`.
+/// Foreign Layer teardown still in progress in this linked image.
+///
+/// Each plugin cdylib carries its own copy of the account: calls and
+/// retirements minted by another linked image are invisible here.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignTeardownPending {
+    /// Outstanding foreign slot call pins, including pins held by retirements.
+    pub in_flight_calls: usize,
+    /// Off-thread retirements whose work has not finished.
+    pub pending_retirements: usize,
+}
+
+impl ForeignTeardownPending {
+    /// Whether both populations in this snapshot are empty.
+    pub fn is_settled(&self) -> bool {
+        self.in_flight_calls == 0 && self.pending_retirements == 0
+    }
+}
+
+struct ForeignTeardownState {
+    pending: ForeignTeardownPending,
+    calls_closed: bool,
+}
+
+/// Rust-only per-image teardown account; not part of the generated plugin ABI.
+/// cbindgen:ignore
+static FOREIGN_TEARDOWN_PENDING: Mutex<ForeignTeardownState> = Mutex::new(ForeignTeardownState {
+    pending: ForeignTeardownPending {
+        in_flight_calls: 0,
+        pending_retirements: 0,
+    },
+    calls_closed: false,
+});
+/// Rust-only teardown waiter notification; not part of the generated plugin ABI.
+/// cbindgen:ignore
+static FOREIGN_TEARDOWN_SETTLED: Condvar = Condvar::new();
+
+/// Snapshot foreign Layer teardown minted by this linked image.
+///
+/// A plugin cdylib carries its own account; its pins and retirements are
+/// invisible to this image's snapshot.
+#[doc(hidden)]
+pub fn foreign_teardown_pending() -> ForeignTeardownPending {
+    FOREIGN_TEARDOWN_PENDING
+        .lock()
+        .expect("foreign teardown mutex poisoned")
+        .pending
+}
+
+/// Permanently refuse new foreign Layer calls minted by this image.
+///
+/// Closure and call admission use the same mutex, so a racing call is either
+/// counted before this returns or refused. Existing calls can still complete
+/// and register retirements. Once their account settles, it stays settled.
+/// Synchronous metadata slots, including import-time `name`, use the same
+/// admission. Destruction of existing handles and producer-owned results is
+/// cleanup, not a new call: their drop slots remain available after closure.
+/// This does not close another linked image's call admission.
+#[cfg(any(test, feature = "binding-lifecycle"))]
+pub(crate) fn close_foreign_call_admission() {
+    FOREIGN_TEARDOWN_PENDING
+        .lock()
+        .expect("foreign teardown mutex poisoned")
+        .calls_closed = true;
+}
+
+/// Wait at most `timeout` for this linked image's foreign teardown to settle.
+///
+/// Returns true only when both counts are zero. This does not close admission:
+/// new calls can start after the wait. A plugin cdylib has its own account,
+/// so its pins and retirements are invisible to this wait.
+#[doc(hidden)]
+pub fn wait_for_foreign_teardown(timeout: Duration) -> bool {
+    let pending = FOREIGN_TEARDOWN_PENDING
+        .lock()
+        .expect("foreign teardown mutex poisoned");
+    let (pending, _) = FOREIGN_TEARDOWN_SETTLED
+        .wait_timeout_while(pending, timeout, |state| !state.pending.is_settled())
+        .expect("foreign teardown mutex poisoned");
+    pending.pending.is_settled()
+}
+
+fn decrement_foreign_teardown(select: impl FnOnce(&mut ForeignTeardownPending) -> &mut usize) {
+    let mut pending = FOREIGN_TEARDOWN_PENDING
+        .lock()
+        .expect("foreign teardown mutex poisoned");
+    *select(&mut pending.pending) -= 1;
+    if pending.pending.is_settled() {
+        // Signal under the predicate's mutex so a release between the waiter's
+        // predicate check and its wait cannot become a missed wakeup.
+        FOREIGN_TEARDOWN_SETTLED.notify_all();
+    }
+}
+
+/// One admitted call's share of the foreign Layer state. Synchronous slots
+/// hold it through return and result decoding. Async slots transfer it in
+/// `user_data` to the producer and release it through `on_complete`.
 ///
 /// # Where the drain point is, exactly
 ///
@@ -1553,6 +1791,33 @@ impl Drop for ForeignLayerState {
 struct CallPin(Option<Arc<ForeignLayerState>>);
 
 impl CallPin {
+    fn acquire(pinned: &Arc<ForeignLayerState>) -> Result<Self> {
+        let mut state = FOREIGN_TEARDOWN_PENDING
+            .lock()
+            .expect("foreign teardown mutex poisoned");
+        Self::admit(&mut state, pinned)
+    }
+
+    fn try_acquire(pinned: &Arc<ForeignLayerState>) -> Option<Result<Self>> {
+        let mut state = match FOREIGN_TEARDOWN_PENDING.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("foreign teardown mutex poisoned"),
+        };
+        Some(Self::admit(&mut state, pinned))
+    }
+
+    fn admit(state: &mut ForeignTeardownState, pinned: &Arc<ForeignLayerState>) -> Result<Self> {
+        if state.calls_closed {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "foreign Layer call refused: host is finalizing",
+            ));
+        }
+        state.pending.in_flight_calls += 1;
+        Ok(Self(Some(Arc::clone(pinned))))
+    }
+
     /// Release this pin on the calling thread.
     ///
     /// Only sound where no producer frame is on the stack — in practice, from
@@ -1569,12 +1834,16 @@ impl CallPin {
 
 impl Drop for CallPin {
     fn drop(&mut self) {
-        let Some(pinned) = self.0.take() else { return };
-        // `into_inner` is the atomic last-reference take: `Some` means this
-        // frame is the sole owner and would otherwise run the drop slot here.
-        if let Some(state) = Arc::into_inner(pinned) {
-            retire_off_thread(move || drop(state));
+        if let Some(pinned) = self.0.take() {
+            // `into_inner` is the atomic last-reference take: `Some` means this
+            // frame is the sole owner and would otherwise run the drop slot here.
+            if let Some(state) = Arc::into_inner(pinned) {
+                retire_off_thread(move || drop(state));
+            }
         }
+        // Also runs after release_in_place took the reference. Register any
+        // retirement first, so the account cannot appear settled between them.
+        decrement_foreign_teardown(|pending| &mut pending.in_flight_calls);
     }
 }
 
@@ -1697,11 +1966,30 @@ fn collect_orphans<R>(work: impl FnOnce() -> R) -> (R, Vec<Orphan>) {
 /// leak under thread exhaustion is recoverable, a release into a live producer
 /// frame is not.
 fn retire_off_thread<F: FnOnce() + Send + 'static>(work: F) {
+    struct PendingRetirement;
+    impl Drop for PendingRetirement {
+        fn drop(&mut self) {
+            decrement_foreign_teardown(|pending| &mut pending.pending_retirements);
+        }
+    }
+
     let work = Retirement::new(work);
+    FOREIGN_TEARDOWN_PENDING
+        .lock()
+        .expect("foreign teardown mutex poisoned")
+        .pending
+        .pending_retirements += 1;
     let spawned = std::thread::Builder::new()
         .name("ovs-layer-retire".to_string())
-        .spawn(move || work.run());
+        .spawn(move || {
+            crate::runtime_thread::mark_runtime_thread();
+            let _pending = PendingRetirement;
+            work.run();
+        });
     if let Err(error) = spawned {
+        // Stranded work is not pending; the closure never created its guard.
+        decrement_foreign_teardown(|pending| &mut pending.pending_retirements);
+        // Error: state is stranded for the process lifetime; no caller sees a result.
         tracing::error!(
             error = %error,
             "cannot spawn a retirement thread for an abandoned foreign Layer; \
@@ -1717,6 +2005,14 @@ fn retire_off_thread<F: FnOnce() + Send + 'static>(work: F) {
 struct SlotCall<T> {
     tx: oneshot::Sender<Result<T>>,
     pin: CallPin,
+}
+
+impl<T> SlotCall<T> {
+    /// Transfer ownership only after request construction, at slot invocation.
+    /// Until then the Box releases its pin if setup unwinds.
+    fn into_user_data(self: Box<Self>) -> *mut c_void {
+        Box::into_raw(self).cast()
+    }
 }
 
 /// The host side of one in-flight slot call: the completion channel, plus the
@@ -1785,7 +2081,8 @@ unsafe fn complete_call<T: Send + 'static>(
     user_data: *mut c_void,
     decode: impl FnOnce() -> Result<T>,
 ) {
-    // SAFETY: the caller guarantees this is `begin_call`'s `Box::into_raw`.
+    let _marked = crate::runtime_thread::enter_runtime_thread();
+    // SAFETY: the caller guarantees this came from `SlotCall::into_user_data`.
     let call: Box<SlotCall<T>> = unsafe { Box::from_raw(user_data as *mut SlotCall<T>) };
     let SlotCall { tx, pin } = *call;
 
@@ -1823,6 +2120,30 @@ unsafe fn complete_call<T: Send + 'static>(
     });
 }
 
+/// Queue metadata survives the sink so overflow and terminal failure remain
+/// observable even when the producer finishes before the consumer polls.
+#[derive(Default)]
+struct PushWatchStatus {
+    overflow: Option<PushWatchOverflow>,
+    terminal_error: Option<Error>,
+}
+
+struct PushWatchOverflow {
+    remaining: usize,
+    since: Option<std::time::SystemTime>,
+}
+
+struct PushSinkState {
+    tx: tokio::sync::mpsc::Sender<Result<ChangeEvent>>,
+    status: Arc<parking_lot::Mutex<PushWatchStatus>>,
+    _pin: CallPin,
+}
+
+struct PushWatchOpen {
+    user_data: Box<SlotCall<()>>,
+    sink_context: *mut c_void,
+}
+
 /// A host-side `Layer` over a foreign `ffi::LayerHandle` — the state/vtable a
 /// producer minted, driven slot-by-slot across the ABI. The state itself lives
 /// in a reference-counted `ForeignLayerState` shared with every in-flight
@@ -1849,7 +2170,9 @@ impl ForeignVtableLayer {
     /// - [`ErrorCode::InvalidArgument`] — the handle has a null `state` or
     ///   `vtable` pointer.
     /// - [`ErrorCode::IncompatibleType`] — the `vtable` is undersized or
-    ///   `abi_version` does not match the supported Layer ABI version.
+    ///   `abi_version` does not match the supported Layer ABI version, or the
+    ///   required `watch_directory_push` or `current_access_token` slot is NULL.
+    /// - [`ErrorCode::Internal`] — this image's foreign-call admission is closed.
     /// - Any error the `name` slot returns when decoded.
     pub fn from_handle(
         handle: ffi::LayerHandle,
@@ -1873,13 +2196,18 @@ impl ForeignVtableLayer {
     ///   the V2 Layer ABI — a mismatched ABI read with the current layout would
     ///   be unsound. Future hosts widen this to the set of ABIs they can
     ///   validate (mirrors `loaded_v2::load_v2_plugin`).
+    /// - NULL `watch_directory_push` or `current_access_token` →
+    ///   `IncompatibleType`; the validated
+    ///   header permits disposing the handle through its drop slot.
     ///
     /// # Errors
     ///
     /// - [`ErrorCode::InvalidArgument`] — the handle has a null `state` or
     ///   `vtable` pointer.
     /// - [`ErrorCode::IncompatibleType`] — the `vtable` is undersized or
-    ///   `abi_version` does not match the supported Layer ABI version.
+    ///   `abi_version` does not match the supported Layer ABI version, or the
+    ///   required `watch_directory_push` or `current_access_token` slot is NULL.
+    /// - [`ErrorCode::Internal`] — this image's foreign-call admission is closed.
     /// - Any error the `name` slot returns when decoded.
     pub fn from_handle_with_fallback(
         handle: ffi::LayerHandle,
@@ -1912,44 +2240,41 @@ impl ForeignVtableLayer {
                 "foreign LayerVTableV1 abi_version is not the supported Layer ABI",
             ));
         }
+        if unsafe { (*handle.vtable).watch_directory_push.is_none() } {
+            return Err(Error::new(
+                ErrorCode::IncompatibleType,
+                "foreign LayerVTableV1 leaves watch_directory_push NULL",
+            ));
+        }
+        if unsafe { (*handle.vtable).current_access_token.is_none() } {
+            return Err(Error::new(
+                ErrorCode::IncompatibleType,
+                "foreign LayerVTableV1 leaves current_access_token NULL",
+            ));
+        }
         let state = handle.state;
         let vtable = handle.vtable;
-        std::mem::forget(handle); // ownership moves into ForeignVtableLayer
+        std::mem::forget(handle); // ownership moves into ForeignLayerState
+        let pinned = Arc::new(ForeignLayerState {
+            keepalive,
+            state,
+            vtable,
+        });
 
-        // Past the `forget`, `state`/`vtable` are the sole owners of the foreign
-        // Layer — the forgotten handle does not dispose it on drop. Every early return
-        // between here and the successful `Arc::new` below must therefore
-        // dispose the pair through its (now handshake-verified) drop slot, or
-        // the whole foreign Layer/Stack leaks. The `name` decode is the only
-        // such fallible step today.
+        // Own the verified handle before admission or decoding can fail, so
+        // every early return disposes it through the trusted drop slot.
         let name = {
+            let _pin = CallPin::acquire(&pinned)?;
             let mut out = MaybeUninit::<ffi::Str>::uninit();
             // SAFETY: `name` writes an owned Str into `out`; the decode consumes
             // it.
-            let decoded = unsafe {
+            unsafe {
                 ((*vtable).name)(state, out.as_mut_ptr());
                 marshal::primitive::str_from_ffi(out.assume_init())
-            };
-            match decoded {
-                Ok(name) => name,
-                Err(error) => {
-                    // A producer whose `name` slot writes a malformed/non-UTF-8
-                    // Str lands here; dispose the forgotten handle via its drop
-                    // slot before surfacing the error.
-                    // SAFETY: `state`/`vtable` are the forgotten handle's live
-                    // pair and the header handshake proved the drop slot
-                    // trustworthy, so reconstituting the handle fires it once.
-                    drop(ffi::LayerHandle { state, vtable });
-                    return Err(error);
-                }
-            }
+            }?
         };
         Ok(Arc::new(Self {
-            pinned: Arc::new(ForeignLayerState {
-                keepalive,
-                state,
-                vtable,
-            }),
+            pinned,
             name,
             kinds_fallback,
         }))
@@ -1969,23 +2294,23 @@ impl ForeignVtableLayer {
     /// Open an async slot call: mint the completion channel and the `user_data`
     /// the producer hands back to `on_complete`. The `user_data` carries this
     /// Layer's state pin, so the producer's outstanding call keeps the state
-    /// alive even after the host drops the Layer.
+    /// alive even after the host drops the Layer. Keep the allocation owned
+    /// until the slot invocation transfers it with `into_user_data`: request
+    /// construction can unwind before the producer has a completion to deliver.
     fn begin_call<'a, T: Send + 'static>(
         &self,
         cancel: Option<&'a ffi::CancelTokenHandle>,
-    ) -> (*mut c_void, SlotHandle<'a, T>) {
+    ) -> Result<(Box<SlotCall<T>>, SlotHandle<'a, T>)> {
+        let pin = CallPin::acquire(&self.pinned)?;
         let (tx, rx) = oneshot::channel::<Result<T>>();
-        let user_data = Box::into_raw(Box::new(SlotCall {
-            tx,
-            pin: CallPin(Some(Arc::clone(&self.pinned))),
-        })) as *mut c_void;
-        (
+        let user_data = Box::new(SlotCall { tx, pin });
+        Ok((
             user_data,
             SlotHandle {
                 rx,
                 abandon_cancel: cancel,
             },
-        )
+        ))
     }
 
     /// Minimal descriptor used when the live `descriptor` slot returns an
@@ -2022,9 +2347,9 @@ macro_rules! v2_op {
             request: Request<$ReqRust>,
             cancel: Option<CancellationToken>,
         ) -> Result<$ResRust> {
-            let req_ffi: ffi::$ReqFfi = $build(request);
             let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
-            let (user_data, call) = self.begin_call::<$ResRust>(cancel_handle.as_ref());
+            let (user_data, call) = self.begin_call::<$ResRust>(cancel_handle.as_ref())?;
+            let req_ffi: ffi::$ReqFfi = $build(request);
 
             extern "C" fn on_done(
                 status: i32,
@@ -2050,7 +2375,7 @@ macro_rules! v2_op {
                     &req_ffi,
                     cancel_ptr(&cancel_handle),
                     on_done,
-                    user_data,
+                    user_data.into_user_data(),
                 );
             }
             std::mem::forget(req_ffi);
@@ -2074,9 +2399,9 @@ macro_rules! v2_unit_op {
             request: Request<$ReqRust>,
             cancel: Option<CancellationToken>,
         ) -> Result<()> {
-            let req_ffi: ffi::$ReqFfi = $build(request);
             let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
-            let (user_data, call) = self.begin_call::<()>(cancel_handle.as_ref());
+            let (user_data, call) = self.begin_call::<()>(cancel_handle.as_ref())?;
+            let req_ffi: ffi::$ReqFfi = $build(request);
 
             extern "C" fn on_done(
                 _status: i32,
@@ -2098,11 +2423,63 @@ macro_rules! v2_unit_op {
                     &req_ffi,
                     cancel_ptr(&cancel_handle),
                     on_done,
-                    user_data,
+                    user_data.into_user_data(),
                 );
             }
             std::mem::forget(req_ffi);
             // Same borrowed-extensions reclaim as `v2_op!`. NULL-safe.
+            unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
+            let res = call.complete().await;
+            drop(cancel_handle);
+            res
+        }
+    };
+}
+
+/// Like [`v2_unit_op`] for a slot added inside the reserved ABI padding. A
+/// NULL slot is the compatibility spelling for an older vtable, so return
+/// `Unsupported` before allocating the FFI request.
+macro_rules! v2_optional_unit_op {
+    ($method:ident, $ReqRust:ty, $build:path, $ReqFfi:ident, $slot:ident) => {
+        async fn $method(
+            &self,
+            request: Request<$ReqRust>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<()> {
+            let slot = match self.vt().$slot {
+                Some(slot) => slot,
+                None => {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "foreign Layer does not support update_layer_config",
+                    ));
+                }
+            };
+            let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
+            let (user_data, call) = self.begin_call::<()>(cancel_handle.as_ref())?;
+            let req_ffi: ffi::$ReqFfi = $build(request);
+            let extensions = req_ffi.extensions;
+
+            extern "C" fn on_done(
+                _status: i32,
+                _result: *mut c_void,
+                error: *mut ffi::Error,
+                user_data: *mut c_void,
+            ) {
+                let decode = || decode_async_unit_result(_status, error);
+                unsafe { complete_call::<()>(user_data, decode) };
+            }
+
+            unsafe {
+                slot(
+                    self.state(),
+                    &req_ffi,
+                    cancel_ptr(&cancel_handle),
+                    on_done,
+                    user_data.into_user_data(),
+                );
+            }
+            std::mem::forget(req_ffi);
             unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
             let res = call.complete().await;
             drop(cancel_handle);
@@ -2116,6 +2493,56 @@ macro_rules! v2_unit_op {
 // macro that emits `async fn` inside an `#[async_trait]` impl is not seen
 // by the attribute expansion; the trait methods below forward to these.
 impl ForeignVtableLayer {
+    /// `current_access_token` through the required slot (validated non-NULL
+    /// at import). The decoder zeroes the ABI copy of the token.
+    async fn current_access_token_op(
+        &self,
+        request: Request<ConnectionKey>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
+        let (user_data, call) = self.begin_call::<AccessToken>(cancel_handle.as_ref())?;
+        let req_ffi = build_current_access_token(request);
+
+        extern "C" fn on_done(
+            status: i32,
+            result: *mut c_void,
+            error: *mut ffi::Error,
+            user_data: *mut c_void,
+        ) {
+            let decode = || {
+                decode_async_result(status, result as *mut ffi::AccessToken, error, |r| unsafe {
+                    Ok(marshal::auth::access_token_from_ffi(
+                        ffi::abi_alloc::abi_unbox(r),
+                    ))
+                })
+            };
+            // SAFETY: `user_data` is this call's `begin_call` allocation;
+            // `on_complete` fires once.
+            unsafe { complete_call::<AccessToken>(user_data, decode) };
+        }
+
+        let slot = self
+            .vt()
+            .current_access_token
+            .expect("current_access_token validated non-NULL at import");
+        let extensions = req_ffi.extensions;
+        unsafe {
+            slot(
+                self.state(),
+                &req_ffi,
+                cancel_ptr(&cancel_handle),
+                on_done,
+                user_data.into_user_data(),
+            );
+        }
+        std::mem::forget(req_ffi);
+        unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
+        let res = call.complete().await;
+        drop(cancel_handle);
+        res
+    }
+
     /// Attribute a row this plugin left unattributed, so a caller holding it can
     /// build the `ConnectionKey` that reaches it.
     ///
@@ -2279,26 +2706,6 @@ impl ForeignVtableLayer {
         marshal::payload::local_delegate_from_ffi
     );
     v2_op!(
-        list_op,
-        ListRequest,
-        ListPage,
-        build_list,
-        ListRequest,
-        list,
-        ListPage,
-        list_page_from_ffi
-    );
-    v2_op!(
-        list_versions_op,
-        ListVersionsRequest,
-        VersionPage,
-        build_list_versions,
-        ListVersionsRequest,
-        list_versions,
-        VersionPage,
-        version_page_from_ffi
-    );
-    v2_op!(
         get_latest_version_op,
         ReadRequest,
         ObjectInfo,
@@ -2325,6 +2732,13 @@ impl ForeignVtableLayer {
         DeleteDirectoryRequest,
         delete_directory
     );
+    v2_optional_unit_op!(
+        update_layer_config_op,
+        LayerConfigUpdateRequest,
+        build_update_layer_config,
+        UpdateLayerConfigRequest,
+        update_layer_config
+    );
     v2_op!(
         probe_op,
         LayerConnectionRequest,
@@ -2342,6 +2756,16 @@ impl ForeignVtableLayer {
         build_layer_connection,
         LayerConnectionRequest,
         add_connection,
+        Connection,
+        marshal::auth::connection_from_ffi
+    );
+    v2_op!(
+        replace_connection_op,
+        ReplaceConnectionRequest,
+        Connection,
+        build_replace_connection,
+        ReplaceConnectionRequest,
+        replace_connection,
         Connection,
         marshal::auth::connection_from_ffi
     );
@@ -2374,6 +2798,98 @@ impl ForeignVtableLayer {
     );
 }
 
+impl ForeignVtableLayer {
+    /// Open one of the two `ListEntryStream` slots (`list_stream`,
+    /// `list_versions`) and bridge the plugin's pull iterator onto a
+    /// `ListStream`.
+    ///
+    /// `invoke` builds the FFI request after admission, fires the slot, forgets it
+    /// (the v2 handshake moves nested request allocations into the Layer), and
+    /// reclaims the borrowed extensions block. The host always supplies an
+    /// open-time token, even when the caller supplied none: the private token
+    /// is what lets dropping a polled bridge wake a plugin `next_fn` that is
+    /// parked waiting for its next page. A caller's token is bridged onto
+    /// the running runtime; the private token needs none, so a listing can
+    /// be opened from any executor.
+    async fn open_entry_stream<F>(
+        &self,
+        cancel: Option<CancellationToken>,
+        invoke: F,
+    ) -> Result<ListStream>
+    where
+        F: FnOnce(
+            &ffi::LayerVTableV1,
+            *mut c_void,
+            *const ffi::CancelTokenFFI,
+            ffi::OnComplete,
+            Box<SlotCall<ffi::ListEntryStream>>,
+        ),
+    {
+        let stream_cancel = cancel.clone();
+        let cancel_handle = match cancel {
+            Some(token) => ffi::cancel_token_to_ffi(token),
+            None => ffi::CancelTokenHandle::private(),
+        };
+        let (user_data, call) = self.begin_call::<ffi::ListEntryStream>(Some(&cancel_handle))?;
+
+        extern "C" fn on_done(
+            status: i32,
+            result: *mut c_void,
+            error: *mut ffi::Error,
+            user_data: *mut c_void,
+        ) {
+            let decode = || {
+                decode_async_result(status, result as *mut ffi::ListEntryStream, error, |r| {
+                    Ok(unsafe { ffi::abi_alloc::abi_unbox(r) })
+                })
+            };
+            // SAFETY: `user_data` is this call's `begin_call` allocation,
+            // carrying a `Result<ffi::ListEntryStream>` sender; completion is
+            // exactly once.
+            unsafe { complete_call::<ffi::ListEntryStream>(user_data, decode) };
+        }
+
+        invoke(
+            self.vt(),
+            self.state(),
+            cancel_handle.as_ffi_ptr(),
+            on_done,
+            user_data,
+        );
+        let stream = call.complete().await?;
+        Ok(cancel_list_stream(
+            bridge_list_stream(stream, cancel_handle),
+            stream_cancel,
+        ))
+    }
+}
+
+impl ForeignVtableLayer {
+    fn backfill_root_owner(&self, mut info: RootInfo) -> RootInfo {
+        // A plugin that reports a connection but not `owning_target` (e.g. one
+        // built before the field) is filled host-side by the SAME
+        // leaf-ownership rule as `Layer::owning_target_for`'s default —
+        // `leaf_owning_target` (sole `owned_targets` entry, else name) — so a
+        // single-owned-target composite plugin resolves to its internal backend
+        // name, not this loaded layer's outer name, and the two copies of the
+        // rule cannot drift. A plugin that reports its own `owning_target` is
+        // respected.
+        //
+        // A `Connection` takes the NARROWER rule — `sole_owning_target`, with no
+        // name fallback — and `backfill_connection_owner` says why: a `RootInfo`
+        // carries the address it is about, so a caller handed an unroutable name
+        // still has `owning_target_for` to fall back on, and a connection parked
+        // in `AwaitingAuth` publishes no address and has no such recourse.
+        if info.owning_target.is_none() && info.connection_id.is_some() {
+            info.owning_target = Some(ovstorage_layer::leaf_owning_target(
+                &self.owned_targets(),
+                self.name(),
+            ));
+        }
+        info
+    }
+}
+
 #[async_trait::async_trait]
 impl Layer for ForeignVtableLayer {
     fn name(&self) -> &str {
@@ -2381,6 +2897,9 @@ impl Layer for ForeignVtableLayer {
     }
 
     fn descriptor(&self) -> LayerKindDescriptor {
+        let Ok(_pin) = CallPin::acquire(&self.pinned) else {
+            return self.synthetic_descriptor();
+        };
         let mut out = MaybeUninit::<ffi::LayerKindDescriptor>::uninit();
         unsafe {
             (self.vt().descriptor)(self.state(), out.as_mut_ptr());
@@ -2399,6 +2918,9 @@ impl Layer for ForeignVtableLayer {
     }
 
     fn owned_targets(&self) -> Vec<String> {
+        let Ok(_pin) = CallPin::acquire(&self.pinned) else {
+            return Vec::new();
+        };
         let mut out = MaybeUninit::<ffi::List<ffi::Str>>::uninit();
         unsafe {
             (self.vt().owned_targets)(self.state(), out.as_mut_ptr());
@@ -2409,15 +2931,95 @@ impl Layer for ForeignVtableLayer {
         }
     }
 
+    fn byte_cache_failure(&self, target: &str) -> Result<Option<Error>> {
+        let _pin = CallPin::acquire(&self.pinned)?;
+        let Some(query) = self.vt().byte_cache_failure else {
+            return Ok(None);
+        };
+        let target_ffi = marshal::primitive::str_ref_to_ffi(target);
+        let mut reason = std::ptr::null_mut();
+        let error = unsafe { query(self.state(), &target_ffi, &mut reason) };
+        let reason = if reason.is_null() {
+            None
+        } else {
+            Some(unsafe { marshal::error::from_ffi(ffi::abi_alloc::abi_unbox(reason)) })
+        };
+        if error.is_null() {
+            Ok(reason)
+        } else {
+            Err(unsafe { marshal::error::from_ffi(ffi::abi_alloc::abi_unbox(error)) })
+        }
+    }
+
+    fn invalidate_cached_metadata_subtree(&self, prefix: &Url) {
+        let Ok(_pin) = CallPin::acquire(&self.pinned) else {
+            return;
+        };
+        let mut prefix_ffi = marshal::address::object_address_to_ffi(prefix.clone());
+        let error =
+            unsafe { (self.vt().invalidate_cached_metadata_subtree)(self.state(), &prefix_ffi) };
+        unsafe { ffi::ovstorage_plugin_str_free(&mut prefix_ffi) };
+        if !error.is_null() {
+            let error = unsafe { marshal::error::from_ffi(ffi::abi_alloc::abi_unbox(error)) };
+            // The origin only, and the error's code rather than its message: a
+            // producer-supplied cache error can embed a key that embeds the
+            // raw swept URL — a signed query in a spelling the shared
+            // redaction pass does not recognize, a secret-bearing derived
+            // path — and this host must not write what the producer's own
+            // code withholds.
+            tracing::warn!(
+                layer = %self.name,
+                prefix = %redact::origin_only(prefix),
+                code = ?error.code(),
+                "foreign layer cache invalidation failed"
+            );
+        }
+    }
+
+    fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+        let query = self.vt().root_info_for_cached?;
+        // Decline if admission is contended. Releasing the pin uses only the
+        // teardown account's leaf mutex (never held across producer code).
+        let _pin = match CallPin::try_acquire(&self.pinned)? {
+            Ok(pin) => pin,
+            Err(error) => return Some(Err(error)),
+        };
+        // The embedded `Str` borrows the URL buffer; do not run its owning Drop.
+        let request = std::mem::ManuallyDrop::new(ffi::RootInfoForRequest {
+            struct_size: std::mem::size_of::<ffi::RootInfoForRequest>(),
+            extensions: extensions_to_ffi_ptr(cx),
+            url: ffi::Str {
+                ptr: url.as_str().as_ptr().cast_mut().cast(),
+                len: url.as_str().len(),
+            },
+            _reserved: [std::ptr::null_mut(); 8],
+        });
+        let mut result = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        let ready = unsafe { query(self.state(), &*request, &mut result, &mut error) };
+        unsafe { ffi::ovstorage_plugin_extensions_free(request.extensions.cast_mut()) };
+        if !ready {
+            return None;
+        }
+        match decode_async_result(0, result, error, |result| unsafe {
+            root_info_from_ffi(ffi::abi_alloc::abi_unbox(result))
+        }) {
+            // Backfill may query the producer's owned_targets slot. Leave
+            // that call and the owner projection to the async path.
+            Ok(info) if info.connection_id.is_some() && info.owning_target.is_none() => None,
+            other => Some(other),
+        }
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<RootInfo> {
-        let req_ffi = build_root_info_for(url, cx);
         let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
-        let (user_data, call) = self.begin_call::<RootInfo>(cancel_handle.as_ref());
+        let (user_data, call) = self.begin_call::<RootInfo>(cancel_handle.as_ref())?;
+        let req_ffi = build_root_info_for(url, cx);
 
         extern "C" fn on_done(
             status: i32,
@@ -2443,7 +3045,7 @@ impl Layer for ForeignVtableLayer {
                 &req_ffi,
                 cancel_ptr(&cancel_handle),
                 on_done,
-                user_data,
+                user_data.into_user_data(),
             );
         }
         std::mem::forget(req_ffi);
@@ -2451,31 +3053,11 @@ impl Layer for ForeignVtableLayer {
         unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
         let res = call.complete().await;
         drop(cancel_handle);
-        let mut info = res?;
-        // A plugin that reports a connection but not `owning_target` (e.g. one
-        // built before the field) is filled host-side by the SAME
-        // leaf-ownership rule as `Layer::owning_target_for`'s default —
-        // `leaf_owning_target` (sole `owned_targets` entry, else name) — so a
-        // single-owned-target composite plugin resolves to its internal backend
-        // name, not this loaded layer's outer name, and the two copies of the
-        // rule cannot drift. A plugin that reports its own `owning_target` is
-        // respected.
-        //
-        // A `Connection` takes the NARROWER rule — `sole_owning_target`, with no
-        // name fallback — and `backfill_connection_owner` says why: a `RootInfo`
-        // carries the address it is about, so a caller handed an unroutable name
-        // still has `owning_target_for` to fall back on, and a connection parked
-        // in `AwaitingAuth` publishes no address and has no such recourse.
-        if info.owning_target.is_none() && info.connection_id.is_some() {
-            info.owning_target = Some(ovstorage_layer::leaf_owning_target(
-                &self.owned_targets(),
-                self.name(),
-            ));
-        }
-        Ok(info)
+        res.map(|info| self.backfill_root_owner(info))
     }
 
     fn list_kinds(&self, cx: &Extensions) -> Result<Vec<LayerKindDescriptor>> {
+        let _pin = CallPin::acquire(&self.pinned)?;
         let extensions = extensions_to_ffi_ptr(cx);
         let mut out = MaybeUninit::<ffi::List<ffi::LayerKindDescriptor>>::uninit();
         let err = unsafe { (self.vt().list_kinds)(self.state(), extensions, out.as_mut_ptr()) };
@@ -2499,10 +3081,12 @@ impl Layer for ForeignVtableLayer {
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<(RootInfoSnapshot, Option<RootInfoUpdateStream>)> {
-        let req_ffi = build_list_address_roots(cx);
         let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
         let (user_data, call) = self
-            .begin_call::<(RootInfoSnapshot, Option<RootInfoUpdateStream>)>(cancel_handle.as_ref());
+            .begin_call::<(RootInfoSnapshot, Option<RootInfoUpdateStream>)>(
+                cancel_handle.as_ref(),
+            )?;
+        let req_ffi = build_list_address_roots(cx);
 
         // The producer hands back a heap `ListAddressRootsResult` pairing the
         // snapshot with a nullable change-stream pointer; the decoder splits it,
@@ -2537,7 +3121,7 @@ impl Layer for ForeignVtableLayer {
                 &req_ffi,
                 cancel_ptr(&cancel_handle),
                 on_done,
-                user_data,
+                user_data.into_user_data(),
             );
         }
         // Unlike the data-op requests, `ListAddressRootsRequest` carries no
@@ -2568,12 +3152,12 @@ impl Layer for ForeignVtableLayer {
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
-        let req_ffi = build_list_connections(cx);
         let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
         let (user_data, call) = self
             .begin_call::<(ConnectionSnapshot, Option<ConnectionUpdateStream>)>(
                 cancel_handle.as_ref(),
-            );
+            )?;
+        let req_ffi = build_list_connections(cx);
 
         // Split the heap `ListConnectionsResult` and bridge the connection
         // update stream the same way as `list_address_roots`.
@@ -2608,7 +3192,7 @@ impl Layer for ForeignVtableLayer {
                 &req_ffi,
                 cancel_ptr(&cancel_handle),
                 on_done,
-                user_data,
+                user_data.into_user_data(),
             );
         }
         // Unlike the data-op requests, `ListConnectionsRequest` carries no
@@ -2730,97 +3314,61 @@ impl Layer for ForeignVtableLayer {
     ) -> Result<LocalDelegate> {
         self.materialize_op(request, cancel).await
     }
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        self.list_op(request, cancel).await
-    }
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        // A foreign producer may use its language's default vtable, whose
-        // list_stream slot declines with Unsupported. Keep the original
-        // request so that outcome can take the same buffered compatibility
-        // path as the Rust Layer default.
-        let fallback_request = request.clone();
-        let stream_cancel = cancel.clone();
-        let req_ffi = build_list(request);
-        // Always provide an open-time token, even when the caller supplied
-        // none. The private token is what lets dropping a polled bridge wake a
-        // plugin `next_fn` that is parked waiting for its next page.
-        let cancel_handle = ffi::cancel_token_to_ffi(cancel.unwrap_or_default());
-        let (user_data, call) = self.begin_call::<ffi::ListEntryStream>(Some(&cancel_handle));
-
-        extern "C" fn on_done(
-            status: i32,
-            result: *mut c_void,
-            error: *mut ffi::Error,
-            user_data: *mut c_void,
-        ) {
-            let decode = || {
-                decode_async_result(status, result as *mut ffi::ListEntryStream, error, |r| {
-                    Ok(unsafe { ffi::abi_alloc::abi_unbox(r) })
-                })
+        self.open_entry_stream(cancel, move |vt, state, cancel_ptr, on_done, user_data| {
+            let req_ffi = build_list(request);
+            let extensions = req_ffi.extensions;
+            unsafe {
+                (vt.list_stream)(
+                    state,
+                    &req_ffi,
+                    cancel_ptr,
+                    on_done,
+                    user_data.into_user_data(),
+                )
             };
-            // SAFETY: `user_data` is this call's `begin_call` allocation,
-            // carrying a `Result<ffi::ListEntryStream>` sender; completion is
-            // exactly once.
-            unsafe { complete_call::<ffi::ListEntryStream>(user_data, decode) };
-        }
-
-        let vt = self.vt();
-        let extensions = req_ffi.extensions;
-        unsafe {
-            (vt.list_stream)(
-                self.state(),
-                &req_ffi,
-                cancel_handle.as_ffi_ptr(),
-                on_done,
-                user_data,
-            );
-        }
-        std::mem::forget(req_ffi);
-        // Same borrowed-extensions reclaim as `v2_op!`. NULL-safe.
-        unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
-        match call.complete().await {
-            Ok(stream) => Ok(cancel_list_stream(
-                bridge_list_stream(stream, cancel_handle),
-                stream_cancel,
-            )),
-            Err(error) if error.code() == ErrorCode::Unsupported => {
-                drop(cancel_handle);
-                let page = self.list(fallback_request, stream_cancel.clone()).await?;
-                if page.next_page_token.is_some() {
-                    return Err(Error::new(
-                        ErrorCode::Internal,
-                        "list returned a continuation token the buffered list_stream adapter cannot follow; implement list_stream natively",
-                    ));
-                }
-                let stream = Box::pin(futures::stream::iter(page.items.into_iter().map(Ok)));
-                Ok(cancel_list_stream(stream, stream_cancel))
-            }
-            Err(error) => Err(error),
-        }
+            std::mem::forget(req_ffi);
+            // Same borrowed-extensions reclaim as `v2_op!`. NULL-safe.
+            unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
+        })
+        .await
     }
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
-        self.list_versions_op(request, cancel).await
+    ) -> Result<ListStream> {
+        self.open_entry_stream(cancel, move |vt, state, cancel_ptr, on_done, user_data| {
+            let req_ffi = build_list_versions(request);
+            let extensions = req_ffi.extensions;
+            unsafe {
+                (vt.list_versions)(
+                    state,
+                    &req_ffi,
+                    cancel_ptr,
+                    on_done,
+                    user_data.into_user_data(),
+                )
+            };
+            std::mem::forget(req_ffi);
+            // Same borrowed-extensions reclaim as `v2_op!`. NULL-safe.
+            unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
+        })
+        .await
     }
+
+    async fn update_layer_config(
+        &self,
+        request: Request<LayerConfigUpdateRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        self.update_layer_config_op(request, cancel).await
+    }
+
     async fn get_latest_version(
         &self,
         request: Request<ReadRequest>,
@@ -2872,6 +3420,25 @@ impl Layer for ForeignVtableLayer {
         );
         Ok(connection)
     }
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let mut connection = self.replace_connection_op(request, cancel).await?;
+        Self::backfill_connection_owner(
+            &ovstorage_layer::sole_owning_target(&self.owned_targets()),
+            &mut connection,
+        );
+        Ok(connection)
+    }
+    async fn current_access_token(
+        &self,
+        request: Request<ConnectionKey>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        self.current_access_token_op(request, cancel).await
+    }
     async fn update_connection_credentials(
         &self,
         request: Request<UpdateConnectionCredentialsRequest>,
@@ -2912,57 +3479,157 @@ impl Layer for ForeignVtableLayer {
         request: Request<WatchDirectoryRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ChangeStream> {
+        unsafe extern "C" fn push_watch_event(
+            context: *mut c_void,
+            event: ffi::BackendChangeEvent,
+        ) {
+            let _marked = crate::runtime_thread::enter_runtime_thread();
+            // SAFETY: successful open gives the producer this context until terminal;
+            // the ABI serializes all callbacks for this sink.
+            let sink = unsafe { &*(context as *const PushSinkState) };
+            let event = unsafe { marshal::change::backend_change_event_from_ffi(event) }
+                .map(marshal::change::backend_change_event_to_change);
+            let mut status = sink.status.lock();
+            // Keep this gap's boundary fixed while the pre-gap queue drains. Dropping
+            // further events until Lapsed is emitted prevents an ongoing overflow
+            // from indefinitely delaying the marker or replaying stale events after it.
+            if status.overflow.is_some() {
+                return;
+            }
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(event)) =
+                sink.tx.try_send(event)
+            {
+                let since = match event {
+                    Ok(ChangeEvent::Object { at, .. }) => Some(at),
+                    Ok(ChangeEvent::Lapsed { since }) => since,
+                    Ok(ChangeEvent::Opened) | Err(_) => None,
+                };
+                // Receiver polling holds this lock too, so a full channel contains
+                // exactly this many events preceding the first discarded event.
+                status.overflow = Some(PushWatchOverflow {
+                    remaining: sink.tx.max_capacity(),
+                    since,
+                });
+            }
+        }
+
+        unsafe extern "C" fn push_watch_terminal(
+            context: *mut c_void,
+            step: u32,
+            error: *mut ffi::Error,
+        ) {
+            let _marked = crate::runtime_thread::enter_runtime_thread();
+            // SAFETY: terminal fires once, after the last event, transferring the
+            // context back to the consumer. Dropping it closes the event channel.
+            let sink = unsafe { Box::from_raw(context as *mut PushSinkState) };
+            match ffi::StreamStep::from_raw(step) {
+                Some(ffi::StreamStep::Failed) => {
+                    let error =
+                        unsafe { marshal::error::from_ffi(ffi::abi_alloc::abi_unbox(error)) };
+                    // Keep terminal failures outside the event queue regardless of its
+                    // available capacity. Only pre-gap events count toward draining an
+                    // overflow; its Lapsed marker must precede the terminal failure.
+                    sink.status.lock().terminal_error = Some(error);
+                }
+                Some(_) => {}
+                // A step no variant carries ends the watch with an error; `error`
+                // is not known to be an owned allocation, so it is not touched.
+                None => {
+                    sink.status.lock().terminal_error =
+                        Some(marshal::unknown_discriminant::<ffi::StreamStep>(step));
+                }
+            }
+        }
+
+        // Even a caller without a token must be able to cancel by dropping
+        // the stream or abandoning the open future.
+        let cancel_handle =
+            Some(cancel.map_or_else(ffi::CancelTokenHandle::private, ffi::cancel_token_to_ffi));
+        let (user_data, call) = self.begin_call::<()>(cancel_handle.as_ref())?;
+        let sink_pin = CallPin::acquire(&self.pinned)?;
         let req_ffi = build_watch_directory(request);
-        let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
-        let (user_data, call) = self.begin_call::<ChangeStream>(cancel_handle.as_ref());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let status = Arc::new(parking_lot::Mutex::new(PushWatchStatus::default()));
+        let sink = ffi::ChangeSink {
+            struct_size: std::mem::size_of::<ffi::ChangeSink>(),
+            context: Box::into_raw(Box::new(PushSinkState {
+                tx,
+                status: Arc::clone(&status),
+                // Keep the producer image and Layer alive through terminal.
+                _pin: sink_pin,
+            })) as *mut c_void,
+            on_event: push_watch_event,
+            on_terminal: push_watch_terminal,
+            _reserved: [std::ptr::null_mut(); 4],
+        };
+        let open_data = Box::into_raw(Box::new(PushWatchOpen {
+            user_data,
+            sink_context: sink.context,
+        })) as *mut c_void;
 
         extern "C" fn on_done(
             status: i32,
-            result: *mut c_void,
+            _result: *mut c_void,
             error: *mut ffi::Error,
             user_data: *mut c_void,
         ) {
+            // SAFETY: exactly one completion owns this open's allocation.
+            let open = unsafe { Box::from_raw(user_data as *mut PushWatchOpen) };
             let decode = || {
-                decode_async_result(
-                    status,
-                    result as *mut ffi::BackendChangeStream,
-                    error,
-                    |r| {
-                        Ok(change_stream_from_ffi(unsafe {
-                            ffi::abi_alloc::abi_unbox(r)
-                        }))
-                    },
-                )
+                let result = decode_async_unit_result(status, error);
+                if result.is_err() {
+                    // Failed opens never transfer sink ownership and never
+                    // invoke terminal, including when the caller has left.
+                    unsafe { drop(Box::from_raw(open.sink_context as *mut PushSinkState)) };
+                }
+                result
             };
-            // SAFETY: `user_data` is this call's `begin_call` allocation,
-            // carrying a `Result<ChangeStream>` sender; `on_complete` fires once.
-            unsafe { complete_call::<ChangeStream>(user_data, decode) };
+            // SAFETY: the wrapped pointer belongs to this unit-valued call.
+            unsafe { complete_call::<()>(open.user_data.into_user_data(), decode) };
         }
 
-        let vt = self.vt();
         let extensions = req_ffi.extensions;
+        // The call pin owns the Layer; this synchronous view must not drop it.
+        let owner = std::mem::ManuallyDrop::new(ffi::LayerHandle {
+            state: self.state(),
+            vtable: self.vt(),
+        });
         unsafe {
-            (vt.watch_directory)(
-                self.state(),
+            (self.vt().watch_directory_push.expect("validated push slot"))(
+                &*owner,
                 &req_ffi,
                 cancel_ptr(&cancel_handle),
+                &sink,
                 on_done,
-                user_data,
+                open_data,
             );
         }
         std::mem::forget(req_ffi);
-        // Same borrowed-extensions reclaim as `v2_op!`. NULL-safe.
         unsafe { ffi::ovstorage_plugin_extensions_free(extensions as *mut ffi::Extensions) };
-        let stream = call.complete().await?;
-        // Retain `cancel_handle` for the stream's lifetime instead of dropping
-        // it here: a host cancel must keep reaching the plugin token the
-        // stream polls. Dropping the returned stream drops the handle (aborts
-        // the bridge, tears down the transport). On the error arm the handle
-        // drops with the early return above.
-        Ok(Box::new(marshal::change::CancelGuardedChangeStream::new(
-            stream,
-            cancel_handle,
-        )) as ChangeStream)
+        call.complete().await?;
+
+        let stream = futures::stream::poll_fn(move |cx| {
+            let mut status = status.lock();
+            if let Some(overflow) = &status.overflow
+                && overflow.remaining == 0
+            {
+                let since = overflow.since;
+                status.overflow = None;
+                return std::task::Poll::Ready(Some(Ok(ChangeEvent::Lapsed { since })));
+            }
+            let item = std::task::ready!(rx.poll_recv(cx));
+            if item.is_some()
+                && let Some(overflow) = &mut status.overflow
+            {
+                overflow.remaining -= 1;
+            }
+            std::task::Poll::Ready(item.or_else(|| status.terminal_error.take().map(Err)))
+        });
+        // This owns the host-to-producer cancellation bridge until stream
+        // drop, which signals cancellation before releasing the receiver.
+        Ok(ChangeStream::from_stream(
+            marshal::change::CancelGuardedStream::new(stream, cancel_handle),
+        ))
     }
 
     async fn remove_connection(
@@ -2978,9 +3645,9 @@ impl Layer for ForeignVtableLayer {
         request: Request<AuthenticateRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<AuthEventStream> {
+        let cancel_handle = cancel.clone().map(ffi::cancel_token_to_ffi);
+        let (user_data, call) = self.begin_call::<AuthEventStream>(cancel_handle.as_ref())?;
         let req_ffi = build_authenticate(request);
-        let cancel_handle = cancel.map(ffi::cancel_token_to_ffi);
-        let (user_data, call) = self.begin_call::<AuthEventStream>(cancel_handle.as_ref());
 
         extern "C" fn on_done(
             status: i32,
@@ -3009,7 +3676,7 @@ impl Layer for ForeignVtableLayer {
                 &req_ffi,
                 cancel_ptr(&cancel_handle),
                 on_done,
-                user_data,
+                user_data.into_user_data(),
             );
         }
         std::mem::forget(req_ffi);
@@ -3040,20 +3707,786 @@ impl Layer for ForeignVtableLayer {
         // `cancel_handle` lives as long as the returned stream, so a host
         // cancel keeps reaching the plugin token that stream polls — the wait
         // an interactive auth flow parks on (browser round-trip, device-code
-        // poll) is inside the stream, not the call. Dropping the stream drops
-        // the handle (aborts the bridge, tears down the subscription). On the
-        // error arm the early return above drops the handle. The map above sits
-        // INSIDE this guard so cancellation still reaches the plugin's stream.
-        Ok(Box::new(marshal::change::CancelGuardedChangeStream::new(
-            stream,
-            cancel_handle,
-        )) as AuthEventStream)
+        // poll) is inside the stream. The guard also forwards an outstanding
+        // host cancellation synchronously before pulling or dropping the plugin stream.
+        Ok(Box::new(
+            marshal::change::CancelGuardedChangeStream::new(stream, cancel_handle)
+                .with_caller(cancel),
+        ) as AuthEventStream)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn panic_during_request_build<T, U>(_request: Request<T>) -> U {
+        assert_eq!(foreign_teardown_pending().in_flight_calls, 1);
+        panic!("request construction panicked");
+    }
+
+    impl ForeignVtableLayer {
+        v2_op!(
+            read_with_panicking_builder,
+            ReadRequest,
+            ReadResult,
+            panic_during_request_build,
+            ReadRequest,
+            read,
+            ReadResult,
+            marshal::payload::read_result_from_ffi
+        );
+        v2_unit_op!(
+            delete_with_panicking_builder,
+            DeleteRequest,
+            panic_during_request_build,
+            DeleteRequest,
+            delete
+        );
+        v2_optional_unit_op!(
+            update_config_with_panicking_builder,
+            LayerConfigUpdateRequest,
+            panic_during_request_build,
+            UpdateLayerConfigRequest,
+            update_layer_config
+        );
+    }
+
+    #[test]
+    fn request_build_unwind_releases_foreign_call_pins() {
+        // Other tests mint pins in this image, so exact unwind accounting runs
+        // in a child with only these calls in flight.
+        const CHILD: &str = "OVSTORAGE_FOREIGN_BUILD_UNWIND_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "consume_v2::tests::request_build_unwind_releases_foreign_call_pins",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "request build child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let baseline = foreign_teardown_pending();
+        assert!(baseline.is_settled());
+        let layer = ForeignVtableLayer {
+            pinned: Arc::new(ForeignLayerState {
+                keepalive: None,
+                // Request construction panics before any producer slot runs.
+                state: std::ptr::null_mut(),
+                vtable: &crate::thunks_v2::LAYER_VTABLE,
+            }),
+            name: "request-build-test".into(),
+            kinds_fallback: None,
+        };
+        let weak = Arc::downgrade(&layer.pinned);
+        for slot in 0..4 {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match slot {
+                0 => {
+                    let _ = futures::executor::block_on(layer.read_with_panicking_builder(
+                        Request::new(ReadRequest {
+                            address: Url::parse("memory://build/object").unwrap(),
+                            options: ReadOptions::default(),
+                        }),
+                        None,
+                    ));
+                }
+                1 => {
+                    let _ = futures::executor::block_on(layer.delete_with_panicking_builder(
+                        Request::new(DeleteRequest {
+                            address: Url::parse("memory://build/object").unwrap(),
+                            options: DeleteOptions::default(),
+                        }),
+                        None,
+                    ));
+                }
+                2 => {
+                    let _ =
+                        futures::executor::block_on(layer.update_config_with_panicking_builder(
+                            Request::new(LayerConfigUpdateRequest {
+                                target: "build".into(),
+                                key: "key".into(),
+                                value: ConfigValue::String("value".into()),
+                            }),
+                            None,
+                        ));
+                }
+                _ => {
+                    let _ = futures::executor::block_on(layer.open_entry_stream(
+                        None,
+                        |_, _, _, _, _pending_call| {
+                            panic_during_request_build::<(), ()>(Request::new(()));
+                        },
+                    ));
+                }
+            }))
+            .expect_err("each request builder panics before handing off the call");
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("request construction panicked"),
+            );
+            assert_eq!(foreign_teardown_pending(), baseline);
+            assert!(wait_for_foreign_teardown(Duration::ZERO));
+            assert_eq!(Arc::strong_count(&layer.pinned), 1);
+        }
+        drop(layer);
+        assert!(weak.upgrade().is_none(), "no leaked call pins retain state");
+    }
+
+    #[test]
+    fn foreign_teardown_snapshot_requires_both_counts_to_be_zero() {
+        for (in_flight_calls, pending_retirements, settled) in
+            [(0, 0, true), (1, 0, false), (0, 1, false), (1, 1, false)]
+        {
+            assert_eq!(
+                ForeignTeardownPending {
+                    in_flight_calls,
+                    pending_retirements,
+                }
+                .is_settled(),
+                settled,
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_teardown_accounts_for_calls_and_retirements() {
+        // The account is image-wide. Run this row alone so concurrent codec
+        // tests cannot change its relative baselines or keep its wait busy.
+        const CHILD: &str = "OVSTORAGE_FOREIGN_TEARDOWN_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "consume_v2::tests::foreign_teardown_accounts_for_calls_and_retirements",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "accounting child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        const BUDGET: Duration = Duration::from_secs(5);
+        fn settle_to(baseline: ForeignTeardownPending) {
+            let deadline = Instant::now() + BUDGET;
+            while foreign_teardown_pending() != baseline {
+                assert!(
+                    Instant::now() < deadline,
+                    "teardown did not return to {baseline:?}: {:?}",
+                    foreign_teardown_pending(),
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(wait_for_foreign_teardown(BUDGET));
+        }
+
+        let baseline = foreign_teardown_pending();
+        let (release, blocked) = mpsc::channel();
+        retire_off_thread(move || blocked.recv_timeout(BUDGET).unwrap());
+        assert_eq!(
+            foreign_teardown_pending(),
+            ForeignTeardownPending {
+                pending_retirements: baseline.pending_retirements + 1,
+                ..baseline
+            },
+        );
+        assert!(!wait_for_foreign_teardown(Duration::ZERO));
+        let started = Instant::now();
+        let timeout = Duration::from_millis(20);
+        assert!(!wait_for_foreign_teardown(timeout));
+        assert!(started.elapsed() >= timeout);
+        assert!(started.elapsed() < BUDGET);
+
+        let waiter = std::thread::spawn(|| wait_for_foreign_teardown(BUDGET));
+        release.send(()).unwrap();
+        settle_to(baseline);
+        assert!(waiter.join().unwrap());
+
+        struct BlockOnDrop {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Drop for BlockOnDrop {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.release
+                    .get_mut()
+                    .unwrap()
+                    .recv_timeout(BUDGET)
+                    .unwrap();
+            }
+        }
+
+        for abandoned in [false, true] {
+            let baseline = foreign_teardown_pending();
+            let (entered, dropping) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            // No slots are invoked. The keepalive's destructor gates state
+            // teardown after the last reference is released.
+            let layer = ForeignVtableLayer {
+                pinned: Arc::new(ForeignLayerState {
+                    keepalive: Some(Arc::new(BlockOnDrop {
+                        entered,
+                        release: Mutex::new(blocked),
+                    })),
+                    state: std::ptr::null_mut(),
+                    vtable: std::ptr::null(),
+                }),
+                name: "accounting-test".into(),
+                kinds_fallback: None,
+            };
+
+            // A completion while the Layer is alive releases a non-last pin.
+            let (data, handle) = layer.begin_call::<()>(None).unwrap();
+            assert_eq!(
+                foreign_teardown_pending().in_flight_calls,
+                baseline.in_flight_calls + 1,
+            );
+            assert!(!wait_for_foreign_teardown(Duration::ZERO));
+            // SAFETY: data is the sole outstanding begin_call::<()> allocation.
+            unsafe { complete_call(data.into_user_data(), || Ok(())) };
+            assert_eq!(foreign_teardown_pending(), baseline);
+            drop(handle);
+
+            let (data, handle) = layer.begin_call::<()>(None).unwrap();
+            let handle = if abandoned {
+                drop(handle);
+                None
+            } else {
+                Some(handle)
+            };
+            drop(layer);
+            // SAFETY: data is the sole outstanding begin_call::<()> allocation.
+            unsafe { complete_call(data.into_user_data(), || Ok(())) };
+            dropping.recv_timeout(BUDGET).unwrap();
+            assert_eq!(
+                foreign_teardown_pending(),
+                ForeignTeardownPending {
+                    // An abandoned outcome keeps its pin until release_in_place
+                    // finishes; normal completion hands state to retirement.
+                    in_flight_calls: baseline.in_flight_calls + usize::from(abandoned),
+                    pending_retirements: baseline.pending_retirements + 1,
+                },
+            );
+            assert!(!wait_for_foreign_teardown(Duration::ZERO));
+            release.send(()).unwrap();
+            settle_to(baseline);
+            drop(handle);
+        }
+    }
+
+    #[test]
+    fn foreign_call_admission_closes_before_existing_teardown_settles() {
+        // Admission closes permanently for this image. Isolate the test so
+        // refusing its late caller cannot affect another test's foreign calls.
+        const CHILD: &str = "OVSTORAGE_FOREIGN_ADMISSION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "consume_v2::tests::foreign_call_admission_closes_before_existing_teardown_settles",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "admission child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        use std::sync::mpsc;
+
+        const BUDGET: Duration = Duration::from_secs(5);
+        struct BlockOnDrop {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Drop for BlockOnDrop {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.release
+                    .get_mut()
+                    .unwrap()
+                    .recv_timeout(BUDGET)
+                    .unwrap();
+            }
+        }
+
+        let baseline = foreign_teardown_pending();
+        assert!(baseline.is_settled());
+        let (entered, dropping) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let layer = Arc::new(ForeignVtableLayer {
+            pinned: Arc::new(ForeignLayerState {
+                keepalive: Some(Arc::new(BlockOnDrop {
+                    entered,
+                    release: Mutex::new(blocked),
+                })),
+                state: std::ptr::null_mut(),
+                vtable: std::ptr::null(),
+            }),
+            name: "admission-test".into(),
+            kinds_fallback: None,
+        });
+        let (data, handle) = layer.begin_call::<()>(None).unwrap();
+        let admitted = foreign_teardown_pending();
+        assert_eq!(admitted.in_flight_calls, 1);
+
+        let (ready, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let late_layer = Arc::clone(&layer);
+        let late_caller = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            paused.recv_timeout(BUDGET).unwrap();
+            match late_layer.begin_call::<()>(None) {
+                Ok(_) => panic!("a late call was admitted after the fence closed"),
+                Err(error) => assert_eq!(error.code(), ErrorCode::Internal),
+            }
+        });
+        waiting.recv_timeout(BUDGET).unwrap();
+        close_foreign_call_admission();
+        close_foreign_call_admission();
+        resume.send(()).unwrap();
+        late_caller.join().unwrap();
+        assert_eq!(foreign_teardown_pending(), admitted);
+        assert!(!wait_for_foreign_teardown(Duration::ZERO));
+
+        // The admitted call completes only after closure. Its abandoned
+        // outcome registers retirement while the pin still keeps the account
+        // nonzero, so closure must keep admitting this teardown work.
+        drop(handle);
+        drop(layer);
+        // SAFETY: data is the sole outstanding begin_call::<()> allocation.
+        unsafe { complete_call(data.into_user_data(), || Ok(())) };
+        dropping.recv_timeout(BUDGET).unwrap();
+        assert_eq!(
+            foreign_teardown_pending(),
+            ForeignTeardownPending {
+                in_flight_calls: 1,
+                pending_retirements: 1,
+            },
+        );
+        assert!(!wait_for_foreign_teardown(Duration::from_millis(20)));
+        release.send(()).unwrap();
+        assert!(wait_for_foreign_teardown(BUDGET));
+        assert_eq!(foreign_teardown_pending(), baseline);
+
+        let layer = ForeignVtableLayer {
+            pinned: Arc::new(ForeignLayerState {
+                keepalive: None,
+                state: std::ptr::null_mut(),
+                vtable: std::ptr::null(),
+            }),
+            name: "after-settle-test".into(),
+            kinds_fallback: None,
+        };
+        match layer.begin_call::<()>(None) {
+            Ok(_) => panic!("a new Layer reopened the settled foreign-call account"),
+            Err(error) => assert_eq!(error.code(), ErrorCode::Internal),
+        }
+        assert_eq!(foreign_teardown_pending(), baseline);
+        assert!(wait_for_foreign_teardown(Duration::ZERO));
+    }
+
+    struct PushWatchStub {
+        sink: parking_lot::Mutex<Option<ffi::ChangeSink>>,
+        cancel: parking_lot::Mutex<Option<ffi::CancelTokenLocal>>,
+        ready: tokio::sync::Notify,
+        fail_open: bool,
+        drops: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PushWatchStub {
+        fn event(&self, index: usize) {
+            self.change(index, ChangeKind::Created);
+        }
+
+        fn change(&self, index: usize, kind: ChangeKind) {
+            let sink = self.sink.lock().expect("watch opened");
+            let event = BackendChangeEvent::Object {
+                address: Url::parse(&format!("stub://root/{index}")).unwrap(),
+                kind,
+                etag: Some(format!("etag-{index}")),
+                version: None,
+                size: Some(index as u64),
+                mtime: None,
+                at: std::time::SystemTime::UNIX_EPOCH,
+            };
+            unsafe {
+                (sink.on_event)(
+                    sink.context,
+                    marshal::change::backend_change_event_to_ffi(event),
+                );
+            }
+        }
+
+        fn finish(&self, failure: bool) {
+            let sink = self.sink.lock().take().expect("watch opened");
+            let (step, error) = if failure {
+                (
+                    ffi::StreamStep::Failed.to_raw(),
+                    ffi::abi_alloc::abi_box(marshal::error::to_ffi(&Error::new(
+                        ErrorCode::Internal,
+                        "watch failed",
+                    ))),
+                )
+            } else {
+                (ffi::StreamStep::Ended.to_raw(), std::ptr::null_mut())
+            };
+            unsafe { (sink.on_terminal)(sink.context, step, error) };
+            self.cancel.lock().take();
+        }
+    }
+
+    unsafe extern "C" fn push_stub_drop(state: *mut c_void) {
+        let stub = unsafe { Box::from_raw(state as *mut Arc<PushWatchStub>) };
+        stub.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn push_stub_name(_state: *mut c_void, out: *mut ffi::Str) {
+        unsafe { out.write(marshal::primitive::str_to_ffi("push-stub".into())) };
+    }
+
+    unsafe extern "C" fn push_stub_pull_declined(
+        _state: *mut c_void,
+        request: *const ffi::WatchDirectoryRequest,
+        _cancel: *const ffi::CancelTokenFFI,
+        on_complete: ffi::OnComplete,
+        user_data: *mut c_void,
+    ) {
+        drop(unsafe { std::ptr::read(request) });
+        crate::ffi_runtime::fire_complete_err(
+            Error::new(ErrorCode::Unsupported, "consumer must use the push slot"),
+            on_complete,
+            user_data,
+        );
+    }
+
+    unsafe extern "C" fn push_stub_open(
+        owner: *const ffi::LayerHandle,
+        request: *const ffi::WatchDirectoryRequest,
+        cancel: *const ffi::CancelTokenFFI,
+        sink: *const ffi::ChangeSink,
+        on_complete: ffi::OnComplete,
+        user_data: *mut c_void,
+    ) {
+        // Request fields transfer to the producer; extensions stay borrowed.
+        drop(unsafe { std::ptr::read(request) });
+        let stub = Arc::clone(unsafe { &*((*owner).state as *const Arc<PushWatchStub>) });
+        if stub.fail_open {
+            crate::ffi_runtime::fire_complete_err(
+                Error::new(ErrorCode::PermissionDenied, "watch admission denied"),
+                on_complete,
+                user_data,
+            );
+            return;
+        }
+        let sink = unsafe { *sink };
+        crate::ffi_runtime::spawn_async_push_thunk(
+            "push_stub_open",
+            crate::ffi_runtime::local_cancel(cancel),
+            on_complete,
+            user_data,
+            |_| Box::pin(async { Ok(ChangeStream::from_iter(std::iter::empty())) }),
+            move |_, cancel| {
+                *stub.cancel.lock() = cancel;
+                *stub.sink.lock() = Some(sink);
+                stub.ready.notify_one();
+            },
+        );
+    }
+
+    fn push_watch_stub(
+        fail_open: bool,
+        null_slot: bool,
+    ) -> (Arc<PushWatchStub>, Result<Arc<ForeignVtableLayer>>) {
+        let stub = Arc::new(PushWatchStub {
+            sink: parking_lot::Mutex::new(None),
+            cancel: parking_lot::Mutex::new(None),
+            ready: tokio::sync::Notify::new(),
+            fail_open,
+            drops: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut vtable =
+            unsafe { std::ptr::read(std::ptr::addr_of!(crate::thunks_v2::LAYER_VTABLE)) };
+        vtable.name = push_stub_name;
+        vtable.drop = push_stub_drop;
+        vtable.watch_directory = push_stub_pull_declined;
+        vtable.watch_directory_push = if null_slot {
+            None
+        } else {
+            Some(push_stub_open)
+        };
+        let handle = ffi::LayerHandle {
+            state: Box::into_raw(Box::new(Arc::clone(&stub))) as *mut c_void,
+            vtable: Box::leak(Box::new(vtable)),
+        };
+        (stub, ForeignVtableLayer::from_handle(handle, None))
+    }
+
+    fn push_watch_request() -> Request<WatchDirectoryRequest> {
+        Request::new(WatchDirectoryRequest {
+            prefix: Url::parse("stub://root/").unwrap(),
+            options: WatchDirectoryOptions::default(),
+        })
+    }
+
+    async fn open_push_stub(stub: &PushWatchStub, layer: &ForeignVtableLayer) -> ChangeStream {
+        let stream = layer
+            .watch_directory(push_watch_request(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), stub.ready.notified())
+            .await
+            .expect("producer installed sink after completion");
+        assert!(stream.is_push());
+        stream
+    }
+
+    #[test]
+    fn from_handle_rejects_null_push_slot_and_drops_handle() {
+        let (stub, result) = push_watch_stub(false, true);
+        let error = result.err().expect("NULL push slot must be refused");
+        assert_eq!(error.code(), ErrorCode::IncompatibleType);
+        assert_eq!(
+            error.message(),
+            "foreign LayerVTableV1 leaves watch_directory_push NULL"
+        );
+        assert_eq!(stub.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn foreign_push_watch_reports_overflow_and_resumes() {
+        use futures::StreamExt as _;
+
+        let (stub, layer) = push_watch_stub(false, false);
+        let layer = layer.unwrap();
+        let mut stream = open_push_stub(&stub, &layer).await.into_stream();
+        for index in 0..4096 {
+            stub.event(index);
+        }
+        // A relist after the gap finds object 0 absent. Its buffered Created
+        // must precede Lapsed so consuming live events cannot resurrect it.
+        stub.change(0, ChangeKind::Deleted);
+        for index in 0..4096 {
+            let ChangeEvent::Object {
+                address,
+                size,
+                etag,
+                ..
+            } = stream.next().await.unwrap().unwrap()
+            else {
+                panic!("buffered events must survive overflow");
+            };
+            assert_eq!(address.as_str(), format!("stub://root/{index}"));
+            assert_eq!(size, Some(index as u64));
+            assert_eq!(etag, Some(format!("etag-{index}")));
+            if index == 0 {
+                // Admission stays paused while the pre-gap events drain;
+                // this event is covered by the pending Lapsed as well.
+                stub.event(5000);
+            }
+        }
+        let ChangeEvent::Lapsed { since: Some(since) } = stream.next().await.unwrap().unwrap()
+        else {
+            panic!("overflow must follow pre-gap events and precede live events");
+        };
+        assert_eq!(since, std::time::SystemTime::UNIX_EPOCH);
+        // Admission resumes only after the consumer receives the gap marker.
+        stub.event(6000);
+        stub.finish(false);
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ChangeEvent::Object {
+                size: Some(6000),
+                ..
+            }
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn foreign_push_watch_bounds_each_gap_and_preserves_terminal_error() {
+        use futures::StreamExt as _;
+
+        let (stub, layer) = push_watch_stub(false, false);
+        let layer = layer.unwrap();
+        let mut stream = open_push_stub(&stub, &layer).await.into_stream();
+        for index in 0..4096 {
+            stub.event(index);
+        }
+        stub.change(0, ChangeKind::Deleted);
+        for index in 0..2048 {
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                ChangeEvent::Object { size: Some(size), .. } if size == index
+            ));
+        }
+        for index in 5000..7048 {
+            stub.event(index);
+        }
+        stub.change(5000, ChangeKind::Deleted);
+        for index in 2048..4096 {
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                ChangeEvent::Object { size: Some(size), .. } if size == index
+            ));
+        }
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ChangeEvent::Lapsed { .. }
+        ));
+        // The first gap ends after its original queue drains, even when
+        // more events arrive throughout that interval. A new overflow gets
+        // its own marker and cannot hide a failure behind the full queue.
+        for index in 8000..12096 {
+            stub.event(index);
+        }
+        stub.change(8000, ChangeKind::Deleted);
+        stub.finish(true);
+        for index in 8000..12096 {
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                ChangeEvent::Object { size: Some(size), .. } if size == index
+            ));
+        }
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ChangeEvent::Lapsed { .. }
+        ));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Internal);
+        assert_eq!(error.message(), "watch failed");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn foreign_push_watch_preserves_terminal_error_when_queue_is_full() {
+        use futures::StreamExt as _;
+
+        let (stub, layer) = push_watch_stub(false, false);
+        let layer = layer.unwrap();
+        let mut stream = open_push_stub(&stub, &layer).await.into_stream();
+        for index in 0..4096 {
+            stub.event(index);
+        }
+        stub.finish(true);
+        for _ in 0..4096 {
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                ChangeEvent::Object { .. }
+            ));
+        }
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Internal);
+        assert_eq!(error.message(), "watch failed");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn foreign_push_watch_reports_gap_before_failure_after_partial_drain() {
+        use futures::StreamExt as _;
+
+        for drained in [1, 2048, 4096] {
+            let (stub, layer) = push_watch_stub(false, false);
+            let layer = layer.unwrap();
+            let mut stream = open_push_stub(&stub, &layer).await.into_stream();
+            for index in 0..4096 {
+                stub.event(index);
+            }
+            stub.change(0, ChangeKind::Deleted);
+            for index in 0..drained {
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    ChangeEvent::Object { size: Some(size), .. } if size == index
+                ));
+            }
+            // The terminal arrives with free queue slots while the gap marker
+            // is still pending, including when all pre-gap events have drained.
+            stub.finish(true);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                for index in drained..4096 {
+                    assert!(matches!(
+                        stream.next().await.unwrap().unwrap(),
+                        ChangeEvent::Object { size: Some(size), .. } if size == index
+                    ));
+                }
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    ChangeEvent::Lapsed { since: Some(since) }
+                        if since == std::time::SystemTime::UNIX_EPOCH
+                ));
+                let error = stream.next().await.unwrap().unwrap_err();
+                assert_eq!(error.code(), ErrorCode::Internal);
+                assert_eq!(error.message(), "watch failed");
+                assert!(stream.next().await.is_none());
+            })
+            .await
+            .expect("buffered events, the gap, and terminal failure must all drain");
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_push_watch_drop_cancels_and_pins_layer_until_terminal() {
+        let (stub, layer) = push_watch_stub(false, false);
+        let layer = layer.unwrap();
+        let stream = open_push_stub(&stub, &layer).await;
+        let cancel = stub.cancel.lock().as_ref().unwrap().token_clone();
+        drop(layer);
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(5), cancel.cancelled())
+            .await
+            .expect("stream drop must cancel even without a caller token");
+        assert_eq!(stub.drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        stub.finish(false);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stub.drops.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal must release the Layer pin");
+        assert_eq!(stub.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn foreign_push_watch_open_failure_returns_error_without_stream() {
+        let (stub, layer) = push_watch_stub(true, false);
+        let layer = layer.unwrap();
+        let error = layer
+            .watch_directory(push_watch_request(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        assert_eq!(error.message(), "watch admission denied");
+        assert!(stub.sink.lock().is_none());
+        drop(layer);
+        assert_eq!(stub.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     /// A published root the URL parser rewrites is refused, not installed.
     ///
@@ -3249,8 +4682,8 @@ mod tests {
         _state: *mut c_void,
         _out_item: *mut ffi::BackendChangeEvent,
         _out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
-        ffi::StreamStep::Ended
+    ) -> u32 {
+        ffi::StreamStep::Ended.to_raw()
     }
 
     unsafe extern "C" fn counting_change_drop(state: *mut c_void) {
@@ -3369,8 +4802,8 @@ mod tests {
         _state: *mut c_void,
         _out_item: *mut ffi::RootInfoChange,
         _out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
-        ffi::StreamStep::Ended
+    ) -> u32 {
+        ffi::StreamStep::Ended.to_raw()
     }
 
     /// Connection-update stream mirror of [`counting_root_next`].
@@ -3378,8 +4811,8 @@ mod tests {
         _state: *mut c_void,
         _out_item: *mut ffi::ConnectionChange,
         _out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
-        ffi::StreamStep::Ended
+    ) -> u32 {
+        ffi::StreamStep::Ended.to_raw()
     }
 
     unsafe extern "C" fn counting_stream_drop(state: *mut c_void) {
@@ -3467,11 +4900,15 @@ mod tests {
 
     fn root_info_fixture(owning_target: Option<String>) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
             root: root_from_ffi_str("file:///data/root/").expect("the fixture root parses"),
             display_name: None,
             layer_kind: "file".to_string(),
             connection_id: Some(ConnectionId("c-1".into())),
             owning_target,
+            reads_in_place: false,
+            case_insensitive: false,
             capabilities: Capabilities::empty(),
             range_read_strategy: RangeReadStrategy::default(),
             source: RouteSource::ConnectionContributed {
@@ -3483,6 +4920,248 @@ mod tests {
             icon: None,
             user_metadata: UserMetadata::new(),
         }
+    }
+
+    /// The decode failed with the `Internal` error naming enum `D`.
+    fn assert_unknown<D: ffi::AbiDiscriminant, T: std::fmt::Debug>(result: Result<T>) {
+        let error = result.expect_err("an unknown discriminant must not decode");
+        assert_eq!(error.code(), ErrorCode::Internal, "{error:?}");
+        assert!(
+            error.message().contains(D::NAME),
+            "the error names {}: {error:?}",
+            D::NAME
+        );
+    }
+
+    /// A plugin writes every discriminant in a root as a raw integer. A value
+    /// no variant carries fails the root's decode with an `Internal` error
+    /// naming the enum; it is never read as the enum.
+    #[test]
+    fn root_info_with_an_unknown_discriminant_fails_to_decode() {
+        type Poke = fn(&mut ffi::RootInfo, u32);
+        type Case = (&'static str, fn() -> RouteSource, Poke);
+        let alias = || RouteSource::Alias {
+            to: root_from_ffi_str("file:///data/target/").expect("the alias target parses"),
+            alias_source: AliasSource::Static {
+                layer: ConfigLayer::Project,
+            },
+        };
+        let cases: [Case; 7] = [
+            (
+                "RangeReadStrategy",
+                || RouteSource::Static {
+                    layer: ConfigLayer::User,
+                },
+                |r, v| r.range_read_strategy = v,
+            ),
+            (
+                "AddressVisibility",
+                || RouteSource::Static {
+                    layer: ConfigLayer::User,
+                },
+                |r, v| r.visibility = v,
+            ),
+            (
+                "RouteSourceTag",
+                || RouteSource::Static {
+                    layer: ConfigLayer::User,
+                },
+                |r, v| r.source.tag = v,
+            ),
+            (
+                "ConfigLayer",
+                || RouteSource::Static {
+                    layer: ConfigLayer::User,
+                },
+                |r, v| r.source.layer = v,
+            ),
+            (
+                "AliasStateTag",
+                || RouteSource::Static {
+                    layer: ConfigLayer::User,
+                },
+                |r, v| {
+                    r.alias_state = ffi::Optional::some(ffi::AliasState {
+                        tag: v,
+                        reason: ffi::Optional::none(),
+                    })
+                },
+            ),
+            ("AliasSourceTag", alias, |r, v| {
+                // SAFETY: the alias fixture encodes a present alias source.
+                unsafe { r.source.alias_source.value.assume_init_mut() }.tag = v
+            }),
+            ("ConfigLayer", alias, |r, v| {
+                // SAFETY: the alias fixture encodes a present alias source.
+                unsafe { r.source.alias_source.value.assume_init_mut() }.layer = v
+            }),
+        ];
+        for bad in [99, u32::MAX] {
+            for (name, source, poke) in cases {
+                let mut fixture = root_info_fixture(None);
+                fixture.source = source();
+                let mut encoded = crate::thunks_v2::root_info_to_ffi(fixture);
+                poke(&mut encoded, bad);
+                let error = unsafe { root_info_from_ffi(encoded) }
+                    .expect_err("an unknown discriminant must not decode");
+                assert_eq!(error.code(), ErrorCode::Internal, "{name}: {error:?}");
+                assert!(error.message().contains(name), "{name}: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn update_frames_with_an_unknown_tag_fail_to_decode() {
+        for bad in [99, u32::MAX] {
+            let mut frame =
+                crate::thunks_v2::root_info_change_to_ffi(RootInfoChange::Added(Vec::new()));
+            frame.tag = bad;
+            assert_unknown::<ffi::RootInfoChangeTag, _>(unsafe {
+                root_info_change_from_ffi(frame)
+            });
+
+            let mut frame =
+                crate::thunks_v2::connection_change_to_ffi(ConnectionChange::Snapshot(Vec::new()));
+            frame.tag = bad;
+            assert_unknown::<ffi::ConnectionChangeTag, _>(unsafe {
+                connection_change_from_ffi(frame)
+            });
+        }
+    }
+
+    #[test]
+    fn layer_kind_descriptor_with_an_unknown_layer_type_fails_to_decode() {
+        for bad in [99, u32::MAX] {
+            let mut encoded = crate::thunks_v2::layer_kind_descriptor_to_ffi(LayerKindDescriptor {
+                kind: "unknown-type".into(),
+                layer_type: LayerType::Backend,
+                display_name: "Unknown type".into(),
+                description: None,
+                config_schema: Vec::new(),
+                credential_schema: Vec::new(),
+                credential_methods: Vec::new(),
+                icon: None,
+                accepts_connections: false,
+                supports_user_metadata: false,
+                auth_capable: false,
+            });
+            encoded.layer_type = bad;
+            assert_unknown::<ffi::LayerType, _>(unsafe { layer_kind_descriptor_from_ffi(encoded) });
+        }
+    }
+
+    #[test]
+    fn a_root_infos_case_bit_survives_the_round_trip() {
+        for case_insensitive in [false, true] {
+            let mut original = root_info_fixture(Some("file-owner".into()));
+            original.case_insensitive = case_insensitive;
+            let encoded = crate::thunks_v2::root_info_to_ffi(original.clone());
+            let decoded = unsafe { root_info_from_ffi(encoded) }.expect("root info decodes");
+            assert_eq!(decoded, original);
+        }
+    }
+
+    #[test]
+    fn a_zeroed_reserved_tail_decodes_as_case_sensitive() {
+        let mut original = root_info_fixture(Some("file-owner".into()));
+        original.case_insensitive = true;
+        let mut encoded = crate::thunks_v2::root_info_to_ffi(original.clone());
+        assert!(encoded.case_insensitive);
+        // An older producer zeroes this slot as part of its reserved tail.
+        encoded.case_insensitive = false;
+        original.case_insensitive = false;
+        let decoded = unsafe { root_info_from_ffi(encoded) }.expect("root info decodes");
+        assert_eq!(decoded, original);
+    }
+
+    /// `reads_in_place` crosses the ABI as bit 0 of the `flags` word that took
+    /// the last reserved tail slot, in both directions.
+    #[test]
+    fn a_root_infos_reads_in_place_bit_survives_the_round_trip() {
+        for reads_in_place in [false, true] {
+            let mut original = root_info_fixture(Some("file-owner".into()));
+            original.reads_in_place = reads_in_place;
+            let encoded = crate::thunks_v2::root_info_to_ffi(original.clone());
+            // Encoding is by bit, not by the bool's own value, so a producer
+            // that set several bits would still be read bit by bit.
+            assert_eq!(
+                encoded.flags,
+                if reads_in_place {
+                    ffi::RootInfo::READS_IN_PLACE
+                } else {
+                    0
+                }
+            );
+            let decoded = unsafe { root_info_from_ffi(encoded) }.expect("root info decodes");
+            assert_eq!(decoded, original);
+        }
+    }
+
+    /// A zeroed flag word — what a producer older than the word leaves in what
+    /// was its `_reserved` tail slot — decodes as "in-place reads not advertised",
+    /// and the rest of the root is untouched by that reading.
+    #[test]
+    fn a_zeroed_flags_tail_does_not_advertise_in_place_reads() {
+        let mut original = root_info_fixture(Some("file-owner".into()));
+        original.reads_in_place = true;
+        let mut encoded = crate::thunks_v2::root_info_to_ffi(original.clone());
+        assert_eq!(encoded.flags, ffi::RootInfo::READS_IN_PLACE);
+        encoded.flags = 0;
+        original.reads_in_place = false;
+        let decoded = unsafe { root_info_from_ffi(encoded) }.expect("root info decodes");
+        assert_eq!(decoded, original);
+    }
+
+    /// Bits this host has no layer field for are ignored rather than guessed
+    /// at: a route that advertises an unknown property still reports the known
+    /// ones accurately, and an unknown bit alone never turns caching off.
+    #[test]
+    fn unknown_flags_bits_decode_as_no_property() {
+        const UNKNOWN: u64 = 1 << 63;
+        for (flags, expected) in [
+            (UNKNOWN, false),
+            (UNKNOWN | ffi::RootInfo::READS_IN_PLACE, true),
+            (ffi::RootInfo::READS_IN_PLACE, true),
+            (0, false),
+        ] {
+            let original = root_info_fixture(Some("file-owner".into()));
+            let mut encoded = crate::thunks_v2::root_info_to_ffi(original.clone());
+            encoded.flags = flags;
+            let decoded = unsafe { root_info_from_ffi(encoded) }.expect("root info decodes");
+            assert_eq!(decoded.reads_in_place, expected, "flags {flags:#x}");
+            let encoded = crate::thunks_v2::root_info_to_ffi(decoded);
+            assert_eq!(
+                encoded.flags,
+                if expected {
+                    ffi::RootInfo::READS_IN_PLACE
+                } else {
+                    0
+                }
+            );
+            unsafe { root_info_from_ffi(encoded) }.expect("re-encoded root decodes");
+        }
+    }
+
+    /// The flag word is the frozen tail slot: it is where `_reserved[1]` was,
+    /// so a plugin built before it still writes those eight bytes as a null
+    /// pointer, and the size the host asks the producer to fill is unchanged.
+    #[test]
+    fn the_flags_word_is_the_root_infos_frozen_tail() {
+        assert_eq!(
+            core::mem::offset_of!(ffi::RootInfo, flags),
+            core::mem::offset_of!(ffi::RootInfo, services_refreshed_at_unix_nanos) + 8
+        );
+        assert_eq!(
+            core::mem::offset_of!(ffi::RootInfo, flags) + core::mem::size_of::<u64>(),
+            core::mem::size_of::<ffi::RootInfo>()
+        );
+        // `struct_size` is how a producer declares the layout it wrote, and the
+        // host's decode gate is `struct_size >= sizeof(RootInfo)`: reusing the
+        // tail slot keeps both sides' value, so a v29 plugin is not rejected as
+        // too small by this host nor by an older one.
+        let encoded = crate::thunks_v2::root_info_to_ffi(root_info_fixture(None));
+        assert_eq!(encoded.struct_size, core::mem::size_of::<ffi::RootInfo>());
+        unsafe { root_info_from_ffi(encoded) }.expect("root decodes");
     }
 
     /// A `RootInfo` carrying a target, encoded and decoded, keeps it verbatim,
@@ -3584,6 +5263,83 @@ mod tests {
         );
     }
 
+    /// The provider-set service fields cross the ABI; the host-stamped ones
+    /// do not, so a plugin cannot supply a realm or an auth connection.
+    #[test]
+    fn root_services_round_trip_without_host_stamped_fields() {
+        let mut fixture = root_info_fixture(None);
+        fixture.services_refreshed_at_unix_nanos = 1_700_000_000_000_000_000;
+        fixture.services = vec![crate::ServiceEntry {
+            kind: "nvidia.omniverse.live.v1alpha.LiveService".into(),
+            endpoint: "grpcs://live.example:443".into(),
+            transport: "grpc".into(),
+            tls: crate::TransportSecurity::Required,
+            source: crate::ServiceSource::Declared,
+            requested_realm: Some("discovery:https://storage.example/".into()),
+            auth_realm: Some("forged".into()),
+            auth_owning_target: Some("forged".into()),
+            auth_connection_id: Some(crate::ConnectionId("forged".into())),
+            provider: Some("forged".into()),
+            metadata: [("region".to_string(), "us".to_string())].into(),
+        }];
+        let encoded = crate::thunks_v2::root_info_to_ffi(fixture);
+        assert_eq!(encoded.services.len, 1);
+        let decoded = unsafe { root_info_from_ffi(encoded).expect("the fixture decodes") };
+        assert_eq!(
+            decoded.services_refreshed_at_unix_nanos,
+            1_700_000_000_000_000_000
+        );
+        assert_eq!(
+            decoded.services,
+            vec![crate::ServiceEntry {
+                kind: "nvidia.omniverse.live.v1alpha.LiveService".into(),
+                endpoint: "grpcs://live.example:443".into(),
+                transport: "grpc".into(),
+                tls: crate::TransportSecurity::Required,
+                source: crate::ServiceSource::Declared,
+                requested_realm: Some("discovery:https://storage.example/".into()),
+                metadata: [("region".to_string(), "us".to_string())].into(),
+                ..crate::ServiceEntry::default()
+            }]
+        );
+    }
+
+    /// A plugin writes `tls` and `source` as raw integers. A value no variant
+    /// carries (the unassigned source 1, or 7 in either field) drops that
+    /// entry and keeps the others; it is never read as an enum.
+    #[test]
+    fn service_entries_with_unknown_discriminants_are_dropped() {
+        for (tls, source) in [(None, Some(1)), (None, Some(7)), (Some(7), None)] {
+            let mut fixture = root_info_fixture(None);
+            fixture.services = ["acme.kept.v1.Kept", "acme.bad.v1.Bad"]
+                .into_iter()
+                .map(|kind| crate::ServiceEntry {
+                    kind: kind.into(),
+                    endpoint: "grpcs://svc.example:443".into(),
+                    transport: "grpc".into(),
+                    ..crate::ServiceEntry::default()
+                })
+                .collect();
+            let encoded = crate::thunks_v2::root_info_to_ffi(fixture);
+            assert_eq!(encoded.services.len, 2);
+            // SAFETY: the encoder allocated two entries at `ptr`.
+            let bad = unsafe { &mut *encoded.services.ptr.add(1) };
+            if let Some(tls) = tls {
+                bad.tls = tls;
+            }
+            if let Some(source) = source {
+                bad.source = source;
+            }
+            let decoded = unsafe { root_info_from_ffi(encoded).expect("the root still decodes") };
+            let kinds: Vec<_> = decoded.services.iter().map(|e| e.kind.as_str()).collect();
+            assert_eq!(
+                kinds,
+                ["acme.kept.v1.Kept"],
+                "tls {tls:?}, source {source:?}"
+            );
+        }
+    }
+
     /// The present-but-unwritten shape a C producer reaches by `calloc`: the
     /// encoder cannot produce it, so tests overwrite an absent field with it.
     fn unset_str() -> ffi::Optional<ffi::Str> {
@@ -3674,42 +5430,120 @@ mod tests {
         );
     }
 
-    /// A `next_page_token` the producer never wrote is `None`, so a lister
-    /// stops rather than re-issuing with an empty token; one it encoded as
-    /// empty on purpose survives, so the rule is a discrimination on the
-    /// encoding and not a length test.
+    // -----------------------------------------------------------------
+    // Runtime-thread marker on a foreign completion
+    // -----------------------------------------------------------------
+
+    /// Fails `delete` from a plain thread the producer starts, the way a plugin
+    /// completes from its own runtime.
+    unsafe extern "C" fn delete_on_plain_thread_slot(
+        _state: *mut c_void,
+        request: *const ffi::DeleteRequest,
+        _cancel: *const ffi::CancelTokenFFI,
+        on_complete: ffi::OnComplete,
+        user_data: *mut c_void,
+    ) {
+        let ffi::DeleteRequest { address, .. } = unsafe { std::ptr::read(request) };
+        drop(address);
+        let user_data = user_data as usize;
+        std::thread::spawn(move || {
+            // Complete only once the caller has polled and registered its waker.
+            let (polled, changed) = &PLAIN_THREAD_DELETE_POLLED;
+            let mut ready = polled.lock().unwrap();
+            while !*ready {
+                ready = changed.wait(ready).unwrap();
+            }
+            drop(ready);
+            crate::ffi_runtime::fire_complete_err(
+                Error::new(ErrorCode::NotFound, "stub delete"),
+                on_complete,
+                user_data as *mut c_void,
+            );
+        });
+    }
+
+    static PLAIN_THREAD_DELETE_POLLED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+    struct MarkerRecordingWaker {
+        woken_on_runtime_thread: std::sync::Mutex<Option<bool>>,
+        poller: std::thread::Thread,
+    }
+
+    impl std::task::Wake for MarkerRecordingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.woken_on_runtime_thread.lock().unwrap() =
+                Some(crate::runtime_thread::is_runtime_thread());
+            self.poller.unpark();
+        }
+    }
+
     #[test]
-    fn unset_page_token_payloads_decode_as_absent() {
-        let mut list = crate::thunks_v2::list_page_to_ffi(ListPage {
-            items: vec![],
-            next_page_token: None,
-        });
-        let mut versions = crate::thunks_v2::version_page_to_ffi(VersionPage {
-            items: vec![],
-            next_page_token: None,
-        });
-        assert!(!list.next_page_token.present);
-        assert!(!versions.next_page_token.present);
+    fn a_foreign_completion_marks_the_thread_it_arrives_on() {
+        let state = Box::into_raw(Box::new(StubLayerState {
+            frames: std::sync::Mutex::new(None),
+            layer_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stream_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pulls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            unmarked_pulls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })) as *mut c_void;
+        let mut vtable =
+            unsafe { std::ptr::read(std::ptr::addr_of!(crate::thunks_v2::LAYER_VTABLE)) };
+        vtable.drop = stub_layer_drop;
+        vtable.name = stub_layer_name;
+        vtable.delete = delete_on_plain_thread_slot;
+        let vtable = Box::leak(Box::new(vtable));
+        let layer = ForeignVtableLayer::from_handle(ffi::LayerHandle { state, vtable }, None)
+            .expect("import hand-built delete vtable");
 
-        list.next_page_token = unset_str();
-        versions.next_page_token = unset_str();
-        let list = unsafe { list_page_from_ffi(list).expect("the page decodes") };
-        let versions = unsafe { version_page_from_ffi(versions).expect("the page decodes") };
-        assert_eq!(list.next_page_token, None);
-        assert_eq!(versions.next_page_token, None);
+        let waker = Arc::new(MarkerRecordingWaker {
+            woken_on_runtime_thread: std::sync::Mutex::new(None),
+            poller: std::thread::current(),
+        });
+        let task_waker = std::task::Waker::from(Arc::clone(&waker));
+        let mut cx = std::task::Context::from_waker(&task_waker);
+        let request = Request::new(DeleteRequest {
+            address: Url::parse("stub://root/object").expect("fixture URL"),
+            options: Default::default(),
+        });
+        let mut call = std::pin::pin!(layer.delete(request, None));
+        loop {
+            match call.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(result) => {
+                    let error = result.expect_err("stub delete fails");
+                    assert_eq!(error.code(), ErrorCode::NotFound);
+                    break;
+                }
+                std::task::Poll::Pending => {
+                    let (polled, changed) = &PLAIN_THREAD_DELETE_POLLED;
+                    *polled.lock().unwrap() = true;
+                    changed.notify_all();
+                    std::thread::park();
+                }
+            }
+        }
+        assert_eq!(*waker.woken_on_runtime_thread.lock().unwrap(), Some(true));
+        assert!(!crate::runtime_thread::is_runtime_thread());
+    }
 
-        let list = crate::thunks_v2::list_page_to_ffi(ListPage {
-            items: vec![],
-            next_page_token: Some(String::new()),
+    #[test]
+    fn the_update_stream_bridge_thread_is_marked() {
+        use futures::StreamExt as _;
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observed);
+        let pulls = std::iter::from_fn(move || {
+            seen.lock()
+                .unwrap()
+                .push(crate::runtime_thread::is_runtime_thread());
+            None::<Result<()>>
         });
-        let versions = crate::thunks_v2::version_page_to_ffi(VersionPage {
-            items: vec![],
-            next_page_token: Some(String::new()),
-        });
-        let list = unsafe { list_page_from_ffi(list).expect("the page decodes") };
-        let versions = unsafe { version_page_from_ffi(versions).expect("the page decodes") };
-        assert_eq!(list.next_page_token, Some(String::new()));
-        assert_eq!(versions.next_page_token, Some(String::new()));
+        let stream = spawn_bridge_thread("ovs-test-bridge", pulls);
+        assert_eq!(futures::executor::block_on(stream.count()), 0);
+        assert_eq!(*observed.lock().unwrap(), [true]);
     }
 
     // -----------------------------------------------------------------
@@ -3718,7 +5552,7 @@ mod tests {
 
     enum StubListFrame {
         Item(Box<ObjectInfo>),
-        Error(ffi::StreamStep, Error),
+        Error(u32, Error),
         BlockUntilCancelled,
     }
 
@@ -3727,6 +5561,7 @@ mod tests {
         layer_drops: Arc<std::sync::atomic::AtomicUsize>,
         stream_drops: Arc<std::sync::atomic::AtomicUsize>,
         pulls: Arc<std::sync::atomic::AtomicUsize>,
+        unmarked_pulls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Drop for StubLayerState {
@@ -3741,6 +5576,7 @@ mod tests {
         cancel: Option<ffi::CancelTokenLocal>,
         stream_drops: Arc<std::sync::atomic::AtomicUsize>,
         pulls: Arc<std::sync::atomic::AtomicUsize>,
+        unmarked_pulls: Arc<std::sync::atomic::AtomicUsize>,
         terminal: bool,
     }
 
@@ -3775,14 +5611,19 @@ mod tests {
         state: *mut c_void,
         out_item: *mut ffi::ObjectInfo,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         let state = unsafe { &mut *(state as *mut StubListEntryState) };
         if state.terminal {
-            return ffi::StreamStep::Ended;
+            return ffi::StreamStep::Ended.to_raw();
         }
         state
             .pulls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !crate::runtime_thread::is_runtime_thread() {
+            state
+                .unmarked_pulls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if state
             .cancel
             .as_ref()
@@ -3795,16 +5636,16 @@ mod tests {
                     "stub listing cancelled",
                 )));
             }
-            return ffi::StreamStep::Failed;
+            return ffi::StreamStep::Failed.to_raw();
         }
         match state.frames.pop_front() {
             Some(StubListFrame::Item(item)) => {
                 unsafe { out_item.write(marshal::metadata::object_info_to_ffi(*item)) };
-                ffi::StreamStep::Yielded
+                ffi::StreamStep::Yielded.to_raw()
             }
             Some(StubListFrame::Error(step, error)) => {
                 unsafe { out_error.write(marshal::error::to_ffi(&error)) };
-                state.terminal = step == ffi::StreamStep::Failed;
+                state.terminal = step == ffi::StreamStep::Failed.to_raw();
                 step
             }
             Some(StubListFrame::BlockUntilCancelled) => {
@@ -3822,11 +5663,11 @@ mod tests {
                         "stub listing cancelled",
                     )));
                 }
-                ffi::StreamStep::Failed
+                ffi::StreamStep::Failed.to_raw()
             }
             None => {
                 state.terminal = true;
-                ffi::StreamStep::Ended
+                ffi::StreamStep::Ended.to_raw()
             }
         }
     }
@@ -3842,11 +5683,8 @@ mod tests {
         // extensions pointer remains borrowed and is reclaimed by the host
         // after this synchronous prologue returns.
         let request = unsafe { std::ptr::read(request) };
-        let ffi::ListRequest {
-            prefix, options, ..
-        } = request;
+        let ffi::ListRequest { prefix, .. } = request;
         drop(prefix);
-        drop(options);
 
         let layer = unsafe { &*(state as *const StubLayerState) };
         let frames = layer
@@ -3857,6 +5695,7 @@ mod tests {
             .expect("stub list_stream opened once");
         let stream_drops = Arc::clone(&layer.stream_drops);
         let pulls = Arc::clone(&layer.pulls);
+        let unmarked_pulls = Arc::clone(&layer.unmarked_pulls);
         let cancel_local = crate::ffi_runtime::local_cancel(cancel);
         crate::ffi_runtime::spawn_async_stream_thunk(
             "stub_list_stream",
@@ -3870,6 +5709,7 @@ mod tests {
                     cancel: cancel_guard,
                     stream_drops,
                     pulls,
+                    unmarked_pulls,
                     terminal: false,
                 });
                 Some(ffi::abi_alloc::AbiOwned::new(ffi::ListEntryStream {
@@ -3886,17 +5726,20 @@ mod tests {
         layer_drops: Arc<std::sync::atomic::AtomicUsize>,
         stream_drops: Arc<std::sync::atomic::AtomicUsize>,
         pulls: Arc<std::sync::atomic::AtomicUsize>,
+        unmarked_pulls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     fn list_stream_stub(frames: Vec<StubListFrame>) -> ListStreamStub {
         let layer_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stream_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unmarked_pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let state = Box::into_raw(Box::new(StubLayerState {
             frames: std::sync::Mutex::new(Some(frames.into())),
             layer_drops: Arc::clone(&layer_drops),
             stream_drops: Arc::clone(&stream_drops),
             pulls: Arc::clone(&pulls),
+            unmarked_pulls: Arc::clone(&unmarked_pulls),
         })) as *mut c_void;
 
         // Copy the complete in-tree vtable as inert padding, then replace the
@@ -3915,6 +5758,7 @@ mod tests {
             layer_drops,
             stream_drops,
             pulls,
+            unmarked_pulls,
         }
     }
 
@@ -3990,11 +5834,8 @@ mod tests {
         // Extensions remain borrowed and are reclaimed by the host after this
         // synchronous prologue returns.
         let request = unsafe { std::ptr::read(request) };
-        let ffi::ListRequest {
-            prefix, options, ..
-        } = request;
+        let ffi::ListRequest { prefix, .. } = request;
         drop(prefix);
-        drop(options);
 
         crate::ffi_runtime::fire_complete_err(
             Error::new(
@@ -4107,17 +5948,6 @@ mod tests {
             round_trip_descriptor(self.name())
         }
 
-        async fn list(
-            &self,
-            _request: Request<ListRequest>,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            Ok(ListPage {
-                items: self.entries.as_ref().clone(),
-                next_page_token: None,
-            })
-        }
-
         async fn list_stream(
             &self,
             _request: Request<ListRequest>,
@@ -4143,33 +5973,6 @@ mod tests {
         }
     }
 
-    struct BufferedOnlyRoundTripLayer {
-        entries: Vec<ObjectInfo>,
-        next_page_token: Option<String>,
-    }
-
-    #[async_trait::async_trait]
-    impl Layer for BufferedOnlyRoundTripLayer {
-        fn name(&self) -> &str {
-            "ffi-round-trip-buffered-only"
-        }
-
-        fn descriptor(&self) -> LayerKindDescriptor {
-            round_trip_descriptor(self.name())
-        }
-
-        async fn list(
-            &self,
-            _request: Request<ListRequest>,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            Ok(ListPage {
-                items: self.entries.clone(),
-                next_page_token: self.next_page_token.clone(),
-            })
-        }
-    }
-
     struct CountedListEntryState {
         inner: ffi::ListEntryStream,
         drops: Arc<std::sync::atomic::AtomicUsize>,
@@ -4179,7 +5982,7 @@ mod tests {
         state: *mut c_void,
         out_item: *mut ffi::ObjectInfo,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         let state = unsafe { &mut *(state as *mut CountedListEntryState) };
         unsafe { (state.inner.next_fn)(state.inner.state, out_item, out_error) }
     }
@@ -4294,18 +6097,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rust_produced_list_stream_matches_buffered_list_across_v17() {
+    async fn rust_produced_list_stream_round_trips_every_entry() {
         use futures::StreamExt as _;
 
         let observation = ScriptObservation::new();
+        let expected: Vec<_> = (0..384).map(list_info).collect();
         let layer = round_trip_layer(Arc::new(ScriptedListLayer::new(
             384,
             Arc::clone(&observation),
         )));
-        let buffered = layer
-            .list(list_stream_request(), None)
-            .await
-            .expect("buffered list across the ABI");
         let streamed = layer
             .list_stream(list_stream_request(), None)
             .await
@@ -4316,7 +6116,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()
             .expect("all streamed entries decode");
 
-        assert_eq!(streamed, buffered.items);
+        assert_eq!(streamed, expected);
         observation.wait_for_drop().await;
     }
 
@@ -4451,89 +6251,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn buffered_only_layer_default_serves_v17_round_trip_slot() {
-        use futures::StreamExt as _;
-
-        let expected: Vec<_> = (0..257).map(list_info).collect();
-        let layer = round_trip_layer(Arc::new(BufferedOnlyRoundTripLayer {
-            entries: expected.clone(),
-            next_page_token: None,
-        }));
-        let actual = layer
-            .list_stream(list_stream_request(), None)
-            .await
-            .expect("default list_stream opens across the ABI")
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()
-            .expect("default-adapted entries decode");
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unsupported_foreign_list_stream_adapts_the_buffered_list_slot() {
-        use futures::StreamExt as _;
-
-        let expected: Vec<_> = (0..257).map(list_info).collect();
-        let layer =
-            round_trip_layer_with_unsupported_list_stream(Arc::new(BufferedOnlyRoundTripLayer {
-                entries: expected.clone(),
-                next_page_token: None,
-            }));
-        let actual = layer
-            .list_stream(list_stream_request(), None)
-            .await
-            .expect("foreign Unsupported list_stream adapts list")
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()
-            .expect("buffered fallback entries decode");
-
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unsupported_foreign_list_stream_refuses_a_partial_buffered_list() {
-        let layer =
-            round_trip_layer_with_unsupported_list_stream(Arc::new(BufferedOnlyRoundTripLayer {
-                entries: vec![list_info(0)],
-                next_page_token: Some("foreign-token".into()),
-            }));
-        let result = layer.list_stream(list_stream_request(), None).await;
-        let error = match result {
-            Ok(_) => panic!("partial foreign listing unexpectedly became a stream"),
+    async fn unsupported_foreign_list_stream_surfaces_unsupported() {
+        let layer = round_trip_layer_with_unsupported_list_stream(Arc::new(
+            ScriptedListLayer::new(1, ScriptObservation::new()),
+        ));
+        let error = match layer.list_stream(list_stream_request(), None).await {
+            Ok(_) => panic!("a declining foreign list_stream slot must not open a stream"),
             Err(error) => error,
         };
-
-        assert_eq!(error.code(), ErrorCode::Internal);
-        assert!(error.message().contains("continuation token"));
+        assert_eq!(error.code(), ErrorCode::Unsupported);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unsupported_foreign_list_stream_preserves_open_time_cancellation() {
+    async fn rust_produced_list_versions_round_trips_across_the_abi() {
         use futures::StreamExt as _;
 
-        let layer =
-            round_trip_layer_with_unsupported_list_stream(Arc::new(BufferedOnlyRoundTripLayer {
-                entries: vec![list_info(0)],
-                next_page_token: None,
-            }));
-        let cancel = CancellationToken::new();
-        let mut stream = layer
-            .list_stream(list_stream_request(), Some(cancel.clone()))
+        let layer = round_trip_layer(Arc::new(ScriptedVersionsLayer));
+        let streamed = layer
+            .list_versions(
+                Request::new(ListVersionsRequest {
+                    address: Url::parse("test://root/a.bin").unwrap(),
+                    options: ListVersionsOptions::default(),
+                }),
+                None,
+            )
             .await
-            .expect("foreign Unsupported list_stream adapts list");
-        cancel.cancel();
+            .expect("streamed versions across the ABI")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .expect("all streamed versions decode");
+        assert_eq!(streamed, (0..3).map(list_info).collect::<Vec<_>>());
+    }
 
-        let error = stream
-            .next()
-            .await
-            .expect("cancellation emits one terminal frame")
-            .expect_err("a cancelled fallback cannot yield its buffered entry");
-        assert_eq!(error.code(), ErrorCode::Cancelled);
-        assert!(stream.next().await.is_none(), "cancellation is terminal");
+    struct ScriptedVersionsLayer;
+
+    #[async_trait::async_trait]
+    impl Layer for ScriptedVersionsLayer {
+        fn name(&self) -> &str {
+            "ffi-round-trip-versions"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            round_trip_descriptor(self.name())
+        }
+
+        async fn list_versions(
+            &self,
+            _request: Request<ListVersionsRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<ListStream> {
+            Ok(Box::pin(futures::stream::iter(
+                (0..3).map(list_info).map(Ok),
+            )))
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4586,6 +6358,7 @@ mod tests {
             cancel: None,
             stream_drops: Arc::clone(&stream_drops),
             pulls: Arc::clone(&pulls),
+            unmarked_pulls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             terminal: false,
         });
         let foreign_stream = ffi::ListEntryStream {
@@ -4658,6 +6431,12 @@ mod tests {
             1,
             "natural exhaustion must release the plugin iterator exactly once"
         );
+        assert_eq!(
+            stub.unmarked_pulls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the list-stream bridge thread pulls as a marked runtime thread"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4723,8 +6502,11 @@ mod tests {
         use futures::StreamExt as _;
 
         for (step, code) in [
-            (ffi::StreamStep::Failed, ErrorCode::Internal),
-            (ffi::StreamStep::TransientError, ErrorCode::Transient),
+            (ffi::StreamStep::Failed.to_raw(), ErrorCode::Internal),
+            (
+                ffi::StreamStep::TransientError.to_raw(),
+                ErrorCode::Transient,
+            ),
         ] {
             let stub = list_stream_stub(vec![
                 StubListFrame::Error(step, Error::new(code, "stub stream error")),
@@ -4756,5 +6538,483 @@ mod tests {
                 "terminal errors release plugin state"
             );
         }
+    }
+
+    struct ReplacementRecordingLayer {
+        seen: std::sync::Mutex<Vec<Request<ReplaceConnectionRequest>>>,
+        successor: Connection,
+    }
+
+    #[async_trait::async_trait]
+    impl Layer for ReplacementRecordingLayer {
+        fn name(&self) -> &str {
+            "replacement-owner"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            LayerKindDescriptor {
+                accepts_connections: true,
+                ..round_trip_descriptor(self.name())
+            }
+        }
+
+        async fn replace_connection(
+            &self,
+            request: Request<ReplaceConnectionRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<Connection> {
+            let missing = request.input.key.id.0 == "missing";
+            self.seen.lock().unwrap().push(request);
+            if missing {
+                return Err(Error::new(ErrorCode::NotFound, "incumbent missing"));
+            }
+            Ok(self.successor.clone())
+        }
+    }
+
+    fn replacement_request(id: &str) -> Request<ReplaceConnectionRequest> {
+        let mut request = Request::new(ReplaceConnectionRequest {
+            key: ConnectionKey {
+                target: "replacement-owner".into(),
+                id: ConnectionId(id.into()),
+            },
+            connection: ConnectionRequest {
+                backend_kind: "replacement-kind".into(),
+                config: [(
+                    "endpoint".into(),
+                    ConfigValue::String("https://new.example/".into()),
+                )]
+                .into_iter()
+                .collect(),
+                credentials: SecretBundle {
+                    fields: [(
+                        "token".into(),
+                        SecretValue::Bytes(SecretBytes(b"successor-secret".to_vec())),
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+                persist: true,
+                display_name: Some("Successor".into()),
+            },
+        });
+        request
+            .extensions
+            .insert("test.replacement", b"context".to_vec());
+        request
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replace_connection_round_trips_and_backfills_only_missing_owner() {
+        for owner in [None, Some("explicit-owner".to_string())] {
+            let recorder = Arc::new(ReplacementRecordingLayer {
+                seen: std::sync::Mutex::new(Vec::new()),
+                successor: Connection {
+                    id: ConnectionId("successor".into()),
+                    backend_kind: "replacement-kind".into(),
+                    display_name: "Successor".into(),
+                    source: ConnectionSource::Runtime { persisted: true },
+                    capabilities: Capabilities::empty(),
+                    current_addresses: vec![Url::parse("https://new.example/").unwrap()],
+                    auth_state: ConnectionAuthState::Anonymous,
+                    last_probed: None,
+                    user_metadata: UserMetadata::default(),
+                    owning_target: owner.clone(),
+                    access_mode: None,
+                    visible: None,
+                    realm: None,
+                },
+            });
+            let layer = round_trip_layer(recorder.clone());
+            let request = replacement_request("incumbent");
+            let result = layer
+                .replace_connection(request.clone(), None)
+                .await
+                .unwrap();
+            let mut expected = recorder.successor.clone();
+            expected.owning_target = Some(owner.unwrap_or_else(|| "replacement-owner".into()));
+            assert_eq!(result, expected);
+
+            let rejected = layer
+                .replace_connection(replacement_request("missing"), None)
+                .await
+                .expect_err("the producer rejection crosses the ABI");
+            assert_eq!(rejected.code(), ErrorCode::NotFound);
+
+            let seen = recorder.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].input, request.input);
+            assert_eq!(
+                seen[0].extensions.get("test.replacement"),
+                Some(b"context".as_slice())
+            );
+            assert_eq!(seen[1].input, replacement_request("missing").input);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replace_connection_default_is_unsupported_across_the_vtable() {
+        let layer = round_trip_layer(Arc::new(ConfigRecordingLayer {
+            seen: std::sync::Mutex::new(Vec::new()),
+        }));
+        let error = layer
+            .replace_connection(replacement_request("incumbent"), None)
+            .await
+            .expect_err("the default replacement slot fails closed");
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+    }
+
+    // -----------------------------------------------------------------
+    // update_layer_config across the Layer vtable
+    // -----------------------------------------------------------------
+
+    /// Owns the name `config-owner`, records every update that reaches it, and
+    /// rejects the key `bad` so an error code crosses the ABI as well.
+    struct ConfigRecordingLayer {
+        seen: std::sync::Mutex<Vec<LayerConfigUpdateRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Layer for ConfigRecordingLayer {
+        fn name(&self) -> &str {
+            "config-owner"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            round_trip_descriptor(self.name())
+        }
+
+        async fn update_layer_config(
+            &self,
+            request: Request<LayerConfigUpdateRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<()> {
+            let input = request.input;
+            let rejected = input.key == "bad";
+            self.seen.lock().unwrap().push(input);
+            if rejected {
+                return Err(Error::new(ErrorCode::InvalidArgument, "bad key"));
+            }
+            Ok(())
+        }
+    }
+
+    fn layer_config_update(key: &str, value: ConfigValue) -> Request<LayerConfigUpdateRequest> {
+        Request::new(LayerConfigUpdateRequest {
+            target: "config-owner".to_string(),
+            key: key.to_string(),
+            value,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_layer_config_round_trips_through_the_layer_vtable() {
+        let recorder = Arc::new(ConfigRecordingLayer {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let layer = round_trip_layer(recorder.clone());
+
+        let updates = [
+            layer_config_update("max_attempts", ConfigValue::Int(3)),
+            layer_config_update("initial_delay_ms", ConfigValue::String("20".into())),
+            layer_config_update("max_delay_ms", ConfigValue::Toml("50".into())),
+            layer_config_update("enabled", ConfigValue::Bool(true)),
+        ];
+        for update in &updates {
+            layer
+                .update_layer_config(update.clone(), None)
+                .await
+                .expect("the update crosses the vtable and succeeds");
+        }
+        let rejected = layer
+            .update_layer_config(layer_config_update("bad", ConfigValue::Int(0)), None)
+            .await
+            .expect_err("the producer's rejection crosses the vtable");
+        assert_eq!(rejected.code(), ErrorCode::InvalidArgument);
+
+        let mut expected: Vec<_> = updates.into_iter().map(|update| update.input).collect();
+        expected.push(layer_config_update("bad", ConfigValue::Int(0)).input);
+        assert_eq!(*recorder.seen.lock().unwrap(), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_null_update_layer_config_slot_answers_unsupported() {
+        let recorder = Arc::new(ConfigRecordingLayer {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let handle = crate::thunks_v2::export_handle(recorder.clone());
+        let state = handle.state;
+        std::mem::forget(handle);
+
+        // An older producer's vtable leaves the slot NULL.
+        let mut vtable =
+            unsafe { std::ptr::read(std::ptr::addr_of!(crate::thunks_v2::LAYER_VTABLE)) };
+        vtable.update_layer_config = None;
+        let layer = ForeignVtableLayer::from_handle(
+            ffi::LayerHandle {
+                state,
+                vtable: Box::leak(Box::new(vtable)),
+            },
+            None,
+        )
+        .expect("import a foreign layer without update_layer_config");
+
+        let error = layer
+            .update_layer_config(
+                layer_config_update("max_delay_ms", ConfigValue::String("50".into())),
+                None,
+            )
+            .await
+            .expect_err("a NULL slot declines");
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        assert!(recorder.seen.lock().unwrap().is_empty());
+    }
+
+    struct CacheFailureLayer(Error);
+
+    #[async_trait::async_trait]
+    impl Layer for CacheFailureLayer {
+        fn name(&self) -> &str {
+            "optional-cache"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            round_trip_descriptor("byte_cache")
+        }
+
+        fn byte_cache_failure(&self, target: &str) -> Result<Option<Error>> {
+            match target {
+                "optional-cache" => Ok(Some(self.0.clone())),
+                "query-error" => Err(Error::new(ErrorCode::Internal, "query unavailable")),
+                "panic" => panic!("diagnostic query panicked"),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn byte_cache_failure_round_trips_without_becoming_a_query_error() {
+        let reason = Error::new(
+            ErrorCode::StateRootUnavailable,
+            "cannot open cache index at /cache/state/index.sqlite",
+        )
+        .with_next_action("repair the cache root and rebuild the stack");
+        let layer = round_trip_layer(Arc::new(CacheFailureLayer(reason.clone())));
+        assert_eq!(
+            layer.byte_cache_failure("optional-cache").unwrap(),
+            Some(reason),
+        );
+        assert_eq!(layer.byte_cache_failure("another-cache").unwrap(), None);
+        assert_eq!(
+            layer.byte_cache_failure("query-error").unwrap_err(),
+            Error::new(ErrorCode::Internal, "query unavailable"),
+        );
+        let panic = layer.byte_cache_failure("panic").unwrap_err();
+        assert_eq!(panic.code(), ErrorCode::Internal);
+        assert!(panic.message().contains("byte_cache_failure"));
+    }
+
+    #[test]
+    fn a_null_byte_cache_failure_slot_reports_no_retained_failure() {
+        let mut handle = crate::thunks_v2::export_handle(Arc::new(CacheFailureLayer(Error::new(
+            ErrorCode::StateRootUnavailable,
+            "unavailable cache",
+        ))));
+        let mut vtable = Box::new(unsafe { std::ptr::read(handle.vtable) });
+        vtable.byte_cache_failure = None;
+        handle.vtable = Box::leak(vtable);
+        let layer = ForeignVtableLayer::from_handle(handle, None).unwrap();
+        assert_eq!(layer.byte_cache_failure("optional-cache").unwrap(), None);
+        drop(layer);
+    }
+
+    #[test]
+    fn synchronous_foreign_slots_share_admission_and_teardown_accounting() {
+        // Closing admission is permanent, and the counts are image-wide.
+        // Keep the blocked producer and all count assertions in one child.
+        const CHILD: &str = "OVSTORAGE_SYNC_FOREIGN_ADMISSION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "consume_v2::tests::synchronous_foreign_slots_share_admission_and_teardown_accounting",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "synchronous admission child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        const BUDGET: Duration = Duration::from_secs(5);
+        struct Observation {
+            entered: mpsc::Sender<usize>,
+            release: Mutex<mpsc::Receiver<()>>,
+            blocking: AtomicBool,
+            calls: [AtomicUsize; 6],
+            drops: AtomicUsize,
+        }
+        impl Observation {
+            fn enter(&self, slot: usize) {
+                self.calls[slot].fetch_add(1, Ordering::SeqCst);
+                if self.blocking.load(Ordering::SeqCst) {
+                    self.entered.send(slot).unwrap();
+                    self.release.lock().unwrap().recv_timeout(BUDGET).unwrap();
+                }
+            }
+        }
+        struct SyncLayer(Arc<Observation>);
+        impl Drop for SyncLayer {
+            fn drop(&mut self) {
+                self.0.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait::async_trait]
+        impl Layer for SyncLayer {
+            fn name(&self) -> &str {
+                self.0.enter(0);
+                "sync-admission"
+            }
+
+            fn descriptor(&self) -> LayerKindDescriptor {
+                self.0.enter(1);
+                round_trip_descriptor("producer-kind")
+            }
+
+            fn owned_targets(&self) -> Vec<String> {
+                self.0.enter(2);
+                vec!["producer-target".into()]
+            }
+
+            fn invalidate_cached_metadata_subtree(&self, _prefix: &Url) {
+                self.0.enter(3);
+            }
+
+            fn list_kinds(&self, _cx: &Extensions) -> Result<Vec<LayerKindDescriptor>> {
+                self.0.enter(4);
+                Ok(vec![round_trip_descriptor("producer-kind")])
+            }
+
+            fn byte_cache_failure(&self, _target: &str) -> Result<Option<Error>> {
+                self.0.enter(5);
+                Ok(None)
+            }
+        }
+
+        let (entered, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let observed = Arc::new(Observation {
+            entered,
+            release: Mutex::new(blocked),
+            blocking: AtomicBool::new(true),
+            calls: std::array::from_fn(|_| AtomicUsize::new(0)),
+            drops: AtomicUsize::new(0),
+        });
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_observed = Arc::clone(&fallback_calls);
+        let producer = Arc::new(SyncLayer(Arc::clone(&observed)));
+        let importer = std::thread::spawn(move || {
+            ForeignVtableLayer::from_handle_with_fallback(
+                crate::thunks_v2::export_handle(producer),
+                None,
+                Some(Box::new(move || {
+                    fallback_observed.fetch_add(1, Ordering::SeqCst);
+                    Some(round_trip_descriptor("fallback-kind"))
+                })),
+            )
+            .expect("import the synchronous producer")
+        });
+        let pending_call = ForeignTeardownPending {
+            in_flight_calls: 1,
+            pending_retirements: 0,
+        };
+        assert_eq!(waiting.recv_timeout(BUDGET).unwrap(), 0);
+        assert_eq!(foreign_teardown_pending(), pending_call);
+        assert!(!wait_for_foreign_teardown(Duration::from_millis(20)));
+        release.send(()).unwrap();
+        let layer = importer.join().unwrap();
+        assert!(wait_for_foreign_teardown(Duration::ZERO));
+
+        for slot in 1..=5 {
+            let caller_layer = Arc::clone(&layer);
+            let caller = std::thread::spawn(move || match slot {
+                1 => assert_eq!(caller_layer.descriptor().kind, "producer-kind"),
+                2 => assert_eq!(caller_layer.owned_targets(), ["producer-target"]),
+                3 => caller_layer.invalidate_cached_metadata_subtree(
+                    &Url::parse("stub://root/prefix/").unwrap(),
+                ),
+                4 => assert_eq!(
+                    caller_layer.list_kinds(&Extensions::default()).unwrap()[0].kind,
+                    "producer-kind",
+                ),
+                5 => assert!(
+                    caller_layer
+                        .byte_cache_failure("optional-cache")
+                        .unwrap()
+                        .is_none()
+                ),
+                _ => unreachable!(),
+            });
+            assert_eq!(waiting.recv_timeout(BUDGET).unwrap(), slot);
+            assert_eq!(foreign_teardown_pending(), pending_call);
+            assert!(!wait_for_foreign_teardown(Duration::ZERO));
+
+            if slot == 5 {
+                // Keep one admitted call blocked across closure. Every late
+                // operation must be refused without entering producer code.
+                observed.blocking.store(false, Ordering::SeqCst);
+                close_foreign_call_admission();
+                assert_eq!(layer.name(), "sync-admission");
+                assert_eq!(layer.descriptor().kind, "sync-admission");
+                assert!(layer.owned_targets().is_empty());
+                layer.invalidate_cached_metadata_subtree(
+                    &Url::parse("stub://root/prefix/").unwrap(),
+                );
+                assert_eq!(
+                    layer.list_kinds(&Extensions::default()).unwrap_err().code(),
+                    ErrorCode::Internal,
+                );
+                assert_eq!(
+                    layer
+                        .byte_cache_failure("optional-cache")
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::Internal,
+                );
+                let refused = ForeignVtableLayer::from_handle(
+                    crate::thunks_v2::export_handle(Arc::new(SyncLayer(Arc::clone(&observed)))),
+                    None,
+                )
+                .err()
+                .expect("import refuses its name slot after closure");
+                assert_eq!(refused.code(), ErrorCode::Internal);
+                assert_eq!(observed.drops.load(Ordering::SeqCst), 1);
+                assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+                for calls in &observed.calls {
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                }
+                assert_eq!(foreign_teardown_pending(), pending_call);
+            }
+
+            release.send(()).unwrap();
+            caller.join().unwrap();
+            assert!(wait_for_foreign_teardown(Duration::ZERO));
+        }
+
+        // Refusal still permits the trusted producer drop slot to dispose
+        // both the rejected import above and this existing Layer.
+        drop(layer);
+        assert_eq!(observed.drops.load(Ordering::SeqCst), 2);
+        assert!(foreign_teardown_pending().is_settled());
+        assert_eq!(crate::thunks_v2::live_export_count(), 0);
     }
 }

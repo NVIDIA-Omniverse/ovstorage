@@ -38,7 +38,7 @@ than the stack.
 | `ovstorage_doctor` | `ovstorage doctor --json` | Agent-friendly health/config summary. |
 | `ovstorage_capabilities` | `ovstorage list-backends` plus `ovstorage list-routes` | MCP reports capabilities for one prefix. |
 | `ovstorage_stat` | `ovstorage stat ADDRESS` | Same object-info surface; `versioned_address` is the CLI's `--versioned-address`. |
-| `ovstorage_list` | `ovstorage list PREFIX` | Pagination is explicit in MCP via `next_page_token`; `versioned_address` is the CLI's `--versioned-address`. |
+| `ovstorage_list` | `ovstorage list PREFIX` | MCP collects the streamed listing up to `max_results` and reports `truncated`; the CLI streams entries as they arrive. `versioned_address` is the CLI's `--versioned-address`. |
 | `ovstorage_read` | `ovstorage read ADDRESS` | MCP returns base64 bytes and requires `max_bytes`. |
 | `ovstorage_materialize` | `ovstorage read ADDRESS -o FILE` | MCP returns a leased local path; CLI writes a caller-owned file. |
 | `ovstorage_release` | none | Releases an MCP materialize lease. |
@@ -53,9 +53,7 @@ than the stack.
 | `ovstorage_address_roots_list` | `ovstorage list-routes` | Direct root listing for agents. |
 
 Unsupported MCP gaps in v0: diff, sync, `list-versions`,
-`get-latest-version`, `check-access`, `watch-directory`, and cache/state
-diagnostic commands such as `cache-status`, `cache-doctor`, and
-`state-status`.
+`get-latest-version`, `check-access`, and `watch-directory`.
 
 ## Diagnostics
 
@@ -80,15 +78,18 @@ diagnostic commands such as `cache-status`, `cache-doctor`, and
   etag, `etag_strength` (`"strong"`, `"weak"`, or `null` when unspecified),
   version, metadata maps, and directory shape when present.
 - `ovstorage_list` takes `{ "prefix": string, "recursive"?: bool,
-  "max_results"?: int, "page_token"?: string, "full_metadata"?: bool,
-  "versioned_address"?: bool }`.
-  Returns `{ "items": [], "next_page_token"?: string }`; each item includes
-  the same nullable `versioned_address`, etag and `etag_strength` declaration
-  as `stat`.
+  "max_results"?: int, "full_metadata"?: bool, "versioned_address"?: bool }`.
+  The listing is a stream on the library side; the tool collects it up to
+  `max_results` (default 1000) and returns `{ "items": [], "truncated": bool }`.
+  `truncated: true` means the prefix holds more entries than were returned,
+  so `items` is a prefix of the listing, never the whole directory. There is
+  no continuation token: narrow the prefix, raise `max_results`, or walk one
+  level at a time. Each item includes the same nullable `versioned_address`,
+  etag and `etag_strength` declaration as `stat`.
 - `ovstorage_read` takes `{ "address": string, "max_bytes": int,
   "if_match"?: string, "range_start"?: int, "range_end"?: int }`. `max_bytes`
   is required. `if_match` is the bare etag string from a prior `stat` or
-  `read`; mismatches surface as `ObjectModified`. Returns base64 bytes plus
+  `read`; mismatches surface as `PreconditionFailed`. Returns base64 bytes plus
   object info.
 - `ovstorage_materialize` takes `{ "address": string, "ttl_seconds"?: int }`.
   Returns a leased local path plus object info. Call `ovstorage_release` when
@@ -96,11 +97,9 @@ diagnostic commands such as `cache-status`, `cache-doctor`, and
 - `ovstorage_release` takes `{ "lease_id": string }` and idempotently releases
   a materialized local-path lease.
 
-`full_metadata` and `versioned_address` are cost knobs, not inclusion lists.
-Leaving one clear says "spend no extra round-trips on this"; setting it says
-"I will pay". A backend that already has the value in hand returns it either
-way, so an absent field means "the backend has none" only when you asked, and
-a present field does not mean you asked. With `versioned_address` set, a
+For `ovstorage_stat` and `ovstorage_list`, `"full_metadata": true` requests size, modification time, etag, effective permissions and last writer. Omitting it or passing `false` requests the plain result. Backends may also return fields they have on hand.
+
+With `versioned_address` set, a
 versioning backend returns the pinned address for every object it versions;
 an absent `versioned_address` under the flag means the backend does not
 version this object.
@@ -143,6 +142,13 @@ Three concrete shapes are used across the write-side tools:
   "if_source"?: string, "if_dest"?: object, "message"?: string }`.
 - `ovstorage_move` takes `{ "src": string, "dest": string,
   "if_source"?: string, "if_dest"?: object, "message"?: string }`.
+
+The object info that `ovstorage_write` and `ovstorage_copy` return may carry
+`versioned_address`, the pin of the version that operation created; the S3,
+Azure and GCS backends fill it. `null` there means only that the result
+supplies no known pin. It does not establish that the object is unversioned
+or that versioning is off, and a later `ovstorage_stat` reports the version
+current at that time, which another writer may have created.
 
 ### Examples
 

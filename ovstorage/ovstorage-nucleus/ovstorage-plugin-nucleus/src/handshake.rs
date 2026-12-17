@@ -5,14 +5,17 @@
 //!
 //! Multi-leg flow:
 //! 1. SOWS-connect to discovery (`{ws,wss}://{server}/omni/discovery`).
-//! 2. `DiscoverySearch::find` for the `Tokens` and `Connection` interfaces.
-//! 3. SOWS-connect to `Tokens`; exchange credentials for a session `Auth` envelope.
+//! 2. `DiscoverySearch::find` for the `Connection` interface, and for `Tokens`
+//!    when the selected credential method needs an auth exchange.
+//! 3. SOWS-connect to `Tokens` when required; exchange credentials for a session
+//!    `Auth` envelope.
 //! 4. ConnLib-connect to `Connection`; `authorize_token` with the access_token to land
 //!    `connection_id`, `lft_address`, `lft_threshold`, and session tokens.
 //! 5. Build `LftClient` from that `Auth` and wrap the ConnLib transport in `RuntimeOps`.
 //!
-//! Three entry points: `establish_api_token`, `establish_username_password`,
-//! `establish_interactive_auth`. All converge on `complete_session`.
+//! Four entry points: `establish_access_token`, `establish_api_token`,
+//! `establish_username_password`, and `establish_interactive_auth`. All
+//! converge on `complete_session`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,9 +28,10 @@ use nucleus_auth::generated::{Credentials, Tokens};
 use nucleus_auth::types::{Auth as TokensAuth, AuthStatus};
 use nucleus_client::LftClient;
 use nucleus_client::types::{Auth as ConnectionAuth, StatusType};
-use nucleus_discovery::types::{SearchResult, TransportSettings};
+use nucleus_discovery::types::SearchResult;
 use nucleus_discovery::{
-    discovery_url, generated::DiscoverySearch, make_query, supported_transports, url_from_transport,
+    discovery_url, generated::DiscoverySearch, is_local_cleartext, make_query,
+    supported_transports, url_from_transport,
 };
 use nucleus_transport::{ConnLibTransport, SowsTransport, Subscription};
 use ovstorage_plugin::{
@@ -56,10 +60,14 @@ pub(crate) struct HandshakeOutput {
 pub(crate) struct NucleusSession {
     #[allow(dead_code)]
     pub access_token: String,
-    /// `None` on the api-token branch when the server returns no refresh_token;
-    /// in that case refresh falls back to re-`auth_with_api_token`.
+    /// `None` on caller-supplied access-token sessions and on the api-token branch
+    /// when the server returns no refresh_token; access-token sessions require a
+    /// caller replacement, while api-token sessions fall back to re-
+    /// `auth_with_api_token`.
     pub refresh_token: Option<String>,
     /// SOWS URL for `Tokens`, cached from discovery (stable per deployment).
+    /// Empty for caller-supplied access-token sessions, which do not use
+    /// the `Tokens` interface.
     pub tokens_url: String,
     pub principal: String,
 }
@@ -194,7 +202,7 @@ pub(crate) async fn establish_interactive_auth(
             return None;
         }
     };
-    let tokens_transport = match SowsTransport::connect(&endpoints.tokens_url).await {
+    let tokens_transport = match crate::net::connect_sows(&endpoints.tokens_url).await {
         Ok(transport) => transport,
         Err(err) => {
             push(Ok(AuthEvent::Failed {
@@ -421,7 +429,7 @@ async fn discover_auth_endpoints(config: &NucleusConfig) -> Result<InteractiveAu
         .clone()
         .unwrap_or_else(|| discovery_url(&config.server));
     tracing::debug!(plugin = "nucleus", endpoint = %discovery_endpoint, "connecting to nucleus discovery");
-    let discovery = SowsTransport::connect(&discovery_endpoint)
+    let discovery = crate::net::connect_sows(&discovery_endpoint)
         .await
         .map_err(|err| {
             Error::new(
@@ -432,36 +440,14 @@ async fn discover_auth_endpoints(config: &NucleusConfig) -> Result<InteractiveAu
 
     let sows_transports = supported_transports::<SowsTransport>();
 
-    let (credentials_settings, credentials_meta) =
-        find_interface(&discovery, credentials_spec(), &sows_transports).await?;
-    let credentials_url = url_from_transport(&credentials_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Credentials transport settings missing host/port",
-        )
-    })?;
-    let login_url = credentials_meta
-        .as_ref()
-        .and_then(|m| m.get("login_url"))
-        .map(|raw| substitute_login_url_host(raw, &config.server));
-
-    let (tokens_settings, _) = find_interface(&discovery, tokens_spec(), &sows_transports).await?;
-    let tokens_url = url_from_transport(&tokens_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Tokens transport settings missing host/port",
-        )
-    })?;
+    let (credentials_url, login_url) =
+        find_interface(config, &discovery, credentials_spec(), &sows_transports).await?;
+    let (tokens_url, _) =
+        find_interface(config, &discovery, tokens_spec(), &sows_transports).await?;
 
     let connlib_transports = supported_transports::<ConnLibTransport>();
-    let (connection_settings, _) =
-        find_interface(&discovery, connection_spec(), &connlib_transports).await?;
-    let connection_url = url_from_transport(&connection_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Connection transport settings missing host/port",
-        )
-    })?;
+    let (connection_url, _) =
+        find_interface(config, &discovery, connection_spec(), &connlib_transports).await?;
 
     drop(discovery);
     Ok(InteractiveAuthEndpoints {
@@ -470,6 +456,28 @@ async fn discover_auth_endpoints(config: &NucleusConfig) -> Result<InteractiveAu
         connection_url,
         login_url,
     })
+}
+
+/// Discover only the ConnLib endpoint needed to authorize a caller-supplied
+/// access token. The token is already a Nucleus access token, so this path
+/// does not call any SOWS credential-exchange method.
+async fn discover_connection_endpoint(config: &NucleusConfig) -> Result<String> {
+    let discovery_endpoint = config
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| discovery_url(&config.server));
+    let discovery = crate::net::connect_sows(&discovery_endpoint)
+        .await
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Transient,
+                format!("Nucleus discovery connect failed ({discovery_endpoint}): {err:#}"),
+            )
+        })?;
+    let connlib_transports = supported_transports::<ConnLibTransport>();
+    let (connection_url, _) =
+        find_interface(config, &discovery, connection_spec(), &connlib_transports).await?;
+    Ok(connection_url)
 }
 
 /// Replace `*` in a discovery-supplied login URL with the connecting hostname
@@ -498,7 +506,7 @@ pub(crate) async fn establish_api_token(
         .endpoint
         .clone()
         .unwrap_or_else(|| discovery_url(&config.server));
-    let discovery = SowsTransport::connect(&discovery_endpoint)
+    let discovery = crate::net::connect_sows(&discovery_endpoint)
         .await
         .map_err(|err| {
             Error::new(
@@ -508,29 +516,42 @@ pub(crate) async fn establish_api_token(
         })?;
 
     let sows_transports = supported_transports::<SowsTransport>();
-    let (tokens_settings, _) = find_interface(&discovery, tokens_spec(), &sows_transports).await?;
-    let tokens_url = url_from_transport(&tokens_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Tokens transport settings missing host/port",
-        )
-    })?;
+    let (tokens_url, _) =
+        find_interface(config, &discovery, tokens_spec(), &sows_transports).await?;
 
     // Discover Connection up-front so the discovery socket can drop before `auth_with_api_token`.
     let connlib_transports = supported_transports::<ConnLibTransport>();
-    let (connection_settings, _) =
-        find_interface(&discovery, connection_spec(), &connlib_transports).await?;
-    let connection_url = url_from_transport(&connection_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Connection transport settings missing host/port",
-        )
-    })?;
+    let (connection_url, _) =
+        find_interface(config, &discovery, connection_spec(), &connlib_transports).await?;
 
     tracing::debug!("exchanging API token");
-    let tokens_auth = exchange_api_token(&tokens_url, &api_token).await?;
+    let tokens_auth = exchange_api_token(config, &tokens_url, &api_token).await?;
     tracing::debug!("API token exchanged, establishing session");
     complete_session(config, tokens_url, &connection_url, tokens_auth).await
+}
+
+/// Bring up a ConnLib session from an already-minted Nucleus access token.
+///
+/// Unlike `establish_api_token`, this path never calls
+/// `Tokens.auth_with_api_token`: the supplied token is passed to
+/// `Connection.authorize_token` unchanged.
+pub(crate) async fn establish_access_token(
+    config: &NucleusConfig,
+    bundle: &SecretBundle,
+) -> Result<HandshakeOutput> {
+    let access_token = access_token_from_bundle(bundle)?;
+    let connection_url = discover_connection_endpoint(config).await?;
+    complete_session(
+        config,
+        String::new(),
+        &connection_url,
+        TokensAuth {
+            status: AuthStatus::OK,
+            access_token: Some(access_token),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// Drive the full username+password auth handshake.
@@ -555,7 +576,7 @@ pub(crate) async fn establish_username_password(
 
     let endpoints = discover_auth_endpoints(config).await?;
 
-    let credentials_transport = SowsTransport::connect(&endpoints.credentials_url)
+    let credentials_transport = crate::net::connect_sows(&endpoints.credentials_url)
         .await
         .map_err(|err| {
             Error::new(
@@ -567,26 +588,19 @@ pub(crate) async fn establish_username_password(
             )
         })?;
 
-    let client_id = format!("ovstorage-plugin-nucleus/{}", env!("CARGO_PKG_VERSION"));
-    let auth = Credentials::auth(
-        &credentials_transport,
-        username,
-        password,
-        None,
-        Some(client_id),
-    )
-    .await
-    .map_err(|err| {
-        Error::new(
-            ErrorCode::Transient,
-            format!("Nucleus Credentials.auth call failed: {err:#}"),
-        )
-        .with_context(ErrorContext::Auth {
-            connection_id: ConnectionId(String::new()),
-            reason: Some("credentials_auth_call_failed".into()),
-            expired_at: None,
-        })
-    })?;
+    let auth = authenticate_credentials(&credentials_transport, config, username, password)
+        .await
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Transient,
+                format!("Nucleus Credentials.auth call failed: {err:#}"),
+            )
+            .with_context(ErrorContext::Auth {
+                connection_id: ConnectionId(String::new()),
+                reason: Some("credentials_auth_call_failed".into()),
+                expired_at: None,
+            })
+        })?;
 
     match auth.status {
         AuthStatus::OK => {
@@ -709,7 +723,7 @@ pub(crate) async fn try_warm_continue(
         .endpoint
         .clone()
         .unwrap_or_else(|| discovery_url(&config.server));
-    let discovery = SowsTransport::connect(&discovery_endpoint)
+    let discovery = crate::net::connect_sows(&discovery_endpoint)
         .await
         .map_err(|err| {
             Error::new(
@@ -717,14 +731,19 @@ pub(crate) async fn try_warm_continue(
                 format!("Nucleus discovery connect failed ({discovery_endpoint}): {err:#}"),
             )
         })?;
+    warm_continue_from_discovery(config, discovery, refresh_token).await
+}
+
+/// Resolve the Tokens endpoint and release the discovery transport before the refresh grant.
+pub(crate) async fn warm_continue_from_discovery<T: nucleus_transport::Transport + Sync>(
+    config: &NucleusConfig,
+    discovery: T,
+    refresh_token: String,
+) -> Result<HandshakeOutput> {
     let sows_transports = supported_transports::<SowsTransport>();
-    let (tokens_settings, _) = find_interface(&discovery, tokens_spec(), &sows_transports).await?;
-    let tokens_url = url_from_transport(&tokens_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Tokens transport settings missing host/port",
-        )
-    })?;
+    let (tokens_url, _) = find_interface(config, &discovery, tokens_spec(), &sows_transports)
+        .await
+        .map_err(refresh_discovery_error)?;
     drop(discovery);
 
     // refresh_session takes the refresh_token branch when prior_session.refresh_token is Some,
@@ -738,54 +757,55 @@ pub(crate) async fn try_warm_continue(
     refresh_session(config, &SecretBundle::default(), &prior).await
 }
 
-/// Refresh round-trip: prefers `refresh_token` if present, falls back to
-/// re-running `auth_with_api_token`. Returns a fresh `HandshakeOutput`
-/// bound to a new ConnLib socket.
+/// Refresh round-trip for sessions that support plugin-managed refresh.
+/// Refresh-token grants take precedence; sessions without a refresh token
+/// fall back to re-running `auth_with_api_token`. Caller-supplied access-token
+/// sessions have no plugin-managed refresh path and return `AuthExpired` so
+/// the caller can provide a replacement token. Returns a fresh
+/// `HandshakeOutput` bound to a new ConnLib socket on success.
 pub(crate) async fn refresh_session(
     config: &NucleusConfig,
     bundle: &SecretBundle,
     prior_session: &NucleusSession,
 ) -> Result<HandshakeOutput> {
     tracing::debug!(plugin = "nucleus", server = %config.server, "refreshing nucleus session");
-    // Re-discover Connection on every refresh; rediscovery is cheap and avoids stashing two URLs on `NucleusSession`.
-    let discovery_endpoint = config
-        .endpoint
-        .clone()
-        .unwrap_or_else(|| discovery_url(&config.server));
-    let discovery = SowsTransport::connect(&discovery_endpoint)
-        .await
-        .map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("Nucleus discovery connect failed ({discovery_endpoint}): {err:#}"),
-            )
-        })?;
-    let connlib_transports = supported_transports::<ConnLibTransport>();
-    let (connection_settings, _) =
-        find_interface(&discovery, connection_spec(), &connlib_transports).await?;
-    let connection_url = url_from_transport(&connection_settings).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "Nucleus Connection transport settings missing host/port",
+
+    // An access-token session deliberately has no Tokens endpoint or refresh
+    // token. Do this check before discovery so expiry is reported as the
+    // caller-actionable condition it is, rather than as a missing API token.
+    if matches!(
+        crate::auth::classify_credentials(bundle),
+        crate::auth::CredentialShape::AccessToken
+    ) || prior_session.tokens_url.is_empty()
+    {
+        return Err(Error::new(
+            ErrorCode::AuthExpired,
+            "Nucleus access-token session expired; supply a replacement `access_token`",
         )
-    })?;
-    drop(discovery);
+        .with_context(ErrorContext::Auth {
+            connection_id: ConnectionId(String::new()),
+            reason: Some("access_token_expired".into()),
+            expired_at: None,
+        }));
+    }
+
+    let tokens_url =
+        validate_discovered_url(config, prior_session.tokens_url.clone(), &["ws", "wss"])
+            .map_err(refresh_discovery_error)?;
+    // Re-discover Connection on every refresh; rediscovery is cheap and avoids stashing two URLs on `NucleusSession`.
+    let connection_url = discover_connection_endpoint(config)
+        .await
+        .map_err(refresh_discovery_error)?;
 
     // OAuth-backed deployments mint refresh_tokens; raw api-token deployments do not.
     let tokens_auth = if let Some(refresh_token) = prior_session.refresh_token.clone() {
-        let tokens_transport = SowsTransport::connect(&prior_session.tokens_url)
-            .await
-            .map_err(|err| {
-                Error::new(
-                    ErrorCode::Transient,
-                    format!(
-                        "Nucleus Tokens connect (refresh) failed ({}): {err:#}",
-                        prior_session.tokens_url
-                    ),
-                )
-            })?;
-        tokens_transport
-            .refresh(refresh_token, None)
+        let tokens_transport = crate::net::connect_sows(&tokens_url).await.map_err(|err| {
+            Error::new(
+                ErrorCode::Transient,
+                format!("Nucleus Tokens connect (refresh) failed ({tokens_url}): {err:#}"),
+            )
+        })?;
+        refresh_tokens(&tokens_transport, config, refresh_token)
             .await
             .map_err(|err| {
                 Error::new(
@@ -800,27 +820,24 @@ pub(crate) async fn refresh_session(
             })?
     } else {
         let api_token = api_token_from_bundle(bundle)?;
-        exchange_api_token(&prior_session.tokens_url, &api_token).await?
+        exchange_api_token(config, &tokens_url, &api_token).await?
     };
-    complete_session(
-        config,
-        prior_session.tokens_url.clone(),
-        &connection_url,
-        tokens_auth,
-    )
-    .await
+    complete_session(config, tokens_url, &connection_url, tokens_auth).await
 }
 
 /// Shared by the initial handshake and the refresh fallback when no refresh_token is available.
-async fn exchange_api_token(tokens_url: &str, api_token: &str) -> Result<TokensAuth> {
-    let tokens_transport = SowsTransport::connect(tokens_url).await.map_err(|err| {
+async fn exchange_api_token(
+    config: &NucleusConfig,
+    tokens_url: &str,
+    api_token: &str,
+) -> Result<TokensAuth> {
+    let tokens_transport = crate::net::connect_sows(tokens_url).await.map_err(|err| {
         Error::new(
             ErrorCode::Transient,
             format!("Nucleus Tokens connect failed ({tokens_url}): {err:#}"),
         )
     })?;
-    tokens_transport
-        .auth_with_api_token(api_token.to_string(), None)
+    authenticate_api_token(&tokens_transport, config, api_token.to_string())
         .await
         .map_err(|err| {
             Error::new(
@@ -872,6 +889,175 @@ fn connect_url_with_token(connection_url: &str, access_token: &str) -> Result<St
     Ok(parsed.into())
 }
 
+// Keep identification on the transport calls shared by handshake paths.
+async fn authenticate_credentials(
+    transport: &impl nucleus_transport::Transport,
+    config: &NucleusConfig,
+    username: String,
+    password: String,
+) -> anyhow::Result<TokensAuth> {
+    Credentials::auth(
+        transport,
+        username,
+        password,
+        None,
+        Some(config.client_identity()),
+    )
+    .await
+}
+
+async fn authenticate_api_token(
+    transport: &impl nucleus_transport::Transport,
+    config: &NucleusConfig,
+    api_token: String,
+) -> anyhow::Result<TokensAuth> {
+    transport
+        .auth_with_api_token(api_token, Some(config.client_identity()))
+        .await
+}
+
+async fn refresh_tokens(
+    transport: &impl nucleus_transport::Transport,
+    config: &NucleusConfig,
+    refresh_token: String,
+) -> anyhow::Result<TokensAuth> {
+    transport
+        .refresh(refresh_token, Some(config.client_identity()))
+        .await
+}
+
+/// Client Library 2's minimum levels from `omniverse/client-library`,
+/// `source/library/provider_nucleus/authentication/ApiMinimumCapabilities.cpp`.
+/// The source says "This is from Nucleus 111.6" at main commit `765a2c33`
+/// (2026-10-30). Its last change is `ae89995d` (2026-04-30, auto-format).
+///
+/// The source marks these entries "Not used": `create_asset_with_hash`,
+/// `get_mount_info`, `get_transaction_id`, `mount`, `read_asset_resolved`,
+/// `read_object_resolved`, `set_path_options`, `set_path_options2`,
+/// `subscribe_server_notifications`, `unmount`, `update_asset`, `update_asset_with_hash`.
+///
+/// The server sets the connection's capability pointer only when it receives at
+/// least one entry. Its `subscribe_list` handler reads that pointer unconditionally.
+const CLIENT_LIBRARY_2_MINIMUM_CAPABILITIES: &[(&str, u64)] = &[
+    ("add_user_to_group", 0),
+    ("auth", 2),
+    ("authorize_token", 1),
+    ("change_acl", 0),
+    ("checkpoint_version", 1),
+    ("copy", 1),
+    ("copy2", 0),
+    ("create", 2),
+    ("create_asset", 0),
+    ("create_directory", 0),
+    ("create_group", 0),
+    ("create_object", 0),
+    ("delete", 0),
+    ("delete2", 0),
+    ("get_acl", 0),
+    ("get_acl_v2", 0),
+    ("get_branches", 0),
+    ("get_checkpoints", 0),
+    ("get_group_users", 0),
+    ("get_groups", 0),
+    ("get_user_groups", 0),
+    ("get_users", 0),
+    ("list", 4),
+    ("list2", 2),
+    ("lock", 2),
+    ("ping", 0),
+    ("read", 0),
+    ("read_asset_version", 0),
+    ("read_object_version", 0),
+    ("remove_group", 0),
+    ("remove_user_from_group", 0),
+    ("rename", 0),
+    ("rename_group", 0),
+    ("replace_version", 0),
+    ("set_acl_v2", 0),
+    ("stat2", 1),
+    ("subscribe_list", 0),
+    ("subscribe_read_asset", 0),
+    ("subscribe_read_object", 1),
+    ("unlock", 1),
+    ("update", 1),
+    ("update_object", 0),
+];
+
+pub(crate) fn client_capabilities() -> HashMap<String, u64> {
+    let mut capabilities: HashMap<_, _> = CLIENT_LIBRARY_2_MINIMUM_CAPABILITIES
+        .iter()
+        .map(|&(name, level)| (name.to_owned(), level))
+        .collect();
+    // At level 1, backend/watch.rs maps CheckpointsChanged to MetadataChanged,
+    // and the generated List2ResponsePathEntry carries the optional checkpoint_count.
+    // The watch iterator skips level 2's QuotaReached and lacks level 3 mount handling.
+    capabilities.insert("subscribe_list".into(), 1);
+    capabilities
+}
+
+async fn authorize_connection(
+    transport: &impl nucleus_transport::Transport,
+    config: &NucleusConfig,
+    access_token: String,
+) -> anyhow::Result<ConnectionAuth> {
+    transport
+        .authorize_token(
+            access_token,
+            nucleus_client::types::VERSION.into(),
+            client_capabilities(),
+            Some(config.client_identity()),
+            None,
+        )
+        .await
+}
+
+/// The LFT client for an authorized session, with the stack's identity and
+/// a flag recording whether the ConnLib connection uses cleartext WebSockets.
+///
+/// LFT requires a server-advertised address; threshold defaults to 0 (use LFT
+/// for everything). Token/username/signature are filtered for empties so an
+/// empty server response does not masquerade as real auth at the LFT layer.
+/// `None` when the connection disables LFT or the server advertises none.
+fn lft_client(
+    config: &NucleusConfig,
+    session: &ConnectionAuth,
+    access_token: &str,
+    connection_url: &str,
+) -> Result<Option<Arc<LftClient>>> {
+    if !config.use_lft {
+        return Ok(None);
+    }
+    let Some(address) = session.lft_address.clone().filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    let threshold = session.lft_threshold.unwrap_or(0);
+    let signature = session
+        .connection_id_signature
+        .clone()
+        .filter(|s| !s.is_empty());
+    let session_token = Some(session.token.clone()).filter(|s| !s.is_empty());
+    let username = Some(session.username.clone()).filter(|s| !s.is_empty());
+    // 5 MiB matches the Nucleus LFT server's `DEFAULT_MULTIPART_CHUNK_SIZE`,
+    // well below its 24 MiB per-PUT cap. Single-PUT fallback would defer 413s
+    // to the upload itself, so always chunk on missing.
+    let multipart_chunk_size = session.multipart_chunk_size.unwrap_or(5 * 1024 * 1024);
+    let cleartext_session = Url::parse(connection_url).is_ok_and(|url| url.scheme() == "ws");
+    let client = crate::net::lft_client(
+        address,
+        threshold,
+        session.connection_id.clone(),
+        signature,
+        session_token,
+        Some(access_token.to_string()),
+        username,
+        multipart_chunk_size,
+    )
+    .map_err(|err| Error::new(ErrorCode::Transient, format!("LFT client init: {err}")))?
+    .with_user_agent(config.client_identity())
+    .with_cleartext_session(cleartext_session);
+    Ok(Some(Arc::new(client)))
+}
+
 /// Bring up ConnLib + LFT from an already-issued `TokensAuth`. Shared by
 /// the initial-handshake and refresh paths.
 async fn complete_session(
@@ -881,10 +1067,6 @@ async fn complete_session(
     tokens_auth: TokensAuth,
 ) -> Result<HandshakeOutput> {
     tracing::debug!(plugin = "nucleus", server = %config.server, "completing nucleus session via ConnLib authorize_token");
-    let user_agent = Some(format!(
-        "ovstorage-plugin-nucleus/{}",
-        env!("CARGO_PKG_VERSION")
-    ));
     let access_token = tokens_auth.access_token.clone().ok_or_else(|| {
         Error::new(
             ErrorCode::AuthRequired,
@@ -905,7 +1087,7 @@ async fn complete_session(
     // Nucleus itself applies; it runs after the upgrade and cannot answer for
     // the edge.
     let connect_url = connect_url_with_token(connection_url, &access_token)?;
-    let connlib = ConnLibTransport::connect(&connect_url)
+    let connlib = crate::net::connect_connlib(&connect_url)
         .await
         .map_err(|err| {
             Error::new(
@@ -914,14 +1096,7 @@ async fn complete_session(
             )
         })?;
 
-    let session: ConnectionAuth = connlib
-        .authorize_token(
-            access_token.clone(),
-            nucleus_client::types::VERSION.into(),
-            HashMap::new(),
-            user_agent,
-            None,
-        )
+    let session = authorize_connection(&connlib, config, access_token.clone())
         .await
         .map_err(|err| {
             Error::new(
@@ -975,45 +1150,7 @@ async fn complete_session(
         ));
     }
 
-    // LFT requires a server-advertised address; threshold defaults to 0 (use LFT
-    // for everything). Token/username/signature must be filtered for empties so
-    // an empty server response doesn't masquerade as real auth at the LFT layer.
-    let lft = if config.use_lft {
-        match session.lft_address.clone() {
-            Some(address) if !address.is_empty() => {
-                let threshold = session.lft_threshold.unwrap_or(0);
-                let signature = session
-                    .connection_id_signature
-                    .clone()
-                    .filter(|s| !s.is_empty());
-                let session_token = Some(session.token.clone()).filter(|s| !s.is_empty());
-                let username = Some(session.username.clone()).filter(|s| !s.is_empty());
-                // 5 MiB matches the Nucleus LFT server's
-                // `DEFAULT_MULTIPART_CHUNK_SIZE`, well below its 24 MiB
-                // per-PUT cap. Single-PUT fallback would defer 413s to
-                // the upload itself, so always chunk on missing.
-                let multipart_chunk_size = session.multipart_chunk_size.unwrap_or(5 * 1024 * 1024);
-                Some(Arc::new(
-                    LftClient::new(
-                        address,
-                        threshold,
-                        session.connection_id.clone(),
-                        signature,
-                        session_token,
-                        Some(access_token.clone()),
-                        username,
-                        multipart_chunk_size,
-                    )
-                    .map_err(|err| {
-                        Error::new(ErrorCode::Transient, format!("LFT client init: {err}"))
-                    })?,
-                ))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let lft = lft_client(config, &session, &access_token, connection_url)?;
 
     // Discovery + Tokens transports drop here; only the ConnLib socket survives.
     let _ = NUCLEUS_KIND;
@@ -1034,6 +1171,44 @@ async fn complete_session(
             principal: session.username,
         },
     })
+}
+
+fn access_token_from_bundle(bundle: &SecretBundle) -> Result<String> {
+    let value = bundle.fields.get("access_token").ok_or_else(|| {
+        Error::new(
+            ErrorCode::AuthRequired,
+            "Nucleus access token credential missing (`access_token` not present in SecretBundle)",
+        )
+        .with_context(ErrorContext::Auth {
+            connection_id: ConnectionId(String::new()),
+            reason: Some("access_token_missing".into()),
+            expired_at: None,
+        })
+    })?;
+    let bytes = match value {
+        SecretValue::Bytes(bytes) => &bytes.0,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Nucleus `access_token` credential must be SecretBytes",
+            ));
+        }
+    };
+    if bytes.is_empty() {
+        return Err(Error::new(
+            ErrorCode::AuthRequired,
+            "Nucleus `access_token` credential is empty",
+        )
+        .with_context(ErrorContext::Auth {
+            connection_id: ConnectionId(String::new()),
+            reason: Some("access_token_empty".into()),
+            expired_at: None,
+        }));
+    }
+    std::str::from_utf8(bytes)
+        .context("Nucleus access_token bytes are not UTF-8")
+        .map(str::to_owned)
+        .map_err(|err| Error::new(ErrorCode::InvalidArgument, format!("{err:#}")))
 }
 
 fn api_token_from_bundle(bundle: &SecretBundle) -> Result<String> {
@@ -1104,15 +1279,17 @@ fn connection_spec() -> InterfaceSpec {
     InterfaceSpec {
         origin: nucleus_client::generated::connection::ORIGIN,
         name: nucleus_client::generated::connection::INTERFACE,
-        capabilities: nucleus_client::generated::connection::capabilities(),
+        capabilities: client_capabilities(),
     }
 }
 
+/// Read the service URL and, for Credentials, the optional browser login URL.
 async fn find_interface<T>(
+    config: &NucleusConfig,
     discovery: &T,
     spec: InterfaceSpec,
     supported: &[nucleus_discovery::types::SupportedTransport],
-) -> Result<(TransportSettings, Option<HashMap<String, String>>)>
+) -> Result<(String, Option<String>)>
 where
     T: nucleus_transport::Transport + Sync,
 {
@@ -1154,7 +1331,69 @@ where
             format!("Nucleus discovery {name}: result missing transport settings"),
         )
     })?;
-    Ok((transport, meta))
+    let endpoint = url_from_transport(&transport).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("Nucleus {name} transport settings missing host/port"),
+        )
+    })?;
+    let endpoint = validate_discovered_url(config, endpoint, &["ws", "wss"])?;
+    let login_url = if name == nucleus_auth::generated::credentials::INTERFACE {
+        meta.as_ref()
+            .and_then(|m| m.get("login_url"))
+            .map(|raw| {
+                let login = substitute_login_url_host(raw, &config.server);
+                validate_discovered_url(config, login, &["http", "https"])
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    Ok((endpoint, login_url))
+}
+
+/// Validate the destination before the fallback uses it for a dial or browser event.
+fn validate_discovered_url(
+    config: &NucleusConfig,
+    raw: String,
+    allowed_schemes: &[&str],
+) -> Result<String> {
+    if !config.signed_in_fallback {
+        return Ok(raw);
+    }
+    let url = Url::parse(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            "Nucleus discovery returned an invalid URL",
+        )
+    })?;
+    if !allowed_schemes.contains(&url.scheme()) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Nucleus discovery URL must use {}",
+                allowed_schemes.join(" or ")
+            ),
+        ));
+    }
+    ovstorage_plugin::instance_metadata::refuse_instance_metadata(&url)?;
+    if matches!(url.scheme(), "ws" | "http") && !url.host_str().is_some_and(is_local_cleartext) {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "signed-in Nucleus fallback requires TLS for non-local destinations",
+        ));
+    }
+    Ok(url.into())
+}
+
+/// A refused discovery destination precedes the grant. Keep the stored token
+/// available for a later attempt with valid discovery data.
+fn refresh_discovery_error(error: Error) -> Error {
+    if error.code() == ErrorCode::PermissionDenied {
+        Error::new(ErrorCode::PreconditionFailed, error.message())
+    } else {
+        error
+    }
 }
 
 #[cfg(test)]
@@ -1168,9 +1407,383 @@ mod tests {
     use ovstorage_plugin::CancellationToken;
     use tokio::sync::mpsc;
 
+    #[tokio::test]
+    async fn fallback_checks_discovered_services_and_the_substituted_login_url() {
+        use crate::fallback::NucleusFallback;
+        use crate::test_support::{CannedResponse, MockTransport, RawFrame};
+        use serde_json::json;
+
+        let request = NucleusFallback::connection_request("google.internal");
+        let mut config = NucleusConfig::from_request(&request).unwrap();
+        for (spec, endpoint, login, refusal) in [
+            (
+                credentials_spec as fn() -> InterfaceSpec,
+                "ws://169.254.169.254/credentials",
+                None,
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                tokens_spec,
+                "wss://metadata.google.internal/tokens",
+                None,
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                connection_spec,
+                "ws://[fd00:ec2::254]/connection",
+                None,
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                credentials_spec,
+                "wss://services.invalid/credentials",
+                Some("https://metadata.*/login"),
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                tokens_spec,
+                "custom://2852039166:80/tokens",
+                None,
+                Some(ErrorCode::InvalidArgument),
+            ),
+            (
+                tokens_spec,
+                "ws://2852039166:80/tokens",
+                None,
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                tokens_spec,
+                "ws://tokens.example/tokens",
+                None,
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                connection_spec,
+                "ws://services.invalid:8443/connection",
+                None,
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                credentials_spec,
+                "wss://services.invalid/credentials",
+                Some("http://auth.*/login"),
+                Some(ErrorCode::PermissionDenied),
+            ),
+            (
+                connection_spec,
+                "https://services.invalid/connection",
+                None,
+                Some(ErrorCode::InvalidArgument),
+            ),
+            (
+                credentials_spec,
+                "wss://services.invalid/credentials",
+                Some("ws://auth.*/login"),
+                Some(ErrorCode::InvalidArgument),
+            ),
+            (
+                credentials_spec,
+                "WSS://SERVICES.invalid:443/credentials",
+                Some("HTTPS://AUTH.*:443/login"),
+                None,
+            ),
+            (tokens_spec, "ws://127.0.0.1:8080/tokens", None, None),
+            (connection_spec, "ws://[::1]:8081/connection", None, None),
+            (
+                credentials_spec,
+                "ws://localhost/credentials",
+                Some("http://localhost/login"),
+                None,
+            ),
+        ] {
+            let reply = json!({
+                "found": true,
+                "transport": { "name": "websocket", "params": json!({ "url": endpoint }).to_string(), "meta": {} },
+                "meta": login.map(|url| json!({ "login_url": url })),
+            });
+            for signed_in_fallback in [false, true] {
+                config.signed_in_fallback = signed_in_fallback;
+                let discovery = MockTransport::new();
+                discovery.enqueue(CannedResponse {
+                    interface: "DiscoverySearch".into(),
+                    method: "find".into(),
+                    frames: vec![RawFrame::from_json(&reply)],
+                });
+                let result = find_interface(&config, &discovery, spec(), &[]).await;
+                if signed_in_fallback && let Some(code) = refusal {
+                    assert_eq!(result.unwrap_err().code(), code, "{endpoint}");
+                    continue;
+                }
+                let (service, login_url) = result.unwrap();
+                let expected_login = login.map(|s| s.replace('*', "google.internal"));
+                if signed_in_fallback {
+                    assert_eq!(service, Url::parse(endpoint).unwrap().as_str());
+                    assert_eq!(
+                        login_url,
+                        expected_login.map(|s| Url::parse(&s).unwrap().to_string())
+                    );
+                } else {
+                    assert_eq!(service, endpoint);
+                    assert_eq!(login_url, expected_login);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_refresh_refuses_a_cached_public_cleartext_tokens_url_before_discovery() {
+        let request = crate::fallback::NucleusFallback::connection_request("fallback.invalid");
+        let mut config = NucleusConfig::from_request(&request).unwrap();
+        config.signed_in_fallback = true;
+        // If refresh reaches discovery, this non-WebSocket URL yields a transport error.
+        config.endpoint = Some("http://127.0.0.1/".into());
+        let prior = NucleusSession {
+            access_token: String::new(),
+            refresh_token: Some("stored-refresh-token".into()),
+            tokens_url: "ws://tokens.invalid/service".into(),
+            principal: String::new(),
+        };
+
+        let Err(error) = refresh_session(&config, &SecretBundle::default(), &prior).await else {
+            panic!("refresh accepted a public cleartext Tokens endpoint");
+        };
+        assert_eq!(error.code(), ErrorCode::PreconditionFailed);
+    }
+
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Vec<(String, String, serde_json::Value)>>);
+    impl nucleus_transport::Transport for Capture {
+        async fn send(
+            &self,
+            interface: &str,
+            method: &str,
+            params: serde_json::Value,
+            _binary: Option<&[u8]>,
+        ) -> anyhow::Result<Subscription> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((interface.into(), method.into(), params));
+            anyhow::bail!("captured before network dispatch")
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_discovery_and_authorize_send_client_library_2_minimum_capabilities() {
+        const MINIMUM: &[(&str, u64)] = &[
+            ("add_user_to_group", 0),
+            ("auth", 2),
+            ("authorize_token", 1),
+            ("change_acl", 0),
+            ("checkpoint_version", 1),
+            ("copy", 1),
+            ("copy2", 0),
+            ("create", 2),
+            ("create_asset", 0),
+            ("create_directory", 0),
+            ("create_group", 0),
+            ("create_object", 0),
+            ("delete", 0),
+            ("delete2", 0),
+            ("get_acl", 0),
+            ("get_acl_v2", 0),
+            ("get_branches", 0),
+            ("get_checkpoints", 0),
+            ("get_group_users", 0),
+            ("get_groups", 0),
+            ("get_user_groups", 0),
+            ("get_users", 0),
+            ("list", 4),
+            ("list2", 2),
+            ("lock", 2),
+            ("ping", 0),
+            ("read", 0),
+            ("read_asset_version", 0),
+            ("read_object_version", 0),
+            ("remove_group", 0),
+            ("remove_user_from_group", 0),
+            ("rename", 0),
+            ("rename_group", 0),
+            ("replace_version", 0),
+            ("set_acl_v2", 0),
+            ("stat2", 1),
+            ("subscribe_list", 0),
+            ("subscribe_read_asset", 0),
+            ("subscribe_read_object", 1),
+            ("unlock", 1),
+            ("update", 1),
+            ("update_object", 0),
+        ];
+        let request = crate::fallback::NucleusFallback::connection_request("example.test");
+        let config = NucleusConfig::from_request(&request).unwrap();
+        let transport = Capture::default();
+        assert!(
+            find_interface(&config, &transport, connection_spec(), &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            authorize_connection(&transport, &config, "synthetic-access-token".into())
+                .await
+                .is_err()
+        );
+
+        let calls = transport.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((&*calls[0].0, &*calls[0].1), ("DiscoverySearch", "find"));
+        let discovered = &calls[0].2["query"]["service_interface"];
+        assert_eq!(discovered["name"], "Connection");
+        assert_eq!(
+            (&*calls[1].0, &*calls[1].1),
+            ("Connection", "authorize_token")
+        );
+        assert_eq!(
+            discovered["capabilities"],
+            calls[1].2["client_capabilities"]
+        );
+        let sent = calls[1].2["client_capabilities"].as_object().unwrap();
+        assert_eq!(sent.len(), 42);
+        for &(name, minimum) in MINIMUM {
+            let level = sent[name].as_u64().unwrap();
+            assert!(level >= minimum, "{name}: {level} is below {minimum}");
+            let expected = if name == "subscribe_list" { 1 } else { minimum };
+            assert_eq!(level, expected, "{name}");
+        }
+        for unused in [
+            "create_asset_with_hash",
+            "get_mount_info",
+            "get_transaction_id",
+            "mount",
+            "read_asset_resolved",
+            "read_object_resolved",
+            "set_path_options",
+            "set_path_options2",
+            "subscribe_server_notifications",
+            "unmount",
+            "update_asset",
+            "update_asset_with_hash",
+        ] {
+            assert!(!sent.contains_key(unused), "{unused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn product_identity_reaches_serialized_auth_and_authorization_calls() {
+        use ovstorage_plugin::product_identity::ProductIdentity;
+        use ovstorage_plugin::{ConfigValue, ConnectionRequest};
+
+        let mut request = ConnectionRequest {
+            backend_kind: NUCLEUS_KIND.into(),
+            config: [("server".into(), ConfigValue::String("example.test".into()))].into(),
+            credentials: Default::default(),
+            persist: false,
+            display_name: None,
+        };
+        let original_id = NucleusConfig::from_request(&request).unwrap().stable_id;
+        for (version, connection_url, cleartext_session) in [
+            ("107.0", "wss://example.test", false),
+            ("107.1", "ws://example.test", true),
+            ("107.1", "invalid URL", false),
+        ] {
+            ProductIdentity::new(Some("Kit".into()), Some(version.into()))
+                .apply(&mut request.config);
+            let config = NucleusConfig::from_request(&request).unwrap();
+            assert_eq!(config.stable_id, original_id);
+            let transport = Capture::default();
+            assert!(
+                authenticate_credentials(
+                    &transport,
+                    &config,
+                    "synthetic-user".into(),
+                    "synthetic-password".into()
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                authenticate_api_token(&transport, &config, "synthetic-api-token".into())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                refresh_tokens(&transport, &config, "synthetic-refresh-token".into())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                authorize_connection(&transport, &config, "synthetic-access-token".into())
+                    .await
+                    .is_err()
+            );
+            let calls = transport.0.lock().unwrap();
+            let expected = format!(
+                "Kit/{version} ovstorage-plugin-nucleus/{}",
+                env!("CARGO_PKG_VERSION")
+            );
+            let rpcs: Vec<(&str, &str)> = calls
+                .iter()
+                .map(|(interface, method, _)| (interface.as_str(), method.as_str()))
+                .collect();
+            assert_eq!(
+                rpcs,
+                [
+                    ("Credentials", "auth"),
+                    ("Tokens", "auth_with_api_token"),
+                    ("Tokens", "refresh"),
+                    ("Connection", "authorize_token"),
+                ]
+            );
+            for call in &calls[..3] {
+                assert_eq!(call.2["client_id"], expected, "{call:?}");
+            }
+            assert_eq!(calls[3].2["userAgent"], expected);
+
+            // The same identity heads every LFT setup and transfer request.
+            let session = ConnectionAuth {
+                lft_address: Some("https://lft.example.test".into()),
+                connection_id: "conn-1".into(),
+                token: "connlib-token".into(),
+                username: "synthetic-user".into(),
+                ..Default::default()
+            };
+            let lft = lft_client(&config, &session, "synthetic-access-token", connection_url)
+                .unwrap()
+                .expect("an advertised LFT address yields a client");
+            assert_eq!(
+                lft.cleartext_session(),
+                cleartext_session,
+                "{connection_url}"
+            );
+            let headers = lft.auth_headers();
+            let agents: Vec<&str> = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(agents, [expected.as_str()]);
+            let mut disabled = config.clone();
+            disabled.use_lft = false;
+            assert!(
+                lft_client(&disabled, &session, "t", connection_url)
+                    .unwrap()
+                    .is_none()
+            );
+            let unadvertised = ConnectionAuth {
+                lft_address: Some(String::new()),
+                ..session.clone()
+            };
+            assert!(
+                lft_client(&config, &unadvertised, "t", connection_url)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     fn fake_subscription() -> (Subscription, mpsc::Sender<anyhow::Result<RawResponse>>) {
         let (tx, rx) = mpsc::channel(8);
-        let (stop_tx, _stop_rx) = mpsc::channel(1);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
         let finished = StdArc::new(AtomicBool::new(false));
         (Subscription::new(rx, 1, stop_tx, finished), tx)
     }
@@ -1400,7 +2013,7 @@ mod tests {
     #[tokio::test]
     async fn poll_outcome_returns_cancelled_when_token_fires() {
         let (tx, rx) = mpsc::channel(4);
-        let (stop_tx, mut stop_rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
         let finished = StdArc::new(AtomicBool::new(false));
         let subscription = Subscription::new(rx, 7, stop_tx, finished);
         // Hold `_frame_tx` so the recv arm parks forever and only cancel can complete.
@@ -1457,6 +2070,33 @@ mod tests {
         let (user, pass) = username_password_from_bundle(&bundle).unwrap();
         assert_eq!(user, "alice");
         assert_eq!(pass, "hunter2");
+    }
+
+    #[test]
+    fn access_token_from_bundle_preserves_the_supplied_token() {
+        use ovstorage_plugin::SecretBytes;
+        let mut bundle = SecretBundle::default();
+        bundle.fields.insert(
+            "access_token".into(),
+            SecretValue::Bytes(SecretBytes(b"already-issued&token".to_vec())),
+        );
+        assert_eq!(
+            access_token_from_bundle(&bundle).unwrap(),
+            "already-issued&token"
+        );
+    }
+
+    #[test]
+    fn access_token_from_bundle_rejects_empty_tokens() {
+        use ovstorage_plugin::SecretBytes;
+        let mut bundle = SecretBundle::default();
+        bundle.fields.insert(
+            "access_token".into(),
+            SecretValue::Bytes(SecretBytes(Vec::new())),
+        );
+        let error = access_token_from_bundle(&bundle).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::AuthRequired);
+        assert!(error.message().contains("access_token"));
     }
 
     #[test]

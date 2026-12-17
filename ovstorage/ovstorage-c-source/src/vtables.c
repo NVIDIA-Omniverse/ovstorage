@@ -36,14 +36,22 @@ OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, abi_version) == sizeof(size_t),
 OVC_STATIC_ASSERT(sizeof(((ovc_layer_vtable *)0)->abi_version) ==
                       sizeof(uint32_t),
                   "Layer vtable abi_version type changed");
-OVC_STATIC_ASSERT(OVSTORAGE_PLUGIN_ABI_VERSION == 19,
+OVC_STATIC_ASSERT(OVSTORAGE_PLUGIN_ABI_VERSION == 30,
                   "Layer ABI version changed");
 
-/* First operational slot, selected frozen slots, and the appended last slot. */
+/* First operational slot, selected frozen slots, and the last slot. */
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, name) ==
                       offsetof(ovc_layer_vtable, drop) +
                           sizeof(((ovc_layer_vtable *)0)->drop),
                   "Layer vtable first slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_stream) ==
+                      offsetof(ovc_layer_vtable, materialize) +
+                          sizeof(((ovc_layer_vtable *)0)->materialize),
+                  "Layer vtable list_stream slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_versions) ==
+                      offsetof(ovc_layer_vtable, list_stream) +
+                          sizeof(((ovc_layer_vtable *)0)->list_stream),
+                  "Layer vtable list_versions slot moved");
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, update_connection_attributes) ==
                       offsetof(ovc_layer_vtable, name) +
                           29 * sizeof(((ovc_layer_vtable *)0)->name),
@@ -54,18 +62,44 @@ OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, authenticate_connection) ==
                           sizeof(((ovc_layer_vtable *)0)
                                      ->update_connection_attributes),
                   "Layer vtable authenticate_connection slot moved");
-OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_stream) ==
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, update_layer_config) ==
                       offsetof(ovc_layer_vtable, authenticate_connection) +
                           sizeof(((ovc_layer_vtable *)0)
                                      ->authenticate_connection),
-                  "Layer vtable last operational slot moved");
+                  "Layer vtable update_layer_config slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, invalidate_cached_metadata_subtree) ==
+                      offsetof(ovc_layer_vtable, update_layer_config) +
+                          sizeof(((ovc_layer_vtable *)0)
+                                     ->update_layer_config),
+                  "Layer vtable invalidate_cached_metadata_subtree slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, replace_connection) ==
+                      offsetof(ovc_layer_vtable, invalidate_cached_metadata_subtree) +
+                          sizeof(((ovc_layer_vtable *)0)
+                                     ->invalidate_cached_metadata_subtree),
+                  "Layer vtable replace_connection slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, watch_directory_push) ==
+                      offsetof(ovc_layer_vtable, replace_connection) +
+                          sizeof(((ovc_layer_vtable *)0)->replace_connection),
+                  "Layer vtable watch_directory_push slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, current_access_token) ==
+                      offsetof(ovc_layer_vtable, watch_directory_push) +
+                          sizeof(((ovc_layer_vtable *)0)->watch_directory_push),
+                  "Layer vtable current_access_token slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, byte_cache_failure) ==
+                      offsetof(ovc_layer_vtable, current_access_token) +
+                          sizeof(((ovc_layer_vtable *)0)->current_access_token),
+                  "Layer vtable byte_cache_failure slot moved");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, root_info_for_cached) ==
+                      offsetof(ovc_layer_vtable, byte_cache_failure) +
+                          sizeof(((ovc_layer_vtable *)0)->byte_cache_failure),
+                  "Layer vtable root_info_for_cached slot moved");
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, _reserved) ==
-                      offsetof(ovc_layer_vtable, list_stream) +
-                          sizeof(((ovc_layer_vtable *)0)->list_stream),
+                      offsetof(ovc_layer_vtable, root_info_for_cached) +
+                          sizeof(((ovc_layer_vtable *)0)->root_info_for_cached),
                   "Layer vtable reserved section moved");
 OVC_STATIC_ASSERT(sizeof(((ovc_layer_vtable *)0)->_reserved) /
                           sizeof(((ovc_layer_vtable *)0)->_reserved[0]) ==
-                      15,
+                      10,
                   "Layer vtable reserved slot count changed");
 OVC_STATIC_ASSERT(sizeof(ovc_layer_vtable) ==
                       offsetof(ovc_layer_vtable, _reserved) +
@@ -78,28 +112,52 @@ OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, drop) == 16,
                   "64-bit Layer vtable prefix changed");
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, name) == 24,
                   "64-bit Layer vtable first slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_stream) == 168,
+                  "64-bit Layer vtable list_stream slot changed");
 OVC_STATIC_ASSERT(
     offsetof(ovc_layer_vtable, update_connection_attributes) == 256,
     "64-bit Layer vtable update_connection_attributes slot changed");
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, authenticate_connection) == 264,
                   "64-bit Layer vtable authenticate_connection slot changed");
-OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_stream) == 272,
-                  "64-bit Layer vtable last slot changed");
-OVC_STATIC_ASSERT(sizeof(ovc_layer_vtable) == 400,
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, update_layer_config) == 272,
+                  "64-bit Layer vtable update_layer_config slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, invalidate_cached_metadata_subtree) == 280,
+                  "64-bit Layer vtable invalidate slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, replace_connection) == 288,
+                  "64-bit Layer vtable replace_connection slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, watch_directory_push) == 296,
+                  "64-bit Layer vtable watch_directory_push slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, current_access_token) == 304,
+                  "64-bit Layer vtable current_access_token slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, byte_cache_failure) == 312,
+                  "64-bit Layer vtable byte_cache_failure slot changed");
+OVC_STATIC_ASSERT(sizeof(ovc_layer_vtable) == 408,
                   "64-bit Layer vtable size changed");
 #elif UINTPTR_MAX == UINT32_MAX
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, drop) == 8,
                   "32-bit Layer vtable prefix changed");
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, name) == 12,
                   "32-bit Layer vtable first slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_stream) == 84,
+                  "32-bit Layer vtable list_stream slot changed");
 OVC_STATIC_ASSERT(
     offsetof(ovc_layer_vtable, update_connection_attributes) == 128,
     "32-bit Layer vtable update_connection_attributes slot changed");
 OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, authenticate_connection) == 132,
                   "32-bit Layer vtable authenticate_connection slot changed");
-OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, list_stream) == 136,
-                  "32-bit Layer vtable last slot changed");
-OVC_STATIC_ASSERT(sizeof(ovc_layer_vtable) == 200,
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, update_layer_config) == 136,
+                  "32-bit Layer vtable update_layer_config slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, invalidate_cached_metadata_subtree) == 140,
+                  "32-bit Layer vtable invalidate slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, replace_connection) == 144,
+                  "32-bit Layer vtable replace_connection slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, watch_directory_push) == 148,
+                  "32-bit Layer vtable watch_directory_push slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, current_access_token) == 152,
+                  "32-bit Layer vtable current_access_token slot changed");
+OVC_STATIC_ASSERT(offsetof(ovc_layer_vtable, byte_cache_failure) == 156,
+                  "32-bit Layer vtable byte_cache_failure slot changed");
+OVC_STATIC_ASSERT(sizeof(ovc_layer_vtable) == 204,
                   "32-bit Layer vtable size changed");
 #endif
 
@@ -173,6 +231,46 @@ static OvStoragePlugin_LayerHandle *ovc_inner_handle(void *state)
     return (OvStoragePlugin_LayerHandle *)state;
 }
 
+void ovstorage_plugin_watch_directory_push_bridge_over(
+    const OvStoragePlugin_LayerVTableV1 *vtable,
+    void *state,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    ovc_pull_watch_bridge_start(
+        vtable, state, request, cancel, sink, on_complete, user_data);
+}
+
+void ovstorage_plugin_watch_directory_push_bridge(
+    const OvStoragePlugin_LayerHandle *owner,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    ovc_pull_watch_bridge_start(
+        owner != NULL ? owner->vtable : NULL,
+        owner != NULL ? owner->state : NULL,
+        request, cancel, sink, on_complete, user_data);
+}
+
+void ovstorage_passthrough_watch_directory_push(
+    const OvStoragePlugin_LayerHandle *owner,
+    const OvStoragePlugin_WatchDirectoryRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    const OvStoragePlugin_ChangeSink *sink,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(owner->state);
+    inner->vtable->watch_directory_push(
+        inner, request, cancel, sink, on_complete, user_data);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Unsupported identity and synchronous-introspection slots. */
 
@@ -222,6 +320,15 @@ static OvStoragePlugin_Error *ovc_unsupported_list_kinds(
     (void)extensions;
     (void)out;
     return ovc_unsupported_error();
+}
+
+static OvStoragePlugin_Error *ovc_unsupported_invalidate_cached_metadata_subtree(
+    void *state,
+    const OvStoragePlugin_Str *prefix)
+{
+    (void)state;
+    (void)prefix;
+    return NULL;
 }
 
 /* A declining slot still OWNS its request, so it releases before completing.
@@ -280,7 +387,7 @@ static OvStoragePlugin_Error *ovc_unsupported_list_kinds(
     X(materialize,                                                          \
       OvStoragePlugin_ReadRequest,                                          \
       ovstorage_plugin_read_request_release)                                \
-    X(list,                                                                 \
+    X(list_stream,                                                          \
       OvStoragePlugin_ListRequest,                                          \
       ovstorage_plugin_list_request_release)                                \
     X(list_versions,                                                        \
@@ -316,9 +423,15 @@ static OvStoragePlugin_Error *ovc_unsupported_list_kinds(
     X(authenticate_connection,                                              \
       OvStoragePlugin_AuthenticateRequest,                                  \
       ovstorage_plugin_authenticate_request_release)                        \
-    X(list_stream,                                                          \
-      OvStoragePlugin_ListRequest,                                          \
-      ovstorage_plugin_list_request_release)
+    X(update_layer_config,                                                  \
+      OvStoragePlugin_UpdateLayerConfigRequest,                              \
+      ovstorage_plugin_update_layer_config_request_release)                  \
+    X(replace_connection,                                                   \
+      OvStoragePlugin_ReplaceConnectionRequest,                             \
+      ovstorage_plugin_replace_connection_request_release)                  \
+    X(current_access_token,                                                 \
+      OvStoragePlugin_CurrentAccessTokenRequest,                            \
+      ovstorage_plugin_current_access_token_request_release)
 
 #define OVC_COUNT_UNSUPPORTED_ASYNC(slot_name, request_type, release_fn) +1
 enum {
@@ -328,7 +441,7 @@ enum {
 #undef OVC_COUNT_UNSUPPORTED_ASYNC
 
 OVC_STATIC_ASSERT(
-    OVC_UNSUPPORTED_ASYNC_SLOT_COUNT + 4 ==
+    OVC_UNSUPPORTED_ASYNC_SLOT_COUNT + 8 ==
         (offsetof(ovc_layer_vtable, _reserved) -
          offsetof(ovc_layer_vtable, name)) /
             sizeof(((ovc_layer_vtable *)0)->name),
@@ -394,6 +507,15 @@ static void ovc_passthrough_owned_targets(void *state,
     inner->vtable->owned_targets(inner->state, out);
 }
 
+static OvStoragePlugin_Error *ovc_passthrough_invalidate_cached_metadata_subtree(
+    void *state,
+    const OvStoragePlugin_Str *prefix)
+{
+    OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(state);
+
+    return inner->vtable->invalidate_cached_metadata_subtree(inner->state, prefix);
+}
+
 static OvStoragePlugin_Error *ovc_passthrough_list_kinds(
     void *state,
     const OvStoragePlugin_Extensions *extensions,
@@ -402,6 +524,31 @@ static OvStoragePlugin_Error *ovc_passthrough_list_kinds(
     OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(state);
 
     return inner->vtable->list_kinds(inner->state, extensions, out);
+}
+
+bool ovc_passthrough_root_info_for_cached(
+    void *state,
+    const OvStoragePlugin_RootInfoForRequest *request,
+    OvStoragePlugin_RootInfo **out,
+    OvStoragePlugin_Error **out_error)
+{
+    const OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(state);
+    return inner->vtable->root_info_for_cached != NULL &&
+           inner->vtable->root_info_for_cached(inner->state, request, out, out_error);
+}
+
+static OvStoragePlugin_Error *ovc_passthrough_byte_cache_failure(
+    void *state,
+    const OvStoragePlugin_Str *target,
+    OvStoragePlugin_Error **out)
+{
+    OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(state);
+
+    if (inner->vtable->byte_cache_failure == NULL) {
+        *out = NULL;
+        return NULL;
+    }
+    return inner->vtable->byte_cache_failure(inner->state, target, out);
 }
 
 #define OVC_DEFINE_PASSTHROUGH_ASYNC(function_name, slot_name, request_type)  \
@@ -463,8 +610,8 @@ OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_check_access,
 OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_materialize,
                              materialize,
                              OvStoragePlugin_ReadRequest)
-OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_list,
-                             list,
+OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_list_stream,
+                             list_stream,
                              OvStoragePlugin_ListRequest)
 OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_list_versions,
                              list_versions,
@@ -501,18 +648,54 @@ OVC_DEFINE_PASSTHROUGH_ASYNC(
 OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_authenticate_connection,
                              authenticate_connection,
                              OvStoragePlugin_AuthenticateRequest)
-OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_list_stream,
-                             list_stream,
-                             OvStoragePlugin_ListRequest)
+
+OVC_DEFINE_PASSTHROUGH_ASYNC(ovc_passthrough_replace_connection,
+                             replace_connection,
+                             OvStoragePlugin_ReplaceConnectionRequest)
+
+void ovstorage_passthrough_current_access_token(
+    void *state,
+    const OvStoragePlugin_CurrentAccessTokenRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(state);
+
+    /* Every accepted vtable carries the slot: loaders refuse a NULL one. */
+    inner->vtable->current_access_token(
+        inner->state, request, cancel, on_complete, user_data);
+}
+
+/* An inner v19 vtable built before `update_layer_config` was assigned leaves
+ * the slot NULL, so this passthrough declines like the unsupported thunk
+ * instead of calling through it. */
+static void ovc_passthrough_update_layer_config(
+    void *state,
+    const OvStoragePlugin_UpdateLayerConfigRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    OvStoragePlugin_LayerHandle *inner = ovc_inner_handle(state);
+
+    if (inner->vtable->update_layer_config == NULL) {
+        ovc_unsupported_update_layer_config(
+            state, request, cancel, on_complete, user_data);
+        return;
+    }
+    inner->vtable->update_layer_config(
+        inner->state, request, cancel, on_complete, user_data);
+}
 
 /* ------------------------------------------------------------------------- */
 /*
  * Public default tables. Keep initializers in frozen header order.
  *
  * `_reserved` deliberately stays all-NULL in both tables: the frozen
- * forward-compat protocol reads a NULL slot as "not implemented" (matching
- * the Rust reference's `[None; 15]`), so a newer host that assigns a real
- * meaning to a reserved slot falls back instead of calling a stale stub.
+ * forward-compat protocol reads a NULL slot as "not implemented", so a
+ * newer host that assigns a meaning to a reserved slot falls back instead
+ * of calling a stale stub.
  */
 
 const OvStoragePlugin_LayerVTableV1 OVSTORAGE_UNSUPPORTED_VTABLE = {
@@ -523,10 +706,12 @@ const OvStoragePlugin_LayerVTableV1 OVSTORAGE_UNSUPPORTED_VTABLE = {
     .descriptor = ovc_unsupported_descriptor,
     .owned_targets = ovc_unsupported_owned_targets,
     .list_kinds = ovc_unsupported_list_kinds,
+    .invalidate_cached_metadata_subtree = ovc_unsupported_invalidate_cached_metadata_subtree,
 #define OVC_INIT_UNSUPPORTED_ASYNC(slot_name, request_type, release_fn)       \
     .slot_name = OVC_JOIN(ovc_unsupported_, slot_name),
     OVC_UNSUPPORTED_ASYNC_SLOTS(OVC_INIT_UNSUPPORTED_ASYNC)
 #undef OVC_INIT_UNSUPPORTED_ASYNC
+    .watch_directory_push = ovstorage_plugin_watch_directory_push_bridge,
     /* _reserved is zero-initialized: NULL means "not implemented". */
 };
 #undef OVC_UNSUPPORTED_ASYNC_SLOTS
@@ -553,7 +738,7 @@ const OvStoragePlugin_LayerVTableV1 OVSTORAGE_PASSTHROUGH_VTABLE = {
     .update_metadata = ovc_passthrough_update_metadata,
     .check_access = ovc_passthrough_check_access,
     .materialize = ovc_passthrough_materialize,
-    .list = ovc_passthrough_list,
+    .list_stream = ovc_passthrough_list_stream,
     .list_versions = ovc_passthrough_list_versions,
     .get_latest_version = ovc_passthrough_get_latest_version,
     .watch_directory = ovc_passthrough_watch_directory,
@@ -568,7 +753,12 @@ const OvStoragePlugin_LayerVTableV1 OVSTORAGE_PASSTHROUGH_VTABLE = {
     .update_connection_attributes =
         ovc_passthrough_update_connection_attributes,
     .authenticate_connection = ovc_passthrough_authenticate_connection,
-    .list_stream = ovc_passthrough_list_stream,
+    .update_layer_config = ovc_passthrough_update_layer_config,
+    .invalidate_cached_metadata_subtree = ovc_passthrough_invalidate_cached_metadata_subtree,
+    .replace_connection = ovc_passthrough_replace_connection,
+    .watch_directory_push = ovstorage_plugin_watch_directory_push_bridge,
+    .current_access_token = ovstorage_passthrough_current_access_token,
+    .byte_cache_failure = ovc_passthrough_byte_cache_failure,
     /* _reserved is zero-initialized: NULL means "not implemented". */
 };
 

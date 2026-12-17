@@ -24,14 +24,38 @@ static IO_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 /// The runtime is a single-worker multi-threaded executor — multi-thread (not
 /// current-thread) so tasks make progress regardless of which thread called
 /// `spawn`, single-worker because every task here is I/O-bound (websocket
-/// read/write loops) and a second worker would just sit idle.
+/// read/write loops) and a second worker would just sit idle. Its threads
+/// block the host's signals, as every thread ovstorage starts does
+/// (`ovstorage_layer::host_signals`).
 pub fn io_runtime() -> &'static Runtime {
     IO_RUNTIME.get_or_init(|| {
         Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .thread_name("ovs-nuc-io")
+            .on_thread_start(ovstorage_layer::host_signals::block_host_signals_on_this_thread)
             .build()
             .expect("failed to build nucleus IO runtime")
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use ovstorage_layer::host_signals::blocks_host_signals;
+
+    #[test]
+    fn io_runtime_threads_block_host_signals_whoever_builds_it() {
+        assert!(!blocks_host_signals());
+        let runtime = super::io_runtime();
+        let (on_worker, on_blocking) = runtime.block_on(async {
+            let worker = tokio::spawn(async { blocks_host_signals() }).await.unwrap();
+            let blocking = tokio::task::spawn_blocking(blocks_host_signals)
+                .await
+                .unwrap();
+            (worker, blocking)
+        });
+        assert!(on_worker);
+        assert!(on_blocking);
+        assert!(!blocks_host_signals());
+    }
 }

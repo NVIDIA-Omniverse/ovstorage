@@ -43,9 +43,9 @@ struct ovc_plugin_registration {
 static ovc_mutex g_ovc_registry_reference_lock = OVC_MUTEX_INITIALIZER;
 #endif
 
-static OvStorage_Status ovc_registry_error(
-    OvStorage_Error *out_error,
-    OvStorage_Status status,
+static ovstorage_status_t ovc_registry_error(
+    ovstorage_error_t *out_error,
+    ovstorage_status_t status,
     const char *format,
     ...)
 {
@@ -56,7 +56,7 @@ static OvStorage_Status ovc_registry_error(
     if (out_error == NULL) {
         return status;
     }
-    ovstorage_error_clear(out_error);
+    ovstorage_clear_error(out_error);
     out_error->code = status;
     out_error->code_name = ovc_status_code_name(status);
     if (format == NULL) {
@@ -81,9 +81,9 @@ static OvStorage_Status ovc_registry_error(
     return status;
 }
 
-static void ovc_registry_success(OvStorage_Error *out_error)
+static void ovc_registry_success(ovstorage_error_t *out_error)
 {
-    ovstorage_error_clear(out_error);
+    ovstorage_clear_error(out_error);
 }
 
 static bool ovc_registry_reference_retain(volatile long *references)
@@ -212,63 +212,63 @@ void ovc_layer_factory_release(ovc_layer_factory *factory)
     free(factory);
 }
 
-static OvStorage_Status ovc_registry_validate_plugin_vtable(
+static ovstorage_status_t ovc_registry_validate_plugin_vtable(
     const OvStoragePlugin_PluginVTableV1 *vtable,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     if (vtable == NULL) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin init returned a null PluginVTableV1");
     }
     if (vtable->struct_size < sizeof(*vtable)) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_Internal,
+            OVSTORAGE_STATUS_INTERNAL,
             "plugin PluginVTableV1.struct_size is too small");
     }
     if (vtable->abi_version !=
         OVSTORAGE_PLUGIN_ABI_VERSION) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_IncompatibleType,
+            OVSTORAGE_STATUS_INCOMPATIBLE_TYPE,
             "plugin PluginVTableV1.abi_version is not the supported Layer ABI");
     }
     if (vtable->drop == NULL) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin PluginVTableV1.drop is null");
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_registry_validate_descriptor(
+static ovstorage_status_t ovc_registry_validate_descriptor(
     const OvStoragePlugin_LayerKindDescriptor *descriptor,
     const OvStoragePlugin_PluginVTableV1 *vtable,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     if (descriptor == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "plugin kind descriptor is null");
     }
     if (descriptor->struct_size < sizeof(*descriptor)) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_Internal,
+            OVSTORAGE_STATUS_INTERNAL,
             "plugin LayerKindDescriptor.struct_size is too small");
     }
     if (!ovc_utf8_is_valid(descriptor->kind.ptr, descriptor->kind.len)) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "plugin kind is not valid UTF-8");
     }
     if (!ovc_utf8_is_valid(descriptor->display_name.ptr,
                            descriptor->display_name.len)) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "plugin display_name is not valid UTF-8");
     }
 
@@ -277,7 +277,7 @@ static OvStorage_Status ovc_registry_validate_descriptor(
         if (vtable->create_backend == NULL) {
             return ovc_registry_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "backend kind has no create_backend factory");
         }
         break;
@@ -285,7 +285,7 @@ static OvStorage_Status ovc_registry_validate_descriptor(
         if (vtable->create_wrapper == NULL) {
             return ovc_registry_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "wrapper kind has no create_wrapper factory");
         }
         break;
@@ -293,23 +293,23 @@ static OvStorage_Status ovc_registry_validate_descriptor(
         if (vtable->create_router == NULL) {
             return ovc_registry_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "router kind has no create_router factory");
         }
         break;
     default:
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "plugin kind has an unknown layer_type");
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_registry_validate_plugin_kinds(
+static ovstorage_status_t ovc_registry_validate_plugin_kinds(
     const OvStoragePlugin_PluginInitResultV1 *init,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
-    OvStorage_Status status;
+    ovstorage_status_t status;
     size_t index;
 
     for (index = 0; index < init->kind_count; ++index) {
@@ -319,7 +319,7 @@ static OvStorage_Status ovc_registry_validate_plugin_kinds(
         status = ovc_registry_validate_descriptor(&init->kinds[index],
                                                   init->plugin_vtable,
                                                   out_error);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return status;
         }
         kind = &init->kinds[index].kind;
@@ -327,7 +327,7 @@ static OvStorage_Status ovc_registry_validate_plugin_kinds(
             memcmp(kind->ptr, "file", sizeof("file") - 1) == 0) {
             return ovc_registry_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "plugin advertises reserved built-in Layer kind 'file'");
         }
         for (previous = 0; previous < index; ++previous) {
@@ -345,14 +345,14 @@ static OvStorage_Status ovc_registry_validate_plugin_kinds(
                     kind->len > INT_MAX ? INT_MAX : (int)kind->len;
                 return ovc_registry_error(
                     out_error,
-                    OvStorage_Status_InvalidArgument,
+                    OVSTORAGE_STATUS_INVALID_ARGUMENT,
                     "plugin advertises Layer kind '%.*s' more than once",
                     kind_length,
                     kind_ptr);
             }
         }
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static bool ovc_registry_slice_copy(ovc_string_slice *out,
@@ -376,29 +376,29 @@ static bool ovc_registry_slice_copy(ovc_string_slice *out,
     return true;
 }
 
-static OvStorage_Status ovc_layer_factory_create(
+static ovstorage_status_t ovc_layer_factory_create(
     const OvStoragePlugin_LayerKindDescriptor *descriptor,
     void *plugin_state,
     const OvStoragePlugin_PluginVTableV1 *plugin_vtable,
     ovc_plugin_registration *registration,
     ovc_layer_factory **out_factory,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     ovc_layer_factory *factory;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     *out_factory = NULL;
     status = ovc_registry_validate_descriptor(descriptor,
                                               plugin_vtable,
                                               out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
 
     factory = (ovc_layer_factory *)calloc(1, sizeof(*factory));
     if (factory == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     factory->references.value = 1L;
@@ -412,7 +412,7 @@ static OvStorage_Status ovc_layer_factory_create(
         free(factory->display_name.ptr);
         free(factory);
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     if (registration != NULL) {
@@ -424,7 +424,7 @@ static OvStorage_Status ovc_layer_factory_create(
             free(factory);
             return ovc_registry_error(
                 out_error,
-                OvStorage_Status_Internal,
+                OVSTORAGE_STATUS_INTERNAL,
                 "plugin registration reference count overflow");
         }
     }
@@ -434,7 +434,7 @@ static OvStorage_Status ovc_layer_factory_create(
     factory->layer_type = descriptor->layer_type;
     factory->accepts_connections = descriptor->accepts_connections;
     *out_factory = factory;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static bool ovc_layer_factory_kind_equals(const ovc_layer_factory *factory,
@@ -446,19 +446,19 @@ static bool ovc_layer_factory_kind_equals(const ovc_layer_factory *factory,
             memcmp(factory->kind.ptr, kind, kind_length) == 0);
 }
 
-static OvStorage_Status ovc_registry_reserve(OvStorage_Registry *registry,
+static ovstorage_status_t ovc_registry_reserve(ovstorage_registry_t *registry,
                                              size_t required,
-                                             OvStorage_Error *out_error)
+                                             ovstorage_error_t *out_error)
 {
     ovc_layer_factory **factories;
     size_t capacity;
 
     if (required <= registry->factory_capacity) {
-        return OvStorage_Status_Ok;
+        return OVSTORAGE_STATUS_OK;
     }
     if (required > SIZE_MAX / sizeof(*factories)) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "registry capacity overflow");
     }
 
@@ -474,46 +474,46 @@ static OvStorage_Status ovc_registry_reserve(OvStorage_Registry *registry,
     }
     if (capacity > SIZE_MAX / sizeof(*factories)) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "registry capacity overflow");
     }
     factories = (ovc_layer_factory **)realloc(
         registry->factories, capacity * sizeof(*factories));
     if (factories == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     registry->factories = factories;
     registry->factory_capacity = capacity;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_registry_insert_factory(
-    OvStorage_Registry *registry,
+static ovstorage_status_t ovc_registry_insert_factory(
+    ovstorage_registry_t *registry,
     ovc_layer_factory *factory,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     ovc_layer_factory *retained;
-    OvStorage_Status status;
+    ovstorage_status_t status;
     size_t index;
 
     if (registry->factory_count == SIZE_MAX) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "registry factory count overflow");
     }
     status = ovc_registry_reserve(registry,
                                   registry->factory_count + 1,
                                   out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     retained = ovc_layer_factory_retain(factory);
     if (retained == NULL) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_Internal,
+            OVSTORAGE_STATUS_INTERNAL,
             "factory reference count overflow");
     }
 
@@ -526,15 +526,15 @@ static OvStorage_Status ovc_registry_insert_factory(
             replaced = registry->factories[index];
             registry->factories[index] = retained;
             ovc_layer_factory_release(replaced);
-            return OvStorage_Status_Ok;
+            return OVSTORAGE_STATUS_OK;
         }
     }
     registry->factories[registry->factory_count++] = retained;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 const ovc_layer_factory *ovc_registry_find_factory(
-    const OvStorage_Registry *registry,
+    const ovstorage_registry_t *registry,
     const char *kind)
 {
     size_t index;
@@ -554,24 +554,24 @@ const ovc_layer_factory *ovc_registry_find_factory(
     return NULL;
 }
 
-OvStorage_Status ovc_registry_register_builtin_kind(
-    OvStorage_Registry *registry,
+ovstorage_status_t ovc_registry_register_builtin_kind(
+    ovstorage_registry_t *registry,
     const OvStoragePlugin_LayerKindDescriptor *descriptor,
     void *plugin_state,
     const OvStoragePlugin_PluginVTableV1 *plugin_vtable,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     ovc_layer_factory *factory;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     if (registry == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "registry must not be null");
     }
     status = ovc_registry_validate_plugin_vtable(plugin_vtable,
                                                  out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     status = ovc_layer_factory_create(descriptor,
@@ -580,21 +580,21 @@ OvStorage_Status ovc_registry_register_builtin_kind(
                                       NULL,
                                       &factory,
                                       out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     status = ovc_registry_insert_factory(registry, factory, out_error);
     ovc_layer_factory_release(factory);
-    if (status == OvStorage_Status_Ok) {
+    if (status == OVSTORAGE_STATUS_OK) {
         ovc_registry_success(out_error);
     }
     return status;
 }
 
-static OvStorage_Status ovc_registry_validate_manifest(
+static ovstorage_status_t ovc_registry_validate_manifest(
     const OvStoragePlugin_PluginManifestV1 *manifest,
     bool allow_test_plugins,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     size_t name_length;
     size_t version_length;
@@ -602,26 +602,26 @@ static OvStorage_Status ovc_registry_validate_manifest(
 
     if (manifest == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "plugin manifest pointer is null");
     }
     if (manifest->struct_size < OVC_PLUGIN_MANIFEST_MINIMUM_SIZE) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin manifest struct_size is too small");
     }
     if (manifest->abi_version !=
         OVSTORAGE_PLUGIN_ABI_VERSION) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_IncompatibleType,
+            OVSTORAGE_STATUS_INCOMPATIBLE_TYPE,
             "plugin manifest abi_version is not the supported Layer ABI");
     }
     if (manifest->name == NULL || manifest->version == NULL) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin manifest name and version must not be null");
     }
     name_length = strlen(manifest->name);
@@ -630,7 +630,7 @@ static OvStorage_Status ovc_registry_validate_manifest(
         !ovc_utf8_is_valid(manifest->version, version_length)) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin manifest name or version is not valid UTF-8");
     }
 
@@ -641,11 +641,11 @@ static OvStorage_Status ovc_registry_validate_manifest(
     if (test_only && !allow_test_plugins) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_PluginRejected,
+            OVSTORAGE_STATUS_PLUGIN_REJECTED,
             "plugin '%s' is marked test_only and allow_test_plugins is false",
             manifest->name);
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static void ovc_registry_drop_init_state(
@@ -666,24 +666,24 @@ static void ovc_registry_drop_init_state(
     init->plugin_vtable->drop(init->plugin_state);
 }
 
-static OvStorage_Status ovc_registry_finish_plugin_init(
+static ovstorage_status_t ovc_registry_finish_plugin_init(
     ovc_dlhandle mapping,
     ovc_plugin_init_v1_fn init_function,
-    OvStorage_Plugin **out_plugin,
-    OvStorage_Error *out_error)
+    ovstorage_plugin_t **out_plugin,
+    ovstorage_error_t *out_error)
 {
     const OvStoragePlugin_HostCallbacks *callbacks;
     OvStoragePlugin_PluginInitResultV1 init;
     ovc_plugin_registration *registration;
-    OvStorage_Plugin *plugin;
-    OvStorage_Status status;
+    ovstorage_plugin_t *plugin;
+    ovstorage_status_t status;
     size_t index;
 
     callbacks = ovc_host_callbacks_get();
     if (callbacks == NULL) {
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_Internal,
+            OVSTORAGE_STATUS_INTERNAL,
             "plugin host callbacks are unavailable");
     }
     init = init_function(callbacks);
@@ -692,7 +692,7 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
         ovc_registry_drop_init_state(&init);
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_Internal,
+            OVSTORAGE_STATUS_INTERNAL,
             "plugin PluginInitResultV1.struct_size is too small");
     }
     if (init.abi_version !=
@@ -700,17 +700,19 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
         ovc_registry_drop_init_state(&init);
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_IncompatibleType,
+            OVSTORAGE_STATUS_INCOMPATIBLE_TYPE,
             "plugin init abi_version is not the supported Layer ABI");
     }
     if (init.plugin_state == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
-                                  "plugin init returned null plugin_state");
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
+                                  "plugin init returned null plugin_state; "
+                                  "image may already be bound to another runtime copy's host callbacks in this process; "
+                                  "load each plugin file from exactly one copy");
     }
     status = ovc_registry_validate_plugin_vtable(init.plugin_vtable,
                                                  out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         ovc_registry_drop_init_state(&init);
         return status;
     }
@@ -718,7 +720,7 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
         ovc_registry_drop_init_state(&init);
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin init returned null kinds with a nonzero kind_count");
     }
     if (init.kind_count > SIZE_MAX / sizeof(ovc_layer_factory *) ||
@@ -726,11 +728,11 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
             SIZE_MAX / sizeof(OvStoragePlugin_LayerKindDescriptor)) {
         ovc_registry_drop_init_state(&init);
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "plugin kind_count overflows address space");
     }
     status = ovc_registry_validate_plugin_kinds(&init, out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         ovc_registry_drop_init_state(&init);
         return status;
     }
@@ -740,7 +742,7 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
     if (registration == NULL) {
         ovc_registry_drop_init_state(&init);
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     registration->references.value = 1L;
@@ -748,11 +750,11 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
     registration->plugin_state = init.plugin_state;
     registration->plugin_vtable = init.plugin_vtable;
 
-    plugin = (OvStorage_Plugin *)calloc(1, sizeof(*plugin));
+    plugin = (ovstorage_plugin_t *)calloc(1, sizeof(*plugin));
     if (plugin == NULL) {
         ovc_plugin_registration_release(registration);
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     plugin->registration = registration;
@@ -760,9 +762,9 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
         plugin->factories = (ovc_layer_factory **)calloc(
             init.kind_count, sizeof(*plugin->factories));
         if (plugin->factories == NULL) {
-            ovstorage_plugin_destroy(plugin);
+            ovstorage_destroy_plugin(plugin);
             return ovc_registry_error(out_error,
-                                      OvStorage_Status_Internal,
+                                      OVSTORAGE_STATUS_INTERNAL,
                                       "out of memory");
         }
     }
@@ -775,14 +777,14 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
                                           registration,
                                           &plugin->factories[index],
                                           out_error);
-        if (status != OvStorage_Status_Ok) {
-            ovstorage_plugin_destroy(plugin);
+        if (status != OVSTORAGE_STATUS_OK) {
+            ovstorage_destroy_plugin(plugin);
             return status;
         }
     }
     *out_plugin = plugin;
     ovc_registry_success(out_error);
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 /* `ovc_dlsym` returns a `void *` that becomes an `ovc_plugin_init_v1_fn`.
@@ -791,37 +793,37 @@ static OvStorage_Status ovc_registry_finish_plugin_init(
 typedef char ovc_plugin_init_pointer_width_check
     [(sizeof(ovc_plugin_init_v1_fn) == sizeof(void *)) ? 1 : -1];
 
-OvStorage_Status ovstorage_load_plugin(const char *path,
+ovstorage_status_t ovstorage_load_plugin(const char *path,
                                        bool allow_test_plugins,
-                                       OvStorage_Plugin **out_plugin,
-                                       OvStorage_Error *out_error)
+                                       ovstorage_plugin_t **out_plugin,
+                                       ovstorage_error_t *out_error)
 {
     const OvStoragePlugin_PluginManifestV1 *manifest;
     const char *loader_error;
     ovc_dlhandle mapping;
     ovc_plugin_init_v1_fn init_function;
-    OvStorage_Status status;
+    ovstorage_status_t status;
     void *symbol;
 
     if (out_plugin == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "out_plugin must not be null");
     }
     *out_plugin = NULL;
     if (path == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "path must not be null");
     }
     if (!ovc_utf8_is_valid(path, strlen(path))) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "path is not valid UTF-8");
     }
 
     status = ovc_auth_substrate_auto_init(out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
 
@@ -830,7 +832,7 @@ OvStorage_Status ovstorage_load_plugin(const char *path,
         loader_error = ovc_dlerror();
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "failed to load plugin library: %s",
             loader_error == NULL ? "unknown loader error" : loader_error);
     }
@@ -846,7 +848,7 @@ OvStorage_Status ovstorage_load_plugin(const char *path,
     if (symbol == NULL || loader_error != NULL) {
         status = ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin manifest symbol is missing: %s",
             loader_error == NULL ? "symbol resolved to null" : loader_error);
         ovc_dlclose(mapping);
@@ -856,7 +858,7 @@ OvStorage_Status ovstorage_load_plugin(const char *path,
     status = ovc_registry_validate_manifest(manifest,
                                             allow_test_plugins,
                                             out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         ovc_dlclose(mapping);
         return status;
     }
@@ -866,7 +868,7 @@ OvStorage_Status ovstorage_load_plugin(const char *path,
     if (symbol == NULL || loader_error != NULL) {
         status = ovc_registry_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "plugin init symbol is missing: %s",
             loader_error == NULL ? "symbol resolved to null" : loader_error);
         ovc_dlclose(mapping);
@@ -885,7 +887,7 @@ OvStorage_Status ovstorage_load_plugin(const char *path,
         ovc_dlclose(mapping);
         return ovc_registry_error(
             out_error,
-            OvStorage_Status_Internal,
+            OVSTORAGE_STATUS_INTERNAL,
             "plugin host callbacks are unavailable");
     }
     return ovc_registry_finish_plugin_init(mapping,
@@ -894,7 +896,7 @@ OvStorage_Status ovstorage_load_plugin(const char *path,
                                            out_error);
 }
 
-void ovstorage_plugin_destroy(OvStorage_Plugin *plugin)
+void ovstorage_destroy_plugin(ovstorage_plugin_t *plugin)
 {
     size_t index;
 
@@ -909,27 +911,27 @@ void ovstorage_plugin_destroy(OvStorage_Plugin *plugin)
     free(plugin);
 }
 
-OvStorage_Registry *ovstorage_registry_create(void)
+ovstorage_registry_t *ovstorage_create_registry(void)
 {
-    OvStorage_Error error;
-    OvStorage_Registry *registry;
-    OvStorage_Status status;
+    ovstorage_error_t error;
+    ovstorage_registry_t *registry;
+    ovstorage_status_t status;
 
     memset(&error, 0, sizeof(error));
-    registry = (OvStorage_Registry *)calloc(1, sizeof(*registry));
+    registry = (ovstorage_registry_t *)calloc(1, sizeof(*registry));
     if (registry == NULL) {
         return NULL;
     }
     status = ovstorage_c_register_builtin_kinds(registry, &error);
-    ovstorage_error_clear(&error);
-    if (status != OvStorage_Status_Ok) {
-        ovstorage_registry_destroy(registry);
+    ovstorage_clear_error(&error);
+    if (status != OVSTORAGE_STATUS_OK) {
+        ovstorage_destroy_registry(registry);
         return NULL;
     }
     return registry;
 }
 
-void ovstorage_registry_destroy(OvStorage_Registry *registry)
+void ovstorage_destroy_registry(ovstorage_registry_t *registry)
 {
     size_t index;
 
@@ -943,54 +945,54 @@ void ovstorage_registry_destroy(OvStorage_Registry *registry)
     free(registry);
 }
 
-OvStorage_Status ovstorage_registry_add_plugin(
-    OvStorage_Registry *registry,
-    const OvStorage_Plugin *plugin,
-    OvStorage_Error *out_error)
+ovstorage_status_t ovstorage_add_plugin_to_registry(
+    ovstorage_registry_t *registry,
+    const ovstorage_plugin_t *plugin,
+    ovstorage_error_t *out_error)
 {
-    OvStorage_Status status;
+    ovstorage_status_t status;
     size_t index;
 
     if (registry == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "registry must not be null");
     }
     if (plugin == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "plugin must not be null");
     }
     if (plugin->factory_count > SIZE_MAX - registry->factory_count) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "registry factory count overflow");
     }
     status = ovc_registry_reserve(
         registry,
         registry->factory_count + plugin->factory_count,
         out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     for (index = 0; index < plugin->factory_count; ++index) {
         status = ovc_registry_insert_factory(registry,
                                              plugin->factories[index],
                                              out_error);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return status;
         }
     }
     ovc_registry_success(out_error);
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_registry_descriptor_list_create(
-    const OvStorage_Plugin *plugin,
-    OvStorage_KindDescriptorList **out_list,
-    OvStorage_Error *out_error)
+static ovstorage_status_t ovc_registry_descriptor_list_create(
+    const ovstorage_plugin_t *plugin,
+    ovstorage_kind_descriptor_list_t **out_list,
+    ovstorage_error_t *out_error)
 {
-    OvStorage_KindDescriptorList *list;
+    ovstorage_kind_descriptor_list_t *list;
     size_t index;
     size_t offset;
     size_t storage_length;
@@ -1002,27 +1004,27 @@ static OvStorage_Status ovc_registry_descriptor_list_create(
         factory = plugin->factories[index];
         if (factory->kind.len > SIZE_MAX - storage_length) {
             return ovc_registry_error(out_error,
-                                      OvStorage_Status_Internal,
+                                      OVSTORAGE_STATUS_INTERNAL,
                                       "descriptor string storage overflow");
         }
         storage_length += factory->kind.len;
         if (factory->display_name.len > SIZE_MAX - storage_length) {
             return ovc_registry_error(out_error,
-                                      OvStorage_Status_Internal,
+                                      OVSTORAGE_STATUS_INTERNAL,
                                       "descriptor string storage overflow");
         }
         storage_length += factory->display_name.len;
     }
     if (plugin->factory_count > SIZE_MAX / sizeof(*list->items)) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "descriptor count overflows address space");
     }
 
-    list = (OvStorage_KindDescriptorList *)calloc(1, sizeof(*list));
+    list = (ovstorage_kind_descriptor_list_t *)calloc(1, sizeof(*list));
     if (list == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     list->len = plugin->factory_count;
@@ -1030,9 +1032,9 @@ static OvStorage_Status ovc_registry_descriptor_list_create(
         list->items = (ovc_kind_descriptor *)calloc(
             list->len, sizeof(*list->items));
         if (list->items == NULL) {
-            ovstorage_kind_descriptor_list_destroy(list);
+            ovstorage_destroy_kind_descriptor_list(list);
             return ovc_registry_error(out_error,
-                                      OvStorage_Status_Internal,
+                                      OVSTORAGE_STATUS_INTERNAL,
                                       "out of memory");
         }
     }
@@ -1040,9 +1042,9 @@ static OvStorage_Status ovc_registry_descriptor_list_create(
                                               ? 1
                                               : storage_length);
     if (list->string_storage == NULL) {
-        ovstorage_kind_descriptor_list_destroy(list);
+        ovstorage_destroy_kind_descriptor_list(list);
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_Internal,
+                                  OVSTORAGE_STATUS_INTERNAL,
                                   "out of memory");
     }
     if (storage_length == 0) {
@@ -1075,21 +1077,21 @@ static OvStorage_Status ovc_registry_descriptor_list_create(
         }
     }
     *out_list = list;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-OvStorage_Status ovstorage_inspect_plugin(
+ovstorage_status_t ovstorage_inspect_plugin(
     const char *path,
     bool allow_test_plugins,
-    OvStorage_KindDescriptorList **out_list,
-    OvStorage_Error *out_error)
+    ovstorage_kind_descriptor_list_t **out_list,
+    ovstorage_error_t *out_error)
 {
-    OvStorage_Plugin *plugin;
-    OvStorage_Status status;
+    ovstorage_plugin_t *plugin;
+    ovstorage_status_t status;
 
     if (out_list == NULL) {
         return ovc_registry_error(out_error,
-                                  OvStorage_Status_InvalidArgument,
+                                  OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                   "out_list must not be null");
     }
     *out_list = NULL;
@@ -1098,7 +1100,7 @@ OvStorage_Status ovstorage_inspect_plugin(
                                    allow_test_plugins,
                                    &plugin,
                                    out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
 
@@ -1114,8 +1116,8 @@ OvStorage_Status ovstorage_inspect_plugin(
      * repeated calls leak-by-design and tells callers to inspect only once.
      * No create_backend/create_wrapper/create_router slot is called.
      */
-    ovstorage_plugin_destroy(plugin);
-    if (status == OvStorage_Status_Ok) {
+    ovstorage_destroy_plugin(plugin);
+    if (status == OVSTORAGE_STATUS_OK) {
         ovc_registry_success(out_error);
     }
     return status;
@@ -1224,9 +1226,9 @@ static const OvStoragePlugin_LayerKindDescriptor
         .icon = {false, {NULL, 0}},
         ._reserved = {NULL}};
 
-OvStorage_Status ovstorage_c_register_builtin_kinds(
-    OvStorage_Registry *registry,
-    OvStorage_Error *out_error)
+ovstorage_status_t ovstorage_c_register_builtin_kinds(
+    ovstorage_registry_t *registry,
+    ovstorage_error_t *out_error)
 {
     return ovc_registry_register_builtin_kind(
         registry,
@@ -1257,7 +1259,13 @@ static void ovc_registry_test_host_callbacks(
     OvStoragePlugin_Optional_SecretBytes output;
 
     assert(host != NULL);
-    assert(host->struct_size == sizeof(*host));
+    /* The required prefix ends at log; trailing telemetry slots are optional. */
+    assert(host->struct_size >= offsetof(OvStoragePlugin_HostCallbacks, log)
+                               + sizeof(host->log));
+    if (host->struct_size >= offsetof(OvStoragePlugin_HostCallbacks, counter)
+                             + sizeof(host->counter)) {
+        assert(host->counter == NULL);
+    }
     assert(host->host_state != NULL);
     assert(host->secret_get != NULL);
     assert(host->secret_put != NULL);
@@ -1335,44 +1343,44 @@ static void ovc_registry_test_loaded_lifetimes(void)
         .version = "1.0.0",
         .test_only = false,
     };
-    OvStorage_Error error;
-    OvStorage_Plugin *plugin;
-    OvStorage_Registry *registry;
+    ovstorage_error_t error;
+    ovstorage_plugin_t *plugin;
+    ovstorage_registry_t *registry;
     ovc_layer_factory *stack_factory;
 
     memset(&error, 0, sizeof(error));
     assert(ovc_registry_validate_manifest(&manifest, false, &error) ==
-           OvStorage_Status_Ok);
-    assert(ovc_auth_substrate_auto_init(&error) == OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
+    assert(ovc_auth_substrate_auto_init(&error) == OVSTORAGE_STATUS_OK);
     plugin = NULL;
     assert(ovc_registry_finish_plugin_init((ovc_dlhandle)(uintptr_t)1,
                                            ovc_registry_test_init,
                                            &plugin,
-                                           &error) == OvStorage_Status_Ok);
+                                           &error) == OVSTORAGE_STATUS_OK);
     assert(plugin != NULL);
     assert(g_ovc_registry_test_init_count == 1);
     assert(g_ovc_registry_test_create_count == 0);
 
-    registry = ovstorage_registry_create();
+    registry = ovstorage_create_registry();
     assert(registry != NULL);
-    assert(ovstorage_registry_add_plugin(registry, plugin, &error) ==
-           OvStorage_Status_Ok);
-    ovstorage_plugin_destroy(plugin);
+    assert(ovstorage_add_plugin_to_registry(registry, plugin, &error) ==
+           OVSTORAGE_STATUS_OK);
+    ovstorage_destroy_plugin(plugin);
     assert(g_ovc_registry_test_drop_count == 0);
     stack_factory = ovc_layer_factory_retain(
         ovc_registry_find_factory(registry, "registry-test"));
     assert(stack_factory != NULL);
-    ovstorage_registry_destroy(registry);
+    ovstorage_destroy_registry(registry);
     assert(g_ovc_registry_test_drop_count == 0);
     ovc_layer_factory_release(stack_factory);
     assert(g_ovc_registry_test_drop_count == 1);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_registry_test_rejects_reserved_and_duplicate_kinds(void)
 {
-    OvStorage_Error error;
-    OvStorage_Plugin *plugin;
+    ovstorage_error_t error;
+    ovstorage_plugin_t *plugin;
     size_t drops;
 
     memset(&error, 0, sizeof(error));
@@ -1382,7 +1390,7 @@ static void ovc_registry_test_rejects_reserved_and_duplicate_kinds(void)
                (ovc_dlhandle)(uintptr_t)6,
                ovc_registry_test_reserved_kind_init,
                &plugin,
-               &error) == OvStorage_Status_InvalidArgument);
+               &error) == OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(plugin == NULL);
     assert(error.message != NULL);
     assert(strstr(error.message,
@@ -1393,20 +1401,20 @@ static void ovc_registry_test_rejects_reserved_and_duplicate_kinds(void)
                (ovc_dlhandle)(uintptr_t)7,
                ovc_registry_test_duplicate_kind_init,
                &plugin,
-               &error) == OvStorage_Status_InvalidArgument);
+               &error) == OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(plugin == NULL);
     assert(error.message != NULL);
     assert(strstr(error.message,
                   "Layer kind 'registry-test' more than once") != NULL);
     assert(g_ovc_registry_test_drop_count == drops + 2);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_registry_test_inspection_copy(void)
 {
-    OvStorage_Error error;
-    OvStorage_KindDescriptorList *list;
-    OvStorage_Plugin *plugin;
+    ovstorage_error_t error;
+    ovstorage_kind_descriptor_list_t *list;
+    ovstorage_plugin_t *plugin;
     const char *value;
     size_t length;
 
@@ -1415,28 +1423,28 @@ static void ovc_registry_test_inspection_copy(void)
     assert(ovc_registry_finish_plugin_init((ovc_dlhandle)(uintptr_t)2,
                                            ovc_registry_test_init,
                                            &plugin,
-                                           &error) == OvStorage_Status_Ok);
+                                           &error) == OVSTORAGE_STATUS_OK);
     list = NULL;
     assert(ovc_registry_descriptor_list_create(plugin, &list, &error) ==
-           OvStorage_Status_Ok);
-    ovstorage_plugin_destroy(plugin);
+           OVSTORAGE_STATUS_OK);
+    ovstorage_destroy_plugin(plugin);
     assert(g_ovc_registry_test_init_count == 2);
     assert(g_ovc_registry_test_drop_count == 2);
     assert(g_ovc_registry_test_create_count == 0);
-    assert(ovstorage_kind_descriptor_list_len(list) == 1);
-    assert(ovstorage_kind_descriptor_list_item_layer_type(list, 0) == 0);
-    value = ovstorage_kind_descriptor_list_item_kind(list, 0, &length);
+    assert(ovstorage_get_kind_descriptor_list_len(list) == 1);
+    assert(ovstorage_get_kind_descriptor_list_item_layer_type(list, 0) == 0);
+    value = ovstorage_get_kind_descriptor_list_item_kind(list, 0, &length);
     assert(length == sizeof(g_ovc_registry_test_plugin_kind) - 1);
     assert(memcmp(value, g_ovc_registry_test_plugin_kind, length) == 0);
-    value = ovstorage_kind_descriptor_list_item_display_name(list,
+    value = ovstorage_get_kind_descriptor_list_item_display_name(list,
                                                              0,
                                                              &length);
     assert(length == sizeof(g_ovc_registry_test_plugin_display_name) - 1);
     assert(memcmp(value,
                   g_ovc_registry_test_plugin_display_name,
                   length) == 0);
-    ovstorage_kind_descriptor_list_destroy(list);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_kind_descriptor_list(list);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_registry_test_policy_gate(void)
@@ -1448,17 +1456,17 @@ static void ovc_registry_test_policy_gate(void)
         .version = "1.0.0",
         .test_only = true,
     };
-    OvStorage_Error error;
+    ovstorage_error_t error;
 
     memset(&error, 0, sizeof(error));
     /* A test_only plugin that policy declines is the host's own refusal,
      * not a failure — PluginRejected, as the Rust host reports. */
     assert(ovc_registry_validate_manifest(&test_manifest, false, &error) ==
-           OvStorage_Status_PluginRejected);
+           OVSTORAGE_STATUS_PLUGIN_REJECTED);
     assert(error.message != NULL);
     assert(ovc_registry_validate_manifest(&test_manifest, true, &error) ==
-           OvStorage_Status_Ok);
-    ovstorage_error_clear(&error);
+           OVSTORAGE_STATUS_OK);
+    ovstorage_clear_error(&error);
 }
 
 static OvStoragePlugin_PluginInitResultV1
@@ -1520,8 +1528,8 @@ ovc_registry_test_unknown_vtable_abi(
 
 static void ovc_registry_test_undersized_init_is_not_dereferenced(void)
 {
-    OvStorage_Error error;
-    OvStorage_Plugin *plugin;
+    ovstorage_error_t error;
+    ovstorage_plugin_t *plugin;
 
     memset(&error, 0, sizeof(error));
     plugin = NULL;
@@ -1529,15 +1537,15 @@ static void ovc_registry_test_undersized_init_is_not_dereferenced(void)
                                            ovc_registry_test_undersized_init,
                                            &plugin,
                                            &error) ==
-           OvStorage_Status_Internal);
+           OVSTORAGE_STATUS_INTERNAL);
     assert(plugin == NULL);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_registry_test_unknown_abi_is_not_dropped(void)
 {
-    OvStorage_Error error;
-    OvStorage_Plugin *plugin;
+    ovstorage_error_t error;
+    ovstorage_plugin_t *plugin;
     size_t drops;
 
     memset(&error, 0, sizeof(error));
@@ -1550,17 +1558,17 @@ static void ovc_registry_test_unknown_abi_is_not_dropped(void)
                                            ovc_registry_test_unknown_init_abi,
                                            &plugin,
                                            &error) ==
-           OvStorage_Status_IncompatibleType);
+           OVSTORAGE_STATUS_INCOMPATIBLE_TYPE);
     assert(plugin == NULL);
     assert(g_ovc_registry_test_drop_count == drops);
     assert(ovc_registry_finish_plugin_init(
                (ovc_dlhandle)(uintptr_t)5,
                ovc_registry_test_unknown_vtable_abi,
                &plugin,
-               &error) == OvStorage_Status_IncompatibleType);
+               &error) == OVSTORAGE_STATUS_INCOMPATIBLE_TYPE);
     assert(plugin == NULL);
     assert(g_ovc_registry_test_drop_count == drops);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_registry_test_shared_utf8_validator(void)
@@ -1609,15 +1617,10 @@ static void ovc_registry_test_remove_auth_dir(const char *auth_dir)
     lock_path = ovc_path_join(credential_dir, lock_name);
     assert(record_path != NULL);
     assert(lock_path != NULL);
-    assert(remove(record_path) == 0);
-    assert(remove(lock_path) == 0);
-#if defined(_WIN32)
-    assert(RemoveDirectoryA(credential_dir));
-    assert(RemoveDirectoryA(auth_dir));
-#else
-    assert(rmdir(credential_dir) == 0);
-    assert(rmdir(auth_dir) == 0);
-#endif
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_file_unlink(record_path) == 0));
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_file_unlink(lock_path) == 0));
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_dir_remove(credential_dir) == 0));
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_dir_remove(auth_dir) == 0));
     free(lock_path);
     free(record_path);
     free(stem);
@@ -1630,9 +1633,9 @@ int main(void)
     char auth_dir[512];
     char *temp_root;
     char *joined;
-    OvStorage_InitAuthSubstrateOptions options;
-    OvStorage_Error error;
-    OvStorage_Registry *registry;
+    ovstorage_init_auth_substrate_options_t options;
+    ovstorage_error_t error;
+    ovstorage_registry_t *registry;
     const ovc_layer_factory *file_factory;
     int path_length;
 
@@ -1662,17 +1665,17 @@ int main(void)
     memset(&error, 0, sizeof(error));
     options.auth_dir = auth_dir;
     options.credential_namespace = "registry-suite";
-    assert(ovstorage_init_auth_substrate(&options, &error) ==
-           OvStorage_Status_Ok);
-    assert(error.code == OvStorage_Status_Ok);
+    assert(ovstorage_initialize_auth_substrate(&options, &error) ==
+           OVSTORAGE_STATUS_OK);
+    assert(error.code == OVSTORAGE_STATUS_OK);
     assert(error.message == NULL);
 
-    registry = ovstorage_registry_create();
+    registry = ovstorage_create_registry();
     assert(registry != NULL);
     file_factory = ovc_registry_find_factory(registry, "file");
     assert(file_factory != NULL);
     assert(file_factory->layer_type == OvStoragePlugin_LayerType_Backend);
-    ovstorage_registry_destroy(registry);
+    ovstorage_destroy_registry(registry);
 
     ovc_registry_test_policy_gate();
     ovc_registry_test_undersized_init_is_not_dereferenced();

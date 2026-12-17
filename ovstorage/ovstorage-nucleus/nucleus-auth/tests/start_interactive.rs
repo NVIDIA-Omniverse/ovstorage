@@ -24,7 +24,7 @@ impl Transport for HangingTransport {
         _binary: Option<&[u8]>,
     ) -> anyhow::Result<Subscription> {
         let (tx, rx) = mpsc::channel::<anyhow::Result<RawResponse>>(1);
-        let (stop_tx, _stop_rx) = mpsc::channel::<u64>(1);
+        let (stop_tx, _stop_rx) = mpsc::unbounded_channel::<u64>();
         let finished = Arc::new(AtomicBool::new(false));
         self.keepalive.lock().unwrap().push(tx);
         Ok(Subscription::new(rx, 1, stop_tx, finished))

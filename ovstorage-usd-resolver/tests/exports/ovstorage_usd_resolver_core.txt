@@ -1,0 +1,116 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Explicit native exports for this source revision, not a stable C++ ABI.
+# One required pattern per entry point; constructors may have ABI duplicates.
+# Optional cxx11 tags accommodate libstdc++'s demangled return-type ABI tags.
+
+# ovstorage_usd_resolver.h
+^ovstorage_usd_resolver_api_version$
+^ovstorage_usd_resolver_get_api_version$
+^ovstorage_usd_resolver_get_last_error$
+^ovstorage_usd_resolver_initialize$
+^ovstorage_usd_resolver_shutdown$
+^ovstorage_usd_resolver_last_error$
+
+# identifier.hpp
+^ovstorage::usd_resolver::hasUriScheme\(
+^ovstorage::usd_resolver::uriScheme(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::isRemoteIdentifier\(
+^ovstorage::usd_resolver::splitSdfFormatArgs\(
+^ovstorage::usd_resolver::parsePackageIdentifier\(
+^ovstorage::usd_resolver::storageProviderIdentifier(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::storageWriteTargetIdentifier(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::normalizeIdentifier(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::joinIdentifier(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::identifierExtension(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::redactIdentifierForDiagnostics(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::redactDiagnosticMessage(\[abi:cxx11\])?\(
+
+# storage_bridge.hpp
+^ovstorage::usd_resolver::toString\(ovstorage::usd_resolver::StorageErrorCode\)$
+^ovstorage::usd_resolver::toString\(ovstorage::usd_resolver::StorageRangeReadMode\)$
+^ovstorage::usd_resolver::toString\(ovstorage::usd_resolver::StorageWriteAccessOutcome\)$
+^ovstorage::usd_resolver::StorageStatus::ok\(
+^ovstorage::usd_resolver::StorageStatus::success\(
+^ovstorage::usd_resolver::StorageStatus::error\(
+^ovstorage::usd_resolver::StorageReadRequest::isRange\(
+^ovstorage::usd_resolver::StorageReadRequest::all\(
+^ovstorage::usd_resolver::StorageReadRequest::range\(
+^ovstorage::usd_resolver::StorageWritePrecondition::overwrite\(
+^ovstorage::usd_resolver::StorageWritePrecondition::fail\(
+^ovstorage::usd_resolver::StorageWritePrecondition::matchEtag\(
+^ovstorage::usd_resolver::StorageWriteAccessResult::allowed\(
+^ovstorage::usd_resolver::StorageWriteAccessResult::denied\(
+^ovstorage::usd_resolver::StorageWriteAccessResult::unreported\(
+^ovstorage::usd_resolver::StorageWriteAccessResult::error\(
+^ovstorage::usd_resolver::StorageBridge::checkWriteAccess\(
+^ovstorage::usd_resolver::StorageBridge::canWriteRoute\(
+^ovstorage::usd_resolver::StorageBridge::canWriteIfMatchRoute\(
+^ovstorage::usd_resolver::StorageBridge::canWriteNoOverwriteRoute\(
+^ovstorage::usd_resolver::StorageBridge::rangeReadModeForRoute\(
+^ovstorage::usd_resolver::StorageBridge::resolveOwningTargetForIdentifier(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::StorageBridge::routesIdentifier\(
+^ovstorage::usd_resolver::StorageBridge::listAddressRoots\(
+^ovstorage::usd_resolver::StorageBridge::statExistence\(
+^ovstorage::usd_resolver::StorageBridge::statFields\(
+^ovstorage::usd_resolver::StorageBridge::cancelPending\(
+^ovstorage::usd_resolver::UnavailableStorageBridge::UnavailableStorageBridge\(
+^ovstorage::usd_resolver::UnavailableStorageBridge::capabilities\(
+^ovstorage::usd_resolver::UnavailableStorageBridge::stat\(
+^ovstorage::usd_resolver::UnavailableStorageBridge::read\(
+^ovstorage::usd_resolver::UnavailableStorageBridge::materialize\(
+^ovstorage::usd_resolver::UnavailableStorageBridge::write\(
+^vtable for ovstorage::usd_resolver::StorageBridge$
+^typeinfo for ovstorage::usd_resolver::StorageBridge$
+^typeinfo name for ovstorage::usd_resolver::StorageBridge$
+^vtable for ovstorage::usd_resolver::UnavailableStorageBridge$
+^typeinfo for ovstorage::usd_resolver::UnavailableStorageBridge$
+^typeinfo name for ovstorage::usd_resolver::UnavailableStorageBridge$
+# LocalLeaseHandle has only an inline destructor; core need not emit its RTTI.
+?^vtable for ovstorage::usd_resolver::LocalLeaseHandle$
+?^typeinfo for ovstorage::usd_resolver::LocalLeaseHandle$
+?^typeinfo name for ovstorage::usd_resolver::LocalLeaseHandle$
+
+# materialization_cache.hpp
+^ovstorage::usd_resolver::MaterializedAsset::MaterializedAsset\(
+^ovstorage::usd_resolver::MaterializedAsset::valid\(
+^ovstorage::usd_resolver::MaterializedAsset::path(\[abi:cxx11\])?\(
+^ovstorage::usd_resolver::MaterializationResult::ok\(
+
+# configuration.hpp
+^ovstorage::usd_resolver::defaultResolverOptions\(
+^ovstorage::usd_resolver::validateResolverOptions\(
+^ovstorage::usd_resolver::supportsRemoteScheme\(
+^ovstorage::usd_resolver::hasTraceSink\(
+^ovstorage::usd_resolver::createStorageBridge\(
+^ovstorage::usd_resolver::unavailableStorageBridgeFactory\(
+^ovstorage::usd_resolver::setBlockingWaitHook\(
+
+# storage.hpp
+^ovstorage::usd_resolver::ResolverStorage::close\(
+^ovstorage::usd_resolver::ResolverStorage::isClosed\(
+^ovstorage::usd_resolver::ResolverStorage::ResolverStorage\(ovstorage::usd_resolver::ResolverOptions\)$
+^ovstorage::usd_resolver::ResolverStorage::ResolverStorage\(ovstorage::usd_resolver::ResolverStorage&&\)$
+^ovstorage::usd_resolver::ResolverStorage::~ResolverStorage\(
+^ovstorage::usd_resolver::ResolverStorage::operator=\(
+^ovstorage::usd_resolver::ResolverStorage::materialize\(
+^ovstorage::usd_resolver::ResolverStorage::stat\(
+^ovstorage::usd_resolver::createStatScope\(
+^ovstorage::usd_resolver::ResolverStorage::statInScope\(
+^ovstorage::usd_resolver::ResolverStorage::resolveVerifiesExistence\(
+^ovstorage::usd_resolver::ResolverStorage::resolveExistence\([^)]*>\)$
+^ovstorage::usd_resolver::ResolverStorage::resolveExistence\(.*, ovstorage::usd_resolver::CachedAbsence\)$
+^ovstorage::usd_resolver::ResolverStorage::write\(
+^ovstorage::usd_resolver::ResolverStorage::storageCapabilities\(
+^ovstorage::usd_resolver::ResolverStorage::canWriteRoute\(
+^ovstorage::usd_resolver::ResolverStorage::rangeReadModeForRoute\(
+^ovstorage::usd_resolver::ResolverStorage::supportsRemoteIdentifier\(
+^ovstorage::usd_resolver::ResolverStorage::routesIdentifier\(
+^ovstorage::usd_resolver::ResolverStorage::canWriteIfMatchRoute\(
+^ovstorage::usd_resolver::ResolverStorage::checkWriteAccess\(
+^ovstorage::usd_resolver::ResolverStorage::canWriteNoOverwriteRoute\(
+^ovstorage::usd_resolver::ResolverStorage::refreshAddressRoots\(
+^ovstorage::usd_resolver::ResolverStorage::emitTrace\(
+^ovstorage::usd_resolver::ResolverStorageCreateResult::ok\(
+^ovstorage::usd_resolver::createResolverStorage\(

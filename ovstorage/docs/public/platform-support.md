@@ -1,30 +1,33 @@
 # Platform support and release provenance
 
 The prebuilt ovstorage release consists of three platform archives and three
-platform wheels. Each archive contains the native hosts and plugins, the
+platform wheels, published to two places: the native archives are assets of
+the release on GitHub, and the `abi3-py310` Python wheels are on PyPI as the
+`ovstorage` package. Each archive contains the native hosts and plugins, the
 source-distributed C baseline, public documentation, and operator assets.
 
-The `abi3-py310` Python wheel is published beside the archives as its own
-release asset rather than inside them, and it bundles the first-party plugin
-libraries, so `pip install ovstorage` yields a complete runtime. Python
-consumers take the wheel alone; the archive carries the same plugins for the
-native hosts, and shipping both inside one file would ship every plugin twice.
+Each wheel bundles the first-party plugin libraries, so `pip install ovstorage`
+yields a complete runtime; pip selects the wheel whose tag matches the
+platform in the table below. Python consumers take the wheel alone; the
+archive carries the same plugins for the native hosts and does not contain the
+wheel, since shipping both inside one file would ship every plugin twice.
 
 ## Supported release platforms
 
 <!-- BEGIN GENERATED PLATFORM MATRIX -->
 | Platform | OS | Architecture | Archive | Wheel tag | Runtime floor |
 |---|---|---|---|---|---|
-| `linux-x86_64` | Linux | x86_64 | `tar.gz` | `manylinux_2_34_x86_64` | glibc 2.39 (archive); glibc 2.34 (wheel) |
-| `linux-arm64` | Linux | ARM64 (aarch64) | `tar.gz` | `manylinux_2_34_aarch64` | glibc 2.39 (archive); glibc 2.34 (wheel) |
+| `linux-x86_64` | Linux | x86_64 | `tar.gz` | `manylinux_2_34_x86_64` | glibc 2.35 (archive); glibc 2.34 (wheel) |
+| `linux-arm64` | Linux | ARM64 (aarch64) | `tar.gz` | `manylinux_2_34_aarch64` | glibc 2.35 (archive); glibc 2.34 (wheel) |
 | `windows-x86_64` | Windows | x86_64 | `zip` | `win_amd64` | Windows 10 or Windows Server 2016 and later |
 <!-- END GENERATED PLATFORM MATRIX -->
 
 Linux wheels and native archive binaries have separate glibc floors. Packaging
 checks the wheel tag and imported symbols inside the wheel against the wheel
 floor, then checks the prebuilt Rust hosts and plugins against the archive
-floor. The C baseline ships as source and builds in the consumer's toolchain,
-but its repository gates run on the same Linux and Windows families.
+floor. The C baseline ships as source and builds in the consumer's toolchain. Its
+repository gates run on the Linux and Windows families above and, as a
+source-portability check that produces no artifact, on Apple-silicon macOS.
 
 Check the floors above against your deployment targets.
 

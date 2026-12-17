@@ -25,12 +25,13 @@
 //! request carries `ext::UPSTREAM_AUTH_ADDRESS`; that branch drives the broker's
 //! upstream auth stream through `auth::drive_upstream_auth`.
 
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use ovstorage_plugin::connection::{
-    AuthErrorClass, ConnectionAuthDriver, GrantPolicy, Obtained, Refreshed,
+    AuthErrorClass, ConnectionAuthDriver, Expect, GrantPolicy, Obtained, PersistOutcome, Refreshed,
+    StoredCredentials, WriteKind,
 };
 use ovstorage_plugin::{
     AuthEventStream, AuthReason, CancellationToken, Connection, ConnectionId, Error, ErrorCode,
@@ -42,6 +43,7 @@ use crate::auth::{
     self, DiscoveryState, drive_client_credentials_grant,
     drive_client_credentials_grant_with_secret, drive_interactive_login, drive_refresh_token_grant,
 };
+use crate::bring_up::{self, FailureReport, Stage};
 use crate::layer::BrokerClientLayer;
 use crate::{KEYRING_BACKEND_KIND, KIND, PLUGIN_NAME, read_token_file, transport_for_with_auth};
 
@@ -64,20 +66,13 @@ pub struct BrokerDriver {
     /// — the host `ConnectionId` is `pid+nanos`. This stable key lets persisted
     /// refresh tokens warm-continue across upgrades.
     stable: ConnectionId,
-    /// This connection's claim on `stable`. A second live connection claiming
-    /// the same key makes the stored lineage ambiguous, and persistence is
-    /// refused for both until the operator sets distinct `persistence_id`s.
-    ///
-    /// Taken lazily, on first use. Acquiring it in the constructor would claim
-    /// the UNSCOPED key for as long as it took the builder to apply
-    /// `persistence_id` — long enough to contend with a sibling connection
-    /// sitting on that key, which then stays ambiguous permanently over a key
-    /// this connection never ends up using.
-    claim: std::sync::OnceLock<oauth_secret_store::SharedPersistenceClaim>,
     /// Back-reference to the owning layer so [`Self::on_authenticated`] can
     /// republish routes after a deferred sign-in. `Weak` because the layer owns
     /// (via its `ConnectionSet`) this driver — an `Arc` would leak the cycle.
     layer: Weak<BrokerClientLayer>,
+    /// This connection's bring-up failures, shared with the layer's instance
+    /// so its `NoRoute` can name them.
+    failures: Arc<FailureReport>,
     /// Hermetic acceptance probe for integration tests. Grant parsing, token-file
     /// reads, identity replacement, and the authenticated hook still use the
     /// production paths; only the normally remote verification RPC is injected.
@@ -106,11 +101,16 @@ impl BrokerDriver {
             state,
             http,
             stable,
-            claim: std::sync::OnceLock::new(),
             layer,
+            failures: Arc::default(),
             #[cfg(feature = "_test_support")]
             test_verify_transport: None,
         }
+    }
+
+    /// The bring-up failures this driver reports, for the layer's instance.
+    pub(crate) fn failure_report(&self) -> Arc<FailureReport> {
+        self.failures.clone()
     }
 
     #[cfg(feature = "_test_support")]
@@ -134,10 +134,6 @@ impl BrokerDriver {
             self.state.client_name(),
             persistence_id,
         );
-        // No claim can have been taken yet on the production path, and
-        // dropping any that was releases the unscoped key rather than holding
-        // it against the connection sitting there.
-        self.claim.take();
         self
     }
 
@@ -146,69 +142,42 @@ impl BrokerDriver {
         std::sync::Arc::new(self.state.clone())
     }
 
-    /// Refuse if this connection's adoption has been retracted.
-    ///
-    /// Deliberately inspects the claim WITHOUT taking one. `probe` drives
-    /// `obtain` on a throwaway driver built from the same request, so it
-    /// derives the same durable key — and acquiring here would contend with the
-    /// live connection's claim. Contention is remembered for a claim's whole
-    /// life, so a single "Test connection" would permanently refuse the live
-    /// connection's grants and writes.
-    ///
-    /// A driver that has never touched the durable store has taken no claim and
-    /// has no adoption to retract, which is exactly the probe's case.
-    fn ensure_claim_usable(&self) -> Result<()> {
-        match self.claim.get() {
-            Some(claim) => claim.ensure_usable(),
-            None => Ok(()),
-        }
-    }
-
-    /// This connection's claim on its final durable key, taken on first use.
-    fn claim(&self) -> &oauth_secret_store::SharedPersistenceClaim {
-        self.claim.get_or_init(|| {
-            std::sync::Arc::new(oauth_secret_store::PersistenceClaim::acquire(
-                KEYRING_BACKEND_KIND,
-                &self.stable,
-            ))
-        })
-    }
-
-    /// Check a freshly granted bearer against the identity the persisted
-    /// lineage is bound to, latching the sharpened record for the next persist.
-    ///
-    /// `Err(AuthRequired)` means the session authenticated as someone other
-    /// than the account this connection's stored credential belongs to. Raised
-    /// from a grant on the secret store lineage, it takes the `ConnectionSet`'s
-    /// purge-and-reauthenticate path, so the unusable entry is dropped rather
-    /// than replayed.
-    fn check_identity(&self, access: &str) -> Result<()> {
-        let observed =
-            oauth_secret_store::identity_from_access_token(access, self.state.client_name());
-        // No fence: `obtain`'s adoption decision is not racing a commit of its
-        // own, and an unfenced check there is the strict one.
-        self.state
-            .observe_binding_unless_superseded(observed, self.state.identity_generation())?;
-        Ok(())
-    }
-
-    /// [`Self::check_identity`], with supersession outranking an identity
-    /// failure.
-    ///
-    /// A grant whose identity generation has already moved past `expected_gen`
-    /// is being discarded anyway: its commit is fenced out downstream.
-    /// Reporting *its* bearer as an identity mismatch would name the connection
-    /// that just won the sign-in, and the lifecycle parks a credential-class
-    /// failure — leaving the winner holding valid tokens it cannot use.
-    ///
-    /// The generation compare and the identity check happen under the binding
-    /// lock, which every identity-changing write holds across its bump, so a
-    /// winner cannot be observed half-applied.
-    fn check_identity_unless_superseded(&self, access: &str, expected_gen: u64) -> Result<bool> {
-        let observed =
-            oauth_secret_store::identity_from_access_token(access, self.state.client_name());
-        self.state
-            .observe_binding_unless_superseded(observed, expected_gen)
+    /// Persist a sign-in before forwarding success, fenced by its committed epoch.
+    fn interactive_persist(&self) -> auth::PersistRefresh {
+        let stable = self.stable.clone();
+        let epoch = self.identity_epoch();
+        let publication = self.state.clone();
+        std::sync::Arc::new(
+            move |access: &str, refresh: Option<String>, expires_at, generation: u64| {
+                let lease = oauth_secret_store::IdentityLease::at_generation(&epoch, generation);
+                // These helpers take the store lock before publication, matching
+                // the set's conditional writes for this connection.
+                match refresh {
+                    Some(rt) if !rt.is_empty() => oauth_secret_store::replace_pair_under_lock(
+                        PLUGIN_NAME,
+                        KEYRING_BACKEND_KIND,
+                        &stable,
+                        &lease,
+                        publication.publication_lock(),
+                        &oauth_secret_store::StoredPair {
+                            refresh_token: rt,
+                            access_token: access.to_owned(),
+                            access_expires_at: expires_at,
+                            refresh_expires_at: None,
+                            generation: 0,
+                            sign_in_generation: 0,
+                        },
+                    ),
+                    _ => oauth_secret_store::delete_pair_under_lock(
+                        PLUGIN_NAME,
+                        KEYRING_BACKEND_KIND,
+                        &stable,
+                        &lease,
+                        publication.publication_lock(),
+                    ),
+                }
+            },
+        )
     }
 
     /// Fetch + install auth-config and OIDC discovery onto `state` if absent
@@ -216,9 +185,12 @@ impl BrokerDriver {
     /// cell may still lack these when a later `refresh` / `interactive` runs.
     async fn ensure_oidc_loaded(&self, state: &DiscoveryState) -> Result<()> {
         if state.oidc_config().await.is_none() {
-            let auth_config = auth::fetch_auth_config(&self.http, &self.discovery_url).await?;
+            let auth_config =
+                auth::fetch_auth_config(&self.http, &self.discovery_url, state.plaintext_policy())
+                    .await?;
             state.install_auth_config(auth_config.clone()).await;
-            let oidc = auth::fetch_oidc_config(&self.http, &auth_config).await?;
+            let oidc =
+                auth::fetch_oidc_config(&self.http, &auth_config, state.plaintext_policy()).await?;
             state.install_oidc_config(oidc).await;
         }
         Ok(())
@@ -275,6 +247,19 @@ fn extract_secret_string(value: Option<&SecretValue>, field: &str) -> Result<Opt
 }
 
 impl BrokerDriver {
+    /// The `obtain` outcome of a grant that failed during bring-up (a
+    /// `client_credentials` grant, or the refresh of a supplied token): the
+    /// connection parks awaiting sign-in, and the failure, marked with its
+    /// stage, is recorded on the [`FailureReport`] so the layer's `NoRoute` can
+    /// name it.
+    fn grant_failed(&self, error: Error) -> Obtained {
+        self.failures
+            .failed(&bring_up::at_stage(error, Stage::IdentityProvider));
+        Obtained::AwaitingInteractive {
+            reason: AuthReason::RefreshTokenExpired,
+        }
+    }
+
     /// Build the effective `Obtained::Bearer` for an OAuth-bundle credential,
     /// honoring `policy` (a `NonConsumingOnly` probe that would need a consuming
     /// refresh grant reports `WouldConsume`). Grants run on `staging`.
@@ -301,7 +286,8 @@ impl BrokerDriver {
             })?),
             None => None,
         };
-        let expires_in = expires_at.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        let expires_in =
+            expires_at.map(|at| at.duration_since(SystemTime::now()).unwrap_or_default());
         staging
             .install_tokens(access, refresh_str, expires_in)
             .await;
@@ -310,20 +296,10 @@ impl BrokerDriver {
                 return Ok(Obtained::WouldConsume);
             }
             if let Err(err) = drive_refresh_token_grant(&self.http, staging).await {
-                tracing::warn!(
-                    target: "ovstorage.broker.auth",
-                    error = %err.message(),
-                    "broker: initial refresh failed; connection awaits auth"
-                );
-                return Ok(Obtained::AwaitingInteractive {
-                    reason: AuthReason::RefreshTokenExpired,
-                });
+                return Ok(self.grant_failed(err));
             }
         }
         let access = staging.access_token().await.unwrap_or_default();
-        // Adopt the session only once the bearer proves it belongs to the
-        // account the persisted lineage is bound to.
-        self.check_identity(&access)?;
         let refresh = staging.refresh_token().await;
         let expires_at = staging.access_token_expires_at().await;
         Ok(Obtained::Bearer {
@@ -394,28 +370,14 @@ impl BrokerDriver {
         };
         Ok(Some((access, refresh, expires_in, client_credentials)))
     }
-}
 
-#[async_trait]
-impl ConnectionAuthDriver for BrokerDriver {
-    fn backend_kind(&self) -> &str {
-        KIND
-    }
-
-    fn stable_id(&self) -> Option<ConnectionId> {
-        Some(self.stable.clone())
-    }
-
-    async fn obtain(
+    /// One `obtain`, its failure marked with the bring-up stage it came from.
+    async fn obtain_attempt(
         &self,
         creds: &SecretBundle,
         policy: GrantPolicy,
         cancel: Option<CancellationToken>,
     ) -> Result<Obtained> {
-        // A sibling that claimed this key after the adoption retracts it: the
-        // connection is serving on a lineage nothing can show is its own, so it
-        // re-authenticates rather than continuing.
-        self.ensure_claim_usable()?;
         if policy == GrantPolicy::NonConsumingOnly && would_consume_only(creds) {
             return Ok(Obtained::WouldConsume);
         }
@@ -434,52 +396,50 @@ impl ConnectionAuthDriver for BrokerDriver {
             // Grant against a PRIVATE staging `DiscoveryState` — never the live
             // `self.state` the interceptor reads and never the secret store (the
             // `ConnectionSet` owns keyring reload/persist under its lock).
-            let staging = DiscoveryState::new(self.state.client_name().to_string());
+            let staging = self.state.staging();
             // No auth-config published → broker is anonymous-friendly.
-            let auth_config = match auth::fetch_auth_config(&self.http, &self.discovery_url).await {
+            let auth_config = match auth::fetch_auth_config(
+                &self.http,
+                &self.discovery_url,
+                self.state.plaintext_policy(),
+            )
+            .await
+            {
                 Ok(cfg) => cfg,
                 Err(err) if err.code() == ErrorCode::NotConfigured => {
                     return Ok(Obtained::Anonymous);
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(bring_up::at_stage(err, Stage::Discovery)),
             };
             staging.install_auth_config(auth_config.clone()).await;
-            let oidc = auth::fetch_oidc_config(&self.http, &auth_config).await?;
+            let oidc =
+                auth::fetch_oidc_config(&self.http, &auth_config, self.state.plaintext_policy())
+                    .await
+                    .map_err(|err| bring_up::at_stage(err, Stage::IdentityProvider))?;
             staging.install_oidc_config(oidc).await;
 
             // (1) config-driven `client_secret_file` M2M grant — replayable, so
             // allowed even under `NonConsumingOnly`. `refresh` re-reads the file.
             if let Some(secret_file) = &self.client_secret_file {
-                return Ok(
-                    match drive_client_credentials_grant(
-                        &self.http,
-                        &staging,
-                        std::path::Path::new(secret_file),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let access = staging.access_token().await.unwrap_or_default();
-                            let expires_at = staging.access_token_expires_at().await;
-                            Obtained::Bearer {
-                                credentials: oauth_secret_store::oauth_bundle(
-                                    &access, None, expires_at,
-                                ),
-                                expires_at,
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "ovstorage.broker.auth",
-                                error = %err.message(),
-                                "broker: initial client_secret_file grant failed; awaits auth"
-                            );
-                            Obtained::AwaitingInteractive {
-                                reason: AuthReason::RefreshTokenExpired,
-                            }
-                        }
-                    },
-                );
+                return match drive_client_credentials_grant(
+                    &self.http,
+                    &staging,
+                    std::path::Path::new(secret_file),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        let access = staging.access_token().await.unwrap_or_default();
+                        let expires_at = staging.access_token_expires_at().await;
+                        Ok(Obtained::Bearer {
+                            credentials: oauth_secret_store::oauth_bundle(
+                                &access, None, expires_at,
+                            ),
+                            expires_at,
+                        })
+                    }
+                    Err(err) => Ok(self.grant_failed(err)),
+                };
             }
 
             // (2) supplied OAuth bundle.
@@ -508,53 +468,42 @@ impl ConnectionAuthDriver for BrokerDriver {
                 staging
                     .set_client_credentials(client_id.clone(), client_secret.clone())
                     .await;
-                return Ok(
-                    match drive_client_credentials_grant_with_secret(
-                        &self.http,
-                        &staging,
-                        &client_id,
-                        &client_secret,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let access = staging.access_token().await.unwrap_or_default();
-                            let refresh = staging.refresh_token().await;
-                            let expires_at = staging.access_token_expires_at().await;
-                            let mut effective = oauth_secret_store::oauth_bundle(
-                                &access,
-                                refresh.as_deref(),
-                                expires_at,
-                            );
-                            // The pair ran on PRIVATE staging, so carry it through
-                            // in the effective bundle for `activate` to cache on
-                            // the live cell (a client_credentials connection has no
-                            // refresh token to fall back on).
-                            effective.fields.insert(
-                                "client_id".into(),
-                                SecretValue::Bytes(SecretBytes(client_id.into_bytes())),
-                            );
-                            effective.fields.insert(
-                                "client_secret".into(),
-                                SecretValue::Bytes(SecretBytes(client_secret.into_bytes())),
-                            );
-                            Obtained::Bearer {
-                                credentials: effective,
-                                expires_at,
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "ovstorage.broker.auth",
-                                error = %err.message(),
-                                "broker: initial client_credentials grant failed; awaits auth"
-                            );
-                            Obtained::AwaitingInteractive {
-                                reason: AuthReason::RefreshTokenExpired,
-                            }
-                        }
-                    },
-                );
+                return match drive_client_credentials_grant_with_secret(
+                    &self.http,
+                    &staging,
+                    &client_id,
+                    &client_secret,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        let access = staging.access_token().await.unwrap_or_default();
+                        let refresh = staging.refresh_token().await;
+                        let expires_at = staging.access_token_expires_at().await;
+                        let mut effective = oauth_secret_store::oauth_bundle(
+                            &access,
+                            refresh.as_deref(),
+                            expires_at,
+                        );
+                        // The pair ran on PRIVATE staging, so carry it through
+                        // in the effective bundle for `activate` to cache on
+                        // the live cell (a client_credentials connection has no
+                        // refresh token to fall back on).
+                        effective.fields.insert(
+                            "client_id".into(),
+                            SecretValue::Bytes(SecretBytes(client_id.into_bytes())),
+                        );
+                        effective.fields.insert(
+                            "client_secret".into(),
+                            SecretValue::Bytes(SecretBytes(client_secret.into_bytes())),
+                        );
+                        Ok(Obtained::Bearer {
+                            credentials: effective,
+                            expires_at,
+                        })
+                    }
+                    Err(err) => Ok(self.grant_failed(err)),
+                };
             }
 
             // (4) auth-config present but no credential — interactive required.
@@ -565,7 +514,8 @@ impl ConnectionAuthDriver for BrokerDriver {
         .await
     }
 
-    async fn verify(
+    /// One `verify`, its failure marked with the bring-up stage it came from.
+    async fn verify_attempt(
         &self,
         credentials: &SecretBundle,
         cancel: Option<CancellationToken>,
@@ -575,14 +525,15 @@ impl ConnectionAuthDriver for BrokerDriver {
             return race_cancel(cancel.as_ref(), async {
                 transport.list_address_roots().await.map(|_| ())
             })
-            .await;
+            .await
+            .map_err(|err| bring_up::at_stage(err, Stage::BrokerEndpoint));
         }
 
         // Prove the backend accepts the bearer with ONE read-only RPC over an
         // EPHEMERAL transport whose interceptor reads a fresh private state
         // seeded with only `credentials`' bearer — never the live cell. An empty
         // (anonymous) bundle probes anonymously.
-        let vstate = DiscoveryState::new(self.state.client_name().to_string());
+        let vstate = self.state.staging();
         if let Some(SecretValue::OAuthToken {
             token,
             refresh,
@@ -604,14 +555,70 @@ impl ConnectionAuthDriver for BrokerDriver {
                 })?),
                 None => None,
             };
-            let expires_in = expires_at.and_then(|at| at.duration_since(SystemTime::now()).ok());
+            let expires_in =
+                expires_at.map(|at| at.duration_since(SystemTime::now()).unwrap_or_default());
             vstate.install_tokens(access, refresh, expires_in).await;
         }
-        let transport = transport_for_with_auth(&self.discovery_url, Some(vstate)).await?;
+        // For a discovery address, opening the transport reads the services
+        // document; the RPC reaches the broker endpoint it names.
+        let transport = transport_for_with_auth(&self.discovery_url, Some(vstate))
+            .await
+            .map_err(|err| bring_up::at_stage(err, Stage::Discovery))?;
         race_cancel(cancel.as_ref(), async {
             transport.list_address_roots().await.map(|_| ())
         })
         .await
+        .map_err(|err| bring_up::at_stage(err, Stage::BrokerEndpoint))
+    }
+}
+
+#[async_trait]
+impl ConnectionAuthDriver for BrokerDriver {
+    fn backend_kind(&self) -> &str {
+        KIND
+    }
+
+    /// A direct endpoint only forwards the token its host supplied: a static
+    /// key, not a token this plugin obtains.
+    fn shares_access_token(&self) -> bool {
+        !self.is_direct
+    }
+
+    fn stable_id(&self) -> Option<ConnectionId> {
+        Some(self.stable.clone())
+    }
+
+    async fn obtain(
+        &self,
+        creds: &SecretBundle,
+        policy: GrantPolicy,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Obtained> {
+        self.failures.begin();
+        let obtained = self.obtain_attempt(creds, policy, cancel).await;
+        match &obtained {
+            Err(error) => self.failures.failed(error),
+            Ok(Obtained::Anonymous) => self.failures.succeeded(),
+            Ok(Obtained::AwaitingInteractive { .. } | Obtained::WouldConsume) => {
+                self.failures.finished()
+            }
+            // `verify` decides the outcome of a bearer.
+            Ok(Obtained::Bearer { .. }) => {}
+        }
+        obtained
+    }
+
+    async fn verify(
+        &self,
+        credentials: &SecretBundle,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        let verified = self.verify_attempt(credentials, cancel).await;
+        match &verified {
+            Err(error) => self.failures.failed(error),
+            Ok(()) => self.failures.succeeded(),
+        }
+        verified
     }
 
     async fn activate(&self, credentials: &SecretBundle, expected_gen: u64) -> Result<bool> {
@@ -703,6 +710,7 @@ impl ConnectionAuthDriver for BrokerDriver {
         // failing means the layer is dropping — nothing to repopulate. Errors
         // are swallowed inside `repopulate_roots` so a transient listing blip
         // never parks a freshly-authenticated connection.
+        self.failures.succeeded();
         if let Some(layer) = self.layer.upgrade() {
             layer.repopulate_roots(&connection.id).await;
         }
@@ -727,10 +735,6 @@ impl ConnectionAuthDriver for BrokerDriver {
         cancel: Option<CancellationToken>,
         expected_gen: u64,
     ) -> Result<Refreshed> {
-        // A sibling that claimed this key after the adoption retracts it: the
-        // connection is serving on a lineage nothing can show is its own, so it
-        // re-authenticates rather than continuing.
-        self.ensure_claim_usable()?;
         // `expected_gen` is the identity generation the `ConnectionSet` captured
         // at the START of this grant (the identity it intended to refresh) — the
         // supersession fence for the whole refresh, threaded in rather than
@@ -747,7 +751,7 @@ impl ConnectionAuthDriver for BrokerDriver {
             // (idempotent; also warms the interactive path), then seed a PRIVATE
             // staging cell from it so the grant never mutates the live token cell.
             self.ensure_oidc_loaded(&self.state).await?;
-            let staging = DiscoveryState::new(self.state.client_name().to_string());
+            let staging = self.state.staging();
             if let Some(cfg) = self.state.auth_config().await {
                 staging.install_auth_config(cfg).await;
             }
@@ -792,7 +796,7 @@ impl ConnectionAuthDriver for BrokerDriver {
             // re-auth instead of reverting.
             // Null every client-credentials SOURCE once while the identity
             // is interactive — everything downstream (`is_client_credentials`,
-            // the branch selection) derives from these gated bindings, so a
+            // the branch selection) derives from these gated credentials, so a
             // credential source added later cannot miss the gate.
             let (secret_file, m2m) = if self.state.interactive_identity() {
                 (None, None)
@@ -863,10 +867,6 @@ impl ConnectionAuthDriver for BrokerDriver {
             // set-side `record_refreshed` applies its own cred_gen/identity_gen
             // fence.
             let access = staging.access_token().await.unwrap_or_default();
-            // Supersession outranks the identity check here: the commit below
-            // is already fenced on `expected_gen`, so a superseded grant is
-            // discarded either way — but failing it would park the winner.
-            self.check_identity_unless_superseded(&access, expected_gen)?;
             // A `client_credentials` bearer is access-only and re-mintable — carry
             // NO refresh token onto the committed / returned bundle. Only the
             // refresh-token grant yields a legitimately paired successor.
@@ -889,12 +889,8 @@ impl ConnectionAuthDriver for BrokerDriver {
             let mut credentials =
                 oauth_secret_store::oauth_bundle(&access, refresh.as_deref(), expires_at);
             // Stamp the supplied/cached M2M pair back onto the returned bundle
-            // (mirroring `obtain`'s supplied-pair path) so the set-side
-            // `persist_credentials` recognizes this as a keyring-inert
-            // `client_credentials` credential rather than an access-only rotation
-            // that would delete a colliding sibling's refresh-token slot. A
-            // `client_secret_file` grant carries no in-bundle pair; its
-            // `persist_credentials` `client_secret_file` check keeps it inert.
+            // so `persist_stored_credentials` keeps it out of durable storage.
+            // A `client_secret_file` grant is excluded by its config instead.
             if let Some((client_id, client_secret)) = &m2m {
                 credentials.fields.insert(
                     "client_id".into(),
@@ -928,10 +924,10 @@ impl ConnectionAuthDriver for BrokerDriver {
         // Answered BEFORE the capability check: whether a backend has a flow at
         // all is a property of the backend, not of what the host could drive.
         // `Unsupported` is the code a host reads as "no flow was offered", and
-        // it keeps the registration; `AuthRequired` claims a flow exists that
+        // it keeps the registration; `AuthRequired` indicates a flow exists that
         // could not be run, and is an ordinary failure.
         //
-        // A terminal `Succeeded` here would be a claim that a sign-in happened:
+        // A terminal `Succeeded` here would indicate that a sign-in happened:
         // `ConnectionSet` promotes on it, yet nothing in this arm re-reads the
         // token file, verifies it, or installs a bearer in the live cell — so a
         // connection its broker refused would report `Authenticated` on no
@@ -956,50 +952,7 @@ impl ConnectionAuthDriver for BrokerDriver {
                 "broker: host declared no interactive auth capability",
             ));
         }
-        // Persist the interactively-minted refresh token BEFORE the flow thread
-        // forwards `Succeeded`, on this connection's stable keyring id.
-        let claim = std::sync::Arc::clone(self.claim());
-        // A sign-in superseded before its callback runs cannot express the
-        // write at all. Anchored on the identity being published, not on the
-        // generation at flow start: this flow's OWN commit advances the
-        // generation, so a start anchor would refuse every sign-in.
-        let epoch = self.identity_epoch();
-        let publication = self.state.clone();
-        let state = self.state.clone();
-        let persist: auth::PersistRefresh = std::sync::Arc::new(
-            move |_access: &str, refresh: Option<String>, generation: u64| {
-                // Anchored on the generation this flow's own commit produced,
-                // so a flow superseded before its callback ran cannot write.
-                let lease = oauth_secret_store::IdentityLease::at_generation(&epoch, generation);
-                // The binding is NOT published here. The token install that
-                // preceded this callback published it, fenced and under one
-                // lock; republishing would reopen the window where a superseded
-                // flow overwrites the winner's identity. What this callback
-                // reads is therefore whatever the winning install recorded.
-                // Through the claim, like every other write: a sign-in that
-                // stamped its token onto a key a sibling connection also
-                // derives would hand that sibling this account's lineage on the
-                // next warm continuation.
-                match refresh {
-                    Some(rt) if !rt.is_empty() => oauth_secret_store::write_leased_refresh_token(
-                        PLUGIN_NAME,
-                        KEYRING_BACKEND_KIND,
-                        &claim,
-                        &lease,
-                        publication.publication_lock(),
-                        &rt,
-                        &state.current_binding().unwrap_or_default(),
-                    ),
-                    _ => oauth_secret_store::delete_leased_refresh_token(
-                        PLUGIN_NAME,
-                        KEYRING_BACKEND_KIND,
-                        &claim,
-                        &lease,
-                        publication.publication_lock(),
-                    ),
-                }
-            },
-        );
+        let persist = self.interactive_persist();
         self.state.set_capability(capability);
         race_cancel(cancel.as_ref(), async {
             self.ensure_oidc_loaded(&self.state).await?;
@@ -1029,107 +982,87 @@ impl ConnectionAuthDriver for BrokerDriver {
         }
     }
 
-    async fn persist_credentials(&self, creds: &SecretBundle) -> Result<()> {
-        // An M2M `client_credentials` connection re-mints its bearer from the
-        // client secret (a config `client_secret_file`, re-read each grant, or a
-        // supplied/cached `(client_id, client_secret)` pair carried on the
-        // effective bundle) and never owns a refresh token worth persisting, so it
-        // must be keyring-INERT: it must neither delete nor overwrite the slot,
-        // which a colliding interactive sibling (same stable id — the id ignores
-        // the runtime M2M client identity) may own. An access-only M2M result
-        // hitting the delete-on-`None` branch below would erase that sibling's
-        // refresh token.
+    async fn persist_stored_credentials(
+        &self,
+        creds: &SecretBundle,
+        expected: Expect,
+        kind: WriteKind,
+        expected_identity_gen: u64,
+    ) -> Result<PersistOutcome> {
         if self.client_secret_file.is_some()
             || (creds.fields.contains_key("client_id")
                 && creds.fields.contains_key("client_secret"))
         {
-            return Ok(());
+            return Ok(PersistOutcome::NotPersistable);
         }
-        if let Some(SecretValue::OAuthToken { refresh, .. }) = creds.fields.get("oauth") {
-            match refresh {
-                Some(rt) => {
-                    let rt = String::from_utf8(rt.0.clone()).map_err(|_| {
-                        Error::new(
-                            ErrorCode::InvalidArgument,
-                            "broker: refresh token must be valid UTF-8",
-                        )
-                    })?;
-                    if rt.is_empty() {
-                        oauth_secret_store::delete_current_lineage(
-                            PLUGIN_NAME,
-                            KEYRING_BACKEND_KIND,
-                            self.claim(),
-                            self.state.publication_lock(),
-                        )?;
-                    } else {
-                        oauth_secret_store::persist_current_lineage(
-                            PLUGIN_NAME,
-                            KEYRING_BACKEND_KIND,
-                            self.claim(),
-                            &self.state,
-                            self.state.publication_lock(),
-                            &rt,
-                        )?;
-                    }
+        let Some(pair) = oauth_secret_store::StoredPair::from_bundle(creds, 0) else {
+            return Ok(PersistOutcome::NotPersistable);
+        };
+        let _publishing = self
+            .state
+            .publication_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.identity_gen() != expected_identity_gen {
+            return Err(Error::new(
+                ErrorCode::AuthCancelled,
+                "this credential was superseded by a newer sign-in for the same \
+                 connection before it could be stored",
+            ));
+        }
+        // ConnectionSet holds the cross-process refresh lock for this verb.
+        let write = match kind {
+            WriteKind::SignIn => oauth_secret_store::write_sign_in_if_unchanged,
+            WriteKind::Rotation => oauth_secret_store::write_pair_if_unchanged,
+        };
+        Ok(
+            match write(
+                PLUGIN_NAME,
+                KEYRING_BACKEND_KIND,
+                &self.stable,
+                &pair,
+                expected,
+            )? {
+                oauth_secret_store::PairWrite::Written(generation) => {
+                    PersistOutcome::Written { generation }
                 }
-                None => oauth_secret_store::delete_current_lineage(
-                    PLUGIN_NAME,
-                    KEYRING_BACKEND_KIND,
-                    self.claim(),
-                    self.state.publication_lock(),
-                )?,
-            }
-        }
-        Ok(())
+                oauth_secret_store::PairWrite::Unchanged(generation) => {
+                    PersistOutcome::Unchanged { generation }
+                }
+                oauth_secret_store::PairWrite::Conflict(stored) => PersistOutcome::Conflict {
+                    stored: stored.map(|pair| StoredCredentials {
+                        credentials: pair.to_bundle(),
+                        generation: pair.generation,
+                    }),
+                },
+                oauth_secret_store::PairWrite::NotPersistable => PersistOutcome::NotPersistable,
+            },
+        )
     }
 
-    async fn load_credentials(&self) -> Result<Option<SecretBundle>> {
-        // Warm-continue: a persisted refresh token seeds a refresh-token-only
-        // bundle; `obtain` then drives the grant to mint a fresh access token,
-        // and the identity that grant authenticates as must match the binding
-        // recorded here — a stored lineage is adopted only once its owner is
-        // confirmed. A keyring READ error propagates so callers fail closed.
-        let read_gen = self.state.identity_generation();
-        match oauth_secret_store::read_claimed_refresh_token(
-            PLUGIN_NAME,
-            KEYRING_BACKEND_KIND,
-            self.claim(),
-        )? {
-            Some(stored) if !stored.refresh_token.is_empty() => {
-                // Fenced on the generation read BEFORE the secret-store round trip:
-                // an identity-changing write that landed while this was in
-                // flight owns the live identity, and restoring what was read
-                // would overwrite it — durably, once the winner's token is
-                // persisted under this record.
-                if !self
-                    .state
-                    .adopt_binding_if_identity_unchanged(stored.binding, read_gen)
-                {
-                    // The read latched the adoption; this connection is
-                    // declining the record, so it serves on nothing it read and
-                    // a later sibling must not find it retro-actively refused.
-                    self.claim().retract_adoption();
-                    return Ok(None);
-                }
-                Ok(Some(oauth_secret_store::oauth_bundle(
-                    "",
-                    Some(&stored.refresh_token),
-                    None,
-                )))
-            }
-            _ => Ok(None),
+    async fn load_stored_credentials(&self) -> Result<Option<StoredCredentials>> {
+        // A sibling's interactive pair does not replace this connection's
+        // service principal. An explicit sign-in clears that M2M lineage and
+        // re-enables the shared pair, including for configured secret files.
+        if !self.state.interactive_identity()
+            && (self.client_secret_file.is_some()
+                || self.state.client_credentials().await.is_some())
+        {
+            return Ok(None);
         }
+        Ok(
+            oauth_secret_store::read_pair(PLUGIN_NAME, KEYRING_BACKEND_KIND, &self.stable)?.map(
+                |pair| StoredCredentials {
+                    credentials: pair.to_bundle(),
+                    generation: pair.generation,
+                },
+            ),
+        )
     }
 
     async fn delete_credentials(&self) -> Result<()> {
-        // Both fields live under this connection's key alone, so a sibling
-        // identity — which occupies a different key — is untouched.
-        oauth_secret_store::delete_bound_refresh_token(
-            PLUGIN_NAME,
-            KEYRING_BACKEND_KIND,
-            &self.stable,
-        )?;
-        self.state.clear_binding();
+        // Delete the pair and legacy fields under the caller's store lock.
+        oauth_secret_store::delete_pair(PLUGIN_NAME, KEYRING_BACKEND_KIND, &self.stable)?;
         Ok(())
     }
 }
@@ -1144,9 +1077,9 @@ mod tests {
     use ovstorage_plugin::{Capabilities, ConnectionAuthState, ConnectionSource, UserMetadata};
 
     /// The real driver's reading of its own credential transaction, for the
-    /// shared conformance harness. The identity generation, the binding and the
-    /// published credential are read inside ONE identity fence, so they are a
-    /// coherent observation rather than three independent loads.
+    /// shared conformance harness. The identity generation and the published
+    /// credential are read inside ONE identity fence, so they are a
+    /// coherent observation rather than two independent loads.
     #[async_trait]
     impl CredentialTransactionSubject for BrokerDriver {
         async fn credential_snapshot(&self) -> CredentialSnapshot {
@@ -1154,12 +1087,11 @@ mod tests {
             self.state.with_identity_fence(&mut |view| {
                 epoch = Some((
                     view.generation,
-                    view.binding.cloned(),
                     view.published_credential.map(str::to_string),
                 ));
                 LeaseVerdict::Current
             });
-            let (identity_generation, binding, published_credential) =
+            let (identity_generation, published_credential) =
                 epoch.expect("the identity-fence body always runs");
             CredentialSnapshot {
                 access_token: self.state.access_token().await,
@@ -1170,7 +1102,6 @@ mod tests {
                 generation: self.state.generation(),
                 identity_generation,
                 published_credential,
-                binding,
             }
         }
     }
@@ -1202,21 +1133,6 @@ mod tests {
         )
     }
 
-    /// A driver on a durable key of its own. The claim registry is process
-    /// wide, so tests that take a claim must not share one.
-    fn detached_driver_keyed(persistence_id: &str) -> BrokerDriver {
-        BrokerDriver::new(
-            "https://broker.example".into(),
-            false,
-            None,
-            None,
-            DiscoveryState::new("default"),
-            reqwest::Client::new(),
-            Weak::new(),
-        )
-        .with_persistence_id(persistence_id)
-    }
-
     fn dummy_connection() -> Connection {
         Connection {
             id: ConnectionId("c1".into()),
@@ -1232,470 +1148,11 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
-
-    #[tokio::test]
-    async fn a_probe_does_not_poison_a_live_connections_claim() {
-        // Drives the guard `obtain` runs first. A probe builds a throwaway
-        // driver from the same request — same durable key — so a guard that
-        // reached through the claim accessor would acquire and leave the live
-        // connection permanently refused. Asserting only that the keys match
-        // would pass in exactly that case.
-        let live = detached_driver_keyed("probe-victim");
-        let _ = live.claim();
-        assert!(live.claim().is_exclusive());
-
-        {
-            let probe = detached_driver_keyed("probe-victim");
-            assert_eq!(probe.stable, live.stable, "the probe derives the same key");
-            // `obtain`, not the helper it happens to call. Calling the helper
-            // would still pass if `obtain` were changed back to reach through
-            // the claim accessor — which is exactly the regression. The grant
-            // itself has no server to reach and is expected to fail; what is
-            // under test is whether getting there took a claim.
-            let _ = probe
-                .obtain(
-                    &SecretBundle::default(),
-                    ovstorage_plugin::connection::GrantPolicy::NonConsumingOnly,
-                    None,
-                )
-                .await;
-        }
-
-        assert!(
-            live.claim().is_exclusive(),
-            "a probe that never touched the durable store left the live \
-             connection able to grant and to persist",
-        );
-        assert!(live.claim().ensure_usable().is_ok());
-    }
-
-    /// Building a discriminated connection must not touch the undiscriminated
-    /// key on the way.
-    ///
-    /// Claiming in the constructor claimed the unscoped key until the builder
-    /// applied `persistence_id`. A sibling connection already sitting on that
-    /// key was contended by the visit — and contention is permanent for the
-    /// claims it touches, so the existing connection would have stopped
-    /// persisting over a key the new one never ends up using.
-    #[tokio::test]
-    async fn building_a_discriminated_connection_does_not_disturb_the_default_key() {
-        let neighbour = detached_driver_keyed("neighbour");
-        let unscoped = neighbour.stable.clone();
-        assert!(
-            neighbour.claim().is_exclusive(),
-            "the existing connection owns the unscoped key",
-        );
-
-        let scoped = BrokerDriver::new(
-            "https://broker.example".into(),
-            false,
-            None,
-            None,
-            DiscoveryState::new("default"),
-            reqwest::Client::new(),
-            Weak::new(),
-        )
-        .with_persistence_id("neighbour-alice-work");
-        assert_ne!(scoped.stable, unscoped, "it lands on its own key");
-        assert!(scoped.claim().is_exclusive());
-
-        // The neighbour is untouched by a connection that was never its
-        // sibling.
-        assert!(neighbour.claim().is_exclusive());
-    }
-
-    /// An interactive commit publishes its binding inside the same fenced
-    /// transaction that installs its tokens.
-    ///
-    /// Scope, stated exactly: these two commits run in sequence, so this
-    /// asserts the property — each commit publishes the identity it installed,
-    /// leaving nothing for a later unfenced publish to get wrong — and NOT the
-    /// interleaving itself. The interleaved sequence, where a descheduled flow
-    /// resumes after another has committed, is
-    /// `a_superseded_flow_cannot_persist`.
-    #[tokio::test]
-    async fn an_interactive_commit_publishes_its_binding_atomically() {
-        let driver = detached_driver();
-
-        // Flow A commits alice's tokens.
-        assert!(
-            driver
-                .state
-                .replace_tokens_if_identity_unchanged(
-                    ALICE_BEARER.into(),
-                    Some("alice-rt".into()),
-                    None,
-                    driver.state.identity_generation(),
-                )
-                .await
-                .is_some()
-        );
-        assert_eq!(
-            driver.state.current_binding().unwrap().subject,
-            alice_subject(),
-            "the commit publishes the identity it installed",
-        );
-
-        // Flow B commits bob's tokens at the next generation.
-        assert!(
-            driver
-                .state
-                .replace_tokens_if_identity_unchanged(
-                    BOB_BEARER.into(),
-                    Some("bob-rt".into()),
-                    None,
-                    driver.state.identity_generation(),
-                )
-                .await
-                .is_some()
-        );
-
-        // The live identity is bob's, established by the write that installed
-        // bob's tokens — not left for an unfenced publish that flow A could
-        // still win.
-        assert_eq!(driver.state.current_binding().unwrap().subject, "bob");
-    }
-
-    /// A credential ROTATION must leave the connection with an identity to
-    /// persist under.
-    ///
-    /// `obtain` establishes the candidate identity, then the activation
-    /// replaces the tokens — an identity-changing write. If that write cleared
-    /// the binding and only interactive sign-in ever republished it, the
-    /// immediately following persist would find no identity and write nothing.
-    ///
-    /// Scope, stated exactly: this asserts the PRECONDITION, because these
-    /// crates register no keyring host and a durable assertion here would test
-    /// nothing. That the write then actually lands is asserted where a stub
-    /// host exists — `ovstorage-plugin`'s `oauth_identity_binding` suite for
-    /// the storage layer, and the Nucleus driver's
-    /// `a_rotation_advances_the_stored_token` for a driver's `persist_credentials`
-    /// end to end.
-    #[tokio::test]
-    async fn a_rotation_leaves_the_connection_able_to_persist() {
-        let driver = detached_driver();
-
-        // Alice is live and bound, as after a sign-in.
-        assert!(
-            driver
-                .state
-                .replace_tokens_if_identity_unchanged(
-                    ALICE_BEARER.into(),
-                    Some("rt-0".into()),
-                    None,
-                    driver.state.identity_generation(),
-                )
-                .await
-                .is_some()
-        );
-
-        // Her token rotates: an identity-changing replacement carrying rt-1.
-        assert!(
-            driver
-                .state
-                .replace_tokens_if_identity_unchanged(
-                    ALICE_BEARER.into(),
-                    Some("rt-1".into()),
-                    None,
-                    driver.state.identity_generation(),
-                )
-                .await
-                .is_some()
-        );
-
-        assert!(
-            driver.state.current_binding().is_some(),
-            "the rotation left an identity to persist under",
-        );
-        assert_eq!(
-            driver.state.current_binding().unwrap().subject,
-            alice_subject(),
-        );
-    }
-
-    /// A same-identity ROTATION must still be persistable after a sign-in
-    /// published the credential it superseded.
-    ///
-    /// The supersession proof compares the offered token against the one the
-    /// live identity published. A refresh commits through the MERGE primitive,
-    /// which rotates the refresh slot without changing the identity, so a proof
-    /// that only tracked identity-CHANGING writes would still name the consumed
-    /// predecessor and refuse every rotation that followed a sign-in — leaving
-    /// the secret store holding a token the provider has already retired.
-    #[tokio::test]
-    async fn a_rotation_after_a_sign_in_is_still_persistable() {
-        let driver = detached_driver_keyed("rotation-after-sign-in");
-
-        // An interactive sign-in commits rt-0 and publishes it.
-        driver
-            .state
-            .replace_tokens_if_identity_unchanged(
-                ALICE_BEARER.into(),
-                Some("rt-0".into()),
-                None,
-                driver.state.identity_generation(),
-            )
-            .await
-            .expect("the sign-in commits");
-        oauth_secret_store::persist_current_lineage(
-            PLUGIN_NAME,
-            KEYRING_BACKEND_KIND,
-            driver.claim(),
-            &driver.state,
-            driver.state.publication_lock(),
-            "rt-0",
-        )
-        .expect("the credential the sign-in published is persistable");
-
-        // A background refresh consumes rt-0 and merges rt-1 onto the live
-        // cell. Same identity, so the generation does not move.
-        let generation = driver.state.identity_generation();
-        assert!(
-            driver
-                .state
-                .install_tokens_if_identity_unchanged(
-                    ALICE_BEARER.into(),
-                    Some("rt-1".into()),
-                    None,
-                    generation,
-                )
-                .await,
-            "the rotation commits onto the live cell",
-        );
-        assert_eq!(
-            driver.state.identity_generation(),
-            generation,
-            "a rotation is not an identity change",
-        );
-
-        // The lifecycle now persists the successor the live cell holds.
-        oauth_secret_store::persist_current_lineage(
-            PLUGIN_NAME,
-            KEYRING_BACKEND_KIND,
-            driver.claim(),
-            &driver.state,
-            driver.state.publication_lock(),
-            "rt-1",
-        )
-        .expect("the rotated token the live cell holds is persistable");
-    }
-
-    /// A superseded flow must not be able to persist at all.
-    ///
-    /// Flow A installs alice and publishes alice's binding atomically, then is
-    /// descheduled before its persistence callback runs. Flow B installs and
-    /// persists bob at the new generation. A resumes still carrying ALICE's
-    /// refresh token, reads the now-current binding — bob's — and writes
-    /// alice's token under bob's record. The live transport is bob while the
-    /// keyring describes a mix.
-    ///
-    /// The lease is what makes that unwritable: A captured the generation when
-    /// its flow began, and the write refuses when the generation has moved.
-    #[tokio::test]
-    async fn a_superseded_flow_cannot_persist() {
-        let driver = detached_driver_keyed("superseded-flow");
-        let epoch = driver.identity_epoch();
-
-        // Flow A commits alice and takes a lease on the generation ITS OWN
-        // commit produced — the anchor the interactive callback uses.
-        let gen_a = driver
-            .state
-            .replace_tokens_if_identity_unchanged(
-                ALICE_BEARER.into(),
-                Some("alice-rt".into()),
-                None,
-                driver.state.identity_generation(),
-            )
-            .await
-            .expect("flow A commits");
-        let lease_a = oauth_secret_store::IdentityLease::at_generation(&epoch, gen_a);
-        assert!(
-            lease_a.is_current(),
-            "A owns the identity it just established"
-        );
-
-        // Flow B commits bob at the next generation.
-        let gen_b = driver
-            .state
-            .replace_tokens_if_identity_unchanged(
-                BOB_BEARER.into(),
-                Some("bob-rt".into()),
-                None,
-                driver.state.identity_generation(),
-            )
-            .await
-            .expect("flow B commits");
-        assert_ne!(gen_a, gen_b);
-
-        // Flow A's callback finally runs. It must not be able to write.
-        assert!(!lease_a.is_current());
-        let refused = oauth_secret_store::write_leased_refresh_token(
-            "test",
-            "test-kind",
-            driver.claim(),
-            &lease_a,
-            driver.state.publication_lock(),
-            "alice-rt",
-            &oauth_secret_store::identity_from_access_token(ALICE_BEARER, "default"),
-        );
-        assert_eq!(
-            refused.unwrap_err().code(),
-            ErrorCode::AuthCancelled,
-            "a superseded flow cannot persist",
-        );
-
-        // B, which does own the identity, can.
-        let lease_b = oauth_secret_store::IdentityLease::at_generation(&epoch, gen_b);
-        assert!(lease_b.is_current());
-    }
-
-    /// A stale durable binding load must not overwrite the identity a
-    /// concurrent sign-in just established.
-    ///
-    /// The stale commit being generation-fenced does not cover this: that
-    /// fences the TOKEN, and this corrupts the BINDING. Left unfenced, the
-    /// interactive persist then writes the winner's token under the previous
-    /// account's record, and the winner is refused on its next grant.
-    #[tokio::test]
-    async fn a_stale_binding_load_does_not_overwrite_a_concurrent_sign_in() {
-        let driver = detached_driver();
-        // The generation a warm continuation reads before its keyring round
-        // trip.
-        let read_gen = driver.state.identity_generation();
-
-        // Bob signs in: identity-changing token write, then his binding.
-        driver
-            .state
-            .replace_tokens("bob-access".into(), Some("bob-rt".into()), None)
-            .await;
-        driver
-            .state
-            .set_binding(oauth_secret_store::identity_from_access_token(
-                BOB_BEARER, "default",
-            ));
-        assert_ne!(driver.state.identity_generation(), read_gen);
-
-        // The warm continuation resumes and offers what it read.
-        let adopted = driver.state.adopt_binding_if_identity_unchanged(
-            oauth_secret_store::IdentityBinding {
-                issuer: "https://idp.example".into(),
-                client_id: "default".into(),
-                subject: "alice".into(),
-            },
-            read_gen,
-        );
-
-        assert!(!adopted, "a load from before the sign-in is refused");
-        assert_eq!(
-            driver.state.current_binding().unwrap().subject,
-            "bob",
-            "the winner's identity survives a stale load",
-        );
-    }
-
-    /// The generation compare must be guarded by the same lock the identity
-    /// check runs under.
-    ///
-    /// Two independent loads leave a window: a winner that has recorded its
-    /// identity but not yet bumped the generation is visible as "another
-    /// principal, same generation", so the in-flight grant reports a false
-    /// `AuthRequired` against the connection about to win. The seam runs INSIDE
-    /// the checked section, so a version that samples the generation outside
-    /// the lock fails here.
-    #[tokio::test]
-    async fn the_identity_check_and_the_generation_compare_share_one_lock() {
-        let driver = detached_driver();
-        let observed_under_lock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = std::sync::Arc::clone(&observed_under_lock);
-        driver
-            .state
-            .set_binding_observation_gate(Some(std::sync::Arc::new(
-                move |state: &DiscoveryState| {
-                    seen.store(
-                        state.binding_lock_is_held(),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                },
-            )));
-
-        let expected_gen = driver.state.identity_generation();
-        driver
-            .state
-            .set_binding(oauth_secret_store::IdentityBinding {
-                issuer: "https://idp.example".into(),
-                client_id: "default".into(),
-                subject: "alice".into(),
-            });
-        let _ = driver.check_identity_unless_superseded(BOB_BEARER, expected_gen);
-        driver.state.set_binding_observation_gate(None);
-
-        assert!(
-            observed_under_lock.load(std::sync::atomic::Ordering::SeqCst),
-            "the binding lock is held across the generation compare and the check, \
-             so a half-applied identity install is not observable",
-        );
-    }
-
-    /// A refresh whose grant is superseded by a concurrent sign-in must not be
-    /// reported as an identity failure.
-    ///
-    /// The winning connection holds valid tokens; parking it on a
-    /// credential-class error leaves it unusable. The commit is already fenced
-    /// on the generation, so supersession outranks the identity check.
-    #[tokio::test]
-    async fn a_superseded_refresh_is_skipped_rather_than_failed_as_an_impostor() {
-        let driver = detached_driver();
-        let expected_gen = driver.state.identity_generation();
-        driver
-            .state
-            .set_binding(oauth_secret_store::IdentityBinding {
-                issuer: "https://idp.example".into(),
-                client_id: "default".into(),
-                subject: "alice".into(),
-            });
-        let bob = BOB_BEARER;
-
-        // Without supersession, this bearer disagrees with the binding.
-        assert_eq!(
-            driver.check_identity(bob).unwrap_err().code(),
-            ErrorCode::AuthRequired,
-        );
-
-        // A concurrent sign-in advances the identity generation.
-        driver
-            .state
-            .set_client_credentials("id".into(), "secret".into())
-            .await;
-        assert_ne!(driver.state.identity_generation(), expected_gen);
-
-        // Now the same bearer is a superseded grant, not an impostor.
-        assert!(
-            !driver
-                .check_identity_unless_superseded(bob, expected_gen)
-                .unwrap(),
-            "reported as superseded, so the caller skips instead of failing",
-        );
-        // And the superseded grant wrote nothing: the identity-changing write
-        // unbound the connection, and the winner records its own identity. A
-        // stale grant must not re-establish the account it was carrying.
-        assert!(driver.state.current_binding().is_none());
-    }
-
-    /// A signed-shaped bearer whose claims name alice at the test issuer and
-    /// client. Written out rather than encoded so this test needs no base64
-    /// dependency; the payload is
-    /// `{"iss":"https://idp.example","sub":"alice","azp":"default"}`.
-    const ALICE_BEARER: &str = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwic3ViIjoiYWxpY2UiLCJhenAiOiJkZWZhdWx0In0.c2ln";
-
-    fn alice_subject() -> String {
-        "alice".to_string()
-    }
-
-    /// The same shape naming bob; payload
-    /// `{"iss":"https://idp.example","sub":"bob","azp":"default"}`.
-    const BOB_BEARER: &str = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwic3ViIjoiYm9iIiwiYXpwIjoiZGVmYXVsdCJ9.c2ln";
 
     #[tokio::test]
     async fn backend_kind_and_stable_id() {
@@ -2142,5 +1599,1489 @@ mod tests {
                 .unwrap(),
             Obtained::WouldConsume
         ));
+    }
+}
+
+#[cfg(test)]
+mod stored_pairs {
+    use super::*;
+    use ovstorage_broker_protocol::{BrokerClientTransport, BrokerClientWatchDirectoryStream};
+    use ovstorage_plugin::connection::{ConnectionSet, ConnectionSetConfig};
+    use ovstorage_plugin::ffi;
+    use ovstorage_plugin::oauth_secret_store::{StoredPair, with_store_lock};
+    use ovstorage_plugin::{
+        AccessDecision, AccessOps, AddressRoot, Body, Capabilities, ConnectionAuthState,
+        ConnectionSource, CopyOptions, CreateDirectoryOptions, DeleteDirectoryOptions,
+        DeleteOptions, ListOptions, ListStream, ListVersionsOptions, ObjectInfo, ReadOptions,
+        ReadResult, RedirectResultBatch, RenameOptions, StatOptions, UpdateMetadataOptions, Url,
+        UserMetadata, WatchDirectoryOptions, WriteOptions, WriteRedirectBatch, WriteResult,
+        WriteStep,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    type Key = (String, String, String);
+
+    #[derive(Default)]
+    struct Host {
+        secrets: Mutex<HashMap<Key, SecretBytes>>,
+        refresh: Mutex<()>,
+        publication: Mutex<Option<DiscoveryState>>,
+        lock_calls: AtomicUsize,
+        fail_reads: AtomicBool,
+    }
+
+    impl Host {
+        fn check_refresh_lock_order(&self) -> Result<()> {
+            if let Some(state) = self.publication.lock().unwrap().as_ref()
+                && state.publication_lock().try_lock().is_err()
+            {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "store lock acquired while publication is held",
+                ));
+            }
+            Ok(())
+        }
+
+        fn check_write_locks(&self) -> Result<()> {
+            if self.refresh.try_lock().is_ok() {
+                return Err(Error::new(ErrorCode::Internal, "store lock is not held"));
+            }
+            if let Some(state) = self.publication.lock().unwrap().as_ref()
+                && state.publication_lock().try_lock().is_ok()
+            {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "publication lock is not held",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn in_child(name: &str) -> bool {
+        if std::env::var("OVSTORAGE_PAIR_DRIVER_CHILD").as_deref() == Ok(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("driver::stored_pairs::{name}"),
+                "--nocapture",
+            ])
+            .env("OVSTORAGE_PAIR_DRIVER_CHILD", name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        false
+    }
+
+    fn register_host() -> &'static Host {
+        let host = Box::leak(Box::new(Host::default()));
+        let callbacks = Box::leak(Box::new(ffi::HostCallbacks {
+            struct_size: std::mem::size_of::<ffi::HostCallbacks>(),
+            host_state: std::ptr::from_ref(host) as *mut core::ffi::c_void,
+            secret_get,
+            secret_put,
+            secret_delete,
+            auth_refresh_lock_with_refresh,
+            host_kind: ffi::HostKindV1::Library as u32,
+            log,
+            counter: None,
+            metrics: std::ptr::null(),
+            tracer: std::ptr::null(),
+            auth_refresh_lock_try_with_refresh: Some(auth_refresh_lock_try_with_refresh),
+            token_rotated: None,
+        }));
+        // SAFETY: the table and state live for this isolated test process.
+        unsafe { ovstorage_plugin::marshal::register_host(callbacks) };
+        host
+    }
+
+    unsafe fn key_from_ffi(key: *const ffi::SecretKey) -> Key {
+        unsafe {
+            let key = &*key;
+            let read = |value: &ffi::Str| {
+                std::str::from_utf8(std::slice::from_raw_parts(value.ptr.cast(), value.len))
+                    .unwrap()
+                    .to_owned()
+            };
+            (
+                read(&key.backend_kind),
+                read(&key.connection_id.id),
+                read(&key.field),
+            )
+        }
+    }
+
+    fn error_ptr(error: Error) -> *mut ffi::Error {
+        ffi::abi_alloc::abi_box(ovstorage_plugin::marshal::error::to_ffi(&error))
+    }
+
+    unsafe extern "C" fn secret_get(
+        state: *mut core::ffi::c_void,
+        key: *const ffi::SecretKey,
+        out: *mut ffi::Optional<ffi::SecretBytes>,
+    ) -> *mut ffi::Error {
+        unsafe {
+            let host = &*state.cast::<Host>();
+            if host.fail_reads.load(Ordering::SeqCst) {
+                return error_ptr(Error::new(
+                    ErrorCode::CredentialUnavailable,
+                    "store read failed",
+                ));
+            }
+            let value = host
+                .secrets
+                .lock()
+                .unwrap()
+                .get(&key_from_ffi(key))
+                .cloned();
+            out.write(value.map_or_else(ffi::Optional::none, |bytes| {
+                ffi::Optional::some(ovstorage_plugin::marshal::descriptor::secret_bytes_to_ffi(
+                    bytes,
+                ))
+            }));
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe extern "C" fn secret_put(
+        state: *mut core::ffi::c_void,
+        key: *const ffi::SecretKey,
+        value: *const ffi::SecretBytes,
+    ) -> *mut ffi::Error {
+        unsafe {
+            let host = &*state.cast::<Host>();
+            if let Err(error) = host.check_write_locks() {
+                return error_ptr(error);
+            }
+            let bytes = std::slice::from_raw_parts((*value).bytes.ptr, (*value).bytes.len).to_vec();
+            host.secrets
+                .lock()
+                .unwrap()
+                .insert(key_from_ffi(key), SecretBytes(bytes));
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe extern "C" fn secret_delete(
+        state: *mut core::ffi::c_void,
+        key: *const ffi::SecretKey,
+    ) -> *mut ffi::Error {
+        unsafe {
+            let host = &*state.cast::<Host>();
+            if let Err(error) = host.check_write_locks() {
+                return error_ptr(error);
+            }
+            host.secrets.lock().unwrap().remove(&key_from_ffi(key));
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe extern "C" fn auth_refresh_lock_with_refresh(
+        state: *mut core::ffi::c_void,
+        _kind: *const ffi::Str,
+        _connection: *const ffi::ConnectionId,
+        _window: u64,
+        refresh_state: *mut core::ffi::c_void,
+        refresh_fn: ffi::HostRefreshFn,
+    ) -> *mut ffi::Error {
+        unsafe {
+            let host = &*state.cast::<Host>();
+            if let Err(error) = host.check_refresh_lock_order() {
+                return error_ptr(error);
+            }
+            let Ok(_lock) = host.refresh.try_lock() else {
+                return error_ptr(Error::new(ErrorCode::Internal, "nested store lock"));
+            };
+            refresh_under_lock(host, refresh_state, refresh_fn)
+        }
+    }
+
+    unsafe extern "C" fn auth_refresh_lock_try_with_refresh(
+        state: *mut core::ffi::c_void,
+        _kind: *const ffi::Str,
+        _connection: *const ffi::ConnectionId,
+        _window: u64,
+        lock_timeout_ms: u64,
+        refresh_state: *mut core::ffi::c_void,
+        refresh_fn: ffi::HostRefreshFn,
+        out_acquired: *mut bool,
+    ) -> *mut ffi::Error {
+        unsafe {
+            out_acquired.write(false);
+            let host = &*state.cast::<Host>();
+            if let Err(error) = host.check_refresh_lock_order() {
+                return error_ptr(error);
+            }
+            let timeout = Duration::from_millis(lock_timeout_ms);
+            let started = std::time::Instant::now();
+            let _lock = loop {
+                match host.refresh.try_lock() {
+                    Ok(lock) => break lock,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let remaining = timeout.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return std::ptr::null_mut();
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return error_ptr(Error::new(ErrorCode::Internal, "store lock poisoned"));
+                    }
+                }
+            };
+            out_acquired.write(true);
+            refresh_under_lock(host, refresh_state, refresh_fn)
+        }
+    }
+
+    unsafe fn refresh_under_lock(
+        host: &Host,
+        refresh_state: *mut core::ffi::c_void,
+        refresh_fn: ffi::HostRefreshFn,
+    ) -> *mut ffi::Error {
+        host.lock_calls.fetch_add(1, Ordering::SeqCst);
+        unsafe { refresh_fn(refresh_state) }
+    }
+
+    unsafe extern "C" fn log(
+        _state: *mut core::ffi::c_void,
+        _level: u8,
+        _target: *const ffi::Str,
+        _message: *const ffi::Str,
+    ) {
+    }
+
+    fn persist(
+        driver: &BrokerDriver,
+        bundle: &SecretBundle,
+        expected: Expect,
+        kind: WriteKind,
+    ) -> Result<PersistOutcome> {
+        persist_at_generation(driver, bundle, expected, kind, driver.identity_gen())
+    }
+
+    fn persist_at_generation(
+        driver: &BrokerDriver,
+        bundle: &SecretBundle,
+        expected: Expect,
+        kind: WriteKind,
+        expected_identity_gen: u64,
+    ) -> Result<PersistOutcome> {
+        with_store_lock(driver.backend_kind(), &driver.stable_id().unwrap(), || {
+            futures::executor::block_on(driver.persist_stored_credentials(
+                bundle,
+                expected,
+                kind,
+                expected_identity_gen,
+            ))
+        })
+    }
+
+    fn pair(bundle: &SecretBundle) -> StoredPair {
+        let mut pair = StoredPair::from_bundle(bundle, 0).unwrap();
+        // Credential comparisons ignore store-assigned revision metadata.
+        pair.sign_in_generation = 0;
+        pair
+    }
+
+    fn driver() -> BrokerDriver {
+        BrokerDriver::new(
+            "https://broker.example".into(),
+            false,
+            None,
+            None,
+            DiscoveryState::new("default"),
+            reqwest::Client::new(),
+            Weak::new(),
+        )
+    }
+
+    /// The lifecycle regression uses real OAuth grants and accepts its two
+    /// verification probes through the existing injected transport seam.
+    struct AcceptingTransport;
+
+    #[async_trait]
+    impl BrokerClientTransport for AcceptingTransport {
+        async fn list_address_roots(&self) -> Result<Vec<AddressRoot>> {
+            Ok(Vec::new())
+        }
+        async fn stat(&self, _address: Url, _options: StatOptions) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn read(&self, _address: Url, _options: ReadOptions) -> Result<ReadResult> {
+            unreachable!()
+        }
+        async fn write(
+            &self,
+            _address: Url,
+            _body: Body,
+            _options: WriteOptions,
+        ) -> Result<WriteStep> {
+            unreachable!()
+        }
+        async fn write_redirect(
+            &self,
+            _address: Url,
+            _options: WriteOptions,
+        ) -> Result<WriteRedirectBatch> {
+            unreachable!()
+        }
+        async fn continue_write(
+            &self,
+            _address: Url,
+            _redirects: WriteRedirectBatch,
+            _results: RedirectResultBatch,
+        ) -> Result<WriteStep> {
+            unreachable!()
+        }
+        async fn delete(&self, _address: Url, _options: DeleteOptions) -> Result<()> {
+            unreachable!()
+        }
+        async fn list(&self, _prefix: Url, _options: ListOptions) -> Result<ListStream> {
+            unreachable!()
+        }
+        async fn list_versions(
+            &self,
+            _address: Url,
+            _options: ListVersionsOptions,
+        ) -> Result<ListStream> {
+            unreachable!()
+        }
+        async fn get_latest_version(&self, _address: Url) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn watch_directory_with_cancel(
+            &self,
+            _prefix: Url,
+            _opts: WatchDirectoryOptions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<BrokerClientWatchDirectoryStream> {
+            unreachable!()
+        }
+        async fn create_directory(
+            &self,
+            _address: Url,
+            _options: CreateDirectoryOptions,
+        ) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn delete_directory(
+            &self,
+            _address: Url,
+            _options: DeleteDirectoryOptions,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        async fn copy(
+            &self,
+            _source: Url,
+            _destination: Url,
+            _options: CopyOptions,
+        ) -> Result<WriteResult> {
+            unreachable!()
+        }
+        async fn rename(
+            &self,
+            _source: Url,
+            _destination: Url,
+            _options: RenameOptions,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        async fn update_metadata(
+            &self,
+            _address: Url,
+            _options: UpdateMetadataOptions,
+        ) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn check_access(
+            &self,
+            _address: Url,
+            _operations: AccessOps,
+        ) -> Result<AccessDecision> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_stored_access_refreshes_before_bring_up_and_persists_its_expiry() {
+        if !in_child("expired_stored_access_refreshes_before_bring_up_and_persists_its_expiry") {
+            return;
+        }
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let host = register_host();
+        let oidc = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/auth-config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "openid_configuration": format!("{}/openid", oidc.uri()),
+                "clients": {"default": {"client_id": "default"}}
+            })))
+            .mount(&oidc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openid"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": oidc.uri(),
+                "token_endpoint": format!("{}/token", oidc.uri())
+            })))
+            .mount(&oidc)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=stored-refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fresh-access",
+                "refresh_token": "fresh-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&oidc)
+            .await;
+        let state = DiscoveryState::new("default");
+        *host.publication.lock().unwrap() = Some(state.clone());
+        let driver = Arc::new(
+            BrokerDriver::new(
+                oidc.uri(),
+                false,
+                None,
+                None,
+                state.clone(),
+                reqwest::Client::new(),
+                Weak::new(),
+            )
+            .with_test_verify_transport(Arc::new(AcceptingTransport)),
+        );
+        let expired = oauth_secret_store::oauth_bundle(
+            "expired-access",
+            Some("stored-refresh"),
+            Some(SystemTime::now() - Duration::from_secs(3600)),
+        );
+        assert!(matches!(
+            persist(&driver, &expired, Expect::Absent, WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 1 }
+        ));
+        let set = Arc::new(ConnectionSet::new(ConnectionSetConfig::default()));
+        let id = ConnectionId("expired-stored-access".into());
+        let connection = Connection {
+            id: id.clone(),
+            backend_kind: KIND.into(),
+            display_name: id.0.clone(),
+            source: ConnectionSource::Runtime { persisted: false },
+            capabilities: Capabilities::empty(),
+            current_addresses: Vec::new(),
+            auth_state: ConnectionAuthState::AwaitingAuth {
+                reason: AuthReason::NeverAuthenticated,
+                last_attempt: None,
+            },
+            last_probed: None,
+            user_metadata: UserMetadata::new(),
+            owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
+        };
+        let authenticated = set
+            .add_connection(connection, driver.clone(), SecretBundle::default(), None)
+            .await
+            .unwrap();
+        assert!(matches!(authenticated,
+            ConnectionAuthState::Authenticated { expires_at: Some(expires_at), .. }
+                if expires_at > SystemTime::now()));
+        assert_eq!(state.access_token().await.as_deref(), Some("fresh-access"));
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.generation, 2);
+        let stored_pair = pair(&stored.credentials);
+        assert_eq!(stored_pair.access_token, "fresh-access");
+        assert_eq!(stored_pair.refresh_token, "fresh-refresh");
+        assert!(
+            stored_pair
+                .access_expires_at
+                .is_some_and(|at| at > SystemTime::now())
+        );
+        assert!(
+            state
+                .access_token_expires_at()
+                .await
+                .is_some_and(|at| at > SystemTime::now())
+        );
+        set.unregister_connection(&id).await.unwrap();
+        oidc.verify().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oauth_replacement_persists_before_activation() {
+        if !in_child("oauth_replacement_persists_before_activation") {
+            return;
+        }
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let host = register_host();
+        let oidc = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/auth-config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "openid_configuration": format!("{}/openid", oidc.uri()),
+                "clients": {"default": {"client_id": "default"}}
+            })))
+            .mount(&oidc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openid"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": oidc.uri(),
+                "token_endpoint": format!("{}/token", oidc.uri())
+            })))
+            .mount(&oidc)
+            .await;
+        let state = DiscoveryState::new("default");
+        *host.publication.lock().unwrap() = Some(state.clone());
+        let driver = Arc::new(
+            BrokerDriver::new(
+                oidc.uri(),
+                false,
+                None,
+                None,
+                state.clone(),
+                reqwest::Client::new(),
+                Weak::new(),
+            )
+            .with_test_verify_transport(Arc::new(AcceptingTransport)),
+        );
+        let set = Arc::new(ConnectionSet::new(ConnectionSetConfig::default()));
+        let id = ConnectionId("replace-oauth".into());
+        let connection = Connection {
+            id: id.clone(),
+            backend_kind: KIND.into(),
+            display_name: id.0.clone(),
+            source: ConnectionSource::Runtime { persisted: false },
+            capabilities: Capabilities::empty(),
+            current_addresses: Vec::new(),
+            auth_state: ConnectionAuthState::AwaitingAuth {
+                reason: AuthReason::NeverAuthenticated,
+                last_attempt: None,
+            },
+            last_probed: None,
+            user_metadata: UserMetadata::new(),
+            owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
+        };
+        let interactive = oauth_secret_store::oauth_bundle(
+            "interactive-access",
+            Some("interactive-refresh"),
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+        );
+        assert!(matches!(
+            set.add_connection(connection, driver.clone(), interactive.clone(), None)
+                .await
+                .unwrap(),
+            ConnectionAuthState::Authenticated { .. }
+        ));
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(pair(&stored.credentials).access_token, "interactive-access");
+        assert_eq!(
+            pair(&stored.credentials).refresh_token,
+            "interactive-refresh"
+        );
+        let old_identity = driver.identity_gen();
+        let replacement = oauth_secret_store::oauth_bundle(
+            "replacement-access",
+            Some("replacement-refresh"),
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+        );
+        assert!(matches!(
+            set.update_credentials(&id, replacement.clone(), None)
+                .await
+                .unwrap(),
+            ConnectionAuthState::Authenticated { .. }
+        ));
+        let replaced = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(replaced.generation, stored.generation + 1);
+        let replaced_pair = pair(&replaced.credentials);
+        assert_eq!(replaced_pair.access_token, "replacement-access");
+        assert_eq!(replaced_pair.refresh_token, "replacement-refresh");
+        // Staging represents expiry as a remaining duration before rebuilding
+        // the timestamp, so nanosecond equality with the input is not required.
+        assert!(
+            replaced_pair
+                .access_expires_at
+                .is_some_and(|at| at > SystemTime::now())
+        );
+        assert_eq!(set.persist_debt(&id), Some(false));
+        assert_eq!(
+            state.refresh_token().await.as_deref(),
+            Some("replacement-refresh")
+        );
+        assert!(driver.identity_gen() > old_identity);
+
+        // A genuine concurrent identity replacement fences a candidate even
+        // when it knows the current durable generation.
+        assert_eq!(
+            persist_at_generation(
+                &driver,
+                &interactive,
+                Expect::Generation(replaced.generation),
+                WriteKind::SignIn,
+                old_identity
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::AuthCancelled
+        );
+        assert_eq!(
+            driver
+                .load_stored_credentials()
+                .await
+                .unwrap()
+                .unwrap()
+                .credentials,
+            replaced.credentials
+        );
+        assert!(
+            oidc.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.url.path() != "/token")
+        );
+        set.unregister_connection(&id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interactive_to_m2m_replacement_keeps_background_refreshing() {
+        if !in_child("interactive_to_m2m_replacement_keeps_background_refreshing") {
+            return;
+        }
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let host = register_host();
+        let oidc = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/auth-config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "openid_configuration": format!("{}/openid", oidc.uri()),
+                "clients": {"default": {"client_id": "default"}}
+            })))
+            .mount(&oidc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openid"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": oidc.uri(),
+                "token_endpoint": format!("{}/token", oidc.uri())
+            })))
+            .mount(&oidc)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "machine-access",
+                "token_type": "Bearer",
+                "expires_in": 1
+            })))
+            .mount(&oidc)
+            .await;
+        let state = DiscoveryState::new("default");
+        *host.publication.lock().unwrap() = Some(state.clone());
+        let driver = Arc::new(
+            BrokerDriver::new(
+                oidc.uri(),
+                false,
+                None,
+                None,
+                state.clone(),
+                reqwest::Client::new(),
+                Weak::new(),
+            )
+            .with_test_verify_transport(Arc::new(AcceptingTransport)),
+        );
+        let set = Arc::new(ConnectionSet::new(ConnectionSetConfig {
+            min_refresh_delay: Duration::from_millis(50),
+            ..Default::default()
+        }));
+        let id = ConnectionId("switch-to-m2m".into());
+        let connection = Connection {
+            id: id.clone(),
+            backend_kind: KIND.into(),
+            display_name: id.0.clone(),
+            source: ConnectionSource::Runtime { persisted: false },
+            capabilities: Capabilities::empty(),
+            current_addresses: Vec::new(),
+            auth_state: ConnectionAuthState::AwaitingAuth {
+                reason: AuthReason::NeverAuthenticated,
+                last_attempt: None,
+            },
+            last_probed: None,
+            user_metadata: UserMetadata::new(),
+            owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
+        };
+        let interactive = oauth_secret_store::oauth_bundle(
+            "interactive-access",
+            Some("interactive-refresh"),
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+        );
+        assert!(matches!(
+            set.add_connection(connection, driver.clone(), interactive.clone(), None)
+                .await
+                .unwrap(),
+            ConnectionAuthState::Authenticated { .. }
+        ));
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(pair(&stored.credentials).access_token, "interactive-access");
+        assert_eq!(
+            pair(&stored.credentials).refresh_token,
+            "interactive-refresh"
+        );
+        let mut machine = SecretBundle::default();
+        for (key, value) in [("client_id", "service"), ("client_secret", "secret")] {
+            machine.fields.insert(
+                key.into(),
+                SecretValue::Bytes(SecretBytes(value.as_bytes().to_vec())),
+            );
+        }
+        assert!(matches!(
+            set.update_credentials(&id, machine, None).await.unwrap(),
+            ConnectionAuthState::Authenticated { .. }
+        ));
+        assert!(driver.load_stored_credentials().await.unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let requests = oidc.received_requests().await.unwrap();
+                let grants = requests
+                    .iter()
+                    .filter(|request| {
+                        request.url.path() == "/token"
+                            && String::from_utf8_lossy(&request.body)
+                                .contains("grant_type=client_credentials")
+                    })
+                    .count();
+                if grants >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the M2M replacement must run a background client-credentials grant");
+        assert!(matches!(
+            set.auth_state(&id),
+            Some(ConnectionAuthState::Authenticated { .. })
+        ));
+        assert_eq!(
+            state.access_token().await.as_deref(),
+            Some("machine-access")
+        );
+        assert_eq!(
+            state.client_credentials().await,
+            Some(("service".into(), "secret".into()))
+        );
+        assert!(
+            !oidc
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request.url.path() == "/token"
+                        && String::from_utf8_lossy(&request.body)
+                            .contains("grant_type=refresh_token")
+                })
+        );
+        let durable = oauth_secret_store::read_pair(
+            PLUGIN_NAME,
+            KEYRING_BACKEND_KIND,
+            &driver.stable_id().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(durable.generation, stored.generation);
+        assert_eq!(durable.to_bundle(), stored.credentials);
+    }
+
+    #[tokio::test]
+    async fn same_key_connections_adopt_a_peers_pair_and_principal() {
+        if !in_child("same_key_connections_adopt_a_peers_pair_and_principal") {
+            return;
+        }
+        let host = register_host();
+        let live = driver();
+        let peer = driver();
+        assert_eq!(live.stable_id(), peer.stable_id());
+        let alice = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwic3ViIjoiYWxpY2UiLCJhenAiOiJkZWZhdWx0In0.c2ln";
+        let bob = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwic3ViIjoiYm9iIiwiYXpwIjoiZGVmYXVsdCJ9.c2ln";
+        let expires = Some(SystemTime::now() + Duration::from_secs(3600));
+        let first = oauth_secret_store::oauth_bundle(alice, Some("alice-refresh"), expires);
+        assert!(
+            live.activate_replacing(&first, live.identity_gen())
+                .await
+                .unwrap()
+        );
+        *host.publication.lock().unwrap() = Some(live.state.clone());
+        assert!(matches!(
+            persist(&live, &first, Expect::Absent, WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 1 }
+        ));
+        assert_eq!(
+            peer.load_stored_credentials()
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            1
+        );
+
+        let second = oauth_secret_store::oauth_bundle(bob, Some("bob-refresh"), expires);
+        assert!(
+            peer.activate_replacing(&second, peer.identity_gen())
+                .await
+                .unwrap()
+        );
+        *host.publication.lock().unwrap() = Some(peer.state.clone());
+        assert!(matches!(
+            persist(&peer, &second, Expect::Generation(1), WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 2 }
+        ));
+        let stored = live.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.generation, 2);
+        assert_eq!(pair(&stored.credentials), pair(&second));
+        let candidate = pair(&stored.credentials);
+        let staging = DiscoveryState::new("default");
+        let Obtained::Bearer { credentials, .. } = live
+            .obtain_from_oauth(
+                &staging,
+                candidate.access_token.as_bytes(),
+                Some(candidate.refresh_token.as_bytes()),
+                candidate.access_expires_at,
+                GrantPolicy::NonConsumingOnly,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a fresh peer credential must be usable without a grant");
+        };
+        assert_eq!(live.state.access_token().await.as_deref(), Some(alice));
+        assert!(
+            live.activate(&credentials, live.identity_gen())
+                .await
+                .unwrap()
+        );
+        assert_eq!(live.state.access_token().await.as_deref(), Some(bob));
+        *host.publication.lock().unwrap() = Some(live.state.clone());
+        assert!(matches!(
+            persist(
+                &live,
+                &stored.credentials,
+                Expect::Generation(2),
+                WriteKind::Rotation
+            )
+            .unwrap(),
+            PersistOutcome::Unchanged { generation: 2 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn probes_and_discriminated_connections_leave_the_shared_pair_writable() {
+        if !in_child("probes_and_discriminated_connections_leave_the_shared_pair_writable") {
+            return;
+        }
+        register_host();
+        let live = driver();
+        let first = oauth_secret_store::oauth_bundle("live-access", Some("live-refresh"), None);
+        assert!(matches!(
+            persist(&live, &first, Expect::Absent, WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 1 }
+        ));
+        for _ in 0..2 {
+            let probe = driver();
+            let stored = probe.load_stored_credentials().await.unwrap().unwrap();
+            assert_eq!(pair(&stored.credentials), pair(&first));
+            let expired = oauth_secret_store::oauth_bundle(
+                "expired-access",
+                Some("live-refresh"),
+                Some(SystemTime::now() - Duration::from_secs(3600)),
+            );
+            assert!(matches!(
+                probe
+                    .obtain(&expired, GrantPolicy::NonConsumingOnly, None)
+                    .await
+                    .unwrap(),
+                Obtained::WouldConsume
+            ));
+        }
+        let scoped = driver().with_persistence_id("separate-account");
+        assert_ne!(live.stable_id(), scoped.stable_id());
+        assert!(scoped.load_stored_credentials().await.unwrap().is_none());
+        let separate =
+            oauth_secret_store::oauth_bundle("separate-access", Some("separate-refresh"), None);
+        assert!(matches!(
+            persist(&scoped, &separate, Expect::Absent, WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 1 }
+        ));
+        let rotated = oauth_secret_store::oauth_bundle("next-access", Some("next-refresh"), None);
+        assert!(matches!(
+            persist(&live, &rotated, Expect::Generation(1), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Written { generation: 2 }
+        ));
+        assert_eq!(
+            pair(
+                &live
+                    .load_stored_credentials()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credentials
+            ),
+            pair(&rotated)
+        );
+        assert_eq!(
+            pair(
+                &scoped
+                    .load_stored_credentials()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credentials
+            ),
+            pair(&separate)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotation_after_a_sign_in_is_still_persistable() {
+        if !in_child("a_rotation_after_a_sign_in_is_still_persistable") {
+            return;
+        }
+        let host = register_host();
+        let driver = driver();
+        *host.publication.lock().unwrap() = Some(driver.state.clone());
+        let generation = driver
+            .state
+            .replace_tokens_if_identity_unchanged(
+                "access-0".into(),
+                Some("refresh-0".into()),
+                None,
+                driver.identity_gen(),
+            )
+            .await
+            .unwrap();
+        let epoch = driver.identity_epoch();
+        let lease = oauth_secret_store::IdentityLease::at_generation(&epoch, generation);
+        driver.interactive_persist()("access-0", Some("refresh-0".into()), None, generation)
+            .unwrap();
+        assert!(
+            driver
+                .state
+                .install_tokens_if_identity_unchanged(
+                    "access-1".into(),
+                    Some("refresh-1".into()),
+                    None,
+                    generation,
+                )
+                .await
+        );
+        assert!(lease.is_current());
+        assert_eq!(driver.identity_gen(), generation);
+        let rotated = oauth_secret_store::oauth_bundle("access-1", Some("refresh-1"), None);
+        assert!(matches!(
+            persist(
+                &driver,
+                &rotated,
+                Expect::Generation(1),
+                WriteKind::Rotation
+            )
+            .unwrap(),
+            PersistOutcome::Written { generation: 2 }
+        ));
+        let old = oauth_secret_store::oauth_bundle("access-0", Some("refresh-0"), None);
+        assert!(matches!(
+            persist(&driver, &old, Expect::Generation(1), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Conflict { .. }
+        ));
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.generation, 2);
+        assert_eq!(pair(&stored.credentials), pair(&rotated));
+        assert_eq!(
+            oauth_secret_store::sign_in_generation_of(&stored.credentials),
+            Some(1)
+        );
+        driver
+            .state
+            .set_client_credentials("service".into(), "secret".into())
+            .await;
+        assert!(!lease.is_current());
+        assert_eq!(
+            driver.interactive_persist()("access-1", Some("refresh-1".into()), None, generation)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AuthCancelled
+        );
+        assert!(driver.load_stored_credentials().await.unwrap().is_none());
+        let stored =
+            oauth_secret_store::read_pair(PLUGIN_NAME, KEYRING_BACKEND_KIND, &driver.stable)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pair(&stored.to_bundle()), pair(&rotated));
+    }
+
+    #[tokio::test]
+    async fn m2m_connections_ignore_an_interactive_siblings_pair() {
+        if !in_child("m2m_connections_ignore_an_interactive_siblings_pair") {
+            return;
+        }
+        let host = register_host();
+        let peer = driver();
+        let expires = Some(SystemTime::now() + Duration::from_secs(3600));
+        let interactive = oauth_secret_store::oauth_bundle(
+            "interactive-access",
+            Some("interactive-refresh"),
+            expires,
+        );
+        *host.publication.lock().unwrap() = Some(peer.state.clone());
+        assert!(matches!(
+            persist(&peer, &interactive, Expect::Absent, WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 1 }
+        ));
+        for configured_file in [false, true] {
+            let mut machine = driver();
+            assert_eq!(machine.stable_id(), peer.stable_id());
+            let mut credentials = oauth_secret_store::oauth_bundle("machine-access", None, expires);
+            if configured_file {
+                machine.client_secret_file = Some("/unused/service-secret".into());
+            } else {
+                for (key, value) in [("client_id", "service"), ("client_secret", "secret")] {
+                    credentials.fields.insert(
+                        key.into(),
+                        SecretValue::Bytes(SecretBytes(value.as_bytes().to_vec())),
+                    );
+                }
+            }
+            assert!(
+                machine
+                    .activate(&credentials, machine.identity_gen())
+                    .await
+                    .unwrap()
+            );
+            let generation = machine.identity_gen();
+            assert!(machine.load_stored_credentials().await.unwrap().is_none());
+            assert_eq!(
+                machine.state.access_token().await.as_deref(),
+                Some("machine-access")
+            );
+            assert_eq!(machine.identity_gen(), generation);
+            assert!(!machine.state.interactive_identity());
+            assert_eq!(
+                machine.state.client_credentials().await.is_some(),
+                !configured_file
+            );
+
+            // Only an explicit identity replacement opts this connection into
+            // the interactive lineage; a configured secret file stays inert.
+            assert!(
+                machine
+                    .activate_replacing(&interactive, generation)
+                    .await
+                    .unwrap()
+            );
+            assert!(machine.state.interactive_identity());
+            assert!(machine.state.client_credentials().await.is_none());
+            assert_eq!(
+                pair(
+                    &machine
+                        .load_stored_credentials()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .credentials
+                ),
+                pair(&interactive)
+            );
+        }
+        assert_eq!(
+            pair(
+                &peer
+                    .load_stored_credentials()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credentials
+            ),
+            pair(&interactive)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conditional_credential_replacement_starts_a_new_sign_in() {
+        if !in_child("a_conditional_credential_replacement_starts_a_new_sign_in") {
+            return;
+        }
+        let host = register_host();
+        let driver = driver();
+        *host.publication.lock().unwrap() = Some(driver.state.clone());
+        let initial = oauth_secret_store::oauth_bundle("access", Some("refresh"), None);
+        persist(&driver, &initial, Expect::Absent, WriteKind::SignIn).unwrap();
+        let replacement = initial;
+        assert!(matches!(
+            persist(
+                &driver,
+                &replacement,
+                Expect::Generation(1),
+                WriteKind::Rotation
+            )
+            .unwrap(),
+            PersistOutcome::Unchanged { generation: 1 }
+        ));
+        assert!(matches!(
+            persist(
+                &driver,
+                &replacement,
+                Expect::Generation(1),
+                WriteKind::SignIn
+            )
+            .unwrap(),
+            PersistOutcome::Written { generation: 2 }
+        ));
+        assert!(matches!(
+            persist(
+                &driver,
+                &replacement,
+                Expect::Generation(1),
+                WriteKind::SignIn
+            )
+            .unwrap(),
+            PersistOutcome::Conflict { .. }
+        ));
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.generation, 2);
+        assert_eq!(
+            oauth_secret_store::sign_in_generation_of(&stored.credentials),
+            Some(2)
+        );
+        assert_eq!(pair(&stored.credentials), pair(&replacement));
+        let rotated =
+            oauth_secret_store::oauth_bundle("rotated-access", Some("rotated-refresh"), None);
+        assert!(matches!(
+            persist(
+                &driver,
+                &rotated,
+                Expect::Generation(2),
+                WriteKind::Rotation
+            )
+            .unwrap(),
+            PersistOutcome::Written { generation: 3 }
+        ));
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.generation, 3);
+        assert_eq!(
+            oauth_secret_store::sign_in_generation_of(&stored.credentials),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_verbs_preserve_tokens_and_compare_generations() {
+        if !in_child("pair_verbs_preserve_tokens_and_compare_generations") {
+            return;
+        }
+        let host = register_host();
+        let mut driver = driver();
+        let state = driver.state.clone();
+        *host.publication.lock().unwrap() = Some(state.clone());
+        let stable = driver.stable_id().unwrap();
+        // Legacy fields cannot seed a credential lineage.
+        host.secrets.lock().unwrap().insert(
+            (
+                driver.backend_kind().into(),
+                stable.0.clone(),
+                "refresh_token".into(),
+            ),
+            SecretBytes(b"legacy-refresh".to_vec()),
+        );
+        assert!(driver.load_stored_credentials().await.unwrap().is_none());
+        let expires = Some(SystemTime::now() + Duration::from_secs(3600));
+        let first = oauth_secret_store::oauth_bundle("stored-access", Some("rt-1"), expires);
+        assert!(matches!(
+            persist(&driver, &first, Expect::Absent, WriteKind::SignIn).unwrap(),
+            PersistOutcome::Written { generation: 1 }
+        ));
+        let loaded = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(pair(&loaded.credentials), pair(&first));
+        assert!(matches!(
+            persist(&driver, &first, Expect::Generation(1), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Unchanged { generation: 1 }
+        ));
+
+        let second = oauth_secret_store::oauth_bundle("next-access", Some("rt-2"), expires);
+        for expected in [Expect::Absent, Expect::Generation(0)] {
+            let PersistOutcome::Conflict {
+                stored: Some(stored),
+            } = persist(&driver, &second, expected, WriteKind::Rotation).unwrap()
+            else {
+                panic!("a mismatched expectation must conflict");
+            };
+            assert_eq!(stored.generation, 1);
+            assert_eq!(pair(&stored.credentials), pair(&first));
+        }
+        assert!(matches!(
+            persist(&driver, &second, Expect::Generation(1), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Written { generation: 2 }
+        ));
+
+        for refresh in [None, Some("")] {
+            let bearer = oauth_secret_store::oauth_bundle("access-only", refresh, expires);
+            assert!(matches!(
+                persist(&driver, &bearer, Expect::Any, WriteKind::SignIn).unwrap(),
+                PersistOutcome::NotPersistable
+            ));
+        }
+        let mut m2m = second.clone();
+        for (key, value) in [("client_id", "machine"), ("client_secret", "secret")] {
+            m2m.fields.insert(
+                key.into(),
+                SecretValue::Bytes(SecretBytes(value.as_bytes().to_vec())),
+            );
+        }
+        assert!(matches!(
+            persist(&driver, &m2m, Expect::Any, WriteKind::SignIn).unwrap(),
+            PersistOutcome::NotPersistable
+        ));
+        driver.client_secret_file = Some("/unused/secret".into());
+        assert!(matches!(
+            persist(&driver, &second, Expect::Any, WriteKind::SignIn).unwrap(),
+            PersistOutcome::NotPersistable
+        ));
+        driver.client_secret_file = None;
+        assert_eq!(
+            driver
+                .load_stored_credentials()
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            2
+        );
+
+        assert!(matches!(
+            persist(&driver, &first, Expect::Generation(2), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Written { generation: 3 }
+        ));
+        assert_eq!(
+            driver
+                .load_stored_credentials()
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            3
+        );
+        let superseded_generation = driver.identity_gen();
+        state
+            .replace_tokens_if_identity_unchanged(
+                "winner".into(),
+                Some("rt-winner".into()),
+                None,
+                state.identity_generation(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            persist_at_generation(
+                &driver,
+                &second,
+                Expect::Any,
+                WriteKind::SignIn,
+                superseded_generation
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::AuthCancelled
+        );
+        assert_eq!(
+            pair(
+                &driver
+                    .load_stored_credentials()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credentials
+            ),
+            pair(&first)
+        );
+
+        host.fail_reads.store(true, Ordering::SeqCst);
+        assert_eq!(
+            driver.load_stored_credentials().await.unwrap_err().code(),
+            ErrorCode::CredentialUnavailable
+        );
+        host.fail_reads.store(false, Ordering::SeqCst);
+        *host.publication.lock().unwrap() = None;
+        with_store_lock(driver.backend_kind(), &stable, || {
+            futures::executor::block_on(driver.delete_credentials())
+        })
+        .unwrap();
+        assert!(
+            host.secrets
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|key| key.2 == "oauth_pair_generation")
+        );
+        assert!(driver.load_stored_credentials().await.unwrap().is_none());
+        let winner = oauth_secret_store::oauth_bundle("winner", Some("rt-winner"), None);
+        assert!(matches!(
+            persist(&driver, &winner, Expect::Generation(3), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Conflict { stored: None }
+        ));
+    }
+
+    #[tokio::test]
+    async fn interactive_and_set_writes_acquire_store_before_publication() {
+        if !in_child("interactive_and_set_writes_acquire_store_before_publication") {
+            return;
+        }
+        let host = register_host();
+        let driver = driver();
+        *host.publication.lock().unwrap() = Some(driver.state.clone());
+        let generation = driver
+            .state
+            .replace_tokens_if_identity_unchanged(
+                "access".into(),
+                Some("refresh".into()),
+                None,
+                driver.identity_gen(),
+            )
+            .await
+            .unwrap();
+        let sign_in = driver.interactive_persist();
+        sign_in("access", Some("refresh".into()), None, generation).unwrap();
+        let bundle = oauth_secret_store::oauth_bundle("access", Some("refresh"), None);
+        assert!(matches!(
+            persist(&driver, &bundle, Expect::Generation(1), WriteKind::Rotation).unwrap(),
+            PersistOutcome::Unchanged { generation: 1 }
+        ));
+        sign_in("access", None, None, generation).unwrap();
+        assert!(driver.load_stored_credentials().await.unwrap().is_none());
+        assert_eq!(host.lock_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn sign_in_writers_lock_and_fence_the_complete_pair() {
+        if !in_child("sign_in_writers_lock_and_fence_the_complete_pair") {
+            return;
+        }
+        let host = register_host();
+        let driver = driver();
+        *host.publication.lock().unwrap() = Some(driver.state.clone());
+        let persist = driver.interactive_persist();
+        let expires = Some(SystemTime::now() + Duration::from_secs(3600));
+        let generation = driver
+            .state
+            .replace_tokens_if_identity_unchanged(
+                "access".into(),
+                Some("refresh".into()),
+                None,
+                driver.identity_gen(),
+            )
+            .await
+            .unwrap();
+        let epoch = driver.identity_epoch();
+        let lease = oauth_secret_store::IdentityLease::at_generation(&epoch, generation);
+        assert!(lease.is_current());
+        persist("access", Some("refresh".into()), expires, generation).unwrap();
+        assert_eq!(host.lock_calls.load(Ordering::SeqCst), 1);
+        let stored = driver.load_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.generation, 1);
+        assert_eq!(
+            oauth_secret_store::sign_in_generation_of(&stored.credentials),
+            Some(1)
+        );
+        assert_eq!(
+            pair(&stored.credentials),
+            pair(&oauth_secret_store::oauth_bundle(
+                "access",
+                Some("refresh"),
+                expires,
+            ))
+        );
+
+        let winner = driver
+            .state
+            .replace_tokens_if_identity_unchanged(
+                "winner".into(),
+                Some("winner-refresh".into()),
+                None,
+                generation,
+            )
+            .await
+            .unwrap();
+        assert!(!lease.is_current());
+        persist("winner", Some("winner-refresh".into()), expires, winner).unwrap();
+        let calls = host.lock_calls.load(Ordering::SeqCst);
+        for refresh in [Some("stale".into()), None, Some(String::new())] {
+            assert_eq!(
+                persist("stale", refresh, expires, generation)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::AuthCancelled
+            );
+        }
+        assert_eq!(host.lock_calls.load(Ordering::SeqCst), calls);
+        assert_eq!(
+            pair(
+                &driver
+                    .load_stored_credentials()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credentials
+            )
+            .refresh_token,
+            "winner-refresh"
+        );
+        assert_eq!(
+            oauth_secret_store::sign_in_generation_of(
+                &driver
+                    .load_stored_credentials()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credentials
+            ),
+            Some(2)
+        );
+
+        for refresh in [None, Some(String::new())] {
+            persist("winner", Some("winner-refresh".into()), expires, winner).unwrap();
+            let calls = host.lock_calls.load(Ordering::SeqCst);
+            persist("winner", refresh, expires, winner).unwrap();
+            assert_eq!(host.lock_calls.load(Ordering::SeqCst), calls + 1);
+            assert!(
+                host.secrets
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .all(|key| key.2 == "oauth_pair_generation")
+            );
+        }
     }
 }

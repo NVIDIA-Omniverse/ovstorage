@@ -30,7 +30,8 @@ trail.
 3. Scrape the listener with your Prometheus / VictoriaMetrics /
    etc. setup. Expect these 11 metric families (some are dormant
    today — registered but not yet observed):
-   - `broker_rpc_seconds{op}` — RPC latency. **Dormant.**
+   - `broker_rpc_seconds{op,status}` — per-RPC latency; `status` is
+     the gRPC status in snake_case (`ok`, `not_found`, …).
    - `broker_cache_metadata_hits_total` — metadata-cache hits.
    - `broker_cache_object_hits_total` — object-byte-cache hits.
    - `broker_cache_object_fills_total` — object-byte-cache fills.
@@ -112,9 +113,10 @@ credential bytes, or usable signed URLs.
   continuation edits produce the same reason.
 - `rate(broker_redirect_emissions_total{kind="write"}[5m])` falling
   to zero on a route that previously emitted them suggests the
-  plugin can no longer mint redirects (and the broker is falling
-  back to inline upload, which has the 64 MiB
-  `WRITE_BODY_BYTE_CAP`).
+  plugin can no longer mint redirects (or the broker is refusing
+  them) and the broker is falling back to inline upload: the body
+  streams through the broker without a broker cumulative size cap,
+  though backend inline-write limits and errors still apply.
 
 ## References
 

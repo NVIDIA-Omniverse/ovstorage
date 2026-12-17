@@ -183,7 +183,7 @@ fn main() {
         env_or("GITHUB_SHA", "unknown"),
         env_or("GITHUB_RUN_ID", "local"),
         env_or("GITHUB_RUN_ATTEMPT", "local"),
-        iso8601_utc_now(),
+        ovstorage_perf::iso8601_utc_now(),
         RunnerInfo::detect(),
         cells,
     );
@@ -657,28 +657,6 @@ fn note(backend: &str, phase: &str, message: &str) {
     eprintln!("note[{backend}/{phase}]: {message}");
 }
 
-/// ISO-8601 UTC timestamp from `SystemTime`, without a date-time dependency.
-/// Uses the standard civil-from-days algorithm.
-fn iso8601_utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let (hh, mm, ss) = ((secs / 3_600) % 24, (secs / 60) % 60, secs % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    format!("{year:04}-{month:02}-{day:02}T{hh:02}:{mm:02}:{ss:02}Z")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,14 +678,5 @@ mod tests {
         assert_eq!(broken_backends(&outcomes), vec!["s3"]);
         assert!(broken_backends(&[]).is_empty());
         assert!(broken_backends(&[("azure", 9, 1)]).is_empty());
-    }
-
-    #[test]
-    fn timestamps_are_iso8601() {
-        let stamp = iso8601_utc_now();
-        assert_eq!(stamp.len(), 20, "{stamp}");
-        assert!(stamp.ends_with('Z'));
-        assert_eq!(&stamp[4..5], "-");
-        assert_eq!(&stamp[10..11], "T");
     }
 }

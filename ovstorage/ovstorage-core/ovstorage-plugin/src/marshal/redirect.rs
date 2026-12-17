@@ -32,20 +32,21 @@ pub unsafe fn http_request_from_ffi(value: ffi::HttpRequest) -> Result<HttpReque
     }
 }
 
-pub fn mtime_format_to_ffi(value: MtimeFormat) -> ffi::MtimeFormat {
-    match value {
+pub fn mtime_format_to_ffi(value: MtimeFormat) -> u32 {
+    let value = match value {
         MtimeFormat::Rfc1123 => ffi::MtimeFormat::Rfc1123,
         MtimeFormat::Iso8601 => ffi::MtimeFormat::Iso8601,
         MtimeFormat::UnixSeconds => ffi::MtimeFormat::UnixSeconds,
-    }
+    };
+    value.to_raw()
 }
 
-pub fn mtime_format_from_ffi(value: ffi::MtimeFormat) -> MtimeFormat {
-    match value {
+pub fn mtime_format_from_ffi(value: u32) -> Result<MtimeFormat, Error> {
+    Ok(match discriminant::<ffi::MtimeFormat>(value)? {
         ffi::MtimeFormat::Rfc1123 => MtimeFormat::Rfc1123,
         ffi::MtimeFormat::Iso8601 => MtimeFormat::Iso8601,
         ffi::MtimeFormat::UnixSeconds => MtimeFormat::UnixSeconds,
-    }
+    })
 }
 
 pub fn response_parsing_to_ffi(value: ResponseParsing) -> ffi::ResponseParsing {
@@ -59,6 +60,10 @@ pub fn response_parsing_to_ffi(value: ResponseParsing) -> ffi::ResponseParsing {
         mtime_format: mtime_format_to_ffi(value.mtime_format),
         system_metadata_headers: primitive::list_to_ffi(
             value.system_metadata_headers,
+            primitive::str_to_ffi,
+        ),
+        user_metadata_header_prefixes: primitive::list_to_ffi(
+            value.user_metadata_header_prefixes,
             primitive::str_to_ffi,
         ),
         content_checksum_header: primitive::optional_to_ffi(
@@ -76,6 +81,7 @@ pub fn response_parsing_to_ffi(value: ResponseParsing) -> ffi::ResponseParsing {
             }
         }),
         etag_strength: identity::etag_strength_to_ffi(value.etag_strength),
+        declared_etag: primitive::optional_to_ffi(value.declared_etag, primitive::str_to_ffi),
     }
 }
 
@@ -88,22 +94,28 @@ pub unsafe fn response_parsing_from_ffi(
 ) -> Result<ResponseParsing, Error> {
     unsafe {
         let etag_ffi = value.etag_header;
+        let declared_etag_ffi = value.declared_etag;
         let version_ffi = value.version_header;
         let size_ffi = value.size_header;
         let mtime_ffi = value.mtime_header;
         let mtime_format = mtime_format_from_ffi(value.mtime_format);
         let system_headers_ffi = value.system_metadata_headers;
+        let user_prefixes_ffi = value.user_metadata_header_prefixes;
         let content_checksum_header_ffi = value.content_checksum_header;
         let content_checksum_algorithm_ffi = value.content_checksum_algorithm;
         let checksum_headers_ffi = value.checksum_headers;
         let etag_strength = identity::etag_strength_from_ffi(value.etag_strength);
 
         let etag = primitive::optional_from_ffi(etag_ffi, |s| primitive::str_from_ffi(s));
+        let declared_etag =
+            primitive::optional_from_ffi(declared_etag_ffi, |s| primitive::str_from_ffi(s));
         let version = primitive::optional_from_ffi(version_ffi, |s| primitive::str_from_ffi(s));
         let size = primitive::optional_from_ffi(size_ffi, |s| primitive::str_from_ffi(s));
         let mtime = primitive::optional_from_ffi(mtime_ffi, |s| primitive::str_from_ffi(s));
         let system_metadata_headers =
             primitive::list_from_ffi(system_headers_ffi, |s| primitive::str_from_ffi(s));
+        let user_metadata_header_prefixes =
+            primitive::list_from_ffi(user_prefixes_ffi, |s| primitive::str_from_ffi(s));
         let content_checksum_header =
             primitive::optional_from_ffi(content_checksum_header_ffi, |s| {
                 primitive::str_from_ffi(s)
@@ -123,32 +135,35 @@ pub unsafe fn response_parsing_from_ffi(
             version_header: version?,
             size_header: size?,
             mtime_header: mtime?,
-            mtime_format,
+            mtime_format: mtime_format?,
             system_metadata_headers: system_metadata_headers?,
+            user_metadata_header_prefixes: user_metadata_header_prefixes?,
             content_checksum_header: content_checksum_header?,
             content_checksum_algorithm: content_checksum_algorithm?,
             checksum_headers: checksum_headers_pairs?.into_iter().collect(),
-            etag_strength,
+            etag_strength: etag_strength?,
+            declared_etag: declared_etag?,
         })
     }
 }
 
-pub fn redirect_credential_to_ffi(value: RedirectCredential) -> ffi::RedirectCredential {
-    match value {
+pub fn redirect_credential_to_ffi(value: RedirectCredential) -> u32 {
+    let value = match value {
         RedirectCredential::Unspecified => ffi::RedirectCredential::Unspecified,
         RedirectCredential::None => ffi::RedirectCredential::None,
         RedirectCredential::Request => ffi::RedirectCredential::Request,
         RedirectCredential::Connection => ffi::RedirectCredential::Connection,
-    }
+    };
+    value.to_raw()
 }
 
-pub fn redirect_credential_from_ffi(value: ffi::RedirectCredential) -> RedirectCredential {
-    match value {
+pub fn redirect_credential_from_ffi(value: u32) -> Result<RedirectCredential, Error> {
+    Ok(match discriminant::<ffi::RedirectCredential>(value)? {
         ffi::RedirectCredential::Unspecified => RedirectCredential::Unspecified,
         ffi::RedirectCredential::None => RedirectCredential::None,
         ffi::RedirectCredential::Request => RedirectCredential::Request,
         ffi::RedirectCredential::Connection => RedirectCredential::Connection,
-    }
+    })
 }
 
 pub fn redirect_scope_to_ffi(value: RedirectScope) -> ffi::RedirectScope {
@@ -171,6 +186,7 @@ pub unsafe fn redirect_scope_from_ffi(value: ffi::RedirectScope) -> Result<Redir
         let expires_at = primitive::system_time_from_unix_ms(value.expires_at_unix_ms);
         let credential = redirect_credential_from_ffi(value.credential);
         let physical_url_prefix = primitive::str_from_ffi(prefix_ffi)?;
+        let credential = credential?;
         Ok(RedirectScope {
             physical_url_prefix,
             operations,
@@ -240,7 +256,7 @@ pub unsafe fn redirect_body_source_from_ffi(
     value: ffi::RedirectBodySource,
 ) -> Result<RedirectBodySource, Error> {
     unsafe {
-        match value.tag {
+        match discriminant::<ffi::RedirectBodySourceTag>(value.tag)? {
             ffi::RedirectBodySourceTag::Empty => {
                 // Inline carries `Bytes { ptr: null, len: 0 }`; its
                 // Drop is a no-op. Letting `value` drop releases

@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,7 +114,10 @@ static page_t *page_create(int size) {
   if (!(0 <= size && size <= (1 << 30))) { // [0..1GB]
     return NULL;
   }
-  size_t totalsz = (size_t) & ((page_t *)0)->data[size];
+  /* offsetof rather than indexing through a null pointer: the latter is
+   * undefined behaviour that clang's UBSan reports as "member access within
+   * null pointer", which fails the sanitizer-instrumented C++ legs. */
+  size_t totalsz = offsetof(page_t, data) + (size_t)size;
   page_t *page = MALLOC(totalsz);
   if (!page) {
     return NULL;

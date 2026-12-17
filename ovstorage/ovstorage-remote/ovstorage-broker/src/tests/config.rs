@@ -3,68 +3,6 @@
 
 use super::*;
 
-#[derive(Clone, Default)]
-struct CapturedTraceEvents(Arc<std::sync::Mutex<Vec<CapturedTraceEvent>>>);
-
-struct CapturedTraceEvent {
-    level: tracing::Level,
-    target: &'static str,
-    fields: String,
-}
-
-impl CapturedTraceEvents {
-    fn install(&self) -> tracing::subscriber::DefaultGuard {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        tracing::subscriber::set_default(
-            tracing_subscriber::registry().with(CaptureLayer(self.clone())),
-        )
-    }
-
-    fn continuation_seal_events(&self) -> Vec<(tracing::Level, String)> {
-        self.0
-            .lock()
-            .expect("trace capture lock is not poisoned")
-            .iter()
-            .filter(|event| event.target == "ovstorage.broker.continuation_seal")
-            .map(|event| (event.level, event.fields.clone()))
-            .collect()
-    }
-}
-
-struct CaptureLayer(CapturedTraceEvents);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let mut visitor = TraceFieldVisitor(String::new());
-        event.record(&mut visitor);
-        self.0
-            .0
-            .lock()
-            .expect("trace capture lock is not poisoned")
-            .push(CapturedTraceEvent {
-                level: *event.metadata().level(),
-                target: event.metadata().target(),
-                fields: visitor.0,
-            });
-    }
-}
-
-struct TraceFieldVisitor(String);
-
-impl tracing::field::Visit for TraceFieldVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        if !self.0.is_empty() {
-            self.0.push(' ');
-        }
-        let _ = write!(self.0, "{}={value:?}", field.name());
-    }
-}
-
 // A broker config that declares `[listener]`/`auth` but no
 // `[ovstorage.layers]` must be refused (`require_configured_stack`, called both on
 // the operator-config path in `main` and inside every build path), so the broker
@@ -132,7 +70,6 @@ async fn broker_config_registers_connections_through_library_api() {
     ensure_test_plugin_env();
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
-    let root_string = root.to_string_lossy().replace('\\', "/");
     let config = format!(
         r#"
 [listener]
@@ -153,9 +90,9 @@ backend_kind = "file"
 display_name = "configured file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-        root_string.replace('"', "\\\"")
+        ovstorage::toml_path_literal(&root).unwrap()
     );
 
     let broker = build_broker_from_config_str(&config).await.unwrap();
@@ -208,7 +145,6 @@ async fn broker_config_anonymous_admits_unauthenticated_request() {
     ensure_test_plugin_env();
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
-    let root_string = root.to_string_lossy().replace('\\', "/");
     let contents = format!(
         r#"
 [listener]
@@ -228,9 +164,9 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-        root_string.replace('"', "\\\"")
+        ovstorage::toml_path_literal(&root).unwrap()
     );
     let broker = build_broker_from_config_str(&contents).await.unwrap();
     // Explicit anonymous allow-all: an unauthenticated caller is admitted.
@@ -248,7 +184,6 @@ async fn broker_config_gated_policy_denies_write_allows_read() {
     ensure_test_plugin_env();
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
-    let root_string = root.to_string_lossy().replace('\\', "/");
     // A gated `builtin-auth` policy sourced entirely from `auth.config`: allow
     // read, deny write. Proves the config-sourced policy gates.
     let contents = format!(
@@ -282,9 +217,9 @@ kind = "file"
 backend_kind = "file"
 
 [ovstorage.connections.config]
-root = "{}"
+root = {}
 "#,
-        root_string.replace('"', "\\\"")
+        ovstorage::toml_path_literal(&root).unwrap()
     );
     let broker = build_broker_from_config_str(&contents).await.unwrap();
     let context = default_context();
@@ -388,6 +323,244 @@ auth = "anonymous"
     )
     .unwrap();
     validate_broker_config_for_startup(&trusted_proxy).unwrap();
+}
+
+/// Parse a listener table and run startup validation, for the plaintext-bind
+/// matrix below.
+fn validate_listener_toml(listener: &str) -> ovstorage::Result<()> {
+    let config = parse_broker_config(&format!("[listener]\n{listener}\n")).unwrap();
+    validate_broker_config_for_startup(&config)
+}
+
+/// An in-cluster broker behind a Service has no TLS-terminating proxy. It says
+/// so with `allow_plaintext = true` instead of claiming a proxy that is not
+/// there, and `trusted_peers` is then optional.
+#[test]
+fn allow_plaintext_permits_a_plaintext_non_loopback_bind_without_a_proxy_claim() {
+    for bind in [
+        "0.0.0.0:8787",
+        "10.1.2.3:8787",
+        "[::]:8787",
+        "[2001:db8::1]:8787",
+    ] {
+        validate_listener_toml(&format!(
+            "bind = \"{bind}\"\nallow_plaintext = true\nauth = \"anonymous\""
+        ))
+        .unwrap_or_else(|error| panic!("{bind}: {error}"));
+        validate_listener_toml(&format!(
+            "bind = \"{bind}\"\nallow_plaintext = true\ntrusted_peers = [\"10.0.0.0/8\"]\n\
+             auth = \"anonymous\""
+        ))
+        .unwrap_or_else(|error| panic!("{bind} with trusted_peers: {error}"));
+    }
+
+    // It works with a gating auth table too, not only the anonymous shorthand.
+    validate_listener_toml(
+        r#"bind = "0.0.0.0:8787"
+allow_plaintext = true
+
+[listener.auth]
+kind = "builtin-auth"
+[listener.auth.config]
+authn_mode = "jwt_verify"
+jwt_issuer = "https://issuer.example"
+jwt_audience = "ovstorage"
+jwt_jwks_url = "https://issuer.example/jwks""#,
+    )
+    .unwrap();
+
+    // The setting defaults off: absent means refused.
+    let default = parse_broker_config(
+        r#"
+[listener]
+bind = "0.0.0.0:8787"
+auth = "anonymous"
+"#,
+    )
+    .unwrap();
+    assert!(!default.listener.as_ref().unwrap().allow_plaintext);
+}
+
+/// The refusal names the risk and every way out; it does not tell the operator
+/// to assert a proxy.
+#[test]
+fn plaintext_non_loopback_refusal_names_the_risk_and_the_ways_out() {
+    let error =
+        validate_listener_toml("bind = \"0.0.0.0:8787\"\nauth = \"anonymous\"").unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    let message = error.message();
+    assert!(message.contains("allow_plaintext = true"), "{message}");
+    assert!(message.contains("no transport security"), "{message}");
+    assert!(message.contains("[listener.tls]"), "{message}");
+    assert!(message.contains("0.0.0.0:8787"), "{message}");
+
+    // A half-made proxy claim is refused for what it is missing, not accepted
+    // as plaintext: `trusted_proxy` without peers has its own diagnostic. The
+    // generic plaintext refusal also names `trusted_peers`, so the assertions
+    // pick text only the dedicated diagnostic carries and rule out the other.
+    let error = validate_listener_toml(
+        "bind = \"0.0.0.0:8787\"\ntrusted_proxy = true\nauth = \"anonymous\"",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(
+        error.message().contains("leaves trusted_peers empty"),
+        "{error}"
+    );
+    assert!(!error.message().contains("allow_plaintext"), "{error}");
+
+    // `trusted_peers` alone is an access list, not a transport-security claim.
+    let error = validate_listener_toml(
+        "bind = \"0.0.0.0:8787\"\ntrusted_peers = [\"10.0.0.0/8\"]\nauth = \"anonymous\"",
+    )
+    .unwrap_err();
+    assert!(
+        error.message().contains("allow_plaintext = true"),
+        "{error}"
+    );
+}
+
+/// `allow_plaintext` means "no transport security"; both a TLS block and a
+/// transport that never crosses a network contradict it.
+#[test]
+fn allow_plaintext_is_refused_where_it_would_mean_nothing() {
+    let with_tls = parse_broker_config(
+        r#"
+[listener]
+bind = "0.0.0.0:8787"
+allow_plaintext = true
+auth = "anonymous"
+
+[listener.tls]
+cert_path = "/etc/ovstorage/tls.crt"
+key_path = "/etc/ovstorage/tls.key"
+"#,
+    )
+    .unwrap();
+    let error = validate_broker_config_for_startup(&with_tls).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("allow_plaintext"), "{error}");
+    assert!(error.message().contains("TLS"), "{error}");
+
+    for bind in ["/tmp/ovstorage-broker.sock", "pipe:ovstorage-broker"] {
+        let error = validate_listener_toml(&format!(
+            "bind = \"{bind}\"\nallow_plaintext = true\nauth = \"anonymous\""
+        ))
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bind}");
+        assert!(
+            error.message().contains("allow_plaintext"),
+            "{bind}: {error}"
+        );
+    }
+}
+
+/// `allow_plaintext` on a loopback bind is redundant, not an error: loopback
+/// needs no opt-in, and the same file can move between a laptop and a cluster.
+#[test]
+fn allow_plaintext_is_accepted_on_a_loopback_bind() {
+    for bind in ["127.0.0.1:8787", "[::1]:8787"] {
+        validate_listener_toml(&format!(
+            "bind = \"{bind}\"\nallow_plaintext = true\nauth = \"anonymous\""
+        ))
+        .unwrap_or_else(|error| panic!("{bind}: {error}"));
+    }
+}
+
+/// A `--listen` override swaps the bind only, so a listener that opted into
+/// plaintext keeps that opt-in on the new bind, and one that did not still
+/// cannot be widened to a public address by the flag.
+#[test]
+fn listen_override_keeps_the_plaintext_opt_in_decision() {
+    let mut opted_in = parse_broker_config(
+        r#"
+[listener]
+bind = "127.0.0.1:8787"
+allow_plaintext = true
+auth = "anonymous"
+"#,
+    )
+    .unwrap();
+    apply_listen_override(&mut opted_in, "0.0.0.0:8787".into());
+    validate_broker_config_for_startup(&opted_in).unwrap();
+
+    let mut not_opted_in = parse_broker_config(
+        r#"
+[listener]
+bind = "127.0.0.1:8787"
+auth = "anonymous"
+"#,
+    )
+    .unwrap();
+    apply_listen_override(&mut not_opted_in, "0.0.0.0:8787".into());
+    assert!(
+        validate_broker_config_for_startup(&not_opted_in)
+            .unwrap_err()
+            .message()
+            .contains("allow_plaintext")
+    );
+}
+
+/// A UDS / named-pipe caller has no peer IP, so a `trusted_peers` list on those
+/// transports would be an access list that restricts nobody. Refuse it rather
+/// than let an operator believe otherwise, whether or not `trusted_proxy` is set.
+#[test]
+fn trusted_peers_on_a_local_transport_is_refused() {
+    for bind in ["/tmp/ovstorage-broker.sock", "pipe:ovstorage-broker"] {
+        let error = validate_listener_toml(&format!(
+            "bind = \"{bind}\"\ntrusted_peers = [\"10.0.0.0/8\"]\nauth = \"anonymous\""
+        ))
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bind}");
+        assert!(
+            error.message().contains("carry no peer IP"),
+            "{bind}: {error}"
+        );
+    }
+
+    // An empty list says nothing, and a local transport is otherwise untouched.
+    validate_listener_toml("bind = \"/tmp/ovstorage-broker.sock\"\nauth = \"anonymous\"").unwrap();
+}
+
+/// `trusted_peers` is validated whichever auth mode the listener runs: a
+/// malformed CIDR in an anonymous listener's access list is a startup error,
+/// not a list that silently matches nothing.
+#[test]
+fn trusted_peers_cidrs_are_validated_for_an_anonymous_listener() {
+    let error = validate_listener_toml(
+        "bind = \"127.0.0.1:8787\"\ntrusted_peers = [\"not-a-cidr\"]\nauth = \"anonymous\"",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("not-a-cidr"), "{error}");
+}
+
+/// The operator's `trusted_peers` reaches the built-in auth layer's config for
+/// every mode, not only for `trusted_proxy` listeners, and only when it names a
+/// peer.
+#[test]
+fn listener_auth_config_carries_trusted_peers_for_every_mode() {
+    let auth_config = |listener: &str| {
+        let config = parse_broker_config(&format!("[listener]\n{listener}\n")).unwrap();
+        crate::broker_listener_auth_preflight(config.listener.as_ref())
+            .unwrap()
+            .into_builtin_config()
+            .unwrap()
+    };
+
+    let restricted = auth_config(
+        "bind = \"127.0.0.1:8787\"\ntrusted_peers = [\"10.0.0.0/8\", \"192.168.0.0/16\"]\n\
+         auth = \"anonymous\"",
+    );
+    assert_eq!(
+        restricted.get("__host_trusted_peers"),
+        Some(&ovstorage::ConfigValue::String(
+            "10.0.0.0/8,192.168.0.0/16".to_string()
+        )),
+    );
+
+    let unrestricted = auth_config("bind = \"127.0.0.1:8787\"\nauth = \"anonymous\"");
+    assert!(!unrestricted.contains_key("__host_trusted_peers"));
 }
 
 #[test]
@@ -529,12 +702,13 @@ fn broker_config_builds_discovery_documents() {
 name = "Acme Broker"
 
 [[discovery.services]]
-type = "ovstorage-broker"
-endpoint = "grpc+tls://broker.acme.test:8443"
+name = "acme-broker"
+grpc_url = "grpc+tls://broker.acme.test:8443"
+grpc_services = ["ovstorage.v2.BrokerService"]
 
 [[discovery.services]]
-type = "ovstorage-rest"
-endpoint = "https://rest.acme.test/v1"
+name = "acme-rest"
+rest_url = "https://rest.acme.test/v1"
 
 [discovery.auth_config]
 openid_configuration = "https://login.acme.test/.well-known/openid-configuration"
@@ -550,9 +724,17 @@ scope = "openid email ovstorage:read ovstorage:write"
         .discovery
         .services_document("http://127.0.0.1:8787")
         .unwrap();
-    assert_eq!(services.name, "Acme Broker");
+    assert_eq!(services.schema_version, 2);
     assert_eq!(services.services.len(), 2);
-    assert_eq!(services.services[0].service_type, "ovstorage-broker");
+    assert_eq!(services.services[0].name, "acme-broker");
+    let grpc = services.services[0].grpc.as_ref().unwrap();
+    assert_eq!(grpc.url, "grpc+tls://broker.acme.test:8443");
+    assert_eq!(grpc.endpoints[0].service, "ovstorage.v2.BrokerService");
+    assert!(services.services[1].grpc.is_none());
+    assert_eq!(
+        services.services[1].rest.as_ref().unwrap().url,
+        "https://rest.acme.test/v1"
+    );
 
     let auth = config.discovery.auth_config_document().unwrap();
     assert_eq!(
@@ -567,10 +749,15 @@ scope = "openid email ovstorage:read ovstorage:write"
 fn broker_discovery_defaults_to_local_broker_service() {
     let config = BrokerDiscoveryConfig::default();
     let document = config.services_document("http://127.0.0.1:8787").unwrap();
-    assert_eq!(document.name, "ovstorage broker");
+    assert_eq!(document.schema_version, 2);
     assert_eq!(document.services.len(), 1);
-    assert_eq!(document.services[0].service_type, "ovstorage-broker");
-    assert_eq!(document.services[0].endpoint, "http://127.0.0.1:8787");
+    assert_eq!(document.services[0].name, "ovstorage broker");
+    let grpc = document.services[0].grpc.as_ref().unwrap();
+    assert_eq!(grpc.url, "http://127.0.0.1:8787");
+    assert_eq!(
+        grpc.endpoints[0].service,
+        ovstorage_broker_protocol::BROKER_SERVICE_NAME
+    );
 }
 
 #[test]
@@ -578,8 +765,8 @@ fn broker_discovery_requires_broker_service() {
     let config = parse_broker_config(
         r#"
 [[discovery.services]]
-type = "ovstorage-rest"
-endpoint = "https://rest.acme.test/v1"
+name = "rest"
+rest_url = "https://rest.acme.test/v1"
 "#,
     )
     .unwrap();
@@ -593,16 +780,235 @@ endpoint = "https://rest.acme.test/v1"
     );
 }
 
+/// A gRPC url needs the services it serves and vice versa, and an entry
+/// must name at least one transport.
+#[test]
+fn broker_discovery_refuses_incomplete_entries() {
+    for entry in [
+        "name = \"x\"\ngrpc_url = \"grpc://127.0.0.1:1\"",
+        "name = \"x\"\ngrpc_services = [\"ovstorage.v2.BrokerService\"]",
+        "name = \"x\"",
+        "name = \"\"\ngrpc_url = \"grpc://127.0.0.1:1\"\ngrpc_services = [\"ovstorage.v2.BrokerService\"]",
+    ] {
+        let config = parse_broker_config(&format!("[[discovery.services]]\n{entry}\n")).unwrap();
+        let error = config
+            .discovery
+            .services_document("http://127.0.0.1:8787")
+            .expect_err(entry);
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{entry}");
+    }
+}
+
+/// The `{type, endpoint}` shape is not a services entry.
+#[test]
+fn broker_discovery_refuses_the_type_endpoint_shape() {
+    parse_broker_config(
+        r#"
+[[discovery.services]]
+type = "ovstorage-broker"
+endpoint = "grpc+tls://broker.acme.test:8443"
+"#,
+    )
+    .expect_err("type/endpoint is not a services entry");
+}
+
+/// A served discovery document must not advertise the wildcard bind: with no
+/// `[[discovery.services]]`, a non-loopback or non-TCP listener needs
+/// `external_endpoint`, and only a loopback TCP listener falls back to its
+/// bind-derived URL.
+#[test]
+fn discovery_requires_external_endpoint_unless_listener_is_loopback_tcp() {
+    let config = |listener_bind: &str, discovery: &str| {
+        parse_broker_config(&format!(
+            r#"
+[listener]
+bind = "{listener_bind}"
+trusted_proxy = true
+trusted_peers = ["10.0.0.0/8"]
+auth = "anonymous"
+
+[discovery]
+bind = "127.0.0.1:0"
+{discovery}
+"#
+        ))
+        .unwrap()
+    };
+
+    let wildcard = config("0.0.0.0:8787", "");
+    let error = validate_broker_config_for_startup(&wildcard).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(
+        error.message().contains("external_endpoint"),
+        "message: {}",
+        error.message()
+    );
+
+    let advertised = config(
+        "0.0.0.0:8787",
+        r#"external_endpoint = "grpc+tls://broker.example.com:8787""#,
+    );
+    validate_broker_config_for_startup(&advertised).unwrap();
+    assert_eq!(
+        advertised
+            .discovery
+            .advertised_broker_endpoint("grpc+tcp://0.0.0.0:8787"),
+        "grpc+tls://broker.example.com:8787"
+    );
+
+    // The pre-existing key name still parses.
+    let aliased = config(
+        "0.0.0.0:8787",
+        r#"broker_endpoint = "grpc+tls://broker.example.com:8787""#,
+    );
+    validate_broker_config_for_startup(&aliased).unwrap();
+
+    // Hand-written services carry their own URLs.
+    let services = config(
+        "0.0.0.0:8787",
+        r#"
+[[discovery.services]]
+name = "broker"
+grpc_url = "grpc+tls://broker.example.com:8787"
+grpc_services = ["ovstorage.v2.BrokerService"]
+"#,
+    );
+    validate_broker_config_for_startup(&services).unwrap();
+
+    let loopback = parse_broker_config(
+        r#"
+[listener]
+bind = "127.0.0.1:8787"
+auth = "anonymous"
+
+[discovery]
+bind = "127.0.0.1:0"
+"#,
+    )
+    .unwrap();
+    validate_broker_config_for_startup(&loopback).unwrap();
+    assert_eq!(
+        loopback
+            .discovery
+            .advertised_broker_endpoint("grpc+tcp://127.0.0.1:8787"),
+        "grpc+tcp://127.0.0.1:8787"
+    );
+
+    let wildcard_endpoint = config(
+        "0.0.0.0:8787",
+        r#"external_endpoint = "grpc+tcp://0.0.0.0:8787""#,
+    );
+    let error = validate_broker_config_for_startup(&wildcard_endpoint).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
+    // Without a discovery bind nothing is published, so nothing is required.
+    let unpublished = parse_broker_config(
+        r#"
+[listener]
+bind = "0.0.0.0:8787"
+trusted_proxy = true
+trusted_peers = ["10.0.0.0/8"]
+auth = "anonymous"
+"#,
+    )
+    .unwrap();
+    validate_broker_config_for_startup(&unpublished).unwrap();
+}
+
+/// Discovery is judged on the effective listener: a `--listen` loopback override
+/// may supply the listener a file omits, or replace a wildcard file bind, and
+/// the bind-derived URL is then dialable from the same host.
+#[test]
+fn discovery_accepts_a_loopback_listen_override() {
+    // (a) No [listener]: `--listen` supplies it. The discovery check leaves a
+    // missing listener alone (like the other listener checks) and accepts the
+    // synthesized loopback one. (The synthesized listener's own auth is judged
+    // by the listener checks, not here.)
+    let mut listenerless = parse_broker_config(
+        r#"
+[discovery]
+bind = "127.0.0.1:0"
+"#,
+    )
+    .unwrap();
+    validate_broker_config_for_startup(&listenerless)
+        .expect("a missing listener is left for --listen to supply");
+    apply_listen_override(&mut listenerless, "127.0.0.1:8787".into());
+    validate_broker_discovery_for_startup(&listenerless).unwrap();
+    apply_listen_override(&mut listenerless, "0.0.0.0:8787".into());
+    assert!(validate_broker_discovery_for_startup(&listenerless).is_err());
+
+    // (b) A wildcard file bind overridden to loopback.
+    let mut wildcard = parse_broker_config(
+        r#"
+[listener]
+bind = "0.0.0.0:8787"
+trusted_proxy = true
+trusted_peers = ["10.0.0.0/8"]
+auth = "anonymous"
+
+[discovery]
+bind = "127.0.0.1:0"
+"#,
+    )
+    .unwrap();
+    assert!(validate_broker_config_for_startup(&wildcard).is_err());
+    apply_listen_override(&mut wildcard, "127.0.0.1:0".into());
+    validate_broker_config_for_startup(&wildcard).unwrap();
+
+    // The reverse still refuses: a loopback file bind overridden to a wildcard.
+    let mut widened = parse_broker_config(
+        r#"
+[listener]
+bind = "127.0.0.1:8787"
+trusted_proxy = true
+trusted_peers = ["10.0.0.0/8"]
+auth = "anonymous"
+
+[discovery]
+bind = "127.0.0.1:0"
+"#,
+    )
+    .unwrap();
+    validate_broker_config_for_startup(&widened).unwrap();
+    apply_listen_override(&mut widened, "0.0.0.0:8787".into());
+    let error = validate_broker_config_for_startup(&widened).unwrap_err();
+    assert!(
+        error.message().contains("external_endpoint"),
+        "message: {}",
+        error.message()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_on_a_unix_socket_listener_requires_external_endpoint() {
+    let config = parse_broker_config(
+        r#"
+[listener]
+bind = "/tmp/ovstorage-broker-discovery-test.sock"
+auth = "anonymous"
+
+[discovery]
+bind = "127.0.0.1:0"
+"#,
+    )
+    .unwrap();
+    let error = validate_broker_config_for_startup(&config).unwrap_err();
+    assert!(
+        error.message().contains("external_endpoint"),
+        "message: {}",
+        error.message()
+    );
+}
+
 #[tokio::test]
 async fn discovery_http_routes_serve_services_and_auth_config() {
     let config = parse_broker_config(
         r#"
 [discovery]
 name = "Test Broker"
-
-[[discovery.services]]
-type = "ovstorage-broker"
-endpoint = "grpc+tls://broker.test:8443"
+external_endpoint = "grpc+tls://broker.test:8443"
 
 [discovery.auth_config]
 openid_configuration = "https://login.test/.well-known/openid-configuration"
@@ -621,7 +1027,7 @@ client_id = "ovstorage-cli"
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/services")
+                .uri("/api/v2/services")
                 .body(AxumBody::empty())
                 .unwrap(),
         )
@@ -630,8 +1036,32 @@ client_id = "ovstorage-cli"
     assert_eq!(services.status(), StatusCode::OK);
     let body = services.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["name"], "Test Broker");
-    assert_eq!(json["services"][0]["type"], "ovstorage-broker");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "schema-version": 2,
+            "services": [ {
+                "name": "Test Broker",
+                "grpc": {
+                    "url": "grpc+tls://broker.test:8443",
+                    "endpoints": [ { "service": "ovstorage.v2.BrokerService" } ]
+                }
+            } ]
+        })
+    );
+
+    // The broker serves no schema-version 1 document.
+    let v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/services")
+                .body(AxumBody::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1.status(), StatusCode::NOT_FOUND);
 
     let auth = app
         .oneshot(
@@ -805,16 +1235,15 @@ fn an_oauth_route_carrying_a_query_or_a_fragment_is_refused() {
     build_oauth_providers_from_config(&cfg).expect("the plain route loads");
 }
 
-/// The same refusal, for a route that carries a password — the easier of the
-/// two refusals in that loop to reach, since it needs only a typo.
+/// A route that carries a password is refused by the shared configuration-scope
+/// boundary before provider lookup.
 ///
 /// The password contains a comma on purpose. `Error`'s own redactor scrubs by
 /// re-serializing a URL token it can tokenize, and its scan ends at
-/// punctuation, so a comma-bearing password survives it verbatim and only the
-/// `RedactedUrl(&url)` rendering removes it. Measured: with a plain password
-/// this test passes against the raw interpolation and proves nothing.
+/// punctuation, so a comma-bearing password survives raw interpolation.
+/// Naming the route by byte length only is therefore load-bearing.
 #[test]
-fn the_unknown_provider_refusal_does_not_echo_the_routes_credential() {
+fn the_credential_prefix_refusal_does_not_echo_the_routes_credential() {
     let raw = r#"
 [broker_oauth_routes]
 "https://alice:hunt,er2@origin.invalid/team/" = "ghost-provider"
@@ -823,8 +1252,8 @@ fn the_unknown_provider_refusal_does_not_echo_the_routes_credential() {
     let err = build_oauth_providers_from_config(&cfg).unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
     assert!(
-        err.message().contains("ghost-provider"),
-        "the refusal must still name the provider, got: {}",
+        err.message().contains("credentials"),
+        "the refusal must name what it rejected, got: {}",
         err.message()
     );
     assert!(
@@ -1120,19 +1549,17 @@ async fn shipped_default_config_ovstorage_builds_to_nonempty_stack() {
     let base = unique_temp_dir();
     let data = base.join("data");
     let cache = base.join("cache");
-    let state = base.join("state");
-    for dir in [&data, &cache, &state] {
+    for dir in [&data, &cache] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let substituted = shipped
-        .replace("/srv/ovstorage/data", &data.to_string_lossy())
         .replace(
-            "/var/cache/ovstorage-broker/blobs",
-            &cache.to_string_lossy(),
+            "\"/srv/ovstorage/data\"",
+            &ovstorage::toml_path_literal(&data).unwrap(),
         )
         .replace(
-            "/var/lib/ovstorage-broker/cache-state",
-            &state.to_string_lossy(),
+            "\"/var/cache/ovstorage-broker/blobs\"",
+            &ovstorage::toml_path_literal(&cache).unwrap(),
         );
 
     let config = StackConfig::from_toml_str(&substituted).unwrap();
@@ -1144,12 +1571,12 @@ async fn shipped_default_config_ovstorage_builds_to_nonempty_stack() {
     );
     assert_eq!(
         config.layers["watch_limit"].inner.as_deref(),
-        Some("alias"),
-        "watch admission guards the shared alias-rooted data plane"
+        Some("hide"),
+        "watch admission guards the shared presentation layer"
     );
-    // The shipped `file` branch carries no attribution wrapper: `file` stores
-    // no user metadata, so the router's child is the backend layer itself and
-    // the graph declares no `attribution` layer at all.
+    assert_eq!(config.layers["hide"].inner.as_deref(), Some("alias"));
+    // The TOML documents what the operator declares: a bare `file` branch.
+    // The host composes the sanitizer over `file` when building this graph.
     assert_eq!(config.layers["router"].children, vec!["file".to_string()]);
     assert!(
         !config
@@ -1170,6 +1597,7 @@ async fn shipped_default_config_ovstorage_builds_to_nonempty_stack() {
         LoadedLayerFactory::Wrapper(Arc::new(
             ovstorage_plugin_core::AliasWrapperFactory::default(),
         )),
+        LoadedLayerFactory::Wrapper(Arc::new(ovstorage_plugin_core::HideWrapperFactory)),
         LoadedLayerFactory::Wrapper(Arc::new(
             ovstorage_plugin_core::CopyRenameFallbackWrapperFactory,
         )),
@@ -1191,21 +1619,32 @@ async fn shipped_default_config_ovstorage_builds_to_nonempty_stack() {
             crate::watch_limit::WatchLimitWrapperFactory::default(),
         )),
     ];
-    // The shipped graph must be a FIXED POINT of the branch-attribution
-    // guarantee, which runs over every graph the host builds. If it changed this
-    // one, the documented graph would not be the graph that runs, and the operator
-    // guide's per-branch table would describe something the host quietly alters.
+    // Host composition adds exactly one sanitizer over the file backend.
     let after = ovstorage_authz::ensure_branch_attribution(
         config.clone(),
         &ovstorage_authz::layer_types(&factories),
         &ovstorage_authz::UserMetadataKinds::from_factories(&factories),
     )
     .expect("the shipped graph is accepted");
-    assert_eq!(config.root, after.root);
-    assert_eq!(config.layers, after.layers);
-    assert_eq!(config.connections, after.connections);
+    assert_eq!(after.root, config.root);
+    assert_eq!(after.connections, config.connections);
+    assert_eq!(
+        after.layers["router"].children,
+        vec!["attribution_file".to_string()]
+    );
+    let attribution = &after.layers["attribution_file"];
+    assert_eq!(attribution.kind.as_deref(), Some("attribution"));
+    assert_eq!(attribution.inner.as_deref(), Some("file"));
+    assert_eq!(
+        attribution.config.get("mode"),
+        Some(&toml::Value::String("sanitize".into()))
+    );
+    let mut declared_layers = after.layers.clone();
+    declared_layers.remove("attribution_file");
+    declared_layers.get_mut("router").unwrap().children = config.layers["router"].children.clone();
+    assert_eq!(declared_layers, config.layers);
 
-    let stack = ovstorage::host::build_stack(&config, factories)
+    let stack = ovstorage::host::build_stack(&after, factories)
         .await
         .expect("shipped ovstorage-broker.toml must build_stack");
 
@@ -1537,31 +1976,32 @@ kind = "file"
 "#,
     )
     .expect("fallback-key test config parses");
-    let events = CapturedTraceEvents::default();
-    {
-        let _guard = events.install();
-        crate::build_broker_with_context(&config, BrokerBuildContext::default())
-            .await
-            .expect("broker with a fresh fallback key builds");
-
-        let carried = crate::continuation_seal::ContinuationSealKey::from_bytes(&[0x5a; 32])
-            .expect("carried test key is valid");
-        crate::build_broker_with_context(
-            &config,
-            BrokerBuildContext::default().with_continuation_seal_key(carried),
-        )
+    let logs = ovstorage_test_log::ThreadLogs::start();
+    crate::build_broker_with_context(&config, BrokerBuildContext::default())
         .await
-        .expect("broker with a reload-carried key builds");
-    }
+        .expect("broker with a fresh fallback key builds");
 
-    let matching = events.continuation_seal_events();
+    let carried = crate::continuation_seal::ContinuationSealKey::from_bytes(&[0x5a; 32])
+        .expect("carried test key is valid");
+    crate::build_broker_with_context(
+        &config,
+        BrokerBuildContext::default().with_continuation_seal_key(carried),
+    )
+    .await
+    .expect("broker with a reload-carried key builds");
+
+    let matching: Vec<_> = logs
+        .events()
+        .into_iter()
+        .filter(|event| event.target() == "ovstorage.broker.continuation_seal")
+        .collect();
     assert_eq!(
         matching.len(),
         1,
         "only fresh fallback generation emits the mode signal: {matching:?}"
     );
-    let (level, fields) = &matching[0];
-    assert_eq!(*level, tracing::Level::INFO);
+    let (level, fields) = (matching[0].level(), matching[0].rendered());
+    assert_eq!(level, tracing::Level::INFO);
     assert!(fields.contains("mode=\"process_local_random\""), "{fields}");
     assert!(fields.contains("every other broker process"), "{fields}");
     assert!(fields.contains("after a restart"), "{fields}");
@@ -1576,11 +2016,11 @@ async fn configured_continuation_seal_key_reaches_broker_and_wins_over_context()
     let key_path = root.join("continuation-seal.key");
     let configured_bytes = [0x42; 32];
     std::fs::write(&key_path, configured_bytes).unwrap();
-    let path = key_path.to_string_lossy().replace('\\', "/");
+    let key_path_literal = ovstorage::toml_path_literal(&key_path).unwrap();
     let config = crate::parse_broker_config(&format!(
         r#"
 [continuation_seal]
-key_path = "{path}"
+key_path = {key_path_literal}
 
 [listener]
 bind = "127.0.0.1:0"
@@ -1634,11 +2074,11 @@ async fn short_continuation_seal_key_is_a_startup_error_naming_the_path() {
     std::fs::create_dir_all(&root).unwrap();
     let key_path = root.join("short-continuation-seal.key");
     std::fs::write(&key_path, [0x42; 31]).unwrap();
-    let path = key_path.to_string_lossy().replace('\\', "/");
+    let key_path_literal = ovstorage::toml_path_literal(&key_path).unwrap();
     let config = crate::parse_broker_config(&format!(
         r#"
 [continuation_seal]
-key_path = "{path}"
+key_path = {key_path_literal}
 
 [listener]
 bind = "127.0.0.1:0"
@@ -1658,7 +2098,7 @@ kind = "file"
     };
     assert_eq!(error.code(), ErrorCode::InvalidArgument);
     assert!(
-        error.message().contains(&path),
+        error.message().contains(&*key_path.to_string_lossy()),
         "the error must name the invalid key path, got: {error}"
     );
     assert!(
@@ -1668,13 +2108,10 @@ kind = "file"
     std::fs::remove_dir_all(root).ok();
 }
 
-// The trust-boundary attribution wrapper is a declared layer, not a
-// composer-prepended one. A broker graph that omits it (an operator pasting the
-// CLI's cache-only default, say) must still get one, matching how the
-// per-listener auth layer is host-attached, so attribution is never silently
-// dropped. Exercise the guarantee the broker actually calls — the same
-// `ensure_branch_attribution` that `prepare_listener_inner_stack` applies — not
-// the generic root helper, which no longer decides this.
+// A broker graph that omits attribution gets one instance directly above each
+// backend: stamp mode for kinds that declare user-metadata support, sanitize
+// mode for kinds that decline it. Exercise the `ensure_branch_attribution`
+// guarantee that `prepare_listener_inner_stack` applies to operator graphs.
 #[test]
 fn broker_stack_without_attribution_layer_gets_one_per_capable_branch() {
     let toml = r#"
@@ -1736,16 +2173,33 @@ kind = "http"
     assert_eq!(
         children,
         vec![
-            "attribution_test".to_string(),
-            "file".to_string(),
-            "http".to_string()
+            "attribution_file".to_string(),
+            "attribution_http".to_string(),
+            "attribution_test".to_string()
         ],
-        "the test branch gains a wrapper; the file and http branches, whose \
-         backends cannot carry user metadata, must not"
+        "every backend branch gains an attribution instance"
     );
+    for backend in ["file", "http"] {
+        let attribution = &ensured.layers[&format!("attribution_{backend}")];
+        assert_eq!(attribution.kind.as_deref(), Some("attribution"));
+        assert_eq!(attribution.inner.as_deref(), Some(backend));
+        assert_eq!(
+            attribution.config.get("mode"),
+            Some(&toml::Value::String("sanitize".into()))
+        );
+    }
     assert_eq!(
         ensured.layers["attribution_test"].inner.as_deref(),
         Some("test")
+    );
+    assert_eq!(
+        ensured.layers["attribution_test"].kind.as_deref(),
+        Some("attribution")
+    );
+    assert!(
+        !ensured.layers["attribution_test"]
+            .config
+            .contains_key("mode")
     );
 
     // Idempotent: a graph already covered over its backend is unchanged.
@@ -2127,4 +2581,17 @@ fn an_absolute_auth_state_root_is_accepted() {
 #[test]
 fn an_absent_auth_state_root_is_accepted() {
     validate_auth_state_root(None).expect("omitting the key resolves the shared default");
+}
+
+#[test]
+fn shipped_config_sets_no_byte_cache_max_bytes() {
+    let text = include_str!("../../ovstorage-broker.toml");
+    let cfg = ovstorage::StackConfig::from_toml_str(text).unwrap();
+    assert!(
+        !super::super::byte_cache_layer_config(&cfg)
+            .unwrap()
+            .unwrap()
+            .contains_key("max_bytes")
+    );
+    assert!(text.contains(&ovstorage_plugin_cache::DEFAULT_BYTE_CACHE_MAX_BYTES.to_string()));
 }

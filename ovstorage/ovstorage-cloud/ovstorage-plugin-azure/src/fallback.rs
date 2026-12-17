@@ -168,6 +168,8 @@ impl FallbackNode {
 /// The layer's `azure://` fallback: its published root, its tunables, and the
 /// bounded cache of anonymous backends it has built.
 pub(crate) struct AzureSchemeFallback {
+    product_token: Option<String>,
+    content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
     root: RootInfo,
     endpoint_suffix: String,
     /// The loopback-only test hook, shared with connections so a test can
@@ -184,11 +186,12 @@ impl AzureSchemeFallback {
     pub(crate) fn new(
         descriptor: &StorageBackendKindDescriptor,
         policy: AzureFallbackPolicy,
+        product_token: Option<String>,
         test_endpoint: Option<AzureEndpoint>,
+        content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
     ) -> Result<Self> {
         // The root advertises what an anonymous flat-namespace connection
-        // would, lowered to its read side: `azure_capabilities` already keeps
-        // `supports_list_stream` on, and `read_only_capabilities` keeps every
+        // would, lowered to its read side: `read_only_capabilities` keeps every
         // listing, version-listing and access-check bit while clearing every
         // mutation, directory-mutation, metadata-patch and watch bit.
         let capabilities = read_only_capabilities(azure_capabilities(false, false, true));
@@ -206,9 +209,11 @@ impl AzureSchemeFallback {
         // same store less capable for being reached anonymously.
         root.range_read_strategy = RangeReadStrategy::Native;
         Ok(Self {
+            product_token,
             root,
             endpoint_suffix: policy.endpoint_suffix,
             test_endpoint,
+            content_cache,
             cache: FallbackCache::new(policy.max_backends, policy.mints_per_minute),
         })
     }
@@ -287,22 +292,28 @@ impl AzureSchemeFallback {
             backend_id: node.backend_id(),
             resolved_address: url.clone(),
         };
+        let product_token = self.product_token.clone();
         let endpoint_suffix = self.endpoint_suffix.clone();
         let test_endpoint = self.test_endpoint.clone();
         let backend = self
             .cache
             .get_or_mint(node.key(), cancel.as_ref(), || async move {
-                let config = AzureConnectionConfig::anonymous_for(
+                let mut config = AzureConnectionConfig::anonymous_for(
                     &node.account,
                     &node.container,
                     &endpoint_suffix,
                     test_endpoint,
                 )?;
+                config.product_token = product_token;
+                config.content_cache = self.content_cache.clone();
                 refuse_instance_metadata(&blob_origin(&config)?)?;
                 // A literal empty bundle, not one resolved from anywhere: the
                 // resolver reads only the bundle, so this is anonymous by
                 // construction rather than by the absence of an environment.
-                let auth = AzureAuth::resolve(&SecretBundle::default())?;
+                let auth = AzureAuth::resolve_identified(
+                    &SecretBundle::default(),
+                    config.product_token.as_deref(),
+                )?;
                 let backend = AzureBackend::new(config, auth)?;
                 tracing::info!(
                     target: "ovstorage.fallback",
@@ -371,6 +382,8 @@ mod tests {
         AzureSchemeFallback::new(
             &crate::layer::kind_descriptor(),
             AzureFallbackPolicy::parse(&policy_with(pairs)).unwrap(),
+            None,
+            None,
             None,
         )
         .unwrap()
@@ -511,7 +524,6 @@ mod tests {
         assert_eq!(root.range_read_strategy, RangeReadStrategy::Native);
         let caps = &root.capabilities;
         assert!(caps.supports_list);
-        assert!(caps.supports_list_stream);
         assert!(caps.supports_version_listing);
         assert!(!caps.has_real_directories);
         assert!(!caps.supports_write);

@@ -5,7 +5,8 @@ standard library and the `ovstorage` wheel.
 
 ## Prerequisites
 
-From a repository checkout:
+From the component root of a checkout, the directory that contains the
+ovstorage `README.md`:
 
 ```sh
 make dist-wheel
@@ -14,11 +15,14 @@ pip install dist/wheels/ovstorage-*.whl
 cd ovstorage-core/examples/python
 ```
 
+When ovstorage is nested inside a larger checkout,
+`git rev-parse --show-toplevel` names the outer repository; set
+`OVSTORAGE_PLUGIN_DIR` to `<component-root>/dist/plugins` instead.
+
 In an unpacked release archive, the plugins are already present under
-`plugins/`, but the wheel is not: it is published as its own release asset
-beside the archive rather than inside it. Install it from PyPI at the archive's
-version, running from this directory (`examples/python/`), which is what the
-relative path below assumes:
+`plugins/`, but the wheel is not: it is published on PyPI, not inside the
+archive. Install it from PyPI at the archive's version, running from this
+directory (`examples/python/`), which is what the relative path below assumes:
 
 ```sh
 pip install "ovstorage==$(cat ../../VERSION)"
@@ -34,8 +38,9 @@ against a different set of libraries instead, such as the archive's:
 export OVSTORAGE_PLUGIN_DIR="$(cd ../.. && pwd)/plugins"
 ```
 
-The archive's `plugins/` carries one library the wheel does not: the
-`test_only` conformance fixture, which hosts refuse unless a caller opts in.
+The archive's `plugins/` and the wheel carry the same production set. The
+`test_only` conformance fixture, which hosts refuse unless a caller opts in,
+ships separately under the archive's `test-plugins/`.
 
 `file` is the only Layer kind built into the Python host. Every other kind in
 these examples is resolved from a plugin in `OVSTORAGE_PLUGIN_DIR`. This is
@@ -55,9 +60,7 @@ Run the examples in order:
 4. [`04_file_and_http.py`](04_file_and_http.py) routes both `file://` and
    HTTP(S) addresses. It demonstrates a capability difference directly:
    files can be listed, while the HTTP backend returns `Unsupported`.
-5. [`05_cache.py`](05_cache.py) loads the cache plugin and composes both
-   `metadata_cache` and `byte_cache` above the file/HTTP router. It supplies
-   the cache directories through Layer configuration.
+5. [`05_cache.py`](05_cache.py) loads the cache plugin and composes both `metadata_cache` and `byte_cache` above the file/HTTP router. It supplies the cache root, which holds the cache index under `ovcache-1/state/`, through Layer configuration.
 6. [`06_native_layers.py`](06_native_layers.py) adds native Python Layers to
    the same Stack: a GitHub repository backend and a wrapper that logs reads
    and lists. The GitHub backend browses the public

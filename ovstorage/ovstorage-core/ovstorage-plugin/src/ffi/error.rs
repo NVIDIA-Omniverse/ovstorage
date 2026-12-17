@@ -49,7 +49,53 @@ pub enum ErrorCode {
     ContentChecksumMismatch = 38,
     PluginRejected = 39,
     PartialCompletion = 40,
+    ReadCapExceeded = 41,
 }
+
+abi_discriminant!(ErrorCode: u32 {
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    PreconditionFailed,
+    Conflict,
+    DirectoryNotEmpty,
+    Unsupported,
+    InvalidArgument,
+    IncompatibleType,
+    Locked,
+    Cancelled,
+    DeadlineExceeded,
+    Transient,
+    ResourceExhausted,
+    IntegrityFailure,
+    Internal,
+    BrokerUnavailable,
+    BrokerRequired,
+    RedirectExpired,
+    PolicyEpochStale,
+    AuthorizationLeaseExpired,
+    CacheCorrupt,
+    StagingExpired,
+    CommitAmbiguous,
+    CacheLockContention,
+    StateRootUnavailable,
+    NetworkFilesystemRefused,
+    ObjectModified,
+    NoRoute,
+    RouteConflict,
+    NotConfigured,
+    AliasChainTooLong,
+    CredentialExpired,
+    CredentialUnavailable,
+    AuthRequired,
+    AuthCancelled,
+    AuthExpired,
+    ContentMismatch,
+    ContentChecksumMismatch,
+    PluginRejected,
+    PartialCompletion,
+    ReadCapExceeded,
+});
 
 /// Owned error value crossing the FFI boundary.
 ///
@@ -71,7 +117,8 @@ pub enum ErrorCode {
 #[repr(C)]
 #[derive(Debug)]
 pub struct Error {
-    pub code: ErrorCode,
+    /// An [`ErrorCode`] discriminant.
+    pub code: u32,
     pub message_ptr: *mut c_char,
     pub message_len: usize,
     pub context: *mut ErrorContextV1,
@@ -99,6 +146,8 @@ pub enum ErrorContextKindV1 {
     Partial = 2,
 }
 
+abi_discriminant!(ErrorContextKindV1: u32 { Identity, Auth, Partial });
+
 /// Stage of a compound operation, for [`PartialErrorContextV1`]. Named by
 /// what the stage acts on rather than by the operation it belongs to, so one
 /// vocabulary serves every compound operation. Discriminant values are the
@@ -117,6 +166,8 @@ pub enum PartialStageV1 {
     SourceRemoval = 3,
 }
 
+abi_discriminant!(PartialStageV1: u32 { Unspecified, ObjectData, UserMetadata, SourceRemoval });
+
 /// Whether a stage that reported failure is known not to have taken effect.
 /// Discriminant values are the ABI contract.
 #[repr(C)]
@@ -129,6 +180,8 @@ pub enum StageOutcomeV1 {
     /// The stage may or may not have taken effect.
     Unknown = 2,
 }
+
+abi_discriminant!(StageOutcomeV1: u32 { Unspecified, NotApplied, Unknown });
 
 /// What undoing the completed stage would do. Discriminant values are the
 /// ABI contract.
@@ -146,6 +199,8 @@ pub enum RollbackEffectV1 {
     /// Undoing the completed stage destroys work the caller asked for.
     DestroysRequestedWork = 2,
 }
+
+abi_discriminant!(RollbackEffectV1: u32 { Unspecified, RestoresPriorState, DestroysRequestedWork });
 
 /// Partial-completion payload for [`ErrorContextV1`]: which stage of a
 /// compound operation committed durably, which one did not, and what a
@@ -167,10 +222,14 @@ pub enum RollbackEffectV1 {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PartialErrorContextV1 {
-    pub completed: PartialStageV1,
-    pub failed: PartialStageV1,
-    pub failed_outcome: StageOutcomeV1,
-    pub rollback: RollbackEffectV1,
+    /// A [`PartialStageV1`] discriminant.
+    pub completed: u32,
+    /// A [`PartialStageV1`] discriminant.
+    pub failed: u32,
+    /// A [`StageOutcomeV1`] discriminant.
+    pub failed_outcome: u32,
+    /// A [`RollbackEffectV1`] discriminant.
+    pub rollback: u32,
 }
 
 unsafe impl Send for PartialErrorContextV1 {}
@@ -209,7 +268,8 @@ unsafe impl Send for IdentityErrorContextV1 {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct ErrorContextV1 {
-    pub kind: ErrorContextKindV1,
+    /// An [`ErrorContextKindV1`] discriminant.
+    pub kind: u32,
     pub identity: core::mem::MaybeUninit<IdentityErrorContextV1>,
     pub auth: core::mem::MaybeUninit<AuthErrorContextV1>,
     pub partial: core::mem::MaybeUninit<PartialErrorContextV1>,
@@ -221,7 +281,7 @@ impl ErrorContextV1 {
     /// Construct an identity-context payload.
     pub fn from_identity(value: IdentityErrorContextV1) -> Self {
         Self {
-            kind: ErrorContextKindV1::Identity,
+            kind: ErrorContextKindV1::Identity.to_raw(),
             identity: core::mem::MaybeUninit::new(value),
             auth: core::mem::MaybeUninit::uninit(),
             partial: core::mem::MaybeUninit::uninit(),
@@ -231,7 +291,7 @@ impl ErrorContextV1 {
     /// Construct an auth-context payload.
     pub fn from_auth(value: AuthErrorContextV1) -> Self {
         Self {
-            kind: ErrorContextKindV1::Auth,
+            kind: ErrorContextKindV1::Auth.to_raw(),
             identity: core::mem::MaybeUninit::uninit(),
             auth: core::mem::MaybeUninit::new(value),
             partial: core::mem::MaybeUninit::uninit(),
@@ -241,7 +301,7 @@ impl ErrorContextV1 {
     /// Construct a partial-completion payload.
     pub fn from_partial(value: PartialErrorContextV1) -> Self {
         Self {
-            kind: ErrorContextKindV1::Partial,
+            kind: ErrorContextKindV1::Partial.to_raw(),
             identity: core::mem::MaybeUninit::uninit(),
             auth: core::mem::MaybeUninit::uninit(),
             partial: core::mem::MaybeUninit::new(value),
@@ -253,13 +313,15 @@ impl Drop for ErrorContextV1 {
     fn drop(&mut self) {
         // Only the active slot is initialized; the other carries garbage.
         unsafe {
-            match self.kind {
-                ErrorContextKindV1::Identity => self.identity.assume_init_drop(),
-                ErrorContextKindV1::Auth => self.auth.assume_init_drop(),
+            match ErrorContextKindV1::from_raw(self.kind) {
+                Some(ErrorContextKindV1::Identity) => self.identity.assume_init_drop(),
+                Some(ErrorContextKindV1::Auth) => self.auth.assume_init_drop(),
                 // Plain enums: nothing owned, so nothing to release. The arm
                 // is spelled out rather than merged so a future slot that
                 // does own memory cannot inherit a silent no-op.
-                ErrorContextKindV1::Partial => {}
+                Some(ErrorContextKindV1::Partial) => {}
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }

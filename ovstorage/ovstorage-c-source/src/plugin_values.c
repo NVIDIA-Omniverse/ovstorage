@@ -188,24 +188,6 @@ static void ovc_pval_object_info_clear(OvStoragePlugin_ObjectInfo *info)
     ovc_pval_opt_str_clear(&info->versioned_address);
 }
 
-static void ovc_pval_object_info_list_clear(
-    OvStoragePlugin_List_ObjectInfo *list)
-{
-    size_t index;
-
-    if (list == NULL) {
-        return;
-    }
-    if (list->ptr != NULL) {
-        for (index = 0; index < list->len; ++index) {
-            ovc_pval_object_info_clear(&list->ptr[index]);
-        }
-    }
-    ovc_abi_free(list->ptr);
-    list->ptr = NULL;
-    list->len = 0;
-}
-
 /* ------------------------------------------------------------------------- */
 /* Connection identity, auth state, and connection values. */
 
@@ -296,6 +278,8 @@ static void ovc_pval_connection_clear(OvStoragePlugin_Connection *value)
     ovc_pval_auth_state_clear(&value->auth_state);
     ovc_pval_key_values_clear(&value->user_metadata);
     ovc_pval_opt_str_clear(&value->owning_target);
+    ovc_pval_opt_str_clear(&value->access_mode);
+    ovc_pval_opt_str_clear(&value->realm);
 }
 
 static void ovc_pval_connection_list_clear(
@@ -547,10 +531,12 @@ static void ovc_pval_response_parsing_clear(
         return;
     }
     ovc_pval_opt_str_clear(&parsing->etag_header);
+    ovc_pval_opt_str_clear(&parsing->declared_etag);
     ovc_pval_opt_str_clear(&parsing->version_header);
     ovc_pval_opt_str_clear(&parsing->size_header);
     ovc_pval_opt_str_clear(&parsing->mtime_header);
     ovc_pval_str_list_clear(&parsing->system_metadata_headers);
+    ovc_pval_str_list_clear(&parsing->user_metadata_header_prefixes);
     ovc_pval_opt_str_clear(&parsing->content_checksum_header);
     if (parsing->content_checksum_algorithm.present) {
         ovc_pval_str_clear(&parsing->content_checksum_algorithm.value.token);
@@ -634,6 +620,29 @@ static void ovc_pval_route_source_clear(OvStoragePlugin_RouteSource *source)
     }
 }
 
+void ovc_plugin_services_clear(OvStoragePlugin_List_ServiceEntry *services)
+{
+    size_t index;
+
+    if (services == NULL) {
+        return;
+    }
+    if (services->ptr != NULL) {
+        for (index = 0; index < services->len; ++index) {
+            OvStoragePlugin_ServiceEntry *entry = &services->ptr[index];
+
+            ovc_pval_str_clear(&entry->kind);
+            ovc_pval_str_clear(&entry->endpoint);
+            ovc_pval_str_clear(&entry->transport);
+            ovc_pval_opt_str_clear(&entry->requested_realm);
+            ovc_pval_key_values_clear(&entry->metadata);
+        }
+    }
+    ovc_abi_free(services->ptr);
+    services->ptr = NULL;
+    services->len = 0;
+}
+
 static void ovc_pval_root_info_clear(OvStoragePlugin_RootInfo *info)
 {
     if (info == NULL) {
@@ -651,6 +660,7 @@ static void ovc_pval_root_info_clear(OvStoragePlugin_RootInfo *info)
     ovc_pval_opt_bytes_clear(&info->icon);
     ovc_pval_key_values_clear(&info->user_metadata);
     ovc_pval_opt_str_clear(&info->owning_target);
+    ovc_plugin_services_clear(&info->services);
 }
 
 static void ovc_pval_root_info_list_clear(OvStoragePlugin_List_RootInfo *list)
@@ -760,10 +770,8 @@ void ovstorage_plugin_backend_change_event_free(
         ovc_pval_str_clear(&value->object.address);
         ovc_pval_opt_str_clear(&value->object.etag);
         ovc_pval_opt_str_clear(&value->object.version);
-        ovc_pval_bytes_clear(&value->object.cursor.bytes);
         break;
     case OvStoragePlugin_BackendChangeEventTag_Lapsed:
-        ovc_pval_bytes_clear(&value->lapsed.cursor.bytes);
         break;
     default:
         break;
@@ -1163,26 +1171,6 @@ void ovstorage_plugin_list_entry_stream_free(
     ovc_abi_free(value);
 }
 
-void ovstorage_plugin_list_page_free(OvStoragePlugin_ListPage *value)
-{
-    if (value == NULL) {
-        return;
-    }
-    ovc_pval_object_info_list_clear(&value->items);
-    ovc_pval_opt_str_clear(&value->next_page_token);
-    ovc_abi_free(value);
-}
-
-void ovstorage_plugin_version_page_free(OvStoragePlugin_VersionPage *value)
-{
-    if (value == NULL) {
-        return;
-    }
-    ovc_pval_object_info_list_clear(&value->items);
-    ovc_pval_opt_str_clear(&value->next_page_token);
-    ovc_abi_free(value);
-}
-
 /*
  * Reclaim the ABI-v8 `list_address_roots` success envelope: an
  * ovc_abi_alloc'd struct that owns its RootInfoSnapshot by value and,
@@ -1418,12 +1406,6 @@ void ovstorage_plugin_list_request_release(
     if (OVC_PVAL_HAS(request, OvStoragePlugin_ListRequest, prefix)) {
         ovc_pval_str_clear(&moved.prefix);
     }
-    if (OVC_PVAL_OPT_HAS(request,
-                         OvStoragePlugin_ListRequest,
-                         OvStoragePlugin_ListOptions,
-                         page_token)) {
-        ovc_pval_opt_str_clear(&moved.options.page_token);
-    }
 }
 
 void ovstorage_plugin_delete_request_release(
@@ -1602,12 +1584,6 @@ void ovstorage_plugin_list_versions_request_release(
     if (OVC_PVAL_HAS(request, OvStoragePlugin_ListVersionsRequest, address)) {
         ovc_pval_str_clear(&moved.address);
     }
-    if (OVC_PVAL_OPT_HAS(request,
-                         OvStoragePlugin_ListVersionsRequest,
-                         OvStoragePlugin_ListVersionsOptions,
-                         page_token)) {
-        ovc_pval_opt_str_clear(&moved.options.page_token);
-    }
 }
 
 void ovstorage_plugin_watch_directory_request_release(
@@ -1624,12 +1600,6 @@ void ovstorage_plugin_watch_directory_request_release(
                          request->struct_size);
     if (OVC_PVAL_HAS(request, OvStoragePlugin_WatchDirectoryRequest, prefix)) {
         ovc_pval_str_clear(&moved.prefix);
-    }
-    if (OVC_PVAL_OPT_HAS(request,
-                         OvStoragePlugin_WatchDirectoryRequest,
-                         OvStoragePlugin_WatchDirectoryOptions,
-                         since) && moved.options.since.present) {
-        ovc_pval_bytes_clear(&moved.options.since.value.bytes);
     }
 }
 
@@ -1664,6 +1634,35 @@ void ovstorage_plugin_delete_directory_request_release(
                          request->struct_size);
     if (OVC_PVAL_HAS(request, OvStoragePlugin_DeleteDirectoryRequest, address)) {
         ovc_pval_str_clear(&moved.address);
+    }
+}
+
+void ovstorage_plugin_update_layer_config_request_release(
+    const OvStoragePlugin_UpdateLayerConfigRequest *request)
+{
+    OvStoragePlugin_UpdateLayerConfigRequest moved;
+
+    if (request == NULL) {
+        return;
+    }
+    ovc_pval_copy_prefix(&moved,
+                         request,
+                         sizeof(moved),
+                         request->struct_size);
+    if (OVC_PVAL_HAS(request,
+                     OvStoragePlugin_UpdateLayerConfigRequest,
+                     target)) {
+        ovc_pval_str_clear(&moved.target);
+    }
+    if (OVC_PVAL_HAS(request,
+                     OvStoragePlugin_UpdateLayerConfigRequest,
+                     key)) {
+        ovc_pval_str_clear(&moved.key);
+    }
+    if (OVC_PVAL_HAS(request,
+                     OvStoragePlugin_UpdateLayerConfigRequest,
+                     value)) {
+        ovc_pval_config_value_clear(&moved.value);
     }
 }
 
@@ -1795,6 +1794,26 @@ void ovstorage_plugin_update_connection_credentials_request_release(
     }
 }
 
+void ovstorage_plugin_replace_connection_request_release(
+    const OvStoragePlugin_ReplaceConnectionRequest *request)
+{
+    OvStoragePlugin_ReplaceConnectionRequest moved;
+
+    if (request == NULL) {
+        return;
+    }
+    ovc_pval_copy_prefix(&moved,
+                         request,
+                         sizeof(moved),
+                         request->struct_size);
+    if (OVC_PVAL_HAS(request, OvStoragePlugin_ReplaceConnectionRequest, key)) {
+        ovc_pval_connection_key_clear(&moved.key);
+    }
+    if (OVC_PVAL_HAS(request, OvStoragePlugin_ReplaceConnectionRequest, connection)) {
+        ovstorage_plugin_connection_request_free(&moved.connection);
+    }
+}
+
 void ovstorage_plugin_update_connection_attributes_request_release(
     const OvStoragePlugin_UpdateConnectionAttributesRequest *request)
 {
@@ -1853,4 +1872,35 @@ void ovstorage_plugin_list_connections_request_release(
     const OvStoragePlugin_ListConnectionsRequest *request)
 {
     (void)request;
+}
+
+void ovstorage_plugin_current_access_token_request_release(
+    const OvStoragePlugin_CurrentAccessTokenRequest *request)
+{
+    OvStoragePlugin_CurrentAccessTokenRequest moved;
+
+    if (request == NULL) {
+        return;
+    }
+    ovc_pval_copy_prefix(&moved,
+                         request,
+                         sizeof(moved),
+                         request->struct_size);
+    if (OVC_PVAL_HAS(request, OvStoragePlugin_CurrentAccessTokenRequest, key)) {
+        ovc_pval_connection_key_clear(&moved.key);
+    }
+}
+
+void ovstorage_plugin_access_token_free(OvStoragePlugin_AccessToken *value)
+{
+    if (value == NULL) {
+        return;
+    }
+    /* The token is secret: zero it before its buffer goes back to the
+     * allocator. */
+    if (value->access_token.ptr != NULL && value->access_token.len != 0) {
+        ovc_secure_zero(value->access_token.ptr, value->access_token.len);
+    }
+    ovc_pval_str_clear(&value->access_token);
+    ovc_abi_free(value);
 }

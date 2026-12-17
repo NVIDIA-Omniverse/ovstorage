@@ -3,10 +3,10 @@
 
 //! Stack wrapper retry policy for transient backend failures.
 //!
-//! Per `ovstorage.md` § "Retries and idempotency" the retry Layer owns the
-//! retry loop on top of the plugin SPI: plugins surface `Transient`
-//! immediately and never retry internally, so observability shows one
-//! logical operation with N annotated attempts.
+//! The retry Layer marks requests it retries with the `ext::RETRY_OWNED`
+//! rider. The Omniverse Storage Service plugin retries idempotent reads
+//! under overload by default. On marked requests it makes one attempt per
+//! call, so the retry Layer owns the only budget.
 //!
 //! Two shapes:
 //!
@@ -21,7 +21,10 @@ use std::time::Duration;
 use ovstorage_plugin::{ErrorCode, Result};
 use tracing::{debug, debug_span, field, warn};
 
-pub use ovstorage_retry::{RetryConfig, RetryStep, with_http_retry_async, with_retry_async};
+pub use ovstorage_retry::{
+    RetryConfig, RetryStep, with_http_retry_async, with_http_retry_async_cancellable,
+    with_retry_async,
+};
 
 /// Whether the library retries an operation that surfaced this code.
 pub fn is_retryable(code: ErrorCode) -> bool {

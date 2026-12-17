@@ -11,8 +11,9 @@
 //! broker, not Alice. Backends that don't record it at all (S3, GCS,
 //! Azure) leave `modified_by` empty in direct Stack mode.
 //!
-//! This layer is the trust boundary's overlay: the broker, having just
-//! authenticated Alice, stamps her identity into a reserved key in
+//! In stamp mode under `UserMetadata`, this layer is the trust boundary's
+//! overlay: the broker, having authenticated Alice, stamps her identity into a
+//! reserved key in
 //! `user_metadata` (`ovstorage_modified_by`) on every mutating call that
 //! carries caller metadata — `write`, `write_stream`, `write_redirect`
 //! and `update_metadata`. `copy`, `rename` and `create_directory` carry
@@ -29,12 +30,19 @@
 //! pages, and the results of writes, continuations, copies, metadata
 //! updates and directory creation.
 //!
-//! ## Strategies
+//! ## Modes and strategies
+//! [`AttributionMode::Stamp`] (default) applies the process-wide strategy below.
+//! [`AttributionMode::Sanitize`] only strips inbound reserved keys from write
+//! metadata and metadata-update sets, regardless of strategy. It preserves
+//! metadata removals, asserts no extensions, and leaves all results unchanged.
+//!
 //! - [`AttributionStrategy::UserMetadata`] (default): stamp + harvest
 //!   the reserved key.
-//! - [`AttributionStrategy::Passthrough`]: no-op. Use for intermediate
-//!   brokers in a chain so the upstream broker's stamp survives
-//!   end-to-end (`UserMetadata → Passthrough → backend` preserves
+//! - [`AttributionStrategy::Passthrough`]: no-op on stamp instances; a sanitize
+//!   instance ignores the strategy and still strips inbound reserved keys.
+//!   Use on carrying branches of intermediate brokers in a chain so a trusted
+//!   upstream broker's stamp survives end-to-end
+//!   (`UserMetadata → Passthrough → backend` preserves
 //!   the original principal — on writes whose bytes go through the
 //!   host; see the redirect discussion under Threat model, where what
 //!   survives is a copy the client held).
@@ -44,52 +52,40 @@
 //! ## Cost gating
 //! Populating `modified_by` from a plugin's *native* source can require
 //! extra OS calls (POSIX `getpwuid_r`, Windows DACL probe) or extra
-//! round-trips. `StatOptions::full_metadata` / `ListOptions::full_metadata`
-//! exist for a plugin to gate that behind; the file backend is the only
-//! one in this tree that does, and the cloud plugins report no native
-//! `modified_by` at all. Harvesting a broker-attested stamp is not gated
-//! and costs nothing extra: the key is already in the `user_metadata`
-//! the backend returned.
+//! round-trips. The file backend looks up the owner when a stat or list
+//! requests `InfoFields::MODIFIED_BY`. In stamp mode under `UserMetadata`,
+//! that request also asks for the user metadata containing the broker stamp.
+//! The layer harvests the stamp whenever the backend returns it.
 //!
 //! ## Placement
-//! Hosts compose this Layer **below the router, one instance per
-//! branch**, and only on branches whose backend kind declares it can
-//! carry a `user_metadata` key
-//! ([`crate::UserMetadataKinds::carries_attribution`]). Two properties
+//! Hosts compose this Layer **directly above every backend, one instance per
+//! branch**, below the router and all other branch wrappers. A kind declaring
+//! `supports_user_metadata = true` takes stamp mode; a kind declaring `false`
+//! or leaving the field unset takes sanitize-only mode
+//! ([`crate::UserMetadataKinds::mode_for`]). Two properties
 //! follow, and they are why the placement is what it is:
 //!
 //! - The `copy_rename_fallback` wrapper emulates a copy or rename by
 //!   fabricating a write and issuing it through its own `inner`. Only a
 //!   Layer below that wrapper is in the fabricated write's path, so a
-//!   branch instance attributes an emulated copy and an instance at the
-//!   graph root does not.
-//! - A branch whose backend kind declares that it does not accept the
-//!   host's stamp omits the Layer, so the host never manufactures
-//!   metadata that backend must refuse. **Omission follows the
-//!   declaration, not a capability**: a kind that declines may still
-//!   store `user_metadata` a caller supplies, and a kind that leaves
-//!   the field unset declines by default without its author deciding
-//!   anything. So an omitted branch is not one where a planted reserved
-//!   key is known to be refused — see the threat model below, which
-//!   turns on exactly that. That holds within one host. It does not
-//!   survive a
-//!   broker chain: a `broker` branch carries the Layer, so the
-//!   client-facing host stamps and the map travels in `WriteOptions` to
-//!   the host it fronts — which may route it at exactly such a backend.
-//!   The receiving host strips nothing on that branch, under any
-//!   strategy, because `strip_reserved` runs only inside the two stamp
-//!   functions and that branch has no Layer to run them. No placement
-//!   fixes it either, since the stamping branch is in another process:
-//!   the levers are routing that connection at a backend which carries
-//!   metadata, or giving up attribution at the client-facing host.
-//!   Fixing it by placement would need a sanitize-only mode this Layer
-//!   does not have.
+//!   branch instance stamps or sanitizes an emulated copy according to its mode;
+//!   an instance at the graph root cannot intercept that write.
+//! - A declining branch carries a sanitize-only instance, so the host never
+//!   manufactures metadata that backend must refuse. **Mode follows the kind's
+//!   declaration, not a per-root capability**: a declining kind may still store
+//!   caller metadata. The sanitize instance runs `strip_reserved` on inbound
+//!   `user_metadata` for `write`, `write_stream` and `write_redirect`, and on
+//!   `user_metadata_set` for `update_metadata`, under every supported strategy.
+//!   It does not stamp, assert, harvest or hide; metadata removals, extensions
+//!   and results pass through unchanged. This also strips stamps arriving from
+//!   an upstream broker when the receiving host routes to a declining branch.
 //!
 //! [`crate::ensure_branch_attribution`] is what makes that composition a
-//! guarantee rather than a convention.
+//! guarantee rather than a convention. It refuses a declared instance whose
+//! mode contradicts its backend kind's declaration.
 //!
 //! ## Threat model
-//! **Scoped to branches that carry this Layer in `UserMetadata` mode,
+//! **Stamping is scoped to stamp instances under the `UserMetadata` strategy,
 //! and to writes whose bytes go through the host.** There, the broker
 //! overwrites whatever the client supplied for `ovstorage_modified_by`,
 //! so a client cannot succeed at spoofing through the broker, and it
@@ -168,9 +164,8 @@
 //! *persisted* can only be asserted by the plugin, because only the
 //! plugin can decode its own continuation — so that is the one duty a
 //! backend owes, and a backend this build has never heard of gets correct
-//! reports without knowing anything about it — on the branches that carry
-//! this Layer at all, which is the ones whose kind declares it can hold the
-//! reserved key.
+//! reports without knowing anything about it — on branches whose kind declares
+//! it can hold the reserved key, with stamp mode and `UserMetadata` strategy.
 //!
 //! **The persisted assertion is made by the host that performs the
 //! commit**, which in a chain is the deepest one. `UserMetadata →
@@ -194,43 +189,27 @@
 //! cannot be told what to assert and could not do this for itself; an
 //! outer host would otherwise harvest whatever the inner one returned.
 //!
-//! On a branch that omits the Layer, and under `Passthrough` on any
-//! branch, neither happens: `strip_reserved` has no caller outside the
-//! stamp functions, and nothing else on the path sanitizes client
-//! metadata. A client's value for the reserved key then reaches the
-//! backend, and **whether it is stored is the backend's own business —
-//! nothing here establishes that it is not.** A branch omits the Layer
-//! because its kind declared `supports_user_metadata = false`, or left
-//! the field unset, and neither is a statement that the backend refuses
-//! or discards what it is handed. `opendal` is the in-tree case: it
-//! declines the host's stamp while keeping a caller's own keys on the
-//! drivers that advertise them. A third-party kind that stores
-//! `user_metadata` and declares `false` persists the planted key, and a
-//! kind whose author never set the field reaches the same place without
-//! deciding anything. So the set of branches that store a planted
-//! reserved key is not knowable from the declaration, and it is wider
-//! than a `Passthrough` instance in front of a storing backend.
+//! **A chained-broker plant through a declining branch is closed at the
+//! receiving host.** Declining the stamp does not mean refusing caller metadata:
+//! `opendal`, for example, keeps caller keys on drivers that support them.
+//! Every declining branch nevertheless sanitizes inbound reserved keys under
+//! both `UserMetadata` and `Passthrough`. A client writing through broker B
+//! cannot plant `ovstorage_modified_by` on such a branch for broker A to harvest
+//! later through its stamp-mode `broker` branch. No policy decision reads
+//! `modified_by`; this protects display and audit integrity.
 //!
-//! **That absence is local to one branch of one host; the harvest is
-//! not.** On the unsanitized branch itself a planted key stays a raw
-//! `user_metadata` entry, and `modified_by` reports whatever the backend
-//! natively knows, if anything. But a `broker` branch carries this Layer
-//! deliberately, so that an upstream stamp survives a chain — and it
-//! harvests whatever the host beneath it returned. A client writes the
-//! reserved key through broker B on a branch that omits the Layer;
-//! broker A fronts B through a `broker` connection; on stat through A
-//! the plugin forwards B's `user_metadata` verbatim, [`unwrap_read`]
-//! promotes the planted value into `modified_by` and hides the
-//! namespace, and a client of A cannot tell it from an attested one.
+//! **Sanitizing inbound metadata does not cover every way a stored key can
+//! arrive.** The following remain outside that protection:
 //!
-//! **So `modified_by` from a chained broker is only as trustworthy as
-//! the sanitizing on every branch beneath it.** No policy decision reads
-//! `modified_by`, so the impact is on display and audit integrity rather
-//! than access control. Closing it needs a sanitize-only mode of this
-//! Layer, or an inbound `strip_reserved` at a host protocol boundary, on
-//! the branches that omit the stamp. Until one of those exists, treat
-//! `modified_by` as host-vouched only where this host performed the
-//! commit and every branch beneath it sanitizes.
+//! - Server-side copy/rename metadata propagation: these requests carry no
+//!   caller metadata to strip, and a backend may propagate stored reserved keys.
+//! - Out-of-band direct-store writes that bypass the host.
+//! - Read-side hiding of reserved keys already stored on declining branches:
+//!   sanitize mode returns them unchanged, so an upstream stamp instance can
+//!   harvest them as `modified_by`.
+//! - `Passthrough` on carrying branches: stamp instances neither sanitize nor
+//!   stamp, assert, harvest or hide under that strategy. They trust upstream
+//!   metadata, so use this strategy only with a trusted upstream writer.
 //!
 //! **An object written under a host that did not reserve `ovstorage_` may
 //! already carry a client-chosen `ovstorage_modified_by`.** Nothing
@@ -249,8 +228,10 @@
 //!
 //! ## Chained brokers
 //! `client → local broker (UserMetadata) → remote broker (Passthrough)
-//! → backend` preserves Alice's identity end-to-end for writes whose
-//! bytes go through the hosts. Two `UserMetadata` brokers in a chain
+//! → backend` preserves Alice's identity end-to-end on carrying branches for
+//! writes whose bytes go through the hosts. A declining branch at the remote
+//! broker sanitizes the stamp even under `Passthrough`.
+//! Two `UserMetadata` brokers on carrying branches in a chain
 //! re-stamp at the deeper broker and lose the original principal —
 //! documented behavior; trusted-upstream-broker delegation is a future
 //! enhancement.
@@ -264,7 +245,9 @@
 //! carried, which a client held. The same trusted-upstream-broker
 //! delegation is what would close it.
 
-use ovstorage_plugin::{Error, ErrorCode, ObjectInfo, Result, UpdateMetadataOptions, WriteOptions};
+use ovstorage_plugin::{
+    Error, ErrorCode, InfoFields, ObjectInfo, Result, UpdateMetadataOptions, WriteOptions,
+};
 
 use crate::Principal;
 
@@ -274,11 +257,12 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use ovstorage::wrappers::ext;
 use ovstorage::{
-    BackendItemInfo, CancellationToken, ContinueWriteRequest, CopyRequest, CreateDirectoryRequest,
-    Extensions, Layer, LayerConfig, LayerHandle, LayerKindDescriptor, LayerType, ListPage,
-    ListRequest, ListStream, ListVersionsRequest, LocalDelegate, ReadRequest, ReadResult, Request,
-    StatRequest, UpdateMetadataRequest, VersionPage, WrapperFactory, WriteRedirectBatch,
-    WriteRequest, WriteResult, WriteStep,
+    BackendItemInfo, CancellationToken, ConfigField, ConfigFieldKind, ConfigValue,
+    ContinueWriteRequest, CopyRequest, CreateDirectoryRequest, EnumSource, Extensions, Layer,
+    LayerConfig, LayerHandle, LayerKindDescriptor, LayerType, ListRequest, ListStream,
+    ListVersionsRequest, LocalDelegate, ReadRequest, ReadResult, Request, StatRequest,
+    UpdateMetadataRequest, WrapperFactory, WriteRedirectBatch, WriteRequest, WriteResult,
+    WriteStep,
 };
 
 // The key and its namespace are defined in `ovstorage-layer`, the crate this
@@ -294,42 +278,88 @@ use ovstorage_plugin::{
 
 /// Storage channel for broker-attested attribution. Configurable so
 /// chained-broker setups (`UserMetadata → Passthrough`) can preserve
-/// the original principal end-to-end.
+/// the original principal end-to-end on stamp-mode branches. Sanitize instances
+/// strip inbound reserved keys under either supported strategy.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum AttributionStrategy {
     /// Default. Stamp `ovstorage_modified_by` into `user_metadata`
     /// and read it back on stat/list.
     #[default]
     UserMetadata,
-    /// Don't touch `user_metadata`. The plugin's native modified_by
-    /// (or any reserved keys forwarded from an upstream broker) flow
-    /// through unchanged.
+    /// On stamp instances, don't touch `user_metadata`. The plugin's native
+    /// modified_by (or any reserved keys forwarded from an upstream broker) flow
+    /// through unchanged. Sanitize instances still strip inbound reserved keys.
     Passthrough,
     /// Reserved for a future external-DB strategy. Current hosts refuse to start.
     ExternalDb,
 }
 
+/// Per-instance behavior of the attribution overlay.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AttributionMode {
+    /// Apply the host's attribution strategy.
+    #[default]
+    Stamp,
+    /// Strip inbound reserved metadata without stamping or changing results.
+    Sanitize,
+}
+
+impl AttributionMode {
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Stamp => "stamp",
+            Self::Sanitize => "sanitize",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s {
+            "stamp" => Some(Self::Stamp),
+            "sanitize" => Some(Self::Sanitize),
+            _ => None,
+        }
+    }
+}
+
+/// Layer config key selecting the per-instance attribution mode.
+pub const ATTRIBUTION_MODE_KEY: &str = "mode";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttributionLayer {
     strategy: AttributionStrategy,
+    mode: AttributionMode,
 }
 
 impl AttributionLayer {
     pub fn new(strategy: AttributionStrategy) -> Result<Self> {
+        Self::with_mode(strategy, AttributionMode::Stamp)
+    }
+
+    pub fn with_mode(strategy: AttributionStrategy, mode: AttributionMode) -> Result<Self> {
         if strategy == AttributionStrategy::ExternalDb {
             return Err(Error::new(
                 ErrorCode::NotConfigured,
                 "external_db attribution strategy is not yet implemented",
             ));
         }
-        Ok(Self { strategy })
+        Ok(Self { strategy, mode })
     }
 
     pub fn strategy(&self) -> AttributionStrategy {
         self.strategy
     }
 
+    pub fn mode(&self) -> AttributionMode {
+        self.mode
+    }
+
     pub fn stamp_write(&self, principal: &Principal, opts: &mut WriteOptions) {
+        if self.mode == AttributionMode::Sanitize {
+            if let Some(map) = opts.user_metadata.as_mut() {
+                strip_reserved(map);
+            }
+            return;
+        }
         if self.strategy != AttributionStrategy::UserMetadata {
             return;
         }
@@ -353,11 +383,14 @@ impl AttributionLayer {
     /// [`Self::assert_reported_attribution`] on the way back out.
     ///
     /// The extension says "an attribution layer spoke for this request", which
-    /// is narrower than [`ext::PRINCIPAL_ID`]: a branch
-    /// fronting a backend that cannot hold the reserved key carries no instance
-    /// of this layer, and a `Passthrough` instance asserts nothing. A plugin
+    /// is narrower than [`ext::PRINCIPAL_ID`]: a declining branch carries a
+    /// sanitize instance, which asserts nothing, as does a stamp instance under
+    /// `Passthrough`. A plugin
     /// reading the principal directly would attribute on both.
     pub fn stamp_continue_write(&self, principal: &Principal, extensions: &mut Extensions) {
+        if self.mode == AttributionMode::Sanitize {
+            return;
+        }
         if self.strategy != AttributionStrategy::UserMetadata {
             return;
         }
@@ -383,7 +416,11 @@ impl AttributionLayer {
     /// backend bound its copy earlier, where a chained host wrote the object,
     /// and where the attribution write is a separate best-effort step; `stat`
     /// remains the authority on what is stored.
+    /// Sanitize mode and the `Passthrough` strategy leave the result unchanged.
     pub fn assert_reported_attribution(&self, principal: &Principal, info: &mut ObjectInfo) {
+        if self.mode == AttributionMode::Sanitize {
+            return;
+        }
         if self.strategy != AttributionStrategy::UserMetadata {
             return;
         }
@@ -391,6 +428,10 @@ impl AttributionLayer {
     }
 
     pub fn stamp_update_metadata(&self, principal: &Principal, opts: &mut UpdateMetadataOptions) {
+        if self.mode == AttributionMode::Sanitize {
+            strip_reserved(&mut opts.user_metadata_set);
+            return;
+        }
         if self.strategy != AttributionStrategy::UserMetadata {
             return;
         }
@@ -402,9 +443,20 @@ impl AttributionLayer {
         );
     }
 
+    /// Request the user map that carries the broker's writer stamp.
+    fn request_attribution_fields(&self, fields: &mut InfoFields) {
+        if self.mode == AttributionMode::Stamp
+            && self.strategy == AttributionStrategy::UserMetadata
+            && fields.contains(InfoFields::MODIFIED_BY)
+        {
+            *fields |= InfoFields::USER_METADATA;
+        }
+    }
+
     /// Promote the broker-attested key into the typed `modified_by`
     /// slot, and hide the reserved namespace from clients. Applied to
-    /// every result carrying that pair, not only stat and list.
+    /// every result carrying that pair, not only stat and list, in stamp mode
+    /// under `UserMetadata`. Sanitize mode and `Passthrough` leave it unchanged.
     pub fn unwrap_read(&self, info: &mut ObjectInfo) {
         self.unwrap_fields(&mut info.user_metadata, &mut info.modified_by);
     }
@@ -421,6 +473,9 @@ impl AttributionLayer {
         user_metadata: &mut Option<std::collections::HashMap<String, String>>,
         modified_by: &mut Option<String>,
     ) {
+        if self.mode == AttributionMode::Sanitize {
+            return;
+        }
         if self.strategy != AttributionStrategy::UserMetadata {
             return;
         }
@@ -453,7 +508,26 @@ fn attribution_descriptor() -> LayerKindDescriptor {
         kind: ATTRIBUTION_KIND.to_string(),
         layer_type: LayerType::Wrapper,
         description: Some("Broker-attested modified_by attribution overlay".to_string()),
-        config_schema: Vec::new(),
+        config_schema: vec![ConfigField {
+            key: ATTRIBUTION_MODE_KEY.to_string(),
+            display_name: "Mode".to_string(),
+            kind: ConfigFieldKind::Enum {
+                source: EnumSource::Static(vec![
+                    AttributionMode::Stamp.as_config_str().to_string(),
+                    AttributionMode::Sanitize.as_config_str().to_string(),
+                ]),
+            },
+            required: false,
+            default: None,
+            help: Some(
+                "`stamp` (default) applies the host's attribution strategy; `sanitize` only \
+                 strips inbound reserved metadata"
+                    .to_string(),
+            ),
+            example: None,
+            group: None,
+            advanced: false,
+        }],
         credential_schema: Vec::new(),
         credential_methods: Vec::new(),
         icon: None,
@@ -467,10 +541,11 @@ fn attribution_descriptor() -> LayerKindDescriptor {
 /// **injected** by the host (like the cache-instance injection), not read from
 /// layer config — the broker owns its `attribution_strategy` config.
 ///
-/// One factory serves a whole process, so every wrapper it creates shares that
-/// one strategy: a graph can vary attribution's *placement* per branch but not
-/// its *behaviour*. A branch that must not stamp omits the Layer rather than
-/// configuring it differently.
+/// One factory serves a whole process, so every wrapper shares that strategy.
+/// The mode is per instance, read from the `mode` layer-config key
+/// ([`ATTRIBUTION_MODE_KEY`]): `"stamp"` (the default) applies the strategy,
+/// while `"sanitize"` only strips inbound reserved metadata, regardless of
+/// strategy. Placement requires the mode to match the backend kind's declaration.
 pub struct AttributionWrapperFactory {
     strategy: AttributionStrategy,
 }
@@ -490,14 +565,31 @@ impl WrapperFactory for AttributionWrapperFactory {
     async fn create_wrapper(
         &self,
         name: &str,
-        _config: &LayerConfig,
+        config: &LayerConfig,
         inner: LayerHandle,
         _cancel: Option<CancellationToken>,
     ) -> Result<LayerHandle> {
+        let mode = match config.get(ATTRIBUTION_MODE_KEY) {
+            None => AttributionMode::Stamp,
+            value => {
+                let parsed = match value {
+                    Some(ConfigValue::String(s)) => AttributionMode::from_config_str(s),
+                    _ => None,
+                };
+                parsed.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "attribution layer '{name}': mode must be \"stamp\" or \"sanitize\", got {value:?}"
+                        ),
+                    )
+                })?
+            }
+        };
         Ok(Arc::new(AttributionWrapper::new(
             name,
             inner,
-            AttributionLayer::new(self.strategy)?,
+            AttributionLayer::with_mode(self.strategy, mode)?,
         )))
     }
 }
@@ -510,9 +602,11 @@ impl WrapperFactory for AttributionWrapperFactory {
 /// and harvests it back into the typed `modified_by` slot on the way up. All
 /// other slots auto-delegate through the [`Layer::inner_layer`] default.
 ///
-/// The `Passthrough` strategy makes every stamp/unwrap a no-op (the overlay's
-/// own strategy check), so an intermediate-broker chain preserves an upstream
+/// In `Stamp` mode, the `Passthrough` strategy makes every stamp/unwrap a no-op
+/// (the overlay's own strategy check), so a chain preserves an upstream
 /// stamp end-to-end even with this Layer composed.
+/// `Sanitize` mode strips inbound reserved metadata under either supported
+/// strategy and leaves extensions and results unchanged.
 pub struct AttributionWrapper {
     name: String,
     descriptor: LayerKindDescriptor,
@@ -570,9 +664,11 @@ impl Layer for AttributionWrapper {
 
     async fn stat(
         &self,
-        request: Request<StatRequest>,
+        mut request: Request<StatRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
+        self.overlay
+            .request_attribution_fields(&mut request.input.options.fields);
         let mut info = self.inner.stat(request, cancel).await?;
         self.overlay.unwrap_read(&mut info);
         Ok(info)
@@ -717,23 +813,13 @@ impl Layer for AttributionWrapper {
         Ok(item)
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        let mut page = self.inner.list(request, cancel).await?;
-        for item in page.items.iter_mut() {
-            self.overlay.unwrap_read(item);
-        }
-        Ok(page)
-    }
-
     async fn list_stream(
         &self,
-        request: Request<ListRequest>,
+        mut request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
+        self.overlay
+            .request_attribution_fields(&mut request.input.options.fields);
         let overlay = self.overlay.clone();
         let stream = self.inner.list_stream(request, cancel).await?;
         Ok(Box::pin(stream.map(move |entry| {
@@ -748,12 +834,15 @@ impl Layer for AttributionWrapper {
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
-        let mut page = self.inner.list_versions(request, cancel).await?;
-        for item in page.items.iter_mut() {
-            self.overlay.unwrap_read(item);
-        }
-        Ok(page)
+    ) -> Result<ListStream> {
+        let overlay = self.overlay.clone();
+        let stream = self.inner.list_versions(request, cancel).await?;
+        Ok(Box::pin(stream.map(move |entry| {
+            entry.map(|mut item| {
+                overlay.unwrap_read(&mut item);
+                item
+            })
+        })))
     }
 
     async fn get_latest_version(
@@ -867,6 +956,115 @@ mod tests {
     fn external_db_strategy_refuses_construction() {
         let err = AttributionLayer::new(AttributionStrategy::ExternalDb).unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotConfigured);
+        let err =
+            AttributionLayer::with_mode(AttributionStrategy::ExternalDb, AttributionMode::Sanitize)
+                .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotConfigured);
+    }
+
+    #[test]
+    fn attribution_mode_config_strings_round_trip() {
+        for mode in [AttributionMode::Stamp, AttributionMode::Sanitize] {
+            assert_eq!(
+                AttributionMode::from_config_str(mode.as_config_str()),
+                Some(mode)
+            );
+        }
+        assert_eq!(AttributionMode::default(), AttributionMode::Stamp);
+        assert_eq!(AttributionMode::from_config_str("bogus"), None);
+        assert_eq!(
+            AttributionLayer::new(AttributionStrategy::UserMetadata)
+                .unwrap()
+                .mode(),
+            AttributionMode::Stamp
+        );
+    }
+
+    fn planted_metadata() -> HashMap<String, String> {
+        HashMap::from([
+            (
+                ATTRIBUTION_KEY_MODIFIED_BY.to_string(),
+                "planted".to_string(),
+            ),
+            ("OVSTORAGE_OTHER".to_string(), "x".to_string()),
+            ("author".to_string(), "alice".to_string()),
+        ])
+    }
+
+    #[test]
+    fn sanitize_mode_strips_without_stamping_under_every_strategy() {
+        for strategy in [
+            AttributionStrategy::UserMetadata,
+            AttributionStrategy::Passthrough,
+        ] {
+            let layer = AttributionLayer::with_mode(strategy, AttributionMode::Sanitize).unwrap();
+            assert_eq!(layer.mode(), AttributionMode::Sanitize);
+            assert_eq!(layer.strategy(), strategy);
+            let mut opts = WriteOptions {
+                user_metadata: Some(planted_metadata()),
+                ..Default::default()
+            };
+            layer.stamp_write(&principal("broker"), &mut opts);
+            assert_eq!(
+                opts.user_metadata,
+                Some(HashMap::from([("author".to_string(), "alice".to_string())]))
+            );
+
+            opts.user_metadata = None;
+            layer.stamp_write(&principal("broker"), &mut opts);
+            assert_eq!(opts.user_metadata, None);
+
+            opts.user_metadata = Some(HashMap::from([(
+                ATTRIBUTION_KEY_MODIFIED_BY.to_string(),
+                "planted".to_string(),
+            )]));
+            layer.stamp_write(&principal("broker"), &mut opts);
+            assert_eq!(opts.user_metadata, Some(HashMap::new()));
+        }
+    }
+
+    #[test]
+    fn sanitize_mode_update_metadata_strips_set_and_keeps_remove() {
+        for strategy in [
+            AttributionStrategy::UserMetadata,
+            AttributionStrategy::Passthrough,
+        ] {
+            let layer = AttributionLayer::with_mode(strategy, AttributionMode::Sanitize).unwrap();
+            let remove = vec![
+                ATTRIBUTION_KEY_MODIFIED_BY.to_string(),
+                "OVSTORAGE_OTHER".to_string(),
+                "obsolete".to_string(),
+            ];
+            let mut opts = UpdateMetadataOptions {
+                user_metadata_set: planted_metadata(),
+                user_metadata_remove: remove.clone(),
+                ..Default::default()
+            };
+            layer.stamp_update_metadata(&principal("broker"), &mut opts);
+            assert_eq!(
+                opts.user_metadata_set,
+                HashMap::from([("author".to_string(), "alice".to_string())])
+            );
+            assert_eq!(opts.user_metadata_remove, remove);
+        }
+    }
+
+    #[test]
+    fn sanitize_mode_unwrap_neither_promotes_nor_hides() {
+        for strategy in [
+            AttributionStrategy::UserMetadata,
+            AttributionStrategy::Passthrough,
+        ] {
+            let layer = AttributionLayer::with_mode(strategy, AttributionMode::Sanitize).unwrap();
+            for modified_by in [None, Some("native-writer".to_string())] {
+                let mut info = info_with_metadata(&[]);
+                info.user_metadata = Some(planted_metadata());
+                info.modified_by = modified_by.clone();
+                layer.unwrap_read(&mut info);
+                assert_eq!(info.user_metadata, Some(planted_metadata()));
+                assert_eq!(info.modified_by, modified_by);
+            }
+        }
     }
 
     #[test]
@@ -1095,9 +1293,8 @@ mod tests {
     use ovstorage::wrappers::ext;
     use ovstorage::{
         CancellationToken, Extensions, Layer, LayerHandle, LayerKindDescriptor, LayerType,
-        ListPage, ListRequest, ListStream, LocalDelegate, ReadRequest, ReadResult,
-        RedirectResultBatch, Request, StatRequest, UpdateMetadataRequest, WriteRequest,
-        WriteResult,
+        ListRequest, ListStream, LocalDelegate, ReadRequest, ReadResult, RedirectResultBatch,
+        Request, StatRequest, UpdateMetadataRequest, WriteRequest, WriteResult,
     };
 
     /// The reserved value a backend "persisted" and echoes back on reads, so the
@@ -1118,10 +1315,39 @@ mod tests {
         /// Return the shape an upstream `UserMetadata` host produces: the
         /// reserved key already harvested into the typed slot.
         harvested_upstream_report: std::sync::Mutex<bool>,
+        checksum_denied: bool,
+        list_fields_seen: std::sync::Mutex<Vec<InfoFields>>,
+        stat_fields_seen: std::sync::Mutex<Vec<InfoFields>>,
     }
 
     fn stored_object_info() -> ObjectInfo {
         info_with_metadata(&[(ATTRIBUTION_KEY_MODIFIED_BY, BACKEND_STORED)])
+    }
+
+    impl AttrRecordingInner {
+        fn stat_or_list_info(
+            &self,
+            address: ovstorage::Url,
+            fields: InfoFields,
+        ) -> Result<ObjectInfo> {
+            if self.checksum_denied && fields.contains(InfoFields::CHECKSUMS) {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "checksum access denied",
+                ));
+            }
+            let mut info =
+                if fields.contains(InfoFields::USER_METADATA) && address.path() == "/tmp/x" {
+                    stored_object_info()
+                } else {
+                    info_with_metadata(&[])
+                };
+            info.address = address;
+            if fields.contains(InfoFields::MODIFIED_BY) {
+                info.modified_by = Some("native-writer".into());
+            }
+            Ok(info)
+        }
     }
 
     fn stored_backend_item() -> BackendItemInfo {
@@ -1158,12 +1384,43 @@ mod tests {
             }
         }
 
+        async fn root_info_for(
+            &self,
+            _address: &ovstorage::Url,
+            _cx: &Extensions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<ovstorage::RootInfo> {
+            Ok(ovstorage::RootInfo {
+                root: ovstorage::address::parse("file:///tmp/").unwrap(),
+                layer_kind: self.name().to_string(),
+                capabilities: ovstorage::Capabilities::empty(),
+                range_read_strategy: Default::default(),
+                source: ovstorage::RouteSource::Static {
+                    layer: ovstorage::ConfigLayer::Programmatic,
+                },
+                visible: true,
+                visibility: ovstorage::AddressVisibility::Visible,
+                case_insensitive: false,
+                reads_in_place: false,
+                display_name: None,
+                owning_target: None,
+                connection_id: None,
+                alias_state: None,
+                icon: None,
+                user_metadata: Default::default(),
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+            })
+        }
+
         async fn stat(
             &self,
-            _request: Request<StatRequest>,
+            request: Request<StatRequest>,
             _cancel: Option<CancellationToken>,
         ) -> Result<ObjectInfo> {
-            Ok(stored_object_info())
+            let fields = request.input.options.fields;
+            self.stat_fields_seen.lock().unwrap().push(fields);
+            self.stat_or_list_info(request.input.address, fields)
         }
 
         async fn read(
@@ -1237,23 +1494,22 @@ mod tests {
             Ok(stored_backend_item())
         }
 
-        async fn list(
-            &self,
-            _request: Request<ListRequest>,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            Ok(ListPage {
-                items: vec![stored_object_info()],
-                next_page_token: None,
-            })
-        }
-
         async fn list_stream(
             &self,
-            _request: Request<ListRequest>,
+            request: Request<ListRequest>,
             _cancel: Option<CancellationToken>,
         ) -> Result<ListStream> {
-            Ok(Box::pin(futures::stream::iter([Ok(stored_object_info())])))
+            let fields = request.input.options.fields;
+            self.list_fields_seen.lock().unwrap().push(fields);
+            let stamped = self.stat_or_list_info(
+                ovstorage::address::join_relative(&request.input.prefix, "x")?,
+                fields,
+            )?;
+            let native = self.stat_or_list_info(
+                ovstorage::address::join_relative(&request.input.prefix, "y")?,
+                fields,
+            )?;
+            Ok(Box::pin(futures::stream::iter([Ok(stamped), Ok(native)])))
         }
     }
 
@@ -1298,6 +1554,174 @@ mod tests {
             address: ovstorage::address::parse("file:///tmp/x").unwrap(),
             options: Default::default(),
         }
+    }
+
+    fn planted_write_input() -> WriteRequest {
+        WriteRequest {
+            address: ovstorage::address::parse("file:///tmp/x").unwrap(),
+            body: ovstorage::Body::Bytes(Vec::new()),
+            options: WriteOptions {
+                user_metadata: Some(planted_metadata()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapper_sanitize_strips_writes_without_asserting_or_harvesting() {
+        for strategy in [
+            AttributionStrategy::UserMetadata,
+            AttributionStrategy::Passthrough,
+        ] {
+            let inner = Arc::new(AttrRecordingInner::default());
+            let wrapper = AttributionWrapper::new(
+                "sanitize",
+                inner.clone(),
+                AttributionLayer::with_mode(strategy, AttributionMode::Sanitize).unwrap(),
+            );
+            let step = wrapper
+                .continue_write(principal_request("alice", continue_write_input()), None)
+                .await
+                .unwrap();
+            let seen = inner
+                .continue_write_extensions
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            assert_eq!(seen.get(ext::ATTRIBUTED_MODIFIED_BY), None);
+            assert_eq!(seen.get(ext::PRINCIPAL_ID), Some(b"alice".as_slice()));
+            let WriteStep::Done(result) = step else {
+                panic!("the recorder returns Done");
+            };
+            assert_eq!(result.info.modified_by, None);
+            assert_eq!(
+                result.info.user_metadata,
+                Some(HashMap::from([
+                    (
+                        ATTRIBUTION_KEY_MODIFIED_BY.to_string(),
+                        "impersonated-principal".to_string()
+                    ),
+                    ("author".to_string(), "unreserved".to_string()),
+                ]))
+            );
+
+            wrapper
+                .write(principal_request("alice", planted_write_input()), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                *inner.write_user_metadata.lock().unwrap(),
+                Some(HashMap::from([("author".to_string(), "alice".to_string())]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn factory_reads_mode_from_layer_config() {
+        let factory = AttributionWrapperFactory::new(AttributionStrategy::UserMetadata);
+        for mode in [None, Some("stamp"), Some("sanitize")] {
+            let config = mode.map_or_else(LayerConfig::new, |mode| {
+                LayerConfig::from([(
+                    ATTRIBUTION_MODE_KEY.to_string(),
+                    ConfigValue::String(mode.to_string()),
+                )])
+            });
+            let inner = Arc::new(AttrRecordingInner::default());
+            let wrapper = factory
+                .create_wrapper("attr", &config, inner.clone(), None)
+                .await
+                .unwrap();
+            wrapper
+                .write(principal_request("alice", planted_write_input()), None)
+                .await
+                .unwrap();
+            let mut expected = HashMap::from([("author".to_string(), "alice".to_string())]);
+            if mode != Some("sanitize") {
+                expected.insert(ATTRIBUTION_KEY_MODIFIED_BY.to_string(), "alice".to_string());
+            }
+            assert_eq!(*inner.write_user_metadata.lock().unwrap(), Some(expected));
+        }
+
+        for value in [
+            ConfigValue::String("bogus".to_string()),
+            ConfigValue::String("Sanitize".to_string()),
+            ConfigValue::Int(1),
+            ConfigValue::Bool(true),
+            ConfigValue::Toml("[]".to_string()),
+        ] {
+            let config = LayerConfig::from([(ATTRIBUTION_MODE_KEY.to_string(), value)]);
+            let result = factory
+                .create_wrapper(
+                    "invalid-mode",
+                    &config,
+                    Arc::new(AttrRecordingInner::default()),
+                    None,
+                )
+                .await;
+            let err = match result {
+                Err(err) => err,
+                Ok(_) => panic!("invalid mode must be refused"),
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert!(err.to_string().contains(
+                "attribution layer 'invalid-mode': mode must be \"stamp\" or \"sanitize\", got"
+            ));
+        }
+    }
+
+    /// The stack builder refuses a layer key the kind does not declare, so the
+    /// `mode` key the factory reads must be in the schema: it builds with each
+    /// value, and a misspelling of it fails the build by name instead of
+    /// leaving the layer in `stamp` mode.
+    #[tokio::test]
+    async fn stack_build_accepts_the_declared_key_and_refuses_an_undeclared_one() {
+        async fn build_stack(config: LayerConfig) -> Result<ovstorage::Stack> {
+            let mut spec = ovstorage::LayerSpec::wrapper("attribution", ATTRIBUTION_KIND, "inner");
+            spec.config = config;
+            ovstorage::Stack::builder("attribution")
+                .wrapper_factory(Arc::new(AttributionWrapperFactory::new(
+                    AttributionStrategy::UserMetadata,
+                )))
+                .attach("inner", Arc::new(AttrRecordingInner::default()))
+                .layer(spec)
+                .build()
+                .await
+        }
+
+        let declared: Vec<String> = attribution_descriptor()
+            .config_schema
+            .into_iter()
+            .map(|field| field.key)
+            .collect();
+        assert_eq!(
+            declared,
+            [ATTRIBUTION_MODE_KEY],
+            "a key added to the schema needs a build below"
+        );
+        for mode in ["stamp", "sanitize"] {
+            build_stack(LayerConfig::from([(
+                ATTRIBUTION_MODE_KEY.to_string(),
+                ConfigValue::String(mode.to_string()),
+            )]))
+            .await
+            .unwrap_or_else(|error| panic!("`mode = \"{mode}\"` must build: {error}"));
+        }
+
+        let error = match build_stack(LayerConfig::from([(
+            "modes".to_string(),
+            ConfigValue::String("sanitize".to_string()),
+        )]))
+        .await
+        {
+            Ok(_) => panic!("a misspelled attribution key must fail the build"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "layer `attribution` (kind `attribution`) sets unknown config key `modes`"
+        );
     }
 
     #[tokio::test]
@@ -1552,7 +1976,10 @@ mod tests {
                     "alice",
                     StatRequest {
                         address: ovstorage::address::parse("file:///tmp/x").unwrap(),
-                        options: Default::default(),
+                        options: ovstorage::StatOptions {
+                            fields: InfoFields::MODIFIED_BY,
+                            ..Default::default()
+                        },
                     },
                 ),
                 None,
@@ -1561,6 +1988,114 @@ mod tests {
             .unwrap();
         assert_eq!(info.modified_by.as_deref(), Some(BACKEND_STORED));
         assert!(info.user_metadata.is_none());
+    }
+
+    #[tokio::test]
+    async fn attribution_preserves_required_checksums_through_metadata_cache() {
+        let inner = Arc::new(AttrRecordingInner {
+            checksum_denied: true,
+            ..Default::default()
+        });
+        let cached = ovstorage_plugin_cache::MetadataCacheWrapperFactory::default()
+            .create_wrapper(
+                "cache",
+                &LayerConfig::default(),
+                Arc::new(attribution_wrapper(inner.clone())),
+                None,
+            )
+            .await
+            .unwrap();
+        let subset = InfoFields::from_bits_truncate(
+            InfoFields::all().bits() & !InfoFields::USER_METADATA.bits(),
+        );
+        for fields in [subset, InfoFields::all(), InfoFields::CHECKSUMS] {
+            let error = cached
+                .stat(
+                    Request::new(StatRequest {
+                        address: read_input().address,
+                        options: ovstorage::StatOptions {
+                            fields,
+                            ..Default::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        }
+        assert_eq!(
+            *inner.stat_fields_seen.lock().unwrap(),
+            [InfoFields::all(), InfoFields::all(), InfoFields::CHECKSUMS]
+        );
+        let list = cached
+            .list_stream(
+                Request::new(ListRequest {
+                    prefix: ovstorage::address::parse("file:///tmp/").unwrap(),
+                    options: ovstorage::ListOptions {
+                        fields: subset,
+                        ..Default::default()
+                    },
+                }),
+                None,
+            )
+            .await;
+        assert!(matches!(list, Err(error) if error.code() == ErrorCode::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn strict_stat_and_list_prefer_the_stamp_and_preserve_native_attribution() {
+        let fields = InfoFields::from_bits_truncate(
+            InfoFields::all().bits() & !InfoFields::USER_METADATA.bits(),
+        );
+        let inner = Arc::new(AttrRecordingInner::default());
+        let wrapper = attribution_wrapper(inner.clone());
+        let expected = [("x", BACKEND_STORED), ("y", "native-writer")];
+        let prefix = ovstorage::address::parse("file:///tmp/").unwrap();
+        for (name, writer) in expected {
+            let info = wrapper
+                .stat(
+                    Request::new(StatRequest {
+                        address: ovstorage::address::join_relative(&prefix, name).unwrap(),
+                        options: ovstorage::StatOptions {
+                            fields,
+                            ..Default::default()
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(info.modified_by.as_deref(), Some(writer));
+        }
+        assert_eq!(
+            *inner.stat_fields_seen.lock().unwrap(),
+            [InfoFields::all(); 2]
+        );
+        let mut list = wrapper
+            .list_stream(
+                Request::new(ListRequest {
+                    prefix: prefix.clone(),
+                    options: ovstorage::ListOptions {
+                        fields,
+                        ..Default::default()
+                    },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        for (name, writer) in expected {
+            let item = list.next().await.unwrap().unwrap();
+            assert_eq!(
+                item.address,
+                ovstorage::address::join_relative(&prefix, name).unwrap()
+            );
+            assert_eq!(item.modified_by.as_deref(), Some(writer));
+            assert!(item.user_metadata.is_none());
+        }
+        assert!(list.next().await.is_none());
+        assert_eq!(*inner.list_fields_seen.lock().unwrap(), [InfoFields::all()]);
     }
 
     #[tokio::test]
@@ -1592,27 +2127,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrapper_list_unwraps_each_item() {
-        let wrapper = attribution_wrapper(Arc::new(AttrRecordingInner::default()));
-        let page = wrapper
-            .list(
-                principal_request(
-                    "alice",
-                    ListRequest {
-                        prefix: ovstorage::address::parse("file:///tmp/").unwrap(),
-                        options: Default::default(),
-                    },
-                ),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].modified_by.as_deref(), Some(BACKEND_STORED));
-        assert!(page.items[0].user_metadata.is_none());
-    }
-
-    #[tokio::test]
     async fn wrapper_list_stream_unwraps_each_item() {
         let wrapper = attribution_wrapper(Arc::new(AttrRecordingInner::default()));
         let items = wrapper
@@ -1621,7 +2135,10 @@ mod tests {
                     "alice",
                     ListRequest {
                         prefix: ovstorage::address::parse("file:///tmp/").unwrap(),
-                        options: Default::default(),
+                        options: ovstorage::ListOptions {
+                            fields: InfoFields::MODIFIED_BY,
+                            ..Default::default()
+                        },
                     },
                 ),
                 None,
@@ -1630,9 +2147,14 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>()
             .await;
-        assert_eq!(items.len(), 1);
-        let info = items.into_iter().next().unwrap().unwrap();
-        assert_eq!(info.modified_by.as_deref(), Some(BACKEND_STORED));
-        assert!(info.user_metadata.is_none());
+        let writers = items
+            .into_iter()
+            .map(|entry| {
+                let info = entry.unwrap();
+                assert!(info.user_metadata.is_none());
+                info.modified_by.unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writers, [BACKEND_STORED, "native-writer"]);
     }
 }

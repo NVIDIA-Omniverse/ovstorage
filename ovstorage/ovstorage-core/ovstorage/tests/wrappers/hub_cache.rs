@@ -5,7 +5,8 @@
 //! an etag change, the two cross-process races (`PENDING_WRITE` and
 //! `ALREADY_EXISTS`), hub-down pass-through, the extension trap, handle-leak
 //! accounting, the no-validator rule, stale-never behavior under concurrent
-//! readers, and the streaming-tee invariant. Each test composes
+//! readers, the streaming-tee invariant, and held delegates' leases across a
+//! hub reconnect (also run against a real hub in the live tier). Each test composes
 //! `HubCacheWrapperFactory` above a programmable backend `Layer` through
 //! [`common::build_stack`] and an in-process [`FakeHub`], and drives the
 //! composition through the public `Stack` API, exactly as the other wrapper
@@ -39,12 +40,38 @@ const PARTITION: &str = "local";
 /// a test overrides it.
 const CONTENT: &[u8] = b"the cached scene body";
 
-/// A `hub_cache` config pointing `endpoint` at `hub`; `partition` and
-/// `key_scheme` are left at their defaults (`local`, `ovstorage`).
-fn hub_cache_config(hub: &FakeHub) -> LayerConfig {
+/// The `timeout_ms` of every stack in this file built against the fake hub
+/// or through a hub proxy, the live reconnect tests' included: the deadline
+/// for each hub call and cache-filesystem operation the wrapper makes. Two
+/// tests keep the 1000 ms default:
+/// `a_stack_pointed_at_an_endpoint_that_never_existed_serves_reads_from_the_backend`,
+/// whose endpoint refuses the connection at once, and `live_hub_round_trip`,
+/// which dials a real hub directly.
+///
+/// It is a hang bound, not the production fault detector. The wrapper
+/// treats a missed deadline as a failed hub or a stalled mount and degrades
+/// to the backend, which a caller cannot see by design. Under the 1000 ms
+/// default, a runner stall longer than that (a disk flush during a fill's
+/// `fsync`, a descheduled process) turns a healthy fill into a silent
+/// fall-through: the entry never commits, and the next read misses the hub
+/// and reaches the backend. The hub-cache plugin's own test fixture sets
+/// the same bound for the same reason.
+const TIMEOUT_MS: i64 = 60_000;
+
+/// A `hub_cache` config pointing `endpoint` at `endpoint`, under the
+/// [`TIMEOUT_MS`] hang bound; `partition` and `key_scheme` are left at
+/// their defaults (`local`, `ovstorage`).
+fn config_for_endpoint(endpoint: String) -> LayerConfig {
     let mut config = LayerConfig::new();
-    config.insert("endpoint".to_string(), ConfigValue::String(hub.endpoint()));
+    config.insert("endpoint".to_string(), ConfigValue::String(endpoint));
+    config.insert("timeout_ms".to_string(), ConfigValue::Int(TIMEOUT_MS));
     config
+}
+
+/// A `hub_cache` config pointing `endpoint` at `hub`; see
+/// [`config_for_endpoint`].
+fn hub_cache_config(hub: &FakeHub) -> LayerConfig {
+    config_for_endpoint(hub.endpoint())
 }
 
 /// Composes [`HubCacheWrapperFactory`] above `backend`, pointed at `hub`.
@@ -787,4 +814,372 @@ async fn live_hub_round_trip() {
         1,
         "the second read must hit the live hub's cached entry"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. held delegates across a hub reconnect, on the fake and the real hub
+// ---------------------------------------------------------------------------
+//
+// A held hub_cache delegate is pinned by a hub read lease, and the hub drops
+// a connection's leases when the connection ends; the layer's lease keeper
+// reconnects and opens each held key again. These scenarios run the same
+// body twice: against the in-process `FakeHub`, always, and against a real,
+// already-running hub at the default endpoint in the live tier
+// (`OVSTORAGE_HUB_LIVE_TEST`, `make test-hub-live`), where they check what
+// only the real daemon can vouch for: that a key opened again on a fresh
+// connection names the same file, so the keeper keeps the lease. Only the
+// fake can be made to evict, so only the fake run checks, under eviction,
+// that the kept lease pins the entry.
+//
+// The reconnect is forced by a loopback proxy between the layer and the hub,
+// which ends every connection through it, as a reset connection does; the
+// hub sees the disconnect and drops the leases, and the layer dials again
+// through the proxy. Neither hub is told anything.
+
+/// The message the lease keeper logs at `debug` when it keeps a lease.
+const LEASE_REACQUIRED: &str = "re-acquired a held delegate's lease";
+
+/// The message the lease keeper logs at `warn` when it loses one.
+const LEASE_LOST: &str = "could not re-acquire a held delegate's lease";
+
+/// The counter the lease keeper bumps when it loses one.
+const LEASE_LOST_TOTAL: &str = "ovstorage_hub_cache_lease_lost_total";
+
+/// How long a scenario waits for the lease keeper. Re-acquisition takes
+/// milliseconds; with the hub unreachable the keeper tries five times, a
+/// 5 s reconnect cooldown apart, before it gives the lease up (about 20 s).
+const KEEPER_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A loopback TCP proxy in front of a hub.
+struct HubProxy {
+    endpoint: String,
+    accept: tokio::task::JoinHandle<()>,
+    connections: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    accepted: Arc<AtomicUsize>,
+    refusing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HubProxy {
+    async fn start(upstream: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let upstream = upstream.to_string();
+        let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept = tokio::spawn({
+            let connections = Arc::clone(&connections);
+            let accepted = Arc::clone(&accepted);
+            let refusing = Arc::clone(&refusing);
+            async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    if refusing.load(Ordering::SeqCst) {
+                        continue; // dropped: closed before the handshake
+                    }
+                    let upstream = upstream.clone();
+                    let relay = tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                    connections.lock().unwrap().push(relay);
+                }
+            }
+        });
+        Self {
+            endpoint,
+            accept,
+            connections,
+            accepted,
+            refusing,
+        }
+    }
+
+    /// Ends every connection through the proxy, on both sides.
+    fn reset(&self) {
+        for relay in self.connections.lock().unwrap().drain(..) {
+            relay.abort();
+        }
+    }
+
+    /// While set, the proxy closes every connection it accepts at once, so
+    /// a client cannot reach the hub through it.
+    fn refuse(&self, refusing: bool) {
+        self.refusing.store(refusing, Ordering::SeqCst);
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for HubProxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+        self.reset();
+    }
+}
+
+/// Counts [`LEASE_LOST_TOTAL`] for `metrics::with_local_recorder`; every
+/// other metric goes nowhere.
+#[derive(Default)]
+struct LeaseLostRecorder(Arc<std::sync::atomic::AtomicU64>);
+
+impl metrics::Recorder for LeaseLostRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        if key.name() == LEASE_LOST_TOTAL {
+            metrics::Counter::from_arc(Arc::clone(&self.0))
+        } else {
+            metrics::Counter::noop()
+        }
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+/// Runs `scenario` on a current-thread runtime with a log capture and a
+/// [`LeaseLostRecorder`] scoped to this thread, so the lease keeper's
+/// background task, which runs on the same thread, is seen by both. Returns
+/// the captured logs and how many leases were counted lost.
+fn with_keeper_observed<Fut>(scenario: impl FnOnce(CapturedLogs) -> Fut) -> (CapturedLogs, u64)
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let recorder = LeaseLostRecorder::default();
+    let lost = Arc::clone(&recorder.0);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logs = {
+        let capture = ovstorage_test_log::ThreadLogs::start();
+        let logs = capture.recording();
+        metrics::with_local_recorder(&recorder, || runtime.block_on(scenario(Arc::clone(&logs))));
+        logs
+    };
+    (logs, lost.load(Ordering::SeqCst))
+}
+
+/// Polls `ready` until it holds, panicking naming `what` after
+/// [`KEEPER_SETTLE`].
+async fn keeper_settles(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + KEEPER_SETTLE;
+    while !ready() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// An address no earlier run used, so a persistent real hub never answers
+/// one of these scenarios from a previous run's entry.
+fn fresh_address(scenario: &str) -> String {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "test:///assets/{scenario}-{}-{nanos}-{}.usd",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// A `hub_cache` stack over a fresh backend, reaching the hub through
+/// `proxy`, and a delegate from a hit on a fresh address, held.
+async fn held_hub_delegate(proxy: &HubProxy, scenario: &str) -> (Stack, ovstorage::LocalDelegate) {
+    let backend = CacheProbe::new(CONTENT, Vec::new());
+    let stack = build_stack(
+        HUB_CACHE_KIND,
+        Arc::new(HubCacheWrapperFactory),
+        backend.clone(),
+        config_for_endpoint(proxy.endpoint.clone()),
+    )
+    .await
+    .expect("the hub_cache stack builds");
+    let address = fresh_address(scenario);
+    assert_eq!(
+        collect(stack.read(read_request(&address), None).await.unwrap()).await,
+        CONTENT
+    );
+    let held = stack
+        .materialize(read_request(&address), None)
+        .await
+        .expect("the filled entry serves a delegate");
+    assert_eq!(
+        backend.reads.load(Ordering::SeqCst),
+        1,
+        "setup: the delegate comes from the hub, not the backend"
+    );
+    assert!(held.guard.is_some(), "a hub hit's delegate is pinned");
+    (stack, held)
+}
+
+/// A held delegate's lease is re-acquired after a reconnect: the key opened
+/// again names the same file, which keeps its identity and bytes, and
+/// nothing is reported lost.
+///
+/// `pressure`, when the hub is a [`FakeHub`], is evicted with everything no
+/// client holds once the keeper settles, beside an unleased control entry:
+/// the held entry must be the one that stays. A real hub offers no way to
+/// force eviction, so the live run proves only that the reopened key names
+/// the same file and the keeper keeps the lease, not that the lease pins it.
+async fn held_delegate_lease_survives_a_reconnect(
+    hub: &str,
+    logs: CapturedLogs,
+    pressure: Option<&FakeHub>,
+) {
+    let proxy = HubProxy::start(hub).await;
+    let (_stack, held) = held_hub_delegate(&proxy, "reconnect").await;
+    let identity = same_file::Handle::from_path(&held.path).unwrap();
+    let control = pressure.map(|hub| hub.seed_entry("control", "bin", b"nobody holds this"));
+    let dialled = proxy.accepted();
+
+    proxy.reset();
+    keeper_settles("the held delegate's lease to be re-acquired", || {
+        !logs
+            .matching(tracing::Level::DEBUG, LEASE_REACQUIRED)
+            .is_empty()
+            || !logs.matching(tracing::Level::WARN, LEASE_LOST).is_empty()
+    })
+    .await;
+    assert!(
+        logs.matching(tracing::Level::WARN, LEASE_LOST).is_empty(),
+        "the hub must hand the same file back on a fresh connection: {:?}",
+        logs.matching(tracing::Level::WARN, LEASE_LOST)
+    );
+    assert!(
+        proxy.accepted() > dialled,
+        "the layer dialled the hub again"
+    );
+    if let (Some(hub), Some(control)) = (pressure, control) {
+        assert!(hub.evict_unleased() >= 1, "eviction took the control entry");
+        assert!(!control.exists());
+    }
+    assert!(same_file::Handle::from_path(&held.path).unwrap() == identity);
+    assert_eq!(std::fs::read(&held.path).unwrap(), CONTENT);
+    drop(held);
+}
+
+/// A lease the layer cannot re-acquire, because the hub cannot be reached
+/// again, is logged at `warn` and counted, once; the delegate keeps
+/// reporting pinned and its file stays readable while the hub keeps it.
+async fn lease_reacquire_failure_is_reported_at(hub: &str, logs: CapturedLogs) {
+    let proxy = HubProxy::start(hub).await;
+    let (_stack, held) = held_hub_delegate(&proxy, "reacquire-failure").await;
+
+    proxy.refuse(true);
+    proxy.reset();
+    keeper_settles("the lost lease to be reported", || {
+        !logs.matching(tracing::Level::WARN, LEASE_LOST).is_empty()
+    })
+    .await;
+    proxy.refuse(false);
+    assert!(held.guard.is_some());
+    assert_eq!(std::fs::read(&held.path).unwrap(), CONTENT);
+    drop(held);
+}
+
+/// Whether the live tier is on; see `live_hub_round_trip`.
+fn live_hub() -> bool {
+    if std::env::var_os("OVSTORAGE_HUB_LIVE_TEST").is_none() {
+        eprintln!("skipping: OVSTORAGE_HUB_LIVE_TEST not set");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn held_delegate_lease_is_reacquired_after_reconnect() {
+    let (logs, lost) = with_keeper_observed(|logs| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = FakeHub::start(dir.path()).await;
+        held_delegate_lease_survives_a_reconnect(&hub.endpoint(), logs, Some(&hub)).await;
+    });
+    assert_eq!(lost, 0);
+    assert_eq!(
+        logs.matching(tracing::Level::DEBUG, LEASE_REACQUIRED).len(),
+        1
+    );
+}
+
+#[test]
+fn lease_reacquire_failure_is_reported() {
+    let (logs, lost) = with_keeper_observed(|logs| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = FakeHub::start(dir.path()).await;
+        lease_reacquire_failure_is_reported_at(&hub.endpoint(), logs).await;
+    });
+    assert_eq!(lost, 1);
+    assert_eq!(logs.matching(tracing::Level::WARN, LEASE_LOST).len(), 1);
+}
+
+#[test]
+fn live_held_delegate_lease_is_reacquired_after_reconnect() {
+    if !live_hub() {
+        return;
+    }
+    let (logs, lost) = with_keeper_observed(|logs| async move {
+        held_delegate_lease_survives_a_reconnect(
+            ovstorage_hub_client::DEFAULT_HUB_ENDPOINT,
+            logs,
+            None,
+        )
+        .await;
+    });
+    assert_eq!(lost, 0);
+    assert_eq!(
+        logs.matching(tracing::Level::DEBUG, LEASE_REACQUIRED).len(),
+        1
+    );
+}
+
+#[test]
+fn live_lease_reacquire_failure_is_reported() {
+    if !live_hub() {
+        return;
+    }
+    let (logs, lost) = with_keeper_observed(|logs| async move {
+        lease_reacquire_failure_is_reported_at(ovstorage_hub_client::DEFAULT_HUB_ENDPOINT, logs)
+            .await;
+    });
+    assert_eq!(lost, 1);
+    assert_eq!(logs.matching(tracing::Level::WARN, LEASE_LOST).len(), 1);
 }

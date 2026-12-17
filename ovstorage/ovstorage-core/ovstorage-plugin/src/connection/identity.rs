@@ -10,7 +10,8 @@ use crate::{ConfigValue, ConnectionId, ConnectionRequest};
 /// Credentials are deliberately excluded: rotating a secret must not move the
 /// durable store entry or cross-process refresh lock. The non-secret config
 /// and display name distinguish multiple configured identities for the same
-/// backend endpoint.
+/// backend endpoint. Product metadata is excluded so application upgrades keep
+/// the same durable credentials and refresh locks.
 pub fn conn_id_from_request(request: &ConnectionRequest) -> ConnectionId {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,7 +29,11 @@ pub fn conn_id_from_request(request: &ConnectionRequest) -> ConnectionId {
         &mut hasher,
         request.display_name.as_deref().unwrap_or("").as_bytes(),
     );
-    let mut keys: Vec<&String> = request.config.keys().collect();
+    let mut keys: Vec<&String> = request
+        .config
+        .keys()
+        .filter(|key| !crate::product_identity::is_product_identity_key(key))
+        .collect();
     keys.sort();
     for key in keys {
         field(&mut hasher, key.as_bytes());
@@ -56,4 +61,36 @@ pub fn conn_id_from_request(request: &ConnectionRequest) -> ConnectionId {
         request.backend_kind,
         URL_SAFE_NO_PAD.encode(hasher.finalize())
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::product_identity::{PRODUCT_NAME_KEY, PRODUCT_VERSION_KEY};
+
+    #[test]
+    fn product_identity_does_not_move_persisted_connection_keys() {
+        let mut request = ConnectionRequest {
+            backend_kind: "nucleus".into(),
+            display_name: Some("work".into()),
+            config: [("server".into(), ConfigValue::String("example.test".into()))].into(),
+            credentials: Default::default(),
+            persist: true,
+        };
+        let original = conn_id_from_request(&request);
+        request
+            .config
+            .insert(PRODUCT_NAME_KEY.into(), ConfigValue::String("Kit".into()));
+        for version in ["107.0", "107.1"] {
+            request.config.insert(
+                PRODUCT_VERSION_KEY.into(),
+                ConfigValue::String(version.into()),
+            );
+            assert_eq!(conn_id_from_request(&request), original);
+        }
+        request
+            .config
+            .insert("server".into(), ConfigValue::String("other.test".into()));
+        assert_ne!(conn_id_from_request(&request), original);
+    }
 }

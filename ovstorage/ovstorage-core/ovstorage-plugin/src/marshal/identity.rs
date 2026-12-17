@@ -3,38 +3,40 @@
 
 use super::*;
 
-pub fn object_kind_to_ffi(value: ObjectKind) -> ffi::ObjectKindV1 {
-    match value {
+pub fn object_kind_to_ffi(value: ObjectKind) -> u8 {
+    let value = match value {
         ObjectKind::File => ffi::ObjectKindV1::File,
         ObjectKind::Directory => ffi::ObjectKindV1::Directory,
         ObjectKind::DirectoryMarker => ffi::ObjectKindV1::DirectoryMarker,
         ObjectKind::DirectoryInferred => ffi::ObjectKindV1::DirectoryInferred,
-    }
+    };
+    value.to_raw()
 }
 
-pub fn object_kind_from_ffi(value: ffi::ObjectKindV1) -> ObjectKind {
-    match value {
+pub fn object_kind_from_ffi(value: u8) -> Result<ObjectKind, Error> {
+    Ok(match discriminant::<ffi::ObjectKindV1>(value)? {
         ffi::ObjectKindV1::File => ObjectKind::File,
         ffi::ObjectKindV1::Directory => ObjectKind::Directory,
         ffi::ObjectKindV1::DirectoryMarker => ObjectKind::DirectoryMarker,
         ffi::ObjectKindV1::DirectoryInferred => ObjectKind::DirectoryInferred,
-    }
+    })
 }
 
-pub fn etag_strength_to_ffi(value: crate::EtagStrength) -> ffi::EtagStrengthV1 {
-    match value {
+pub fn etag_strength_to_ffi(value: crate::EtagStrength) -> u8 {
+    let value = match value {
         crate::EtagStrength::Unspecified => ffi::EtagStrengthV1::Unspecified,
         crate::EtagStrength::Strong => ffi::EtagStrengthV1::Strong,
         crate::EtagStrength::Weak => ffi::EtagStrengthV1::Weak,
-    }
+    };
+    value.to_raw()
 }
 
-pub fn etag_strength_from_ffi(value: ffi::EtagStrengthV1) -> crate::EtagStrength {
-    match value {
+pub fn etag_strength_from_ffi(value: u8) -> Result<crate::EtagStrength, Error> {
+    Ok(match discriminant::<ffi::EtagStrengthV1>(value)? {
         ffi::EtagStrengthV1::Unspecified => crate::EtagStrength::Unspecified,
         ffi::EtagStrengthV1::Strong => crate::EtagStrength::Strong,
         ffi::EtagStrengthV1::Weak => crate::EtagStrength::Weak,
-    }
+    })
 }
 
 pub fn if_dest_exists_to_ffi(value: IfDestExists) -> ffi::IfDestExistsV1 {

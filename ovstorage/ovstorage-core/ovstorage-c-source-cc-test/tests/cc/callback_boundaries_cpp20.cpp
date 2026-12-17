@@ -556,12 +556,10 @@ OVSTORAGE_FIRE(fire_root_info, root_info_awaiter,
 OVSTORAGE_FIRE(fire_local_delegate, local_delegate_awaiter,
                on_complete(OvStorage_Status_Internal, nullptr, &error,
                            user_data))
-OVSTORAGE_FIRE(fire_list, list_awaiter,
-               on_complete(OvStorage_Status_Internal, nullptr, &error,
-                           user_data))
-OVSTORAGE_FIRE(fire_list_versions, list_versions_awaiter,
-               on_complete(OvStorage_Status_Internal, nullptr, &error,
-                           user_data))
+OVSTORAGE_FIRE(fire_list_collect, list_collect_awaiter,
+               on_entry(nullptr, &error, true, user_data))
+OVSTORAGE_FIRE(fire_list_stream, list_stream_awaiter,
+               on_entry(nullptr, &error, true, user_data))
 OVSTORAGE_FIRE(fire_read_stream, read_stream_awaiter,
                on_chunk(OvStorage_Bytes{}, &error, false, user_data))
 OVSTORAGE_FIRE(fire_connection, connection_awaiter,
@@ -659,10 +657,10 @@ bool every_boundary_reports_an_allocation_failure()
         payload_was_released);
     ok &= boundary_reports_the_failure<local_delegate_awaiter, LocalDelegate>(
         "local_delegate_awaiter::on_complete", fire_local_delegate);
-    ok &= boundary_reports_the_failure<list_awaiter, List>(
-        "list_awaiter::on_complete", fire_list);
-    ok &= boundary_reports_the_failure<list_versions_awaiter, VersionList>(
-        "list_versions_awaiter::on_complete", fire_list_versions);
+    ok &= boundary_reports_the_failure<list_collect_awaiter, List>(
+        "list_collect_awaiter::on_entry (terminal error)", fire_list_collect);
+    ok &= boundary_reports_the_failure<list_stream_awaiter, void>(
+        "list_stream_awaiter::on_entry (terminal error)", fire_list_stream);
     ok &= boundary_reports_the_failure<check_access_awaiter, AccessDecision>(
         "check_access_awaiter::on_complete", fire_check_access,
         payload_was_released);

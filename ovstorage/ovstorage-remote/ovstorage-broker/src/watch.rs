@@ -35,7 +35,7 @@ impl WatchDirectoryState {
         opts: WatchDirectoryOptions,
         extensions: ovstorage::Extensions,
         cancel: Option<CancellationToken>,
-    ) -> ovstorage::Result<(ChangeStream, CancellationToken)> {
+    ) -> ovstorage::Result<(BrokerClientWatchDirectoryStream, CancellationToken)> {
         let span = tracing::info_span!(
             "broker.watch",
             op = "watch_directory",

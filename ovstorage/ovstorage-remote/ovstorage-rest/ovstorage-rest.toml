@@ -11,14 +11,16 @@
 # gateway refuses to start with an empty `[ovstorage.layers]` — declare a stack
 # or copy this file.
 
-# Trust-boundary attribution for `modified_by`: `user_metadata` (default) stamps
-# the authenticated principal; `passthrough` forwards an upstream broker's stamp
-# when this gateway fronts another broker. Top-level key: read by `RestConfig`,
-# NOT `[server]` — keep it above the first table header so TOML does not nest it.
+# Trust-boundary attribution for `modified_by`: on stamp instances,
+# `user_metadata` (default) stamps the authenticated principal; `passthrough`
+# preserves upstream stamps. Sanitize-only instances strip inbound reserved
+# keys under either strategy, including stamps sent by an upstream broker.
+# Top-level key: read by `RestConfig`, NOT `[server]` — keep it above the
+# first table header so TOML does not nest it.
 #
-# The strategy is process-wide: every `attribution` layer in the graph below is
-# built from this one value, so branches differ by whether they declare the layer
-# at all, never by how it behaves.
+# The strategy is process-wide. Mode is per instance and follows the backend
+# kind's supports_user_metadata declaration: true selects stamp, false or unset
+# selects sanitize.
 attribution_strategy = "user_metadata"
 
 # Whether a redirect carrying a credential broader than the redirected request
@@ -91,8 +93,8 @@ anonymous_fallback_schemes = []
 # metadata.google.internal and kin) are refused whatever is set here.
 #
 # `refuse` (default) — an unrouted http address answers NoRoute.
-# `allow` — refused at startup in this release, in which the http tier is not
-#   available: a grant that did nothing would be worse than one that fails loud.
+# `allow` — refused at startup in this release: the http tier serves only a
+#   direct library host, which sets `anonymous_fallback` on its own http layer.
 anonymous_http_fallback = "refuse"
 
 # Single listener. Auth is FAIL-CLOSED: an absent `auth` refuses to start,
@@ -101,53 +103,50 @@ anonymous_http_fallback = "refuse"
 listen = "127.0.0.1:8080"
 # Uncomment exactly one to enable auth:
 #   auth = "anonymous"          # unauthenticated allow-all — dev / local only
-# or a gating `[server.auth]` table (`builtin-auth` policy, OIDC `jwt_*`, ...):
-#   auth = "builtin-auth"
+# or a gating `[server.auth]` table (`builtin-auth` policy, OIDC `jwt_*`, ...).
+# `builtin-auth` is a table `kind`, not a bare `auth = "..."` string: the only
+# accepted bare string is "anonymous".
 #   [server.auth]
+#   kind = "builtin-auth"
+#   [server.auth.config]
 #   # policy rules, jwt_issuer / jwt_audience / jwt_jwks_url, ...
 
 # --- The shared inner data-plane Stack -------------------------------------
 #
 # alias → copy_rename_fallback →
-# redirect_follower(follow_reads=false) → router → file
+# redirect_follower(follow_reads=false) → router →
+# attribution_file(mode=sanitize) → file
 #
 # No caches, no retry (HTTP clients retry). `follow_reads = false` is
 # REST-critical: a backend read redirect flows up unfollowed so the handler
 # surfaces it as HTTP 307. Body-bearing writes still follow server-side.
 #
-# Attribution sits BELOW the router, one instance per branch. Two things follow
-# from that placement, and both are why it is there:
+# Attribution sits BELOW the router, exactly one instance directly above every
+# backend. The host composes missing instances at startup. A kind declaring
+# supports_user_metadata = true takes stamp mode; false or unset takes sanitize.
 #
-#   * `copy_rename_fallback` emulates a copy or rename by fabricating a write and
-#     issuing it downward. A branch-level attribution layer is in that write's
-#     path, so an emulated copy stamps its destination.
-#   * A branch whose backend cannot carry a `user_metadata` key omits the layer,
-#     so the gateway never manufactures metadata that backend must refuse.
-#     Declare the layer on `s3`, `gcs`, `azure`, `omniverse-storage-service`
-#     and `broker` branches; omit it on `file` (which stores no user metadata
-#     and rejects a non-empty `user_metadata`), `nucleus` (which rejects
-#     non-empty `user_metadata`), `opendal` (which rejects it on presigned
-#     writes, and on ordinary writes whenever the connection's driver cannot
-#     store it) and `http` (read-only). The shipped graph below connects only
-#     `file`, so it declares no attribution wrapper; a config that wraps a
-#     `file` branch in one is refused at startup.
+#   * `copy_rename_fallback` fabricates writes below itself. A branch instance
+#     stamps those writes in stamp mode under `user_metadata`, or strips inbound
+#     reserved keys in sanitize mode.
+#   * Sanitize-only instances strip inbound `ovstorage_*` keys from writes and
+#     metadata sets without stamping, asserting, harvesting or hiding. Ordinary
+#     caller metadata still follows the backend's own support rules.
 #
-# A branch without the layer also gets no harvest and no inbound sanitizing: a
-# reserved `ovstorage_*` key already stored on one of its objects surfaces to
-# clients verbatim in `user_metadata` rather than being promoted to the typed
-# `modified_by` and hidden, and a client-supplied value for the reserved key
-# reaches that backend unaltered. On that branch it stays a raw `user_metadata`
-# entry and `modified_by` reports whatever the backend natively knows, if
-# anything.
+# `s3`, `gcs`, `azure`, `omniverse-storage-service` and `broker` take stamp mode.
+# `file`, `nucleus`, `opendal`, `http`, `huggingface` and undeclared kinds take
+# sanitize mode. The shipped graph declares only `file`; at startup the host
+# composes `attribution_file` with mode = "sanitize" directly above it. Declaring
+# that wrapper yourself requires kind = "attribution", inner = "file" and
+# mode = "sanitize". A stamp instance over `file` (including one omitting mode)
+# is refused: an attribution layer there must declare mode = "sanitize".
 #
-# That does NOT stay on the branch. A `broker` branch carries the layer — so an
-# upstream stamp survives a chain — and harvests whatever the host beneath it
-# returned, so a value planted on an unsanitized branch of an upstream broker is
-# promoted into the attested `modified_by` when read through a broker fronting
-# it. `modified_by` from a chained broker is only as trustworthy as the
-# sanitizing on every branch beneath it. On `file`, `nucleus` and `http` none of
-# this happens at all: none of them stores user metadata. On `opendal` it does,
-# over a driver that persists metadata.
+# `passthrough` disables stamp instances, including their inbound sanitizing
+# and harvest. Sanitize-only instances keep stripping reserved keys, including
+# stamps sent by an upstream broker. Their results pass through unchanged, so
+# stored reserved keys remain visible in user_metadata and may be harvested by
+# an outer broker's stamp instance under `user_metadata`. Native copy/rename
+# metadata propagation and out-of-band writes bypass inbound sanitizing; audit
+# those paths and existing stored keys when chaining brokers.
 [ovstorage]
 root = "alias"
 
@@ -165,7 +164,7 @@ inner = "redirect_follower"
 # DoS note: the wrapper default is `follow_reads = true` with NO size cap, which
 # fetches redirect targets of any size. The bytes are streamed rather than
 # buffered, so the cost is a held connection and bandwidth rather than gateway
-# memory, and unbounded cache disk where a `byte_cache` sits above. This file
+# memory, and cache fills that can exceed the eviction target where a `byte_cache` sits above. This file
 # pins `follow_reads = false` (307 surfacing) so that never applies. If you set
 # `follow_reads = true` here, `follow_reads_max_bytes` bounds each fetch — but
 # weigh it: an object above the cap, AND any object whose size the origin does
@@ -176,14 +175,14 @@ inner = "redirect_follower"
 inner = "router"
 follow_reads = false
 
-# Forks to one branch per connected kind. A branch is the backend Layer itself
-# (`target = kind`), or an attribution wrapper over it — the router resolves a
-# child by the targets that child owns, and a wrapper reports its inner's. The
-# `file` backend carries no user metadata, so its branch is the bare backend
-# Layer: no gateway-attested `modified_by` overlay sits between the router and
-# it. A capable branch (`s3`, `gcs`, `azure`, ...) is declared as
-# `attribution_<kind>` with `kind = "attribution"` and `inner = "<kind>"`, or
-# left to the gateway, which adds the wrapper for every capable branch.
+# Forks to one branch per connected kind. The router resolves a child by the
+# targets it owns; an attribution wrapper reports its inner backend's targets.
+# This file declares `file` directly. At startup the host inserts the
+# sanitize-only `attribution_file` between the router and `file`. To declare it
+# yourself, use kind = "attribution", inner = "file", mode = "sanitize" and
+# point the router child at it. Stamp mode over `file` is refused. Carrying kinds
+# take stamp instances (omit mode or set mode = "stamp"); missing instances in
+# either mode are composed by the host.
 [ovstorage.layers.router]
 children = ["file"]
 

@@ -1072,6 +1072,9 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -1136,6 +1139,10 @@ mod tests {
                 .find(|(address, _, _)| address == url.as_str())
                 .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))?;
             Ok(ovstorage::RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: ovstorage::address::parse(address).unwrap(),
                 display_name: None,
                 layer_kind: "http".to_string(),

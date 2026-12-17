@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The timeout-minutes of release-candidate.yml's jobs, for the ci_budget tests.
+jobs:
+  prepare:
+    timeout-minutes: 45
+  validate:
+    timeout-minutes: 45
+  verify:
+    timeout-minutes: 45
+  ovtasks:
+    timeout-minutes: 45
+  test-python-interpreter:
+    timeout-minutes: 45
+  test-python:
+    timeout-minutes: 45
+  c-source-linux:
+    timeout-minutes: 45
+  c-source-windows:
+    timeout-minutes: 90
+  test:
+    timeout-minutes: 45
+  dist:
+    timeout-minutes: 45
+  package-kit:
+    timeout-minutes: 45
+  public-source:
+    timeout-minutes: 45
+  manifest:
+    timeout-minutes: 45
+  publish-kit:
+    timeout-minutes: 330

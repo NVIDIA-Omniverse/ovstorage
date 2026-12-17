@@ -27,6 +27,8 @@
 //!   weak or unspecified validators bypass lookup and fill.
 //! - `MetadataCacheWrapper` — `stat`/`list` caching over [`MetadataCache`],
 //!   with parent-prefix invalidation on mutations.
+//! - `HideWrapper` — presentation-only route hiding. It marks matching roots
+//!   hidden in discovery while preserving point lookup and dispatch.
 //!
 //! ## Stack order
 //!
@@ -110,6 +112,7 @@
 //! - `metadata_cache` — `MetadataCacheWrapper` (`MetadataCacheWrapperFactory`)
 //! - `hub_cache` — `HubCacheWrapper` (`HubCacheWrapperFactory`), in `ovstorage-plugin-hub-cache`
 //! - `alias` — `AliasWrapper` (`AliasWrapperFactory`)
+//! - `hide` — `HideWrapper` (`HideWrapperFactory`)
 //! - `copy_rename_fallback` — `CopyRenameFallbackWrapper` (`CopyRenameFallbackWrapperFactory`)
 //!
 //! This module keeps the cross-family request-extension keys and small shared
@@ -141,6 +144,11 @@ pub fn is_internal_extension(key: &str) -> bool {
 /// in this module and drop the `_EXTENSION` suffix, so use-sites read
 /// `ext::PRINCIPAL_ID`; the string values are the registry's stable ids.
 pub mod ext {
+    /// W3C trace-context keys and lenient header helpers shared with plugins.
+    pub use ovstorage_layer::ext::{
+        TRACE_PARENT, TRACE_STATE, TraceContextHeaders, insert_trace_context, trace_context,
+    };
+
     /// Request-extension key carrying the authenticated request principal — the
     /// RFC-0066 well-known registry's `PrincipalExt` key. Defined canonically in
     /// `ovstorage-layer` so both the host and the plugin SDK share it; see
@@ -197,6 +205,8 @@ mod tests {
 
     #[test]
     fn ext_principal_id_keeps_the_legacy_value() {
+        assert_eq!(ext::TRACE_PARENT, "org.omniverse.ovstorage/traceparent@1");
+        assert_eq!(ext::TRACE_STATE, "org.omniverse.ovstorage/tracestate@1");
         assert_eq!(ext::PRINCIPAL_ID, "org.omniverse.ovstorage/principal@1");
         assert_eq!(
             ext::UPSTREAM_AUTH_ADDRESS,

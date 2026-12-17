@@ -21,10 +21,10 @@ Opt-in live smokes need real endpoints and are enabled by environment variables,
 | `ovstorage_bridge_build` is `warning`; exit 3 `ovstorage_unavailable` | Built without the bridge | Reconfigure with `OVS_OVSTORAGE_REQUIRED=ON` and `OVS_OVSTORAGE_SDK_ROOT` |
 | `ovstorage_stack_config` error, category `plugin` | Provider library missing or from another storage version | Point `OVSTORAGE_PLUGIN_DIR` at providers built from the pinned storage source |
 | Category `route` | The Stack doesn't route that scheme or address | Fix `ovstorage.toml`; check with `ovstorage list-routes` |
-| Exit 4 `scheme_not_owned` | Scheme isn't in `OVS_USD_RESOLVER_URI_SCHEMES` | Rebuild with the scheme advertised ([configure.md](configure.md)) |
-| Remote paths fall through to the default resolver | Plugin not registered | Set `PXR_PLUGINPATH_NAME`, or call `register_plugin` before OpenUSD starts |
+| Exit 4 `scheme_not_owned` | Scheme falls outside the CLI’s fixed remote schemes (`s3`, `http`, `https`, `hf`) | Test the URI in an OpenUSD host that selects the chained primary and uses a stack routing that address ([configure.md](configure.md)) |
+| Remote paths fall through to the default resolver | Plugin discovery, primary selection, or a missing route | Register the plugin, select `OvStorageUsdPrimaryResolver` before the first resolver use, and check the route in the active storage |
 | Undefined USD symbols or crashes at load | Host USD differs from the build SDK | Rebuild against the host's exact SDK ([openusd-version.md](openusd-version.md)) |
-| Configure fails on compiler floor | Compiler too old for the C++20 bridge | Use GCC 13+, Clang 17+, or MSVC 19.40+ |
+| Configure fails on compiler floor | Compiler too old for the C++17 bridge | Use GCC 11+, Clang 17+, or MSVC 19.40+ |
 | Windows DLL load failure | SDK directories not on `PATH` | Prepend SDK `lib`, `bin`, `plugin/usd` |
 
 Storage-side failures (auth, NoRoute) are diagnosed with [storage/validate.md](../storage/validate.md). Triage routes: `ovstorage-usd-resolver/.agents/triage.md`.

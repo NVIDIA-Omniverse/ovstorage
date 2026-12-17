@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::address;
 use crate::{
     BackendChangeEvent, BackendChangeStream, ChangeKind, Error, ErrorCode, Result, Url,
-    WatchDirectoryCursor, WatchDirectoryOptions,
+    WatchDirectoryOptions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,16 +367,24 @@ enum KeyState {
 ///
 /// - **The adopter supplies the key as an opaque `String`.** Single-queue
 ///   backends (S3/GCS/Azure) use a connection-constant [`CoalesceKey`] (one
-///   upstream total, all prefixes filtered per subscriber); the broker/services
-///   client scopes a registry to one connection credential-identity generation,
-///   then keys by prefix (one gRPC `Watch` per prefix). It replaces the registry
+///   upstream total, all prefixes filtered per subscriber); the broker client
+///   scopes a registry to one connection credential-identity generation, then
+///   keys by prefix (one gRPC `Watch` per prefix). It replaces the registry
 ///   when that identity generation changes.
 /// - **The coalescer is principal-blind.** It never reads the principal; the
 ///   upstream stays single regardless of which principal subscribes.
-/// - **Competing-consumer backends MUST self-coalesce.** This is enforced by a
-///   conformance scenario (concurrent overlapping watches on one connection each
-///   receive every event), which replaces the removed host Layer as the safety
-///   net.
+/// - **Every backend that opens a server-side stream or subscription per watch
+///   MUST share it**, through this type or its own registry, as the services
+///   client does with one stream per folder. A registry that shares a stream
+///   the server authorized per principal scopes itself to that principal, as
+///   both clients do: a watch under another principal opens its own stream,
+///   so the server decides for it. Competing-consumer backends need
+///   it for correctness, which a conformance scenario enforces (concurrent
+///   overlapping watches on one connection each receive every event). Every
+///   other such backend needs it for cost: a caller that does not dedupe its
+///   watches, such as a Client Library subscribe per file, otherwise opens one
+///   server stream per watch, and the server pays for each one's listings and
+///   reconnects.
 pub struct WatchCoalescer {
     /// Live fan-outs and in-flight opens by key. A **`std::sync::Mutex`**: the
     /// single-flight rework never holds it across an `.await` (opens run on a
@@ -416,11 +424,11 @@ impl WatchCoalescer {
     /// stopping on teardown. `None` blocks in `recv()` until the upstream ends.
     ///
     /// The subscriber's `(prefix, opts.recursive, opts.include_metadata_changes)`
-    /// filter is applied at the dispatcher, before this subscriber's queue. When
-    /// `opts.since.is_some()`, the returned stream **prepends** one `Lapsed`
-    /// before live events, signalling the caller to re-list from its saved
-    /// cursor; the watch still coalesces onto the shared upstream (no dedicated
-    /// replay stream).
+    /// filter is applied at the dispatcher, before this subscriber's queue. A
+    /// subscription is live from the moment it attaches: it sees no earlier
+    /// event, and a caller that needs current state lists after the watch is
+    /// established. When this subscriber's queue overflows, the next pull
+    /// yields one synthetic `Lapsed` instead of dropping changes silently.
     pub async fn subscribe(
         self: &Arc<Self>,
         key: CoalesceKey,
@@ -433,10 +441,7 @@ impl WatchCoalescer {
         let receiver = self
             .subscribe_receiver(key, &prefix, &opts, effective_cadence, cancel, upstream)
             .await?;
-        Ok(Box::new(FilteredWatcherReceiver {
-            inner: receiver,
-            initial_lapsed: opts.since.is_some(),
-        }) as BackendChangeStream)
+        Ok(Box::new(receiver) as BackendChangeStream)
     }
 
     /// Attach to (or single-flight-open) the fan-out for `key`, returning the raw
@@ -881,7 +886,7 @@ struct WatchDirectoryFanout {
     /// and spawns the dispatcher — atomically w.r.t. the upstream pull, so a
     /// synchronous-emit upstream can't publish event 0 to an empty subscriber
     /// list and lose it. Late subscribers see only post-subscribe events; a
-    /// caller wanting a cold-start refresh passes `opts.since`.
+    /// caller wanting current state lists once its subscription is live.
     pending_stream: Mutex<Option<AckingStream>>,
     /// Cancels the upstream. Fired by `WatcherReceiver::drop` when the last
     /// subscriber leaves, AND by the dispatcher itself when the upstream
@@ -961,7 +966,10 @@ impl WatchDirectoryFanout {
             let fanout = self.clone();
             std::thread::Builder::new()
                 .name("ovs-watch-fan".into())
-                .spawn(move || fanout.run(stream))
+                .spawn(move || {
+                    crate::runtime_thread::mark_runtime_thread();
+                    fanout.run(stream)
+                })
                 .expect("failed to spawn watch fan-out thread");
         }
         Ok(WatcherReceiver {
@@ -1135,10 +1143,7 @@ impl WatcherReceiver {
 
     fn take_gap_lapsed(&self) -> Option<Result<BackendChangeEvent>> {
         if self.gap.swap(false, Ordering::SeqCst) {
-            Some(Ok(BackendChangeEvent::Lapsed {
-                since: None,
-                cursor: WatchDirectoryCursor::default(),
-            }))
+            Some(Ok(BackendChangeEvent::Lapsed { since: None }))
         } else {
             None
         }
@@ -1225,31 +1230,6 @@ impl Drop for WatcherReceiver {
         if fanout.active_consumers.fetch_sub(1, Ordering::SeqCst) == 1 {
             fanout.cancel.cancel();
         }
-    }
-}
-
-/// A subscriber-facing wrapper over a [`WatcherReceiver`]. Event filtering lives
-/// at the dispatcher (see [`watcher_accepts`]), so this wrapper only prepends one
-/// `Lapsed` when the subscribing watch carried `opts.since` (the best "resume"
-/// without history — the watch still coalesces onto the shared upstream rather
-/// than opening a dedicated replay stream).
-struct FilteredWatcherReceiver {
-    inner: WatcherReceiver,
-    /// When `true`, the next pull yields the prepended `Lapsed` and clears.
-    initial_lapsed: bool,
-}
-
-impl Iterator for FilteredWatcherReceiver {
-    type Item = Result<BackendChangeEvent>;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.initial_lapsed {
-            self.initial_lapsed = false;
-            return Some(Ok(BackendChangeEvent::Lapsed {
-                since: None,
-                cursor: WatchDirectoryCursor::default(),
-            }));
-        }
-        self.inner.next()
     }
 }
 
@@ -1347,15 +1327,7 @@ mod watch_coalescer_tests {
         WatchDirectoryOptions {
             recursive: true,
             include_metadata_changes: true,
-            since: None,
             poll_interval: Duration::from_millis(10),
-        }
-    }
-
-    fn opts_since() -> WatchDirectoryOptions {
-        WatchDirectoryOptions {
-            since: Some(WatchDirectoryCursor(vec![9])),
-            ..opts()
         }
     }
 
@@ -1378,17 +1350,16 @@ mod watch_coalescer_tests {
     fn object_event_at(
         address: &str,
         kind: ChangeKind,
-        cursor: usize,
+        sequence: usize,
     ) -> Result<BackendChangeEvent> {
         Ok(BackendChangeEvent::Object {
             address: Url::parse(address).unwrap(),
             kind,
-            etag: None,
+            etag: Some(format!("seq-{sequence}")),
             version: None,
             size: None,
             mtime: None,
             at: std::time::SystemTime::UNIX_EPOCH,
-            cursor: WatchDirectoryCursor(vec![(cursor & 0xff) as u8]),
         })
     }
 
@@ -1529,9 +1500,12 @@ mod watch_coalescer_tests {
         }
     }
 
-    fn cursor_of(m: &Option<Result<BackendChangeEvent>>) -> Option<Vec<u8>> {
+    /// The sequence number `object_event_at` stamped into the etag.
+    fn sequence_of(m: &Option<Result<BackendChangeEvent>>) -> Option<usize> {
         match m {
-            Some(Ok(BackendChangeEvent::Object { cursor, .. })) => Some(cursor.0.clone()),
+            Some(Ok(BackendChangeEvent::Object {
+                etag: Some(etag), ..
+            })) => etag.strip_prefix("seq-").and_then(|n| n.parse().ok()),
             _ => None,
         }
     }
@@ -1823,12 +1797,8 @@ mod watch_coalescer_tests {
         });
         let (g1, _r1) = e1.await.unwrap();
         let (g2, _r2) = e2.await.unwrap();
-        assert_eq!(cursor_of(&g1), Some(vec![7]), "r1 must receive the event");
-        assert_eq!(
-            cursor_of(&g2),
-            Some(vec![7]),
-            "r2 must receive the same event"
-        );
+        assert_eq!(sequence_of(&g1), Some(7), "r1 must receive the event");
+        assert_eq!(sequence_of(&g2), Some(7), "r2 must receive the same event");
     }
 
     /// Cancelling one subscriber's token ends only its receiver; the other keeps
@@ -1876,52 +1846,6 @@ mod watch_coalescer_tests {
         );
         assert_eq!(opens.load(Ordering::SeqCst), 1, "upstream must not reopen");
     }
-    /// `opts.since` prepends one `Lapsed` before live events, and the watch still
-    /// coalesces onto the shared upstream (opener invoked once).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn since_prepends_initial_lapsed() {
-        let hub = WatchCoalescer::new();
-        let opens = Arc::new(AtomicUsize::new(0));
-        let state = Arc::new(InjectableUpstream::default());
-        let upstream = injectable_upstream(state.clone(), opens.clone());
-
-        let _r1 = hub
-            .subscribe(
-                key("a"),
-                prefix(),
-                opts(),
-                cadence(),
-                None,
-                upstream.clone(),
-            )
-            .await
-            .unwrap();
-        let mut since = hub
-            .subscribe(key("a"), prefix(), opts_since(), cadence(), None, upstream)
-            .await
-            .unwrap();
-        assert_eq!(opens.load(Ordering::SeqCst), 1, "since watch must coalesce");
-
-        state.inject(object_event(5));
-        let (first, second) = tokio::task::spawn_blocking(move || {
-            let first = recv_within(&mut since, Duration::from_secs(5));
-            let second = recv_within(&mut since, Duration::from_secs(5));
-            (first, second)
-        })
-        .await
-        .unwrap();
-
-        assert!(
-            matches!(first, Some(Ok(BackendChangeEvent::Lapsed { .. }))),
-            "since must prepend a Lapsed, got {first:?}"
-        );
-        assert_eq!(
-            cursor_of(&second),
-            Some(vec![5]),
-            "the injected live event follows the prepended Lapsed"
-        );
-    }
-
     /// A subscriber that opens (or reopens) exactly as the last subscriber drops
     /// must end up on a live fan-out — never attaching to a corpse.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

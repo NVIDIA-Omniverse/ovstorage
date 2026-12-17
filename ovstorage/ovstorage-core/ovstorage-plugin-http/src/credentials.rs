@@ -11,7 +11,7 @@
 use std::fmt;
 
 use base64::Engine;
-use ovstorage_plugin::address;
+use ovstorage_layer::normalize_query;
 use ovstorage_plugin::{Error, ErrorCode, Result, SecretBundle, SecretValue, Url};
 use zeroize::Zeroizing;
 
@@ -127,6 +127,23 @@ impl HttpCredentials {
             signed_query: false,
             secret_headers: Vec::new(),
         })
+    }
+
+    /// Names supplied through the explicit `secret_headers` credential.
+    ///
+    /// The HTTP backend validates these names against transport-specific
+    /// constraints before it lets a content-cache-routed connection become
+    /// live. Values remain encapsulated in this module.
+    pub(crate) fn secret_header_names(&self) -> impl Iterator<Item = &str> {
+        self.secret_headers.keys().map(|name| name.as_str())
+    }
+
+    /// Whether a request carries the explicit `secret_headers` credential.
+    /// Their names are the operator's choice, so a content cache cannot
+    /// recognise them as a credential; the transport marks such a request
+    /// header-authorized instead.
+    pub(crate) fn sends_secret_headers(&self) -> bool {
+        !self.secret_headers.is_empty()
     }
 }
 
@@ -520,7 +537,7 @@ pub(crate) fn resolve_credentials(
                     "HTTP credential field 'signed_query' is empty",
                 ));
             }
-            if query.chars().any(char::is_control) || query.contains('#') {
+            if !valid_wire_query(query) {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     "HTTP credential field 'signed_query' contains bytes a URL query cannot preserve",
@@ -560,13 +577,15 @@ pub(crate) fn resolve_credentials(
             ));
         }
         (Some(query), Some(SignedQueryScope::Prefix)) => {
-            if classify_signed_query(query) == SignatureFamily::PerObject {
+            // Classify equivalent escape spellings without changing the issuer's grant.
+            let canonical = Zeroizing::new(normalize_query(query));
+            if classify_signed_query(&canonical) == SignatureFamily::PerObject {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     "signed_query_scope declares 'prefix' but the signed_query parameters name a per-object signature",
                 ));
             }
-            if let Some(resource) = cloudfront_resource(query)? {
+            if let Some(resource) = cloudfront_resource(&canonical)? {
                 let Some(prefix) = resource.strip_suffix('*') else {
                     return Err(Error::new(
                         ErrorCode::InvalidArgument,
@@ -609,71 +628,75 @@ pub(crate) fn resolve_credentials(
     })
 }
 
-/// Append the held query textually, preserving its bytes and order.
+/// Check bytes an HTTP(S) URL query carries verbatim, including literal `%`.
+/// The WHATWG special-query encode set covers controls, non-ASCII, space,
+/// and `" # < > '`.
+fn valid_wire_query(query: &str) -> bool {
+    query.bytes().all(|byte| {
+        matches!(byte, b'!'..=b'~') && !matches!(byte, b'"' | b'#' | b'<' | b'>' | b'\'')
+    })
+}
+
+/// Normalized comparison requires complete escapes on both sides: a literal
+/// `%` and `%25` have the same projection but are not equivalent spellings.
+fn has_valid_query_escapes(query: &str) -> bool {
+    let mut bytes = query.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%'
+            && (!bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append the issuer's query after address canonicalization. A held grant is
+/// a credential, not part of the storage address being canonicalized.
 pub(crate) fn sign_url(credentials: &HttpCredentials, url: &Url) -> Result<Url> {
-    let Some(query) = credentials.signed_query.as_deref() else {
+    let Some(grant) = credentials.signed_query.as_deref() else {
         return Ok(url.clone());
     };
-    let serialized = url.as_str();
-    let (base, fragment) = serialized
-        .split_once('#')
-        .map_or((serialized, None), |(base, fragment)| {
-            (base, Some(fragment))
-        });
-    let separator = if base.contains('?') { '&' } else { '?' };
-    let mut signed = Zeroizing::new(format!("{base}{separator}{query}"));
-    if let Some(fragment) = fragment {
-        signed.push('#');
-        signed.push_str(fragment);
+    let prefix = url.query();
+    let mut query = Zeroizing::new(String::with_capacity(
+        prefix.map_or(0, |prefix| prefix.len() + 1) + grant.len(),
+    ));
+    if let Some(prefix) = prefix {
+        query.push_str(prefix);
+        query.push('&');
     }
-    let parsed = address::parse(&signed)?;
-    let expected_query = base
-        .split_once('?')
-        .map(|(_, existing)| format!("{existing}&{query}"))
-        .unwrap_or_else(|| query.to_string());
-    if parsed.query() != Some(expected_query.as_str()) {
+    query.push_str(grant);
+    let mut signed = url.clone();
+    signed.set_query(Some(&query));
+    if signed.query() != Some(query.as_str()) {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             "the signed_query contains bytes the URL parser cannot preserve",
         ));
     }
-    Ok(parsed)
+    Ok(signed)
 }
 
-/// Remove one whole-parameter occurrence of the held query from a redirect
-/// target so the next request adds it exactly once.
-pub(crate) fn strip_held_query(credentials: &HttpCredentials, url: &Url) -> Result<Url> {
-    let Some(held) = credentials.signed_query.as_deref() else {
-        return Ok(url.clone());
+/// Remove the held grant only at whole-parameter boundaries at the end of a
+/// query. A redirect can echo equivalent escapes; only the comparison is
+/// normalized, not the URL remainder or the grant sent on the next hop.
+pub(crate) fn strip_held_query(credentials: &HttpCredentials, url: &Url) -> Url {
+    let (Some(held), Some(query)) = (credentials.signed_query.as_deref(), url.query()) else {
+        return url.clone();
     };
-    let serialized = url.as_str();
-    let (base, fragment) = serialized
-        .split_once('#')
-        .map_or((serialized, None), |(base, fragment)| {
-            (base, Some(fragment))
-        });
-    let Some((head, query)) = base.split_once('?') else {
-        return Ok(url.clone());
-    };
-    let held_pairs: Vec<&str> = held.split('&').collect();
-    let pairs: Vec<&str> = query.split('&').collect();
-    let Some(at) = pairs.len().checked_sub(held_pairs.len()) else {
-        return Ok(url.clone());
-    };
-    if pairs[at..] != held_pairs {
-        return Ok(url.clone());
+    let split = query.rmatch_indices('&').nth(held.matches('&').count());
+    let suffix = split.map_or(query, |(at, _)| &query[at + 1..]);
+    if suffix != held
+        && (!has_valid_query_escapes(suffix)
+            || !has_valid_query_escapes(held)
+            || *Zeroizing::new(normalize_query(suffix)) != *Zeroizing::new(normalize_query(held)))
+    {
+        return url.clone();
     }
-    let remaining = pairs[..at].join("&");
-    let mut stripped = Zeroizing::new(head.to_string());
-    if !remaining.is_empty() {
-        stripped.push('?');
-        stripped.push_str(&remaining);
-    }
-    if let Some(fragment) = fragment {
-        stripped.push('#');
-        stripped.push_str(fragment);
-    }
-    address::parse(&stripped)
+    let mut stripped = url.clone();
+    stripped.set_query(split.map(|(at, _)| &query[..at]));
+    stripped
 }
 
 /// Attach every header credential to one request.
@@ -694,6 +717,7 @@ pub(crate) fn apply_credential_headers(
 mod tests {
     use super::*;
     use ovstorage_plugin::SecretBytes;
+    use ovstorage_plugin::address;
 
     fn bundle(pairs: &[(&str, &str)]) -> SecretBundle {
         let mut bundle = SecretBundle::default();
@@ -754,6 +778,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn signed_query_scope_checks_unreserved_escapes() {
+        let error = resolve_credentials(
+            &bundle(&[("signed_query", "%73r=%62&sig=test")]),
+            Some(SignedQueryScope::Prefix),
+            &root(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(error.message().contains("per-object signature"));
+    }
+
     fn cloudfront_query(resource: &str) -> String {
         let policy = serde_json::json!({
             "Statement": [{
@@ -798,17 +834,165 @@ mod tests {
     #[test]
     fn signed_query_is_preserved_and_appended() {
         let credentials = resolve_credentials(
-            &bundle(&[("signed_query", "?sv=1&sr=c&sig=a%2Fb%2Bc%3D")]),
+            &bundle(&[(
+                "signed_query",
+                "?sv=1&sr=c&sig=a%2Fb%2Bc%3D&marker=%41%2f%2B",
+            )]),
             Some(SignedQueryScope::Prefix),
             &root(),
         )
         .unwrap();
+        // The optional question mark is not part of the grant.
+        assert_eq!(
+            credentials.signed_query.as_deref().unwrap(),
+            "sv=1&sr=c&sig=a%2Fb%2Bc%3D&marker=%41%2f%2B"
+        );
         let signed = sign_url(
             &credentials,
             &address::parse("https://cdn.example/media/a.bin?v=2").unwrap(),
         )
         .unwrap();
-        assert_eq!(signed.query(), Some("v=2&sv=1&sr=c&sig=a%2Fb%2Bc%3D"));
+        assert_eq!(
+            signed.query(),
+            Some("v=2&sv=1&sr=c&sig=a%2Fb%2Bc%3D&marker=%41%2f%2B")
+        );
+
+        // With no caller query the separator is `?`, and the grant is appended
+        // exactly once.
+        let bare = sign_url(
+            &credentials,
+            &address::parse("https://cdn.example/media/a.bin").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bare.query(),
+            Some("sv=1&sr=c&sig=a%2Fb%2Bc%3D&marker=%41%2f%2B")
+        );
+    }
+
+    #[test]
+    fn signed_query_keeps_the_issuer_spelling() {
+        // Escape hex for a reserved byte stays escaped, `+` is never decoded
+        // to a space, and parameter order is preserved.
+        let credentials = resolve_credentials(
+            &bundle(&[("signed_query", "sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z")]),
+            Some(SignedQueryScope::Prefix),
+            &root(),
+        )
+        .unwrap();
+        assert_eq!(
+            credentials.signed_query.as_deref().unwrap(),
+            "sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z"
+        );
+        let signed = sign_url(
+            &credentials,
+            &address::parse("https://cdn.example/media/a.bin").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(signed.query(), Some("sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z"));
+    }
+
+    #[test]
+    fn literal_percent_grants_are_preserved_and_match_only_exact_echoes() {
+        for (grant, other_spelling) in [
+            ("vendor_grant=100%", "vendor_grant=100%25"),
+            ("sig=%6%32", "sig=%2562"),
+            ("sig=%2", "sig=%252"),
+        ] {
+            for (held, other) in [(grant, other_spelling), (other_spelling, grant)] {
+                let credentials = resolve_credentials(
+                    &bundle(&[("signed_query", held)]),
+                    Some(SignedQueryScope::Prefix),
+                    &root(),
+                )
+                .unwrap();
+                assert_eq!(credentials.signed_query.as_deref().unwrap(), held);
+                let base = root().join("a?caller=%42").unwrap();
+                let signed = sign_url(&credentials, &base).unwrap();
+                assert_eq!(signed.query(), Some(format!("caller=%42&{held}").as_str()));
+                assert_eq!(strip_held_query(&credentials, &signed), base);
+                let bare = root().join(&format!("a?{held}")).unwrap();
+                assert_eq!(strip_held_query(&credentials, &bare).query(), None);
+                let different = root().join(&format!("a?caller=%42&{other}")).unwrap();
+                assert_eq!(strip_held_query(&credentials, &different), different);
+            }
+        }
+    }
+
+    #[test]
+    fn redirect_cleanup_matches_normalized_grant_and_reappends_once() {
+        let credentials = resolve_credentials(
+            &bundle(&[("signed_query", "sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z")]),
+            Some(SignedQueryScope::Prefix),
+            &root(),
+        )
+        .unwrap();
+        // The redirect loop resolves Location with Url::join, not address::parse.
+        // Exercise escapes that have not yet passed address canonicalization.
+        for (location, remainder) in [
+            (
+                "a?caller=%42&sig=%41%2f%2b&plus=a+b&eq=x%3dy%26z",
+                "caller=%42",
+            ),
+            ("a?caller=B&sig=A%2F%2B&plus=a+b&eq=x%3Dy%26z", "caller=B"),
+            (
+                "a?discount=100%&sig=A%2F%2B&plus=a+b&eq=x%3Dy%26z",
+                "discount=100%",
+            ),
+        ] {
+            let echoed = root().join(location).unwrap();
+            let stripped = strip_held_query(&credentials, &echoed);
+            assert_eq!(stripped.query(), Some(remainder));
+            let signed = sign_url(&credentials, &stripped).unwrap();
+            assert_eq!(
+                signed.query(),
+                Some(format!("{remainder}&sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z").as_str())
+            );
+        }
+        // A redirect need not echo the grant. Unrelated query bytes, even
+        // malformed escapes which Url::join preserved, are not rewritten.
+        let no_echo = root().join("a?caller=%42&discount=100%").unwrap();
+        assert_eq!(strip_held_query(&credentials, &no_echo), no_echo);
+        assert_eq!(
+            sign_url(&credentials, &no_echo).unwrap().query(),
+            Some("caller=%42&discount=100%&sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z")
+        );
+        let caller_owned = root()
+            .join("a?sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z&caller=%42")
+            .unwrap();
+        assert_eq!(
+            strip_held_query(&credentials, &caller_owned).query(),
+            Some("sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z&caller=%42"),
+            "a matching non-suffix belongs to the caller"
+        );
+        let bare = root()
+            .join("a?sig=%41%2f%2B&plus=a+b&eq=x%3dy%26z")
+            .unwrap();
+        assert_eq!(strip_held_query(&credentials, &bare).query(), None);
+    }
+
+    #[test]
+    fn signed_query_refuses_bytes_the_url_parser_cannot_preserve() {
+        for query in [
+            "sig=a#frag", // `#` truncates the rest into a fragment
+            "sig=a b",    // a space re-encodes
+            "sig=\u{e9}", // a non-ASCII byte re-encodes
+            "sig=\u{0}",  // NUL re-encodes
+            "sig=\u{1b}", // a control byte
+            "sig=a\n",    // a trailing newline is not silently trimmed
+            "sig=a\tb",   // an embedded tab is not silently removed
+        ] {
+            let error = resolve_credentials(
+                &bundle(&[("signed_query", query)]),
+                Some(SignedQueryScope::Prefix),
+                &root(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{query:?}");
+            // The refusal must not echo the query bytes.
+            assert!(!error.message().contains("frag"), "{query:?}");
+            assert!(!error.message().contains("a b"), "{query:?}");
+        }
     }
 
     #[test]
@@ -821,16 +1005,14 @@ mod tests {
         .unwrap();
         let echoed = address::parse("https://cdn.example/media/a?caller=1&grant=held").unwrap();
         assert_eq!(
-            strip_held_query(&credentials, &echoed).unwrap().query(),
+            strip_held_query(&credentials, &echoed).query(),
             Some("caller=1")
         );
 
         let caller_owned =
             address::parse("https://cdn.example/media/a?grant=held&caller=1").unwrap();
         assert_eq!(
-            strip_held_query(&credentials, &caller_owned)
-                .unwrap()
-                .query(),
+            strip_held_query(&credentials, &caller_owned).query(),
             Some("grant=held&caller=1"),
             "a matching caller parameter in the middle is not the appended credential"
         );

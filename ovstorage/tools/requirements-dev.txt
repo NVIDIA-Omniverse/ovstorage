@@ -7,10 +7,15 @@
 # tomlkit gives format-preserving TOML edits so `bump_release_version` rewrites
 # pyproject.toml's `project.version` without reflowing the file.
 #
-# PyYAML is intentionally NOT required: skill-frontmatter validation uses a
-# deliberate line-based parser (see ovtasks/_skills.py) so publication rules
-# don't shift under a general YAML parser.
+# Workflow supply-chain validation needs decoded YAML keys and commands.
+# Skill-frontmatter validation retains its deliberate line-based parser.
+PyYAML>=6,<7
+
 tomlkit>=0.12
 
 # pytest is only needed to run the ovtasks tests (tools/ovtasks/tests).
 pytest>=7
+
+# cryptography verifies the Ed25519-signed ovscans release result that release-finalize gates on.
+# The ovtasks tests generate a keypair with it.
+cryptography>=41

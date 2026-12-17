@@ -20,6 +20,7 @@
 
 #include "ovstorage.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -41,17 +42,22 @@ typedef struct OvsCountingStats
 
 /* Take ownership of `inner` and return an owned counting handle over it.
  * On allocation failure `inner` is dropped and `out` is zeroed. */
-OvStorage_Status ovs_counting_wrap_exported(OvStoragePlugin_LayerHandle inner,
+ovstorage_status_t ovs_counting_wrap_exported(OvStoragePlugin_LayerHandle inner,
                                             OvStoragePlugin_LayerHandle *out);
 
 /* Replace `*handle` (an owned root built by THIS copy) with an owned root
  * that routes every call through the counting Layer: export, wrap, import,
  * then destroy the original handle. The underlying stack is unchanged; the
  * returned handle is the host's single stack with a metrics layer on top. */
-OvStorage_Status ovs_counting_wrap_handle(OvStorage_LayerHandle **handle,
-                                          OvStorage_Error *out_error);
+ovstorage_status_t ovs_counting_wrap_handle(ovstorage_layer_handle_t **handle,
+                                          ovstorage_error_t *out_error);
 
 void ovs_counting_snapshot(OvsCountingStats *out);
+/* The `message` write option of the most recent write through the counting
+ * Layer, truncated to at most 1024 bytes. `*present` is 0 when the write
+ * carried none. Copies at most capacity-1 bytes and NUL-terminates when
+ * capacity > 0; out may be NULL when capacity is 0. Reset by ovs_counting_reset. */
+void ovs_counting_last_write_message(int *present, char *out, size_t capacity);
 void ovs_counting_reset(void);
 
 #ifdef __cplusplus

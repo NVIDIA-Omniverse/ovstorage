@@ -9,6 +9,7 @@ mod backend;
 mod cleartext;
 mod client;
 mod config;
+mod content_cache;
 mod convert;
 mod driver;
 mod error_body;
@@ -51,14 +52,28 @@ pub fn __test_only_with_credentials(
     config: AzureConnectionConfig,
     credentials: SecretBundle,
 ) -> Result<AzureBackend> {
-    let auth = AzureAuth::resolve(&credentials)?;
+    let auth = AzureAuth::resolve_identified(&credentials, config.product_token.as_deref())?;
+    AzureBackend::with_auth(config, auth)
+}
+
+/// Test-only constructor hook for OAuth fixtures. It keeps the production
+/// credential resolution path intact while replacing only the Entra host with
+/// a loopback HTTP server.
+#[doc(hidden)]
+pub fn __test_only_with_entra_host(
+    config: AzureConnectionConfig,
+    credentials: SecretBundle,
+    entra_host: String,
+) -> Result<AzureBackend> {
+    let mut auth = AzureAuth::resolve(&credentials)?;
+    auth.set_entra_host_for_test(entra_host);
     AzureBackend::with_auth(config, auth)
 }
 
 /// Test-only mutator hook; overrides the data-path base URL so the
 /// backend issues requests at a capture-style fake HTTP server
 /// instead of `https://<account>.blob.<suffix>/...`. Used by the
-/// integration tests in `tests/precondition.rs` to observe headers
+/// integration tests in `tests/blob/precondition.rs` to observe headers
 /// and query parameters without needing TLS.
 ///
 /// # Errors
@@ -82,6 +97,26 @@ pub fn __test_only_with_endpoint_override(
     )?);
     Ok(config)
 }
+
+/// Test-only mutator hook; sets the HNS kind preflight's deadline, the
+/// counterpart of the `__test_hns_kind_probe_deadline_ms` config key for a
+/// config built by [`__test_only_with_endpoint_override`]. A test whose
+/// subject is not that deadline raises it to its hang guard, so the
+/// preflight's answer arrives however slowly an instrumented build runs.
+#[doc(hidden)]
+pub fn __test_only_with_hns_kind_probe_deadline(
+    mut config: AzureConnectionConfig,
+    deadline: std::time::Duration,
+) -> AzureConnectionConfig {
+    config.hns_kind_probe_deadline = deadline;
+    config
+}
+
+/// Test-only view of the Azure clients' per-request timeout, for tests whose
+/// proof needs an outcome to arrive before that timeout could have produced
+/// it.
+#[doc(hidden)]
+pub const __TEST_ONLY_REQUEST_TIMEOUT: std::time::Duration = client::REQUEST_TIMEOUT;
 
 ovstorage_plugin::ovstorage_layer_plugin!(backend, AzureLayerFactory::default);
 
@@ -118,7 +153,9 @@ mod tests {
                 "hierarchical_namespace",
                 "change_feed_enabled",
                 "change_feed_segment_lag_seconds",
-                "change_feed_poll_interval_seconds"
+                "change_feed_poll_interval_seconds",
+                "content_cache_url",
+                "content_cache_tls_verify"
             ]
         );
 
@@ -261,7 +298,6 @@ mod tests {
         assert!(!caps.watch_directory_kinds.modified);
         assert!(caps.watch_directory_kinds.deleted);
         assert!(caps.watch_directory_kinds.metadata_changed);
-        assert!(!caps.watch_directory_resumable);
         assert_eq!(
             caps.watch_directory_max_lag,
             Some(std::time::Duration::from_secs(120))
@@ -400,18 +436,123 @@ mod tests {
 
     #[test]
     fn azure_address_parser_extracts_account_container_key() {
-        // url::Url normalizes RFC 3986 dot-segments, so `a//../b.txt` canonicalizes to `a/b.txt` before parsing.
         let address =
-            ovstorage_plugin::address::parse("azure://acct123/assets/a//../b.txt?versionid=7")
+            ovstorage_plugin::address::parse("azure://acct123/assets/a/x/../b.txt?versionid=7")
                 .unwrap();
         let parsed = config::AzureAddress::parse(&address).unwrap();
         assert_eq!(parsed.account, "acct123");
         assert_eq!(parsed.container, "assets");
         assert_eq!(parsed.key, "a/b.txt");
+        let address =
+            ovstorage_plugin::address::parse("azure://acct123/assets/a//../b.txt?versionid=7")
+                .unwrap();
+        assert_eq!(
+            config::AzureAddress::parse(&address).unwrap().key,
+            "a/b.txt"
+        );
     }
 
     fn connection_request(hierarchical_namespace: bool) -> ConnectionRequest {
         connection_request_with_change_feed(hierarchical_namespace, false)
+    }
+
+    #[tokio::test]
+    async fn duplicate_runtime_root_is_rejected_without_registration() {
+        let layer = AzureLayerFactory::default()
+            .create_backend("azure", &ovstorage_plugin::LayerConfig::new(), None)
+            .await
+            .unwrap();
+        let add = |container: &str| {
+            let mut connection = connection_request(false);
+            connection
+                .config
+                .insert("container".into(), ConfigValue::String(container.into()));
+            Request::new(LayerConnectionRequest {
+                target: "azure".into(),
+                connection,
+            })
+        };
+        let first = layer.add_connection(add("assets"), None).await.unwrap();
+        let err = layer.add_connection(add("assets"), None).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        let mut invalid_credentials = connection_request(false);
+        invalid_credentials.credentials.fields.insert(
+            "account_key".into(),
+            SecretValue::Bytes(SecretBytes(b"invalid base64".to_vec())),
+        );
+        let err = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "azure".into(),
+                    connection: invalid_credentials,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        let (snapshot, _) = layer
+            .list_connections(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.connections.len(), 1);
+        assert_eq!(snapshot.connections[0].id, first.id);
+        let (roots, _) = layer
+            .list_address_roots(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(roots.roots.len(), 1);
+        assert_eq!(roots.roots[0].connection_id.as_ref(), Some(&first.id));
+        layer.add_connection(add("other"), None).await.unwrap();
+        layer
+            .remove_connection(
+                Request::new(ovstorage_plugin::ConnectionKey {
+                    target: "azure".into(),
+                    id: first.id,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        layer.add_connection(add("assets"), None).await.unwrap();
+    }
+
+    /// Request validation (`InvalidArgument`) runs before the root reservation
+    /// (`RouteConflict`), so a malformed second add for an already-served root
+    /// reports the malformed request rather than the conflict. This is the
+    /// error precedence `validate_connection_config` centralizes for both the
+    /// `add_connection` and `instantiate_connection` entry points.
+    #[tokio::test]
+    async fn invalid_argument_precedes_route_conflict_on_duplicate_root() {
+        let layer = AzureLayerFactory::default()
+            .create_backend("azure", &ovstorage_plugin::LayerConfig::new(), None)
+            .await
+            .unwrap();
+        layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "azure".into(),
+                    connection: connection_request(false),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        // Second add for the same root, but with a mismatched backend_kind: the
+        // validation guard must win over the duplicate-root reservation.
+        let mut mismatched = connection_request(false);
+        mismatched.backend_kind = "not-azure".into();
+        let err = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "azure".into(),
+                    connection: mismatched,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
 
     fn connection_request_with_change_feed(

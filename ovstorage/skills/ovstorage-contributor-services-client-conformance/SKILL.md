@@ -6,7 +6,7 @@ version: "0.1.0"
 author: NVIDIA Omniverse
 tags: [ovstorage, services, conformance]
 tools: [Read, Bash]
-compatibility: Requires the ovstorage-services conformance suite, Python and Poetry, and a local or deployed Storage API service. Deployment credentials are user-supplied.
+compatibility: Requires the Storage API release bundle's conformance suite, Python and Poetry, and a local or deployed Storage API service. Deployment credentials are user-supplied.
 ---
 
 # Services-client conformance check
@@ -14,18 +14,34 @@ compatibility: Requires the ovstorage-services conformance suite, Python and Poe
 The Omniverse Storage API ships its own pytest-bdd conformance
 suite (Gherkin features, executed via the `run-conformance-tests` Poetry
 script). In the root ovstorage repo, use it to check the wire contract that
-`ovstorage-plugin-services-client/` depends on: after a vendor-sync, before
-relying on a deployed Omniverse Storage Service endpoint, or when investigating whether a
-services-client failure is caused by server/API drift.
+`ovstorage-plugin-services-client/` depends on: after refreshing the vendored
+contracts, before relying on a deployed Omniverse Storage Service endpoint, or
+when investigating whether a services-client failure is caused by server/API
+drift.
 
-This is not the service implementation or Kubernetes deployment runbook. For
-service-stack deployment and operations, use the `ovstorage-services` routing
-in a source checkout.
+Keep three things apart:
+
+- The Storage API release bundle holds the API contracts, this conformance
+  suite, and the reference filesystem example it runs against. It is published
+  outside this repository, as the NGC resource
+  [`omniverse/storage-api`](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/omniverse/resources/storage-api); the
+  [Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html)
+  documents it. Download and unpack the release recorded in
+  [`ovstorage-services-client/ovstorage-services-protos/proto/README.md`](../../ovstorage-services-client/ovstorage-services-protos/proto/README.md),
+  the one whose contracts the plugin compiles.
+- `ovstorage-services-client/` holds the client plugin that talks to a
+  deployed Storage API service. Its behavior is what this check protects.
+- `ovstorage-remote/` holds the broker, its broker-client plugin, and the REST
+  gateway. They are separate from the services-client plugin and play no
+  part in this check.
+
+This skill is not a service deployment runbook. Deploying the external
+services happens outside this repository.
 
 ## When to run
 
-- After a vendor-sync of `ovstorage-services/` (the canonical contracts
-  or the suite itself may have moved).
+- After refreshing the vendored contracts to a newer Storage API release (the
+  contracts or the suite itself may have moved).
 - Against a deployed Omniverse Storage Service server before depending on it from the
   services-client plugin.
 - Periodically against the reference filesystem implementation to
@@ -37,27 +53,52 @@ The suite is a black-box pytest run against a separately-running
 Storage API service. It does NOT boot an in-process server — you
 start one first, then point the suite at it.
 
+Open both terminals at the root of the unpacked Storage API release bundle, the
+directory that contains its `conformance_tests/` and `filesystem_example/`
+directories. The reference service and the suite are separate Poetry
+projects. Poetry is installed at a pinned version into `ovstorage-poetry` under
+your user cache directory. With
+`POETRY_VIRTUALENVS_IN_PROJECT=false`, each project's environment goes to
+Poetry's own virtualenv cache (`poetry env info --path` prints it). Neither
+lands inside the unpacked bundle.
+
 ```bash
-cd ovstorage-services/apis/storage-api/conformance_tests
-
-# One-time setup
-python -m venv .poetry_venv
-.poetry_venv/bin/pip install poetry
-.poetry_venv/bin/poetry install
-source .venv/bin/activate
-
-# In a second terminal: start the reference Storage API service
-local-filesystem-service filesystem --static-dir /tmp/storage
+# Second terminal: install and start the reference Storage API service
+POETRY_VENV="${XDG_CACHE_HOME:-$HOME/.cache}/ovstorage-poetry"
+export POETRY_VIRTUALENVS_IN_PROJECT=false
+[ -x "$POETRY_VENV/bin/pip" ] || python -m venv "$POETRY_VENV"
+"$POETRY_VENV/bin/pip" install "poetry==2.3.4"
+cd filesystem_example
+"$POETRY_VENV/bin/poetry" install
+# A fresh per-user directory (mode 0700) rather than a fixed path under /tmp
+STORAGE_DIR="$(mktemp -d)"
+"$POETRY_VENV/bin/poetry" run local-filesystem-service filesystem --static-dir "$STORAGE_DIR"
 # Default endpoints: REST http://localhost:8011, gRPC localhost:50051
-
-# Back in the first terminal: run the suite
-run-conformance-tests
 ```
+
+```bash
+# First terminal: install and run the suite
+POETRY_VENV="${XDG_CACHE_HOME:-$HOME/.cache}/ovstorage-poetry"
+export POETRY_VIRTUALENVS_IN_PROJECT=false
+[ -x "$POETRY_VENV/bin/pip" ] || python -m venv "$POETRY_VENV"
+"$POETRY_VENV/bin/pip" install "poetry==2.3.4"
+cd conformance_tests
+"$POETRY_VENV/bin/poetry" install
+"$POETRY_VENV/bin/poetry" run run-conformance-tests
+```
+
+Each block bootstraps Poetry on its own: it creates the Poetry environment if
+it is missing and installs the pinned Poetry, which is a no-op once that
+version is present. Both blocks share that environment: on a first run, let
+one block finish its Poetry setup before starting the other. The suite also
+needs a running server: the reference service from the other block, or a
+deployed one with the `TEST_STORAGE_API_*` endpoint variables below exported.
+Each `poetry install` is one-time setup per project.
 
 `run-conformance-tests` is a Poetry-script entrypoint installed by
 `poetry install`. It wraps `pytest` and pre-loads the default
 `storageapi_testdata_generator` plugin; any extra args pass through to
-pytest, e.g. `run-conformance-tests -k stat -vv`.
+pytest, e.g. `"$POETRY_VENV/bin/poetry" run run-conformance-tests -k stat -vv`.
 
 To target a deployed server instead of the reference filesystem,
 override the endpoints via environment variables before running:
@@ -66,10 +107,8 @@ override the endpoints via environment variables before running:
 - `TEST_STORAGE_API_GRPC_ENDPOINT` (default `localhost:50051`)
 - `TEST_STORAGE_API_RESOURCE_BASE` (default `file-storage://fileservice`)
 
-The suite's own
-[`README.md`](../../ovstorage-services/apis/storage-api/conformance_tests/README.md)
-covers the alternative `boto3` test-data generator and the OpenAPI
-schema-diff hooks.
+The suite's own `conformance_tests/README.md` in the bundle covers the
+alternative `boto3` test-data generator and the OpenAPI schema-diff hooks.
 
 ## What it covers
 
@@ -104,5 +143,5 @@ behavior.
   [`docs/public/plugin-storage/plugin-services-client.md`](../../docs/public/plugin-storage/plugin-services-client.md)
 - Plugin internals:
   [`ovstorage-services-client/ovstorage-plugin-services-client/README.md`](../../ovstorage-services-client/ovstorage-plugin-services-client/README.md)
-- Suite's own configuration reference:
-  [`ovstorage-services/apis/storage-api/conformance_tests/README.md`](../../ovstorage-services/apis/storage-api/conformance_tests/README.md)
+- Storage API contracts, conformance material, and deployment guidance:
+  the [Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html)

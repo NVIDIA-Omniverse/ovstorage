@@ -29,11 +29,15 @@ use ovstorage_hub_client::{HubCacheClient, HubClientConfig, KeyScheme};
 use ovstorage_plugin::*;
 use tokio::sync::Semaphore;
 
+mod lease;
+#[cfg(test)]
+mod lease_tests;
 mod materialize;
 mod metrics;
 #[cfg(test)]
 mod metrics_tests;
 mod read;
+mod removal;
 #[cfg(test)]
 mod testing;
 
@@ -201,6 +205,12 @@ impl HubCacheWrapperFactory {
             .map(|value| config_u64(value, "timeout_ms"))
             .transpose()?
             .unwrap_or(DEFAULT_TIMEOUT_MS);
+        if timeout_ms == 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "layer config `timeout_ms` must be a positive integer",
+            ));
+        }
 
         let client = HubCacheClient::new(HubClientConfig {
             endpoint: endpoint.to_string(),
@@ -209,17 +219,24 @@ impl HubCacheWrapperFactory {
             ..HubClientConfig::default()
         });
 
+        let fs = Arc::new(read::FsHealth::new());
+        let proven = Arc::new(read::DigestProofs::default());
         Ok(HubCacheWrapper {
             name: name.to_string(),
             descriptor: self.descriptor(),
             inner,
+            leases: lease::LeaseKeeper::new(client.clone(), Arc::clone(&fs), Arc::clone(&proven)),
             client,
             key_scheme,
             partition: partition.to_string(),
             max_object_bytes,
             fill_slots: fill_slots_for(max_streaming_fills),
-            fs: Arc::new(read::FsHealth::new()),
-            proven: read::DigestProofs::default(),
+            fs,
+            proven,
+            #[cfg(test)]
+            pin_pause: std::sync::Mutex::default(),
+            #[cfg(test)]
+            pin_block: std::sync::Mutex::default(),
         })
     }
 }
@@ -260,7 +277,9 @@ impl WrapperFactory for HubCacheWrapperFactory {
                 ConfigFieldKind::Text,
                 false,
                 "`ovstorage` (default) keys entries under this layer's own scheme, or \
-                 `omni-client-compat` to share cached objects with omni.client",
+                 `omni-client-compat` to share cached objects with omni.client; \
+                 the compat scheme keys digest-bearing objects on the \
+                 origin-reported content digest alone",
             ),
             config_field(
                 "max_object_bytes",
@@ -283,7 +302,7 @@ impl WrapperFactory for HubCacheWrapperFactory {
                 "Timeout ms",
                 ConfigFieldKind::Integer,
                 false,
-                "Deadline in milliseconds for each hub call (default 1000)",
+                "Deadline in milliseconds for each hub call; must be positive (default 1000)",
             ),
         ];
         descriptor
@@ -302,12 +321,14 @@ impl WrapperFactory for HubCacheWrapperFactory {
 
 /// The hub cache-aside [`Layer`] composed over `inner`.
 ///
-/// Per RFC-0066, an entry's identity is the tuple `(partition, canonical
-/// post-alias URL, etag)`. The read path keys the hub with exactly this
-/// tuple through [`ovstorage_hub_client::hub_key`] under `key_scheme`, so
+/// Under the `ovstorage` key scheme, an entry's identity is the tuple
+/// `(partition, canonical post-alias URL, etag)`. The read path keys the hub
+/// with this tuple through [`ovstorage_hub_client::hub_key`], so
 /// two requests for the same bytes at the same validator share one cached
 /// copy and a changed etag always misses rather than serving stale
-/// content. `max_object_bytes` bounds what gets filled (oversized objects
+/// content. The `omni-client-compat` digest tier instead identifies entries
+/// by the origin-reported content digest alone, without partition or URL.
+/// `max_object_bytes` bounds what gets filled (oversized objects
 /// are still served, just never cached), and `fill_slots` bounds how many
 /// fills stream into the hub at once, with `None` disabling filling
 /// outright.
@@ -324,6 +345,9 @@ struct HubCacheWrapper {
     /// Lazily connects on first use; construction never blocks on hub
     /// connectivity or performs I/O.
     client: HubCacheClient,
+    /// The leases of the delegates this wrapper served that are still held,
+    /// re-acquired after a hub reconnect.
+    leases: Arc<lease::LeaseKeeper>,
     key_scheme: KeyScheme,
     partition: String,
     max_object_bytes: Option<u64>,
@@ -333,8 +357,17 @@ struct HubCacheWrapper {
     /// The stall latch every hub-cache filesystem operation runs through.
     fs: Arc<read::FsHealth>,
     /// Digest proofs already carried out, so a write-once entry is hashed
-    /// once rather than on every hit.
-    proven: read::DigestProofs,
+    /// once rather than on every hit. Shared with `leases`, whose
+    /// re-acquisition proves the same entries.
+    proven: Arc<read::DigestProofs>,
+    /// A pause the next serve takes just before it pins its delegate, so a
+    /// test can order other work between a serve's checks and its pin.
+    #[cfg(test)]
+    pin_pause: std::sync::Mutex<Option<Arc<testing::Pause>>>,
+    /// Runs on the serving thread just before the next serve pins, without
+    /// yielding, so a test can block that thread's runtime there.
+    #[cfg(test)]
+    pin_block: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait]
@@ -345,6 +378,10 @@ impl Layer for HubCacheWrapper {
 
     fn descriptor(&self) -> LayerKindDescriptor {
         self.descriptor.clone()
+    }
+
+    fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+        self.inner_layer()?.root_info_for_cached(url, cx)
     }
 
     /// Every slot this wrapper does not override delegates to `inner` via
@@ -445,6 +482,11 @@ mod tests {
             backend_descriptor("probe")
         }
 
+        fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+            let root = cx.get_local::<RootInfo>()?;
+            (url.scheme() == root.root.scheme()).then(|| Ok(root.clone()))
+        }
+
         async fn stat(
             &self,
             request: Request<StatRequest>,
@@ -481,6 +523,23 @@ mod tests {
             Ok(_) => panic!("expected the build to fail"),
             Err(err) => err,
         }
+    }
+
+    #[test]
+    fn forwards_sync_root_info_and_inner_decline() {
+        let (_, wrapper) = build(LayerConfig::new()).unwrap();
+        let address = Url::parse("https://example.com/scene.usd").unwrap();
+        let expected =
+            fallback::scheme_fallback_root("https", "probe", Capabilities::empty(), None).unwrap();
+        let mut cx = Extensions::new();
+        assert!(wrapper.root_info_for_cached(&address, &cx).is_none());
+
+        cx.insert_local(expected.clone());
+        let root = wrapper
+            .root_info_for_cached(&address, &cx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(root, expected);
     }
 
     #[test]
@@ -550,6 +609,16 @@ mod tests {
         config.insert("max_streaming_fills".to_string(), ConfigValue::Bool(false));
         let err = build_err(config);
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn a_zero_timeout_ms_fails_the_build() {
+        let mut config = LayerConfig::new();
+        config.insert("timeout_ms".to_string(), ConfigValue::Int(0));
+        let err = build_err(config);
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("timeout_ms"));
+        assert!(err.message().contains("positive"));
     }
 
     #[test]

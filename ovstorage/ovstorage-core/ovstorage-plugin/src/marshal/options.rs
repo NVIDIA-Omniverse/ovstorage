@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::InfoFields;
 
 pub fn byte_range_to_ffi(value: ByteRange) -> ffi::ByteRange {
     ffi::ByteRange {
@@ -28,7 +29,7 @@ pub unsafe fn byte_range_from_ffi(value: ffi::ByteRange) -> Result<ByteRange, Er
 pub fn stat_options_to_ffi(value: StatOptions) -> ffi::StatOptions {
     ffi::StatOptions {
         struct_size: std::mem::size_of::<ffi::StatOptions>(),
-        full_metadata: value.full_metadata,
+        fields: value.fields.bits(),
         versioned_address: value.versioned_address,
     }
 }
@@ -36,7 +37,7 @@ pub fn stat_options_to_ffi(value: StatOptions) -> ffi::StatOptions {
 pub fn stat_options_from_ffi(value: ffi::StatOptions) -> Result<StatOptions, Error> {
     ffi::validate_struct_size::<ffi::StatOptions>(value.struct_size, "StatOptions")?;
     Ok(StatOptions {
-        full_metadata: value.full_metadata,
+        fields: InfoFields::from_bits_truncate(value.fields),
         versioned_address: value.versioned_address,
     })
 }
@@ -137,65 +138,44 @@ pub fn list_options_to_ffi(value: ListOptions) -> ffi::ListOptions {
     ffi::ListOptions {
         struct_size: std::mem::size_of::<ffi::ListOptions>(),
         recursive: value.recursive,
-        max_results: primitive::optional_to_ffi(value.max_results, |v| v),
-        page_token: primitive::optional_to_ffi(value.page_token, primitive::str_to_ffi),
-        full_metadata: value.full_metadata,
+        fields: value.fields.bits(),
         versioned_address: value.versioned_address,
     }
 }
 
-/// # Safety
+/// # Errors
 ///
-/// `value` must be a valid [`ffi::ListOptions`] produced by
-/// [`list_options_to_ffi`] or by an FFI counterpart.
-pub unsafe fn list_options_from_ffi(value: ffi::ListOptions) -> Result<ListOptions, Error> {
-    unsafe {
-        ffi::validate_struct_size::<ffi::ListOptions>(value.struct_size, "ListOptions")?;
-        let max_results_ffi = value.max_results;
-        let page_token_ffi = value.page_token;
-        let max_results = primitive::optional_from_ffi::<u32, u32, Error>(max_results_ffi, Ok);
-        let page_token =
-            primitive::optional_from_ffi(page_token_ffi, |s| primitive::str_from_ffi(s));
-        Ok(ListOptions {
-            recursive: value.recursive,
-            max_results: max_results?,
-            page_token: page_token?,
-            full_metadata: value.full_metadata,
-            versioned_address: value.versioned_address,
-        })
-    }
+/// [`ErrorCode::InvalidArgument`] when `struct_size` is smaller than the
+/// shape this host was compiled against.
+pub fn list_options_from_ffi(value: ffi::ListOptions) -> Result<ListOptions, Error> {
+    ffi::validate_struct_size::<ffi::ListOptions>(value.struct_size, "ListOptions")?;
+    Ok(ListOptions {
+        recursive: value.recursive,
+        fields: InfoFields::from_bits_truncate(value.fields),
+        versioned_address: value.versioned_address,
+    })
 }
 
 pub fn list_versions_options_to_ffi(value: ListVersionsOptions) -> ffi::ListVersionsOptions {
+    let ListVersionsOptions {} = value;
     ffi::ListVersionsOptions {
         struct_size: std::mem::size_of::<ffi::ListVersionsOptions>(),
-        max_results: primitive::optional_to_ffi(value.max_results, |v| v),
-        page_token: primitive::optional_to_ffi(value.page_token, primitive::str_to_ffi),
+        _reserved: 0,
     }
 }
 
-/// # Safety
+/// # Errors
 ///
-/// `value` must be a valid [`ffi::ListVersionsOptions`] produced
-/// by [`list_versions_options_to_ffi`] or by an FFI counterpart.
-pub unsafe fn list_versions_options_from_ffi(
+/// [`ErrorCode::InvalidArgument`] when `struct_size` is smaller than the
+/// shape this host was compiled against.
+pub fn list_versions_options_from_ffi(
     value: ffi::ListVersionsOptions,
 ) -> Result<ListVersionsOptions, Error> {
-    unsafe {
-        ffi::validate_struct_size::<ffi::ListVersionsOptions>(
-            value.struct_size,
-            "ListVersionsOptions",
-        )?;
-        let max_results_ffi = value.max_results;
-        let page_token_ffi = value.page_token;
-        let max_results = primitive::optional_from_ffi::<u32, u32, Error>(max_results_ffi, Ok);
-        let page_token =
-            primitive::optional_from_ffi(page_token_ffi, |s| primitive::str_from_ffi(s));
-        Ok(ListVersionsOptions {
-            max_results: max_results?,
-            page_token: page_token?,
-        })
-    }
+    ffi::validate_struct_size::<ffi::ListVersionsOptions>(
+        value.struct_size,
+        "ListVersionsOptions",
+    )?;
+    Ok(ListVersionsOptions {})
 }
 
 pub fn create_directory_options_to_ffi(
@@ -353,57 +333,31 @@ pub unsafe fn update_metadata_options_from_ffi(
     }
 }
 
-pub fn watch_directory_cursor_to_ffi(value: WatchDirectoryCursor) -> ffi::WatchDirectoryCursor {
-    ffi::WatchDirectoryCursor {
-        bytes: primitive::bytes_to_ffi(value.0),
-    }
-}
-
-/// # Safety
-///
-/// `value` must be a valid [`ffi::WatchDirectoryCursor`] produced
-/// by [`watch_directory_cursor_to_ffi`] or by an FFI counterpart.
-pub unsafe fn watch_directory_cursor_from_ffi(
-    value: ffi::WatchDirectoryCursor,
-) -> WatchDirectoryCursor {
-    unsafe { WatchDirectoryCursor(primitive::bytes_from_ffi(value.bytes)) }
-}
-
 pub fn watch_directory_options_to_ffi(value: WatchDirectoryOptions) -> ffi::WatchDirectoryOptions {
     ffi::WatchDirectoryOptions {
         struct_size: std::mem::size_of::<ffi::WatchDirectoryOptions>(),
         recursive: value.recursive,
         include_metadata_changes: value.include_metadata_changes,
-        since: primitive::optional_to_ffi(value.since, watch_directory_cursor_to_ffi),
         poll_interval_ms: clamp_duration_to_ms(value.poll_interval),
     }
 }
 
-/// # Safety
+/// # Errors
 ///
-/// `value` must be a valid [`ffi::WatchDirectoryOptions`]
-/// produced by [`watch_directory_options_to_ffi`] or by an FFI
-/// counterpart.
-pub unsafe fn watch_directory_options_from_ffi(
+/// [`ErrorCode::InvalidArgument`] when `struct_size` is smaller than the
+/// shape this host was compiled against.
+pub fn watch_directory_options_from_ffi(
     value: ffi::WatchDirectoryOptions,
 ) -> Result<WatchDirectoryOptions, Error> {
-    unsafe {
-        ffi::validate_struct_size::<ffi::WatchDirectoryOptions>(
-            value.struct_size,
-            "WatchDirectoryOptions",
-        )?;
-        let since = primitive::optional_from_ffi::<
-            ffi::WatchDirectoryCursor,
-            WatchDirectoryCursor,
-            Error,
-        >(value.since, |c| Ok(watch_directory_cursor_from_ffi(c)))?;
-        Ok(WatchDirectoryOptions {
-            recursive: value.recursive,
-            include_metadata_changes: value.include_metadata_changes,
-            since,
-            poll_interval: std::time::Duration::from_millis(value.poll_interval_ms),
-        })
-    }
+    ffi::validate_struct_size::<ffi::WatchDirectoryOptions>(
+        value.struct_size,
+        "WatchDirectoryOptions",
+    )?;
+    Ok(WatchDirectoryOptions {
+        recursive: value.recursive,
+        include_metadata_changes: value.include_metadata_changes,
+        poll_interval: std::time::Duration::from_millis(value.poll_interval_ms),
+    })
 }
 
 fn clamp_duration_to_ms(duration: std::time::Duration) -> u64 {

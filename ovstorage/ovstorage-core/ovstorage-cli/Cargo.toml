@@ -31,7 +31,6 @@ tokio = { version = "1.52.3", features = [
 toml = "0.8.23"
 webbrowser = "1.2.1"
 ovstorage = { workspace = true }
-ovstorage-cache = { workspace = true }
 ovstorage-envelope = { workspace = true }
 
 [dev-dependencies]
@@ -42,6 +41,9 @@ tempfile = "3.27.0"
 ovstorage-plugin-core = { workspace = true }
 ovstorage-plugin-cache = { workspace = true }
 ovstorage-plugin-http = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31.3", features = ["term"] }
 
 [[bin]]
 name = "ovstorage"

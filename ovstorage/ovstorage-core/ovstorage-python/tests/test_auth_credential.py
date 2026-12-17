@@ -188,7 +188,7 @@ async def test_python_authored_wrapper_decodes_stamped_credential(
         async def stat(
             self,
             address: str,
-            full_metadata: bool = False,
+            fields: int = 0,
             *,
             extensions: dict[str, bytes],
         ) -> object:
@@ -201,7 +201,7 @@ async def test_python_authored_wrapper_decodes_stamped_credential(
                 credential.transport.gid,
                 credential.transport.pid,
             )
-            return await super().stat(address, full_metadata=full_metadata)
+            return await super().stat(address, fields=fields)
 
     root = tmp_path / "auth-extension-root"
     root.mkdir()

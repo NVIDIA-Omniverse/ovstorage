@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ovstorage_plugin::content_cache::{self, ContentCache, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
 
 use crate::layers::{REDIRECT_FOLLOWER_KIND, descriptor};
 use crate::retry::RetryConfig;
@@ -25,8 +26,7 @@ use super::{cache_config_field, config_u64};
 
 /// Default threshold above which a replayable `Body::Bytes` write body is
 /// spooled to a temp file instead of retained + re-cloned in memory each
-/// redirect round (64 MiB — matches the broker ingress hard cap
-/// `WRITE_BODY_BYTE_CAP`).
+/// redirect round (64 MiB).
 ///
 /// Crossing the threshold changes only *where the body lives*, not its redirect
 /// semantics: both the in-memory buffered path and the spooled path drive parts
@@ -53,13 +53,18 @@ impl ReplayBody {
 }
 
 /// Config key: when `false`, read redirects pass up unfollowed instead of being
-/// fetched server-side — except a redirect the disclosure policy will not let
-/// cross the host boundary, which is followed locally and returned as a
+/// fetched server-side — except a redirect the disclosure policy or the
+/// host's GCS pin policy requires this process to follow and return as a
 /// `Stream`. Default `true`. Set via
 /// `[ovstorage.layers.redirect_follower]` on the single global follower — the
 /// REST gateway pins it `false` (surfaces read redirects as HTTP 307), the broker
 /// follows small reads into its byte cache.
 pub(crate) const FOLLOW_READS_KEY: &str = "follow_reads";
+/// Host-only config key: follow GCS redirects carrying a generation
+/// precondition even when reads otherwise pass through. REST stamps this true
+/// because its HTTP 307 cannot convey the required request header. Default
+/// false leaves hosts that can forward redirect headers unchanged.
+const FOLLOW_GCS_PINNED_READS_KEY: &str = "follow_gcs_pinned_reads";
 /// Config key: when set, a read redirect is followed only if the object's wire
 /// size fits the cap; otherwise a delegable `Redirect` is returned unfollowed
 /// and a non-delegable one is streamed through this host instead. Default
@@ -108,6 +113,13 @@ impl WrapperFactory for RedirectFollowerWrapperFactory {
                  follow regardless. Default true.",
             ),
             follower_config_field(
+                FOLLOW_GCS_PINNED_READS_KEY,
+                "Follow pinned GCS reads",
+                ConfigFieldKind::Bool,
+                "Host-only setting: follow GCS reads carrying x-goog-if-generation-match \
+                 when the host cannot forward required redirect headers. Default false.",
+            ),
+            follower_config_field(
                 FOLLOW_READS_MAX_BYTES_KEY,
                 "Follow reads up to size",
                 ConfigFieldKind::Integer,
@@ -125,7 +137,44 @@ impl WrapperFactory for RedirectFollowerWrapperFactory {
                  operator config rather than operators setting it here. Default false (refuse: \
                  this host moves the bytes instead).",
             ),
+            // The retry policy for the requests this layer sends itself:
+            // the three keys `retry_config_from` reads.
+            follower_config_field(
+                "initial_delay_ms",
+                "Initial delay ms",
+                ConfigFieldKind::Integer,
+                &format!(
+                    "Delay before the first retry of a request this layer sends, in \
+                     milliseconds; doubles on each later retry up to `max_delay_ms` \
+                     (default {})",
+                    RetryConfig::default().initial_delay_ms
+                ),
+            ),
+            follower_config_field(
+                "max_delay_ms",
+                "Max delay ms",
+                ConfigFieldKind::Integer,
+                &format!(
+                    "Cap on the delay between retries, in milliseconds (default {}, or \
+                     {RETRY_MAX_DELAY_MS} for reads routed through a content cache)",
+                    RetryConfig::default().max_delay_ms
+                ),
+            ),
+            follower_config_field(
+                "max_attempts",
+                "Max attempts",
+                ConfigFieldKind::Integer,
+                &format!(
+                    "Total attempts including the first; must be at least 1 (default {}, or \
+                     {RETRY_MAX_ATTEMPTS} for reads routed through a content cache)",
+                    RetryConfig::default().max_attempts
+                ),
+            ),
         ];
+        descriptor
+            .config_schema
+            .extend(content_cache::config_fields());
+        descriptor.config_schema.extend(parallel::config_fields());
         descriptor
     }
 
@@ -138,7 +187,11 @@ impl WrapperFactory for RedirectFollowerWrapperFactory {
     ) -> Result<LayerHandle> {
         // The follower's internal HTTP retry (buffered write-redirect parts)
         // reuses the same `RetryConfig` shape as `RetryWrapper`.
+        let cache = ContentCache::from_config(config)?;
         let retry = retry_config_from(config)?;
+        let cache_retry = cache_read_retry_config(config, cache.is_some())?;
+        let parallel = ParallelReadConfig::from_config(config)?;
+        let transport = crate::redirect::RedirectTransport::with_parallel_reads(cache, parallel)?;
         let replay_spool_threshold_bytes = match config.get("replay_spool_threshold_bytes") {
             Some(value) => config_u64(value, "replay_spool_threshold_bytes")?,
             None => DEFAULT_REPLAY_SPOOL_THRESHOLD_BYTES,
@@ -156,6 +209,18 @@ impl WrapperFactory for RedirectFollowerWrapperFactory {
         let follow_reads_max_bytes = match config.get(FOLLOW_READS_MAX_BYTES_KEY) {
             Some(value) => Some(super::config_u64(value, FOLLOW_READS_MAX_BYTES_KEY)?),
             None => None,
+        };
+        let follow_gcs_pinned_reads = match config.get(FOLLOW_GCS_PINNED_READS_KEY) {
+            Some(ConfigValue::Bool(value)) => *value,
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "redirect_follower config `{FOLLOW_GCS_PINNED_READS_KEY}` must be a bool"
+                    ),
+                ));
+            }
+            None => false,
         };
         let disclose_credentials = match config.get(DISCLOSE_CREDENTIALS_KEY) {
             Some(ConfigValue::Bool(value)) => *value,
@@ -185,12 +250,50 @@ impl WrapperFactory for RedirectFollowerWrapperFactory {
             descriptor: self.descriptor(),
             inner,
             retry,
+            cache_retry,
+            transport,
             replay_spool_threshold_bytes,
             follow_reads,
+            follow_gcs_pinned_reads,
             follow_reads_max_bytes,
             disclose_credentials,
         }))
     }
+}
+
+/// The follower's retry policy for read follows routed through the content
+/// cache. With a cache configured and neither cap set explicitly, the cache
+/// budget applies — many attempts under a short backoff cap, because a cache
+/// fan-out flakes per request — but only the two caps change: an operator-set
+/// `initial_delay_ms` survives and is re-validated against the tighter cap
+/// rather than silently discarded. Everything the follower sends direct keeps
+/// the configured policy.
+fn cache_read_retry_config(config: &LayerConfig, cache_configured: bool) -> Result<RetryConfig> {
+    let configured = retry_config_from(config)?;
+    if !cache_configured
+        || config.contains_key("max_attempts")
+        || config.contains_key("max_delay_ms")
+    {
+        return Ok(configured);
+    }
+    let retry = RetryConfig {
+        max_attempts: RETRY_MAX_ATTEMPTS,
+        max_delay_ms: RETRY_MAX_DELAY_MS,
+        ..configured
+    };
+    retry.validate().map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "redirect_follower `initial_delay_ms` ({}) exceeds the {RETRY_MAX_DELAY_MS} ms \
+                 backoff cap applied with a content cache; lower it or set `max_delay_ms` \
+                 explicitly ({})",
+                retry.initial_delay_ms,
+                error.message()
+            ),
+        )
+    })?;
+    Ok(retry)
 }
 
 /// One discoverable [`ConfigField`] for the redirect follower.
@@ -224,7 +327,14 @@ struct RedirectFollowerWrapper {
     name: String,
     descriptor: LayerKindDescriptor,
     inner: LayerHandle,
+    /// Retry policy for HTTP the follower sends direct: write-redirect parts
+    /// and read follows that do not take the cache route.
     retry: RetryConfig,
+    /// Retry policy for read follows routed through the content cache; see
+    /// [`cache_read_retry_config`].
+    cache_retry: RetryConfig,
+    /// Direct and cache-routed HTTP clients owned by this wrapper instance.
+    transport: crate::redirect::RedirectTransport,
     /// Threshold above which a replayable `Body::Bytes` write body is spooled
     /// to a temp file for redirect replay instead of retained + re-cloned in
     /// memory each round. See [`DEFAULT_REPLAY_SPOOL_THRESHOLD_BYTES`] for the
@@ -235,6 +345,9 @@ struct RedirectFollowerWrapper {
     /// read/write asymmetry primitive: REST surfaces it as HTTP 307, the broker
     /// forwards it). Writes still follow. Default `true`.
     follow_reads: bool,
+    /// Follow GCS redirects with a generation precondition when the host
+    /// cannot convey their request headers. See [`FOLLOW_GCS_PINNED_READS_KEY`].
+    follow_gcs_pinned_reads: bool,
     /// When `Some(cap)`, a read redirect is followed only if the object's wire
     /// size fits the cap; an oversize or unknown-size object returns the
     /// effective (possibly re-minted) `Redirect` unfollowed. Default `None`
@@ -269,6 +382,31 @@ impl RedirectFollowerWrapper {
     /// `the_read_and_write_guards_agree_on_every_declaration`.
     fn may_delegate_read(&self, redirect: &ReadRedirect) -> bool {
         self.disclose_credentials || crate::redirect::read_redirect_is_safely_delegable(redirect)
+    }
+
+    /// REST's URL-only 307 cannot convey this required request header.
+    fn must_follow_gcs_pin(&self, redirect: &ReadRedirect) -> bool {
+        self.follow_gcs_pinned_reads
+            && redirect
+                .request
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(GCS_IF_GENERATION_MATCH_HEADER))
+    }
+
+    /// The retry policy for following the read `redirect` over `transport`:
+    /// the cache budget only when the follow takes the cache route, so turning
+    /// the cache on changes no direct follow's budget.
+    fn read_retry(
+        &self,
+        transport: &crate::redirect::RedirectTransport,
+        redirect: &ReadRedirect,
+    ) -> &RetryConfig {
+        if transport.routes_read_through_cache(redirect) {
+            &self.cache_retry
+        } else {
+            &self.retry
+        }
     }
 
     /// Attempt the write-redirect path shared by `write`/`write_stream`.
@@ -384,108 +522,42 @@ impl RedirectFollowerWrapper {
         address: Url,
         extensions: Extensions,
         body: ReplayBody,
-        mut batch: WriteRedirectBatch,
+        batch: WriteRedirectBatch,
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
-        // Per-round replay source, owned up front so the original body isn't
-        // retained twice. A small buffered body is held behind an `Arc`, so
-        // every redirect round and the outer post-write byte cache can alias
-        // the same allocation. A large one (over `replay_spool_threshold_bytes`)
-        // is spooled to a temp file and driven as a seekable file (per-part
-        // seek + bounded read), so a big replayable body is never retained +
-        // re-cloned in memory. `Body::LocalFile` is driven the same way — a
-        // seekable file, never buffered whole. `Body::Stream` is taken once — a
-        // second round finds it gone.
-        let mut buffered: Option<Arc<Vec<u8>>> = None;
-        let mut local_path: Option<std::path::PathBuf> = None;
-        let mut consumed_body: Option<Body> = None;
+        // Prepare one replay source up front. Small buffered bodies stay in an
+        // `Arc`, large ones spool to a seekable temp file, and `Body::LocalFile`
+        // is already seekable. The shared redirect driver owns the per-round
+        // loop and abandonment notification.
         // Keeps a spooled temp file alive across rounds (removed on drop); a
         // caller-supplied `Body::LocalFile` is left untouched.
         let mut _spool_guard: Option<SpooledReplayBody> = None;
-        match body {
+        let redirect_body = match body {
             ReplayBody::Buffered(bytes)
                 if bytes.len() as u64 > self.replay_spool_threshold_bytes =>
             {
                 let spool = SpooledReplayBody::write(bytes).await?;
-                local_path = Some(spool.path().to_path_buf());
+                let body = crate::redirect::WriteBody::SeekableFile(spool.path().to_path_buf());
                 _spool_guard = Some(spool);
+                body
             }
-            ReplayBody::Buffered(bytes) => buffered = Some(bytes),
-            // Both LocalFile and the large-bytes spool are seekable files:
-            // per-part seek+read gives retry and arbitrary offsets, matching
-            // the buffered path without holding the full body in memory.
-            ReplayBody::Other(Body::LocalFile(path)) => local_path = Some(path),
-            ReplayBody::Other(other) => consumed_body = Some(other),
-        }
-        loop {
-            let redirect_body = if let Some(bytes) = &buffered {
-                crate::redirect::WriteBody::Buffered(Arc::clone(bytes))
-            } else if let Some(path) = &local_path {
-                crate::redirect::WriteBody::SeekableFile(path.clone())
-            } else {
-                match consumed_body.take() {
-                    Some(body) => crate::redirect::write_body_from(body).await?,
-                    None => {
-                        return Err(Error::new(
-                            ErrorCode::Unsupported,
-                            "nested write redirects against a streaming body \
-                             (the stream was consumed in the first redirect round)",
-                        ));
-                    }
-                }
-            };
-            let results =
-                match crate::redirect::follow_write_redirects(redirect_body, &batch, &self.retry)
-                    .await
-                {
-                    Ok(results) => results,
-                    Err(error) => {
-                        // A backend may have allocated server-side state while
-                        // minting this batch. Give it one best-effort abandonment
-                        // notification after redirect execution exhausts retries:
-                        // an empty result batch cannot be mistaken for successful
-                        // completion of a non-empty redirect batch. In particular,
-                        // S3 uses the cardinality mismatch to abort a multipart
-                        // upload. Do not pass a possibly-triggered cancellation
-                        // token to cleanup, and preserve the original execution
-                        // error (including its retry classification) for the
-                        // caller.
-                        if error.code().retryable() && !batch.redirects.is_empty() {
-                            let cleanup_request = Request {
-                                extensions: extensions.clone(),
-                                input: ContinueWriteRequest {
-                                    address: address.clone(),
-                                    redirects: batch.clone(),
-                                    results: RedirectResultBatch {
-                                        results: Vec::new(),
-                                    },
-                                },
-                            };
-                            let _ = self.inner.continue_write(cleanup_request, None).await;
-                        }
-                        return Err(error);
-                    }
-                };
-            let continue_request = Request {
-                extensions: extensions.clone(),
-                input: ContinueWriteRequest {
-                    address: address.clone(),
-                    redirects: batch,
-                    results,
-                },
-            };
-            match self
-                .inner
-                .continue_write(continue_request, cancel.clone())
-                .await?
-            {
-                WriteStep::Done(mut result) => {
-                    result.info.address = address.clone();
-                    return Ok(result);
-                }
-                WriteStep::Redirects(next_batch) => batch = next_batch,
+            ReplayBody::Buffered(bytes) => crate::redirect::WriteBody::Buffered(bytes),
+            ReplayBody::Other(Body::LocalFile(path)) => {
+                crate::redirect::WriteBody::SeekableFile(path)
             }
-        }
+            ReplayBody::Other(other) => crate::redirect::write_body_from(other).await?,
+        };
+        crate::redirect::drive_write_redirects_with_transport(
+            &self.transport,
+            self.inner.clone(),
+            address,
+            extensions,
+            redirect_body,
+            batch,
+            &self.retry,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -548,6 +620,34 @@ fn stamp_read_address(result: ReadResult, address: Url) -> ReadResult {
     }
 }
 
+/// Follows a read redirect under the caller's cancellation token.
+///
+/// The header phase, with its retries, backoff and re-mints, races `cancel`;
+/// losing the race drops the in-flight request, which aborts the transfer. The
+/// returned body stream reports `Cancelled` on its next poll. Cancellation
+/// also drops the body and its part workers while the consumer is parked.
+#[allow(clippy::too_many_arguments)] // The follow inputs plus the caller's token.
+async fn follow_read_redirect_cancellable(
+    transport: &crate::redirect::RedirectTransport,
+    address: Url,
+    redirect: &ReadRedirect,
+    if_match: Option<&str>,
+    range: Option<&ByteRange>,
+    retry_cfg: &RetryConfig,
+    mint: Option<crate::redirect::RedirectMint>,
+    cancel: Option<&CancellationToken>,
+) -> Result<crate::redirect::StreamedReadRedirect> {
+    let mut streamed = ovstorage_plugin::race_cancel(
+        cancel,
+        crate::redirect::follow_read_redirect_streaming_with_transport(
+            transport, address, redirect, if_match, range, retry_cfg, mint,
+        ),
+    )
+    .await?;
+    streamed.stream = parallel::cancellable_read_stream(streamed.stream, cancel.cloned());
+    Ok(streamed)
+}
+
 #[async_trait]
 impl Layer for RedirectFollowerWrapper {
     fn name(&self) -> &str {
@@ -563,6 +663,12 @@ impl Layer for RedirectFollowerWrapper {
     /// protocol ops, which callers driving the redirect protocol themselves
     /// expect to reach the backend untouched. `list_stream` is overridden
     /// below because its trait default is a buffered compatibility adapter.
+    /// `watch_directory` forwards the inner `ChangeStream` unchanged through
+    /// its trait default, preserving Pull or Push delivery.
+    fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+        self.inner_layer()?.root_info_for_cached(url, cx)
+    }
+
     fn inner_layer(&self) -> Option<&LayerHandle> {
         Some(&self.inner)
     }
@@ -584,18 +690,18 @@ impl Layer for RedirectFollowerWrapper {
     ) -> Result<ReadResult> {
         // Capture redirect-follow inputs before the request moves into the
         // inner call: the original caller-facing address (for `info.address`),
-        // the if-match flag (for redirect status mapping), the range (the
+        // the if-match pin (for validator checks), the range (the
         // follower re-issues it as an HTTP `Range:` header and slices a 200),
         // and the full options + extensions (the re-mint closure re-issues the
         // whole backend read to obtain a fresh redirect).
         let address = request.input.address.clone();
-        let if_match_was_set = request.input.options.if_match.is_some();
+        let if_match = request.input.options.if_match.clone();
         let range = request.input.options.range.clone();
         let options = request.input.options.clone();
         let extensions = request.extensions.clone();
-        // The `follow_reads=false` config knob makes every read redirect pass
-        // through unfollowed (the host — REST/broker — surfaces it, falling to
-        // the `other` arm below). When `follow_reads=true` with a size gate, a
+        // The `follow_reads=false` config knob passes read redirects up
+        // unfollowed, subject to the disclosure and GCS pin policies below.
+        // When `follow_reads=true` with a size gate, a
         // read is followed only while its wire size fits `follow_reads_max_bytes`;
         // an oversize read surfaces unfollowed. Both behaviors are composition
         // choices on the single global follower, not a request-extension selector.
@@ -633,13 +739,19 @@ impl Layer for RedirectFollowerWrapper {
         };
         match self.inner.read(request, cancel.clone()).await? {
             ReadResult::Redirect(redirect) if !passthrough => {
-                let streamed = crate::redirect::follow_read_redirect_streaming(
+                let transport = self
+                    .transport
+                    .for_source(self.inner.as_ref(), &address, &extensions, cancel.clone())
+                    .await?;
+                let streamed = follow_read_redirect_cancellable(
+                    &transport,
                     address,
                     &redirect,
-                    if_match_was_set,
+                    if_match.as_deref(),
                     range.as_ref(),
-                    &self.retry,
+                    self.read_retry(&transport, &redirect),
                     Some(mint),
+                    cancel.as_ref(),
                 )
                 .await?;
                 // Size gate: with `follow_reads_max_bytes` set, follow only when
@@ -667,7 +779,9 @@ impl Layer for RedirectFollowerWrapper {
                         // The size cap decides whether an object is worth
                         // *caching*, and must not turn into a read outage for
                         // every connection whose redirects are non-delegable.
-                        if !self.may_delegate_read(&streamed.effective_redirect) {
+                        if !self.may_delegate_read(&streamed.effective_redirect)
+                            || self.must_follow_gcs_pin(&streamed.effective_redirect)
+                        {
                             return Ok(ReadResult::Stream {
                                 stream: streamed.stream,
                                 info: streamed.info,
@@ -698,14 +812,22 @@ impl Layer for RedirectFollowerWrapper {
                 // unreadable". The in-tree Nucleus LFT read is exactly this
                 // shape, and a broker without a byte cache runs with
                 // `follow_reads=false`.
-                if !self.may_delegate_read(&redirect) {
-                    let streamed = crate::redirect::follow_read_redirect_streaming(
+                // REST's URL-only 307 cannot carry the generation header, so
+                // its host policy keeps that precondition on the local follow.
+                if !self.may_delegate_read(&redirect) || self.must_follow_gcs_pin(&redirect) {
+                    let transport = self
+                        .transport
+                        .for_source(self.inner.as_ref(), &address, &extensions, cancel.clone())
+                        .await?;
+                    let streamed = follow_read_redirect_cancellable(
+                        &transport,
                         address,
                         &redirect,
-                        if_match_was_set,
+                        if_match.as_deref(),
                         range.as_ref(),
-                        &self.retry,
+                        self.read_retry(&transport, &redirect),
                         Some(mint),
+                        cancel.as_ref(),
                     )
                     .await?;
                     return Ok(ReadResult::Stream {
@@ -771,17 +893,21 @@ impl Layer for RedirectFollowerWrapper {
         let options = request.input.options.clone();
         let extensions = request.extensions.clone();
         // Captured before `options` moves into the `ReadRequest` below. The
-        // follow needs all three, exactly as the read path's two call sites do:
-        // the range because `send_streaming_request` injects `Range:` only when
-        // it is `Some` and backends deliberately leave it unsigned on the
+        // follow needs the range, exactly as the read path's two call sites do,
+        // because `send_streaming_request` injects `Range:` only when it is
+        // `Some` and backends deliberately leave it unsigned on the
         // contract that the host adds it, so dropping it stages the whole object
-        // under a name that says otherwise; and the if-match flag because it
-        // selects `ObjectModified` over `PreconditionFailed` for a 412.
-        let if_match_was_set = options.if_match.is_some();
+        // under a name that says otherwise; and the if-match pin for validator
+        // checks before yielding bytes.
+        let if_match = options.if_match.clone();
         let range = options.range.clone();
         match self.inner.materialize(request, cancel.clone()).await {
             Ok(local) => Ok(local),
             Err(error) if error.code() == ErrorCode::Unsupported => {
+                let transport = self
+                    .transport
+                    .for_source(self.inner.as_ref(), &address, &extensions, cancel.clone())
+                    .await?;
                 let read = Request {
                     extensions: extensions.clone(),
                     input: ReadRequest {
@@ -825,13 +951,15 @@ impl Layer for RedirectFollowerWrapper {
                 // `Unsupported`.
                 let result = match self.read(read, cancel.clone()).await? {
                     ReadResult::Redirect(redirect) => {
-                        let streamed = crate::redirect::follow_read_redirect_streaming(
+                        let streamed = follow_read_redirect_cancellable(
+                            &transport,
                             address_for_stage,
                             &redirect,
-                            if_match_was_set,
+                            if_match.as_deref(),
                             range.as_ref(),
-                            &self.retry,
+                            self.read_retry(&transport, &redirect),
                             Some(mint),
+                            cancel.as_ref(),
                         )
                         .await?;
                         ReadResult::Stream {
@@ -845,5 +973,191 @@ impl Layer for RedirectFollowerWrapper {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovstorage_plugin::content_cache::{TLS_VERIFY_KEY, URL_KEY};
+
+    struct TestLayer;
+
+    #[async_trait]
+    impl Layer for TestLayer {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            crate::layers::descriptor("test", LayerType::Backend, false)
+        }
+
+        async fn read(
+            &self,
+            request: Request<ReadRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<ReadResult> {
+            Ok(ReadResult::Redirect(crate::redirect::redirect_to(
+                request.input.address.to_string(),
+            )))
+        }
+    }
+
+    fn inner() -> LayerHandle {
+        Arc::new(TestLayer)
+    }
+
+    #[test]
+    fn descriptor_declares_content_cache_and_parallel_read_fields() {
+        let descriptor = RedirectFollowerWrapperFactory.descriptor();
+        for key in [
+            URL_KEY,
+            TLS_VERIFY_KEY,
+            parallel::PART_BYTES_KEY,
+            parallel::MAX_IN_FLIGHT_KEY,
+        ] {
+            assert!(
+                descriptor
+                    .config_schema
+                    .iter()
+                    .any(|field| field.key == key),
+                "missing descriptor field {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_wrapper_rejects_wrong_parallel_read_types() {
+        for key in [parallel::PART_BYTES_KEY, parallel::MAX_IN_FLIGHT_KEY] {
+            let config = LayerConfig::from([(key.into(), ConfigValue::String("3".into()))]);
+            let error = RedirectFollowerWrapperFactory
+                .create_wrapper("follower", &config, inner(), None)
+                .await
+                .err()
+                .expect("parallel settings require integers");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn either_zero_setting_disables_part_requests() {
+        use ovstorage::ext::LayerExt;
+        use ovstorage_plugin_test::{RangeOrigin, RangeOriginConfig};
+
+        // A default-sized part would still split this object if the zero were ignored.
+        let object = Arc::new(vec![42; parallel::DEFAULT_PART_BYTES as usize + 1]);
+        for (part_bytes, limit) in [(0, 3), (64 * 1024, 0)] {
+            let origin = RangeOrigin::spawn(RangeOriginConfig {
+                object: object.clone(),
+                etag: Some("v1".into()),
+                ..Default::default()
+            })
+            .await;
+            let config = LayerConfig::from([
+                (
+                    parallel::PART_BYTES_KEY.into(),
+                    ConfigValue::Int(part_bytes),
+                ),
+                (parallel::MAX_IN_FLIGHT_KEY.into(), ConfigValue::Int(limit)),
+            ]);
+            let layer = RedirectFollowerWrapperFactory
+                .create_wrapper("follower", &config, inner(), None)
+                .await
+                .unwrap();
+            let (bytes, _) = layer
+                .read_bytes(
+                    Url::parse(&origin.url("object")).unwrap(),
+                    ReadOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_slice(), object.as_slice());
+            assert_eq!(origin.requests().len(), 1);
+            assert_eq!(origin.ranged_request_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_wrapper_rejects_wrong_content_cache_types() {
+        let factory = RedirectFollowerWrapperFactory;
+        let cases = [
+            LayerConfig::from([(URL_KEY.to_string(), ConfigValue::Int(1))]),
+            LayerConfig::from([
+                (
+                    URL_KEY.to_string(),
+                    ConfigValue::String("http://cache.example".into()),
+                ),
+                (
+                    TLS_VERIFY_KEY.to_string(),
+                    ConfigValue::String("true".into()),
+                ),
+            ]),
+        ];
+
+        for config in cases {
+            let error = match factory
+                .create_wrapper("follower", &config, inner(), None)
+                .await
+            {
+                Ok(_) => panic!("wrong content-cache type must be rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn cache_retry_budget_applies_only_without_explicit_caps() {
+        let defaults = cache_read_retry_config(&LayerConfig::new(), true).unwrap();
+        assert_eq!(defaults.max_attempts, RETRY_MAX_ATTEMPTS);
+        assert_eq!(defaults.max_delay_ms, RETRY_MAX_DELAY_MS);
+
+        let explicit = LayerConfig::from([("max_attempts".into(), ConfigValue::Int(2))]);
+        let explicit = cache_read_retry_config(&explicit, true).unwrap();
+        assert_eq!(explicit.max_attempts, 2);
+        assert_eq!(explicit.max_delay_ms, RetryConfig::default().max_delay_ms);
+
+        let no_cache = cache_read_retry_config(&LayerConfig::new(), false).unwrap();
+        assert_eq!(no_cache, RetryConfig::default());
+    }
+
+    #[test]
+    fn cache_retry_budget_keeps_an_operator_initial_delay() {
+        let config = LayerConfig::from([("initial_delay_ms".into(), ConfigValue::Int(250))]);
+        assert_eq!(
+            cache_read_retry_config(&config, true).unwrap(),
+            RetryConfig {
+                initial_delay_ms: 250,
+                max_delay_ms: RETRY_MAX_DELAY_MS,
+                max_attempts: RETRY_MAX_ATTEMPTS,
+            }
+        );
+
+        // An initial delay that fits the 30 s default cap but not the 5 s cache
+        // cap is rejected rather than silently clamped or silently kept.
+        let config = LayerConfig::from([("initial_delay_ms".into(), ConfigValue::Int(6_000))]);
+        let error = cache_read_retry_config(&config, true).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error.message().contains("initial_delay_ms"),
+            "{}",
+            error.message()
+        );
+
+        // Setting `max_delay_ms` explicitly opts out of the cache cap entirely.
+        let config = LayerConfig::from([
+            ("initial_delay_ms".into(), ConfigValue::Int(6_000)),
+            ("max_delay_ms".into(), ConfigValue::Int(10_000)),
+        ]);
+        assert_eq!(
+            cache_read_retry_config(&config, true).unwrap(),
+            RetryConfig {
+                initial_delay_ms: 6_000,
+                max_delay_ms: 10_000,
+                max_attempts: RetryConfig::default().max_attempts,
+            }
+        );
     }
 }

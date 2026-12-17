@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Builds the cdylib plugins the broker integration tests load
+//! With `test-fixtures` enabled, builds the cdylib plugins broker tests load
 //! (`ovstorage-plugin-broker` plus the public core, cache, and HTTP Layer
 //! bundles) into a single fixture directory and exports its path as
 //! `OVSTORAGE_BROKER_TEST_PLUGIN_DIR`. The `file` backend is served
 //! natively (in-Stack), so no `file` cdylib is bundled.
 //!
-//! Building the plugins in private nested target dirs (under the
+//! Building the plugins in one private target directory (under the
 //! repo-root workspace `target/`, so `cargo clean` removes them)
 //! avoids contending with the outer build's lock files while keeping
 //! Windows paths short.
 //!
+//! The self dev-dependency enables `test-fixtures` for `cargo test`;
+//! ordinary binary builds leave fixture staging disabled.
 //! Skipped under `DOCS_RS`. Honors
 //! `OVSTORAGE_BROKER_TEST_PLUGIN_DIR_OVERRIDE` for environments that
 //! pre-build the artifacts and want to skip the nested cargo invocation.
@@ -25,6 +27,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=OVSTORAGE_BROKER_TEST_PLUGIN_DIR_OVERRIDE");
+
+    if env::var_os("CARGO_FEATURE_TEST_FIXTURES").is_none() {
+        return;
+    }
 
     if env::var_os("DOCS_RS").is_some() {
         println!("cargo:rustc-env=OVSTORAGE_BROKER_TEST_PLUGIN_DIR=__skip_docs_rs__");
@@ -91,42 +97,36 @@ fn main() {
     }
     fs::create_dir_all(&fixture_dir).expect("create test-plugins fixture dir");
 
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-
-    build_plugin(
-        &cargo,
-        &plugin_broker_crate.join("Cargo.toml"),
-        &nested_target_dir(&out_dir, &repo_root, "broker-plugin"),
-        "ovstorage_plugin_broker",
-        &fixture_dir,
-    );
-    build_plugin(
-        &cargo,
-        &plugin_test_abi_crate.join("Cargo.toml"),
-        &nested_target_dir(&out_dir, &repo_root, "broker-test"),
-        "ovstorage_plugin_test_abi",
-        &fixture_dir,
-    );
-    for (plugin, stem) in [
-        (&plugin_core_abi_crate, "ovstorage_plugin_core"),
-        (&plugin_cache_abi_crate, "ovstorage_plugin_cache"),
-        (&plugin_http_abi_crate, "ovstorage_plugin_http"),
-    ] {
-        build_plugin(
-            &cargo,
-            &plugin.join("Cargo.toml"),
-            &nested_target_dir(&out_dir, &repo_root, stem),
-            stem,
-            &fixture_dir,
-        );
+    // Resolve shared dependencies once, with a private target per host so
+    // parallel build scripts cannot replace each other's plugin artifacts.
+    let target_dir = nested_target_dir(&out_dir, &repo_root);
+    let plugins = [
+        ("ovstorage-plugin-broker", "ovstorage_plugin_broker"),
+        ("ovstorage-plugin-cache-abi", "ovstorage_plugin_cache"),
+        ("ovstorage-plugin-core-abi", "ovstorage_plugin_core"),
+        ("ovstorage-plugin-http-abi", "ovstorage_plugin_http"),
+        ("ovstorage-plugin-test-abi", "ovstorage_plugin_test_abi"),
+        ("ovstorage-plugin-test-layer", "ovstorage_plugin_test_layer"),
+    ];
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .current_dir(&repo_root)
+        .arg("build")
+        .arg("--target-dir")
+        .arg(&target_dir);
+    for (package, _) in plugins {
+        cargo.arg("-p").arg(package);
     }
-    build_plugin(
-        &cargo,
-        &plugin_test_layer_crate.join("Cargo.toml"),
-        &nested_target_dir(&out_dir, &repo_root, "broker-test-layer"),
-        "ovstorage_plugin_test_layer",
-        &fixture_dir,
+    let status = cargo
+        .status()
+        .expect("invoke cargo for broker test plugins");
+    assert!(
+        status.success(),
+        "cargo build failed for broker test plugins"
     );
+    for (_, stem) in plugins {
+        stage_plugin(&target_dir, stem, &fixture_dir);
+    }
 
     println!(
         "cargo:rustc-env=OVSTORAGE_BROKER_TEST_PLUGIN_DIR={}",
@@ -139,14 +139,14 @@ fn main() {
 // inside that target dir no matter how it was configured
 // (CARGO_TARGET_DIR — absolute or relative — config, or flag), and
 // cargo marks the target root with CACHEDIR.TAG.
-fn nested_target_dir(out_dir: &Path, repo_root: &Path, name: &str) -> PathBuf {
+fn nested_target_dir(out_dir: &Path, repo_root: &Path) -> PathBuf {
     out_dir
         .ancestors()
         .find(|dir| dir.join("CACHEDIR.TAG").is_file())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| repo_root.join("target"))
         .join("plugin-build")
-        .join(name)
+        .join("broker-test")
 }
 
 fn watch_crate_sources(crate_dir: &Path) {
@@ -175,40 +175,13 @@ fn watch_recursive(dir: &Path) {
     }
 }
 
-fn build_plugin(
-    cargo: &std::ffi::OsStr,
-    manifest: &Path,
-    target_dir: &Path,
-    artifact_stem: &str,
-    fixture_dir: &Path,
-) {
-    let status = Command::new(cargo)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(manifest)
-        .arg("--target-dir")
-        .arg(target_dir)
-        .status()
-        .unwrap_or_else(|err| panic!("invoke cargo for {}: {err}", manifest.display()));
-    if !status.success() {
-        panic!("cargo build failed for {}", manifest.display());
-    }
-
-    let (so_name, dest_name) = if cfg!(target_os = "linux") {
-        (
-            format!("lib{artifact_stem}.so"),
-            format!("lib{artifact_stem}.so"),
-        )
+fn stage_plugin(target_dir: &Path, artifact_stem: &str, fixture_dir: &Path) {
+    let so_name = if cfg!(target_os = "linux") {
+        format!("lib{artifact_stem}.so")
     } else if cfg!(target_os = "macos") {
-        (
-            format!("lib{artifact_stem}.dylib"),
-            format!("lib{artifact_stem}.dylib"),
-        )
+        format!("lib{artifact_stem}.dylib")
     } else if cfg!(target_os = "windows") {
-        (
-            format!("{artifact_stem}.dll"),
-            format!("{artifact_stem}.dll"),
-        )
+        format!("{artifact_stem}.dll")
     } else {
         panic!("unsupported target_os for the broker dlopen tests");
     };
@@ -217,7 +190,7 @@ fn build_plugin(
     if !src.exists() {
         panic!("expected cdylib at {} after build", src.display());
     }
-    let dest = fixture_dir.join(&dest_name);
+    let dest = fixture_dir.join(&so_name);
     fs::copy(&src, &dest)
         .unwrap_or_else(|err| panic!("copy {} → {}: {err}", src.display(), dest.display()));
 }

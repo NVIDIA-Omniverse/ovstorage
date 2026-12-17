@@ -20,9 +20,14 @@
  *     `RTLD_*` flags the drivers pass, over LoadLibraryW / GetProcAddress /
  *     FreeLibrary;
  *   - the small file helpers `ovc_test_remove_file` / `ovc_test_remove_dir` /
- *     `ovc_test_strerror`, which are spelled with their own names rather than
- *     as `unlink` / `rmdir` / `strerror` because their Win32 semantics differ
- *     (each caller #defines the POSIX spelling onto them if it wants to).
+ *     `ovc_test_fopen` / `ovc_test_strerror`, which are spelled with their
+ *     own names rather than as `unlink` / `rmdir` / `fopen` / `strerror`
+ *     because their Win32 semantics differ (each caller #defines the POSIX
+ *     spelling onto them if it wants to). The removals go through the C
+ *     source's own Win32 primitives, so a test's cleanup outlives a scanner's
+ *     brief hold exactly as the library does, and report the errno the
+ *     library would; `ovc_test_fopen` opens a handle no child process
+ *     inherits.
  *
  * Deliberately NOT covered, among others: `pthread_cond_broadcast`, thread
  * attributes, cancellation, `pthread_rwlock_*`, `pthread_key_*`, and
@@ -47,6 +52,8 @@
  * pulling <string.h> in transitively. */
 #include <string.h>
 #include <windows.h>
+
+#include "../../../../ovstorage-c-source/src/win32_file_primitives.h"
 
 typedef SRWLOCK pthread_mutex_t;
 typedef CONDITION_VARIABLE pthread_cond_t;
@@ -178,6 +185,38 @@ static inline wchar_t *ovc_test_wide_path(const char *path)
     return wide;
 }
 
+/* How long the test cleanup helpers below wait for another process to let
+ * go of a name before reporting the removal as failed. The primitives remove
+ * a name at once whenever its holders share delete (a scanner does), so this
+ * only waits out a holder that does not, as a test that holds a file on
+ * purpose does; under Defender on a loaded runner a fresh file's scan has
+ * been seen to last more than 2 s. */
+#define OVC_TEST_HELD_NAME_WAIT_NS UINT64_C(10000000000)
+
+/* Report on stderr which call of a removal failed and its raw Win32 error
+ * (ovc_win32_failure_format), so a cleanup failure names its cause rather
+ * than only the errno its caller prints. An absent name is the expected
+ * answer of a best-effort cleanup and is not reported. */
+static inline void ovc_test_report_removal_failure(const char *operation,
+                                                   const char *path,
+                                                   DWORD error)
+{
+    ovc_win32_failure failure;
+    char detail[256];
+
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+        return;
+    }
+    failure = ovc_win32_last_failure();
+    (void)fprintf(stderr, "%s `%s`: %s\n", operation, path,
+                  ovc_win32_failure_format(&failure, detail, sizeof(detail)));
+}
+
+/* Remove a file, waiting out a hold for OVC_TEST_HELD_NAME_WAIT_NS.
+ * Both "absent" codes occur and both map to ENOENT: the leaf being absent
+ * reports ERROR_FILE_NOT_FOUND, an absent parent component
+ * ERROR_PATH_NOT_FOUND. Callers treat these removals as best-effort cleanup
+ * keyed on ENOENT. */
 static inline int ovc_test_remove_file(const char *path)
 {
     wchar_t *wide;
@@ -187,23 +226,23 @@ static inline int ovc_test_remove_file(const char *path)
     if (wide == NULL) {
         return -1;
     }
-    if (DeleteFileW(wide) != 0) {
+    if (ovc_win32_delete_file(wide,
+                              ovc_win32_transient_deadline_after(
+                                  OVC_TEST_HELD_NAME_WAIT_NS))) {
         free(wide);
         return 0;
     }
     error = GetLastError();
+    ovc_test_report_removal_failure("remove file", path, error);
     free(wide);
-    /* Both codes mean "absent" and both occur: the leaf being absent reports
-     * ERROR_FILE_NOT_FOUND, an absent parent component reports
-     * ERROR_PATH_NOT_FOUND.  Callers treat these removals as best-effort
-     * cleanup keyed on ENOENT, so folding either into EIO would turn an
-     * already-absent path into a hard error. */
-    errno = (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-                ? ENOENT
-                : EIO;
+    errno = ovc_win32_errno_for(error);
     return -1;
 }
 
+/* Remove an empty directory, waiting out a hold for
+ * OVC_TEST_HELD_NAME_WAIT_NS. RemoveDirectoryW reports an absent leaf as
+ * ERROR_FILE_NOT_FOUND and an absent parent component as
+ * ERROR_PATH_NOT_FOUND; both map to ENOENT. */
 static inline int ovc_test_remove_dir(const char *path)
 {
     wchar_t *wide;
@@ -213,20 +252,48 @@ static inline int ovc_test_remove_dir(const char *path)
     if (wide == NULL) {
         return -1;
     }
-    if (RemoveDirectoryW(wide) != 0) {
+    if (ovc_win32_remove_directory(wide,
+                                   ovc_win32_transient_deadline_after(
+                                       OVC_TEST_HELD_NAME_WAIT_NS))) {
         free(wide);
         return 0;
     }
     error = GetLastError();
+    ovc_test_report_removal_failure("remove directory", path, error);
     free(wide);
-    /* RemoveDirectoryW reports an absent leaf directory as
-     * ERROR_FILE_NOT_FOUND, not ERROR_PATH_NOT_FOUND; the latter means an
-     * absent parent component.  The absent leaf is the common cleanup case,
-     * so accepting only one of the two would map it to EIO. */
-    errno = (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-                ? ENOENT
-                : EIO;
+    errno = ovc_win32_errno_for(error);
     return -1;
+}
+
+/* fopen for a UTF-8 path whose handle no child process inherits (the CRT's
+ * "N" mode). These drivers run beside contracts that start child processes;
+ * a child that inherits a handle to a fixture keeps it open, refusing every
+ * delete or rename of the name, for as long as the child runs. `mode` is
+ * "r", "w" or "a", with or without "b"; the stream is always binary. */
+static inline FILE *ovc_test_fopen(const char *path, const char *mode)
+{
+    wchar_t *wide;
+    FILE *file;
+    errno_t opened;
+
+    wide = ovc_test_wide_path(path);
+    if (wide == NULL) {
+        return NULL;
+    }
+    file = NULL;
+    switch (mode[0]) {
+    case 'r':
+        opened = _wfopen_s(&file, wide, L"rbN");
+        break;
+    case 'a':
+        opened = _wfopen_s(&file, wide, L"abN");
+        break;
+    default:
+        opened = _wfopen_s(&file, wide, L"wbN");
+        break;
+    }
+    free(wide);
+    return opened == 0 ? file : NULL;
 }
 
 static inline const char *ovc_test_strerror(int error)

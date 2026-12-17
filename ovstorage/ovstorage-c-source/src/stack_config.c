@@ -24,6 +24,11 @@
 #include <string.h>
 #include <wchar.h>
 
+#if defined(__APPLE__)
+/* Darwin declares strtod_l only through its extended-locale header. */
+#include <xlocale.h>
+#endif
+
 #if !defined(_WIN32)
 #include <sys/stat.h>
 extern char **environ;
@@ -189,8 +194,8 @@ static bool ovc_config_append_value(ovc_config_text *text,
                                     const toml_datum_t *datum,
                                     unsigned depth);
 
-static OvStorage_Status ovc_config_error(OvStorage_Error *out_error,
-                                         OvStorage_Status status,
+static ovstorage_status_t ovc_config_error(ovstorage_error_t *out_error,
+                                         ovstorage_status_t status,
                                          const char *format,
                                          ...)
 {
@@ -201,7 +206,7 @@ static OvStorage_Status ovc_config_error(OvStorage_Error *out_error,
     if (out_error == NULL) {
         return status;
     }
-    ovstorage_error_clear(out_error);
+    ovstorage_clear_error(out_error);
     out_error->code = status;
     out_error->code_name = ovc_status_code_name(status);
     if (format == NULL) {
@@ -221,9 +226,9 @@ static OvStorage_Status ovc_config_error(OvStorage_Error *out_error,
     return status;
 }
 
-static void ovc_config_success(OvStorage_Error *out_error)
+static void ovc_config_success(ovstorage_error_t *out_error)
 {
-    ovstorage_error_clear(out_error);
+    ovstorage_clear_error(out_error);
 }
 
 static char *ovc_config_duplicate(const char *value)
@@ -450,9 +455,9 @@ static bool ovc_config_datum_string_valid(const toml_datum_t *datum)
            ovc_config_slice_valid(datum->u.str.ptr, datum->u.str.len);
 }
 
-static OvStorage_Status ovc_config_validate_schema(
+static ovstorage_status_t ovc_config_validate_schema(
     const toml_result_t *document,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     const toml_datum_t *ovstorage;
     const toml_datum_t *root;
@@ -464,28 +469,38 @@ static OvStorage_Status ovc_config_validate_schema(
     if (document == NULL || !document->ok ||
         document->toptab.type != TOML_TABLE) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "parsed TOML has no top-level table");
     }
     ovstorage = ovc_config_table_get(document->toptab, "ovstorage");
     if (ovstorage == NULL) {
-        return OvStorage_Status_Ok;
+        return OVSTORAGE_STATUS_OK;
     }
     if (ovstorage->type != TOML_TABLE) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "invalid ovstorage config: 'ovstorage' must be a table");
+    }
+    {
+        const char *keys[] = {"product_name", "product_version"};
+        for (index = 0; index < 2; ++index) {
+            const toml_datum_t *value = ovc_config_table_get(*ovstorage, keys[index]);
+            if (value != NULL && !ovc_config_datum_string_valid(value)) {
+                return ovc_config_error(out_error, OVSTORAGE_STATUS_INVALID_ARGUMENT,
+                                        "ovstorage.%s must be a UTF-8 string without NUL bytes", keys[index]);
+            }
+        }
     }
     root = ovc_config_table_get(*ovstorage, "root");
     if (root != NULL && !ovc_config_datum_string_valid(root)) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "invalid ovstorage config: 'ovstorage.root' must be a UTF-8 string without NUL bytes");
     }
     layers = ovc_config_table_get(*ovstorage, "layers");
     if (layers != NULL && layers->type != TOML_TABLE) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "invalid ovstorage config: 'ovstorage.layers' must be a table");
     }
     if (layers != NULL) {
@@ -497,13 +512,13 @@ static OvStorage_Status ovc_config_validate_schema(
 
             if (!ovc_config_key_valid(*layers, index)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: a layer name is not a UTF-8 C string");
             }
             layer = &layers->u.tab.value[index];
             if (layer->type != TOML_TABLE) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: every 'ovstorage.layers' entry must be a table");
             }
             kind = ovc_config_table_get(*layer, "kind");
@@ -511,17 +526,17 @@ static OvStorage_Status ovc_config_validate_schema(
             children = ovc_config_table_get(*layer, "children");
             if (kind != NULL && !ovc_config_datum_string_valid(kind)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: layer 'kind' must be a UTF-8 string without NUL bytes");
             }
             if (inner != NULL && !ovc_config_datum_string_valid(inner)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: layer 'inner' must be a UTF-8 string without NUL bytes");
             }
             if (children != NULL && children->type != TOML_ARRAY) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: layer 'children' must be an array of strings");
             }
             if (children != NULL) {
@@ -530,7 +545,7 @@ static OvStorage_Status ovc_config_validate_schema(
                     if (!ovc_config_datum_string_valid(
                             &children->u.arr.elem[child_index])) {
                         return ovc_config_error(out_error,
-                                                OvStorage_Status_InvalidArgument,
+                                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                                 "invalid ovstorage config: layer 'children' must be an array of UTF-8 strings without NUL bytes");
                     }
                 }
@@ -540,7 +555,7 @@ static OvStorage_Status ovc_config_validate_schema(
     connections = ovc_config_table_get(*ovstorage, "connections");
     if (connections != NULL && connections->type != TOML_ARRAY) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "invalid ovstorage config: 'ovstorage.connections' must be an array of tables");
     }
     if (connections != NULL) {
@@ -555,7 +570,7 @@ static OvStorage_Status ovc_config_validate_schema(
             connection = &connections->u.arr.elem[index];
             if (connection->type != TOML_TABLE) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: every connection must be a table");
             }
             backend_kind = ovc_config_table_get(*connection, "backend_kind");
@@ -565,28 +580,28 @@ static OvStorage_Status ovc_config_validate_schema(
             credentials = ovc_config_table_get(*connection, "credentials");
             if (!ovc_config_datum_string_valid(backend_kind)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: every connection needs a UTF-8 string 'backend_kind'");
             }
             if (target != NULL && !ovc_config_datum_string_valid(target)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: connection 'target' must be a UTF-8 string without NUL bytes");
             }
             if (display_name != NULL &&
                 !ovc_config_datum_string_valid(display_name)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: connection 'display_name' must be a UTF-8 string without NUL bytes");
             }
             if (config != NULL && config->type != TOML_TABLE) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: connection 'config' must be a table");
             }
             if (credentials != NULL && credentials->type != TOML_TABLE) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "invalid ovstorage config: connection 'credentials' must be a table of strings");
             }
             if (credentials != NULL) {
@@ -597,61 +612,61 @@ static OvStorage_Status ovc_config_validate_schema(
                         !ovc_config_datum_string_valid(
                             &credentials->u.tab.value[child_index])) {
                         return ovc_config_error(out_error,
-                                                OvStorage_Status_InvalidArgument,
+                                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                                 "invalid ovstorage config: connection credentials must map UTF-8 string keys to strings");
                     }
                 }
             }
         }
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_config_adopt_result(
+static ovstorage_status_t ovc_config_adopt_result(
     toml_result_t document,
-    OvStorage_StackConfig **out_config,
-    OvStorage_Error *out_error)
+    ovstorage_stack_config_t **out_config,
+    ovstorage_error_t *out_error)
 {
-    OvStorage_StackConfig *config;
-    OvStorage_Status status;
+    ovstorage_stack_config_t *config;
+    ovstorage_status_t status;
 
     status = ovc_config_validate_schema(&document, out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         ovc_toml_free(document);
         return status;
     }
-    config = (OvStorage_StackConfig *)malloc(sizeof(*config));
+    config = (ovstorage_stack_config_t *)malloc(sizeof(*config));
     if (config == NULL) {
         ovc_toml_free(document);
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory retaining parsed ovstorage config");
     }
     config->document = document;
     *out_config = config;
     ovc_config_success(out_error);
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_config_parse(const char *source,
+static ovstorage_status_t ovc_config_parse(const char *source,
                                          size_t source_length,
                                          const char *source_name,
                                          toml_result_t *out_document,
-                                         OvStorage_Error *out_error)
+                                         ovstorage_error_t *out_error)
 {
     toml_result_t document;
     char parser_error[sizeof(document.errmsg)];
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     memset(out_document, 0, sizeof(*out_document));
     if (source_length > (size_t)INT_MAX) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "ovstorage config is larger than the parser limit");
     }
     if (!ovc_utf8_is_valid(source, source_length)) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "ovstorage config is not valid UTF-8");
     }
     document = ovc_toml_parse_named(source,
@@ -659,8 +674,8 @@ static OvStorage_Status ovc_config_parse(const char *source,
                                     source_name);
     if (!document.ok) {
         status = strstr(document.errmsg, "out of memory") == NULL
-                     ? OvStorage_Status_InvalidArgument
-                     : OvStorage_Status_Internal;
+                     ? OVSTORAGE_STATUS_INVALID_ARGUMENT
+                     : OVSTORAGE_STATUS_INTERNAL;
         memcpy(parser_error, document.errmsg, sizeof(parser_error));
         parser_error[sizeof(parser_error) - 1] = '\0';
         ovc_toml_free(document);
@@ -673,26 +688,26 @@ static OvStorage_Status ovc_config_parse(const char *source,
                                 parser_error);
     }
     *out_document = document;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-OvStorage_Status ovstorage_stack_config_from_toml_str(
+ovstorage_status_t ovstorage_create_stack_config_from_toml_string(
     const char *toml,
-    OvStorage_StackConfig **out_config,
-    OvStorage_Error *out_error)
+    ovstorage_stack_config_t **out_config,
+    ovstorage_error_t *out_error)
 {
     toml_result_t document;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     if (out_config == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "out_config must not be null");
     }
     *out_config = NULL;
     if (toml == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "toml must not be null");
     }
     status = ovc_config_parse(toml,
@@ -700,7 +715,7 @@ OvStorage_Status ovstorage_stack_config_from_toml_str(
                               NULL,
                               &document,
                               out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     return ovc_config_adopt_result(document, out_config, out_error);
@@ -708,29 +723,13 @@ OvStorage_Status ovstorage_stack_config_from_toml_str(
 
 static FILE *ovc_config_open_file(const char *path)
 {
-#if defined(_WIN32)
-    wchar_t *wide;
-    FILE *file;
-
-    wide = ovc_utf8_to_wide(path);
-    if (wide == NULL) {
-        return NULL;
-    }
-    file = NULL;
-    if (_wfopen_s(&file, wide, L"rb") != 0) {
-        file = NULL;
-    }
-    free(wide);
-    return file;
-#else
-    return fopen(path, "rb");
-#endif
+    return ovc_file_open_read_stream(path);
 }
 
-static OvStorage_Status ovc_config_read_file(const char *path,
+static ovstorage_status_t ovc_config_read_file(const char *path,
                                              char **out_data,
                                              size_t *out_length,
-                                             OvStorage_Error *out_error)
+                                             ovstorage_error_t *out_error)
 {
     FILE *file;
     char *data;
@@ -746,7 +745,7 @@ static OvStorage_Status ovc_config_read_file(const char *path,
     if (file == NULL) {
         saved_error = errno;
         return ovc_config_error(out_error,
-                                OvStorage_Status_NotFound,
+                                OVSTORAGE_STATUS_NOT_FOUND,
                                 "could not read %s: %s",
                                 path,
                                 ovc_config_strerror(saved_error));
@@ -756,7 +755,7 @@ static OvStorage_Status ovc_config_read_file(const char *path,
     if (data == NULL) {
         (void)fclose(file);
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory reading %s",
                                 path);
     }
@@ -768,7 +767,7 @@ static OvStorage_Status ovc_config_read_file(const char *path,
                 free(data);
                 (void)fclose(file);
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_InvalidArgument,
+                                        OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                         "ovstorage config %s is larger than the parser limit",
                                         path);
             }
@@ -779,7 +778,7 @@ static OvStorage_Status ovc_config_read_file(const char *path,
                 free(data);
                 (void)fclose(file);
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "out of memory reading %s",
                                         path);
             }
@@ -800,7 +799,7 @@ static OvStorage_Status ovc_config_read_file(const char *path,
         free(data);
         (void)fclose(file);
         return ovc_config_error(out_error,
-                                OvStorage_Status_NotFound,
+                                OVSTORAGE_STATUS_NOT_FOUND,
                                 "could not read %s: %s",
                                 path,
                                 ovc_config_strerror(saved_error));
@@ -809,7 +808,7 @@ static OvStorage_Status ovc_config_read_file(const char *path,
     data[length] = '\0';
     *out_data = data;
     *out_length = length;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static bool ovc_config_env_has_prefix(const char *entry)
@@ -903,10 +902,10 @@ static void ovc_config_env_entries_clear(ovc_config_env_entry *entries,
     free(entries);
 }
 
-static OvStorage_Status ovc_config_collect_environment(
+static ovstorage_status_t ovc_config_collect_environment(
     ovc_config_env_entry **out_entries,
     size_t *out_length,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     ovc_config_env_entry *entries;
     size_t length;
@@ -924,7 +923,7 @@ static OvStorage_Status ovc_config_collect_environment(
         environment = GetEnvironmentStringsW();
         if (environment == NULL) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "could not enumerate OVSTORAGE__ environment variables");
         }
         cursor = environment;
@@ -937,7 +936,7 @@ static OvStorage_Status ovc_config_collect_environment(
                 FreeEnvironmentStringsW(environment);
                 ovc_config_env_entries_clear(entries, length);
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "could not decode an environment variable as UTF-8");
             }
             if (ovc_config_env_has_prefix(copy)) {
@@ -950,7 +949,7 @@ static OvStorage_Status ovc_config_collect_environment(
                     FreeEnvironmentStringsW(environment);
                     ovc_config_env_entries_clear(entries, length);
                     return ovc_config_error(out_error,
-                                            OvStorage_Status_Internal,
+                                            OVSTORAGE_STATUS_INTERNAL,
                                             "out of memory reading OVSTORAGE__ environment variables");
                 }
             } else {
@@ -981,7 +980,7 @@ static OvStorage_Status ovc_config_collect_environment(
                 free(copy);
                 ovc_config_env_entries_clear(entries, length);
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "out of memory reading OVSTORAGE__ environment variables");
             }
         }
@@ -989,7 +988,7 @@ static OvStorage_Status ovc_config_collect_environment(
 #endif
     *out_entries = entries;
     *out_length = length;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static bool ovc_config_append_env_key(ovc_config_text *text,
@@ -1466,10 +1465,10 @@ static bool ovc_config_env_key_is_ascii(const char *key, size_t key_length)
     return true;
 }
 
-static OvStorage_Status ovc_config_environment_overlay(
+static ovstorage_status_t ovc_config_environment_overlay(
     toml_result_t *out_overlay,
     bool *out_has_overlay,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     ovc_config_env_entry *entries;
     size_t entry_count;
@@ -1485,7 +1484,7 @@ static OvStorage_Status ovc_config_environment_overlay(
     toml_result_t parsed;
     toml_result_t merged;
     bool has_overlay;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     memset(out_overlay, 0, sizeof(*out_overlay));
     *out_has_overlay = false;
@@ -1497,7 +1496,7 @@ static OvStorage_Status ovc_config_environment_overlay(
     status = ovc_config_collect_environment(&entries,
                                             &entry_count,
                                             out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     for (index = 0; index < entry_count; ++index) {
@@ -1506,7 +1505,7 @@ static OvStorage_Status ovc_config_environment_overlay(
                         '=');
         if (equals == NULL) {
             status = ovc_config_error(out_error,
-                                      OvStorage_Status_InvalidArgument,
+                                      OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                       "invalid OVSTORAGE__ environment key");
             goto fail;
         }
@@ -1523,14 +1522,14 @@ static OvStorage_Status ovc_config_environment_overlay(
         if (source_name == NULL) {
             status = ovc_config_error(
                 out_error,
-                OvStorage_Status_Internal,
+                OVSTORAGE_STATUS_INTERNAL,
                 "out of memory applying OVSTORAGE__ environment variables");
             goto fail;
         }
         if (!ovc_config_env_key_is_ascii(key, key_length)) {
             status = ovc_config_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "environment key '%s' uses a non-ASCII OVSTORAGE__ path",
                 source_name);
             free(source_name);
@@ -1539,7 +1538,7 @@ static OvStorage_Status ovc_config_environment_overlay(
         if (!ovc_utf8_is_valid(value, value_length)) {
             status = ovc_config_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "environment value for '%s' is not valid UTF-8",
                 source_name);
             free(source_name);
@@ -1553,7 +1552,7 @@ static OvStorage_Status ovc_config_environment_overlay(
             !ovc_config_text_append_char(&document, '\n')) {
             status = ovc_config_error(
                 out_error,
-                OvStorage_Status_Internal,
+                OVSTORAGE_STATUS_INTERNAL,
                 "out of memory applying environment key '%s'",
                 source_name);
             free(source_name);
@@ -1565,7 +1564,7 @@ static OvStorage_Status ovc_config_environment_overlay(
                                   &parsed,
                                   out_error);
         ovc_config_text_clear(&document, true);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             free(source_name);
             goto fail;
         }
@@ -1580,8 +1579,8 @@ static OvStorage_Status ovc_config_environment_overlay(
                 char merge_error[sizeof(merged.errmsg)];
 
                 status = strstr(merged.errmsg, "out of memory") == NULL
-                             ? OvStorage_Status_InvalidArgument
-                             : OvStorage_Status_Internal;
+                             ? OVSTORAGE_STATUS_INVALID_ARGUMENT
+                             : OVSTORAGE_STATUS_INTERNAL;
                 memcpy(merge_error, merged.errmsg, sizeof(merge_error));
                 merge_error[sizeof(merge_error) - 1] = '\0';
                 ovc_toml_free(merged);
@@ -1603,7 +1602,7 @@ static OvStorage_Status ovc_config_environment_overlay(
     ovc_config_env_entries_clear(entries, entry_count);
     *out_overlay = overlay;
     *out_has_overlay = has_overlay;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 
 fail:
     ovc_config_text_clear(&document, true);
@@ -1614,10 +1613,10 @@ fail:
     return status;
 }
 
-OvStorage_Status ovstorage_stack_config_from_toml_path(
+ovstorage_status_t ovstorage_create_stack_config_from_toml_path(
     const char *path,
-    OvStorage_StackConfig **out_config,
-    OvStorage_Error *out_error)
+    ovstorage_stack_config_t **out_config,
+    ovstorage_error_t *out_error)
 {
     char *contents;
     size_t contents_length;
@@ -1625,17 +1624,17 @@ OvStorage_Status ovstorage_stack_config_from_toml_path(
     toml_result_t overlay;
     toml_result_t merged;
     bool has_overlay;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     if (out_config == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "out_config must not be null");
     }
     *out_config = NULL;
     if (path == NULL || !ovc_utf8_is_valid(path, strlen(path))) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "path must be a valid UTF-8 string");
     }
     contents = NULL;
@@ -1643,7 +1642,7 @@ OvStorage_Status ovstorage_stack_config_from_toml_path(
                                   &contents,
                                   &contents_length,
                                   out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     status = ovc_config_parse(contents,
@@ -1653,13 +1652,13 @@ OvStorage_Status ovstorage_stack_config_from_toml_path(
                               out_error);
     ovc_secure_zero(contents, contents_length + 1);
     free(contents);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
     status = ovc_config_environment_overlay(&overlay,
                                             &has_overlay,
                                             out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         ovc_toml_free(base);
         return status;
     }
@@ -1673,8 +1672,8 @@ OvStorage_Status ovstorage_stack_config_from_toml_path(
         char merge_error[sizeof(merged.errmsg)];
 
         status = strstr(merged.errmsg, "out of memory") == NULL
-                     ? OvStorage_Status_InvalidArgument
-                     : OvStorage_Status_Internal;
+                     ? OVSTORAGE_STATUS_INVALID_ARGUMENT
+                     : OVSTORAGE_STATUS_INTERNAL;
         memcpy(merge_error, merged.errmsg, sizeof(merge_error));
         merge_error[sizeof(merge_error) - 1] = '\0';
         ovc_toml_free(merged);
@@ -1693,7 +1692,7 @@ static bool ovc_config_path_is_file(const char *path)
     wchar_t *wide;
     DWORD attributes;
 
-    wide = ovc_utf8_to_wide(path);
+    wide = ovc_utf8_path_to_wide(path);
     if (wide == NULL) {
         return false;
     }
@@ -1762,39 +1761,39 @@ static char *ovc_config_default_user_path(void)
     return path;
 }
 
-OvStorage_Status ovstorage_stack_config_from_default_path(
-    OvStorage_StackConfig **out_config,
-    OvStorage_Error *out_error)
+ovstorage_status_t ovstorage_create_stack_config_from_default_path(
+    ovstorage_stack_config_t **out_config,
+    ovstorage_error_t *out_error)
 {
     char *user_path;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     if (out_config == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "out_config must not be null");
     }
     *out_config = NULL;
     if (ovc_config_path_is_file("./ovstorage.toml")) {
-        return ovstorage_stack_config_from_toml_path("./ovstorage.toml",
+        return ovstorage_create_stack_config_from_toml_path("./ovstorage.toml",
                                                      out_config,
                                                      out_error);
     }
     user_path = ovc_config_default_user_path();
     if (user_path == NULL && errno != 0) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "could not resolve the default ovstorage config path: %s",
                                 ovc_config_strerror(errno));
     }
     if (user_path != NULL && !ovc_utf8_is_valid(user_path, strlen(user_path))) {
         free(user_path);
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "the default ovstorage config path is not valid UTF-8");
     }
     if (user_path != NULL && ovc_config_path_is_file(user_path)) {
-        status = ovstorage_stack_config_from_toml_path(user_path,
+        status = ovstorage_create_stack_config_from_toml_path(user_path,
                                                        out_config,
                                                        out_error);
         free(user_path);
@@ -1802,7 +1801,7 @@ OvStorage_Status ovstorage_stack_config_from_default_path(
     }
     free(user_path);
     ovc_config_success(out_error);
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static bool ovc_config_append_timestamp(ovc_config_text *text,
@@ -1984,11 +1983,11 @@ static bool ovc_config_append_value(ovc_config_text *text,
     }
 }
 
-static OvStorage_Status ovc_config_value_create(
+static ovstorage_status_t ovc_config_value_create(
     const char *key,
     const toml_datum_t *datum,
-    OvStorage_ConfigValue **out_value,
-    OvStorage_Error *out_error)
+    ovstorage_config_value_t **out_value,
+    ovstorage_error_t *out_error)
 {
     ovc_config_text serialized;
 
@@ -1997,17 +1996,17 @@ static OvStorage_Status ovc_config_value_create(
     case TOML_STRING:
         if (!ovc_config_datum_string_valid(datum)) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_InvalidArgument,
+                                    OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                     "config field '%s' is not a UTF-8 C string",
                                     key);
         }
-        *out_value = ovstorage_config_value_create_string(datum->u.str.ptr);
+        *out_value = ovstorage_create_config_value_from_string(datum->u.str.ptr);
         break;
     case TOML_INT64:
-        *out_value = ovstorage_config_value_create_int(datum->u.int64);
+        *out_value = ovstorage_create_config_value_from_int(datum->u.int64);
         break;
     case TOML_BOOLEAN:
-        *out_value = ovstorage_config_value_create_bool(datum->u.boolean);
+        *out_value = ovstorage_create_config_value_from_bool(datum->u.boolean);
         break;
     case TOML_ARRAY:
     case TOML_TABLE:
@@ -2020,11 +2019,11 @@ static OvStorage_Status ovc_config_value_create(
             !ovc_config_text_append_char(&serialized, '\n')) {
             ovc_config_text_clear(&serialized, false);
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "config field '%s' could not be serialized",
                                     key);
         }
-        *out_value = ovstorage_config_value_create_toml(serialized.data);
+        *out_value = ovstorage_create_config_value_from_toml(serialized.data);
         ovc_config_text_clear(&serialized, false);
         break;
     case TOML_FP64:
@@ -2035,17 +2034,17 @@ static OvStorage_Status ovc_config_value_create(
     default:
         return ovc_config_error(
             out_error,
-            OvStorage_Status_InvalidArgument,
+            OVSTORAGE_STATUS_INVALID_ARGUMENT,
             "config field '%s' has an unsupported type (only string, integer, boolean, table, and array are accepted)",
             key);
     }
     if (*out_value == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory creating config field '%s'",
                                 key);
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static void ovc_config_plugin_string_clear(OvStoragePlugin_Str *value)
@@ -2250,6 +2249,46 @@ static void ovc_config_empty_layer_list_address_roots(
     on_complete(OvStoragePlugin_FFI_STATUS_OK, result, NULL, user_data);
 }
 
+/* Only the empty Layer's own name answers Unsupported; any other name is
+ * NotFound, matching the Rust `Layer::update_layer_config` default. */
+static void ovc_config_empty_layer_update_layer_config(
+    void *state,
+    const OvStoragePlugin_UpdateLayerConfigRequest *request,
+    const OvStoragePlugin_CancelTokenFFI *cancel,
+    OvStoragePlugin_OnComplete on_complete,
+    void *user_data)
+{
+    bool owned;
+
+    (void)state;
+    (void)cancel;
+    if (request == NULL || request->struct_size < sizeof(*request)) {
+        ovstorage_plugin_update_layer_config_request_release(request);
+        on_complete(
+            OvStoragePlugin_FFI_STATUS_ERR,
+            NULL,
+            ovc_config_plugin_error(
+                OvStoragePlugin_ErrorCode_InvalidArgument,
+                "empty update_layer_config request struct_size is too small"),
+            user_data);
+        return;
+    }
+    owned = request->target.ptr != NULL &&
+            request->target.len == sizeof(g_ovc_config_empty_kind) - 1 &&
+            memcmp(request->target.ptr,
+                   g_ovc_config_empty_kind,
+                   sizeof(g_ovc_config_empty_kind) - 1) == 0;
+    ovstorage_plugin_update_layer_config_request_release(request);
+    on_complete(OvStoragePlugin_FFI_STATUS_ERR,
+                NULL,
+                ovc_config_plugin_error(
+                    owned ? OvStoragePlugin_ErrorCode_Unsupported
+                          : OvStoragePlugin_ErrorCode_NotFound,
+                    owned ? "empty Layer configuration is not mutable at runtime"
+                          : "target layer not found"),
+                user_data);
+}
+
 static void ovc_config_empty_layer_list_connections(
     void *state,
     const OvStoragePlugin_ListConnectionsRequest *request,
@@ -2337,6 +2376,8 @@ static OvStoragePlugin_FfiStatus ovc_config_empty_create_backend(
     layer->vtable.list_address_roots =
         ovc_config_empty_layer_list_address_roots;
     layer->vtable.list_connections = ovc_config_empty_layer_list_connections;
+    layer->vtable.update_layer_config =
+        ovc_config_empty_layer_update_layer_config;
     out->state = layer;
     out->vtable = &layer->vtable;
     return OvStoragePlugin_FFI_STATUS_OK;
@@ -2372,21 +2413,21 @@ static const OvStoragePlugin_PluginVTableV1
         .create_router = NULL,
 };
 
-static OvStorage_Status ovc_config_make_empty_stack(
-    OvStorage_Stack **out_stack,
-    OvStorage_Error *out_error)
+static ovstorage_status_t ovc_config_make_empty_stack(
+    ovstorage_stack_t **out_stack,
+    ovstorage_error_t *out_error)
 {
-    OvStorage_Registry *registry;
-    OvStorage_Stack *stack;
-    OvStorage_Status status;
+    ovstorage_registry_t *registry;
+    ovstorage_stack_t *stack;
+    ovstorage_status_t status;
 
-    registry = ovstorage_registry_create();
-    stack = ovstorage_stack_create();
+    registry = ovstorage_create_registry();
+    stack = ovstorage_create_stack();
     if (registry == NULL || stack == NULL) {
-        ovstorage_registry_destroy(registry);
-        ovstorage_stack_destroy(stack);
+        ovstorage_destroy_registry(registry);
+        ovstorage_destroy_stack(stack);
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory creating the empty stack");
     }
     status = ovc_registry_register_builtin_kind(
@@ -2395,25 +2436,25 @@ static OvStorage_Status ovc_config_make_empty_stack(
         NULL,
         &g_ovc_config_empty_plugin_vtable,
         out_error);
-    if (status == OvStorage_Status_Ok) {
-        status = ovstorage_stack_add_layer(stack,
+    if (status == OVSTORAGE_STATUS_OK) {
+        status = ovstorage_add_layer_to_stack(stack,
                                            registry,
                                            OVC_EMPTY_KIND,
                                            OVC_EMPTY_KIND,
                                            out_error);
     }
-    if (status == OvStorage_Status_Ok) {
-        status = ovstorage_stack_set_root(stack,
+    if (status == OVSTORAGE_STATUS_OK) {
+        status = ovstorage_set_stack_root(stack,
                                           OVC_EMPTY_KIND,
                                           out_error);
     }
-    ovstorage_registry_destroy(registry);
-    if (status != OvStorage_Status_Ok) {
-        ovstorage_stack_destroy(stack);
+    ovstorage_destroy_registry(registry);
+    if (status != OVSTORAGE_STATUS_OK) {
+        ovstorage_destroy_stack(stack);
         return status;
     }
     *out_stack = stack;
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static void ovc_config_string_array_clear(char **strings, size_t length)
@@ -2441,11 +2482,11 @@ static const char *ovc_config_removed_layer_kind_help(const char *kind)
     return NULL;
 }
 
-static OvStorage_Status ovc_config_add_layers(
-    OvStorage_Stack *stack,
-    const OvStorage_Registry *registry,
+static ovstorage_status_t ovc_config_add_layers(
+    ovstorage_stack_t *stack,
+    const ovstorage_registry_t *registry,
     const toml_datum_t *layers,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     int index;
 
@@ -2454,7 +2495,7 @@ static OvStorage_Status ovc_config_add_layers(
         const toml_datum_t *kind_value;
         char *instance_id;
         char *kind;
-        OvStorage_Status status;
+        ovstorage_status_t status;
 
         layer = &layers->u.tab.value[index];
         kind_value = ovc_config_table_get(*layer, "kind");
@@ -2472,48 +2513,48 @@ static OvStorage_Status ovc_config_add_layers(
             free(instance_id);
             free(kind);
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "out of memory resolving a layer declaration");
         }
-        status = ovstorage_stack_add_layer(stack,
+        status = ovstorage_add_layer_to_stack(stack,
                                            registry,
                                            instance_id,
                                            kind,
                                            out_error);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             const char *migration;
 
             migration = ovc_config_removed_layer_kind_help(kind);
             if (migration != NULL) {
                 status = ovc_config_error(out_error,
-                                          OvStorage_Status_InvalidArgument,
+                                          OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                           "%s",
                                           migration);
             }
         }
         free(instance_id);
         free(kind);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return status;
         }
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_config_configure_layer(
-    OvStorage_Stack *stack,
+static ovstorage_status_t ovc_config_configure_layer(
+    ovstorage_stack_t *stack,
     const char *instance_id,
     const toml_datum_t *layer,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     int index;
     const toml_datum_t *inner;
     const toml_datum_t *children;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     for (index = 0; index < layer->u.tab.size; ++index) {
         char *key;
-        OvStorage_ConfigValue *value;
+        ovstorage_config_value_t *value;
 
         if (ovc_config_key_equals(*layer, index, "kind") ||
             ovc_config_key_equals(*layer, index, "inner") ||
@@ -2522,14 +2563,14 @@ static OvStorage_Status ovc_config_configure_layer(
         }
         if (!ovc_config_key_valid(*layer, index)) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_InvalidArgument,
+                                    OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                     "a layer config key is not a UTF-8 C string");
         }
         key = ovc_config_slice_duplicate(layer->u.tab.key[index],
                                          (size_t)layer->u.tab.len[index]);
         if (key == NULL) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "out of memory resolving a layer config key");
         }
         value = NULL;
@@ -2537,15 +2578,15 @@ static OvStorage_Status ovc_config_configure_layer(
                                          &layer->u.tab.value[index],
                                          &value,
                                          out_error);
-        if (status == OvStorage_Status_Ok) {
-            status = ovstorage_stack_add_layer_config(stack,
+        if (status == OVSTORAGE_STATUS_OK) {
+            status = ovstorage_add_layer_config_to_stack(stack,
                                                       instance_id,
                                                       key,
                                                       value,
                                                       out_error);
         }
-        if (status != OvStorage_Status_Ok) {
-            ovstorage_config_value_destroy(value);
+        if (status != OVSTORAGE_STATUS_OK) {
+            ovstorage_destroy_config_value(value);
             free(key);
             return status;
         }
@@ -2559,15 +2600,15 @@ static OvStorage_Status ovc_config_configure_layer(
                                               (size_t)inner->u.str.len);
         if (inner_id == NULL) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "out of memory resolving a wrapper edge");
         }
-        status = ovstorage_stack_set_inner(stack,
+        status = ovstorage_set_stack_inner(stack,
                                            instance_id,
                                            inner_id,
                                            out_error);
         free(inner_id);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return status;
         }
     }
@@ -2580,13 +2621,13 @@ static OvStorage_Status ovc_config_configure_layer(
         child_count = (size_t)children->u.arr.size;
         if (child_count > SIZE_MAX / sizeof(*child_ids)) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "router child count overflow");
         }
         child_ids = (char **)calloc(child_count, sizeof(*child_ids));
         if (child_ids == NULL) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "out of memory resolving router edges");
         }
         for (child_index = 0; child_index < child_count; ++child_index) {
@@ -2599,41 +2640,41 @@ static OvStorage_Status ovc_config_configure_layer(
             if (child_ids[child_index] == NULL) {
                 ovc_config_string_array_clear(child_ids, child_count);
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "out of memory resolving router edges");
             }
         }
-        status = ovstorage_stack_set_children(
+        status = ovstorage_set_stack_children(
             stack,
             instance_id,
             (const char *const *)child_ids,
             child_count,
             out_error);
         ovc_config_string_array_clear(child_ids, child_count);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return status;
         }
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_config_configure_layers(
-    OvStorage_Stack *stack,
+static ovstorage_status_t ovc_config_configure_layers(
+    ovstorage_stack_t *stack,
     const toml_datum_t *layers,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     int index;
 
     for (index = 0; index < layers->u.tab.size; ++index) {
         char *instance_id;
-        OvStorage_Status status;
+        ovstorage_status_t status;
 
         instance_id = ovc_config_slice_duplicate(
             layers->u.tab.key[index],
             (size_t)layers->u.tab.len[index]);
         if (instance_id == NULL) {
             return ovc_config_error(out_error,
-                                    OvStorage_Status_Internal,
+                                    OVSTORAGE_STATUS_INTERNAL,
                                     "out of memory resolving a layer name");
         }
         status = ovc_config_configure_layer(stack,
@@ -2641,11 +2682,11 @@ static OvStorage_Status ovc_config_configure_layers(
                                             &layers->u.tab.value[index],
                                             out_error);
         free(instance_id);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return status;
         }
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
 static bool ovc_config_env_ref_at(const char *value,
@@ -2682,11 +2723,11 @@ static bool ovc_config_env_ref_at(const char *value,
     return true;
 }
 
-static OvStorage_Status ovc_config_resolve_credential(
+static ovstorage_status_t ovc_config_resolve_credential(
     const char *key,
     const toml_datum_t *raw,
     ovc_config_text *out_value,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     size_t cursor;
     size_t literal_start;
@@ -2709,7 +2750,7 @@ static OvStorage_Status ovc_config_resolve_credential(
                                           raw->u.str.ptr + literal_start,
                                           cursor - literal_start)) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "out of memory resolving credential '%s'",
                                         key);
             }
@@ -2717,20 +2758,20 @@ static OvStorage_Status ovc_config_resolve_credential(
                                               name_end - cursor - 2);
             if (name == NULL) {
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "out of memory resolving credential '%s'",
                                         key);
             }
             errno = 0;
             environment_value = ovc_env_dup(name);
             if (environment_value == NULL) {
-                OvStorage_Status status;
+                ovstorage_status_t status;
 
                 /* The application C ABI deliberately maps the plugin
                  * NotConfigured bucket to NotFound (see values.c). */
-                status = errno == 0 ? OvStorage_Status_NotFound
-                                    : OvStorage_Status_Internal;
-                if (status == OvStorage_Status_Internal) {
+                status = errno == 0 ? OVSTORAGE_STATUS_NOT_FOUND
+                                    : OVSTORAGE_STATUS_INTERNAL;
+                if (status == OVSTORAGE_STATUS_INTERNAL) {
                     (void)ovc_config_error(
                         out_error,
                         status,
@@ -2754,12 +2795,12 @@ static OvStorage_Status ovc_config_resolve_credential(
                 ovc_secure_zero(environment_value, environment_length + 1);
                 free(environment_value);
                 (void)ovc_config_error(out_error,
-                                       OvStorage_Status_NotFound,
+                                       OVSTORAGE_STATUS_NOT_FOUND,
                                        "credential '%s': env var '%s' is not valid UTF-8",
                                        key,
                                        name);
                 free(name);
-                return OvStorage_Status_NotFound;
+                return OVSTORAGE_STATUS_NOT_FOUND;
             }
             if (!ovc_config_text_append_n(out_value,
                                           environment_value,
@@ -2768,7 +2809,7 @@ static OvStorage_Status ovc_config_resolve_credential(
                 free(environment_value);
                 free(name);
                 return ovc_config_error(out_error,
-                                        OvStorage_Status_Internal,
+                                        OVSTORAGE_STATUS_INTERNAL,
                                         "out of memory resolving credential '%s'",
                                         key);
             }
@@ -2785,28 +2826,28 @@ static OvStorage_Status ovc_config_resolve_credential(
                                   raw->u.str.ptr + literal_start,
                                   (size_t)raw->u.str.len - literal_start)) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory resolving credential '%s'",
                                 key);
     }
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-static OvStorage_Status ovc_config_add_connection(
-    OvStorage_Stack *stack,
+static ovstorage_status_t ovc_config_add_connection(
+    ovstorage_stack_t *stack,
     const toml_datum_t *connection,
-    OvStorage_Error *out_error)
+    ovstorage_error_t *out_error)
 {
     const toml_datum_t *backend_kind;
     const toml_datum_t *target;
     const toml_datum_t *display_name;
     const toml_datum_t *config;
     const toml_datum_t *credentials;
-    OvStorage_ConnectionRequest *request;
+    ovstorage_connection_request_t *request;
     char *backend_kind_string;
     char *target_string;
     int index;
-    OvStorage_Status status;
+    ovstorage_status_t status;
 
     backend_kind = ovc_config_table_get(*connection, "backend_kind");
     target = ovc_config_table_get(*connection, "target");
@@ -2827,31 +2868,31 @@ static OvStorage_Status ovc_config_add_connection(
         free(backend_kind_string);
         free(target_string);
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory resolving a connection declaration");
     }
-    request = ovstorage_connection_request_create(backend_kind_string);
+    request = ovstorage_create_connection_request(backend_kind_string);
     free(backend_kind_string);
     if (request == NULL) {
         free(target_string);
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory creating a connection request");
     }
     if (display_name != NULL) {
-        ovstorage_connection_request_set_display_name(
+        ovstorage_set_connection_request_display_name(
             request,
             display_name->u.str.ptr);
     }
     if (config != NULL) {
         for (index = 0; index < config->u.tab.size; ++index) {
             char *key;
-            OvStorage_ConfigValue *value;
+            ovstorage_config_value_t *value;
 
             if (!ovc_config_key_valid(*config, index)) {
                 status = ovc_config_error(
                     out_error,
-                    OvStorage_Status_InvalidArgument,
+                    OVSTORAGE_STATUS_INVALID_ARGUMENT,
                     "a connection config key is not a UTF-8 C string");
                 goto fail;
             }
@@ -2860,7 +2901,7 @@ static OvStorage_Status ovc_config_add_connection(
             if (key == NULL) {
                 status = ovc_config_error(
                     out_error,
-                    OvStorage_Status_Internal,
+                    OVSTORAGE_STATUS_INTERNAL,
                     "out of memory resolving a connection config key");
                 goto fail;
             }
@@ -2869,18 +2910,18 @@ static OvStorage_Status ovc_config_add_connection(
                                              &config->u.tab.value[index],
                                              &value,
                                              out_error);
-            if (status == OvStorage_Status_Ok &&
-                !ovstorage_connection_request_add_config(request,
+            if (status == OVSTORAGE_STATUS_OK &&
+                !ovstorage_add_config_to_connection_request(request,
                                                          key,
                                                          value)) {
                 status = ovc_config_error(
                     out_error,
-                    OvStorage_Status_Internal,
+                    OVSTORAGE_STATUS_INTERNAL,
                     "could not record connection config field '%s'",
                     key);
             }
-            if (status != OvStorage_Status_Ok) {
-                ovstorage_config_value_destroy(value);
+            if (status != OVSTORAGE_STATUS_OK) {
+                ovstorage_destroy_config_value(value);
                 free(key);
                 goto fail;
             }
@@ -2891,7 +2932,7 @@ static OvStorage_Status ovc_config_add_connection(
         for (index = 0; index < credentials->u.tab.size; ++index) {
             char *key;
             ovc_config_text resolved;
-            OvStorage_SecretValue *secret;
+            ovstorage_secret_value_t *secret;
 
             key = ovc_config_slice_duplicate(
                 credentials->u.tab.key[index],
@@ -2899,7 +2940,7 @@ static OvStorage_Status ovc_config_add_connection(
             if (key == NULL) {
                 status = ovc_config_error(
                     out_error,
-                    OvStorage_Status_Internal,
+                    OVSTORAGE_STATUS_INTERNAL,
                     "out of memory resolving a credential key");
                 goto fail;
             }
@@ -2910,75 +2951,75 @@ static OvStorage_Status ovc_config_add_connection(
                 &resolved,
                 out_error);
             secret = NULL;
-            if (status == OvStorage_Status_Ok) {
-                secret = ovstorage_secret_value_create_bytes(
+            if (status == OVSTORAGE_STATUS_OK) {
+                secret = ovstorage_create_secret_value_from_bytes(
                     (const uint8_t *)resolved.data,
                     resolved.len);
                 if (secret == NULL) {
                     status = ovc_config_error(
                         out_error,
-                        OvStorage_Status_Internal,
+                        OVSTORAGE_STATUS_INTERNAL,
                         "out of memory creating credential '%s'",
                         key);
                 }
             }
-            if (status == OvStorage_Status_Ok &&
-                !ovstorage_connection_request_add_credential(request,
+            if (status == OVSTORAGE_STATUS_OK &&
+                !ovstorage_add_credential_to_connection_request(request,
                                                              key,
                                                              secret)) {
                 status = ovc_config_error(
                     out_error,
-                    OvStorage_Status_Internal,
+                    OVSTORAGE_STATUS_INTERNAL,
                     "could not record credential '%s'",
                     key);
             }
             ovc_config_text_clear(&resolved, true);
-            if (status != OvStorage_Status_Ok) {
-                ovstorage_secret_value_destroy(secret);
+            if (status != OVSTORAGE_STATUS_OK) {
+                ovstorage_destroy_secret_value(secret);
                 free(key);
                 goto fail;
             }
             free(key);
         }
     }
-    status = ovstorage_stack_add_connection(stack,
+    status = ovstorage_add_connection_to_stack(stack,
                                             target_string,
                                             &request,
                                             out_error);
-    ovstorage_connection_request_destroy(request);
+    ovstorage_destroy_connection_request(request);
     free(target_string);
     return status;
 
 fail:
-    ovstorage_connection_request_destroy(request);
+    ovstorage_destroy_connection_request(request);
     free(target_string);
     return status;
 }
 
-static OvStorage_Status ovc_config_make_stack(
-    const OvStorage_StackConfig *config,
-    const OvStorage_Registry *registry,
-    OvStorage_Stack **out_stack,
-    OvStorage_Error *out_error)
+static ovstorage_status_t ovc_config_make_stack(
+    const ovstorage_stack_config_t *config,
+    const ovstorage_registry_t *registry,
+    ovstorage_stack_t **out_stack,
+    ovstorage_error_t *out_error)
 {
     const toml_datum_t *ovstorage;
     const toml_datum_t *layers;
     const toml_datum_t *root;
     const toml_datum_t *connections;
-    OvStorage_Stack *stack;
-    OvStorage_Status status;
+    ovstorage_stack_t *stack;
+    ovstorage_status_t status;
     int index;
     char *root_string;
 
     *out_stack = NULL;
     if (config == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "config must not be null");
     }
     if (registry == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "registry must not be null");
     }
     ovstorage = ovc_config_table_get(config->document.toptab, "ovstorage");
@@ -2992,7 +3033,7 @@ static OvStorage_Status ovc_config_make_stack(
         if (connections != NULL && connections->u.arr.size != 0) {
             return ovc_config_error(
                 out_error,
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "[[ovstorage.connections]] declared but no [ovstorage.layers] to attach them to");
         }
         return ovc_config_make_empty_stack(out_stack, out_error);
@@ -3000,68 +3041,78 @@ static OvStorage_Status ovc_config_make_stack(
     root = ovc_config_table_get(*ovstorage, "root");
     if (root == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "stack has layers but no root is set");
     }
-    stack = ovstorage_stack_create();
+    stack = ovstorage_create_stack();
     if (stack == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory creating a Stack builder");
     }
-    status = ovc_config_add_layers(stack, registry, layers, out_error);
-    if (status == OvStorage_Status_Ok) {
+    {
+        const toml_datum_t *name = ovc_config_table_get(*ovstorage, "product_name");
+        const toml_datum_t *version = ovc_config_table_get(*ovstorage, "product_version");
+        status = ovstorage_set_stack_product_info(stack,
+                    name == NULL ? NULL : name->u.str.ptr,
+                    version == NULL ? NULL : version->u.str.ptr, out_error);
+    }
+    if (status == OVSTORAGE_STATUS_OK) {
+        status = ovc_config_add_layers(stack, registry, layers, out_error);
+    }
+
+    if (status == OVSTORAGE_STATUS_OK) {
         status = ovc_config_configure_layers(stack, layers, out_error);
     }
     root_string = NULL;
-    if (status == OvStorage_Status_Ok) {
+    if (status == OVSTORAGE_STATUS_OK) {
         root_string = ovc_config_slice_duplicate(root->u.str.ptr,
                                                  (size_t)root->u.str.len);
         if (root_string == NULL) {
             status = ovc_config_error(out_error,
-                                      OvStorage_Status_Internal,
+                                      OVSTORAGE_STATUS_INTERNAL,
                                       "out of memory resolving the stack root");
         }
     }
-    if (status == OvStorage_Status_Ok) {
-        status = ovstorage_stack_set_root(stack,
+    if (status == OVSTORAGE_STATUS_OK) {
+        status = ovstorage_set_stack_root(stack,
                                           root_string,
                                           out_error);
     }
     free(root_string);
-    if (status == OvStorage_Status_Ok && connections != NULL) {
+    if (status == OVSTORAGE_STATUS_OK && connections != NULL) {
         for (index = 0; index < connections->u.arr.size; ++index) {
             status = ovc_config_add_connection(
                 stack,
                 &connections->u.arr.elem[index],
                 out_error);
-            if (status != OvStorage_Status_Ok) {
+            if (status != OVSTORAGE_STATUS_OK) {
                 break;
             }
         }
     }
-    if (status != OvStorage_Status_Ok) {
-        ovstorage_stack_destroy(stack);
+    if (status != OVSTORAGE_STATUS_OK) {
+        ovstorage_destroy_stack(stack);
         return status;
     }
     *out_stack = stack;
     ovc_config_success(out_error);
-    return OvStorage_Status_Ok;
+    return OVSTORAGE_STATUS_OK;
 }
 
-OvStorage_Status ovstorage_stack_build_from_config(
-    const OvStorage_StackConfig *config,
-    const OvStorage_Registry *registry,
-    const OvStorage_StackBuildOptions *options,
-    OvStorage_LayerHandle **out_handle,
-    OvStorage_Error *out_error)
+ovstorage_status_t ovstorage_build_stack_from_config_sync(
+    const ovstorage_stack_config_t *config,
+    const ovstorage_registry_t *registry,
+    const ovstorage_stack_build_options_t *options,
+    ovstorage_layer_handle_t **out_handle,
+    ovstorage_error_t *out_error)
 {
-    OvStorage_Stack *stack;
-    OvStorage_Status status;
+    ovstorage_stack_t *stack;
+    ovstorage_status_t status;
 
     if (out_handle == NULL) {
         return ovc_config_error(out_error,
-                                OvStorage_Status_InvalidArgument,
+                                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                                 "out_handle must not be null");
     }
     *out_handle = NULL;
@@ -3070,64 +3121,64 @@ OvStorage_Status ovstorage_stack_build_from_config(
                                    registry,
                                    &stack,
                                    out_error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return status;
     }
-    status = ovstorage_stack_build(stack,
+    status = ovstorage_build_stack_sync(stack,
                                    options,
                                    out_handle,
                                    out_error);
-    if (status != OvStorage_Status_Ok) {
-        ovstorage_stack_destroy(stack);
+    if (status != OVSTORAGE_STATUS_OK) {
+        ovstorage_destroy_stack(stack);
     }
     return status;
 }
 
 typedef struct ovc_config_async_build {
-    OvStorage_Stack *stack;
-    OvStorage_StackBuildCallback on_complete;
+    ovstorage_stack_t *stack;
+    ovstorage_stack_build_callback_t on_complete;
     void *user_data;
 } ovc_config_async_build;
 
-static void ovc_config_async_complete(OvStorage_Status status,
-                                      OvStorage_LayerHandle *handle,
-                                      const OvStorage_Error *error,
+static void ovc_config_async_complete(ovstorage_status_t status,
+                                      ovstorage_layer_handle_t *handle,
+                                      const ovstorage_error_t *error,
                                       void *user_data)
 {
     ovc_config_async_build *build;
 
     build = (ovc_config_async_build *)user_data;
-    if (status != OvStorage_Status_Ok) {
-        ovstorage_stack_destroy(build->stack);
+    if (status != OVSTORAGE_STATUS_OK) {
+        ovstorage_destroy_stack(build->stack);
     }
     build->on_complete(status, handle, error, build->user_data);
     free(build);
 }
 
-static void ovc_config_async_reject(OvStorage_StackBuildCallback on_complete,
+static void ovc_config_async_reject(ovstorage_stack_build_callback_t on_complete,
                                     void *user_data,
-                                    OvStorage_Status status,
+                                    ovstorage_status_t status,
                                     const char *message)
 {
-    OvStorage_Error error;
+    ovstorage_error_t error;
 
     memset(&error, 0, sizeof(error));
     (void)ovc_config_error(&error, status, "%s", message);
     on_complete(status, NULL, &error, user_data);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 }
 
-void ovstorage_stack_build_from_config_async(
-    const OvStorage_StackConfig *config,
-    const OvStorage_Registry *registry,
-    const OvStorage_StackBuildOptions *options,
-    const OvStorage_CancelToken *cancel,
-    OvStorage_StackBuildCallback on_complete,
+void ovstorage_build_stack_from_config(
+    const ovstorage_stack_config_t *config,
+    const ovstorage_registry_t *registry,
+    const ovstorage_stack_build_options_t *options,
+    const ovstorage_cancel_token_t *cancel,
+    ovstorage_stack_build_callback_t on_complete,
     void *user_data)
 {
-    OvStorage_Stack *stack;
-    OvStorage_Error error;
-    OvStorage_Status status;
+    ovstorage_stack_t *stack;
+    ovstorage_error_t error;
+    ovstorage_status_t status;
     ovc_config_async_build *build;
 
     if (on_complete == NULL) {
@@ -3136,31 +3187,31 @@ void ovstorage_stack_build_from_config_async(
     stack = NULL;
     memset(&error, 0, sizeof(error));
     status = ovc_config_make_stack(config, registry, &stack, &error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         on_complete(status, NULL, &error, user_data);
-        ovstorage_error_clear(&error);
+        ovstorage_clear_error(&error);
         return;
     }
     build = (ovc_config_async_build *)malloc(sizeof(*build));
     if (build == NULL) {
-        ovstorage_stack_destroy(stack);
+        ovstorage_destroy_stack(stack);
         ovc_config_async_reject(on_complete,
                                 user_data,
-                                OvStorage_Status_Internal,
+                                OVSTORAGE_STATUS_INTERNAL,
                                 "out of memory starting the config-driven stack build");
         return;
     }
     build->stack = stack;
     build->on_complete = on_complete;
     build->user_data = user_data;
-    ovstorage_stack_build_async(stack,
+    ovstorage_build_stack(stack,
                                 options,
                                 cancel,
                                 ovc_config_async_complete,
                                 build);
 }
 
-void ovstorage_stack_config_destroy(OvStorage_StackConfig *config)
+void ovstorage_destroy_stack_config(ovstorage_stack_config_t *config)
 {
     if (config == NULL) {
         return;
@@ -3179,12 +3230,10 @@ void ovstorage_stack_config_destroy(OvStorage_StackConfig *config)
 #include <direct.h>
 #define ovc_config_test_chdir _chdir
 #define ovc_config_test_getcwd _getcwd
-#define ovc_config_test_rmdir _rmdir
 #else
 #include <unistd.h>
 #define ovc_config_test_chdir chdir
 #define ovc_config_test_getcwd getcwd
-#define ovc_config_test_rmdir rmdir
 #endif
 
 #if defined(NDEBUG)
@@ -3193,21 +3242,21 @@ void ovstorage_stack_config_destroy(OvStorage_StackConfig *config)
 
 typedef struct ovc_config_test_completion {
     ovc_completion_latch latch;
-    OvStorage_Status status;
-    OvStorage_LayerHandle *handle;
+    ovstorage_status_t status;
+    ovstorage_layer_handle_t *handle;
     int callback_count;
 } ovc_config_test_completion;
 
 typedef struct ovc_config_test_list_completion {
     ovc_completion_latch latch;
-    OvStorage_Status status;
+    ovstorage_status_t status;
     size_t length;
     int callback_count;
 } ovc_config_test_list_completion;
 
-static void ovc_config_test_complete(OvStorage_Status status,
-                                     OvStorage_LayerHandle *handle,
-                                     const OvStorage_Error *error,
+static void ovc_config_test_complete(ovstorage_status_t status,
+                                     ovstorage_layer_handle_t *handle,
+                                     const ovstorage_error_t *error,
                                      void *user_data)
 {
     ovc_config_test_completion *completion;
@@ -3216,14 +3265,14 @@ static void ovc_config_test_complete(OvStorage_Status status,
     completion->status = status;
     completion->handle = handle;
     ++completion->callback_count;
-    assert((status == OvStorage_Status_Ok) == (error == NULL));
+    assert((status == OVSTORAGE_STATUS_OK) == (error == NULL));
     assert(ovc_completion_latch_complete(&completion->latch) == 0);
 }
 
 static void ovc_config_test_roots_complete(
-    OvStorage_Status status,
-    OvStorage_RootInfoList *list,
-    const OvStorage_Error *error,
+    ovstorage_status_t status,
+    ovstorage_root_info_list_t *list,
+    const ovstorage_error_t *error,
     void *user_data)
 {
     ovc_config_test_list_completion *completion;
@@ -3232,15 +3281,15 @@ static void ovc_config_test_roots_complete(
     completion->status = status;
     completion->length = list == NULL ? SIZE_MAX : list->len;
     ++completion->callback_count;
-    assert((status == OvStorage_Status_Ok) == (error == NULL));
-    ovstorage_root_info_list_destroy(list);
+    assert((status == OVSTORAGE_STATUS_OK) == (error == NULL));
+    ovstorage_destroy_root_info_list(list);
     assert(ovc_completion_latch_complete(&completion->latch) == 0);
 }
 
 static void ovc_config_test_connections_complete(
-    OvStorage_Status status,
-    OvStorage_ConnectionList *list,
-    const OvStorage_Error *error,
+    ovstorage_status_t status,
+    ovstorage_connection_list_t *list,
+    const ovstorage_error_t *error,
     void *user_data)
 {
     ovc_config_test_list_completion *completion;
@@ -3249,8 +3298,8 @@ static void ovc_config_test_connections_complete(
     completion->status = status;
     completion->length = list == NULL ? SIZE_MAX : list->len;
     ++completion->callback_count;
-    assert((status == OvStorage_Status_Ok) == (error == NULL));
-    ovstorage_connection_list_destroy(list);
+    assert((status == OVSTORAGE_STATUS_OK) == (error == NULL));
+    ovstorage_destroy_connection_list(list);
     assert(ovc_completion_latch_complete(&completion->latch) == 0);
 }
 
@@ -3285,7 +3334,8 @@ static void ovc_config_test_mkdir(const char *path)
 
     wide = ovc_utf8_to_wide(path);
     assert(wide != NULL);
-    assert(_wmkdir(wide) == 0);
+    assert(ovc_win32_create_directory(
+        wide, NULL, ovc_win32_transient_deadline()));
     free(wide);
 #else
     assert(mkdir(path, 0700) == 0);
@@ -3304,7 +3354,7 @@ static void ovc_config_test_write(const char *path, const char *contents)
         wide = ovc_utf8_to_wide(path);
         assert(wide != NULL);
         file = NULL;
-        assert(_wfopen_s(&file, wide, L"wb") == 0);
+        assert(_wfopen_s(&file, wide, L"wbN") == 0);
         free(wide);
     }
 #else
@@ -3317,7 +3367,7 @@ static void ovc_config_test_write(const char *path, const char *contents)
 }
 
 static const toml_datum_t *ovc_config_test_ovstorage(
-    const OvStorage_StackConfig *config)
+    const ovstorage_stack_config_t *config)
 {
     return ovc_config_table_get(config->document.toptab, "ovstorage");
 }
@@ -3329,37 +3379,37 @@ static void ovc_config_test_build_reusable(void)
         "root = \"files\"\n"
         "[ovstorage.layers.files]\n"
         "kind = \"file\"\n";
-    OvStorage_StackConfig *config;
-    OvStorage_Registry *registry;
-    OvStorage_LayerHandle *handle;
-    OvStorage_Error error;
-    OvStorage_Status status;
+    ovstorage_stack_config_t *config;
+    ovstorage_registry_t *registry;
+    ovstorage_layer_handle_t *handle;
+    ovstorage_error_t error;
+    ovstorage_status_t status;
     ovc_config_test_completion completion;
     int iteration;
 
     config = NULL;
     memset(&error, 0, sizeof(error));
-    assert(ovstorage_stack_config_from_toml_str(source,
+    assert(ovstorage_create_stack_config_from_toml_string(source,
                                                 &config,
                                                 &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     assert(config != NULL);
-    registry = ovstorage_registry_create();
+    registry = ovstorage_create_registry();
     assert(registry != NULL);
     for (iteration = 0; iteration < 2; ++iteration) {
         handle = NULL;
-        status = ovstorage_stack_build_from_config(config,
+        status = ovstorage_build_stack_from_config_sync(config,
                                                    registry,
                                                    NULL,
                                                    &handle,
                                                    &error);
-        assert(status == OvStorage_Status_Ok);
+        assert(status == OVSTORAGE_STATUS_OK);
         assert(handle != NULL);
-        ovstorage_layer_handle_destroy(handle);
+        ovstorage_destroy_layer_handle(handle);
     }
     memset(&completion, 0, sizeof(completion));
     assert(ovc_completion_latch_init(&completion.latch) == 0);
-    ovstorage_stack_build_from_config_async(config,
+    ovstorage_build_stack_from_config(config,
                                             registry,
                                             NULL,
                                             NULL,
@@ -3367,13 +3417,88 @@ static void ovc_config_test_build_reusable(void)
                                             &completion);
     assert(ovc_completion_latch_wait(&completion.latch) == 0);
     assert(completion.callback_count == 1);
-    assert(completion.status == OvStorage_Status_Ok);
+    assert(completion.status == OVSTORAGE_STATUS_OK);
     assert(completion.handle != NULL);
-    ovstorage_layer_handle_destroy(completion.handle);
+    ovstorage_destroy_layer_handle(completion.handle);
     assert(ovc_completion_latch_destroy(&completion.latch) == 0);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_registry_destroy(registry);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_destroy_registry(registry);
+    ovstorage_clear_error(&error);
+}
+
+/* The built-in file backend accepts the reserved product identity keys the
+ * stack stamps into its layer config, so a host that declares an identity
+ * still builds a file-backed stack, whether the declaration arrives through
+ * `[ovstorage] product_name` in TOML or through
+ * `ovstorage_set_stack_product_info`. */
+static void ovc_config_test_product_identity_builds_file_backend(void)
+{
+    static const char source[] =
+        "[ovstorage]\n"
+        "root = \"files\"\n"
+        "product_name = \"Kit\"\n"
+        "product_version = \"107.1\"\n"
+        "[ovstorage.layers.files]\n"
+        "kind = \"file\"\n";
+    static const char version_only[] =
+        "[ovstorage]\n"
+        "root = \"files\"\n"
+        "product_version = \"107.1\"\n"
+        "[ovstorage.layers.files]\n"
+        "kind = \"file\"\n";
+    ovstorage_stack_config_t *config;
+    ovstorage_registry_t *registry;
+    ovstorage_stack_t *stack;
+    ovstorage_layer_handle_t *handle;
+    ovstorage_error_t error;
+
+    memset(&error, 0, sizeof(error));
+    registry = ovstorage_create_registry();
+    assert(registry != NULL);
+
+    config = NULL;
+    assert(ovstorage_create_stack_config_from_toml_string(source, &config, &error) ==
+           OVSTORAGE_STATUS_OK);
+    handle = NULL;
+    assert(ovstorage_build_stack_from_config_sync(config,
+                                             registry,
+                                             NULL,
+                                             &handle,
+                                             &error) == OVSTORAGE_STATUS_OK);
+    assert(handle != NULL);
+    ovstorage_destroy_layer_handle(handle);
+    ovstorage_destroy_stack_config(config);
+
+    config = NULL;
+    assert(ovstorage_create_stack_config_from_toml_string(version_only,
+                                                &config,
+                                                &error) == OVSTORAGE_STATUS_OK);
+    handle = NULL;
+    assert(ovstorage_build_stack_from_config_sync(config,
+                                             registry,
+                                             NULL,
+                                             &handle,
+                                             &error) == OVSTORAGE_STATUS_OK);
+    assert(handle != NULL);
+    ovstorage_destroy_layer_handle(handle);
+    ovstorage_destroy_stack_config(config);
+
+    stack = ovstorage_create_stack();
+    assert(stack != NULL);
+    assert(ovstorage_set_stack_product_info(stack, "Kit", "107.1", &error) ==
+           OVSTORAGE_STATUS_OK);
+    assert(ovstorage_add_layer_to_stack(stack, registry, "files", "file", &error) ==
+           OVSTORAGE_STATUS_OK);
+    assert(ovstorage_set_stack_root(stack, "files", &error) ==
+           OVSTORAGE_STATUS_OK);
+    handle = NULL;
+    assert(ovstorage_build_stack_sync(stack, NULL, &handle, &error) ==
+           OVSTORAGE_STATUS_OK);
+    assert(handle != NULL);
+    ovstorage_destroy_layer_handle(handle);
+
+    ovstorage_destroy_registry(registry);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_config_test_empty_and_errors(void)
@@ -3396,37 +3521,37 @@ static void ovc_config_test_empty_and_errors(void)
         "[ovstorage.layers.files]\n"
         "kind = \"file\"\n"
         "ratio = 1.25\n";
-    OvStorage_StackConfig *config;
-    OvStorage_Registry *registry;
-    OvStorage_LayerHandle *handle;
+    ovstorage_stack_config_t *config;
+    ovstorage_registry_t *registry;
+    ovstorage_layer_handle_t *handle;
     OvStoragePlugin_LayerHandle exported;
     OvStoragePlugin_Str name;
     OvStoragePlugin_LayerKindDescriptor descriptor;
     OvStoragePlugin_List_LayerKindDescriptor kinds;
     OvStoragePlugin_Error *plugin_error;
-    OvStorage_Error error;
-    OvStorage_Status status;
+    ovstorage_error_t error;
+    ovstorage_status_t status;
     ovc_config_test_list_completion list_completion;
 
     memset(&error, 0, sizeof(error));
-    registry = ovstorage_registry_create();
+    registry = ovstorage_create_registry();
     assert(registry != NULL);
 
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str("", &config, &error) ==
-           OvStorage_Status_Ok);
+    assert(ovstorage_create_stack_config_from_toml_string("", &config, &error) ==
+           OVSTORAGE_STATUS_OK);
     handle = NULL;
-    assert(ovstorage_stack_build_from_config(config,
+    assert(ovstorage_build_stack_from_config_sync(config,
                                              registry,
                                              NULL,
                                              &handle,
                                              &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     assert(handle != NULL);
 
     memset(&exported, 0, sizeof(exported));
     assert(ovstorage_export_handle(handle, &exported, &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     assert(exported.state != NULL && exported.vtable != NULL);
     memset(&name, 0, sizeof(name));
     exported.vtable->name(exported.state, &name);
@@ -3473,7 +3598,7 @@ static void ovc_config_test_empty_and_errors(void)
                                  &list_completion);
     assert(ovc_completion_latch_wait(&list_completion.latch) == 0);
     assert(list_completion.callback_count == 1);
-    assert(list_completion.status == OvStorage_Status_Ok);
+    assert(list_completion.status == OVSTORAGE_STATUS_OK);
     assert(list_completion.length == 0);
     assert(ovc_completion_latch_destroy(&list_completion.latch) == 0);
 
@@ -3485,83 +3610,83 @@ static void ovc_config_test_empty_and_errors(void)
                                &list_completion);
     assert(ovc_completion_latch_wait(&list_completion.latch) == 0);
     assert(list_completion.callback_count == 1);
-    assert(list_completion.status == OvStorage_Status_Ok);
+    assert(list_completion.status == OVSTORAGE_STATUS_OK);
     assert(list_completion.length == 0);
     assert(ovc_completion_latch_destroy(&list_completion.latch) == 0);
 
     exported.vtable->drop(exported.state);
-    ovstorage_layer_handle_destroy(handle);
-    ovstorage_stack_config_destroy(config);
+    ovstorage_destroy_layer_handle(handle);
+    ovstorage_destroy_stack_config(config);
 
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(connections_only,
+    assert(ovstorage_create_stack_config_from_toml_string(connections_only,
                                                 &config,
                                                 &error) ==
-           OvStorage_Status_Ok);
-    handle = (OvStorage_LayerHandle *)(uintptr_t)1;
-    status = ovstorage_stack_build_from_config(config,
+           OVSTORAGE_STATUS_OK);
+    handle = (ovstorage_layer_handle_t *)(uintptr_t)1;
+    status = ovstorage_build_stack_from_config_sync(config,
                                                registry,
                                                NULL,
                                                &handle,
                                                &error);
-    assert(status == OvStorage_Status_InvalidArgument);
+    assert(status == OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(handle == NULL);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_clear_error(&error);
 
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(removed_kind,
+    assert(ovstorage_create_stack_config_from_toml_string(removed_kind,
                                                 &config,
                                                 &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     handle = NULL;
-    status = ovstorage_stack_build_from_config(config,
+    status = ovstorage_build_stack_from_config_sync(config,
                                                registry,
                                                NULL,
                                                &handle,
                                                &error);
-    assert(status == OvStorage_Status_InvalidArgument);
+    assert(status == OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(handle == NULL);
-    assert(strstr(ovstorage_error_message(&error),
+    assert(strstr(ovstorage_get_error_message(&error),
                   "directory form of an address") != NULL);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_clear_error(&error);
 
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(unknown_kind,
+    assert(ovstorage_create_stack_config_from_toml_string(unknown_kind,
                                                 &config,
                                                 &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     handle = NULL;
-    status = ovstorage_stack_build_from_config(config,
+    status = ovstorage_build_stack_from_config_sync(config,
                                                registry,
                                                NULL,
                                                &handle,
                                                &error);
-    assert(status == OvStorage_Status_InvalidArgument);
+    assert(status == OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(handle == NULL);
-    assert(strstr(ovstorage_error_message(&error), "not-registered") != NULL);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_error_clear(&error);
+    assert(strstr(ovstorage_get_error_message(&error), "not-registered") != NULL);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_clear_error(&error);
 
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(float_config,
+    assert(ovstorage_create_stack_config_from_toml_string(float_config,
                                                 &config,
                                                 &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     handle = NULL;
-    status = ovstorage_stack_build_from_config(config,
+    status = ovstorage_build_stack_from_config_sync(config,
                                                registry,
                                                NULL,
                                                &handle,
                                                &error);
-    assert(status == OvStorage_Status_InvalidArgument);
+    assert(status == OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(handle == NULL);
-    assert(strstr(ovstorage_error_message(&error),
+    assert(strstr(ovstorage_get_error_message(&error),
                   "unsupported type") != NULL);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_registry_destroy(registry);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_destroy_registry(registry);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_config_test_toml_grammar(void)
@@ -3578,26 +3703,26 @@ static void ovc_config_test_toml_grammar(void)
         "[ovstorage]\n"
         "local = 07:32:00.123456789012345678901234567890\n"
         "stamp = 1979-05-27T07:32:00.123456789012345678901234567890Z\n";
-    OvStorage_StackConfig *config;
-    OvStorage_Error error;
+    ovstorage_stack_config_t *config;
+    ovstorage_error_t error;
     size_t index;
 
     memset(&error, 0, sizeof(error));
     for (index = 0; index < sizeof(invalid) / sizeof(invalid[0]); ++index) {
-        config = (OvStorage_StackConfig *)(uintptr_t)1;
-        assert(ovstorage_stack_config_from_toml_str(invalid[index],
+        config = (ovstorage_stack_config_t *)(uintptr_t)1;
+        assert(ovstorage_create_stack_config_from_toml_string(invalid[index],
                                                     &config,
                                                     &error) ==
-               OvStorage_Status_InvalidArgument);
+               OVSTORAGE_STATUS_INVALID_ARGUMENT);
         assert(config == NULL);
-        ovstorage_error_clear(&error);
+        ovstorage_clear_error(&error);
     }
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(valid, &config, &error) ==
-           OvStorage_Status_Ok);
+    assert(ovstorage_create_stack_config_from_toml_string(valid, &config, &error) ==
+           OVSTORAGE_STATUS_OK);
     assert(config != NULL);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_config_test_path_overlay(const char *directory)
@@ -3609,11 +3734,11 @@ static void ovc_config_test_path_overlay(const char *directory)
         "kind = \"file\"\n";
     char path[OVC_TEMP_DIR_PATH_MAX + 32];
     int written;
-    OvStorage_StackConfig *direct;
-    OvStorage_StackConfig *loaded;
-    OvStorage_Registry *registry;
-    OvStorage_LayerHandle *handle;
-    OvStorage_Error error;
+    ovstorage_stack_config_t *direct;
+    ovstorage_stack_config_t *loaded;
+    ovstorage_registry_t *registry;
+    ovstorage_layer_handle_t *handle;
+    ovstorage_error_t error;
     const toml_datum_t *ovstorage;
     const toml_datum_t *root;
     const toml_datum_t *overlay_probe;
@@ -3647,20 +3772,20 @@ static void ovc_config_test_path_overlay(const char *directory)
 
     direct = NULL;
     memset(&error, 0, sizeof(error));
-    assert(ovstorage_stack_config_from_toml_str(source,
+    assert(ovstorage_create_stack_config_from_toml_string(source,
                                                 &direct,
                                                 &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     ovstorage = ovc_config_test_ovstorage(direct);
     assert(ovstorage != NULL);
     assert(ovc_config_table_get(*ovstorage, "root") == NULL);
-    ovstorage_stack_config_destroy(direct);
+    ovstorage_destroy_stack_config(direct);
 
     loaded = NULL;
-    assert(ovstorage_stack_config_from_toml_path(path,
+    assert(ovstorage_create_stack_config_from_toml_path(path,
                                                  &loaded,
                                                  &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     ovstorage = ovc_config_test_ovstorage(loaded);
     assert(ovstorage != NULL);
     root = ovc_config_table_get(*ovstorage, "root");
@@ -3698,7 +3823,7 @@ static void ovc_config_test_path_overlay(const char *directory)
     exponent = ovc_config_table_get(*ovstorage, "overlay_exponent");
     assert(ovc_config_datum_string_valid(exponent));
     assert(strcmp(exponent->u.str.ptr, "1e3") == 0);
-    ovstorage_stack_config_destroy(loaded);
+    ovstorage_destroy_stack_config(loaded);
 
     ovc_config_test_set_env("OVSTORAGE__LAYERS__FILES__ALIASES", NULL);
     ovc_config_test_set_env("OVSTORAGE__LAYERS__FILES__ROOT", NULL);
@@ -3709,39 +3834,39 @@ static void ovc_config_test_path_overlay(const char *directory)
     ovc_config_test_set_env("OVSTORAGE__IGNORED____KEY", NULL);
 
     ovc_config_test_set_env("OVSTORAGE__L\xc3\x84" "YER", "invalid");
-    loaded = (OvStorage_StackConfig *)(uintptr_t)1;
-    assert(ovstorage_stack_config_from_toml_path(path,
+    loaded = (ovstorage_stack_config_t *)(uintptr_t)1;
+    assert(ovstorage_create_stack_config_from_toml_path(path,
                                                  &loaded,
                                                  &error) ==
-           OvStorage_Status_InvalidArgument);
+           OVSTORAGE_STATUS_INVALID_ARGUMENT);
     assert(loaded == NULL);
     assert(error.message != NULL);
     assert(strstr(error.message, "non-ASCII") != NULL);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
     ovc_config_test_set_env("OVSTORAGE__L\xc3\x84" "YER", NULL);
 
     loaded = NULL;
-    assert(ovstorage_stack_config_from_toml_path(path,
+    assert(ovstorage_create_stack_config_from_toml_path(path,
                                                  &loaded,
                                                  &error) ==
-           OvStorage_Status_Ok);
-    registry = ovstorage_registry_create();
+           OVSTORAGE_STATUS_OK);
+    registry = ovstorage_create_registry();
     assert(registry != NULL);
     handle = NULL;
-    assert(ovstorage_stack_build_from_config(loaded,
+    assert(ovstorage_build_stack_from_config_sync(loaded,
                                              registry,
                                              NULL,
                                              &handle,
                                              &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     assert(handle != NULL);
-    ovstorage_layer_handle_destroy(handle);
-    ovstorage_registry_destroy(registry);
-    ovstorage_stack_config_destroy(loaded);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_layer_handle(handle);
+    ovstorage_destroy_registry(registry);
+    ovstorage_destroy_stack_config(loaded);
+    ovstorage_clear_error(&error);
     ovc_config_test_set_env("OVSTORAGE__ROOT", NULL);
     ovc_config_test_set_env("OvStorage__Root", NULL);
-    assert(remove(path) == 0);
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_file_unlink(path) == 0));
 }
 
 static void ovc_config_test_numeric_locale(const char *directory)
@@ -3765,8 +3890,8 @@ static void ovc_config_test_numeric_locale(const char *directory)
     const char *active;
     size_t index;
     int written;
-    OvStorage_StackConfig *config;
-    OvStorage_Error error;
+    ovstorage_stack_config_t *config;
+    ovstorage_error_t error;
     const toml_datum_t *ovstorage;
     const toml_datum_t *ratio;
 
@@ -3790,29 +3915,29 @@ static void ovc_config_test_numeric_locale(const char *directory)
 
     memset(&error, 0, sizeof(error));
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(source, &config, &error) ==
-           OvStorage_Status_Ok);
+    assert(ovstorage_create_stack_config_from_toml_string(source, &config, &error) ==
+           OVSTORAGE_STATUS_OK);
     ovstorage = ovc_config_test_ovstorage(config);
     ratio = ovc_config_table_get(*ovstorage, "ratio");
     assert(ratio != NULL && ratio->type == TOML_FP64);
     assert(ratio->u.fp64 == 1.25);
-    ovstorage_stack_config_destroy(config);
+    ovstorage_destroy_stack_config(config);
 
     written = snprintf(path, sizeof(path), "%s/locale.toml", directory);
     assert(written > 0 && (size_t)written < sizeof(path));
     ovc_config_test_write(path, "[ovstorage]\n");
     ovc_config_test_set_env("OVSTORAGE__RATIO", "1.25");
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_path(path, &config, &error) ==
-           OvStorage_Status_Ok);
+    assert(ovstorage_create_stack_config_from_toml_path(path, &config, &error) ==
+           OVSTORAGE_STATUS_OK);
     ovstorage = ovc_config_test_ovstorage(config);
     ratio = ovc_config_table_get(*ovstorage, "ratio");
     assert(ratio != NULL && ratio->type == TOML_FP64);
     assert(ratio->u.fp64 == 1.25);
-    ovstorage_stack_config_destroy(config);
+    ovstorage_destroy_stack_config(config);
     ovc_config_test_set_env("OVSTORAGE__RATIO", NULL);
-    assert(remove(path) == 0);
-    ovstorage_error_clear(&error);
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_file_unlink(path) == 0));
+    ovstorage_clear_error(&error);
     assert(setlocale(LC_NUMERIC, previous) != NULL);
     free(previous);
 }
@@ -3830,8 +3955,8 @@ static void ovc_config_test_default_path(const char *directory)
         "[ovstorage.layers.local]\n"
         "kind = \"file\"\n";
     char previous[OVC_TEMP_DIR_PATH_MAX * 2];
-    OvStorage_StackConfig *config;
-    OvStorage_Error error;
+    ovstorage_stack_config_t *config;
+    ovstorage_error_t error;
     const toml_datum_t *ovstorage;
     const toml_datum_t *root;
 
@@ -3839,38 +3964,40 @@ static void ovc_config_test_default_path(const char *directory)
     assert(ovc_config_test_chdir(directory) == 0);
     ovc_config_test_set_env("XDG_CONFIG_HOME", directory);
     memset(&error, 0, sizeof(error));
-    config = (OvStorage_StackConfig *)(uintptr_t)1;
-    assert(ovstorage_stack_config_from_default_path(&config, &error) ==
-           OvStorage_Status_Ok);
+    config = (ovstorage_stack_config_t *)(uintptr_t)1;
+    assert(ovstorage_create_stack_config_from_default_path(&config, &error) ==
+           OVSTORAGE_STATUS_OK);
     assert(config == NULL);
 
     ovc_config_test_mkdir("./ovstorage");
     ovc_config_test_write("./ovstorage/ovstorage.toml", user_source);
-    assert(ovstorage_stack_config_from_default_path(&config, &error) ==
-           OvStorage_Status_Ok);
+    assert(ovstorage_create_stack_config_from_default_path(&config, &error) ==
+           OVSTORAGE_STATUS_OK);
     assert(config != NULL);
     ovstorage = ovc_config_test_ovstorage(config);
     root = ovc_config_table_get(*ovstorage, "root");
     assert(ovc_config_datum_string_valid(root));
     assert(strcmp(root->u.str.ptr, "user") == 0);
-    ovstorage_stack_config_destroy(config);
+    ovstorage_destroy_stack_config(config);
 
     ovc_config_test_write("./ovstorage.toml", local_source);
     config = NULL;
-    assert(ovstorage_stack_config_from_default_path(&config, &error) ==
-           OvStorage_Status_Ok);
+    assert(ovstorage_create_stack_config_from_default_path(&config, &error) ==
+           OVSTORAGE_STATUS_OK);
     assert(config != NULL);
     ovstorage = ovc_config_test_ovstorage(config);
     root = ovc_config_table_get(*ovstorage, "root");
     assert(ovc_config_datum_string_valid(root));
     assert(strcmp(root->u.str.ptr, "local") == 0);
-    ovstorage_stack_config_destroy(config);
-    assert(remove("./ovstorage.toml") == 0);
-    assert(remove("./ovstorage/ovstorage.toml") == 0);
-    assert(ovc_config_test_rmdir("./ovstorage") == 0);
+    ovstorage_destroy_stack_config(config);
+    OVC_TEST_WAITING_OUT_HOLDS(
+        assert(ovc_file_unlink("./ovstorage.toml") == 0));
+    OVC_TEST_WAITING_OUT_HOLDS(
+        assert(ovc_file_unlink("./ovstorage/ovstorage.toml") == 0));
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_dir_remove("./ovstorage") == 0));
     assert(ovc_config_test_chdir(previous) == 0);
     ovc_config_test_set_env("XDG_CONFIG_HOME", NULL);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 }
 
 static void ovc_config_test_credentials(void)
@@ -3887,10 +4014,10 @@ static void ovc_config_test_credentials(void)
         "credentials = { token = \"${OVC_CONFIG_SECRET}\" }\n";
     toml_datum_t raw;
     ovc_config_text resolved;
-    OvStorage_StackConfig *config;
-    OvStorage_Registry *registry;
-    OvStorage_LayerHandle *handle;
-    OvStorage_Error error;
+    ovstorage_stack_config_t *config;
+    ovstorage_registry_t *registry;
+    ovstorage_layer_handle_t *handle;
+    ovstorage_error_t error;
 
     memset(&raw, 0, sizeof(raw));
     raw.type = TOML_STRING;
@@ -3903,7 +4030,7 @@ static void ovc_config_test_credentials(void)
                                          &raw,
                                          &resolved,
                                          &error) ==
-           OvStorage_Status_Ok);
+           OVSTORAGE_STATUS_OK);
     assert(strcmp(resolved.data, "before-s\xc3\xab" "cret-after") == 0);
     ovc_config_text_clear(&resolved, true);
     ovc_config_test_set_env("OVC_CONFIG_SECRET", NULL);
@@ -3912,30 +4039,30 @@ static void ovc_config_test_credentials(void)
                                          &raw,
                                          &resolved,
                                          &error) ==
-           OvStorage_Status_NotFound);
-    assert(strstr(ovstorage_error_message(&error),
+           OVSTORAGE_STATUS_NOT_FOUND);
+    assert(strstr(ovstorage_get_error_message(&error),
                   "OVC_CONFIG_SECRET") != NULL);
     ovc_config_text_clear(&resolved, true);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
 
     config = NULL;
-    assert(ovstorage_stack_config_from_toml_str(source, &config, &error) ==
-           OvStorage_Status_Ok);
-    registry = ovstorage_registry_create();
+    assert(ovstorage_create_stack_config_from_toml_string(source, &config, &error) ==
+           OVSTORAGE_STATUS_OK);
+    registry = ovstorage_create_registry();
     assert(registry != NULL);
-    handle = (OvStorage_LayerHandle *)(uintptr_t)1;
-    assert(ovstorage_stack_build_from_config(config,
+    handle = (ovstorage_layer_handle_t *)(uintptr_t)1;
+    assert(ovstorage_build_stack_from_config_sync(config,
                                              registry,
                                              NULL,
                                              &handle,
                                              &error) ==
-           OvStorage_Status_NotFound);
+           OVSTORAGE_STATUS_NOT_FOUND);
     assert(handle == NULL);
-    assert(strstr(ovstorage_error_message(&error),
+    assert(strstr(ovstorage_get_error_message(&error),
                   "OVC_CONFIG_SECRET") != NULL);
-    ovstorage_registry_destroy(registry);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_error_clear(&error);
+    ovstorage_destroy_registry(registry);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_clear_error(&error);
 }
 
 int main(void)
@@ -3946,13 +4073,14 @@ int main(void)
                                directory,
                                sizeof(directory)) == 0);
     ovc_config_test_build_reusable();
+    ovc_config_test_product_identity_builds_file_backend();
     ovc_config_test_empty_and_errors();
     ovc_config_test_toml_grammar();
     ovc_config_test_path_overlay(directory);
     ovc_config_test_numeric_locale(directory);
     ovc_config_test_default_path(directory);
     ovc_config_test_credentials();
-    assert(ovc_config_test_rmdir(directory) == 0);
+    OVC_TEST_WAITING_OUT_HOLDS(assert(ovc_dir_remove(directory) == 0));
     return EXIT_SUCCESS;
 }
 

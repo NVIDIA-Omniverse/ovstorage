@@ -780,6 +780,9 @@ fn accepted_connection(
         // have to be recovered by anybody downstream. This is not the loaded-
         // composite case the host back-fill covers -- there is nothing to infer.
         owning_target: Some(key.target),
+        access_mode: None,
+        visible: None,
+        realm: None,
     }
 }
 
@@ -939,7 +942,7 @@ impl Layer for UpstreamCredentialWrapper {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use ovstorage::auth::flow::test_support::FakeIdp;
@@ -950,8 +953,6 @@ mod tests {
     };
 
     use super::*;
-
-    static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
     fn test_descriptor() -> LayerKindDescriptor {
         LayerKindDescriptor {
@@ -981,6 +982,9 @@ mod tests {
             last_probed: None,
             user_metadata: std::collections::HashMap::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -1022,6 +1026,10 @@ mod tests {
         ) -> Result<RootInfo> {
             self.root_info_calls.fetch_add(1, Ordering::Relaxed);
             Ok(RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: address.clone(),
                 display_name: None,
                 layer_kind: self.root_kind.into(),
@@ -1115,6 +1123,10 @@ mod tests {
         ) -> Result<RootInfo> {
             self.root_info_calls.fetch_add(1, Ordering::Relaxed);
             Ok(RootInfo {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                reads_in_place: false,
+                case_insensitive: false,
                 root: address.clone(),
                 display_name: None,
                 layer_kind: "other-backend".into(),
@@ -1223,6 +1235,54 @@ mod tests {
         assert!(UpstreamAuthFlowPermit::acquire_from(&TEST_ACTIVE, 1).is_ok());
     }
 
+    /// The kind reads no layer config and declares none, so the stack builder
+    /// composes it from an empty table and refuses any key set on it by name
+    /// rather than passing a setting the layer would ignore.
+    #[tokio::test]
+    async fn stack_build_accepts_no_layer_key_and_refuses_an_undeclared_one() {
+        async fn build_stack(config: LayerConfig) -> Result<ovstorage::Stack> {
+            let mut spec = ovstorage::LayerSpec::wrapper(
+                "upstream-credential",
+                UPSTREAM_CREDENTIAL_KIND,
+                "inner",
+            );
+            spec.config = config;
+            ovstorage::Stack::builder("upstream-credential")
+                .wrapper_factory(Arc::new(UpstreamCredentialWrapperFactory::new(
+                    Arc::new(OAuthProviderRegistry::new()),
+                    BrokerOAuthRouteBindings::new(),
+                )))
+                .attach("inner", Arc::new(RecordingLayer::default()))
+                .layer(spec)
+                .build()
+                .await
+        }
+
+        assert!(
+            descriptor().config_schema.is_empty(),
+            "a key added to the schema needs a build below"
+        );
+        build_stack(LayerConfig::new())
+            .await
+            .expect("the kind builds from an empty table");
+
+        let error = match build_stack(LayerConfig::from([(
+            "provider".to_string(),
+            ovstorage::ConfigValue::String("upstream-idp".to_string()),
+        )]))
+        .await
+        {
+            Ok(_) => panic!("an undeclared upstream_credential key must fail the build"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "layer `upstream-credential` (kind `upstream_credential`) sets unknown config key \
+             `provider`"
+        );
+    }
+
     #[tokio::test]
     async fn absent_address_delegates_both_slots_verbatim() {
         let inner = Arc::new(RecordingLayer::default());
@@ -1328,12 +1388,14 @@ mod tests {
     #[tokio::test]
     async fn data_boundary_clears_inbound_credential_reference_when_unbound_or_cold() {
         let state_root = temp_state_root();
-        std::fs::create_dir_all(&state_root).unwrap();
         let provider = Arc::new(OAuthCredentialProvider::new(
             "upstream-idp",
             "http",
             ovstorage::auth::OAuthEndpoints {
-                authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                authorization_endpoint: Some(Url::parse("https://idp.example/authorize").unwrap()),
+                device_authorization_endpoint: Some(
+                    Url::parse("https://idp.example/device_authorization").unwrap(),
+                ),
                 token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                 client_id: "test".into(),
                 scope: None,
@@ -1376,15 +1438,10 @@ mod tests {
                 "an unbound or cold request must not forward an inbound reference"
             );
         }
-        let _ = std::fs::remove_dir_all(state_root);
     }
 
     fn temp_state_root() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "ovstorage-upstream-credential-{}-{}",
-            std::process::id(),
-            TEMP_SERIAL.fetch_add(1, Ordering::Relaxed)
-        ))
+        crate::tests::unique_temp_dir()
     }
 
     fn sqlite_store(state_root: &std::path::Path) -> Arc<dyn ovstorage::auth::SecretStore> {
@@ -1434,12 +1491,16 @@ mod tests {
             ("gcs", "gcs", true, None),
         ] {
             let state_root = temp_state_root();
-            std::fs::create_dir_all(&state_root).unwrap();
             let provider = Arc::new(OAuthCredentialProvider::new(
                 "upstream-idp",
                 provider_kind,
                 ovstorage::auth::OAuthEndpoints {
-                    authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                    authorization_endpoint: Some(
+                        Url::parse("https://idp.example/authorize").unwrap(),
+                    ),
+                    device_authorization_endpoint: Some(
+                        Url::parse("https://idp.example/device_authorization").unwrap(),
+                    ),
                     token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                     client_id: "test".into(),
                     scope: None,
@@ -1483,19 +1544,20 @@ mod tests {
                 }
                 None => result.expect("a registered matching consumer must be accepted"),
             }
-            let _ = std::fs::remove_dir_all(state_root);
         }
     }
 
     #[tokio::test]
     async fn materialize_stamps_a_warm_principal_credential_for_the_inner_layer() {
         let state_root = temp_state_root();
-        std::fs::create_dir_all(&state_root).unwrap();
         let provider = Arc::new(OAuthCredentialProvider::new(
             "upstream-idp",
             "http",
             ovstorage::auth::OAuthEndpoints {
-                authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                authorization_endpoint: Some(Url::parse("https://idp.example/authorize").unwrap()),
+                device_authorization_endpoint: Some(
+                    Url::parse("https://idp.example/device_authorization").unwrap(),
+                ),
                 token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                 client_id: "test".into(),
                 scope: None,
@@ -1555,21 +1617,21 @@ mod tests {
             delegated.extensions.get(ext::PRINCIPAL_ID),
             Some(principal.id.as_bytes())
         );
-
-        let _ = std::fs::remove_dir_all(state_root);
     }
 
     #[tokio::test]
     async fn mismatched_route_auth_required_does_not_invalidate_provider_credential() {
         let state_root = temp_state_root();
-        std::fs::create_dir_all(&state_root).unwrap();
         let refresh_lock = Arc::new(AuthRefreshLock::open(&state_root).unwrap());
         let secret_store = sqlite_store(&state_root);
         let provider = Arc::new(OAuthCredentialProvider::new(
             "upstream-idp",
             "http",
             ovstorage::auth::OAuthEndpoints {
-                authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                authorization_endpoint: Some(Url::parse("https://idp.example/authorize").unwrap()),
+                device_authorization_endpoint: Some(
+                    Url::parse("https://idp.example/device_authorization").unwrap(),
+                ),
                 token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                 client_id: "test".into(),
                 scope: None,
@@ -1648,21 +1710,18 @@ mod tests {
                 .as_bytes(),
             b"still-valid-access"
         );
-
-        let _ = std::fs::remove_dir_all(state_root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn registered_provider_uses_backend_kind_and_stamped_principal() {
         let idp = FakeIdp::start_with_token("stream-access-secret").await;
         let state_root = temp_state_root();
-        std::fs::create_dir_all(&state_root).unwrap();
         let refresh_lock = Arc::new(AuthRefreshLock::open(&state_root).unwrap());
         let secret_store = sqlite_store(&state_root);
         let provider = Arc::new(OAuthCredentialProvider::new(
             "upstream-idp",
             "http",
-            idp.endpoints(false),
+            idp.endpoints(),
             secret_store,
             refresh_lock.clone(),
             OAuthStrategy::Pkce {
@@ -1810,20 +1869,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-
-        let _ = std::fs::remove_dir_all(state_root);
     }
 
     #[tokio::test]
     async fn registered_provider_uses_anonymous_when_principal_stamp_is_absent() {
         let state_root = temp_state_root();
-        std::fs::create_dir_all(&state_root).unwrap();
         let refresh_lock = Arc::new(AuthRefreshLock::open(&state_root).unwrap());
         let provider = Arc::new(OAuthCredentialProvider::new(
             "upstream-idp",
             "http",
             ovstorage::auth::OAuthEndpoints {
-                authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                authorization_endpoint: Some(Url::parse("https://idp.example/authorize").unwrap()),
+                device_authorization_endpoint: Some(
+                    Url::parse("https://idp.example/device_authorization").unwrap(),
+                ),
                 token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                 client_id: "test".into(),
                 scope: None,
@@ -1855,6 +1914,5 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let _ = std::fs::remove_dir_all(state_root);
     }
 }

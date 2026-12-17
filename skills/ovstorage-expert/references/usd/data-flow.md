@@ -11,11 +11,11 @@ Sources:
 
 | OpenUSD call | Resolver behavior | Storage call |
 | --- | --- | --- |
-| `CreateIdentifier(path, anchor)` | Normalizes the path, or joins a relative path to its anchor's URI, then applies the runtime's scheme gate | None |
-| `Resolve(identifier)` | Returns the identifier unchanged for claimed schemes and empty for local paths. Doesn't check existence by default | `stat` only when `resolveVerifiesExistence` is on. Only an authoritative `NotFound` returns empty, and results are cached per runtime with time limits |
+| `CreateIdentifier(path, anchor)` | Normalizes the path, or joins a relative path to its anchor's URI, then applies the `ResolverStorage`'s scheme gate | None |
+| `Resolve(identifier)` | Returns the identifier unchanged for claimed schemes and empty for local paths. Doesn't check existence by default | An existence `stat` only when `resolveVerifiesExistence` is on. Only an authoritative `NotFound` returns empty, and results are cached per `ResolverStorage` with time limits. In either mode, one `stat` for the asset info of a layer (an identifier with a USD file format's extension), so `GetAssetInfo` sends no request under OpenUSD's layer-registry lock |
 | `OpenAsset(resolved)` | Strips SDF format arguments and any package inner path, then materializes the outer object and wraps the leased local file in an `ArFilesystemAsset` | `materialize`, which becomes the Stack's `read_local_file` |
 | `GetModificationTimestamp` | Converts the reported mtime to an `ArTimestamp`. Returns an invalid timestamp if none is available | `stat` |
-| `GetAssetInfo` | Sets `version` from the provider version or the ETag. Fills `resolverInfo` with `url`, `size`, and `etag` | `stat` |
+| `GetAssetInfo` | Sets `version` from the ETag. Fills `resolverInfo` with `url`, `size`, and `etag` | None when it follows the `Resolve` of a layer on the same thread, as in a layer open: it reports that `Resolve`'s `stat`. Otherwise `stat` |
 
 ## Inside the Stack
 

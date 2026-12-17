@@ -15,6 +15,8 @@
 
 use std::collections::HashMap;
 #[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
 use std::ffi::c_char;
 use std::ffi::{c_int, c_void};
 use std::future::Future;
@@ -68,20 +70,53 @@ unsafe extern "system" {
 }
 
 #[cfg(unix)]
-fn resolve_finalization_guard() -> Option<PyIsFinalizing> {
+fn resolve_finalization_guard(py: Option<Python<'_>>) -> Option<PyIsFinalizing> {
     // SAFETY: `dlopen(NULL, RTLD_LAZY)` returns a process-global lookup handle
-    // on supported Unix loaders. It is intentionally retained for process
-    // lifetime; the resolved CPython function has that same lifetime.
+    // on supported Unix loaders. Some interpreters keep their private
+    // `_Py_IsFinalizing` export local to libpython, so also open the library
+    // named by the running interpreter's sysconfig. Taking the address of a
+    // CPython API symbol directly would add an unresolved reference to an
+    // abi3 extension. The handles are intentionally retained for process
+    // lifetime; the resolved functions have that same lifetime.
     unsafe {
         const RTLD_LAZY: c_int = 1;
-        let handle = dlopen(std::ptr::null(), RTLD_LAZY);
-        if handle.is_null() {
-            return None;
+        let mut handles = vec![dlopen(std::ptr::null(), RTLD_LAZY)];
+        if let Some(py) = py
+            && let Ok(sysconfig) = py.import_bound("sysconfig")
+        {
+            let libdir = sysconfig
+                .call_method1("get_config_var", ("LIBDIR",))
+                .ok()
+                .and_then(|value| value.extract::<Option<String>>().ok())
+                .flatten();
+            for variable in ["LDLIBRARY", "INSTSONAME"] {
+                let library = sysconfig
+                    .call_method1("get_config_var", (variable,))
+                    .ok()
+                    .and_then(|value| value.extract::<Option<String>>().ok())
+                    .flatten();
+                let Some(library) = library else {
+                    continue;
+                };
+                let path = match &libdir {
+                    Some(libdir) => format!("{libdir}/{library}"),
+                    None => library,
+                };
+                if let Ok(path) = CString::new(path) {
+                    handles.push(dlopen(path.as_ptr(), RTLD_LAZY));
+                }
+            }
         }
-        for symbol in [b"Py_IsFinalizing\0".as_slice(), b"_Py_IsFinalizing\0"] {
-            let address = dlsym(handle, symbol.as_ptr().cast());
-            if !address.is_null() {
-                return Some(std::mem::transmute::<*mut c_void, PyIsFinalizing>(address));
+
+        for handle in handles {
+            if handle.is_null() {
+                continue;
+            }
+            for symbol in [b"Py_IsFinalizing\0".as_slice(), b"_Py_IsFinalizing\0"] {
+                let address = dlsym(handle, symbol.as_ptr().cast());
+                if !address.is_null() {
+                    return Some(std::mem::transmute::<*mut c_void, PyIsFinalizing>(address));
+                }
             }
         }
         None
@@ -135,8 +170,7 @@ pub(super) fn initialize_finalization_guard(py: Python<'_>) {
     }
     #[cfg(unix)]
     {
-        let _ = py;
-        let guard = PY_IS_FINALIZING.get_or_init(resolve_finalization_guard);
+        let guard = PY_IS_FINALIZING.get_or_init(|| resolve_finalization_guard(Some(py)));
         debug_assert!(
             guard.is_some(),
             "could not resolve Py_IsFinalizing from the process-global symbol table; \
@@ -175,7 +209,7 @@ pub(super) fn interpreter_is_finalizing() -> bool {
     #[cfg(windows)]
     let function = PY_IS_FINALIZING.get().copied().flatten();
     #[cfg(not(windows))]
-    let function = *PY_IS_FINALIZING.get_or_init(resolve_finalization_guard);
+    let function = *PY_IS_FINALIZING.get_or_init(|| resolve_finalization_guard(None));
     // SAFETY: both resolved spellings take no arguments, return an integer
     // flag, and are explicitly designed to be queried without the GIL.
     // A host exposing neither spelling cannot establish that acquiring the
@@ -199,7 +233,7 @@ pub(super) fn interpreter_is_confirmed_finalizing() -> bool {
     #[cfg(windows)]
     let function = PY_IS_FINALIZING.get().copied().flatten();
     #[cfg(not(windows))]
-    let function = *PY_IS_FINALIZING.get_or_init(resolve_finalization_guard);
+    let function = *PY_IS_FINALIZING.get_or_init(|| resolve_finalization_guard(None));
     function.is_some_and(|function| unsafe { function() != 0 })
 }
 
@@ -245,13 +279,12 @@ pub(super) fn ensure_interpreter_active() -> ovs::Result<()> {
     }
 }
 
-/// Count one Rust-owned bridge producer from construction through teardown.
-/// The guard may be created before spawning; dropping an unpolled future still
-/// retires the count exactly once.
-pub(super) struct BridgeTaskGuard;
+/// One unit of the bridge task count. Only `CountedBridgeTask` holds it, so
+/// the count cannot retire while the task body it covers is still alive.
+struct BridgeTaskGuard;
 
 impl BridgeTaskGuard {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         increment_bridge_task_count();
         Self
     }
@@ -261,6 +294,180 @@ impl Drop for BridgeTaskGuard {
     fn drop(&mut self) {
         decrement_bridge_task_count();
     }
+}
+
+/// A Rust-owned bridge task body counted from construction until the body and
+/// everything it owns (subscriptions, channel ends, Python references) are
+/// dropped. Quiescence therefore implies every resource the task held is
+/// released.
+///
+/// `body` is declared before `guard`, so dropping an unfinished task (never
+/// polled, aborted, or discarded at runtime shutdown) drops the body first.
+/// A finished task drops its body explicitly before retiring the count, so the
+/// order holds regardless of when the executor drops the wrapper.
+///
+/// Build one with `counted_bridge_future` for `spawn` or with
+/// `counted_bridge_blocking` for `spawn_blocking`, and create it before
+/// scheduling so quiescence also covers the queued-to-start window.
+pub(super) struct CountedBridgeTask<T> {
+    body: Option<T>,
+    guard: Option<BridgeTaskGuard>,
+}
+
+impl<T> CountedBridgeTask<T> {
+    fn new(body: T) -> Self {
+        Self {
+            guard: Some(BridgeTaskGuard::new()),
+            body: Some(body),
+        }
+    }
+
+    fn retire(&mut self) {
+        self.body = None;
+        self.guard = None;
+    }
+}
+
+impl<F: Future + ?Sized> Future for CountedBridgeTask<Pin<Box<F>>> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let body = self
+            .body
+            .as_mut()
+            .expect("counted bridge task polled after completion");
+        let output = std::task::ready!(body.as_mut().poll(cx));
+        self.retire();
+        std::task::Poll::Ready(output)
+    }
+}
+
+impl<R, F: FnOnce() -> R> CountedBridgeTask<F> {
+    fn run(mut self) -> R {
+        let body = self
+            .body
+            .take()
+            .expect("counted bridge task body runs once");
+        // Calling the body by value drops its captures when it returns or
+        // unwinds, before `self` retires the count.
+        let output = body();
+        self.retire();
+        output
+    }
+}
+
+/// Count `future` as one bridge task; see `CountedBridgeTask`.
+pub(super) fn counted_bridge_future<F: Future>(future: F) -> CountedBridgeTask<Pin<Box<F>>> {
+    CountedBridgeTask::new(Box::pin(future))
+}
+
+/// Count the blocking `body` as one bridge task; see `CountedBridgeTask`.
+pub(super) fn counted_bridge_blocking<R, F: FnOnce() -> R>(body: F) -> impl FnOnce() -> R {
+    let task = CountedBridgeTask::new(body);
+    move || task.run()
+}
+
+/// Records how many bridge tasks are counted at the moment it drops, relative
+/// to `baseline`.
+#[cfg(feature = "test-probes")]
+struct CountAtDrop {
+    baseline: usize,
+    observed: Arc<Mutex<Option<isize>>>,
+}
+
+#[cfg(feature = "test-probes")]
+impl Drop for CountAtDrop {
+    fn drop(&mut self) {
+        let delta = bridge_task_count() as isize - self.baseline as isize;
+        *self.observed.lock().expect("count probe mutex") = Some(delta);
+    }
+}
+
+/// Future that completes immediately but keeps `held` until it is dropped,
+/// like the task-locals slot of `pyo3_async_runtimes::tokio::scope`.
+#[cfg(feature = "test-probes")]
+struct ReadyHoldingState {
+    _held: CountAtDrop,
+}
+
+#[cfg(feature = "test-probes")]
+impl Future for ReadyHoldingState {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        std::task::Poll::Ready(())
+    }
+}
+
+/// Drive `CountedBridgeTask` through every way a bridge task ends and report,
+/// per path, the bridge count (relative to the start) seen when the task's
+/// owned state dropped, and the count after the path finished. Every owned
+/// drop must see the task still counted (`1`) and every path must end at `0`.
+#[cfg(feature = "test-probes")]
+#[pyfunction]
+pub(super) fn _probe_counted_bridge_task_drop_order()
+-> PyResult<Vec<(String, Option<isize>, isize)>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+    let baseline = bridge_task_count();
+    let observed = Arc::new(Mutex::new(None));
+    let probe = || CountAtDrop {
+        baseline,
+        observed: observed.clone(),
+    };
+    let mut results = Vec::new();
+    let mut record = |path: &str| {
+        let at_drop = observed.lock().expect("count probe mutex").take();
+        let after = bridge_task_count() as isize - baseline as isize;
+        results.push((path.to_owned(), at_drop, after));
+    };
+
+    let held = probe();
+    runtime.block_on(counted_bridge_future(ReadyHoldingState { _held: held }));
+    record("future completed with state held past ready");
+
+    let held = probe();
+    let task = runtime.spawn(counted_bridge_future(async move {
+        let _held = held;
+    }));
+    let _ = runtime.block_on(task);
+    record("spawned future completed");
+
+    let held = probe();
+    drop(counted_bridge_future(async move {
+        let _held = held;
+    }));
+    record("future dropped unpolled");
+
+    let held = probe();
+    let task = runtime.spawn(counted_bridge_future(async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    }));
+    runtime.block_on(async {
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+    });
+    record("future aborted while pending");
+
+    let held = probe();
+    counted_bridge_blocking(move || {
+        let _held = &held;
+    })();
+    record("blocking body ran");
+
+    let held = probe();
+    drop(counted_bridge_blocking(move || {
+        let _held = &held;
+    }));
+    record("blocking body dropped unrun");
+
+    Ok(results)
 }
 
 /// Wait without the GIL until every task scheduled before (or during) the
@@ -373,7 +580,11 @@ impl ovs::Layer for GateSnapshotRider {
         _cancel: Option<ovs::CancellationToken>,
     ) -> ovs::Result<ovs::ObjectInfo> {
         self.saw_extension.store(
-            request.extensions.get("gate-extension") == Some(b"retained"),
+            request.extensions.get("gate-extension") == Some(b"retained")
+                && ovs::wrappers::ext::trace_context(&request.extensions).is_some_and(|context| {
+                    context.traceparent == "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+                        && context.tracestate.as_deref() == Some("vendor=value")
+                }),
             Ordering::Release,
         );
         Err(ovs::Error::new(
@@ -383,9 +594,12 @@ impl ovs::Layer for GateSnapshotRider {
     }
 }
 
-/// Gate-only probe for the complete native snapshot tuple passthrough.
+/// Gate-only probe for native snapshot riders and Python extension projection.
 #[pyfunction]
-pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
+pub(super) fn _verify_q7_snapshot_riders(
+    py: Python<'_>,
+    narrow_stat: PyObject,
+) -> PyResult<PyObject> {
     use futures::StreamExt as _;
     use ovs::Layer as _;
 
@@ -435,14 +649,20 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
 
     let gate_address =
         ovs::Url::parse("memory://gate/object").expect("hard-coded gate probe address must parse");
-    let mut extensions = ovs::Extensions::new();
+    let mut trace_extensions = ovs::Extensions::new();
+    ovs::wrappers::ext::insert_trace_context(
+        &mut trace_extensions,
+        "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+        Some("vendor=value"),
+    );
+    let mut extensions = trace_extensions.clone();
     extensions.insert("gate-extension", b"retained".to_vec());
     let stat_request = ovs::Request {
         extensions,
         input: ovs::StatRequest {
             address: gate_address.clone(),
             options: ovs::StatOptions {
-                full_metadata: false,
+                fields: ovs::InfoFields::empty(),
                 versioned_address: false,
             },
         },
@@ -452,6 +672,10 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
 
     let mut marshalled_extensions = ovs::Extensions::new();
     marshalled_extensions.insert("gate-extension", b"marshalled".to_vec());
+    marshalled_extensions.insert("gate-binary-extension", vec![0, 0xff, 0x80]);
+    for (key, value) in trace_extensions.iter() {
+        marshalled_extensions.insert(key, value.to_vec());
+    }
     let marshalled = p2r_marshal::stat(
         py,
         ovs::Request {
@@ -459,7 +683,7 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
             input: ovs::StatRequest {
                 address: gate_address.clone(),
                 options: ovs::StatOptions {
-                    full_metadata: false,
+                    fields: ovs::InfoFields::empty(),
                     versioned_address: false,
                 },
             },
@@ -467,9 +691,8 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
         ovs::CancellationToken::new(),
     )
     .map_err(crate::py_error)?;
-    // A non-empty bag round-trips into the override call as the
-    // `extensions` keyword: a dict-of-bytes copy of the native entries — a
-    // faithful crossing that carries the bag rather than stripping it.
+    // Application registry entries cross as a dict-of-bytes keyword;
+    // native trace-context entries stay out of the Python projection.
     let marshalled_bag: Option<HashMap<String, Vec<u8>>> = marshalled
         .kwargs
         .bind(py)
@@ -477,9 +700,9 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
         .map(|bag| bag.extract())
         .transpose()?;
     let forwarded = ovs::Request::new(ovs::StatRequest {
-        address: gate_address,
+        address: gate_address.clone(),
         options: ovs::StatOptions {
-            full_metadata: false,
+            fields: ovs::InfoFields::empty(),
             versioned_address: false,
         },
     });
@@ -501,6 +724,12 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
             .and_then(|bag| bag.get("gate-extension"))
             .map(Vec::as_slice)
             == Some(b"marshalled".as_slice())
+        && marshalled_bag
+            .as_ref()
+            .and_then(|bag| bag.get("gate-binary-extension"))
+            .map(Vec::as_slice)
+            == Some([0, 0xff, 0x80].as_slice())
+        && marshalled_bag.as_ref().is_some_and(|bag| bag.len() == 2)
         && forwarded.extensions.is_empty();
     if !valid {
         return Err(crate::py_error(ovs::Error::new(
@@ -508,7 +737,22 @@ pub(super) fn _verify_q7_snapshot_riders(py: Python<'_>) -> PyResult<()> {
             "snapshot-rider probe observed a rebuilt or truncated native snapshot tuple",
         )));
     }
-    Ok(())
+    let traced = p2r_marshal::stat(
+        py,
+        ovs::Request {
+            extensions: trace_extensions,
+            input: ovs::StatRequest {
+                address: gate_address,
+                options: ovs::StatOptions::default(),
+            },
+        },
+        ovs::CancellationToken::new(),
+    )
+    .map_err(crate::py_error)?;
+    Ok(narrow_stat
+        .bind(py)
+        .call(traced.args.bind(py), Some(traced.kwargs.bind(py)))?
+        .unbind())
 }
 
 /// Gate-only probe that consumes a p2r read stream after cancelling its shared
@@ -791,6 +1035,7 @@ pub(super) fn _probe_cancel_before_publication<'py>(
     let cancel = ovs::CancellationToken::new();
     cancel.cancel();
     let call = MarshalledCall {
+        retry_owner: None,
         args: PyTuple::empty_bound(py).unbind(),
         kwargs: PyDict::new_bound(py).unbind(),
         cancel,
@@ -837,6 +1082,7 @@ pub(super) fn _probe_post_cancel_deadline<'py>(
     let loop_handle = task_locals.event_loop(py).unbind();
     let cancel = ovs::CancellationToken::new();
     let call = MarshalledCall {
+        retry_owner: None,
         args: PyTuple::empty_bound(py).unbind(),
         kwargs: PyDict::new_bound(py).unbind(),
         cancel: cancel.clone(),
@@ -936,6 +1182,10 @@ pub(super) fn _probe_cancelled_watch_stream<'py>(
             match stream.next() {
                 Some(Err(error)) if error.code() == ovs::ErrorCode::Cancelled => match first {
                     ovs::ChangeEvent::Object { address, .. } => Ok(address.to_string()),
+                    ovs::ChangeEvent::Opened => Err(crate::py_error(ovs::Error::new(
+                        ovs::ErrorCode::Internal,
+                        "watch cancel probe expected an object event",
+                    ))),
                     ovs::ChangeEvent::Lapsed { .. } => Err(crate::py_error(ovs::Error::new(
                         ovs::ErrorCode::Internal,
                         "watch cancel probe expected an object event",
@@ -984,6 +1234,7 @@ pub(super) enum OverrideSlot {
     CheckAccess,
     Materialize,
     List,
+    ListStream,
     ListVersions,
     GetLatestVersion,
     CreateDirectory,
@@ -993,7 +1244,7 @@ pub(super) enum OverrideSlot {
 }
 
 impl OverrideSlot {
-    pub(super) const ALL: [Self; 17] = [
+    pub(super) const ALL: [Self; 18] = [
         Self::Stat,
         Self::Read,
         Self::Write,
@@ -1005,6 +1256,7 @@ impl OverrideSlot {
         Self::CheckAccess,
         Self::Materialize,
         Self::List,
+        Self::ListStream,
         Self::ListVersions,
         Self::GetLatestVersion,
         Self::CreateDirectory,
@@ -1026,6 +1278,7 @@ impl OverrideSlot {
             Self::CheckAccess => "check_access",
             Self::Materialize => "materialize",
             Self::List => "list",
+            Self::ListStream => "list_stream",
             Self::ListVersions => "list_versions",
             Self::GetLatestVersion => "get_latest_version",
             Self::CreateDirectory => "create_directory",
@@ -1335,7 +1588,7 @@ impl ovs::WrapperFactory for PyWrapperFactory {
             let node = node?;
             crate::bridge_gil::with_bridge_gil(|py| {
                 let py_obj = node.py_obj.clone_ref(py).into_any();
-                let adapter = PyLayerAdapter::new(
+                let mut adapter = PyLayerAdapter::new(
                     py,
                     name,
                     ovs::LayerType::Wrapper,
@@ -1349,7 +1602,15 @@ impl ovs::WrapperFactory for PyWrapperFactory {
                 // mutation avoids exposing an operational declaration when
                 // adapter validation fails.
                 {
+                    let forward = crate::p2r_retry::RetryForward::new(py, inner.clone())
+                        .map_err(|error| bridge_error("could not bind retry context", error))?;
+                    let forward = Arc::new(forward);
                     let mut base = node.py_obj.bind(py).borrow_mut();
+                    base.declaration
+                        .as_mut()
+                        .expect("validated Python wrapper")
+                        .retry_forward = Some(forward.clone());
+                    adapter.retry_forward = Some(forward);
                     base.inner = Some(inner);
                     base.owner = None;
                 }
@@ -1369,11 +1630,63 @@ pub(super) struct PyLayerAdapter {
     pub(super) py_obj: Py<PyAny>,
     pub(super) inner: Option<Arc<dyn ovs::Layer>>,
     pub(super) task_locals: TaskLocals,
+    retry_forward: Option<Arc<crate::p2r_retry::RetryForward>>,
     pub(super) loop_handle: Py<PyAny>,
     pub(super) declared_roots: ovs::RootInfoSnapshot,
     pub(super) overrides: OverrideMap,
     pub(super) name: String,
     pub(super) layer_type: ovs::LayerType,
+}
+
+impl PyLayerAdapter {
+    /// Turn a Python listing result into the Rust stream the slot returns.
+    ///
+    /// An async-iterator result is bridged lazily; a buffered result is
+    /// already scope-checked and streams from memory. Both are bound to the
+    /// open-time token so cancellation is one terminal frame.
+    fn entry_stream(
+        &self,
+        source: p2r_marshal::ListSource,
+        retry_scope: Option<crate::p2r_retry::RetryScope>,
+        cancel: ovs::CancellationToken,
+        scope: ovs::Url,
+        allow_descendants: bool,
+        slot: &'static str,
+    ) -> ovs::ListStream {
+        let stream: ovs::ListStream = match source {
+            p2r_marshal::ListSource::Stream(iterator) => p2r_stream::list_stream(
+                retry_scope,
+                self.task_locals.clone(),
+                self.loop_handle.clone(),
+                iterator,
+                cancel.clone(),
+                scope,
+                allow_descendants,
+                slot,
+            ),
+            p2r_marshal::ListSource::Buffered(items) => {
+                Box::pin(futures::stream::iter(items.into_iter().map(Ok)))
+            }
+        };
+        ovs::cancel_list_stream(stream, Some(cancel))
+    }
+
+    /// The declared root of a leaf Python backend that serves `url`: the
+    /// deepest declared root that is `url` or an ancestor of it.
+    fn declared_root_for(&self, url: &ovs::Url) -> Result<ovs::RootInfo, ovs::Error> {
+        self.declared_roots
+            .roots
+            .iter()
+            .filter(|root| ovs::address::is_ancestor_or_self(&root.root, url))
+            .max_by_key(|root| ovs::address::node_rank(&root.root))
+            .cloned()
+            .ok_or_else(|| {
+                ovs::Error::new(
+                    ovs::ErrorCode::NoRoute,
+                    "no declared Python address root matches address",
+                )
+            })
+    }
 }
 
 impl PyLayerAdapter {
@@ -1425,6 +1738,7 @@ impl PyLayerAdapter {
             py_obj,
             inner,
             task_locals,
+            retry_forward: None,
             loop_handle,
             declared_roots: ovs::RootInfoSnapshot {
                 roots: declared_roots,
@@ -1460,31 +1774,42 @@ impl PyLayerAdapter {
         T: Send,
         Decode: for<'py> FnOnce(Python<'py>, Bound<'py, PyAny>) -> Result<T, ovs::Error> + Send,
     {
+        self.dispatch_scoped(slot, call, decode)
+            .await
+            .map(|(value, _scope)| value)
+    }
+
+    /// A listing keeps the dispatch scope while it establishes its first item.
+    async fn dispatch_scoped<T, Decode>(
+        &self,
+        slot: OverrideSlot,
+        call: MarshalledCall,
+        decode: Decode,
+    ) -> Result<(T, Option<crate::p2r_retry::RetryScope>), ovs::Error>
+    where
+        T: Send,
+        Decode: for<'py> FnOnce(Python<'py>, Bound<'py, PyAny>) -> Result<T, ovs::Error> + Send,
+    {
         let callable = self.override_callable(slot).ok_or_else(|| {
             ovs::Error::new(
                 ovs::ErrorCode::Unsupported,
                 format!("Python layer does not override `{}`", slot.name()),
             )
         })?;
-        self.dispatch_callable(slot.name(), callable, call, decode)
-            .await
-    }
-
-    async fn dispatch_callable<T, Decode>(
-        &self,
-        operation: &'static str,
-        callable: &Py<PyAny>,
-        call: MarshalledCall,
-        decode: Decode,
-    ) -> Result<T, ovs::Error>
-    where
-        T: Send,
-        Decode: for<'py> FnOnce(Python<'py>, Bound<'py, PyAny>) -> Result<T, ovs::Error> + Send,
-    {
-        dispatch_callable_with_context(
-            &self.task_locals,
+        let scope = match (&self.retry_forward, &call.retry_owner) {
+            (Some(forward), Some(owner)) => Some(crate::bridge_gil::with_bridge_gil(|py| {
+                forward
+                    .begin(py, &self.task_locals, owner)
+                    .map_err(|error| bridge_error("could not start retry context", error))
+            })?),
+            _ => None,
+        };
+        let result = dispatch_callable_with_context(
+            scope
+                .as_ref()
+                .map_or(&self.task_locals, |scope| &scope.locals),
             &self.loop_handle,
-            operation,
+            slot.name(),
             crate::bridge_gil::Admission::Dispatch,
             AwaitableRequirement::Coroutine,
             callable,
@@ -1492,7 +1817,8 @@ impl PyLayerAdapter {
             decode,
             |py, error| Err(p2r_marshal::override_failure(py, error)),
         )
-        .await
+        .await?;
+        Ok((result, scope))
     }
 }
 
@@ -1541,10 +1867,12 @@ where
     let (tx, mut rx) = oneshot::channel();
     let lifecycle = Arc::new(DispatchLifecycle::new(tx));
     let scheduled = crate::bridge_gil::with_bridge_gil_as(admission, |py| {
-        let result = callable
-            .bind(py)
-            .call(call.args.bind(py), Some(call.kwargs.bind(py)))
-            .map_err(|error| p2r_marshal::override_failure(py, error))?;
+        let result = crate::bridge_gil::call_host_code(|| {
+            callable
+                .bind(py)
+                .call(call.args.bind(py), Some(call.kwargs.bind(py)))
+        })
+        .map_err(|error| p2r_marshal::override_failure(py, error))?;
 
         let inspect = py
             .import_bound("inspect")
@@ -1738,6 +2066,7 @@ pub(super) async fn close_async_iterator_best_effort(
             }
             let cleanup_cancel = ovs::CancellationToken::new();
             let call = MarshalledCall {
+                retry_owner: None,
                 args: PyTuple::empty_bound(py).unbind(),
                 kwargs: PyDict::new_bound(py).unbind(),
                 cancel: cleanup_cancel.clone(),
@@ -1782,14 +2111,15 @@ fn declared_root_info(root: ovs::Url, overrides: &OverrideMap) -> ovs::RootInfo 
     capabilities.supports_no_overwrite_write =
         capabilities.supports_write || capabilities.supports_write_stream;
     capabilities.supports_delete = has(OverrideSlot::Delete);
+    capabilities.supports_if_match_delete = has(OverrideSlot::Delete);
     capabilities.supports_server_side_copy = has(OverrideSlot::Copy);
     capabilities.supports_server_side_rename = has(OverrideSlot::Rename);
     capabilities.supports_copy = has(OverrideSlot::Copy);
     capabilities.supports_rename = has(OverrideSlot::Rename);
     capabilities.supports_native_metadata_patch = has(OverrideSlot::UpdateMetadata);
     capabilities.supports_access_check = has(OverrideSlot::CheckAccess);
-    capabilities.supports_list = has(OverrideSlot::List);
-    capabilities.supports_recursive_list = has(OverrideSlot::List);
+    capabilities.supports_list = has(OverrideSlot::ListStream) || has(OverrideSlot::List);
+    capabilities.supports_recursive_list = has(OverrideSlot::ListStream) || has(OverrideSlot::List);
     capabilities.supports_version_listing = has(OverrideSlot::ListVersions);
     capabilities.supports_create_directory = has(OverrideSlot::CreateDirectory);
     capabilities.supports_delete_directory = has(OverrideSlot::DeleteDirectory);
@@ -1803,6 +2133,10 @@ fn declared_root_info(root: ovs::Url, overrides: &OverrideMap) -> ovs::RootInfo 
         ovs::RangeReadStrategy::Unsupported
     };
     ovs::RootInfo {
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
+        reads_in_place: false,
+        case_insensitive: false,
         root,
         display_name: None,
         layer_kind: PYTHON_BACKEND_KIND.to_owned(),
@@ -1914,18 +2248,21 @@ impl ovs::Layer for PyLayerAdapter {
         if let Some(inner) = &self.inner {
             return inner.root_info_for(url, cx, cancel).await;
         }
-        self.declared_roots
-            .roots
-            .iter()
-            .filter(|root| ovs::address::is_ancestor_or_self(&root.root, url))
-            .max_by_key(|root| ovs::address::node_rank(&root.root))
-            .cloned()
-            .ok_or_else(|| {
-                ovs::Error::new(
-                    ovs::ErrorCode::NoRoute,
-                    "no declared Python address root matches address",
-                )
-            })
+        self.declared_root_for(url)
+    }
+
+    // Forced-native like the async lookup above: a wrapper forwards to its
+    // native inner layer, and a leaf answers from the roots it declared, which
+    // never change after construction.
+    fn root_info_for_cached(
+        &self,
+        url: &ovs::Url,
+        cx: &ovs::Extensions,
+    ) -> Option<Result<ovs::RootInfo, ovs::Error>> {
+        match &self.inner {
+            Some(inner) => inner.root_info_for_cached(url, cx),
+            None => Some(self.declared_root_for(url)),
+        }
     }
 
     async fn stat(
@@ -1979,6 +2316,7 @@ impl ovs::Layer for PyLayerAdapter {
         match result {
             DecodedReadResult::Buffered(result) => Ok(result),
             DecodedReadResult::Stream { iterator, info } => Ok(ovs::ReadResult::Stream {
+                // The host retries the open. Body pulls run outside that budget.
                 stream: p2r_stream::read_stream(
                     self.task_locals.clone(),
                     self.loop_handle.clone(),
@@ -2185,36 +2523,16 @@ impl ovs::Layer for PyLayerAdapter {
         .await
     }
 
-    async fn list(
-        &self,
-        request: ovs::Request<ovs::ListRequest>,
-        cancel: Option<ovs::CancellationToken>,
-    ) -> ovs::Result<ovs::ListPage> {
-        if !self.is_overridden(OverrideSlot::List) {
-            return match &self.inner {
-                Some(inner) => inner.list(request, cancel).await,
-                None => Err(ovs::Error::new(
-                    ovs::ErrorCode::Unsupported,
-                    "list is unsupported",
-                )),
-            };
-        }
-        let request_prefix = request.input.prefix.clone();
-        let call = crate::bridge_gil::with_bridge_gil(|py| {
-            p2r_marshal::list(py, request, cancel.unwrap_or_default())
-        })?;
-        self.dispatch(OverrideSlot::List, call, move |_py, value| {
-            p2r_marshal::result_list(&value, &request_prefix)
-        })
-        .await
-    }
-
     async fn list_stream(
         &self,
         request: ovs::Request<ovs::ListRequest>,
         cancel: Option<ovs::CancellationToken>,
     ) -> ovs::Result<ovs::ListStream> {
-        if !self.is_overridden(OverrideSlot::List) {
+        let override_slot = if self.is_overridden(OverrideSlot::ListStream) {
+            OverrideSlot::ListStream
+        } else if self.is_overridden(OverrideSlot::List) {
+            OverrideSlot::List
+        } else {
             return match &self.inner {
                 Some(inner) => inner.list_stream(request, cancel).await,
                 None => Err(ovs::Error::new(
@@ -2222,37 +2540,33 @@ impl ovs::Layer for PyLayerAdapter {
                     "list is unsupported",
                 )),
             };
-        }
-
-        // A Python `list` override may filter or transform the buffered page,
-        // so preserve the trait adapter's fail-closed semantics for that case.
-        // Only an unmodified wrapper is transparent enough to forward the
-        // native streaming slot above.
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(ovs::Error::new(
-                ovs::ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        let stream_cancel = cancel.clone();
-        let page = self.list(request, cancel).await?;
-        if page.next_page_token.is_some() {
-            return Err(ovs::Error::new(
-                ovs::ErrorCode::Internal,
-                "list returned a continuation token the buffered list_stream adapter cannot follow; implement list_stream natively",
-            ));
-        }
-        let stream = Box::pin(futures::stream::iter(page.items.into_iter().map(Ok)));
-        Ok(ovs::cancel_list_stream(stream, stream_cancel))
+        };
+        let cancel = cancel.unwrap_or_default();
+        let request_prefix = request.input.prefix.clone();
+        let scope = request_prefix.clone();
+        let call = crate::bridge_gil::with_bridge_gil(|py| {
+            p2r_marshal::list(py, request, cancel.clone())
+        })?;
+        let (source, retry_scope) = self
+            .dispatch_scoped(override_slot, call, move |_py, value| {
+                p2r_marshal::result_list(&value, &scope)
+            })
+            .await?;
+        Ok(self.entry_stream(
+            source,
+            retry_scope,
+            cancel,
+            request_prefix,
+            true,
+            override_slot.name(),
+        ))
     }
 
     async fn list_versions(
         &self,
         request: ovs::Request<ovs::ListVersionsRequest>,
         cancel: Option<ovs::CancellationToken>,
-    ) -> ovs::Result<ovs::VersionPage> {
+    ) -> ovs::Result<ovs::ListStream> {
         if !self.is_overridden(OverrideSlot::ListVersions) {
             return match &self.inner {
                 Some(inner) => inner.list_versions(request, cancel).await,
@@ -2262,14 +2576,25 @@ impl ovs::Layer for PyLayerAdapter {
                 )),
             };
         }
+        let cancel = cancel.unwrap_or_default();
         let request_address = request.input.address.clone();
+        let scope = request_address.clone();
         let call = crate::bridge_gil::with_bridge_gil(|py| {
-            p2r_marshal::list_versions(py, request, cancel.unwrap_or_default())
+            p2r_marshal::list_versions(py, request, cancel.clone())
         })?;
-        self.dispatch(OverrideSlot::ListVersions, call, move |_py, value| {
-            p2r_marshal::result_list_versions(&value, &request_address)
-        })
-        .await
+        let (source, retry_scope) = self
+            .dispatch_scoped(OverrideSlot::ListVersions, call, move |_py, value| {
+                p2r_marshal::result_list_versions(&value, &scope)
+            })
+            .await?;
+        Ok(self.entry_stream(
+            source,
+            retry_scope,
+            cancel,
+            request_address,
+            false,
+            "list_versions",
+        ))
     }
 
     async fn get_latest_version(
@@ -2350,9 +2675,8 @@ impl ovs::Layer for PyLayerAdapter {
     ) -> ovs::Result<ovs::ChangeStream> {
         if !self.is_overridden(OverrideSlot::WatchDirectory) {
             return match &self.inner {
-                // `ChangeStream` is deliberately a blocking iterator. Keep the
-                // wrapper path lazy by forwarding the complete native stream;
-                // callers already drain it away from async executor workers.
+                // Forward the complete native ChangeStream unchanged, preserving
+                // its Pull or Push delivery form and lazy consumption.
                 Some(inner) => inner.watch_directory(request, cancel).await,
                 None => Err(ovs::Error::new(
                     ovs::ErrorCode::Unsupported,
@@ -3251,15 +3575,12 @@ impl Drop for DispatchDropGuard {
     }
 }
 
-// Like the other Rust unit tests in this crate, these are manual/downstream
-// tests because the production extension-module feature cannot link a normal
-// in-tree test executable.  They are still kept beside the primitive so a
-// consumer using the documented no-extension-module test configuration can
-// exercise the exact completion/cancellation races.
+// Run by the opt-in rust-unit target (`make test-python-rust`); kept beside the
+// primitive to exercise its exact completion/cancellation races.
 #[cfg(test)]
 #[cfg(feature = "no-extension-module-link")]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use futures::StreamExt;
     use ovs::Layer as _;
@@ -3267,7 +3588,7 @@ mod tests {
 
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::tests::PY_TEST_LOCK as TEST_LOCK;
 
     const TEST_LAYER: &str = r#"
 import asyncio
@@ -3426,6 +3747,7 @@ class TestLayer(LayerBase):
         cancel: ovs::CancellationToken,
     ) -> MarshalledCall {
         MarshalledCall {
+            retry_owner: None,
             args: args.into_py(py).extract::<Py<PyTuple>>(py).unwrap(),
             kwargs: PyDict::new_bound(py).unbind(),
             cancel,
@@ -3471,13 +3793,16 @@ class TestLayer(LayerBase):
             initialize_finalization_guard(py);
             let module = PyModule::from_code_bound(
                 py,
-                "called = False\n\
-                 async def result():\n    return b'data'\n\
-                 class BadLayer:\n\
-                     def read(self, *args, **kwargs):\n\
-                         global called\n\
-                         called = True\n\
-                         return result()\n",
+                r#"
+called = False
+async def result():
+    return b'data'
+class BadLayer:
+    def read(self, *args, **kwargs):
+        global called
+        called = True
+        return result()
+"#,
                 "p2r_sync_factory.py",
                 "p2r_sync_factory",
             )
@@ -3761,7 +4086,7 @@ class TestLayer(LayerBase):
         let complete =
             Python::with_gil(|py| call(py, ("complete",), ovs::CancellationToken::new()));
         let adapter = harness.adapter.clone();
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         let value = run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 let value = adapter
@@ -3792,7 +4117,7 @@ class TestLayer(LayerBase):
         let adapter = harness.adapter.clone();
         let cancel_started = Python::with_gil(|py| harness.cancel_started.clone_ref(py));
         let cancel_finished = Python::with_gil(|py| harness.cancel_finished.clone_ref(py));
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         let error = run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 let task = tokio::spawn(async move {
@@ -3829,7 +4154,7 @@ class TestLayer(LayerBase):
         );
         let harness = Harness::new(&runtime);
         let adapter = harness.adapter.clone();
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 for _ in 0..32 {

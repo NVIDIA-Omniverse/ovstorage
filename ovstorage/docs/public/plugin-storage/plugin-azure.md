@@ -295,7 +295,9 @@ HMAC-SHA256 with the base64-decoded account key;
 `Authorization: SharedKey <account>:<signature>`. The Service SAS
 minter uses the matching string-to-sign for `signedResource = b` and
 emits `sv` / `sr` / `se` / `sp` / `spr` / `sig` query parameters with
-a default 5-minute expiry.
+a default 5-minute expiry (an epoch-aligned expiry 5 to 10 minutes out
+for read SAS when a content cache is configured; see
+[Content cache routing](#content-cache-routing)).
 
 **Object keys are signed percent-encoded.** Azure's rule is that any
 part of the canonicalized resource derived from the request URI is
@@ -325,7 +327,7 @@ credential in a header does not.
 
 | Auth mode | Declares | Credential in the redirect | Scope of what the executor gains |
 |---|---|---|---|
-| Shared Key | `request` | A freshly minted Service SAS in the URL query, `sr=b` over the single blob path, `sp=r` for reads and `sp=cw` for writes, `spr=https` (widened to `spr=https,http` only when the configured endpoint is itself cleartext — see [Plain-HTTP endpoints](#plain-http-endpoints)), 5-minute expiry | That one blob, those permissions, five minutes |
+| Shared Key | `request` | A freshly minted Service SAS in the URL query, `sr=b` over the single blob path, `sp=r` for reads and `sp=cw` for writes, `spr=https` (widened to `spr=https,http` only when the configured endpoint is itself cleartext — see [Plain-HTTP endpoints](#plain-http-endpoints)), 5-minute expiry (5 to 10 minutes for reads with a content cache configured) | That one blob, those permissions, five minutes (up to ten for cached reads) |
 | Operator-supplied SAS | `connection` | The configured `sas_token`, appended verbatim | Exactly what the operator minted — the plugin neither narrows nor inspects it, so it may authorize one blob or the whole account and must be assumed connection-wide |
 | Entra OAuth (client secret or federated) | `connection` | `Authorization: Bearer <token>` in the request headers — the connection's own storage-account token | Everything the service principal is entitled to, account-wide rather than blob-scoped, for the remaining lifetime of the token (whatever Entra declared in `expires_in`; the plugin assumes one hour only when Entra omits it) |
 | Anonymous | `none` | None. `read` emits the bare URL; `write_redirect` refuses with `Unsupported`, and `supports_write_redirect` is not advertised for this connection shape (an absent `size_hint` is also refused as `Unsupported`, on either shape) | Nothing the caller did not already have |
@@ -396,8 +398,8 @@ to write receives the storage-account bearer.
 
 Shared Key and Anonymous redirects are delegated under **both**
 settings. They are the reason redirects exist: a Service SAS naming one
-blob for five minutes discloses nothing beyond the transfer it
-authorizes.
+blob for five minutes (up to ten for a read with a content cache
+configured) discloses nothing beyond the transfer it authorizes.
 
 The declaration can be lowered but never raised. A host that finds a
 header it cannot account for on a redirect declared `request` treats
@@ -559,11 +561,49 @@ responses copies into `ObjectInfo.version`.
 It is also spelled into `ObjectInfo.versioned_address` as
 `azure://<account>/<container>/<blob>?versionid=<id>`: `stat` reports it
 for free from the `Get Blob Properties` response, echoing a caller's own
-`?versionid=` pin; `list` reports it only under
-`ListOptions::versioned_address`. HNS (`dfs`) stats and listings carry no
-version id and answer `None`, as do directory kinds and a container
-without versioning. Writing through a returned pin is refused exactly as
-above.
+`?versionid=` pin. A flat `list` reports it when the requested fields include `VERSION` or the
+request sets `ListOptions::versioned_address`. This includes explicit all-fields
+listings. `write`, `write_stream`,
+`continue_write` and `copy` results report it from the `x-ms-version-id`
+of the response that commits the blob: `Put Blob`, the `Put Blob` a
+single-shot redirect's follower sends (the redirect captures the header),
+`Put Block List` and `Copy Blob`. The result's pin is the address `stat`
+reports for that version, and no request is added to obtain it. HNS
+(`dfs`) stats, listings and write results answer `None`, as do directory
+kinds, a write to a key ending in `/`, a container without versioning,
+and `update_metadata` and `create_directory` results. `None` on a write
+or copy result means that the result supplies no known pin. It does not
+establish that the container keeps no versions, and a later `stat`
+reports the version that is current at that time, which does not
+establish which version the operation created. Writing through a
+returned pin is refused exactly as above.
+
+For a copy the service finishes asynchronously, `Copy Blob` answers
+`x-ms-copy-status: pending` and the plugin completes the copy by polling
+`Get Blob Properties` on the destination. Those properties describe the
+last copy to the blob, and a later write clears them, so the plugin
+follows the copy by the `x-ms-copy-id` the `Copy Blob` response names. A
+poll that carries that id reports this copy: `pending` continues the
+poll, `success` completes the copy, and `failed` or `aborted` is
+`Internal`. The result is built from the poll that completes the copy
+and carries the pin only when that poll names the version the
+`Copy Blob` response named; a poll that names another version, or none,
+completes the copy with `None`.
+
+A poll that carries another copy id, or none, shows that this copy has
+ended and that another operation has modified the destination since. How
+this copy ended is recorded nowhere and the properties are the other
+operation's, so `copy` builds no result from them and returns
+`CommitAmbiguous`. It returns the same code, and no result, when the
+service accepts the copy without showing how it stands: a `Copy Blob`
+response whose `x-ms-copy-status` is absent or is not `pending`,
+`success`, `failed` or `aborted`, a pending response that names no copy
+id, or a poll that carries this copy's id without one of those statuses.
+The first two send no poll. `CommitAmbiguous` is not retried, so the copy
+is not replayed over what the destination holds, and its next action is
+to inspect the destination before copying again. A flat-namespace
+`rename` runs this copy first and sends no source delete when the copy
+returns an error.
 
 ### Emulator and custom endpoints
 
@@ -695,29 +735,107 @@ link-local address is not caught.
 
 | Layer method | Azure API |
 |---|---|
-| `add_connection` | Parses the connection config, resolves `AzureAuth` from the `SecretBundle`, and builds the `reqwest` (rustls) client. Bearer-token acquisition and the `hierarchical_namespace` round-trip check happen on the first data-path call. Capabilities are returned through `RootInfo`. |
+| `add_connection` | Parses and validates the config, then refuses a runtime add with `RouteConflict` — nothing registered, no credential resolved — when the `account/container` root it would publish is already served by one of this layer's own live or in-flight connections, the same code `nucleus` and `http` answer for a duplicate root; the message names the full `account/container` node (query and userinfo stripped), since two containers on one account are distinct roots that do not conflict. A node the anonymous fallback has been serving is not an incumbent, so adding its first real connection is not a conflict. Otherwise it resolves `AzureAuth` from the `SecretBundle` and builds the `reqwest` (rustls) client. Bearer-token acquisition and the `hierarchical_namespace` round-trip check happen on the first data-path call. Capabilities are returned through `RootInfo`. The build-time seed path does not take the conflict check. |
 | `stat` (flat) | `HEAD Blob`. A present `x-ms-version-id` is also spelled into `versioned_address` as `?versionid=…`, whatever `StatOptions::versioned_address` says; a caller's own pin is echoed; directory kinds and unversioned containers carry `None`. |
 | `stat` (HNS) | `HEAD ?action=getStatus` against the dfs endpoint. `getStatus` reports no version id, so `versioned_address` is `None`. |
 | `read` | Service SAS-signed GET URL (Shared Key auth), caller's SAS appended verbatim (SAS auth), or bearer-authenticated GET (OAuth). Returns `ReadResult::Redirect` with `ResponseParsing` pinning `etag`, `x-ms-version-id`, `content-length`, `last-modified`, plus the Azure system-metadata header set. On `hierarchical_namespace` connections — the only shape advertising `has_real_directories` — one `HEAD ?action=getStatus` precedes the signing: an `x-ms-resource-type: directory` verdict refuses the read with `InvalidArgument` and `list()` guidance, as `Layer::read` requires. Any other outcome (including a refused or failed probe) signs as usual, and flat namespaces issue no probe at all. |
 | `write` (Body::Bytes) | Direct `Put Blob` through the signed client (zero-byte payloads included). Preconditions inline. |
 | `write_redirect` (≤ 256 MiB) | Single `Put Blob` redirect with `RedirectBodySource::UserBytes { offset: 0, len }` and an empty `block_ids` continuation; `continue_write` rebuilds `ObjectInfo` from captured response headers (no second hop). Authorized per [Redirect credential scope](#redirect-credential-scope): a minted Service SAS under Shared Key, the caller's SAS verbatim under SAS auth, a bearer header under OAuth; refused under Anonymous. |
-| `write_redirect` (> 256 MiB) | Partitions into 4 MiB blocks (capped at Azure's 50 000-block limit; oversize bodies surface `Unsupported`). Emits one `?comp=block&blockid=<id>` redirect per block, authorized the same way as the single-shot form. Block IDs are deterministic: `base64(sha256(blob_key)[..12] \|\| u32::to_be_bytes(seq))`, uniformly 24 chars. |
-| `continue_write` | Refused with `Unsupported` on an anonymous connection, before the continuation is decoded — it is gated implicitly by `supports_write_redirect`, which that connection shape withholds. Otherwise a single `Put Block List` against `build_block_list_xml(block_ids)`. Re-applies `if_dest` (`If-Match: <etag>` for `MatchEtag`, `If-None-Match: *` for `Fail`) at commit time, not on each block. Non-2xx redirect outcomes route through `map_status_to_error` (401 → `AuthRequired`, 403 → `PermissionDenied`, 412 → `PreconditionFailed`, 409 → `AlreadyExists`, only 408/429/503/504 → `Transient`). |
+| `write_redirect` (> 256 MiB) | Partitions into 4 MiB blocks (capped at Azure's 50 000-block limit; oversize bodies surface `Unsupported`). Emits one `?comp=block&blockid=<id>` redirect per block, authorized the same way as the single-shot form. Each upload has its own 24-character Base64 block IDs. Retrying a block with its original URL reuses its ID. |
+| `continue_write` | Refused with `Unsupported` on an anonymous connection, before the continuation is decoded — it is gated implicitly by `supports_write_redirect`, which that connection shape withholds. For staged writes, derives the ordered block IDs from the authorized blob key and the continuation’s upload nonce and count, then commits them with `Put Block List` using `Latest`. A successful commit discards competing uncommitted blocks, so a competing upload may need to restart. Re-applies `if_dest` (`If-Match: <etag>` for `MatchEtag`, `If-None-Match: *` for `Fail`) at commit time, not on each block. Non-2xx redirect outcomes route through `map_status_to_error` (401 → `AuthRequired`, 403 → `PermissionDenied`, 412 → `PreconditionFailed`, 409 → `AlreadyExists`, only 408/429/503/504 → `Transient`). |
 | `delete` | `DELETE Blob`; honours `?versionid=…`. |
-| `list` (flat) | `List Blobs` (`?restype=container&comp=list`) with `prefix`, optional `delimiter=/`, `marker`, `maxresults`. Loops on `NextMarker`. Zero-byte slash blobs return `DirectoryMarker`; `BlobPrefixes` return `DirectoryInferred`; an exact marker/prefix duplicate emits only the marker. With `ListOptions::versioned_address` set, a recursive listing adds `include=versions` and keeps only entries whose `IsCurrentVersion` is not `false`, pinning each `File` with `?versionid=…` (every version of every blob under the prefix travels in the response, so a page carries fewer items than `maxresults`); a non-recursive listing keeps its `delimiter` — the service refuses `include=versions` together with one — and issues one `Get Blob Properties` call per blob, whose answer supplies the pin from `x-ms-version-id` and replaces the listed entry's etag, size, mtime and metadata so they describe the version the pin names. `BlobPrefixes` and markers stay `None`. With the flag clear, `versioned_address` is `None`. |
+| `list` (flat) | `List Blobs` (`?restype=container&comp=list`) with `prefix`, optional `delimiter=/`, `marker`, `maxresults`. Loops on `NextMarker`. Zero-byte slash blobs return `DirectoryMarker`; `BlobPrefixes` return `DirectoryInferred`; an exact marker/prefix duplicate emits only the marker. Requests including `USER_METADATA` add `metadata` to the list’s `include` query parameter and return the user keys Azure supplies for each blob. When the request names `VERSION` or sets `ListOptions::versioned_address`, a recursive listing adds `include=versions` and keeps only entries with `IsCurrentVersion=true` or no `VersionId` (unversioned or written before versioning was enabled). Superseded versions omit `IsCurrentVersion` and are filtered out; deleted blobs have no current version and are absent. Each retained `File` with a version id is pinned with `?versionid=…` (every version of every blob under the prefix travels in the response, so a page carries fewer items than `maxresults`); a non-recursive listing keeps its `delimiter` — the service refuses `include=versions` together with one — and issues one `Get Blob Properties` call as each file is pulled. A bounded collection reads properties for the files it returns and for a file it probes to detect truncation. The properties response supplies the pin from `x-ms-version-id` and replaces the listed entry's etag, size, mtime and metadata so they describe the version the pin names. `BlobPrefixes` and markers stay `None`. An explicit all-fields request includes both user metadata and versions. On a direct Azure route the unpinned legacy `--full-metadata` listing needs only list permission. |
 | `list` (HNS) | `Filesystem - List Paths` (`?resource=filesystem&recursive=<bool>&directory=<prefix>`) on the `dfs` endpoint; pages on `x-ms-continuation`. Directory paths return `Directory`. `List Paths` carries no version id, so `versioned_address` is `None`. |
 | `list_versions` | `List Blobs` with `include=versions` constrained to the target blob's prefix; same `NextMarker` paging. Each version returns an `ObjectInfo` whose address carries `?versionid=…`, and `versioned_address` equal to that address. Oldest-first order (`version_list_order = Some(Oldest)`). |
 | `get_latest_version` | Stat on the pinned version, or the head's current version, returning a version-pinned `ObjectInfo.address` and `versioned_address` equal to it. Unversioned containers return `Unsupported`. |
 | `create_directory` (HNS) | `PUT ?resource=directory`. |
 | `create_directory` (flat) | Zero-length marker blob at `<key>/`. |
 | `delete_directory` (HNS) | `DELETE` against an empty directory; non-empty surfaces `DirectoryNotEmpty`. |
-| `delete_directory` (flat) | Removes the marker only (host walks for recursive). |
-| `copy` | `Copy Blob` (`x-ms-copy-source`). The source URL is a 5-minute read-only Service SAS under Shared Key auth; the caller's SAS verbatim under SAS auth; the bare URL under OAuth/Anonymous. Cross-account / cross-container `copy` is not implemented. May return `202 Accepted` with `x-ms-copy-status: pending`; the plugin polls every 500 ms with a 30-minute deadline. |
+| `delete_directory` (flat) | Removes the marker only (host walks for recursive). It does not yet refuse a non-empty prefix with `DirectoryNotEmpty`, which [CONFORMANCE.md](CONFORMANCE.md) requires of flat-marker backends. |
+| `copy` | `Copy Blob` (`x-ms-copy-source`). The source URL is a 5-minute read-only Service SAS under Shared Key auth; the caller's SAS verbatim under SAS auth; the bare URL under OAuth/Anonymous. Cross-account / cross-container `copy` is not implemented. May return `202 Accepted` with `x-ms-copy-status: pending`; the plugin then polls `Get Blob Properties` every 500 ms with a 30-minute deadline and accepts only a poll that carries the `x-ms-copy-id` the `Copy Blob` response names. A poll that carries another copy id, or none, means another operation has modified the destination: `copy` returns `CommitAmbiguous` and no result, as it does when the service accepts the copy without showing how it stands. The result's `versioned_address` pins the `x-ms-version-id` the `Copy Blob` response names; after a poll it is kept only when the poll names that same version. See [URL handling and version-pinned addresses](#url-handling-and-version-pinned-addresses). |
 | `rename` (HNS) | Native `PUT ?resource=file` with `x-ms-rename-source`. Atomic. |
 | `rename` (flat) | Copy-plus-delete (`supports_server_side_rename = false` for flat). |
 | `update_metadata` | Read-modify-write atop `Set Blob Metadata` (replace-only on the wire). Plugin HEADs first to capture existing `x-ms-meta-*` and ETag, applies `user_metadata_remove` then `user_metadata_set`, PUTs the full merged map with `If-Match: <captured-etag>`. Rejected on version-pinned URLs (metadata patching is current-version-only). |
 | `check_access` | `Get Blob Properties`; 200 → `read` allowed, 401/403 → denied. Fine-grained inference requires Entra-only RBAC APIs and is out of scope. |
 | `watch_directory` | Reads Azure Blob Change Feed (`$blobchangefeed/meta/Segments.json`, segment manifests, chunk directories, Avro object-container chunks) with the storage-account credentials. HNS accounts are excluded (Change Feed does not support HNS). |
+
+### Content cache routing
+
+Every request names its class at the call site that builds it rather than
+inferring it from the URL: a private-link or emulator `dfs_endpoint` has no
+`dfs` host label, and a change-feed chunk read has exactly the URL shape of a
+blob body. The connection verify probe is control-plane: it goes direct to the
+storage account, so a cache answer or outage can never decide whether a
+credential is accepted. Blob and DFS HEADs, listing GETs, the `check_access`
+probe, and change-feed reads (`Segments.json`, segment
+manifests, and Avro chunks) are all metadata: they route through the content
+cache with `Cache-Control: no-cache, no-store`, so the proxy neither serves them
+from its store nor keeps them — the feed's current chunk grows while it is read
+and `Segments.json` moves, so a stored copy would lag events by the cache's
+TTL. The client issues no payload GET of its own; every read is a SAS, bearer,
+or bare-URL redirect the `redirect_follower` executes, which is where payload
+caching happens. SAS and bare-URL redirects carry their grant, or none, in the
+URL, so they stay on the cache route. An Entra OAuth
+redirect carries the storage-account bearer in `Authorization`, which the key
+leaves out, so the follower fetches it direct from the origin, on the initial
+GET and on every resume and re-mint. Entra OAuth reads are never cached, and
+the bearer never crosses the proxy hop for them (see the cache isolation rule
+in [Configuration](../configuration.md#content-cache-usd-content-cache)).
+Service SAS construction and caller-supplied SAS parsing finish
+before routing. PUT, POST, and DELETE calls, including block upload, commit,
+copy, rename, metadata mutation, and directory operations, stay direct, as does
+Entra OAuth token acquisition. Against an `https://` cache the cache-routed
+client negotiates `h2` or `http/1.1` by ALPN and stays on HTTP/1.1 for a plain
+`http://` cache URL.
+
+A plain-`http://` endpoint (Azurite, say) never uses the cache: every request
+to it goes direct, because no cache can tell a cleartext origin from a
+rewritten `https://` one (see
+[Content cache](../configuration.md#content-cache-usd-content-cache)).
+
+With the cache configured, a Shared Key read SAS carries an epoch-aligned `se`:
+the end of a two-epoch (600 s) window aligned to 300 s boundaries rather than
+`now + 300 s`, so every reader of one blob within an epoch mints the identical
+SAS URL, which a cache that keys on the signature needs to serve repeat reads.
+usd-content-cache strips the SAS fields from its key. Write SAS URLs keep a
+per-request expiry. An unpinned read is fetched fresh: the cache's default
+policy stores only a `GET` carrying `If-Match`. A read pinned with `if_match`
+carries it as an `If-Match` header on the redirect, so it is the read the cache
+stores, keyed with that etag, and a repeat is served from the cache; a stored
+answer can only be the bytes the etag names (see
+[Content cache](../configuration.md#content-cache-usd-content-cache)).
+
+A response the cache served from its store — `X-Cache-Status` `HIT`, `STALE`,
+or `UPDATING`, or a marker this plugin does not recognise — records no
+credential evidence in either direction: it neither promotes a parked
+connection nor advances the refusal epoch, because the origin never saw this
+request. A `HIT` was filled by whoever asked first and is replayed to everyone
+who asks next, and nginx keeps a `403` for a second, so a cached refusal is
+someone else's. Only `MISS`, `BYPASS`, `EXPIRED`, `REVALIDATED`, or no marker at
+all are the origin's verdicts, and only when the response carries no `Age`
+header: any `Age` value marks it cache-served whatever its status (see the
+`Age` rule under
+[Content cache](../configuration.md#content-cache-usd-content-cache)). The lean is deliberate: a wrong promotion is
+unrecoverable on this driver (there is no refresh), while a withheld one clears
+on the next recognised origin answer, at the cost that a cache with an unknown
+vocabulary starves promotion — which the `azure: response was served by the
+content cache rather than the origin` debug event, carrying `status` and
+`content_cache.status`, makes diagnosable. This differs from S3, which still
+counts a replayed `400`, `401`, or `403` as a refusal. Every request this
+client routes through the cache is metadata carrying `Cache-Control: no-cache,
+no-store`, so at the reference proxy all of them are `BYPASS` and the rule is
+exercised only by a cache that ignores that header; payload reads are the
+follower's, outside this plugin's evidence. Each cache-routed hop also emits
+the `azure: content-cache response` debug event with `content_cache.status`,
+`content_cache.via`, `content_cache.age`, `http.method`, `http.version`, and
+the redacted origin `url`.
+
+A transport failure on either hop surfaces as `Transient` with the cause chain
+flattened into the message — for example `Azure request failed for <url>: error
+sending request: client error (Connect): invalid peer certificate:
+UnknownIssuer` — because the two connection pools trust different certificates
+and the cause is what tells the hops apart. The message names the logical
+origin URL and never the SAS-bearing transmit URL.
 
 Every backend method body is wrapped in
 `ovstorage_plugin::race_cancel(cancel.as_ref(), async move { ... })`
@@ -788,7 +906,9 @@ Mode-specific:
 `change_feed_enabled = true` and `hierarchical_namespace = false`.
 Advertised kinds: created, deleted, metadata-changed (no `modified` —
 in-place overwrite arrives as `BlobCreated`).
-`watch_directory_resumable = false`, `watch_directory_max_lag = 120s`.
+`watch_directory_max_lag = 120s`; the change-feed cursor stays inside the
+plugin, which reports `Lapsed` when it cannot carry continuity across a
+reconnect.
 
 **Enforcement**
 
@@ -811,6 +931,11 @@ in-place overwrite arrives as `BlobCreated`).
 - Streaming writes with unknown size route through `write_stream`. The
   plugin refuses `write_redirect` with `opts.size_hint = None` (returns
   `Unsupported`).
+- `write_stream` with a `size_hint` of at most 4 MiB collects the body
+  and sends one `Put Blob`. The hint is advisory: collection stops at
+  4 MiB, and a body that grows past it carries on as staged 4 MiB blocks
+  with `Put Block List`, so an understated hint never buffers the whole
+  body.
 - Inverted byte ranges return `InvalidArgument` at the Layer boundary.
 - Copy and rename emit the source-side conditional
   (`x-ms-source-if-match` from `CopyOptions::if_source`) in addition
@@ -841,7 +966,8 @@ the lifetime of the connection. In Brokered mode the broker holds
 them, and what a calling library sees instead depends on the auth mode
 and on the operator's disclosure policy — see
 [Redirect credential scope](#redirect-credential-scope). Under Shared
-Key it is a per-blob Service SAS that expires 5 minutes after issuance.
+Key it is a per-blob Service SAS that expires 5 minutes after issuance
+(5 to 10 minutes for a read when a content cache is configured).
 Under the other credentialed modes the redirect is declared
 connection-scoped, so under the default policy the caller sees bytes the
 broker moved rather than a credential, and under

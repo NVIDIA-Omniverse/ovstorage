@@ -559,7 +559,6 @@ async fn an_oversize_non_delegable_read_serves_bytes_instead_of_refusing() {
         .test_backend(config)
         .byte_cache(std::sync::Arc::new(
             ovstorage_cache::Cache::open(ovstorage_cache::CacheConfig {
-                state_root: cache_root.join("state"),
                 cache_root: cache_root.join("cache"),
             })
             .unwrap(),

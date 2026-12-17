@@ -18,12 +18,16 @@
 extern "C" {
 OvStoragePlugin_LayerHandle ovstorage_c_source_auth_stub_root(void);
 OvStoragePlugin_LayerHandle ovstorage_c_source_new_ops_stub_root(void);
+void ovstorage_c_source_new_ops_stub_arm_connection_script(int script);
+void ovstorage_c_source_new_ops_stub_push_connection_snapshot(int shared_ids);
+void ovstorage_c_source_new_ops_stub_push_connection_change(
+    int kind, const char* id, const char* target, int64_t expires_at_unix_ms);
+void ovstorage_c_source_new_ops_stub_wait_connection_idle(void);
 int ovstorage_c_source_auth_stub_wait_emitted(void);
 void ovstorage_c_source_auth_stub_release(void);
+void ovstorage_c_source_auth_stub_set_failed(int enabled);
 const char* ovstorage_c_source_auth_stub_user_code(void);
 const char* ovstorage_c_source_auth_stub_verification_url(void);
-int ovstorage_c_source_new_ops_watch_since_present(void);
-std::size_t ovstorage_c_source_new_ops_watch_since_len(void);
 }
 
 #include <cerrno>
@@ -34,6 +38,7 @@ std::size_t ovstorage_c_source_new_ops_watch_since_len(void);
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -64,6 +69,21 @@ namespace {
 static_assert(std::is_same_v<
     decltype(std::declval<const ovstorage::Error&>().code_name()),
     std::optional<std::string>>);
+
+template <class Fields>
+concept StatAcceptsFields = requires(const ovstorage::LayerHandle& layer, Fields fields) {
+    layer.stat("file:///object", fields);
+};
+
+template <class Fields>
+concept ListAcceptsFields = requires(const ovstorage::LayerHandle& layer, Fields fields) {
+    layer.list("file:///", false, fields);
+};
+
+static_assert(!StatAcceptsFields<bool>);
+static_assert(!ListAcceptsFields<bool>);
+static_assert(((ovstorage::InfoFields::etag | ovstorage::InfoFields::size) &
+               ovstorage::InfoFields::etag) == ovstorage::InfoFields::etag);
 
 // The `file://` address for a temp root.
 //
@@ -342,8 +362,12 @@ ovstorage::task<bool> exercise_new_operations(
         co_return ovstorage::Result<bool>::success(false);
     }
 
+    // The stub asserts that this message reaches its write_redirect slot.
+    ovstorage::WriteOptions redirect_options;
+    redirect_options.size_hint = std::uint64_t{5};
+    redirect_options.checkpoint_message = "redirect checkpoint";
     auto initial = co_await layer.write_redirect(
-        "test://redirect-write", false, std::uint64_t{5});
+        "test://redirect-write", std::move(redirect_options));
     if (!succeeded("LayerHandle::write_redirect", initial) ||
         initial.value().size() != 1 ||
         initial.value().continuation().size() != 4 ||
@@ -395,84 +419,32 @@ ovstorage::task<bool> exercise_new_operations(
     ovstorage::WatchDirectoryOptions watch_options;
     watch_options.recursive = true;
     watch_options.include_metadata_changes = true;
-    watch_options.since = {'s', 'i', 'n', 'c', 'e'};
     watch_options.poll_interval_ms = 25;
-    std::vector<ovstorage::BackendChangeEvent> observed;
-    auto watched = co_await layer.watch_directory(
+    std::vector<ovstorage::BackendChangeEvent> directory_events;
+    auto directory_watch = co_await layer.watch_directory(
         "test://watched/", std::move(watch_options), nullptr,
         [&](const ovstorage::BackendChangeEvent& event) {
-            observed.push_back(event);
+            directory_events.push_back(event);
         });
-    if (!succeeded("LayerHandle::watch_directory", watched) ||
-        observed.size() != 2 ||
-        observed[0].kind() !=
+    if (!succeeded("LayerHandle::watch_directory", directory_watch) ||
+        directory_events.size() != 3 ||
+        directory_events[0].kind() !=
+            OvStorage_BackendChangeEventKind_Opened ||
+        directory_events[1].kind() !=
             OvStorage_BackendChangeEventKind_Object ||
-        observed[1].kind() !=
+        directory_events[2].kind() !=
             OvStorage_BackendChangeEventKind_Lapsed) {
         std::cerr << "watch_directory did not preserve the event stream\n";
         co_return ovstorage::Result<bool>::success(false);
     }
 
-    // A non-empty cursor must arrive as present. Asserted against what the
-    // stub RECEIVED, not against the options this driver believes it sent.
-    if (ovstorage_c_source_new_ops_watch_since_present() == 0 ||
-        ovstorage_c_source_new_ops_watch_since_len() != 5) {
-        std::cerr << "watch_directory with a 5-byte cursor reached the "
-                     "backend as "
-                  << (ovstorage_c_source_new_ops_watch_since_present() != 0
-                          ? "present"
-                          : "ABSENT")
-                  << " at length "
-                  << ovstorage_c_source_new_ops_watch_since_len()
-                  << ", so the subscription would replay from the "
-                     "beginning instead of resuming\n";
-        co_return ovstorage::Result<bool>::success(false);
-    }
-
+    // The options carry the poll cadence the stub asserts on; there is no
+    // resume position on this surface, so a default watch and an explicit
+    // one differ only in cadence and filters.
     auto watched_defaults =
         co_await layer.watch_directory("test://watched-default/");
     if (!succeeded("LayerHandle::watch_directory defaults", watched_defaults)) {
         std::cerr << "watch_directory defaults diverged from the C API\n";
-        co_return ovstorage::Result<bool>::success(false);
-    }
-
-    // Default options carry no cursor, so the request must reach the
-    // backend absent. This is the control for the case below: without it,
-    // a marshal that hard-coded `has_since = true` would satisfy that
-    // assertion and still be wrong.
-    if (ovstorage_c_source_new_ops_watch_since_present() != 0) {
-        std::cerr << "watch_directory with no cursor reached the backend as "
-                     "present, so a fresh subscription would be treated as "
-                     "a resume\n";
-        co_return ovstorage::Result<bool>::success(false);
-    }
-
-    // The case `has_since` exists for. A backend may mint a ZERO-LENGTH
-    // cursor, and length alone cannot distinguish that from having no
-    // cursor: without the flag this arrives as `(NULL, 0, false)`, dispatch
-    // reads a fresh subscription, and the whole change history replays
-    // silently. Nothing about the call's status reveals it, which is why
-    // this asserts on the request the stub received.
-    ovstorage::WatchDirectoryOptions empty_cursor;
-    empty_cursor.has_since = true;
-    auto watched_empty_cursor = co_await layer.watch_directory(
-        "test://watched/", std::move(empty_cursor));
-    if (!succeeded("watch_directory resuming from an empty cursor",
-                   watched_empty_cursor)) {
-        co_return ovstorage::Result<bool>::success(false);
-    }
-    if (ovstorage_c_source_new_ops_watch_since_present() == 0) {
-        std::cerr << "watch_directory resuming from an explicitly-present "
-                     "empty cursor reached the backend as ABSENT, so the "
-                     "subscription replays the whole change history "
-                     "instead of resuming\n";
-        co_return ovstorage::Result<bool>::success(false);
-    }
-    if (ovstorage_c_source_new_ops_watch_since_len() != 0) {
-        std::cerr << "watch_directory resuming from an empty cursor reached "
-                     "the backend at length "
-                  << ovstorage_c_source_new_ops_watch_since_len()
-                  << " instead of 0\n";
         co_return ovstorage::Result<bool>::success(false);
     }
 
@@ -540,6 +512,92 @@ ovstorage::task<bool> exercise_new_operations(
         std::cerr << "a throwing watch observer cancelled a caller-owned "
                      "shared token or lost its Internal failure\n";
         co_return ovstorage::Result<bool>::success(false);
+    }
+
+    {
+        ovstorage_c_source_new_ops_stub_arm_connection_script(0);
+        std::vector<ovstorage::ConnectionChange> observed;
+        auto watched = co_await layer.watch_connections(
+            nullptr, [&](ovstorage::ConnectionChange& change) {
+                observed.push_back(std::move(change));
+            });
+        // Inspect adopted payloads after terminal delivery, outside the callback.
+        if (!succeeded("LayerHandle::watch_connections", watched) ||
+            observed.size() != 5 ||
+            observed[0].kind() != OvStorage_ConnectionChangeKind_Snapshot ||
+            observed[0].snapshot().size() != 2 ||
+            observed[1].kind() != OvStorage_ConnectionChangeKind_Added ||
+            observed[1].connection().id() != "gamma" ||
+            observed[1].connection().owning_target() != "a" ||
+            observed[1].connection().auth_state_kind() !=
+                OvStorage_ConnectionAuthStateKind_AwaitingAuth ||
+            observed[1].connection().awaiting_auth_reason() !=
+                OvStorage_AuthReason_NeverAuthenticated ||
+            observed[2].kind() != OvStorage_ConnectionChangeKind_Updated ||
+            observed[2].connection().id() != "gamma" ||
+            observed[2].connection().owning_target() != "a" ||
+            observed[2].connection().auth_state_kind() !=
+                OvStorage_ConnectionAuthStateKind_Authenticated ||
+            observed[2].connection().authenticated_expires_at_unix_nanos() !=
+                std::uint64_t{1700000000123000000} ||
+            observed[3].kind() != OvStorage_ConnectionChangeKind_Updated ||
+            observed[3].connection().id() != "gamma" ||
+            observed[3].connection().owning_target() != "a" ||
+            observed[3].connection().auth_state_kind() !=
+                OvStorage_ConnectionAuthStateKind_AwaitingAuth ||
+            observed[3].connection().awaiting_auth_reason() !=
+                OvStorage_AuthReason_RefreshTokenRevoked ||
+            observed[4].kind() != OvStorage_ConnectionChangeKind_Removed ||
+            observed[4].removed_id() != "beta" ||
+            observed[4].removed_owning_target() != "b") {
+            std::cerr << "watch_connections lost the scripted sequence or payloads\n";
+            co_return ovstorage::Result<bool>::success(false);
+        }
+
+        ovstorage_c_source_new_ops_stub_arm_connection_script(1);
+        observed.clear();
+        auto snapshot_only = co_await layer.watch_connections(
+            nullptr, [&](ovstorage::ConnectionChange& change) {
+                observed.push_back(std::move(change));
+            });
+        if (!succeeded("snapshot-only stub connection watch", snapshot_only) ||
+            observed.size() != 1 ||
+            observed[0].kind() != OvStorage_ConnectionChangeKind_Snapshot ||
+            observed[0].snapshot().size() != 2) {
+            std::cerr << "snapshot-only connection watch did not terminate Ok\n";
+            co_return ovstorage::Result<bool>::success(false);
+        }
+
+        ovstorage_c_source_new_ops_stub_arm_connection_script(0);
+        int observer_calls = 0;
+        auto throwing = co_await layer.watch_connections(
+            nullptr, [&](ovstorage::ConnectionChange&) {
+                ++observer_calls;
+                throw std::runtime_error("connection watch observer blew up");
+            });
+        if (throwing || throwing.error().code() != OvStorage_Status_Internal ||
+            throwing.error().message().find("connection watch observer blew up") ==
+                std::string::npos || observer_calls != 1) {
+            std::cerr << "connection watch lost the observer's first failure\n";
+            co_return ovstorage::Result<bool>::success(false);
+        }
+
+        ovstorage_c_source_new_ops_stub_arm_connection_script(0);
+        ovstorage::CancelToken cancel;
+        observed.clear();
+        auto cancelled = co_await layer.watch_connections(
+            &cancel, [&](ovstorage::ConnectionChange& change) {
+                observed.push_back(std::move(change));
+                cancel.cancel();
+            });
+        if (!failed_with("connection watch cancelled from snapshot", cancelled,
+                         OvStorage_Status_Cancelled) ||
+            observed.size() != 1 ||
+            observed[0].kind() != OvStorage_ConnectionChangeKind_Snapshot ||
+            observed[0].snapshot().size() != 2) {
+            std::cerr << "cancelled connection watch delivered events after snapshot\n";
+            co_return ovstorage::Result<bool>::success(false);
+        }
     }
 
     static const std::uint8_t secret[] = {1, 2, 3, 4};
@@ -694,6 +752,48 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
         co_return ovstorage::Result<bool>::success(false);
     }
 
+    // Read preconditions reach the C host and the pure-C file backend.
+    ovstorage::ReadOptions pinned;
+    pinned.if_match_etag = stated.value().etag();
+    auto pinned_bytes = co_await layer.read_bytes(object_address, pinned);
+    auto pinned_stream = co_await layer.read_stream(object_address, pinned);
+    auto pinned_local = co_await layer.read_local_file(object_address, pinned);
+    if (!succeeded("pinned read_bytes", pinned_bytes) ||
+        !succeeded("pinned read_stream", pinned_stream) ||
+        !succeeded("pinned read_local_file", pinned_local)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    if (pinned_bytes.value().first.string() != payload || as_text(pinned_stream.value()) != payload) {
+        std::cerr << "pinned reads returned unexpected bytes\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    pinned.if_match_etag = "stale-etag";
+    auto stale_bytes = co_await layer.read_bytes(object_address, pinned);
+    auto stale_stream = co_await layer.read_stream(object_address, pinned);
+    auto stale_local = co_await layer.read_local_file(object_address, pinned);
+    auto stale_latest = co_await layer.get_latest_version(object_address, pinned);
+    if (stale_bytes.has_value() || stale_stream.has_value() || stale_local.has_value() || stale_latest.has_value() ||
+        stale_bytes.error().code() != OvStorage_Status_PreconditionFailed ||
+        stale_stream.error().code() != OvStorage_Status_PreconditionFailed ||
+        stale_local.error().code() != OvStorage_Status_PreconditionFailed ||
+        stale_latest.error().code() != OvStorage_Status_PreconditionFailed) {
+        std::cerr << "a stale read validator did not fail with PreconditionFailed\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    pinned.if_match_etag = std::string("prefix\0suffix", 13);
+    auto nul_bytes = co_await layer.read_bytes(object_address, pinned);
+    auto nul_stream = co_await layer.read_stream(object_address, pinned);
+    auto nul_local = co_await layer.read_local_file(object_address, pinned);
+    auto nul_latest = co_await layer.get_latest_version(object_address, pinned);
+    if (nul_bytes.has_value() || nul_stream.has_value() || nul_local.has_value() || nul_latest.has_value() ||
+        nul_bytes.error().code() != OvStorage_Status_InvalidArgument ||
+        nul_stream.error().code() != OvStorage_Status_InvalidArgument ||
+        nul_local.error().code() != OvStorage_Status_InvalidArgument ||
+        nul_latest.error().code() != OvStorage_Status_InvalidArgument) {
+        std::cerr << "a read validator with NUL was not rejected\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
     // ------------------------------------------------------------------
     // Ranged reads. The two shapes `OvStorage_ReadOptions` can carry are
     // both covered: a bounded window, and a start with no end (read to the
@@ -740,6 +840,104 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
     if (!succeeded("LayerHandle::read_stream from an offset", offset_stream) ||
         !window_equals("read_stream from an offset",
                        as_text(offset_stream.value()), trailing_window)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    // Read caps measure the returned window, including for whole-object reads.
+    ovstorage::ReadOptions capped;
+    capped.max_bytes = payload.size() - 1;
+    auto over_cap_bytes = co_await layer.read_bytes(object_address, capped);
+    auto over_cap_stream = co_await layer.read_stream(object_address, capped);
+    if (!failed_with("read_bytes over max_bytes", over_cap_bytes,
+                     OvStorage_Status_ReadCapExceeded) ||
+        !failed_with("read_stream over max_bytes", over_cap_stream,
+                     OvStorage_Status_ReadCapExceeded)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    capped.max_bytes = payload.size();
+    auto at_cap_bytes = co_await layer.read_bytes(object_address, capped);
+    auto at_cap_stream = co_await layer.read_stream(object_address, capped);
+    if (!succeeded("read_bytes at max_bytes", at_cap_bytes) ||
+        !succeeded("read_stream at max_bytes", at_cap_stream) ||
+        !window_equals("read_bytes at max_bytes",
+                       at_cap_bytes.value().first.string(), payload) ||
+        !window_equals("read_stream at max_bytes",
+                       as_text(at_cap_stream.value()), payload)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    bounded.max_bytes = bounded_window.size();
+    auto at_cap_window = co_await layer.read_bytes(object_address, bounded);
+    if (!succeeded("ranged read_bytes at max_bytes", at_cap_window) ||
+        !window_equals("ranged read_bytes at max_bytes",
+                       at_cap_window.value().first.string(), bounded_window)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    bounded.max_bytes = bounded_window.size() - 1;
+    auto over_cap_window = co_await layer.read_bytes(object_address, bounded);
+    if (!failed_with("ranged read_bytes over max_bytes", over_cap_window,
+                     OvStorage_Status_ReadCapExceeded)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    bounded.max_bytes.reset();
+
+    // `read_into` fills a caller-owned buffer: whole and ranged reads, a short
+    // read into a larger buffer, the buffer size and `max_bytes` as caps, and
+    // a stale etag.
+    {
+        auto view = [](const std::vector<std::byte>& buffer, std::size_t len) {
+            return std::string_view(
+                reinterpret_cast<const char*>(buffer.data()), len);
+        };
+        std::vector<std::byte> into(payload.size() + 8, std::byte{0});
+        auto whole_into = co_await layer.read_into(object_address, into);
+        if (!succeeded("read_into", whole_into) ||
+            !window_equals("read_into",
+                           view(into, whole_into.value().first), payload) ||
+            !whole_into.value().second.has_size()) {
+            co_return ovstorage::Result<bool>::success(false);
+        }
+        auto window_into = co_await layer.read_into(
+            object_address, std::span(into).first(bounded_window.size()), bounded);
+        if (!succeeded("ranged read_into", window_into) ||
+            !window_equals("ranged read_into",
+                           view(into, window_into.value().first), bounded_window)) {
+            co_return ovstorage::Result<bool>::success(false);
+        }
+        auto short_into = co_await layer.read_into(
+            object_address,
+            std::span(into).first(bounded_window.size() - 1),
+            bounded);
+        auto short_whole = co_await layer.read_into(
+            object_address, std::span(into).first(payload.size() - 1));
+        ovstorage::ReadOptions into_capped;
+        into_capped.max_bytes = payload.size() - 1;
+        auto capped_into = co_await layer.read_into(object_address, into, into_capped);
+        if (!failed_with("ranged read_into over the buffer", short_into,
+                         OvStorage_Status_ReadCapExceeded) ||
+            !failed_with("read_into over the buffer", short_whole,
+                         OvStorage_Status_ReadCapExceeded) ||
+            !failed_with("read_into over max_bytes", capped_into,
+                         OvStorage_Status_ReadCapExceeded)) {
+            co_return ovstorage::Result<bool>::success(false);
+        }
+        ovstorage::ReadOptions stale_into;
+        stale_into.if_match_etag = std::string("stale-etag");
+        auto stale_into_result = co_await layer.read_into(object_address, into, stale_into);
+        if (!failed_with("read_into with a stale etag", stale_into_result,
+                         OvStorage_Status_PreconditionFailed)) {
+            co_return ovstorage::Result<bool>::success(false);
+        }
+    }
+
+    // The host forwards caps for materialization and latest-version lookup;
+    // the file backend permits both operations regardless of the cap.
+    capped.max_bytes = 1;
+    auto capped_local = co_await layer.read_local_file(object_address, capped);
+    auto capped_latest = co_await layer.get_latest_version(object_address, capped);
+    if (!succeeded("read_local_file with max_bytes", capped_local) ||
+        !succeeded("get_latest_version with max_bytes", capped_latest)) {
         co_return ovstorage::Result<bool>::success(false);
     }
 
@@ -888,6 +1086,18 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
         std::cerr << "root_info_for disagreed with the routed root snapshot\n";
         co_return ovstorage::Result<bool>::success(false);
     }
+    // The same property the C++17 contract pins through the Rust plugin,
+    // asserted in BOTH polarities: the bundled C file backend must claim it,
+    // and the layer must not hand a bare zero tail to the application.
+    if (!root_info->reads_in_place) {
+        std::cerr << "the C file backend's scheme root did not claim to read "
+                     "in place\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    if (!routed_root.value().reads_in_place()) {
+        std::cerr << "root_info_for lost the scheme root's reads-in-place claim\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
     ovstorage::Capabilities caps;
     *caps.raw() = root_info->capabilities;
 
@@ -899,6 +1109,7 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
     const CapabilityCase capability_cases[] = {
         {"supports_write", caps.supports_write(), true},
         {"supports_delete", caps.supports_delete(), true},
+        {"supports_if_match_delete", caps.supports_if_match_delete(), true},
         {"supports_create_directory", caps.supports_create_directory(), true},
         {"supports_delete_directory", caps.supports_delete_directory(), true},
         {"supports_write_stream", caps.supports_write_stream(), false},
@@ -934,6 +1145,14 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
         std::cerr << "root range_read_strategy read "
                   << static_cast<int>(root_info->range_read_strategy)
                   << " instead of Native\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    // The file backend associates no services with its roots.
+    if (root_info->services_len != 0 || root_info->services != nullptr ||
+        root_info->services_refreshed_at_unix_nanos != 0 ||
+        !routed_root.value().services().empty()) {
+        std::cerr << "file root reported " << root_info->services_len
+                  << " services\n";
         co_return ovstorage::Result<bool>::success(false);
     }
 
@@ -1057,13 +1276,83 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
         co_return ovstorage::Result<bool>::success(false);
     }
 
-    auto listed = co_await layer.list(root_address, true);
+    auto listed = co_await layer.list(root_address, true, ovstorage::InfoFields::none, 16);
     if (!succeeded("LayerHandle::list", listed)) {
         co_return ovstorage::Result<bool>::success(false);
     }
-    if (listed.value().size() != 1 ||
+    if (listed.value().size() != 1 || listed.value().truncated() ||
         listed.value().address(0) != object_address) {
         std::cerr << "list did not return the round-trip object\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    // The streamed form delivers the same entry without buffering: one
+    // borrowed view per entry, then success.
+    std::vector<std::string> streamed;
+    auto streamed_listing = co_await layer.list_stream(
+        root_address, OvStorage_ListOptions{}, nullptr,
+        [&](const ovstorage::InfoView& entry) {
+            streamed.push_back(entry.address());
+        });
+    if (!succeeded("LayerHandle::list_stream", streamed_listing)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    if (streamed.size() != 1 || streamed[0] != object_address) {
+        std::cerr << "list_stream did not deliver the round-trip object\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    // A bound below the entry count is reported, not passed off as the
+    // whole directory: the collection stops and says so.
+    auto bounded_listing = co_await layer.list(root_address, true, ovstorage::InfoFields::none, 1);
+    if (!succeeded("LayerHandle::list bounded", bounded_listing)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    if (bounded_listing.value().size() != 1 ||
+        bounded_listing.value().truncated()) {
+        std::cerr << "a bound equal to the entry count must not report "
+                     "truncation\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    const std::string second_object_address =
+        root_address + "cpp20-roundtrip-second.bin";
+    auto second_written =
+        co_await layer.write(second_object_address, as_bytes("second"));
+    if (!succeeded("write of a second listing entry", second_written)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    auto internally_bounded =
+        co_await layer.list(root_address, true, ovstorage::InfoFields::none, 1);
+    if (!succeeded("LayerHandle::list internally bounded", internally_bounded) ||
+        internally_bounded.value().size() != 1 ||
+        !internally_bounded.value().truncated()) {
+        std::cerr << "an exceeded collection bound must report truncation\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    ovstorage::CancelToken shared_listing_token;
+    auto caller_bounded = co_await layer.list(
+        root_address, true, ovstorage::InfoFields::none, 1, &shared_listing_token);
+    if (!succeeded("LayerHandle::list with a shared token", caller_bounded) ||
+        caller_bounded.value().size() != 1 ||
+        !caller_bounded.value().truncated()) {
+        std::cerr << "a caller-token collection must still report truncation\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    if (shared_listing_token.is_canceled()) {
+        std::cerr << "a bounded listing cancelled its caller-owned token\n";
+        co_return ovstorage::Result<bool>::success(false);
+    }
+    auto sibling_read =
+        co_await layer.read_bytes(object_address, &shared_listing_token);
+    if (!succeeded("sibling read with the shared listing token", sibling_read)) {
+        co_return ovstorage::Result<bool>::success(false);
+    }
+
+    auto second_deleted = co_await layer.delete_object(second_object_address);
+    if (!succeeded("delete of the second listing entry", second_deleted)) {
         co_return ovstorage::Result<bool>::success(false);
     }
 
@@ -1104,11 +1393,11 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
 
     // ...and on a non-address string input, so what is pinned is the
     // chokepoint every entry point routes through, not one verb's address.
-    const std::string nul_page_token("page\0token", 10);
-    auto nul_token_list =
-        co_await layer.list(root_address, false, 0, nul_page_token);
-    if (!rejected_by_nul_guard("list with a page token carrying an embedded NUL",
-                              nul_token_list)) {
+    ovstorage::UpdateMetadataOptions nul_patch;
+    const std::string nul_key("meta\0key", 8);
+    auto nul_key_set = nul_patch.set(nul_key, "value");
+    if (!rejected_by_nul_guard("metadata key carrying an embedded NUL",
+                              nul_key_set)) {
         co_return ovstorage::Result<bool>::success(false);
     }
 
@@ -1124,6 +1413,493 @@ ovstorage::task<bool> exercise_layer(const ovstorage::LayerHandle& layer,
     }
 
     co_return ovstorage::Result<bool>::success(true);
+}
+
+bool connection_watches_own_payloads_and_contain_exceptions(
+    ovstorage::LayerHandle& file_layer, ovstorage::LayerHandle& stub_layer)
+{
+    using ovstorage::ConnectionChange;
+    using ovstorage::sync_wait;
+
+    // The file Layer offers only the initial snapshot and terminates Ok.
+    ovstorage::ConnectionList snapshot;
+    int snapshots = 0;
+    bool payload_taken = false;
+    auto snapshot_only = sync_wait(file_layer.watch_connections(
+        nullptr, [&](ConnectionChange& change) {
+            ++snapshots;
+            if (change.kind() != OvStorage_ConnectionChangeKind_Snapshot) {
+                throw std::runtime_error("expected the initial snapshot");
+            }
+            snapshot = change.take_snapshot();
+            payload_taken = change.snapshot().size() == 0;
+        }));
+    if (!succeeded("snapshot-only connection watch", snapshot_only) ||
+        snapshots != 1 || !payload_taken || snapshot.size() == 0) {
+        return false;
+    }
+
+    // Retain entire events past terminal, then extract individual payloads.
+    std::vector<ConnectionChange> events;
+    auto watched = sync_wait(stub_layer.watch_connections(
+        nullptr, [&](ConnectionChange& change) {
+            events.push_back(std::move(change));
+        }));
+    if (!succeeded("scripted connection watch", watched) || events.size() != 5 ||
+        events[0].kind() != OvStorage_ConnectionChangeKind_Snapshot ||
+        events[1].kind() != OvStorage_ConnectionChangeKind_Added ||
+        events[2].kind() != OvStorage_ConnectionChangeKind_Updated ||
+        events[3].kind() != OvStorage_ConnectionChangeKind_Updated ||
+        events[4].kind() != OvStorage_ConnectionChangeKind_Removed) {
+        return false;
+    }
+    auto initial = events[0].take_snapshot();
+    auto added = events[1].take_connection();
+    if (initial.size() != 2 || initial.item_at(0) == nullptr ||
+        std::string(initial.item_at(0)->id) != "alpha" ||
+        events[0].snapshot().size() != 0 || events[1].connection().get() != nullptr ||
+        added.id() != "gamma" || added.owning_target() != "a" ||
+        events[2].connection().auth_state_kind() !=
+            OvStorage_ConnectionAuthStateKind_Authenticated ||
+        events[3].connection().auth_state_kind() !=
+            OvStorage_ConnectionAuthStateKind_AwaitingAuth ||
+        events[4].removed_id() != "beta" ||
+        events[4].removed_owning_target() != "b") {
+        return false;
+    }
+
+    // The removal strings must not borrow the callback's frame storage.
+    char id[] = "removed";
+    char target[] = "owner";
+    OvStorage_ConnectionChangeEvent raw{};
+    raw.kind = OvStorage_ConnectionChangeKind_Removed;
+    raw.removed_id = id;
+    raw.removed_owning_target = target;
+    ConnectionChange copied(raw);
+    id[0] = 'x';
+    target[0] = 'x';
+    raw.removed_owning_target = nullptr;
+    ConnectionChange ambiguous(raw);
+    if (copied.removed_id() != "removed" || copied.removed_owning_target() != "owner" ||
+        ambiguous.removed_owning_target().has_value()) {
+        return false;
+    }
+    ambiguous = std::move(copied);
+    if (ambiguous.removed_id() != "removed") {
+        return false;
+    }
+
+    // Throw with each owned payload type. A caller token stays untouched,
+    // and the watch ends without invoking the observer again.
+    for (bool caller_token : {false, true}) {
+        for (int throw_on : {1, 2}) {
+            ovstorage::CancelToken cancel;
+            int calls = 0;
+            auto failed = sync_wait(stub_layer.watch_connections(
+                caller_token ? &cancel : nullptr, [&](ConnectionChange&) {
+                    if (++calls == throw_on) {
+                        throw std::runtime_error("connection observer blew up");
+                    }
+                }));
+            if (failed || failed.error().code() != OvStorage_Status_Internal ||
+                failed.error().message().find("connection observer blew up") ==
+                    std::string::npos || calls != throw_on || cancel.is_canceled()) {
+                std::cerr << "connection observer failure or cancellation was lost\n";
+                return false;
+            }
+        }
+    }
+
+    // The watch retains cancellation state after the caller destroys its
+    // token wrapper, including while terminal delivery removes the forwarding
+    // registration.
+    std::optional<ovstorage::CancelToken> temporary_cancel(std::in_place);
+    int retained_calls = 0;
+    auto retained_parent = sync_wait(stub_layer.watch_connections(
+        &*temporary_cancel, [&](ConnectionChange&) {
+            ++retained_calls;
+            temporary_cancel.reset();
+        }));
+    if (!succeeded("connection watch after caller token destruction", retained_parent) ||
+        temporary_cancel.has_value() || retained_calls != 5) {
+        return false;
+    }
+
+    // Observer failure ends a live watch without cancelling the caller's
+    // token. Other operations can still use that shared token.
+    ovstorage_c_source_new_ops_stub_arm_connection_script(-1);
+    ovstorage::CancelToken shared_cancel;
+    int live_calls = 0;
+    std::promise<void> live_observer;
+    auto observer_seen = live_observer.get_future();
+    auto live_failure = std::async(std::launch::async, [&] {
+        return sync_wait(stub_layer.watch_connections(
+            &shared_cancel, [&](ConnectionChange&) {
+                ++live_calls;
+                live_observer.set_value();
+                throw std::runtime_error("live connection observer blew up");
+            }));
+    });
+    const bool observer_arrived = observer_seen.wait_for(std::chrono::seconds(5)) ==
+                                 std::future_status::ready;
+    const bool live_finished = live_failure.wait_for(std::chrono::seconds(5)) ==
+                               std::future_status::ready;
+    const bool caller_was_cancelled = shared_cancel.is_canceled();
+    auto shared_listing = sync_wait(file_layer.list_connections(&shared_cancel));
+    if (!live_finished) {
+        shared_cancel.cancel();
+    }
+    auto live_result = live_failure.get();
+    ovstorage_c_source_new_ops_stub_arm_connection_script(0);
+    if (!observer_arrived || !live_finished || caller_was_cancelled || live_result ||
+        live_result.error().code() != OvStorage_Status_Internal ||
+        live_result.error().message().find("live connection observer blew up") ==
+            std::string::npos || live_calls != 1 ||
+        !succeeded("operation sharing a connection watch cancel token",
+                   shared_listing)) {
+        std::cerr << "a live throwing connection observer did not preserve "
+                     "the caller's token or its first failure\n";
+        return false;
+    }
+
+    // Cancel through the caller's token while the stream waits for an event.
+    ovstorage_c_source_new_ops_stub_arm_connection_script(-1);
+    ovstorage::CancelToken forward_cancel;
+    std::promise<void> live_snapshot;
+    auto snapshot_seen = live_snapshot.get_future();
+    auto live_cancelled = std::async(std::launch::async, [&] {
+        return sync_wait(stub_layer.watch_connections(
+            &forward_cancel,
+            [&](ConnectionChange&) { live_snapshot.set_value(); }));
+    });
+    const bool snapshot_arrived = snapshot_seen.wait_for(std::chrono::seconds(5)) ==
+                                  std::future_status::ready;
+    ovstorage_cancel_token_cancel(forward_cancel.get());
+    auto live_cancel_result = live_cancelled.get();
+    ovstorage_c_source_new_ops_stub_arm_connection_script(0);
+    if (!snapshot_arrived ||
+        !failed_with("caller-cancelled live connection watch", live_cancel_result,
+                     OvStorage_Status_Cancelled)) {
+        return false;
+    }
+
+    auto unknown = sync_wait(stub_layer.watch_connections(
+        nullptr, [](ConnectionChange&) { throw 7; }));
+    if (unknown || unknown.error().code() != OvStorage_Status_Internal ||
+        unknown.error().message().find("unknown exception") == std::string::npos) {
+        return false;
+    }
+    if (!succeeded("connection watch without observer", sync_wait(stub_layer.watch_connections()))) {
+        return false;
+    }
+    ovstorage::CancelToken cancelled;
+    cancelled.cancel();
+    int cancelled_calls = 0;
+    auto cancelled_result = sync_wait(stub_layer.watch_connections(
+        &cancelled, [&](ConnectionChange&) { ++cancelled_calls; }));
+    if (!failed_with("pre-cancelled connection watch", cancelled_result,
+                     OvStorage_Status_Cancelled) || cancelled_calls != 0) {
+        return false;
+    }
+    ovstorage::LayerHandle empty;
+    auto null_result = sync_wait(empty.watch_connections());
+    return !null_result;
+}
+
+// Keep callback payloads and terminal completion independently observable:
+// handle destruction must finish the coroutine before returning to its owner.
+struct ConnectionWatchTrace {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<ovstorage::ConnectionChange> events;
+    int completions = 0;
+    OvStorage_Status status = OvStorage_Status_Internal;
+    bool change_after_terminal = false;
+
+    void observe(ovstorage::ConnectionChange& event)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        change_after_terminal = change_after_terminal || completions != 0;
+        events.push_back(std::move(event));
+        changed.notify_all();
+    }
+
+    template <class Predicate>
+    bool wait(Predicate predicate)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(60), predicate);
+    }
+
+    // The caller holds mutex while callbacks can still append events.
+    std::uint64_t last_expiry(const std::string& id) const
+    {
+        for (auto it = events.rbegin(); it != events.rend(); ++it) {
+            if (it->kind() == OvStorage_ConnectionChangeKind_Updated &&
+                it->connection().id() == id) {
+                return it->connection().authenticated_expires_at_unix_nanos().value_or(0);
+            }
+        }
+        return 0;
+    }
+
+    std::size_t size()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return events.size();
+    }
+
+    bool has_snapshot(std::size_t rows, const char* first_id, std::size_t start) const
+    {
+        for (std::size_t index = start; index < events.size(); ++index) {
+            const auto& event = events[index];
+            if (event.kind() == OvStorage_ConnectionChangeKind_Snapshot &&
+                event.snapshot().size() == rows && rows != 0 &&
+                std::string(event.snapshot().item_at(0)->id) == first_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+ovstorage::task<void> record_connection_watch_completion(
+    ovstorage::task<void> watch, ConnectionWatchTrace& trace)
+{
+    auto result = co_await watch;
+    {
+        std::lock_guard<std::mutex> lock(trace.mutex);
+        ++trace.completions;
+        trace.status = result ? OvStorage_Status_Ok : result.error().code();
+        trace.changed.notify_all();
+    }
+    co_return std::move(result);
+}
+
+bool connection_watch_stack_drop()
+{
+    for (bool caller_token : {false, true}) {
+        auto imported = ovstorage::LayerHandle::import_handle(
+            ovstorage_c_source_new_ops_stub_root());
+        if (!succeeded("import for connection watch teardown", imported)) return false;
+        std::optional<ovstorage::LayerHandle> layer(std::move(imported).value());
+        ovstorage_c_source_new_ops_stub_arm_connection_script(-1);
+        ovstorage::CancelToken cancel;
+        ConnectionWatchTrace trace;
+        auto watch = record_connection_watch_completion(layer->watch_connections(
+            caller_token ? &cancel : nullptr,
+            [&](ovstorage::ConnectionChange& event) { trace.observe(event); }), trace);
+        bool ok = trace.wait([&] { return !trace.events.empty(); });
+        if (ok) ovstorage_c_source_new_ops_stub_wait_connection_idle();
+        layer.reset();
+        {
+            std::lock_guard<std::mutex> lock(trace.mutex);
+            ok = ok && trace.completions == 1 && trace.status == OvStorage_Status_Ok &&
+                 trace.events.size() == 1 &&
+                 trace.events.front().kind() == OvStorage_ConnectionChangeKind_Snapshot &&
+                 !trace.change_after_terminal && !cancel.is_canceled();
+        }
+        // A producer cannot invoke the retired observer after destruction.
+        ovstorage_c_source_new_ops_stub_push_connection_change(1, "p", "a", 2000);
+        auto result = ovstorage::sync_wait(std::move(watch));
+        {
+            std::lock_guard<std::mutex> lock(trace.mutex);
+            ok = ok && trace.events.size() == 1 && trace.completions == 1 &&
+                 !trace.change_after_terminal;
+        }
+        if (!succeeded("connection watch after LayerHandle destruction", result) || !ok) {
+            std::cerr << "connection watch teardown did not complete exactly once before return\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool connection_watch_merged_targets()
+{
+    auto imported = ovstorage::LayerHandle::import_handle(
+        ovstorage_c_source_new_ops_stub_root());
+    if (!succeeded("import for merged connection watch", imported)) return false;
+    std::optional<ovstorage::LayerHandle> layer(std::move(imported).value());
+    ovstorage_c_source_new_ops_stub_arm_connection_script(-1);
+    ConnectionWatchTrace trace;
+    auto watch = record_connection_watch_completion(layer->watch_connections(
+        nullptr, [&](ovstorage::ConnectionChange& event) { trace.observe(event); }), trace);
+    bool ok = trace.wait([&] { return !trace.events.empty(); });
+    const auto initial_events = trace.size();
+    ovstorage_c_source_new_ops_stub_push_connection_snapshot(1);
+    ok = trace.wait([&] { return trace.has_snapshot(3, "shared", initial_events); }) && ok;
+    ovstorage_c_source_new_ops_stub_push_connection_change(2, "unique", "c", 0);
+    ok = trace.wait([&] {
+        for (const auto& event : trace.events) {
+            if (event.kind() == OvStorage_ConnectionChangeKind_Removed &&
+                event.removed_id() == "unique") return true;
+        }
+        return false;
+    }) && ok;
+    const auto before_collision = trace.size();
+    ovstorage_c_source_new_ops_stub_push_connection_change(2, "shared", "a", 0);
+    ok = trace.wait([&] { return trace.has_snapshot(1, "shared", before_collision); }) && ok;
+    layer.reset();
+    auto result = ovstorage::sync_wait(std::move(watch));
+    bool merged_snapshot = false, unique_removed = false;
+    bool ambiguous_removed = false, refreshed = false;
+    for (const auto& event : trace.events) {
+        if (event.kind() == OvStorage_ConnectionChangeKind_Snapshot &&
+            event.snapshot().size() == 3) {
+            const auto* first = event.snapshot().item_at(0);
+            const auto* second = event.snapshot().item_at(1);
+            const auto* unique = event.snapshot().item_at(2);
+            merged_snapshot = std::string(first->id) == "shared" &&
+                std::string(first->owning_target) == "a" &&
+                std::string(second->id) == "shared" &&
+                std::string(second->owning_target) == "b" &&
+                std::string(unique->id) == "unique" &&
+                std::string(unique->owning_target) == "c";
+        } else if (event.kind() == OvStorage_ConnectionChangeKind_Removed) {
+            if (event.removed_id() == "unique") {
+                unique_removed = event.removed_owning_target() == "c";
+            } else if (event.removed_id() == "shared") {
+                ambiguous_removed = unique_removed && !event.removed_owning_target().has_value();
+            }
+        } else if (ambiguous_removed &&
+                   event.kind() == OvStorage_ConnectionChangeKind_Snapshot) {
+            refreshed = event.snapshot().size() == 1 &&
+                std::string(event.snapshot().item_at(0)->id) == "shared" &&
+                std::string(event.snapshot().item_at(0)->owning_target) == "b";
+        }
+    }
+    return succeeded("merged connection watch", result) && ok && merged_snapshot && unique_removed &&
+        ambiguous_removed && refreshed && trace.completions == 1 &&
+        !trace.change_after_terminal;
+}
+
+bool connection_watch_ordering()
+{
+    auto imported = ovstorage::LayerHandle::import_handle(
+        ovstorage_c_source_new_ops_stub_root());
+    if (!succeeded("import for connection watch ordering", imported)) return false;
+    std::optional<ovstorage::LayerHandle> layer(std::move(imported).value());
+    ovstorage_c_source_new_ops_stub_arm_connection_script(-1);
+    ConnectionWatchTrace trace;
+    auto watch = record_connection_watch_completion(layer->watch_connections(
+        nullptr, [&](ovstorage::ConnectionChange& event) { trace.observe(event); }), trace);
+    bool ok = trace.wait([&] { return !trace.events.empty(); });
+    const auto initial_events = trace.size();
+    ovstorage_c_source_new_ops_stub_push_connection_snapshot(0);
+    ok = trace.wait([&] { return trace.has_snapshot(2, "p", initial_events); }) && ok;
+    std::thread producer([] {
+        for (std::int64_t step = 1; step <= 25; ++step) {
+            ovstorage_c_source_new_ops_stub_push_connection_change(1, "p", "a", 1000 + step);
+            ovstorage_c_source_new_ops_stub_push_connection_change(1, "q", "a", 2000 + step);
+        }
+    });
+    producer.join();
+    const bool delivered = trace.wait([&] {
+        return trace.last_expiry("p") == 1025000000 && trace.last_expiry("q") == 2025000000;
+    });
+    layer.reset();
+    auto result = ovstorage::sync_wait(std::move(watch));
+    std::uint64_t last_p = 1000000000, last_q = 1000000000;
+    int updates_p = 0, updates_q = 0;
+    for (const auto& event : trace.events) {
+        if (event.kind() != OvStorage_ConnectionChangeKind_Updated) continue;
+        const auto& connection = event.connection();
+        const auto expiry = connection.authenticated_expires_at_unix_nanos();
+        const bool is_p = connection.id() == "p";
+        auto& previous = is_p ? last_p : last_q;
+        ok = ok && (is_p || connection.id() == "q") && connection.owning_target() == "a" &&
+             expiry.has_value() && *expiry > previous;
+        previous = expiry.value_or(0);
+        ++(is_p ? updates_p : updates_q);
+    }
+    return succeeded("ordered connection watch", result) && ok && delivered &&
+        !trace.events.empty() && trace.events.front().kind() == OvStorage_ConnectionChangeKind_Snapshot &&
+        updates_p >= 1 && updates_p <= 25 && updates_q >= 1 && updates_q <= 25 &&
+        last_p == 1025000000 && last_q == 2025000000 &&
+        trace.completions == 1 && !trace.change_after_terminal;
+}
+
+bool connection_watch_back_pressure()
+{
+    auto imported = ovstorage::LayerHandle::import_handle(
+        ovstorage_c_source_new_ops_stub_root());
+    if (!succeeded("import for connection watch back-pressure", imported)) return false;
+    std::optional<ovstorage::LayerHandle> layer(std::move(imported).value());
+    ovstorage_c_source_new_ops_stub_arm_connection_script(-1);
+    ConnectionWatchTrace trace;
+    bool blocked = false, released = false;
+    auto watch = record_connection_watch_completion(layer->watch_connections(
+        nullptr, [&](ovstorage::ConnectionChange& event) {
+            const bool block = event.kind() == OvStorage_ConnectionChangeKind_Updated &&
+                event.connection().id() == "p" &&
+                event.connection().authenticated_expires_at_unix_nanos() == 2000000000;
+            trace.observe(event);
+            if (block) {
+                std::unique_lock<std::mutex> lock(trace.mutex);
+                blocked = true;
+                trace.changed.notify_all();
+                trace.changed.wait(lock, [&] { return released; });
+            }
+        }), trace);
+    bool ok = trace.wait([&] { return !trace.events.empty(); });
+    const auto initial_events = trace.size();
+    ovstorage_c_source_new_ops_stub_push_connection_snapshot(0);
+    ok = trace.wait([&] { return trace.has_snapshot(2, "p", initial_events); }) && ok;
+    ovstorage_c_source_new_ops_stub_push_connection_change(1, "p", "a", 2000);
+    ok = trace.wait([&] { return blocked; }) && ok;
+    for (std::int64_t step = 1; step <= 25; ++step) {
+        ovstorage_c_source_new_ops_stub_push_connection_change(1, "p", "a", 3000 + step);
+        ovstorage_c_source_new_ops_stub_push_connection_change(1, "q", "a", 4000 + step);
+    }
+    ovstorage_c_source_new_ops_stub_wait_connection_idle();
+    // Listing the same Layer completes while delivery is held in the
+    // observer, and returns the producer's final state before release.
+    auto listing = std::async(std::launch::async, [&] {
+        return ovstorage::sync_wait(layer->list_connections());
+    });
+    const bool listing_ready = listing.wait_for(std::chrono::seconds(60)) ==
+                               std::future_status::ready;
+    {
+        std::lock_guard<std::mutex> lock(trace.mutex);
+        ok = ok && blocked && !released && listing_ready && trace.completions == 0;
+        released = true;
+        trace.changed.notify_all();
+    }
+    auto listed = listing.get();
+    if (listed && listed.value().size() == 2) {
+        const auto* p = listed.value().item_at(0);
+        const auto* q = listed.value().item_at(1);
+        ok = ok && std::string(p->id) == "p" && std::string(q->id) == "q" &&
+             std::string(p->owning_target) == "a" && std::string(q->owning_target) == "a" &&
+             p->auth_state_kind == OvStorage_ConnectionAuthStateKind_Authenticated &&
+             q->auth_state_kind == OvStorage_ConnectionAuthStateKind_Authenticated &&
+             p->has_authenticated_expires_at && q->has_authenticated_expires_at &&
+             p->authenticated_expires_at_unix_nanos == 3025000000 &&
+             q->authenticated_expires_at_unix_nanos == 4025000000;
+    } else {
+        ok = false;
+    }
+    ok = trace.wait([&] {
+        return trace.last_expiry("p") == 3025000000 && trace.last_expiry("q") == 4025000000;
+    }) && ok;
+    layer.reset();
+    auto result = ovstorage::sync_wait(std::move(watch));
+    int updates = 0;
+    for (const auto& event : trace.events) {
+        if (event.kind() == OvStorage_ConnectionChangeKind_Updated) ++updates;
+    }
+    return succeeded("listing during a blocked connection observer", listed) &&
+        succeeded("connection watch after back-pressure", result) && ok && updates == 3 &&
+        trace.completions == 1 && !trace.change_after_terminal;
+}
+
+bool connection_watch_concurrency_contracts()
+{
+    const bool ok = connection_watch_stack_drop() && connection_watch_merged_targets() &&
+        connection_watch_ordering() && connection_watch_back_pressure();
+    ovstorage_c_source_new_ops_stub_arm_connection_script(0);
+    return ok;
 }
 
 // `authenticate_connection`'s observer must see each event AS IT ARRIVES,
@@ -1285,14 +2061,13 @@ std::vector<std::pair<const char*, GuardedVerb>> guarded_verbs()
              return outcome_error(ovstorage::sync_wait(l.delete_object(b))); }},
         {"list(prefix)", [](const L& l, const std::string& b) {
              return outcome_error(ovstorage::sync_wait(l.list(b))); }},
-        {"list(page_token)", [](const L& l, const std::string& b) {
-             return outcome_error(
-                 ovstorage::sync_wait(l.list("file:///tmp/", false, 0, b))); }},
+        {"list_stream(prefix)", [](const L& l, const std::string& b) {
+             return outcome_error(ovstorage::sync_wait(l.list_stream(b))); }},
         {"list_versions(address)", [](const L& l, const std::string& b) {
              return outcome_error(ovstorage::sync_wait(l.list_versions(b))); }},
-        {"list_versions(page_token)", [](const L& l, const std::string& b) {
+        {"list_versions_stream(address)", [](const L& l, const std::string& b) {
              return outcome_error(
-                 ovstorage::sync_wait(l.list_versions("file:///tmp/a", 0, b))); }},
+                 ovstorage::sync_wait(l.list_versions_stream(b))); }},
         {"get_latest_version(address)", [](const L& l, const std::string& b) {
              return outcome_error(
                  ovstorage::sync_wait(l.get_latest_version(b))); }},
@@ -1325,6 +2100,14 @@ std::vector<std::pair<const char*, GuardedVerb>> guarded_verbs()
              ovstorage::ConnectionRequest request("file");
              return outcome_error(
                  ovstorage::sync_wait(l.add_connection(b, std::move(request)))); }},
+        {"replace_connection(target)", [](const L& l, const std::string& b) {
+             ovstorage::ConnectionRequest request("file");
+             return outcome_error(ovstorage::sync_wait(
+                 l.replace_connection(b, "id", std::move(request)))); }},
+        {"replace_connection(connection_id)", [](const L& l, const std::string& b) {
+             ovstorage::ConnectionRequest request("file");
+             return outcome_error(ovstorage::sync_wait(
+                 l.replace_connection("files", b, std::move(request)))); }},
         {"remove_connection(target)", [](const L& l, const std::string& b) {
              return outcome_error(
                  ovstorage::sync_wait(l.remove_connection(b, "id"))); }},
@@ -1436,6 +2219,37 @@ bool non_utf8_input_never_orphans_a_request(const ovstorage::LayerHandle& layer)
         return false;
     }
 
+    const std::string embedded_nul("id\0suffix", 9);
+    for (const auto& bad : {not_utf8, embedded_nul}) {
+        const char* reason = bad == not_utf8 ? "not valid UTF-8" : "embedded NUL";
+        auto bad_target = ovstorage::sync_wait(
+            layer.replace_connection(bad, "incumbent", std::move(request)));
+        if (!rejected_by_input_guard("replace_connection target", bad_target, reason) ||
+            request.raw() == nullptr) return false;
+        auto bad_id = ovstorage::sync_wait(
+            layer.replace_connection("files", bad, std::move(request)));
+        if (!rejected_by_input_guard("replace_connection id", bad_id, reason) ||
+            request.raw() == nullptr) return false;
+    }
+
+    ovstorage::LayerHandle null_layer;
+    auto null_handle = ovstorage::sync_wait(
+        null_layer.replace_connection("files", "incumbent", std::move(request)));
+    if (!failed_with("replace_connection null handle", null_handle,
+                     OvStorage_Status_InvalidArgument) || request.raw() == nullptr) {
+        return false;
+    }
+
+    // A valid request reaches the file backend's Unsupported default, after
+    // the C host has consumed the builder and cleared the ownership slot.
+    ovstorage::ConnectionRequest unsupported_request("file");
+    auto unsupported = ovstorage::sync_wait(
+        layer.replace_connection("files", "incumbent", std::move(unsupported_request)));
+    if (!failed_with("replace_connection file backend", unsupported,
+                     OvStorage_Status_Unsupported) || unsupported_request.raw() != nullptr) {
+        return false;
+    }
+
     // The same guard on an ordinary object verb, which owns no handle.
     auto stated = ovstorage::sync_wait(layer.stat(not_utf8));
     return rejected_by_input_guard("stat of a non-UTF-8 address", stated,
@@ -1480,7 +2294,7 @@ bool tasks_are_eager()
 // would skip the pump's own cleanup. Without the catch this aborts the
 // process (`terminate called after throwing an instance of ...`), so the
 // assertion is simply that the program is still here to make it.
-bool a_throwing_auth_observer_does_not_escape()
+bool a_throwing_auth_observer_does_not_escape(bool failed_ending)
 {
     auto imported =
         ovstorage::LayerHandle::import_handle(ovstorage_c_source_auth_stub_root());
@@ -1488,13 +2302,16 @@ bool a_throwing_auth_observer_does_not_escape()
         return false;
     }
     ovstorage::LayerHandle layer = std::move(imported).value();
+    ovstorage_c_source_auth_stub_set_failed(failed_ending);
     // No park: the flow should reach its terminal on its own.
     ovstorage_c_source_auth_stub_release();
 
+    int observer_calls = 0;
     auto outcome = ovstorage::sync_wait(layer.authenticate_connection(
         "files", "connection", OvStorage_InteractiveAuthCapability_None,
         /*auto_open_browser=*/false, nullptr,
-        [](const ovstorage::AuthEvent&) {
+        [&](const ovstorage::AuthEvent&) {
+            ++observer_calls;
             throw std::runtime_error("observer blew up");
         }));
 
@@ -1509,6 +2326,36 @@ bool a_throwing_auth_observer_does_not_escape()
                      "failure naming what was thrown: status "
                   << static_cast<int>(outcome.error().code()) << " \""
                   << outcome.error().message() << "\"\n";
+        return false;
+    }
+    if (observer_calls != 1) {
+        std::cerr << "the auth observer was called again after throwing\n";
+        return false;
+    }
+    return true;
+}
+
+bool a_failed_last_event_fails_the_auth_task()
+{
+    auto imported =
+        ovstorage::LayerHandle::import_handle(ovstorage_c_source_auth_stub_root());
+    if (!succeeded("import of the auth stub root", imported)) {
+        return false;
+    }
+    ovstorage::LayerHandle layer = std::move(imported).value();
+    ovstorage_c_source_auth_stub_set_failed(1);
+    ovstorage_c_source_auth_stub_release();
+
+    auto outcome = ovstorage::sync_wait(
+        layer.authenticate_connection("files", "connection"));
+    if (outcome) {
+        std::cerr << "a Failed last auth event left the task successful\n";
+        return false;
+    }
+    if (outcome.error().code() != OvStorage_Status_PermissionDenied ||
+        outcome.error().code_name() != "AuthRequired" ||
+        outcome.error().message().find("stub sign-in denied") == std::string::npos) {
+        std::cerr << "a Failed last auth event did not preserve its error details\n";
         return false;
     }
     return true;
@@ -1546,6 +2393,26 @@ bool builders_reject_embedded_nul()
     }
 
     return true;
+}
+
+bool stack_persistence_id_validates_inputs()
+{
+    ovstorage::Stack stack;
+    if (!succeeded("Stack::set_persistence_id", stack.set_persistence_id("app-a")) ||
+        !succeeded("Stack::set_persistence_id empty", stack.set_persistence_id("")) ||
+        !succeeded("Stack::set_persistence_id reset", stack.set_persistence_id("app-a")) ||
+        !succeeded("Stack::set_persistence_id absent", stack.set_persistence_id())) {
+        return false;
+    }
+
+    auto padded = stack.set_persistence_id(" app-a ");
+    if (!failed_with("Stack::set_persistence_id with surrounding whitespace",
+                     padded, OvStorage_Status_InvalidArgument)) {
+        return false;
+    }
+    auto embedded_nul = stack.set_persistence_id(std::string("app-a\0shadow", 12));
+    return rejected_by_nul_guard(
+        "Stack::set_persistence_id with an embedded NUL", embedded_nul);
 }
 
 bool layer_config_retains_value_on_failure()
@@ -1653,6 +2520,7 @@ bool run_roundtrip(const std::string& root_address,
     }
     if (!outcome.value() || !null_handle_short_circuits() ||
         !builders_reject_embedded_nul() ||
+        !stack_persistence_id_validates_inputs() ||
         !layer_config_retains_value_on_failure() ||
         !non_utf8_input_never_orphans_a_request(layer) ||
         !every_string_verb_is_guarded(layer)) {
@@ -1670,8 +2538,12 @@ bool run_roundtrip(const std::string& root_address,
         ovstorage::sync_wait(exercise_new_operations(new_ops_layer));
     return succeeded("new C++ operation wrappers", new_operations) &&
         new_operations.value() &&
+        connection_watches_own_payloads_and_contain_exceptions(layer, new_ops_layer) &&
+        connection_watch_concurrency_contracts() &&
         auth_observer_sees_events_while_the_flow_is_still_running() &&
-        a_throwing_auth_observer_does_not_escape() && tasks_are_eager();
+        a_throwing_auth_observer_does_not_escape(false) &&
+        a_throwing_auth_observer_does_not_escape(true) &&
+        a_failed_last_event_fails_the_auth_task() && tasks_are_eager();
 }
 
 } // namespace
@@ -1732,4 +2604,131 @@ extern "C" int ovstorage_c_source_plugin_log_cpp20_contract(void)
     }
     auto reset = ovstorage::reset_plugin_log_options();
     return reset ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+// Product identity crosses TOML/imperative C builders and the loaded HTTP ABI.
+extern "C" int ovstorage_c_source_product_identity_cpp20(const char* plugin_path, const char* endpoint);
+extern "C" int ovstorage_c_source_product_identity_cpp20(const char* plugin_path, const char* endpoint)
+{
+    using namespace ovstorage;
+    auto loaded = Plugin::load(plugin_path);
+    if (!loaded) return 1;
+    Registry registry;
+    if (!registry.add_plugin(loaded.value())) return 2;
+    for (bool toml : {true, false}) {
+        std::string base(endpoint);
+        auto config = StackConfig::from_toml_str(
+            "[ovstorage]\nroot = \"redirect\"\nproduct_name = \"Kit\"\nproduct_version = \"107.1\"\n"
+            "[ovstorage.layers.redirect]\nkind = \"redirect_follower\"\ninner = \"http\"\n"
+            "[ovstorage.layers.http]\n[[ovstorage.connections]]\nbackend_kind = \"http\"\n"
+            "[ovstorage.connections.config]\nroot_url = \"" + base + "/declared/\"\n");
+        if (!config) return 3;
+        Stack builder;
+        if (!builder.set_product_info("Kit", "107.1") ||
+            !builder.add_layer(registry, "http", "http") ||
+            !builder.add_layer(registry, "redirect", "redirect_follower") ||
+            !builder.set_inner("redirect", "http") || !builder.set_root("redirect")) return 4;
+        ConnectionRequest declared("http");
+        if (!declared.add_config("root_url", ConfigValue::string_(base + "/declared/")) ||
+            !builder.add_connection("http", std::move(declared))) return 5;
+        auto built = toml ? sync_wait(config.value().build(registry)) : sync_wait(builder.build());
+        if (!built) {
+            std::cerr << built.error().message() << std::endl;
+            return 6;
+        }
+        auto layer = std::move(built).value();
+        ConnectionRequest runtime("http");
+        if (!runtime.add_config("root_url", ConfigValue::string_(base + "/runtime/")) ||
+            !runtime.add_config("ovstorage_product_name", ConfigValue::string_("CallerOverride")) ||
+            !runtime.add_config("default_headers", ConfigValue::string_("User-Agent=legacy"))) return 7;
+        const std::uint8_t token[] = "synthetic-token";
+        if (!runtime.add_credential("bearer_token", SecretValue::bytes(token, sizeof(token) - 1))) return 8;
+        if (!sync_wait(layer.probe("http", runtime))) return 9;
+        if (!sync_wait(layer.add_connection("http", std::move(runtime)))) return 10;
+        for (const char* path : {"/declared/object", "/runtime/object"}) {
+            if (!sync_wait(layer.stat(base + path))) return 11;
+        }
+    }
+    for (const char* mode : {"name-only", "cleared"}) {
+        Stack builder;
+        if (!builder.set_product_info("Kit", "107.1")) return 12;
+        if (std::string(mode) == "name-only") {
+            if (!builder.set_product_info("Kit")) return 13;
+        } else if (!builder.set_product_info()) return 14;
+        if (!builder.add_layer(registry, "http", "http") || !builder.set_root("http")) return 15;
+        ConnectionRequest request("http");
+        std::string root = std::string(endpoint) + "/" + mode + "/";
+        if (!request.add_config("root_url", ConfigValue::string_(root)) ||
+            !request.add_config("ovstorage_product_name", ConfigValue::string_("Fallback")) ||
+            !request.add_config("ovstorage_product_version", ConfigValue::string_("1")) ||
+            !builder.add_connection("http", std::move(request))) return 16;
+        auto layer = sync_wait(builder.build());
+        if (!layer) return 17;
+        if (!sync_wait(layer.value().stat(root + "object"))) return 18;
+    }
+    return 0;
+}
+
+extern "C" int ovstorage_c_source_plugin_read_caps_cpp20(
+    const char* plugin_path, const char* endpoint);
+extern "C" int ovstorage_c_source_plugin_read_caps_cpp20(
+    const char* plugin_path, const char* endpoint)
+{
+    auto loaded = ovstorage::Plugin::load(plugin_path);
+    if (!succeeded("load Hugging Face plugin", loaded)) {
+        return EXIT_FAILURE;
+    }
+    ovstorage::Registry registry;
+    if (!succeeded("register Hugging Face plugin",
+                   registry.add_plugin(loaded.value()))) {
+        return EXIT_FAILURE;
+    }
+    ovstorage::Stack builder;
+    ovstorage::ConnectionRequest connection("huggingface");
+    if (!builder.add_layer(registry, "hf", "huggingface") ||
+        !builder.set_root("hf") ||
+        !connection.add_config("repo_id", ovstorage::ConfigValue::string_("acme/demo")) ||
+        !connection.add_config("endpoint", ovstorage::ConfigValue::string_(endpoint)) ||
+        !builder.add_connection("hf", std::move(connection))) {
+        std::cerr << "configure Hugging Face read-cap fixture failed\n";
+        return EXIT_FAILURE;
+    }
+    auto built = ovstorage::sync_wait(builder.build());
+    if (!succeeded("build Hugging Face read-cap fixture", built)) {
+        return EXIT_FAILURE;
+    }
+    auto layer = std::move(built).value();
+    const std::string address = "hf://models/acme/demo/data.bin";
+    const std::string_view payload = "hello";
+    ovstorage::ReadOptions capped;
+    capped.max_bytes = payload.size() - 1;
+    auto over_cap_bytes = ovstorage::sync_wait(layer.read_bytes(address, capped));
+    auto over_cap_stream = ovstorage::sync_wait(layer.read_stream(address, capped));
+    // This reason is emitted by the plugin before it returns a stream. The
+    // host's own cap guard cannot satisfy these assertions.
+    const char* plugin_reason =
+        "Hugging Face object is 5 bytes, over the caller-supplied max_bytes 4";
+    if (!failed_with_message("plugin read_bytes over max_bytes", over_cap_bytes,
+                             OvStorage_Status_ReadCapExceeded, plugin_reason) ||
+        !failed_with_message("plugin read_stream over max_bytes", over_cap_stream,
+                             OvStorage_Status_ReadCapExceeded, plugin_reason)) {
+        return EXIT_FAILURE;
+    }
+    if (ovstorage_status_is_retryable(over_cap_bytes.error().code()) ||
+        ovstorage_status_is_retryable(over_cap_stream.error().code())) {
+        std::cerr << "plugin read-cap errors must not be retryable\n";
+        return EXIT_FAILURE;
+    }
+    capped.max_bytes = payload.size();
+    auto at_cap_bytes = ovstorage::sync_wait(layer.read_bytes(address, capped));
+    auto at_cap_stream = ovstorage::sync_wait(layer.read_stream(address, capped));
+    if (!succeeded("plugin read_bytes at max_bytes", at_cap_bytes) ||
+        !succeeded("plugin read_stream at max_bytes", at_cap_stream) ||
+        !window_equals("plugin read_bytes at max_bytes",
+                       at_cap_bytes.value().first.string(), payload) ||
+        !window_equals("plugin read_stream at max_bytes",
+                       as_text(at_cap_stream.value()), payload)) {
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
 }

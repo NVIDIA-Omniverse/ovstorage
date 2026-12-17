@@ -1,140 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Address-translation wrappers: the real
-//! `AliasWrapper` and `CopyRenameFallbackWrapper` that replace the
-//! [`layers::PassThroughWrapper`](crate::layers) stubs. They implement alias
-//! resolution and cross-root transfer as composable [`WrapperFactory`]
-//! implementations.
+//! Address-prefix alias transformation.
 //!
-//! A caller-to-physical prefix rewrite is expressed as an
-//! `AliasWrapper` `from`→`to` rule, whose `to` output the `Router` below then
-//! routes to the owning backend. URL
-//! canonicalization (scheme/host/port/encoding) is the `Stack` boundary's job
-//! ([`ovstorage_layer::canonicalize`], shared with [`address::parse`]), not a
-//! wrapper.
+//! The alias wrapper rewrites caller-facing `from` prefixes to physical `to`
+//! prefixes, resolves bounded chains, and projects address-bearing responses
+//! back through the applied hops. It owns credentialless runtime connections
+//! with the single schema `{ from, to }`.
 //!
-//! - `AliasWrapper` — bounded multi-hop virtual→target rewrite:
-//!   resolution follows chains of longest-prefix rules, where each hop
-//!   applies only when its rule prefix is strictly more specific than the real
-//!   route serving the current address (applied per hop), guarded by a fixed
-//!   hop cap ([`MAX_ALIAS_HOPS`]) plus cycle
-//!   detection and validated eagerly at build/configuration time. Results
-//!   project back through the applied hops in reverse. Address-visibility is
-//!   enforced on the caller-supplied address (`Suppressed` ⇒ rejected and
-//!   omitted; `Hidden` ⇒ retained in the root projection but marked
-//!   unlisted), and a root is synthesized for each non-suppressed alias with
-//!   a `Live` terminal state (`RouteSource::Alias` + `AliasState::Live`).
-//!   It is the connection owner (`accepts_connections = true`): its rule state
-//!   is a runtime-mutable set of credentialless alias connections managed
-//!   through the operational vtable (`add_connection`/`remove_connection`/
-//!   `probe`/`list_connections`/`update_connection_attributes`), per the
-//!   RFC-0066 model of alias rules as credentialless connections.
-//!
-//! ## Returned-address projection
-//!
-//! `AliasWrapper` rewrites the inbound request address
-//! (caller→physical) and **reverse-maps address-bearing results of rewritten
-//! requests back** (physical→caller) so no lower layer (which can't see the
-//! `from`→`to` rules) leaks a physical address: `stat`/`read`/
-//! `get_latest_version`/`materialize`/`write`/`write_stream`/`continue_write`/
-//! `copy` single addresses, every `list`/`list_versions` item, the
-//! `versioned_address` pin on every one of those (a full backend address of
-//! its own, projected like `address`), the pin on the address-less
-//! `update_metadata`/`create_directory` results, `watch_directory`
-//! change-event addresses, and `root_info_for`/`list_address_roots` root
-//! prefixes — matching host dispatch path's caller-space projection
-//! (`info.address = addr`). Projection replays
-//! exactly the hops the request's forward resolution applied, in reverse — a
-//! request that was **not** rewritten is never projected, so a caller
-//! addressing a rule's target space directly gets results echoed in its own
-//! address space. A `ReadResult::Redirect` carries an external URL
-//! and is left unprojected.
-//!
-//! ## Config model
-//!
-//! Each wrapper reads its rules from a TOML [`LayerConfig`] fragment
-//! ([`ConfigValue::Toml`]) produced by the formal `[ovstorage.layers.*]`
-//! schema. Canonical operator TOML authors the arrays under the
-//! config key itself:
-//!
-//! ```toml
-//! [[ovstorage.layers.<name>.aliases]]
-//! from = "…"
-//! to = "…"
-//!
-//! [[ovstorage.layers.<name>.visibility]]
-//! address = "…"
-//! visibility = "visible" # | "hidden" | "suppressed"
-//! ```
-//!
-//! `config_value_from_toml` marshals
-//! those into `ConfigValue::Toml` fragments whose top-level arrays are `aliases`
-//! / `visibility`, which is exactly what [`parse_prefix_rules`] /
-//! [`parse_visibility_rules`] deserialize. The legacy inline spelling
-//! (`[[rule]]` / `[[entry]]`) stays accepted via `#[serde(alias)]` for
-//! hand-built `ConfigValue` fragments.
-//! Rule prefixes are parsed with [`address::parse`] so they normalize
-//! identically to incoming addresses. Construction-time rules from
-//! [`LayerConfig`] use the same shape; runtime rules added through
-//! `add_connection` are in-memory only.
-//!
-//! ## Connection model
-//!
-//! The wrapper's rule state is one atomically-swapped write-locked rule set
-//! ([`RuleSet`]) of `(target, id)`-identified rows; every reader (`resolve`,
-//! visibility lookup, alias matching, both `list_address_roots` projection
-//! paths) re-reads the current set per operation. Two connection shapes are
-//! owned, both under `target = <this wrapper's name>`, discriminated by config
-//! keys:
-//!
-//! - **alias rules** — config `{ from, to }`, a credentialless URL-rewrite
-//!   rule (the RFC's canonical alias connection);
-//! - **visibility overrides** — config `{ address, visibility }`.
-//!
-//! A third population of alias rows is **derived**, not authored: when a
-//! delegated backend registration returns a row carrying
-//! accepted-URL-spellings metadata (the s3, azure and huggingface plugins
-//! stamp the ordinary URL prefixes of their data), the wrapper installs one
-//! hidden alias rule per spelling and withdraws them when that connection is
-//! removed. See the "Derived rules" section below for the ground rules.
-//!
-//! **Design decision (RFC left it open): visibility overrides are connections
-//! in their own right, not attributes on alias connections.** Rationale: a
-//! visibility override applies to an arbitrary address — including a real
-//! backend root that has no alias connection to be an attribute of — so a
-//! connection is the only shape that covers the general case; it keeps
-//! `(target, id)` identity uniform (every mutable rule row is a removable
-//! connection); and it carries the full three-category
-//! `Visible`/`Hidden`/`Suppressed` value faithfully, which
-//! [`AttributePatch::visible`] (a two-state `bool`) cannot express. Alias rows
-//! carry no intrinsic visibility field — an alias's advertised visibility is
-//! the longest-prefix match over the visibility overrides, exactly as the
-//! construction-time catalog already resolves it. A non-`Visible` alias is
-//! represented by a visibility override on the alias's `from`.
-//! `update_connection_attributes` patches presentation (`display_name`,
-//! `user_metadata`) on any owned row and maps `visible: Some(bool)` onto a
-//! visibility override's two-state value; reaching `Suppressed` at runtime is
-//! an add/remove of a visibility-override connection.
-//!
-//! Auth ops (`authenticate_connection`/`update_connection_credentials`) on an
-//! alias row **delegate** to the downstream auth-bearing backend connection
-//! (the "connection-owning wrapper may delegate" contract): the
-//! wrapper walks the alias chain to the terminal physical address, identifies
-//! the owning connection via `root_info_for`, re-targets the request to that
-//! connection, and **re-projects** the response — `AuthEvent::Succeeded`'s
-//! `connection` (and the `update_connection_credentials` return) keep the
-//! alias's user-facing identity (id, kind, display name, alias-space
-//! addresses) while carrying the backend's live auth facts; a
-//! backend-referencing `ErrorContext::Auth` on a `Failed`/`Err` also
-//! re-projects to the alias id. Delegation addresses the owning layer by its
-//! **instance name**, recovered in-band via `Layer::owning_target_for`
-//! (connection ops route by name, not descriptor kind, so a backend Layer
-//! named differently from its kind is reached correctly). Visibility-override
-//! rows remain credentialless (`Unsupported`).
+//! Route presentation belongs to the `hide` wrapper. Refusing caller-named
+//! addresses belongs to authorization policy. Alias therefore neither changes
+//! root visibility nor rejects an address because of visibility metadata.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
@@ -173,50 +52,6 @@ struct PrefixRule {
     to: String,
 }
 
-/// The `visibility` config value: an array of `{ address, visibility }`
-/// overrides. Canonical operator TOML authors the array under the config key
-/// (`[[ovstorage.layers.<name>.visibility]] address=… visibility=…`); the
-/// legacy inline spelling (`[[entry]]`) stays accepted through `#[serde(alias)]`.
-#[derive(Serialize, Deserialize)]
-struct VisibilityRuleSet {
-    #[serde(default, alias = "entry")]
-    visibility: Vec<VisibilityRule>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct VisibilityRule {
-    address: String,
-    visibility: VisibilityKind,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum VisibilityKind {
-    Visible,
-    Hidden,
-    Suppressed,
-}
-
-impl From<AddressVisibility> for VisibilityKind {
-    fn from(visibility: AddressVisibility) -> Self {
-        match visibility {
-            AddressVisibility::Visible => VisibilityKind::Visible,
-            AddressVisibility::Hidden => VisibilityKind::Hidden,
-            AddressVisibility::Suppressed => VisibilityKind::Suppressed,
-        }
-    }
-}
-
-impl From<VisibilityKind> for AddressVisibility {
-    fn from(kind: VisibilityKind) -> Self {
-        match kind {
-            VisibilityKind::Visible => AddressVisibility::Visible,
-            VisibilityKind::Hidden => AddressVisibility::Hidden,
-            VisibilityKind::Suppressed => AddressVisibility::Suppressed,
-        }
-    }
-}
-
 /// Parse `(from, to)` URL-prefix rules from a TOML `LayerConfig` fragment.
 /// Absent key ⇒ no rules.
 fn parse_prefix_rules(config: &LayerConfig, key: &str) -> Result<Vec<(Url, Url)>> {
@@ -238,42 +73,19 @@ fn parse_prefix_rules(config: &LayerConfig, key: &str) -> Result<Vec<(Url, Url)>
     parsed
         .aliases
         .into_iter()
-        .map(|rule| Ok((parse_url(&rule.from, key)?, parse_url(&rule.to, key)?)))
-        .collect()
-}
-
-fn parse_visibility_rules(
-    config: &LayerConfig,
-    key: &str,
-) -> Result<Vec<(Url, AddressVisibility)>> {
-    let Some(value) = config.get(key) else {
-        return Ok(Vec::new());
-    };
-    let ConfigValue::Toml(text) = value else {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("`{key}` must be a TOML table"),
-        ));
-    };
-    let parsed: VisibilityRuleSet = toml::from_str(text).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidArgument,
-            format!("`{key}` TOML parse error: {error}"),
-        )
-    })?;
-    // Validated by the caller, which covers both this path and the
-    // programmatic one.
-    parsed
-        .visibility
-        .into_iter()
-        .map(|entry| Ok((parse_url(&entry.address, key)?, entry.visibility.into())))
+        .map(|rule| {
+            Ok((
+                address::ConfigAddress::scope(&rule.from)?.into_url(),
+                address::ConfigAddress::parse(&rule.to)?.into_url(),
+            ))
+        })
         .collect()
 }
 
 fn parse_url(text: &str, key: &str) -> Result<Url> {
     // The string boundary is where a config address is refused for carrying a
-    // component nothing here reads: an alias rule and a visibility rule are
-    // matched on scheme, authority and path, and a fragment never leaves the
+    // component nothing here reads: an alias rule is matched on scheme,
+    // authority and path, and a fragment never leaves the
     // client at all. [`address::refused_config_component`] is the one predicate
     // every config loader in the workspace shares.
     //
@@ -282,26 +94,14 @@ fn parse_url(text: &str, key: &str) -> Result<Url> {
     // strips a fragment on the way through `canonicalize`, so a validator
     // holding a `Url` has nothing left to inspect — a post-parse fragment check
     // is a guard that cannot execute. The query refusals in
-    // [`validate_alias_rules`] and [`validate_visibility_rules`] stay, and are
-    // not a second copy of this one: they cover `AliasWrapperFactory::with_rules`,
+    // [`validate_alias_rules`] stays, and is not a second copy of this one: it
+    // covers `AliasWrapperFactory::with_rules`,
     // which takes `Url` values a caller built programmatically and for which no
     // string ever existed.
     //
     // The raw text is not echoed. A query is exactly where a signature or an
     // API key lives, and this message is a startup failure that reaches a log.
-    if let Some(component) = address::refused_config_component(text) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "`{key}` address must not carry a {}; an address names a node, and alias and \
-                 visibility rules are matched on scheme, authority and path alone. Write it \
-                 without the {}",
-                component.name(),
-                component.name()
-            ),
-        ));
-    }
-    // Parse rule/visibility prefixes with the crate's `address::parse` (not bare
+    // Parse rule prefixes with the crate's `address::parse` (not bare
     // `Url::parse`) so config prefixes normalize identically to incoming
     // addresses (e.g. authority-with-empty-path → trailing `/`), keeping the
     // string-based prefix matching consistent.
@@ -313,7 +113,8 @@ fn parse_url(text: &str, key: &str) -> Result<Url> {
     // Interpolating `text` around that error puts the payload back and defeats
     // the redaction one level down. The config key is the handle that is
     // always safe, and the inner message is already safe to forward.
-    address::parse(text)
+    address::ConfigAddress::parse(text)
+        .map(address::ConfigAddress::into_url)
         .map_err(|error| Error::new(ErrorCode::InvalidArgument, format!("`{key}`: {error}")))
 }
 
@@ -394,11 +195,20 @@ fn walk_chain(
     start: &Url,
     mut root_rank_for: impl FnMut(&Url) -> Option<Specificity>,
 ) -> Result<ResolvedAddress> {
+    walk_chain_if_ready(rules, start, |addr| Some(root_rank_for(addr)))
+        .expect("the root rank callback always answers")
+}
+
+fn walk_chain_if_ready(
+    rules: &[(Url, Url)],
+    start: &Url,
+    mut root_rank_for: impl FnMut(&Url) -> Option<Option<Specificity>>,
+) -> Option<Result<ResolvedAddress>> {
     let mut current = start.clone();
     let mut hops: Vec<(Url, Url)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     while let Some((from, to)) = longest_matching_rule(rules, &current) {
-        if let Some(root_rank) = root_rank_for(&current)
+        if let Some(root_rank) = root_rank_for(&current)?
             && root_rank >= Specificity::of(from)
         {
             break;
@@ -408,34 +218,276 @@ fn walk_chain(
         // `Error`'s redactor scrubs only the provider parameter names it
         // knows. The scheme, authority and path are what identify the chain.
         if hops.len() == MAX_ALIAS_HOPS {
-            return Err(Error::new(
+            return Some(Err(Error::new(
                 ErrorCode::AliasChainTooLong,
                 format!(
                     "alias chain from `{}` exceeds the {MAX_ALIAS_HOPS}-hop cap",
                     RedactedUrl(start)
                 ),
-            ));
+            )));
         }
         if !seen.insert(current.as_str().to_string()) {
-            return Err(Error::new(
+            return Some(Err(Error::new(
                 ErrorCode::AliasChainTooLong,
                 format!("alias chain from `{}` cycles", RedactedUrl(start)),
-            ));
+            )));
         }
         let (from, to) = (from.clone(), to.clone());
-        current = address::replace_prefix(&current, &from, &to)?;
+        current = match address::replace_prefix(&current, &from, &to) {
+            Ok(next) => next,
+            Err(error) => return Some(Err(error)),
+        };
         hops.push((from, to));
     }
-    Ok(ResolvedAddress {
+    Some(Ok(ResolvedAddress {
         address: current,
         hops,
         // Filled by `AliasWrapper::resolve` from the same rule snapshot; the
         // shared walk works over bare `(from, to)` pairs and has no source.
         first_hop_source: None,
-        // Filled by `AliasWrapper::resolve` from the same rule snapshot. The
-        // shared synchronous walk has no visibility rules of its own.
-        visibility: Vec::new(),
-    })
+        first_hop_derived: false,
+    }))
+}
+
+/// Discover new walk starts under a just-pushed candidate: every alias root
+/// the candidate covers is enqueued (with the candidate's query restored), so
+/// a broad sweep reaches target namespaces that neither the caller prefix nor
+/// the first rewrite output matches directly.
+fn enqueue_invalidation_starts(
+    pairs: &[(Url, Url)],
+    candidate: &Url,
+    starts: &mut VecDeque<Url>,
+    seen_starts: &mut HashSet<String>,
+) {
+    // Root DISCOVERY strips the candidate's query: `is_ancestor_or_self`
+    // matches a pinned query only by exact equality and rule roots are
+    // query-free (`validate_alias_rules` refuses a query on either side), so
+    // a candidate carrying a selector would reject every rule root nested
+    // beneath it — while dispatch for the candidate's descendants matches
+    // those same roots (`walk_chain` reads the query-free `from` against the
+    // queried address) and `replace_prefix` carries the selector through the
+    // hop. Each discovered root is enqueued with the candidate's query
+    // restored, so the chain walked from it — and every candidate it emits —
+    // keeps the selector the caller swept.
+    let mut selector = candidate.clone();
+    selector.set_query(None);
+    for (from, _) in pairs {
+        if !address::is_ancestor_or_self(&selector, from) {
+            continue;
+        }
+        let mut start = from.clone();
+        start.set_query(candidate.query());
+        if seen_starts.insert(start.as_str().to_string()) {
+            starts.push_back(start);
+        }
+    }
+}
+
+fn push_invalidation_candidate(
+    pairs: &[(Url, Url)],
+    candidate: Url,
+    candidates: &mut Vec<Url>,
+    seen_candidates: &mut HashSet<String>,
+    starts: &mut VecDeque<Url>,
+    seen_starts: &mut HashSet<String>,
+) {
+    if seen_candidates.insert(candidate.as_str().to_string()) {
+        enqueue_invalidation_starts(pairs, &candidate, starts, seen_starts);
+        candidates.push(candidate);
+    }
+}
+
+/// Every address a cache below an alias wrapper could be holding entries under
+/// for the caller-space subtree `prefix`, in the order they are forwarded.
+///
+/// Dispatch can stop at any hop when the inner graph has a real root at least
+/// as specific as the next alias rule, and the invalidation hook is
+/// synchronous, so it cannot make dispatch's async root probe. Every possible
+/// terminal is forwarded instead: the raw prefix (the hop-0 stop), then each
+/// hop's output. Starting at every alias root under each candidate also lets a
+/// broad sweep reach target namespaces that neither the caller prefix nor the
+/// first rewrite output matches directly.
+///
+/// Forwarding a CREDENTIAL-FREE candidate the layer below does not own is
+/// harmless — a `Router` discards one that intersects no child route, logging
+/// it at `debug` precisely because this fan-out makes a no-match the normal
+/// case rather than a misconfiguration (see
+/// `Router::invalidate_cached_metadata_subtree`). A credential-bearing prefix
+/// gets no such grace: a terminal is speculative here, so its signed spelling
+/// could land on a child dispatch never selects for it — the disclosure the
+/// Router's own credential gate exists to withhold — and only the raw prefix,
+/// whose delivery the layer below gates itself, keeps the query. Every
+/// derived candidate walks and is forwarded query-free instead. The sweep
+/// loses nothing: the metadata cache reads a query-free prefix as covering
+/// every query spelling under the node (its `is_under_prefix` pins only a
+/// prefix that carries one), the same way it matches with userinfo stripped.
+///
+/// A chain that fails to resolve contributes nothing beyond the raw prefix,
+/// which is always the first candidate: a rewrite failure degrades to the
+/// `Layer::invalidate_cached_metadata_subtree` default (forward the caller's prefix
+/// unchanged) rather than to no invalidation at all.
+fn invalidation_candidates(pairs: &[(Url, Url)], prefix: &Url) -> Vec<Url> {
+    let mut candidates = Vec::new();
+    let mut seen_candidates = HashSet::new();
+    // An unrecognized query authenticates itself (`generated_rule_may_answer`
+    // is the shared classifier); a carried selector (`versionId`, …) is not a
+    // credential and keeps riding the walk.
+    let mut walk_root = prefix.clone();
+    if !ovstorage_layer::generated_rule_may_answer(prefix) {
+        // The raw prefix is delivered with its query intact but seeds no
+        // starts of its own: starts inherit the seeding candidate's query,
+        // and every candidate derived from a signed one must be query-free.
+        seen_candidates.insert(prefix.as_str().to_string());
+        candidates.push(prefix.clone());
+        walk_root.set_query(None);
+    }
+    let mut starts = VecDeque::from([walk_root.clone()]);
+    let mut seen_starts = HashSet::from([walk_root.as_str().to_string()]);
+    push_invalidation_candidate(
+        pairs,
+        walk_root,
+        &mut candidates,
+        &mut seen_candidates,
+        &mut starts,
+        &mut seen_starts,
+    );
+
+    while let Some(start) = starts.pop_front() {
+        match walk_chain(pairs, &start, |_| None) {
+            Ok(resolved) => {
+                let mut candidate = start;
+                for (from, to) in &resolved.hops {
+                    // `walk_chain` already applied these exact hops
+                    // successfully to this starting address.
+                    candidate = address::replace_prefix(&candidate, from, to)
+                        .expect("validated alias hop must replay");
+                    push_invalidation_candidate(
+                        pairs,
+                        candidate.clone(),
+                        &mut candidates,
+                        &mut seen_candidates,
+                        &mut starts,
+                        &mut seen_starts,
+                    );
+                }
+            }
+            // `start` here can be a derived rule's `from`, whose PATH can be
+            // a secret (see `a_derived_scope_is_named_by_origin_only_...`),
+            // so the scope rule applies: `origin_only`, not `RedactedUrl`.
+            // The chain message renders `RedactedUrl(start)` too, so only the
+            // code is logged; both errors share it, and the message text plus
+            // origin locate the failing chain.
+            Err(error) => tracing::warn!(
+                code = ?error.code(),
+                prefix = %origin_only(&start),
+                "alias cache invalidation rewrite failed"
+            ),
+        }
+    }
+    candidates
+}
+
+#[cfg(test)]
+mod invalidation_candidate_tests {
+    use super::*;
+
+    fn url(value: &str) -> Url {
+        Url::parse(value).unwrap()
+    }
+
+    /// The raw prefix leads, then each hop's output: dispatch may stop at any
+    /// of them, so a cache below the alias may be holding entries under any.
+    #[test]
+    fn candidates_lead_with_the_raw_prefix_and_follow_the_chain() {
+        let pairs = vec![(url("a:///"), url("b:///")), (url("b:///"), url("c:///"))];
+
+        let candidates = invalidation_candidates(&pairs, &url("a:///x/"));
+
+        assert_eq!(
+            candidates.iter().map(Url::as_str).collect::<Vec<_>>(),
+            ["a:///x/", "b:///x/", "c:///x/"]
+        );
+    }
+
+    /// A broad caller sweep follows alias roots discovered under intermediate
+    /// targets, matching data dispatch for `a:///x/...`.
+    #[test]
+    fn candidates_walk_alias_roots_under_intermediate_targets() {
+        let pairs = vec![(url("a:///"), url("b:///")), (url("b:///x/"), url("c:///"))];
+
+        let candidates = invalidation_candidates(&pairs, &url("a:///"));
+
+        assert_eq!(
+            candidates.iter().map(Url::as_str).collect::<Vec<_>>(),
+            ["a:///", "b:///", "c:///"]
+        );
+    }
+
+    /// A carried version selector pins its query, so discovering nested rule
+    /// roots against the queried candidate itself would reject the query-free
+    /// `b:///x/` and never start the second hop — while dispatch for
+    /// `a:///x/file?versionId=7` follows both hops and leaves
+    /// `c:///file?versionId=7` cached. Discovery compares query-free; the
+    /// discovered start carries the selector, so the final-namespace
+    /// candidate keeps it.
+    #[test]
+    fn a_carried_selector_reaches_alias_roots_under_intermediate_targets() {
+        let pairs = vec![(url("a:///"), url("b:///")), (url("b:///x/"), url("c:///"))];
+
+        let candidates = invalidation_candidates(&pairs, &url("a:///?versionId=7"));
+
+        assert_eq!(
+            candidates.iter().map(Url::as_str).collect::<Vec<_>>(),
+            [
+                "a:///?versionId=7",
+                "b:///?versionId=7",
+                "c:///?versionId=7"
+            ],
+            "the second hop must be walked and its output must keep the selector"
+        );
+    }
+
+    /// A credential query rides only the raw prefix, whose delivery the layer
+    /// below gates itself. Every derived terminal is speculative — dispatch
+    /// may stop before it — so forwarding it signed would hand the signature
+    /// to a child dispatch never selects; the query-free spelling clears
+    /// every query spelling under the node instead.
+    #[test]
+    fn a_credential_prefix_keeps_its_query_only_on_the_raw_candidate() {
+        let pairs = vec![(url("a:///"), url("b:///")), (url("b:///"), url("c:///"))];
+
+        let candidates = invalidation_candidates(&pairs, &url("a:///x?X-Amz-Signature=deadbeef"));
+
+        assert_eq!(
+            candidates.iter().map(Url::as_str).collect::<Vec<_>>(),
+            [
+                "a:///x?X-Amz-Signature=deadbeef",
+                "a:///x",
+                "b:///x",
+                "c:///x"
+            ],
+            "derived candidates must walk and forward without the credential"
+        );
+    }
+
+    /// A chain that will not resolve — here a cycle, which `add_connection`
+    /// and the factory both refuse, so only concurrent rule removal can
+    /// present one to this synchronous hook — still delivers the caller's own
+    /// prefix, which is what `Layer::invalidate_cached_metadata_subtree`'s
+    /// default forwards. Dropping it instead would turn a caller's sweep into
+    /// a silent no-op for the whole subtree.
+    #[test]
+    fn an_unresolvable_chain_still_delivers_the_raw_prefix() {
+        let pairs = vec![(url("a:///"), url("b:///")), (url("b:///"), url("a:///"))];
+
+        let candidates = invalidation_candidates(&pairs, &url("a:///x/"));
+
+        assert_eq!(
+            candidates.iter().map(Url::as_str).collect::<Vec<_>>(),
+            ["a:///x/"],
+            "the default forwarding must survive a rewrite failure"
+        );
+    }
 }
 
 /// Eagerly validate an alias rule set: every chain must terminate within
@@ -569,120 +621,6 @@ pub(crate) fn validate_alias_rules(rules: &[(Url, Url)]) -> Result<()> {
     Ok(())
 }
 
-/// Reject two visibility rules that scope the same addresses.
-///
-/// Visibility rules are a separate list from the alias rules and never reach
-/// [`validate_alias_rules`]. Two spellings of one scope both matched, the rank
-/// tied them, and `max_by_key` returned whichever the iterator reached last —
-/// so a `Hidden` rule was silently overridden by a `Visible` one written with
-/// the other spelling. That direction fails **open**, which is why this is a
-/// load-time rejection rather than a tie-break.
-///
-/// A `Visible` rule whose prefix carries credentials is refused for the same
-/// reason, and the asymmetry is the one the authz policy loader already draws.
-/// Matching ignores userinfo, so such a rule covers its path for every
-/// credential rather than the one written — and for `Visible` that is the
-/// direction that reveals, which is the direction that cannot be undone. A
-/// widened `Hidden` or `Suppressed` rule hides more than it was written to,
-/// so it loads — but it is the same authoring mistake and it does change what
-/// the deployment does, turning a path that answered for anonymous callers
-/// into one that does not. It warns, because an operator whose rule now covers
-/// more than they wrote deserves to be told either way; only the direction
-/// that publishes is worth refusing to start over.
-///
-/// # Errors
-///
-/// A prefix carrying a **query** is refused outright, in every direction.
-/// Selection compares the query exactly, so such a rule matches only the
-/// spelling it names — where 0.2.0 covered any `&`-extension of it. A live
-/// `Hidden` or `Suppressed` rule written that way would quietly stop hiding,
-/// and an address matched by no rule is `Visible`. That is a fail-open on the
-/// one list whose job is to withhold, so it is a load error rather than a
-/// warning.
-///
-/// # Errors
-///
-/// - [`ErrorCode::InvalidArgument`] — two rules name the same scope, a
-///   `Visible` rule's prefix carries credentials, or any rule's prefix
-///   carries a query.
-fn validate_visibility_rules(rules: &[(Url, AddressVisibility)]) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    for (prefix, visibility) in rules {
-        if *visibility == AddressVisibility::Visible
-            && (!prefix.username().is_empty() || prefix.password().is_some())
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "visibility rule `{}` is visible and its prefix carries credentials. \
-                     Visibility matching compares scheme, host, port and path, so this \
-                     rule reveals its path for EVERY credential rather than the one \
-                     written — on 0.2.0 the matcher compared the credential too, so this \
-                     is a widening of a live rule, in the direction that publishes. Write \
-                     the prefix without the credentials to accept that scope",
-                    RedactedUrl(prefix)
-                ),
-            ));
-        }
-        if !prefix.username().is_empty() || prefix.password().is_some() {
-            tracing::warn!(
-                prefix = %RedactedUrl(prefix),
-                visibility = ?visibility,
-                "visibility rule prefix carries credentials, which are not part of \
-                 what it matches; this rule covers its path for every credential, \
-                 not the one written"
-            );
-        }
-        // A query on a visibility prefix is refused, the same way the alias
-        // sides are and for a sharper reason than incoherence: it FAILS OPEN.
-        //
-        // Selection is `is_ancestor_or_self`, whose contract for a
-        // query-bearing prefix is exact query equality. 0.2.0's `is_prefix_of`
-        // admitted an `&`-aligned extension, so `https://h/private?v=1`
-        // covered `https://h/private?v=1&download=1`; it no longer does, and
-        // an address that falls out of every rule takes
-        // `unwrap_or(AddressVisibility::Visible)` and is advertised. A live
-        // `Hidden` or `Suppressed` rule would therefore stop hiding on
-        // upgrade, silently, with no load error and nothing in the logs.
-        //
-        // Restoring the `&` boundary is the alternative and it is the wrong
-        // one: boundary-matching a serialized string is the family this
-        // release exists to remove, and it would make a visibility prefix the
-        // one scope in the system where a query means something. Refusing at
-        // load turns a silent exposure into a startup failure the operator
-        // fixes once.
-        //
-        // Rendered through `RedactedUrl`, which drops the query: the query is
-        // exactly the part being refused and exactly where a SAS signature or
-        // an API key lives.
-        if prefix.query().is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "visibility rule `{}` must not carry a query. Visibility is decided on \
-                     scheme, authority and path, so a rule on a path already covers every \
-                     version of it — and a query-bearing rule now matches only the exact \
-                     query, so a `hidden` or `suppressed` rule written this way would stop \
-                     hiding. Write the prefix without the query",
-                    RedactedUrl(prefix)
-                ),
-            ));
-        }
-        if !seen.insert(ovstorage_layer::node_key(prefix)) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                // Redacted for the same reason as the alias messages above,
-                // and it is reachable with a credential: the guard above
-                // refuses only the `Visible` direction, so a `Hidden` or
-                // `Suppressed` prefix arrives here exactly as the operator
-                // wrote it.
-                format!("duplicate visibility prefix: {}", RedactedUrl(prefix)),
-            ));
-        }
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Returned-address projection (physical → caller-facing)
 //
@@ -697,20 +635,60 @@ fn validate_visibility_rules(rules: &[(Url, AddressVisibility)]) -> Result<()> {
 // mapped back only as far as its own entry point.
 // ---------------------------------------------------------------------------
 
-/// The inverse of `hops` (the forward rules applied by `resolve`, in
-/// application order), ready to replay on returned addresses.
-fn inverse_chain(hops: &[(Url, Url)]) -> Vec<(Url, Url)> {
-    hops.iter()
-        .rev()
-        .map(|(from, to)| (to.clone(), from.clone()))
-        .collect()
+/// How returned addresses map back into the caller's namespace.
+struct Projection {
+    /// The request as the inner layer received it and as the caller wrote it,
+    /// both without a query or userinfo. A result at or below the first is
+    /// spelled under the second, so the part of the path the caller named
+    /// keeps the caller's spelling even where an alias maps two spellings onto
+    /// one key (an https endpoint's `a%2Bb` and `a+b` onto the S3 key `a+b`).
+    head: Option<(Url, Url)>,
+    /// The inverse of the forward rules `resolve` applied, in replay order.
+    hops: Vec<(Url, Url)>,
 }
 
-/// Replay `chain` on `addr`: each `(to, from)` hop whose `to` still prefixes
-/// the address maps it one namespace outward. An empty chain is the identity.
-fn project_back(chain: &[(Url, Url)], addr: &Url) -> Result<Url> {
+impl Projection {
+    /// The inverse of `hops` (the forward rules applied by `resolve`, in
+    /// application order), with no caller spelling to keep.
+    fn of_hops(hops: &[(Url, Url)]) -> Self {
+        Self {
+            head: None,
+            hops: hops
+                .iter()
+                .rev()
+                .map(|(from, to)| (to.clone(), from.clone()))
+                .collect(),
+        }
+    }
+
+    /// The projection for a request the caller wrote as `caller`, which
+    /// `resolved` rewrote.
+    fn back(resolved: &ResolvedAddress, caller: &Url) -> Self {
+        let without_query = |url: &Url| {
+            let mut url = address::wire_address(url);
+            url.set_query(None);
+            url
+        };
+        Self {
+            head: (!resolved.hops.is_empty())
+                .then(|| (without_query(&resolved.address), without_query(caller))),
+            ..Self::of_hops(&resolved.hops)
+        }
+    }
+}
+
+/// Replay `chain` on `addr`. A result under the request's own address takes
+/// the caller's spelling of it; any other result replays each `(to, from)`
+/// hop whose `to` still prefixes it, one namespace outward. An empty chain is
+/// the identity.
+fn project_back(chain: &Projection, addr: &Url) -> Result<Url> {
+    if let Some((received, written)) = &chain.head
+        && address::is_ancestor_or_self(received, addr)
+    {
+        return address::replace_prefix(addr, received, written);
+    }
     let mut current = addr.clone();
-    for (to, from) in chain {
+    for (to, from) in &chain.hops {
         if address::is_ancestor_or_self(to, &current) {
             current = address::replace_prefix(&current, to, from)?;
         }
@@ -718,25 +696,25 @@ fn project_back(chain: &[(Url, Url)], addr: &Url) -> Result<Url> {
     Ok(current)
 }
 
-fn project_info(chain: &[(Url, Url)], mut info: ObjectInfo) -> Result<ObjectInfo> {
+fn project_info(chain: &Projection, mut info: ObjectInfo) -> Result<ObjectInfo> {
     info.address = project_back(chain, &info.address)?;
     info.versioned_address = project_pin(chain, info.versioned_address.as_ref())?;
     Ok(info)
 }
 
 /// A pin is a full backend address of its own and is projected like `address`.
-fn project_pin(chain: &[(Url, Url)], pin: Option<&Url>) -> Result<Option<Url>> {
+fn project_pin(chain: &Projection, pin: Option<&Url>) -> Result<Option<Url>> {
     pin.map(|pin| project_back(chain, pin)).transpose()
 }
 
 /// The address-less result of `update_metadata` / `create_directory`: only
 /// its pin can name a physical address, so only the pin is projected.
-fn project_item_info(chain: &[(Url, Url)], mut info: BackendItemInfo) -> Result<BackendItemInfo> {
+fn project_item_info(chain: &Projection, mut info: BackendItemInfo) -> Result<BackendItemInfo> {
     info.versioned_address = project_pin(chain, info.versioned_address.as_ref())?;
     Ok(info)
 }
 
-fn project_read_result(chain: &[(Url, Url)], result: ReadResult) -> Result<ReadResult> {
+fn project_read_result(chain: &Projection, result: ReadResult) -> Result<ReadResult> {
     match result {
         ReadResult::Bytes { bytes, info } => Ok(ReadResult::Bytes {
             bytes,
@@ -754,17 +732,17 @@ fn project_read_result(chain: &[(Url, Url)], result: ReadResult) -> Result<ReadR
     }
 }
 
-fn project_delegate(chain: &[(Url, Url)], mut delegate: LocalDelegate) -> Result<LocalDelegate> {
+fn project_delegate(chain: &Projection, mut delegate: LocalDelegate) -> Result<LocalDelegate> {
     delegate.info = project_info(chain, delegate.info)?;
     Ok(delegate)
 }
 
-fn project_write_result(chain: &[(Url, Url)], mut result: WriteResult) -> Result<WriteResult> {
+fn project_write_result(chain: &Projection, mut result: WriteResult) -> Result<WriteResult> {
     result.info = project_info(chain, result.info)?;
     Ok(result)
 }
 
-fn project_write_step(chain: &[(Url, Url)], step: WriteStep) -> Result<WriteStep> {
+fn project_write_step(chain: &Projection, step: WriteStep) -> Result<WriteStep> {
     match step {
         WriteStep::Done(result) => Ok(WriteStep::Done(project_write_result(chain, result)?)),
         // A redirect batch carries external URLs — left unprojected.
@@ -772,58 +750,26 @@ fn project_write_step(chain: &[(Url, Url)], step: WriteStep) -> Result<WriteStep
     }
 }
 
-fn project_items(chain: &[(Url, Url)], items: &mut [ObjectInfo]) -> Result<()> {
-    for item in items.iter_mut() {
-        item.address = project_back(chain, &item.address)?;
-        item.versioned_address = project_pin(chain, item.versioned_address.as_ref())?;
-    }
-    Ok(())
-}
-
 /// Reverse-map the `address` on every `ChangeEvent::Object` flowing through a
-/// watch stream.
-fn project_change_stream(chain: Vec<(Url, Url)>, stream: ChangeStream) -> ChangeStream {
-    Box::new(stream.map(move |event| {
+/// watch stream. Readiness and gap events carry no address.
+fn project_change_stream(chain: Projection, stream: ChangeStream) -> ChangeStream {
+    stream.map_events(move |event| {
         let mut event = event?;
         if let ChangeEvent::Object { address, .. } = &mut event {
             *address = project_back(&chain, address)?;
         }
         Ok(event)
-    }))
-}
-
-/// Longest-prefix visibility lookup over a set of rules (default `Visible`).
-fn visibility_of_in(visibility: &[(Url, AddressVisibility)], addr: &Url) -> AddressVisibility {
-    visibility
-        .iter()
-        .filter(|(prefix, _)| address::is_ancestor_or_self(prefix, addr))
-        .max_by_key(|(prefix, _)| Specificity::of(prefix))
-        .map(|(_, vis)| *vis)
-        .unwrap_or(AddressVisibility::Visible)
-}
-
-/// Return the more restrictive visibility (`Visible` < `Hidden` <
-/// `Suppressed`) without imposing ordering on the public enum.
-fn most_restrictive_visibility(
-    left: AddressVisibility,
-    right: AddressVisibility,
-) -> AddressVisibility {
-    match (left, right) {
-        (AddressVisibility::Suppressed, _) | (_, AddressVisibility::Suppressed) => {
-            AddressVisibility::Suppressed
-        }
-        (AddressVisibility::Hidden, _) | (_, AddressVisibility::Hidden) => {
-            AddressVisibility::Hidden
-        }
-        (AddressVisibility::Visible, AddressVisibility::Visible) => AddressVisibility::Visible,
-    }
+    })
 }
 
 /// A bare alias-facing root for direct alias introspection when a chain has no
-/// terminating real root. The caller stamps its `source`, `alias_state`, and
-/// visibility.
+/// terminating real root. The caller stamps its `source` and `alias_state`.
 fn bare_alias_root(from: &Url) -> RootInfo {
     RootInfo {
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
+        reads_in_place: false,
+        case_insensitive: false,
         root: from.clone(),
         display_name: None,
         layer_kind: ALIAS_KIND.to_string(),
@@ -856,7 +802,7 @@ fn chain_terminal<'r>(
     let covering = |addr: &Url| {
         roots
             .iter()
-            .filter(|root| address::is_ancestor_or_self(&root.root, addr))
+            .filter(|root| address::root_covers(root, addr))
             .max_by_key(|root| Specificity::of(&root.root))
     };
     match walk_chain(rules, target, |addr| {
@@ -888,6 +834,9 @@ struct AliasProjection {
     source: AliasSource,
     display_name: Option<String>,
     user_metadata: UserMetadata,
+    /// Backend spelling aliases remain addressable but carry hidden
+    /// presentation in discovery.
+    derived: bool,
 }
 
 /// Synthesize the caller-facing root for one alias from its terminal state.
@@ -897,12 +846,17 @@ fn synthesize_alias_root(
     alias: &AliasProjection,
     terminal: Option<&RootInfo>,
     state: AliasState,
-    visibility: AddressVisibility,
 ) -> RootInfo {
+    let terminal_is_unscoped_file = matches!(state, AliasState::Live)
+        && terminal.is_some_and(ovstorage_layer::is_unscoped_file_root);
     let mut root = match terminal {
         Some(target) => target.clone(),
         None => bare_alias_root(&alias.from),
     };
+    if !terminal_is_unscoped_file {
+        root.user_metadata
+            .remove(ovstorage_layer::UNSCOPED_FILE_ROOT_METADATA_KEY);
+    }
     root.root = alias.from.clone();
     root.source = RouteSource::Alias {
         to: alias.to.clone(),
@@ -922,9 +876,19 @@ fn synthesize_alias_root(
     // so its owning target is the truthful other half of its own key. See the
     // union in `list_connections`.
     root.owning_target = None;
+    // This root describes the alias `from` prefix, whose matcher is exact;
+    // the physical terminal's case rule does not describe the alias namespace.
+    root.case_insensitive = false;
     root.alias_state = Some(state);
-    root.visibility = visibility;
-    root.visible = visibility == AddressVisibility::Visible;
+    // A generated spelling stays in the discovery state so snapshot and delta
+    // consumers retain an addressable route, but it is not presented as a
+    // browsable mount. Authored aliases are ordinary caller-facing mounts.
+    root.visibility = if alias.derived {
+        AddressVisibility::Hidden
+    } else {
+        AddressVisibility::Visible
+    };
+    root.visible = !alias.derived;
     // Thread the rule's presentation onto the projected root: an alias's own
     // `display_name` overrides the inherited target root's, and its
     // `user_metadata` is merged over any inherited from the terminal root.
@@ -937,72 +901,45 @@ fn synthesize_alias_root(
     root
 }
 
-/// Apply the advertised-root projection to a set of roots: combine each inner
-/// root's visibility with its local rule using the most restrictive value,
-/// omit `Suppressed`, retain `Visible`/`Hidden` with their true marker, and
-/// synthesize a root for each non-suppressed alias whose chain terminates at a
-/// present root (`Live`). Dangling and overlong alias chains are omitted from
-/// discovery. Shared by the initial
+/// Apply the advertised-root projection to a set of roots: pass inner roots
+/// through unchanged and synthesize a root for each alias whose chain
+/// terminates at a present root (`Live`). Derived aliases carry hidden
+/// presentation; dangling and overlong alias chains are omitted from discovery.
+/// Shared by the initial
 /// `list_address_roots` snapshot and every live root-update event so the two
 /// stay consistent.
 fn project_advertised_roots(
     aliases: &[AliasProjection],
-    visibility: &[(Url, AddressVisibility)],
     mut roots: Vec<RootInfo>,
 ) -> Vec<RootInfo> {
-    // Alias-root synthesis runs against the UNFILTERED roots: a non-suppressed
-    // alias whose target root is Hidden/Suppressed retains the alias rule's own
-    // visibility (the caller-facing mount is distinct from its physical
-    // `rewrite_to` target).
     let pairs: Vec<(Url, Url)> = aliases
         .iter()
         .map(|alias| (alias.from.clone(), alias.to.clone()))
         .collect();
     let mut alias_roots = Vec::new();
     for alias in aliases {
-        let alias_visibility = visibility_of_in(visibility, &alias.from);
-        if alias_visibility == AddressVisibility::Suppressed {
-            continue;
-        }
         let (terminal, state) = chain_terminal(&pairs, &roots, &alias.to);
         if matches!(&state, AliasState::Live) {
-            alias_roots.push(synthesize_alias_root(
-                alias,
-                terminal,
-                state,
-                alias_visibility,
-            ));
+            alias_roots.push(synthesize_alias_root(alias, terminal, state));
         }
     }
-    roots.retain_mut(|root| {
-        let effective =
-            most_restrictive_visibility(root.visibility, visibility_of_in(visibility, &root.root));
-        if effective == AddressVisibility::Suppressed {
-            return false;
-        }
-        root.visibility = effective;
-        root.visible = effective == AddressVisibility::Visible;
-        true
-    });
     roots.extend(alias_roots);
     roots
 }
 
 /// Project a `Removed` delta. Unlike the other variants this must NOT re-run
 /// full alias-root synthesis: [`project_advertised_roots`] synthesizes a root
-/// for each non-suppressed alias with a `Live` terminal, so feeding it a `Removed`
+/// for each alias with a `Live` terminal, so feeding it a `Removed`
 /// delta would spuriously report every live alias root removed on any unrelated inner
 /// removal.
-/// Instead, emit removal only for (a) removed inner roots whose effective
-/// visibility is not `Suppressed` and whose node no still-live local rule
-/// names, and (b) non-suppressed alias roots whose backing chain terminated at
+/// Instead, emit removal only for (a) removed inner roots whose node no
+/// still-live local rule names, and (b) alias roots whose backing chain terminated at
 /// one of the removed inner roots. `surviving_roots` is the wrapper's current
 /// inner-root snapshot after applying the removal; it lets the same-node shield
 /// distinguish a live replacement alias from a dangling one that the next
 /// snapshot will omit.
 fn project_removed_roots(
     aliases: &[AliasProjection],
-    visibility: &[(Url, AddressVisibility)],
     removed: Vec<RootInfo>,
     surviving_roots: &[RootInfo],
 ) -> Vec<RootInfo> {
@@ -1012,32 +949,15 @@ fn project_removed_roots(
         .collect();
     let mut out: Vec<RootInfo> = Vec::new();
     // Alias roots whose chain terminates at a removed inner root: resolve each
-    // non-suppressed alias against ONLY the removed roots — a `Live` terminal
+    // alias against ONLY the removed roots — a `Live` terminal
     // means the alias depended on a now-removed root and must be withdrawn too.
     for alias in aliases {
-        let alias_visibility = visibility_of_in(visibility, &alias.from);
-        if alias_visibility == AddressVisibility::Suppressed {
-            continue;
-        }
         let (terminal, state) = chain_terminal(&pairs, &removed, &alias.to);
         if let Some(terminal) = terminal {
-            out.push(synthesize_alias_root(
-                alias,
-                Some(terminal),
-                state,
-                alias_visibility,
-            ));
+            out.push(synthesize_alias_root(alias, Some(terminal), state));
         }
     }
-    // Directly removed inner roots retain the most restrictive incoming/local
-    // visibility. Suppressed roots were never projected, so removing them is a
-    // no-op.
-    for mut root in removed {
-        let effective =
-            most_restrictive_visibility(root.visibility, visibility_of_in(visibility, &root.root));
-        if effective == AddressVisibility::Suppressed {
-            continue;
-        }
+    for root in removed {
         // An inner ALIAS root leaving an address one of THIS wrapper's LIVE
         // rules still names does not withdraw the address: the next snapshot
         // synthesizes the live replacement at the same node. A dangling local
@@ -1055,9 +975,7 @@ fn project_removed_roots(
         // later snapshot agrees with. The removal propagates, and the alias's
         // own root returns on the next rule change or resync.
         // Node-equal only: a removed root merely UNDER a local `from` is a
-        // distinct address whose removal must propagate. (A suppressed local
-        // alias synthesizes nothing, and never reaches this check — its
-        // suppression already caught the removal above.)
+        // distinct address whose removal must propagate.
         let shielded = root.alias_state.is_some()
             && aliases.iter().any(|alias| {
                 ovstorage_layer::node_key(&alias.from) == ovstorage_layer::node_key(&root.root)
@@ -1069,17 +987,15 @@ fn project_removed_roots(
         if shielded {
             continue;
         }
-        root.visibility = effective;
-        root.visible = effective == AddressVisibility::Visible;
         out.push(root);
     }
     out
 }
 
 /// Project the roots carried by a live [`RootInfoChange`] the same way the
-/// snapshot is projected, so later updates can't leak suppressed roots or skip
-/// alias-root synthesis. `Snapshot`/`Added`/`Updated` re-run the full
-/// filtering and synthesis; `Removed` uses [`project_removed_roots`] so it
+/// snapshot is projected, so later updates cannot skip alias-root synthesis.
+/// `Snapshot`/`Added`/`Updated` re-run the full synthesis; `Removed` uses
+/// [`project_removed_roots`] so it
 /// withdraws only the roots that went away (and the alias roots they backed),
 /// never the whole alias projection.
 ///
@@ -1094,33 +1010,27 @@ fn project_removed_roots(
 /// would spuriously repeat unrelated roots in the delta.
 fn project_root_change(
     aliases: &[AliasProjection],
-    visibility: &[(Url, AddressVisibility)],
     change: RootInfoChange,
     inner_roots: &mut Vec<RootInfo>,
 ) -> RootInfoChange {
     match change {
         RootInfoChange::Snapshot(roots) => {
             *inner_roots = roots.clone();
-            RootInfoChange::Snapshot(project_advertised_roots(aliases, visibility, roots))
+            RootInfoChange::Snapshot(project_advertised_roots(aliases, roots))
         }
         RootInfoChange::Added(roots) => {
             upsert_inner_roots(inner_roots, &roots);
-            RootInfoChange::Added(project_advertised_roots(aliases, visibility, roots))
+            RootInfoChange::Added(project_advertised_roots(aliases, roots))
         }
         RootInfoChange::Updated(roots) => {
             upsert_inner_roots(inner_roots, &roots);
-            RootInfoChange::Updated(project_advertised_roots(aliases, visibility, roots))
+            RootInfoChange::Updated(project_advertised_roots(aliases, roots))
         }
         // A `Removed` delta must only withdraw the roots that actually went
         // away — never re-synthesize the whole alias projection.
         RootInfoChange::Removed(roots) => {
             inner_roots.retain(|current| !roots.iter().any(|removed| removed.root == current.root));
-            RootInfoChange::Removed(project_removed_roots(
-                aliases,
-                visibility,
-                roots,
-                inner_roots,
-            ))
+            RootInfoChange::Removed(project_removed_roots(aliases, roots, inner_roots))
         }
     }
 }
@@ -1171,6 +1081,7 @@ mod advertised_root_projection_tests {
             },
             display_name: None,
             user_metadata: UserMetadata::default(),
+            derived: false,
         }
     }
 
@@ -1179,69 +1090,27 @@ mod advertised_root_projection_tests {
         roots.iter().find(|root| root.root == address)
     }
 
-    fn assert_visibility(root: &RootInfo, visibility: AddressVisibility) {
-        assert_eq!(root.visibility, visibility);
-        assert_eq!(root.visible, visibility == AddressVisibility::Visible);
-    }
-
     #[test]
-    fn inner_roots_keep_the_most_restrictive_visibility() {
+    fn inner_roots_pass_through_with_their_visibility_unchanged() {
         let roots = vec![
-            root("file:///configured-hidden/", AddressVisibility::Visible),
-            root("file:///already-hidden/", AddressVisibility::Hidden),
-            root("file:///configured-suppressed/", AddressVisibility::Visible),
-            root("file:///already-suppressed/", AddressVisibility::Suppressed),
+            root("file:///visible/", AddressVisibility::Visible),
+            root("file:///hidden/", AddressVisibility::Hidden),
+            root("file:///suppressed/", AddressVisibility::Suppressed),
         ];
-        let visibility = vec![
-            (url("file:///configured-hidden/"), AddressVisibility::Hidden),
-            (
-                url("file:///configured-suppressed/"),
-                AddressVisibility::Suppressed,
-            ),
-        ];
-
-        let projected = project_advertised_roots(&[], &visibility, roots);
-
-        assert_eq!(projected.len(), 2);
-        assert_visibility(
-            find(&projected, "file:///configured-hidden/").unwrap(),
-            AddressVisibility::Hidden,
-        );
-        assert_visibility(
-            find(&projected, "file:///already-hidden/").unwrap(),
-            AddressVisibility::Hidden,
-        );
-        assert!(find(&projected, "file:///configured-suppressed/").is_none());
-        assert!(find(&projected, "file:///already-suppressed/").is_none());
+        let projected = project_advertised_roots(&[], roots.clone());
+        assert_eq!(projected, roots);
     }
 
     #[test]
-    fn aliases_use_their_rule_visibility_independently_of_the_target() {
-        let aliases = vec![
-            alias("alias:///visible/", "file:///target/"),
-            alias("alias:///hidden/", "file:///target/"),
-            alias("alias:///suppressed/", "file:///target/"),
-        ];
-        let visibility = vec![
-            (url("alias:///hidden/"), AddressVisibility::Hidden),
-            (url("alias:///suppressed/"), AddressVisibility::Suppressed),
-        ];
-
+    fn synthesized_aliases_are_visible_independently_of_the_target() {
+        let aliases = vec![alias("alias:///mount/", "file:///target/")];
         let projected = project_advertised_roots(
             &aliases,
-            &visibility,
             vec![root("file:///target/", AddressVisibility::Hidden)],
         );
-
-        assert_visibility(
-            find(&projected, "alias:///visible/").unwrap(),
-            AddressVisibility::Visible,
-        );
-        assert_visibility(
-            find(&projected, "alias:///hidden/").unwrap(),
-            AddressVisibility::Hidden,
-        );
-        assert!(find(&projected, "alias:///suppressed/").is_none());
+        let mount = find(&projected, "alias:///mount/").unwrap();
+        assert_eq!(mount.visibility, AddressVisibility::Visible);
+        assert!(mount.visible);
     }
 
     /// An inner ALIAS root leaving a node a live local rule still names is not
@@ -1255,7 +1124,7 @@ mod advertised_root_projection_tests {
     fn a_removal_at_a_live_local_alias_from_is_not_forwarded() {
         let aliases = vec![alias("https://held.example/pub/", "target:///r/")];
         let removed = vec![
-            // The evicted inner derived copy's synthesized (hidden) root, at
+            // The evicted inner derived copy's synthesized root, at
             // the same node as the local rule's `from`.
             alias_root("https://held.example/pub/", AddressVisibility::Hidden),
             // A root merely UNDER the local `from` is a distinct address and
@@ -1265,7 +1134,6 @@ mod advertised_root_projection_tests {
 
         let projected = project_removed_roots(
             &aliases,
-            &[],
             removed,
             &[root("target:///r/", AddressVisibility::Visible)],
         );
@@ -1287,8 +1155,8 @@ mod advertised_root_projection_tests {
         let stale = alias_root("https://held.example/pub/", AddressVisibility::Hidden);
         let removed = vec![stale.clone()];
 
-        let projected = project_removed_roots(&aliases, &[], removed, &[]);
-        let fresh = project_advertised_roots(&aliases, &[], Vec::new());
+        let projected = project_removed_roots(&aliases, removed, &[]);
+        let fresh = project_advertised_roots(&aliases, Vec::new());
         let mut keyed = HashMap::from([(stale.root.clone(), stale)]);
         for removal in &projected {
             keyed.remove(&removal.root);
@@ -1317,13 +1185,44 @@ mod advertised_root_projection_tests {
             AddressVisibility::Visible,
         )];
 
-        let projected = project_removed_roots(&aliases, &[], removed, &[]);
+        let projected = project_removed_roots(&aliases, removed, &[]);
 
         assert!(
             find(&projected, "https://held.example/pub/").is_some(),
             "a real inner root's removal is a state change no local rule \
              stands in for: {projected:?}"
         );
+    }
+
+    #[test]
+    fn a_case_insensitive_terminal_is_live_but_the_synthesized_alias_is_exact() {
+        let alias = alias("alias:///Mount/", "file:///c:/data/x");
+        let pairs = vec![(alias.from.clone(), alias.to.clone())];
+        let mut physical = bare_alias_root(&address::parse("file:///C:/data/").unwrap());
+        for case_insensitive in [false, true] {
+            physical.case_insensitive = case_insensitive;
+            let (terminal, state) =
+                chain_terminal(&pairs, std::slice::from_ref(&physical), &alias.to);
+            assert_eq!(
+                state,
+                if case_insensitive {
+                    AliasState::Live
+                } else {
+                    AliasState::Dangling
+                }
+            );
+            assert_eq!(terminal, case_insensitive.then_some(&physical));
+
+            let synthesized = synthesize_alias_root(&alias, terminal, state.clone());
+            assert_eq!(synthesized.root, alias.from);
+            assert_eq!(synthesized.alias_state, Some(state));
+            assert!(!synthesized.case_insensitive);
+            assert!(!address::root_covers(
+                &synthesized,
+                &address::parse("alias:///mount/child").unwrap()
+            ));
+            assert_eq!(physical.case_insensitive, case_insensitive);
+        }
     }
 
     #[test]
@@ -1347,489 +1246,163 @@ mod advertised_root_projection_tests {
             AliasState::ChainTooLong { .. }
         ));
 
-        let projected = project_advertised_roots(&aliases, &[], Vec::new());
+        let projected = project_advertised_roots(&aliases, Vec::new());
 
         assert!(find(&projected, "alias:///dangling/").is_none());
         assert!(find(&projected, "alias:///cycle-a/").is_none());
         assert!(find(&projected, "alias:///cycle-b/").is_none());
     }
+    #[test]
+    fn derived_aliases_are_hidden_in_discovery() {
+        let mut derived = alias("https://bucket.example/", "s3://bucket/");
+        derived.derived = true;
+        let projected = project_advertised_roots(
+            &[derived],
+            vec![root("s3://bucket/", AddressVisibility::Visible)],
+        );
+
+        assert!(find(&projected, "s3://bucket/").is_some());
+        let alias = find(&projected, "https://bucket.example/")
+            .expect("the addressable derived alias remains in the snapshot");
+        assert_eq!(alias.visibility, AddressVisibility::Hidden);
+        assert!(!alias.visible);
+    }
 
     #[test]
-    fn removed_projection_withdraws_hidden_but_not_suppressed_roots() {
-        let aliases = vec![
-            alias("alias:///hidden/", "file:///configured-hidden/"),
-            alias("alias:///suppressed/", "file:///configured-hidden/"),
-        ];
-        let visibility = vec![
-            (url("file:///configured-hidden/"), AddressVisibility::Hidden),
-            (
-                url("file:///configured-suppressed/"),
-                AddressVisibility::Suppressed,
+    fn derived_aliases_stay_hidden_in_discovery_updates() {
+        let mut derived = alias("https://bucket.example/", "s3://bucket/");
+        derived.derived = true;
+        let aliases = vec![derived];
+        let target = root("s3://bucket/", AddressVisibility::Visible);
+        let mut inner_roots = Vec::new();
+
+        let changes = [
+            project_root_change(
+                &aliases,
+                RootInfoChange::Snapshot(vec![target.clone()]),
+                &mut inner_roots,
             ),
-            (url("alias:///hidden/"), AddressVisibility::Hidden),
-            (url("alias:///suppressed/"), AddressVisibility::Suppressed),
+            project_root_change(
+                &aliases,
+                RootInfoChange::Added(vec![target.clone()]),
+                &mut inner_roots,
+            ),
+            project_root_change(
+                &aliases,
+                RootInfoChange::Updated(vec![target.clone()]),
+                &mut inner_roots,
+            ),
+            project_root_change(
+                &aliases,
+                RootInfoChange::Removed(vec![target]),
+                &mut inner_roots,
+            ),
         ];
-        let removed = vec![
-            root("file:///configured-hidden/", AddressVisibility::Visible),
-            root("file:///already-hidden/", AddressVisibility::Hidden),
-            root("file:///configured-suppressed/", AddressVisibility::Visible),
-            root("file:///already-suppressed/", AddressVisibility::Suppressed),
-        ];
 
-        let projected = project_removed_roots(&aliases, &visibility, removed, &[]);
-
-        assert_eq!(projected.len(), 3);
-        for address in [
-            "alias:///hidden/",
-            "file:///configured-hidden/",
-            "file:///already-hidden/",
-        ] {
-            assert_visibility(
-                find(&projected, address).unwrap(),
-                AddressVisibility::Hidden,
-            );
+        for change in changes {
+            let roots = match change {
+                RootInfoChange::Snapshot(roots)
+                | RootInfoChange::Added(roots)
+                | RootInfoChange::Updated(roots)
+                | RootInfoChange::Removed(roots) => roots,
+            };
+            let alias = find(&roots, "https://bucket.example/")
+                .expect("every discovery update retains the derived alias state");
+            assert_eq!(alias.visibility, AddressVisibility::Hidden);
+            assert!(!alias.visible);
         }
-        assert!(find(&projected, "alias:///suppressed/").is_none());
-        assert!(find(&projected, "file:///configured-suppressed/").is_none());
-        assert!(find(&projected, "file:///already-suppressed/").is_none());
     }
 }
 
-// ---------------------------------------------------------------------------
-// Mutable rule set + connection identities
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod sync_snapshot_tests {
+    use super::*;
 
-// The `user_metadata` keys stamped on alias / visibility-override connections
-// are the public host-facing contract (a host rebuilds from/to/visibility from
-// a `list_connections` row), so they live in `crate::layers` alongside
-// `ALIAS_KIND`; alias the exports here to keep the local call sites terse.
-use crate::layers::ALIAS_TO_METADATA_KEY as ALIAS_TO_KEY;
-use crate::layers::ALIAS_VISIBILITY_METADATA_KEY as ALIAS_VISIBILITY_KEY;
-// The derived-rule contract keys live in `ovstorage-layer` (the crate the
-// backend plugins that PRODUCE the spellings also share); aliased to the same
-// terse shape as the wrapper's own keys above.
-use ovstorage_plugin::ACCEPTED_URL_SPELLINGS_METADATA_KEY as ACCEPTED_URL_SPELLINGS_KEY;
-use ovstorage_plugin::ALIAS_DERIVED_FROM_METADATA_KEY as ALIAS_DERIVED_FROM_KEY;
-// The scheme-fallback marker is stamped only by a backend whose operator
-// granted the fallback; the wrapper refuses it on a patch so a projected root
-// cannot be forged into the catch-all for its scheme.
-use ovstorage_plugin::fallback::SCHEME_FALLBACK_METADATA_KEY as SCHEME_FALLBACK_KEY;
-
-/// One credentialless alias connection: a `(from → to)` URL-rewrite rule with a
-/// `(target, id)` identity for CRUD. Carries no visibility of its own — an
-/// alias's advertised visibility is the longest-prefix match over the
-/// [`RuleSet::visibility`] overrides (the construction-time catalog resolves it
-/// the same way).
-#[derive(Clone)]
-struct AliasRule {
-    id: ConnectionId,
-    from: Url,
-    to: Url,
-    source: AliasSource,
-    display_name: Option<String>,
-    user_metadata: UserMetadata,
-    /// Intrinsic visibility of this alias, folded into the rule set's
-    /// visibility overrides on `from` by [`RuleSet::visibility_pairs`]. `None` leaves the
-    /// alias at the default `Visible` unless a separate override applies. Set
-    /// via the `{from, to, visibility}` add-connection shape and patchable
-    /// through `update_connection_attributes`.
-    visibility: Option<AddressVisibility>,
-    /// The backend connection this rule was derived from, when the rule was
-    /// auto-generated from that connection's accepted-URL-spellings metadata
-    /// ([`ACCEPTED_URL_SPELLINGS_METADATA_KEY`]) rather than authored.
-    /// `Some` keys the rule's withdrawal when the backend connection is
-    /// removed and marks the row ([`ALIAS_DERIVED_FROM_KEY`]) in
-    /// `list_connections` output; it also makes the rule evictable by an
-    /// explicit operator rule on the same scope. Never `Some` for a rule that
-    /// entered through config or the connection vtable.
-    derived_from: Option<ConnectionKey>,
-}
-
-/// One visibility-override connection: an `(address, visibility)` row with a
-/// `(target, id)` identity. Visibility overrides are connections in their own
-/// right (see the module docs) so an override on any address — an alias `from`
-/// or a real backend root — is a uniformly removable row.
-#[derive(Clone)]
-struct VisibilityOverride {
-    id: ConnectionId,
-    address: Url,
-    visibility: AddressVisibility,
-    source: AliasSource,
-    display_name: Option<String>,
-    user_metadata: UserMetadata,
-}
-
-/// The wrapper's full rule state, swapped atomically as a unit so a reader that
-/// cloned the `Arc` sees a consistent set across a whole operation even as a
-/// writer installs a new one.
-#[derive(Clone, Default)]
-struct RuleSet {
-    aliases: Vec<AliasRule>,
-    visibility: Vec<VisibilityOverride>,
-}
-
-impl RuleSet {
-    /// The alias `(from, to)` pairs, in registration order, for the shared
-    /// chain-resolution helpers ([`walk_chain`], [`chain_terminal`]).
-    fn alias_pairs(&self) -> Vec<(Url, Url)> {
-        self.aliases
-            .iter()
-            .map(|rule| (rule.from.clone(), rule.to.clone()))
-            .collect()
+    struct SyncRootLayer {
+        request: Url,
+        root: RootInfo,
     }
 
-    /// The alias pairs that may answer a CALLER's `addr`.
-    ///
-    /// Identical to [`Self::alias_pairs`] except that generated rules stand
-    /// aside for an address carrying a query they do not recognize — a
-    /// presigned or SAS URL, whose signature would stop meaning anything once
-    /// rewritten onto the canonical form and be replaced by the connection's
-    /// own credentials. See
-    /// [`ovstorage_layer::generated_rule_may_answer`] for why that is the one
-    /// class a generated rule declines, and why an authored rule still takes
-    /// it.
-    ///
-    /// Used by the walk that serves caller addresses. Advertisement and
-    /// validation keep [`Self::alias_pairs`]: a rule set's validity, and the
-    /// roots it projects, are properties of the rules rather than of any one
-    /// request.
-    fn alias_pairs_for(&self, addr: &Url) -> Vec<(Url, Url)> {
-        if ovstorage_layer::generated_rule_may_answer(addr) {
-            return self.alias_pairs();
+    #[async_trait]
+    impl Layer for SyncRootLayer {
+        fn name(&self) -> &str {
+            "sync-root"
         }
-        self.aliases
-            .iter()
-            .filter(|rule| rule.derived_from.is_none())
-            .map(|rule| (rule.from.clone(), rule.to.clone()))
-            .collect()
-    }
 
-    /// The alias projections, in registration order, for
-    /// [`project_advertised_roots`]: each synthesized root's
-    /// `RouteSource::Alias` carries the rule's real [`AliasSource`] so
-    /// discovery agrees with what `list_connections` reports (a runtime/broker
-    /// alias is not mislabelled `Static`), and its presentation
-    /// (`display_name`/`user_metadata`) is threaded onto the projected root.
-    fn alias_projection(&self) -> Vec<AliasProjection> {
-        self.aliases
-            .iter()
-            .map(|rule| AliasProjection {
-                from: rule.from.clone(),
-                to: rule.to.clone(),
-                source: rule.source.clone(),
-                display_name: rule.display_name.clone(),
-                user_metadata: rule.user_metadata.clone(),
-            })
-            .collect()
-    }
-
-    /// The `(address, visibility)` pairs for
-    /// [`visibility_of_in`]/[`project_advertised_roots`], combining the
-    /// standalone visibility overrides with each alias rule's intrinsic
-    /// visibility (an override on the alias's `from`). Order is
-    /// load-bearing: [`visibility_of_in`] breaks an exact-prefix tie toward the
-    /// last entry, so a later entry wins. Alias-intrinsic entries are listed
-    /// FIRST so a standalone explicit override on the same prefix wins the tie.
-    ///
-    /// A DERIVED rule's intrinsic visibility is folded against the authored
-    /// answer at its own `from` before it is listed. [`visibility_of_in`]
-    /// selects the longest matching prefix, not the most restrictive value, so
-    /// an unfolded generated child rule would outrank a broader authored
-    /// `Suppressed` and re-open the exact subtree that override denies — a
-    /// generated rule silently undoing an operator's denial. Folding keeps the
-    /// ancestor restrictive while leaving an authored override ON that scope
-    /// free to win the tie, because the fold reads only authored entries and
-    /// the standalone overrides are still appended last.
-    fn visibility_pairs(&self) -> Vec<(Url, AddressVisibility)> {
-        let intrinsic = |rule: &AliasRule| rule.visibility.map(|vis| (rule.from.clone(), vis));
-        let authored_alias: Vec<(Url, AddressVisibility)> = self
-            .aliases
-            .iter()
-            .filter(|rule| rule.derived_from.is_none())
-            .filter_map(intrinsic)
-            .collect();
-        let standalone: Vec<(Url, AddressVisibility)> = self
-            .visibility
-            .iter()
-            .map(|rule| (rule.address.clone(), rule.visibility))
-            .collect();
-        let derived = self
-            .aliases
-            .iter()
-            .filter(|rule| rule.derived_from.is_some())
-            .filter_map(intrinsic);
-        // The most restrictive value anything authored carries. Folding a
-        // derived rule can only change it when something authored is more
-        // restrictive than that rule's own visibility — below that ceiling the
-        // fold returns the rule's own value whichever ancestor wins the
-        // longest-prefix selection. `resolve` rebuilds these pairs on every
-        // dispatch, so the ancestor scan is paid only by a configuration that
-        // has an authored denial to enforce, and a deployment with generated
-        // rules and no authored visibility rule pays one cheap pass.
-        let ceiling = authored_alias
-            .iter()
-            .chain(standalone.iter())
-            .map(|(_, vis)| *vis)
-            .fold(AddressVisibility::Visible, most_restrictive_visibility);
-        let needs_fold = self.aliases.iter().any(|rule| {
-            rule.derived_from.is_some()
-                && rule
-                    .visibility
-                    .is_some_and(|vis| most_restrictive_visibility(vis, ceiling) != vis)
-        });
-        let mut pairs = authored_alias.clone();
-        if needs_fold {
-            let authored: Vec<(Url, AddressVisibility)> = authored_alias
-                .into_iter()
-                .chain(standalone.iter().cloned())
-                .collect();
-            pairs.extend(derived.map(|(from, vis)| {
-                let folded = most_restrictive_visibility(vis, visibility_of_in(&authored, &from));
-                (from, folded)
-            }));
-        } else {
-            pairs.extend(derived);
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("sync-root", LayerType::Backend, false)
         }
-        pairs.extend(standalone);
-        pairs
-    }
 
-    fn contains_id(&self, id: &ConnectionId) -> bool {
-        self.aliases.iter().any(|rule| &rule.id == id)
-            || self.visibility.iter().any(|rule| &rule.id == id)
-    }
-}
-
-/// Map a rule's `AliasSource` onto the equivalent `ConnectionSource` for
-/// `list_connections` reporting.
-fn connection_source(source: &AliasSource) -> ConnectionSource {
-    match source {
-        AliasSource::Static { layer } => ConnectionSource::Static { layer: *layer },
-        AliasSource::Runtime { persisted } => ConnectionSource::Runtime {
-            persisted: *persisted,
-        },
-        AliasSource::BrokerDelivered { broker_principal } => ConnectionSource::BrokerDelivered {
-            broker_principal: broker_principal.clone(),
-        },
-    }
-}
-
-/// The `Connection` view of an alias rule: credentialless (`Anonymous`), with
-/// the rewrite target and rule kind stamped into `user_metadata` for host
-/// reconstruction.
-/// `target` is the wrapper's own instance name: these rows are the wrapper's,
-/// so the `ConnectionKey` that reaches one names the wrapper and not the
-/// backend behind it. Taken as a parameter rather than stamped by the caller
-/// so the compiler refuses a construction site that forgot it.
-fn alias_connection(rule: &AliasRule, target: &str) -> Connection {
-    let mut user_metadata = rule.user_metadata.clone();
-    user_metadata.insert(ALIAS_TO_KEY.to_string(), rule.to.to_string());
-    // An alias with an intrinsic visibility surfaces it so a host can round-trip
-    // the full `{from, to, visibility}` shape from `list_connections`.
-    if let Some(visibility) = rule.visibility {
-        user_metadata.insert(
-            ALIAS_VISIBILITY_KEY.to_string(),
-            visibility_str(visibility).to_string(),
-        );
-    }
-    // A derived rule declares its provenance so a host reading
-    // `list_connections` can tell it from an operator-authored rule — and can
-    // see which backend connection re-registering would bring it back.
-    if let Some(owner) = &rule.derived_from {
-        user_metadata.insert(
-            ALIAS_DERIVED_FROM_KEY.to_string(),
-            format!("{}/{}", owner.target, owner.id.0),
-        );
-    }
-    Connection {
-        id: rule.id.clone(),
-        backend_kind: ALIAS_KIND.to_string(),
-        display_name: rule
-            .display_name
-            .clone()
-            .unwrap_or_else(|| rule.from.to_string()),
-        source: connection_source(&rule.source),
-        capabilities: Capabilities::empty(),
-        current_addresses: vec![rule.from.clone()],
-        auth_state: ConnectionAuthState::Anonymous,
-        last_probed: None,
-        user_metadata,
-        owning_target: Some(target.to_string()),
-    }
-}
-
-/// The `Connection` view of a visibility-override rule.
-/// `target` is the wrapper's own instance name; see [`alias_connection`].
-fn visibility_connection(rule: &VisibilityOverride, target: &str) -> Connection {
-    let mut user_metadata = rule.user_metadata.clone();
-    user_metadata.insert(
-        ALIAS_VISIBILITY_KEY.to_string(),
-        visibility_str(rule.visibility).to_string(),
-    );
-    Connection {
-        id: rule.id.clone(),
-        backend_kind: ALIAS_KIND.to_string(),
-        display_name: rule
-            .display_name
-            .clone()
-            .unwrap_or_else(|| rule.address.to_string()),
-        source: connection_source(&rule.source),
-        capabilities: Capabilities::empty(),
-        current_addresses: vec![rule.address.clone()],
-        auth_state: ConnectionAuthState::Anonymous,
-        last_probed: None,
-        user_metadata,
-        owning_target: Some(target.to_string()),
-    }
-}
-
-fn visibility_str(visibility: AddressVisibility) -> &'static str {
-    match visibility {
-        AddressVisibility::Visible => "visible",
-        AddressVisibility::Hidden => "hidden",
-        AddressVisibility::Suppressed => "suppressed",
-    }
-}
-
-fn parse_visibility_str(text: &str) -> Result<AddressVisibility> {
-    match text {
-        "visible" => Ok(AddressVisibility::Visible),
-        "hidden" => Ok(AddressVisibility::Hidden),
-        "suppressed" => Ok(AddressVisibility::Suppressed),
-        other => Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("invalid visibility `{other}` (want visible|hidden|suppressed)"),
-        )),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Derived rules — hidden aliases auto-generated from a backend connection's
-// accepted-URL-spellings metadata
-//
-// A backend that wants the ordinary URLs of its data to resolve stamps
-// `ACCEPTED_URL_SPELLINGS_KEY` onto its `Connection` rows (s3, azure and
-// huggingface do, next to their endpoint derivation). This wrapper is the
-// pass-through for every registration — build-time `[[connections]]` and
-// runtime adds both dispatch `add_connection` from the Stack root — so it
-// reads the key off the row a delegated registration returns (plus one
-// build-time scan for connections a backend factory seeded from its own layer
-// config, which never cross the vtable) and installs one HIDDEN rule per
-// spelling: addressable, never advertised, so listings keep showing the
-// canonical form only.
-//
-// Ground rules, each the resolution of a real hazard:
-//
-// - **Generation never fails a registration.** A colliding or
-//   chain-invalidating spelling is skipped with a warning; the backend
-//   connection the operator asked for is not held hostage by a convenience.
-// - **Explicit beats derived.** An operator rule on the same scope evicts the
-//   derived rule instead of being refused as a duplicate of a rule nobody
-//   wrote ([`evict_derived_duplicates`]); the reverse direction — a derived
-//   spelling colliding with any existing rule — skips the spelling.
-// - **No authz widening.** Nothing here touches authorization: policy
-//   evaluates the caller-supplied address BEFORE alias resolution and is
-//   deny-all when absent, so in a gated deployment a derived alias does
-//   nothing until the operator grants its `from` space. That is the settled
-//   model, stated in the operator docs, not a bug.
-// - **Never persisted.** A derived rule regenerates from whatever re-registers
-//   the backend connection (config replay on rebuild, a runtime re-add) and is
-//   withdrawn when the connection is removed. It carries its provenance in
-//   `ALIAS_DERIVED_FROM_KEY` so `list_connections` output distinguishes it.
-// - **Derivation runs at registration only.** A spellings key patched onto a
-//   row later via `update_connection_attributes` does nothing until the
-//   connection re-registers — no new capability, since anyone who can patch
-//   attributes could already add alias rules directly.
-// ---------------------------------------------------------------------------
-
-/// Evict derived rules scoping the same node as `from` (exact `node_key`
-/// match, the same identity [`validate_alias_rules`] dedups on), returning
-/// the evicted ids for `ConnectionChange::Removed` announcement. Only
-/// `derived_from: Some` rows are touched — two operator rules on one scope
-/// stay a load/add error.
-fn evict_derived_duplicates(rules: &mut RuleSet, from: &Url) -> Vec<ConnectionId> {
-    let key = ovstorage_layer::node_key(from);
-    let mut evicted = Vec::new();
-    rules.aliases.retain(|rule| {
-        if rule.derived_from.is_some() && ovstorage_layer::node_key(&rule.from) == key {
-            evicted.push(rule.id.clone());
-            false
-        } else {
-            true
-        }
-    });
-    evicted
-}
-
-/// Map a backend connection's [`ConnectionSource`] onto the [`AliasSource`] a
-/// rule derived from it carries: the rule's provenance IS the backend
-/// connection's registration (a static connection's derived rules regenerate
-/// from config on every rebuild, a runtime one's from re-adding it), so the
-/// mapping mirrors [`connection_source`] exactly — with `persisted` forced to
-/// `false`, because the RULE is never written anywhere: what persists is the
-/// backend connection it regenerates from.
-fn derived_alias_source(source: &ConnectionSource) -> AliasSource {
-    match source {
-        ConnectionSource::Static { layer } => AliasSource::Static { layer: *layer },
-        ConnectionSource::Runtime { .. } => AliasSource::Runtime { persisted: false },
-        ConnectionSource::BrokerDelivered { broker_principal } => AliasSource::BrokerDelivered {
-            broker_principal: broker_principal.clone(),
-        },
-    }
-}
-
-/// The derived-rule candidates for one backend connection: one **hidden**
-/// `from = spelling → to = advertised root` rule per entry of its
-/// accepted-URL-spellings metadata. Candidates only — installation
-/// ([`AliasWrapper::install_derived_rules`]) still checks each against the
-/// live rule set. Empty when the row carries no spellings, advertises no
-/// address to rewrite onto, or every entry is refused.
-///
-/// Each entry passes [`parse_url`] — the SAME boundary an operator-written
-/// rule crosses, so a foreign plugin stamping the key cannot smuggle in a
-/// query- or fragment-bearing prefix the TOML path refuses. A refused entry
-/// is skipped with a warning rather than poisoning its neighbours.
-fn derived_rules_from_connection(connection: &Connection, owner: &ConnectionKey) -> Vec<AliasRule> {
-    let Some(value) = connection.user_metadata.get(ACCEPTED_URL_SPELLINGS_KEY) else {
-        return Vec::new();
-    };
-    let Some(to) = connection.current_addresses.first() else {
-        tracing::warn!(
-            target = %owner.target,
-            id = %owner.id.0,
-            "connection advertises accepted URL spellings but no address; \
-             no alias rules derived"
-        );
-        return Vec::new();
-    };
-    decode_url_spellings(value)
-        .filter_map(|entry| match parse_url(entry, ACCEPTED_URL_SPELLINGS_KEY) {
-            Ok(from) => Some(AliasRule {
-                id: ConnectionId(fresh_id("alias")),
-                from,
-                to: to.clone(),
-                source: derived_alias_source(&connection.source),
-                display_name: None,
-                user_metadata: UserMetadata::new(),
-                // Hidden is the whole point: addressable, not advertised. A
-                // root is synthesized for every non-suppressed alias, so a
-                // Visible derived rule would multiply what
-                // `list_address_roots` shows per connection.
-                visibility: Some(AddressVisibility::Hidden),
-                derived_from: Some(owner.clone()),
-            }),
-            Err(error) => {
-                tracing::warn!(
-                    target = %owner.target,
-                    id = %owner.id.0,
-                    error = %error.message(),
-                    "skipping an accepted-URL-spellings entry the alias rule \
-                     boundary refuses"
-                );
-                None
+        fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+            if url == &self.request {
+                Some(Ok(self.root.clone()))
+            } else {
+                Some(Err(Error::new(ErrorCode::NoRoute, "no matching root")))
             }
-        })
-        .collect()
+        }
+    }
+
+    fn url(value: &str) -> Url {
+        Url::parse(value).unwrap()
+    }
+
+    fn wrapper() -> Arc<AliasWrapper> {
+        let inner = Arc::new(SyncRootLayer {
+            request: url("physical:///bucket/file"),
+            root: bare_alias_root(&url("physical:///bucket/")),
+        });
+        AliasWrapper::new(
+            "alias".to_string(),
+            descriptor(ALIAS_KIND, LayerType::Wrapper, true),
+            inner,
+            RuleSet {
+                aliases: vec![AliasRule {
+                    id: ConnectionId("alias-1".into()),
+                    from: url("alias:///bucket/"),
+                    to: url("physical:///bucket/"),
+                    source: AliasSource::Static {
+                        layer: ConfigLayer::Programmatic,
+                    },
+                    display_name: None,
+                    user_metadata: UserMetadata::new(),
+                    derived_from: None,
+                }],
+            },
+        )
+    }
+
+    #[test]
+    fn sync_root_info_declines_when_rules_are_contended() {
+        let wrapper = wrapper();
+        let address = url("alias:///bucket/file");
+        let writer = wrapper.rules.write();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let probe = scope.spawn(|| {
+                tx.send(
+                    wrapper
+                        .root_info_for_cached(&address, &Extensions::new())
+                        .is_none(),
+                )
+                .unwrap();
+            });
+            let declined = rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(writer);
+            probe.join().unwrap();
+            assert!(declined.expect("sync probe must finish while the rules writer is held"));
+        });
+    }
+
+    #[test]
+    fn sync_root_info_uses_the_rewritten_address() {
+        let wrapper = wrapper();
+        let address = url("alias:///bucket/file");
+        let info = wrapper
+            .root_info_for_cached(&address, &Extensions::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.alias_state, Some(AliasState::Live));
+    }
 }
 
 #[cfg(test)]
@@ -1859,11 +1432,874 @@ mod derived_rule_tests {
             last_probed: None,
             user_metadata,
             owning_target: Some("s3".into()),
+            access_mode: None,
+            visible: None,
+            realm: None,
+        }
+    }
+
+    struct ReplacingLayer {
+        current: Mutex<Option<Connection>>,
+        successor: Mutex<Connection>,
+        replace_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        replace_committed: tokio::sync::Notify,
+        scan_gate: Mutex<Option<tokio::sync::oneshot::Receiver<Result<()>>>>,
+        scan_started: tokio::sync::Notify,
+        replace_on_runtime_thread: Mutex<Option<bool>>,
+    }
+
+    #[async_trait]
+    impl Layer for ReplacingLayer {
+        fn name(&self) -> &str {
+            "s3"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            descriptor("s3", LayerType::Backend, true)
+        }
+
+        async fn add_connection(
+            &self,
+            request: Request<LayerConnectionRequest>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<Connection> {
+            bail_if_cancelled(&cancel)?;
+            assert_eq!(request.input.target, self.name());
+            let connection = connection_with(Some("https://old.example/"), &["s3://old/"]);
+            *self.current.lock() = Some(connection.clone());
+            Ok(connection)
+        }
+
+        async fn replace_connection(
+            &self,
+            request: Request<ReplaceConnectionRequest>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<Connection> {
+            bail_if_cancelled(&cancel)?;
+            assert_eq!(request.input.key.target, self.name());
+            *self.replace_on_runtime_thread.lock() = Some(ovstorage_plugin::is_runtime_thread());
+            let successor = {
+                let mut current = self.current.lock();
+                if current.as_ref().map(|row| &row.id) != Some(&request.input.key.id) {
+                    return Err(Error::new(ErrorCode::NotFound, "unknown incumbent"));
+                }
+                let successor = self.successor.lock().clone();
+                *current = Some(successor.clone());
+                successor
+            };
+            self.replace_committed.notify_one();
+            let replace_gate = self.replace_gate.lock().take();
+            if let Some(replace_gate) = replace_gate {
+                replace_gate
+                    .await
+                    .expect("release the committed replacement");
+            }
+            Ok(successor)
+        }
+
+        async fn remove_connection(
+            &self,
+            request: Request<ConnectionKey>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<()> {
+            bail_if_cancelled(&cancel)?;
+            assert_eq!(request.input.target, self.name());
+            let mut current = self.current.lock();
+            if current.as_ref().map(|row| &row.id) != Some(&request.input.id) {
+                return Err(Error::new(ErrorCode::NotFound, "unknown connection"));
+            }
+            *current = None;
+            Ok(())
+        }
+
+        async fn stat(
+            &self,
+            request: Request<StatRequest>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<ObjectInfo> {
+            bail_if_cancelled(&cancel)?;
+            let current = self.current.lock();
+            if !current.as_ref().is_some_and(|connection| {
+                connection
+                    .current_addresses
+                    .iter()
+                    .any(|root| address::is_ancestor_or_self(root, &request.input.address))
+            }) {
+                return Err(Error::new(
+                    ErrorCode::NoRoute,
+                    "no live connection serves address",
+                ));
+            }
+            Ok(ObjectInfo::from((
+                request.input.address,
+                BackendItemInfo {
+                    kind: ObjectKind::File,
+                    ..BackendItemInfo::default()
+                },
+            )))
+        }
+
+        async fn list_connections(
+            &self,
+            _cx: &Extensions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
+            let scan_gate = self.scan_gate.lock().take();
+            if let Some(scan_gate) = scan_gate {
+                self.scan_started.notify_one();
+                scan_gate.await.expect("release the connection scan")?;
+            }
+            Ok((
+                ConnectionSnapshot {
+                    connections: self.current.lock().iter().cloned().collect(),
+                    updates: false,
+                },
+                None,
+            ))
+        }
+    }
+
+    fn replacing_wrapper() -> Arc<AliasWrapper> {
+        let mut successor = connection_with(Some("https://new.example/"), &["s3://new/"]);
+        successor.id = ConnectionId("s3-2".into());
+        replacing_wrapper_with(successor).0
+    }
+
+    fn replacing_wrapper_with(successor: Connection) -> (Arc<AliasWrapper>, Arc<ReplacingLayer>) {
+        let inner = Arc::new(ReplacingLayer {
+            current: Mutex::new(None),
+            successor: Mutex::new(successor),
+            replace_gate: Mutex::new(None),
+            replace_committed: tokio::sync::Notify::new(),
+            scan_gate: Mutex::new(None),
+            scan_started: tokio::sync::Notify::new(),
+            replace_on_runtime_thread: Mutex::new(None),
+        });
+        let wrapper = AliasWrapper::new(
+            "alias".into(),
+            descriptor(ALIAS_KIND, LayerType::Wrapper, true),
+            inner.clone(),
+            RuleSet::default(),
+        );
+        (wrapper, inner)
+    }
+
+    fn backend_request() -> ConnectionRequest {
+        ConnectionRequest {
+            backend_kind: "s3".into(),
+            config: HashMap::new(),
+            credentials: SecretBundle::default(),
+            persist: false,
+            display_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_replace_runs_the_inner_layer_on_a_marked_runtime_thread() {
+        let mut successor = connection_with(Some("https://new.example/"), &["s3://new/"]);
+        successor.id = ConnectionId("s3-2".into());
+        let (wrapper, inner) = replacing_wrapper_with(successor);
+        wrapper
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: backend_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        wrapper
+            .replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: owner(),
+                    connection: backend_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*inner.replace_on_runtime_thread.lock(), Some(true));
+        assert!(!ovstorage_plugin::is_runtime_thread());
+    }
+
+    #[tokio::test]
+    async fn delegated_replace_announces_successor_spellings_before_retiring_incumbent_spellings() {
+        let wrapper = replacing_wrapper();
+        let incumbent = wrapper
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: backend_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let old_rules = wrapper.current_rules();
+        assert_eq!(old_rules.aliases.len(), 1);
+        let old_rule = &old_rules.aliases[0];
+        assert_eq!(old_rule.from.as_str(), "https://old.example/");
+        assert_eq!(old_rule.to, incumbent.current_addresses[0]);
+        assert_eq!(old_rule.derived_from.as_ref(), Some(&owner()));
+        let (_, updates) = wrapper
+            .list_connections(&Extensions::new(), None)
+            .await
+            .unwrap();
+        let mut updates = updates.unwrap();
+
+        let error = wrapper
+            .replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: ConnectionKey {
+                        target: "s3".into(),
+                        id: ConnectionId("missing".into()),
+                    },
+                    connection: backend_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound);
+        assert!(Arc::ptr_eq(&old_rules, &wrapper.current_rules()));
+
+        let successor = wrapper
+            .replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: owner(),
+                    connection: backend_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(successor.id.0, "s3-2");
+        let new_rules = wrapper.current_rules();
+        assert_eq!(new_rules.aliases.len(), 1);
+        let new_rule = &new_rules.aliases[0];
+        assert_eq!(new_rule.from.as_str(), "https://new.example/");
+        assert_eq!(new_rule.to, successor.current_addresses[0]);
+        assert_eq!(
+            new_rule.derived_from.as_ref(),
+            Some(&ConnectionKey {
+                target: "s3".into(),
+                id: successor.id,
+            })
+        );
+        let changes = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            vec![
+                updates.next().await.unwrap().unwrap(),
+                updates.next().await.unwrap().unwrap(),
+            ]
+        })
+        .await
+        .expect("replacement publishes both rule changes");
+        assert_eq!(
+            changes,
+            vec![
+                ConnectionChange::Added(alias_connection(new_rule, "alias")),
+                ConnectionChange::Removed {
+                    id: old_rule.id.clone(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_replace_retains_spelling_while_scanning_and_when_the_scan_fails() {
+        for successor_root in ["s3://old/", "s3://new/"] {
+            for fail_scan in [false, true] {
+                let mut successor =
+                    connection_with(Some("https://old.example/"), &[successor_root]);
+                successor.id = ConnectionId("s3-2".into());
+                let (wrapper, inner) = replacing_wrapper_with(successor);
+                wrapper
+                    .add_connection(
+                        Request::new(LayerConnectionRequest {
+                            target: "s3".into(),
+                            connection: backend_request(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let old_rules = wrapper.current_rules();
+                let (_, updates) = wrapper
+                    .list_connections(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                let mut updates = updates.unwrap();
+                let (release_scan, scan_gate) = tokio::sync::oneshot::channel();
+                *inner.scan_gate.lock() = Some(scan_gate);
+                let replacement = wrapper.replace_connection(
+                    Request::new(ReplaceConnectionRequest {
+                        key: owner(),
+                        connection: backend_request(),
+                    }),
+                    None,
+                );
+                tokio::pin!(replacement);
+                assert!(futures::poll!(&mut replacement).is_pending());
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    inner.scan_started.notified(),
+                )
+                .await
+                .expect("the replacement reaches its scan");
+                assert!(inner.scan_gate.lock().is_none(), "the scan is parked");
+                let live = inner.current.lock().as_ref().unwrap().clone();
+                assert_eq!(live.current_addresses[0].as_str(), successor_root);
+                let handed_off = wrapper.current_rules();
+                assert_eq!(handed_off.aliases.len(), 1);
+                let handed_off_rule = &handed_off.aliases[0];
+                assert_eq!(handed_off_rule.id, old_rules.aliases[0].id);
+                assert_eq!(
+                    handed_off_rule.derived_from.as_ref(),
+                    Some(&derived_owner(&live, "s3"))
+                );
+                assert_eq!(handed_off_rule.to.as_str(), successor_root);
+                let address = Url::parse("https://old.example/object").unwrap();
+                let expected = Url::parse(successor_root).unwrap().join("object").unwrap();
+                assert_eq!(
+                    wrapper.resolve(&address, None).await.unwrap().address,
+                    expected
+                );
+                if successor_root != "s3://old/" {
+                    let error = inner
+                        .stat(
+                            Request::new(StatRequest {
+                                address: Url::parse("s3://old/object").unwrap(),
+                                options: StatOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code(), ErrorCode::NoRoute);
+                }
+                for _ in 0..3 {
+                    let info = wrapper
+                        .stat(
+                            Request::new(StatRequest {
+                                address: address.clone(),
+                                options: StatOptions::default(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .expect("retained spelling serves the successor while the scan is parked");
+                    assert_eq!(info.address, address);
+                    assert!(futures::poll!(&mut replacement).is_pending());
+                }
+                let change =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), updates.next())
+                        .await
+                        .expect("the ownership handoff publishes before the scan completes")
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    change,
+                    ConnectionChange::Updated(alias_connection(handed_off_rule, "alias"))
+                );
+                assert!(futures::poll!(updates.next()).is_pending());
+
+                release_scan
+                    .send(if fail_scan {
+                        Err(Error::new(ErrorCode::Transient, "connection scan failed"))
+                    } else {
+                        Ok(())
+                    })
+                    .unwrap();
+                let replaced = replacement.await;
+                let successor = if fail_scan {
+                    assert_eq!(replaced.unwrap_err().code(), ErrorCode::CommitAmbiguous);
+                    inner.current.lock().as_ref().unwrap().clone()
+                } else {
+                    replaced.unwrap()
+                };
+                assert_eq!(
+                    wrapper.resolve(&address, None).await.unwrap().address,
+                    expected
+                );
+                let new_rules = wrapper.current_rules();
+                assert_eq!(new_rules.aliases.len(), 1);
+                let new_rule = &new_rules.aliases[0];
+                assert_eq!(new_rule.id, handed_off_rule.id);
+                assert_eq!(
+                    new_rule.derived_from.as_ref(),
+                    Some(&derived_owner(&successor, "s3"))
+                );
+                assert!(futures::poll!(updates.next()).is_pending());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_replace_reconciles_after_the_caller_is_dropped() {
+        for drop_before_handoff in [true, false] {
+            let mut successor = connection_with(
+                Some("https://old.example/\nhttps://new.example/"),
+                &["s3://new/"],
+            );
+            successor.id = ConnectionId("s3-2".into());
+            let (wrapper, inner) = replacing_wrapper_with(successor.clone());
+            wrapper
+                .add_connection(
+                    Request::new(LayerConnectionRequest {
+                        target: "s3".into(),
+                        connection: backend_request(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut updates = wrapper.rules.subscribe_primary();
+            let (release_replace, replace_gate) = tokio::sync::oneshot::channel();
+            if drop_before_handoff {
+                *inner.replace_gate.lock() = Some(replace_gate);
+            }
+            let (release_scan, scan_gate) = tokio::sync::oneshot::channel();
+            *inner.scan_gate.lock() = Some(scan_gate);
+            let mut replacement = Box::pin(wrapper.replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: owner(),
+                    connection: backend_request(),
+                }),
+                None,
+            ));
+            assert!(futures::poll!(&mut replacement).is_pending());
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                if drop_before_handoff {
+                    inner.replace_committed.notified().await;
+                } else {
+                    inner.scan_started.notified().await;
+                }
+            })
+            .await
+            .expect("the inner swap commits before the caller is dropped");
+            assert_eq!(inner.current.lock().as_ref().unwrap().id, successor.id);
+            drop(replacement);
+            if drop_before_handoff {
+                release_replace.send(()).unwrap();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    inner.scan_started.notified(),
+                )
+                .await
+                .expect("the detached handoff reaches its scan");
+            }
+            let retained = Url::parse("https://old.example/object").unwrap();
+            assert_eq!(
+                wrapper
+                    .resolve(&retained, None)
+                    .await
+                    .unwrap()
+                    .address
+                    .as_str(),
+                "s3://new/object"
+            );
+            release_scan.send(Ok(())).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let ConnectionChange::Added(_) = updates.recv().await.unwrap() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("new spellings publish even after the caller is dropped");
+            let rules = wrapper.current_rules();
+            assert_eq!(rules.aliases.len(), 2);
+            let successor_key = derived_owner(&successor, "s3");
+            for rule in &rules.aliases {
+                assert_eq!(rule.derived_from.as_ref(), Some(&successor_key));
+                assert_eq!(rule.to.as_str(), "s3://new/");
+            }
+            for spelling in ["https://old.example/object", "https://new.example/object"] {
+                let address = Url::parse(spelling).unwrap();
+                let info = wrapper
+                    .stat(
+                        Request::new(StatRequest {
+                            address: address.clone(),
+                            options: StatOptions::default(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .expect("both spellings serve the live successor");
+                assert_eq!(info.address, address);
+            }
+            wrapper
+                .remove_connection(Request::new(successor_key), None)
+                .await
+                .unwrap();
+            assert!(wrapper.current_rules().aliases.is_empty());
         }
     }
 
     #[test]
-    fn spellings_derive_hidden_rules_onto_the_advertised_root() {
+    fn delegated_replace_reconciles_after_the_callers_runtime_shuts_down() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut successor = connection_with(
+            Some("https://old.example/\nhttps://new.example/"),
+            &["s3://new/"],
+        );
+        successor.id = ConnectionId("s3-2".into());
+        let (wrapper, inner) = replacing_wrapper_with(successor.clone());
+        runtime.block_on(async {
+            wrapper
+                .add_connection(
+                    Request::new(LayerConnectionRequest {
+                        target: "s3".into(),
+                        connection: backend_request(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+        });
+        let mut updates = wrapper.rules.subscribe_primary();
+        let (release_scan, scan_gate) = tokio::sync::oneshot::channel();
+        *inner.scan_gate.lock() = Some(scan_gate);
+        runtime.block_on(async {
+            let wrapper = wrapper.clone();
+            let caller = tokio::spawn(async move {
+                wrapper
+                    .replace_connection(
+                        Request::new(ReplaceConnectionRequest {
+                            key: owner(),
+                            connection: backend_request(),
+                        }),
+                        None,
+                    )
+                    .await
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                inner.scan_started.notified(),
+            )
+            .await
+            .expect("the post-commit scan is parked");
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+        });
+        drop(runtime);
+        assert_eq!(inner.current.lock().as_ref().unwrap().id, successor.id);
+        release_scan.send(Ok(())).unwrap();
+        let observer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        observer.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let ConnectionChange::Added(_) = updates.recv().await.unwrap() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("handoff finishes after caller-runtime shutdown");
+            let rules = wrapper.current_rules();
+            assert_eq!(rules.aliases.len(), 2);
+            for rule in &rules.aliases {
+                assert_eq!(
+                    rule.derived_from.as_ref(),
+                    Some(&derived_owner(&successor, "s3"))
+                );
+                assert_eq!(rule.to.as_str(), "s3://new/");
+            }
+            for spelling in ["https://old.example/object", "https://new.example/object"] {
+                assert_eq!(
+                    wrapper
+                        .resolve(&Url::parse(spelling).unwrap(), None)
+                        .await
+                        .unwrap()
+                        .address
+                        .as_str(),
+                    "s3://new/object"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn delegated_replace_reconciles_without_a_tokio_runtime() {
+        futures::executor::block_on(async {
+            let wrapper = replacing_wrapper();
+            wrapper
+                .add_connection(
+                    Request::new(LayerConnectionRequest {
+                        target: "s3".into(),
+                        connection: backend_request(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let successor = wrapper
+                .replace_connection(
+                    Request::new(ReplaceConnectionRequest {
+                        key: owner(),
+                        connection: backend_request(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let rules = wrapper.current_rules();
+            assert_eq!(rules.aliases.len(), 1);
+            assert_eq!(
+                rules.aliases[0].derived_from.as_ref(),
+                Some(&derived_owner(&successor, "s3"))
+            );
+            assert_eq!(rules.aliases[0].to.as_str(), "s3://new/");
+        });
+    }
+
+    #[tokio::test]
+    async fn delegated_replace_scan_failure_keeps_rules_owned_by_the_live_successor() {
+        for (successor_root, retained_spelling) in [
+            ("s3://old/", true),
+            ("s3://new/", true),
+            ("s3://new/", false),
+        ] {
+            for replace_again in [false, true] {
+                let mut successor = connection_with(
+                    Some(if retained_spelling {
+                        "https://old.example/\nhttps://unscanned.example/"
+                    } else {
+                        "https://unscanned.example/"
+                    }),
+                    &[successor_root],
+                );
+                successor.id = ConnectionId("s3-2".into());
+                let (wrapper, inner) = replacing_wrapper_with(successor.clone());
+                wrapper
+                    .add_connection(
+                        Request::new(LayerConnectionRequest {
+                            target: "s3".into(),
+                            connection: backend_request(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let (release_scan, scan_gate) = tokio::sync::oneshot::channel();
+                *inner.scan_gate.lock() = Some(scan_gate);
+                release_scan
+                    .send(Err(Error::new(
+                        ErrorCode::Transient,
+                        "connection scan failed",
+                    )))
+                    .unwrap();
+                let error = wrapper
+                    .replace_connection(
+                        Request::new(ReplaceConnectionRequest {
+                            key: owner(),
+                            connection: backend_request(),
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+                let (snapshot, _) = wrapper
+                    .list_connections(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                let live = snapshot
+                    .connections
+                    .iter()
+                    .find(|connection| connection.backend_kind == "s3")
+                    .unwrap();
+                assert_eq!(live.id, successor.id);
+                let successor_key = derived_owner(live, "s3");
+                let rules = wrapper.current_rules();
+                assert_eq!(
+                    rules.aliases.len(),
+                    usize::from(retained_spelling),
+                    "new scopes require a successful scan"
+                );
+                if retained_spelling {
+                    assert_eq!(rules.aliases[0].derived_from.as_ref(), Some(&successor_key));
+                    assert_eq!(rules.aliases[0].to.as_str(), successor_root);
+                }
+                let address = Url::parse("https://old.example/object").unwrap();
+                assert_eq!(
+                    wrapper.resolve(&address, None).await.unwrap().address,
+                    if retained_spelling {
+                        Url::parse(successor_root).unwrap().join("object").unwrap()
+                    } else {
+                        address.clone()
+                    }
+                );
+
+                if replace_again {
+                    let mut next = connection_with(Some("https://old.example/"), &["s3://next/"]);
+                    next.id = ConnectionId("s3-3".into());
+                    *inner.successor.lock() = next;
+                    let next = wrapper
+                        .replace_connection(
+                            Request::new(ReplaceConnectionRequest {
+                                key: successor_key,
+                                connection: backend_request(),
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let rules = wrapper.current_rules();
+                    assert_eq!(rules.aliases.len(), 1);
+                    assert_eq!(
+                        rules.aliases[0].derived_from.as_ref(),
+                        Some(&derived_owner(&next, "s3"))
+                    );
+                    assert_eq!(
+                        wrapper
+                            .resolve(&address, None)
+                            .await
+                            .unwrap()
+                            .address
+                            .as_str(),
+                        "s3://next/object"
+                    );
+                } else {
+                    wrapper
+                        .remove_connection(Request::new(successor_key), None)
+                        .await
+                        .unwrap();
+                    assert!(wrapper.current_rules().aliases.is_empty());
+                    assert_eq!(
+                        wrapper.resolve(&address, None).await.unwrap().address,
+                        address
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_replacements_preserve_the_successors_spelling() {
+        let mut successor = connection_with(Some("https://old.example/"), &["s3://old/"]);
+        successor.id = ConnectionId("s3-2".into());
+        let (wrapper, inner) = replacing_wrapper_with(successor);
+        wrapper
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: backend_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let (release_scan, scan_gate) = tokio::sync::oneshot::channel();
+        *inner.scan_gate.lock() = Some(scan_gate);
+        let first = wrapper.replace_connection(
+            Request::new(ReplaceConnectionRequest {
+                key: owner(),
+                connection: backend_request(),
+            }),
+            None,
+        );
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            inner.scan_started.notified(),
+        )
+        .await
+        .expect("the first replacement reaches its scan");
+        assert!(inner.scan_gate.lock().is_none(), "the first scan is parked");
+
+        inner.successor.lock().id = ConnectionId("s3-3".into());
+        let second = wrapper.replace_connection(
+            Request::new(ReplaceConnectionRequest {
+                key: ConnectionKey {
+                    target: "s3".into(),
+                    id: ConnectionId("s3-2".into()),
+                },
+                connection: backend_request(),
+            }),
+            None,
+        );
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(inner.current.lock().as_ref().unwrap().id.0, "s3-2");
+
+        release_scan.send(Ok(())).unwrap();
+        assert_eq!(first.await.unwrap().id.0, "s3-2");
+        let successor = second.await.unwrap();
+        assert_eq!(successor.id.0, "s3-3");
+        let rules = wrapper.current_rules();
+        assert_eq!(rules.aliases.len(), 1);
+        assert_eq!(
+            rules.aliases[0].derived_from.as_ref(),
+            Some(&ConnectionKey {
+                target: "s3".into(),
+                id: successor.id,
+            })
+        );
+        let address = Url::parse("https://old.example/object").unwrap();
+        assert_eq!(
+            wrapper
+                .resolve(&address, None)
+                .await
+                .unwrap()
+                .address
+                .as_str(),
+            "s3://old/object"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_an_alias_owned_connection_is_unsupported() {
+        let wrapper = replacing_wrapper();
+        let mut connection = backend_request();
+        connection.backend_kind = ALIAS_KIND.into();
+        connection.config.insert(
+            "from".into(),
+            ConfigValue::String("https://alias.example/".into()),
+        );
+        connection
+            .config
+            .insert("to".into(), ConfigValue::String("s3://bucket/".into()));
+        let incumbent = wrapper
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "alias".into(),
+                    connection: connection.clone(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let rules = wrapper.current_rules();
+        let error = wrapper
+            .replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: ConnectionKey {
+                        target: "alias".into(),
+                        id: incumbent.id,
+                    },
+                    connection,
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        assert!(error.message().contains("remove-then-add"));
+        assert!(Arc::ptr_eq(&rules, &wrapper.current_rules()));
+    }
+
+    #[test]
+    fn spellings_derive_rules_onto_the_target_root() {
         let connection = connection_with(
             Some(
                 "https://bucket.s3.us-west-2.amazonaws.com/\nhttps://s3.us-west-2.amazonaws.com/bucket/",
@@ -1874,11 +2310,6 @@ mod derived_rule_tests {
         assert_eq!(rules.len(), 2);
         for rule in &rules {
             assert_eq!(rule.to.as_str(), "s3://bucket/");
-            assert_eq!(
-                rule.visibility,
-                Some(AddressVisibility::Hidden),
-                "derived rules are addressable, never advertised"
-            );
             assert_eq!(rule.derived_from.as_ref(), Some(&owner()));
             // The rule regenerates from the backend connection; the ROW is
             // never persisted.
@@ -1946,12 +2377,10 @@ mod derived_rule_tests {
             source: AliasSource::Runtime { persisted: false },
             display_name: None,
             user_metadata: UserMetadata::new(),
-            visibility: None,
             derived_from: None,
         };
         let mut rules = RuleSet {
             aliases: derived.clone(),
-            visibility: Vec::new(),
         };
         let evicted = evict_derived_duplicates(&mut rules, &explicit.from);
         assert_eq!(evicted, vec![derived[0].id.clone()]);
@@ -1960,7 +2389,6 @@ mod derived_rule_tests {
         // An explicit rule is never evicted, whatever scope is asked for.
         let mut rules = RuleSet {
             aliases: vec![explicit.clone()],
-            visibility: Vec::new(),
         };
         assert!(evict_derived_duplicates(&mut rules, &explicit.from).is_empty());
         assert_eq!(rules.aliases.len(), 1);
@@ -1998,106 +2426,8 @@ mod derived_rule_tests {
         );
     }
 
-    /// A generated rule must not re-open a subtree an operator suppressed.
-    /// [`visibility_of_in`] selects the longest matching prefix, so a derived
-    /// child's intrinsic `Hidden` would outrank a broader `Suppressed` unless
-    /// [`RuleSet::visibility_pairs`] folds the authored answer into it first.
-    #[test]
-    fn a_derived_rule_never_relaxes_an_authored_ancestor_suppression() {
-        let derived = derived_rules_from_connection(
-            &connection_with(
-                Some("https://s3.us-west-2.amazonaws.com/bucket/"),
-                &["s3://bucket/"],
-            ),
-            &owner(),
-        );
-        let suppress_all = VisibilityOverride {
-            id: ConnectionId("suppress".into()),
-            address: Url::parse("https://s3.us-west-2.amazonaws.com/").unwrap(),
-            visibility: AddressVisibility::Suppressed,
-            source: AliasSource::Runtime { persisted: false },
-            display_name: None,
-            user_metadata: UserMetadata::new(),
-        };
-        let under = Url::parse("https://s3.us-west-2.amazonaws.com/bucket/key").unwrap();
-
-        let rules = RuleSet {
-            aliases: derived.clone(),
-            visibility: vec![suppress_all.clone()],
-        };
-        assert_eq!(
-            visibility_of_in(&rules.visibility_pairs(), &under),
-            AddressVisibility::Suppressed,
-            "an address under the generated child inherits the ancestor's denial"
-        );
-
-        // An authored override ON the generated scope still wins: the fold
-        // reads authored entries only, and those are appended after the
-        // derived ones, so the exact-prefix tie breaks toward the operator.
-        let reopen = VisibilityOverride {
-            id: ConnectionId("reopen".into()),
-            address: derived[0].from.clone(),
-            visibility: AddressVisibility::Visible,
-            ..suppress_all.clone()
-        };
-        let rules = RuleSet {
-            aliases: derived.clone(),
-            visibility: vec![suppress_all, reopen],
-        };
-        assert_eq!(
-            visibility_of_in(&rules.visibility_pairs(), &under),
-            AddressVisibility::Visible,
-            "an explicit override on the scope is still the operator's to make"
-        );
-
-        // Nothing authored: the derived rule keeps its own `Hidden`, which is
-        // what makes the generated address reachable but unadvertised.
-        let rules = RuleSet {
-            aliases: derived,
-            visibility: Vec::new(),
-        };
-        assert_eq!(
-            visibility_of_in(&rules.visibility_pairs(), &under),
-            AddressVisibility::Hidden
-        );
-    }
-
-    /// The same denial from an AUTHORED alias's intrinsic visibility rather
-    /// than a standalone override — the fold reads both.
-    #[test]
-    fn an_authored_alias_suppression_also_covers_a_derived_child() {
-        let derived = derived_rules_from_connection(
-            &connection_with(
-                Some("https://s3.us-west-2.amazonaws.com/bucket/"),
-                &["s3://bucket/"],
-            ),
-            &owner(),
-        );
-        let authored = AliasRule {
-            id: ConnectionId("authored".into()),
-            from: Url::parse("https://s3.us-west-2.amazonaws.com/").unwrap(),
-            to: Url::parse("s3://other/").unwrap(),
-            source: AliasSource::Runtime { persisted: false },
-            display_name: None,
-            user_metadata: UserMetadata::new(),
-            visibility: Some(AddressVisibility::Suppressed),
-            derived_from: None,
-        };
-        let rules = RuleSet {
-            aliases: derived.into_iter().chain([authored]).collect(),
-            visibility: Vec::new(),
-        };
-        assert_eq!(
-            visibility_of_in(
-                &rules.visibility_pairs(),
-                &Url::parse("https://s3.us-west-2.amazonaws.com/bucket/key").unwrap(),
-            ),
-            AddressVisibility::Suppressed
-        );
-    }
-
     /// The derived-rule row carries its provenance for `list_connections`
-    /// readers, alongside the ordinary alias contract keys.
+    /// readers, alongside the ordinary alias contract key.
     #[test]
     fn the_connection_view_of_a_derived_rule_declares_its_provenance() {
         let rules = derived_rules_from_connection(
@@ -2115,20 +2445,14 @@ mod derived_rule_tests {
             view.user_metadata.get(ALIAS_TO_KEY).map(String::as_str),
             Some("s3://bucket/")
         );
-        assert_eq!(
-            view.user_metadata
-                .get(ALIAS_VISIBILITY_KEY)
-                .map(String::as_str),
-            Some("hidden")
-        );
     }
 
-    /// The provenance key is as reserved as its two siblings: a patch writing
+    /// The provenance key is as reserved as its sibling: a patch writing
     /// it is refused rather than either forging "generated" onto an authored
     /// rule or returning `Ok` for a write projection silently overwrites.
     #[test]
     fn the_provenance_key_is_reserved_against_patching() {
-        for key in [ALIAS_TO_KEY, ALIAS_VISIBILITY_KEY, ALIAS_DERIVED_FROM_KEY] {
+        for key in [ALIAS_TO_KEY, ALIAS_DERIVED_FROM_KEY] {
             let mut patch = AttributePatch::default();
             patch
                 .user_metadata
@@ -2150,7 +2474,7 @@ mod derived_rule_tests {
     }
 
     /// The scheme-fallback marker is reserved on a different ground from the
-    /// three wrapper keys: the shared route table treats a marked hostless
+    /// two wrapper keys: the shared route table treats a marked hostless
     /// root as the catch-all for its scheme, so a patch able to write the
     /// marker onto a projected root would turn an ordinary alias into a
     /// scheme-wide fallback the operator never granted.
@@ -2184,29 +2508,480 @@ mod derived_rule_tests {
                 .code(),
             ErrorCode::InvalidArgument
         );
+
+        let mut patch = AttributePatch::default();
+        patch.user_metadata.insert(
+            UNSCOPED_FILE_ROOT_METADATA_KEY.to_string(),
+            Some(ovstorage_plugin::UNSCOPED_FILE_ROOT_UNKNOWN_CASE.into()),
+        );
+        assert_eq!(
+            apply_presentation_patch(&mut None, &mut metadata, &patch)
+                .expect_err("the unscoped-file-root marker must not be patchable")
+                .code(),
+            ErrorCode::InvalidArgument
+        );
     }
 }
 
-/// A required string config value parsed as a URL prefix, so runtime rule
-/// prefixes normalize identically to construction-time ones — and are refused
-/// on the same grounds.
+#[cfg(test)]
+mod config_shape_tests {
+    //! Parser coverage for the config shape produced by the host.
+    //!
+    //! The local marshaler is a hand-maintained mirror of
+    //! `ovstorage::config::config_value_from_toml`. Host-side integration tests
+    //! in `ovstorage/tests/stack/build_stack.rs` bind the real marshaler to this
+    //! parser.
+    use super::*;
+
+    fn config_value_from_toml(key: &str, value: &toml::Value) -> Result<ConfigValue> {
+        match value {
+            toml::Value::String(value) => Ok(ConfigValue::String(value.clone())),
+            toml::Value::Integer(value) => Ok(ConfigValue::Int(*value)),
+            toml::Value::Boolean(value) => Ok(ConfigValue::Bool(*value)),
+            toml::Value::Table(_) | toml::Value::Array(_) => {
+                let mut wrapper = toml::value::Table::new();
+                wrapper.insert(key.to_string(), value.clone());
+                toml::to_string(&toml::Value::Table(wrapper))
+                    .map(ConfigValue::Toml)
+                    .map_err(|error| Error::new(ErrorCode::InvalidArgument, error.to_string()))
+            }
+            toml::Value::Float(_) | toml::Value::Datetime(_) => Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("config field '{key}' has an unsupported type"),
+            )),
+        }
+    }
+
+    /// Marshal `[[<key>]]`-shaped operator TOML through the mirrored host shape
+    /// into a `LayerConfig`.
+    fn marshaled_layer_config(key: &str, toml_body: &str) -> LayerConfig {
+        let table: toml::Value = toml::from_str(toml_body).unwrap();
+        let value = table.get(key).expect("array lives under the config key");
+        let mut config = LayerConfig::new();
+        config.insert(key.to_string(), config_value_from_toml(key, value).unwrap());
+        config
+    }
+
+    #[test]
+    fn operator_authored_aliases_parse_into_rules() {
+        let config = marshaled_layer_config(
+            "aliases",
+            "[[aliases]]\nfrom = \"ov:///pub/\"\nto = \"file:///srv/\"\n",
+        );
+        let rules = parse_prefix_rules(&config, "aliases").unwrap();
+        assert_eq!(rules.len(), 1, "operator alias rule was dropped: {rules:?}");
+        assert_eq!(rules[0].0.as_str(), "ov:///pub/");
+        assert_eq!(rules[0].1.as_str(), "file:///srv/");
+    }
+
+    /// A query and a fragment are both refused, in every rule field.
+    ///
+    /// An address names a node and neither component is part of what names it,
+    /// so a config address carrying one is a component the operator believes is
+    /// working that no code consults — and dropping it silently is what this
+    /// refusal exists to stop.
+    ///
+    /// **The two are caught at different places, and that is structural.** A
+    /// query survives `address::parse`, so `validate_alias_rules` can see it
+    /// and does — which is what covers `AliasWrapperFactory::with_rules`, whose
+    /// caller hands over `Url` values and never a string. A fragment does not
+    /// survive: `canonicalize` strips it, so the only view that still contains
+    /// one is the operator's raw string in `parse_url`.
+    ///
+    /// The good input is asserted beside each refusal, because a strip and a
+    /// refusal are indistinguishable to a test that only checks the honest
+    /// spelling loaded.
+    #[test]
+    fn a_query_or_a_fragment_is_refused_in_every_alias_rule_field() {
+        // Fragment: on `from` and on `to`.
+        for (key, toml, what) in [
+            (
+                "aliases",
+                "[[aliases]]\nfrom = \"ov:///pub#note\"\nto = \"file:///srv/\"\n",
+                "a fragment on `from`",
+            ),
+            (
+                "aliases",
+                "[[aliases]]\nfrom = \"ov:///pub\"\nto = \"file:///srv/#note\"\n",
+                "a fragment on `to`",
+            ),
+            (
+                "aliases",
+                "[[aliases]]\nfrom = \"ov:///pub?v=1\"\nto = \"file:///srv/\"\n",
+                "a query on `from`",
+            ),
+            (
+                "aliases",
+                "[[aliases]]\nfrom = \"ov:///pub\"\nto = \"file:///srv/?v=1\"\n",
+                "a query on `to`",
+            ),
+        ] {
+            let config = marshaled_layer_config(key, toml);
+            let error = parse_prefix_rules(&config, key)
+                .err()
+                .unwrap_or_else(|| panic!("{what} must be refused"));
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{what}");
+            let component = if what.contains("fragment") {
+                "fragment"
+            } else {
+                "query"
+            };
+            assert!(
+                error.message().contains(component),
+                "{what}: the refusal must name what it refused: {}",
+                error.message()
+            );
+        }
+
+        // The good input: the same rules without either component load, and
+        // they load as the addresses that were written.
+        let aliases = marshaled_layer_config(
+            "aliases",
+            "[[aliases]]\nfrom = \"ov:///pub\"\nto = \"file:///srv/\"\n",
+        );
+        let rules = parse_prefix_rules(&aliases, "aliases").expect("the ordinary rule loads");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0.as_str(), "ov:///pub");
+        assert_eq!(rules[0].1.as_str(), "file:///srv/");
+
+        // `%23` and `%3F` are literal key bytes and survive as ones, which is
+        // what stops the refusals above from being a blanket ban on `#` and `?`.
+        let escaped = marshaled_layer_config(
+            "aliases",
+            "[[aliases]]\nfrom = \"ov:///pub%23note%3Fx/\"\nto = \"file:///srv/\"\n",
+        );
+        assert_eq!(
+            parse_prefix_rules(&escaped, "aliases").unwrap()[0]
+                .0
+                .as_str(),
+            "ov:///pub%23note%3Fx/"
+        );
+
+        // The `Url`-typed path has no string to scan, so the query refusal
+        // there is the validators'. Both sides, or `to` would be the exception
+        // the rule says there is not.
+        for (from, to) in [
+            ("ov:///pub/?v=1", "file:///srv/"),
+            ("ov:///pub/", "some-other:///?hello"),
+        ] {
+            let error =
+                validate_alias_rules(&[(Url::parse(from).unwrap(), Url::parse(to).unwrap())])
+                    .expect_err("a query on either side must be refused");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+        validate_alias_rules(&[(
+            Url::parse("ov:///pub/").unwrap(),
+            Url::parse("file:///srv/").unwrap(),
+        )])
+        .expect("the query-free pair is the ordinary case");
+    }
+
+    #[test]
+    fn legacy_inline_rule_spelling_still_parses() {
+        // Hand-built `ConfigValue::Toml` fragments (older tests, direct callers)
+        // use the inline `[[rule]]` array name; `#[serde(alias)]` keeps it
+        // working alongside the canonical config-key spelling.
+        let mut config = LayerConfig::new();
+        config.insert(
+            "aliases".to_string(),
+            ConfigValue::Toml(
+                "[[rule]]\nfrom = \"ov:///pub/\"\nto = \"file:///srv/\"\n".to_string(),
+            ),
+        );
+        assert_eq!(parse_prefix_rules(&config, "aliases").unwrap().len(), 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mutable rule set + connection identities
+// ---------------------------------------------------------------------------
+
+// The `user_metadata` keys stamped on alias connections
+// are the public host-facing contract (a host rebuilds from/to from
+// a `list_connections` row), so they live in `crate::layers` alongside
+// `ALIAS_KIND`; alias the exports here to keep the local call sites terse.
+use crate::layers::ALIAS_TO_METADATA_KEY as ALIAS_TO_KEY;
+// The derived-rule contract keys live in `ovstorage-layer` (the crate the
+// backend plugins that PRODUCE the spellings also share); aliased to the same
+// terse shape as the wrapper's own keys above.
+use ovstorage_plugin::ACCEPTED_URL_SPELLINGS_METADATA_KEY as ACCEPTED_URL_SPELLINGS_KEY;
+use ovstorage_plugin::ALIAS_DERIVED_FROM_METADATA_KEY as ALIAS_DERIVED_FROM_KEY;
+// The scheme-fallback marker is stamped only by a backend whose operator
+// granted the fallback; the wrapper refuses it on a patch so a projected root
+// cannot be forged into the catch-all for its scheme.
+use ovstorage_plugin::UNSCOPED_FILE_ROOT_METADATA_KEY as UNSCOPED_FILE_ROOT_KEY;
+use ovstorage_plugin::fallback::SCHEME_FALLBACK_METADATA_KEY as SCHEME_FALLBACK_KEY;
+
+/// One credentialless alias connection: a `(from → to)` URL-rewrite rule with a
+/// `(target, id)` identity for CRUD. Carries no visibility of its own.
+#[derive(Clone)]
+struct AliasRule {
+    id: ConnectionId,
+    from: Url,
+    to: Url,
+    source: AliasSource,
+    display_name: Option<String>,
+    user_metadata: UserMetadata,
+    /// The backend connection this rule was derived from, when the rule was
+    /// auto-generated from that connection's accepted-URL-spellings metadata
+    /// ([`ACCEPTED_URL_SPELLINGS_METADATA_KEY`]) rather than authored.
+    /// `Some` keys the rule's withdrawal when the backend connection is
+    /// removed and marks the row ([`ALIAS_DERIVED_FROM_KEY`]) in
+    /// `list_connections` output; it also makes the rule evictable by an
+    /// explicit operator rule on the same scope. Never `Some` for a rule that
+    /// entered through config or the connection vtable.
+    derived_from: Option<ConnectionKey>,
+}
+
+/// The wrapper's full rule state, swapped atomically as a unit so a reader that
+/// cloned the `Arc` sees a consistent set across a whole operation even as a
+/// writer installs a new one.
+#[derive(Clone, Default)]
+struct RuleSet {
+    aliases: Vec<AliasRule>,
+}
+
+impl RuleSet {
+    /// The alias `(from, to)` pairs, in registration order, for the shared
+    /// chain-resolution helpers ([`walk_chain`], [`chain_terminal`]).
+    fn alias_pairs(&self) -> Vec<(Url, Url)> {
+        self.aliases
+            .iter()
+            .map(|rule| (rule.from.clone(), rule.to.clone()))
+            .collect()
+    }
+
+    /// The alias pairs that may answer a CALLER's `addr`.
+    ///
+    /// Identical to [`Self::alias_pairs`] except that generated rules stand
+    /// aside for an address carrying a query they do not recognize — a
+    /// presigned or SAS URL, whose signature would stop meaning anything once
+    /// rewritten onto the canonical form and be replaced by the connection's
+    /// own credentials. See
+    /// [`ovstorage_layer::generated_rule_may_answer`] for why that is the one
+    /// class a generated rule declines, and why an authored rule still takes
+    /// it.
+    ///
+    /// Used by the walk that serves caller addresses. Advertisement and
+    /// validation keep [`Self::alias_pairs`]: a rule set's validity, and the
+    /// roots it projects, are properties of the rules rather than of any one
+    /// request.
+    fn alias_pairs_for(&self, addr: &Url) -> Vec<(Url, Url)> {
+        if ovstorage_layer::generated_rule_may_answer(addr) {
+            return self.alias_pairs();
+        }
+        self.aliases
+            .iter()
+            .filter(|rule| rule.derived_from.is_none())
+            .map(|rule| (rule.from.clone(), rule.to.clone()))
+            .collect()
+    }
+
+    /// The alias projections, in registration order, for
+    /// [`project_advertised_roots`]: each synthesized root's
+    /// `RouteSource::Alias` carries the rule's real [`AliasSource`] so
+    /// discovery agrees with what `list_connections` reports (a runtime/broker
+    /// alias is not mislabelled `Static`), and its presentation
+    /// (`display_name`/`user_metadata`) is threaded onto the projected root.
+    fn alias_projection(&self) -> Vec<AliasProjection> {
+        self.aliases
+            .iter()
+            .map(|rule| AliasProjection {
+                from: rule.from.clone(),
+                to: rule.to.clone(),
+                source: rule.source.clone(),
+                display_name: rule.display_name.clone(),
+                user_metadata: rule.user_metadata.clone(),
+                derived: rule.derived_from.is_some(),
+            })
+            .collect()
+    }
+
+    fn contains_id(&self, id: &ConnectionId) -> bool {
+        self.aliases.iter().any(|rule| &rule.id == id)
+    }
+}
+
+/// Map a rule's `AliasSource` onto the equivalent `ConnectionSource` for
+/// `list_connections` reporting.
+fn connection_source(source: &AliasSource) -> ConnectionSource {
+    match source {
+        AliasSource::Static { layer } => ConnectionSource::Static { layer: *layer },
+        AliasSource::Runtime { persisted } => ConnectionSource::Runtime {
+            persisted: *persisted,
+        },
+        AliasSource::BrokerDelivered { broker_principal } => ConnectionSource::BrokerDelivered {
+            broker_principal: broker_principal.clone(),
+        },
+    }
+}
+
+/// The `Connection` view of an alias rule: credentialless (`Anonymous`), with
+/// the rewrite target and rule kind stamped into `user_metadata` for host
+/// reconstruction.
+/// `target` is the wrapper's own instance name: these rows are the wrapper's,
+/// so the `ConnectionKey` that reaches one names the wrapper and not the
+/// backend behind it. Taken as a parameter rather than stamped by the caller
+/// so the compiler refuses a construction site that forgot it.
+fn alias_connection(rule: &AliasRule, target: &str) -> Connection {
+    let mut user_metadata = rule.user_metadata.clone();
+    user_metadata.insert(ALIAS_TO_KEY.to_string(), rule.to.to_string());
+    // A derived rule declares its provenance so a host reading
+    // `list_connections` can tell it from an operator-authored rule — and can
+    // see which backend connection re-registering would bring it back.
+    if let Some(owner) = &rule.derived_from {
+        user_metadata.insert(
+            ALIAS_DERIVED_FROM_KEY.to_string(),
+            format!("{}/{}", owner.target, owner.id.0),
+        );
+    }
+    Connection {
+        id: rule.id.clone(),
+        backend_kind: ALIAS_KIND.to_string(),
+        display_name: rule
+            .display_name
+            .clone()
+            .unwrap_or_else(|| rule.from.to_string()),
+        source: connection_source(&rule.source),
+        capabilities: Capabilities::empty(),
+        current_addresses: vec![rule.from.clone()],
+        auth_state: ConnectionAuthState::Anonymous,
+        last_probed: None,
+        user_metadata,
+        owning_target: Some(target.to_string()),
+        access_mode: None,
+        visible: None,
+        realm: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Derived rules — hidden aliases auto-generated from a backend connection's
+// accepted-URL-spellings metadata
+//
+// A backend that wants the ordinary URLs of its data to resolve stamps
+// `ACCEPTED_URL_SPELLINGS_KEY` onto its `Connection` rows (s3, azure and
+// huggingface do, next to their endpoint derivation). This wrapper is the
+// pass-through for every registration — build-time `[[connections]]` and
+// runtime adds both dispatch `add_connection` from the Stack root — so it
+// reads the key off the row a delegated registration returns (plus one
+// build-time scan for connections a backend factory seeded from its own layer
+// config, which never cross the vtable) and installs one rule per spelling.
+// These rules remain addressable but their synthesized roots are omitted from
+// listings, so the canonical form is the only advertised spelling.
+//
+// Ground rules, each the resolution of a real hazard:
+//
+// - **Generation never fails a registration.** A colliding or
+//   chain-invalidating spelling is skipped with a warning; the backend
+//   connection the operator asked for is not held hostage by a convenience.
+// - **Explicit beats derived.** An operator rule on the same scope evicts the
+//   derived rule instead of being refused as a duplicate of a rule nobody
+//   wrote ([`evict_derived_duplicates`]); the reverse direction — a derived
+//   spelling colliding with any existing rule — skips the spelling.
+// - **No authz widening.** Nothing here touches authorization: policy
+//   evaluates the caller-supplied address BEFORE alias resolution and is
+//   deny-all when absent, so in a gated deployment a derived alias does
+//   nothing until the operator grants its `from` space. That is the settled
+//   model, stated in the operator docs, not a bug.
+// - **Never persisted.** A derived rule regenerates from whatever re-registers
+//   the backend connection (config replay on rebuild, a runtime re-add) and is
+//   withdrawn when the connection is removed. It carries its provenance in
+//   `ALIAS_DERIVED_FROM_KEY` so `list_connections` output distinguishes it.
+// - **Derivation runs at registration only.** A spellings key patched onto a
+//   row later via `update_connection_attributes` does nothing until the
+//   connection re-registers — no new capability, since anyone who can patch
+//   attributes could already add alias rules directly.
+// ---------------------------------------------------------------------------
+
+/// Evict derived rules scoping the same node as `from` (exact `node_key`
+/// match, the same identity [`validate_alias_rules`] dedups on), returning
+/// the evicted ids for `ConnectionChange::Removed` announcement. Only
+/// `derived_from: Some` rows are touched — two operator rules on one scope
+/// stay a load/add error.
+fn evict_derived_duplicates(rules: &mut RuleSet, from: &Url) -> Vec<ConnectionId> {
+    let key = ovstorage_layer::node_key(from);
+    let mut evicted = Vec::new();
+    rules.aliases.retain(|rule| {
+        if rule.derived_from.is_some() && ovstorage_layer::node_key(&rule.from) == key {
+            evicted.push(rule.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    evicted
+}
+
+/// Map a backend connection's [`ConnectionSource`] onto the [`AliasSource`] a
+/// rule derived from it carries: the rule's provenance IS the backend
+/// connection's registration (a static connection's derived rules regenerate
+/// from config on every rebuild, a runtime one's from re-adding it), so the
+/// mapping mirrors [`connection_source`] exactly — with `persisted` forced to
+/// `false`, because the RULE is never written anywhere: what persists is the
+/// backend connection it regenerates from.
+fn derived_alias_source(source: &ConnectionSource) -> AliasSource {
+    match source {
+        ConnectionSource::Static { layer } => AliasSource::Static { layer: *layer },
+        ConnectionSource::Runtime { .. } => AliasSource::Runtime { persisted: false },
+        ConnectionSource::BrokerDelivered { broker_principal } => AliasSource::BrokerDelivered {
+            broker_principal: broker_principal.clone(),
+        },
+    }
+}
+
+/// The derived-rule candidates for one backend connection: one
+/// `from = spelling → to = advertised root` rule per entry of its
+/// accepted-URL-spellings metadata. Candidates only — installation
+/// ([`AliasWrapper::install_derived_rules`]) still checks each against the
+/// live rule set. Empty when the row carries no spellings, advertises no
+/// address to rewrite onto, or every entry is refused.
+///
+/// Each entry passes [`parse_url`] — the SAME boundary an operator-written
+/// rule crosses, so a foreign plugin stamping the key cannot smuggle in a
+/// query- or fragment-bearing prefix the TOML path refuses. A refused entry
+/// is skipped with a warning rather than poisoning its neighbours.
+fn derived_rules_from_connection(connection: &Connection, owner: &ConnectionKey) -> Vec<AliasRule> {
+    let Some(value) = connection.user_metadata.get(ACCEPTED_URL_SPELLINGS_KEY) else {
+        return Vec::new();
+    };
+    let Some(to) = connection.current_addresses.first() else {
+        tracing::warn!(
+            target = %owner.target,
+            id = %owner.id.0,
+            "connection advertises accepted URL spellings but no address; \
+             no alias rules derived"
+        );
+        return Vec::new();
+    };
+    decode_url_spellings(value)
+        .filter_map(|entry| match parse_url(entry, ACCEPTED_URL_SPELLINGS_KEY) {
+            Ok(from) => Some(AliasRule {
+                id: ConnectionId(fresh_id("alias")),
+                from,
+                to: to.clone(),
+                source: derived_alias_source(&connection.source),
+                display_name: None,
+                user_metadata: UserMetadata::new(),
+                derived_from: Some(owner.clone()),
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    target = %owner.target,
+                    id = %owner.id.0,
+                    error = %error.message(),
+                    "skipping an accepted-URL-spellings entry the alias rule \
+                     boundary refuses"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
 fn config_url(connection: &ConnectionRequest, key: &str) -> Result<Url> {
     match connection.config.get(key) {
         Some(ConfigValue::String(text)) => parse_url(text, key),
-        Some(_) => Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("alias connection `{key}` must be a string"),
-        )),
-        None => Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("alias connection config needs `{key}`"),
-        )),
-    }
-}
-
-fn config_visibility(connection: &ConnectionRequest, key: &str) -> Result<AddressVisibility> {
-    match connection.config.get(key) {
-        Some(ConfigValue::String(text)) => parse_visibility_str(text),
         Some(_) => Err(Error::new(
             ErrorCode::InvalidArgument,
             format!("alias connection `{key}` must be a string"),
@@ -2243,47 +3018,26 @@ fn connection_id(connection: &ConnectionRequest) -> Result<ConnectionId> {
 
 /// Which owned connection shape a request config describes.
 enum RuleFragment {
-    Alias {
-        from: Url,
-        to: Url,
-        /// Optional intrinsic visibility (`{from, to, visibility}`); folds into
-        /// a visibility override on `from`. `None` ⇒ default `Visible`.
-        visibility: Option<AddressVisibility>,
-    },
-    Visibility {
-        address: Url,
-        visibility: AddressVisibility,
-    },
+    Alias { from: Url, to: Url },
 }
 
-/// Parse exactly one rule fragment from a request config: `{from, to}` (with an
-/// optional `visibility`) for an alias rule, or `{address, visibility}` for a
-/// visibility override.
+/// Parse exactly one alias rule from a request config: `{from, to}` plus the
+/// optional stable connection `id`.
 fn parse_rule_fragment(connection: &ConnectionRequest) -> Result<RuleFragment> {
     let config = &connection.config;
-    if config.contains_key("from") || config.contains_key("to") {
+    if config
+        .keys()
+        .any(|key| !matches!(key.as_str(), "from" | "to" | "id"))
+    {
+        Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "alias connections accept only `from`, `to`, and optional `id`; use the hide layer for presentation and authorization policy for denial",
+        ))
+    } else {
         Ok(RuleFragment::Alias {
             from: config_url(connection, "from")?,
             to: config_url(connection, "to")?,
-            // A `visibility` alongside `from`/`to` is honored, not silently
-            // dropped: it sets the alias's intrinsic visibility.
-            visibility: if config.contains_key("visibility") {
-                Some(config_visibility(connection, "visibility")?)
-            } else {
-                None
-            },
         })
-    } else if config.contains_key("address") || config.contains_key("visibility") {
-        Ok(RuleFragment::Visibility {
-            address: config_url(connection, "address")?,
-            visibility: config_visibility(connection, "visibility")?,
-        })
-    } else {
-        Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "alias connection config needs `from`+`to` (alias rule) \
-             or `address`+`visibility` (visibility override)",
-        ))
     }
 }
 
@@ -2291,20 +3045,19 @@ fn parse_rule_fragment(connection: &ConnectionRequest) -> Result<RuleFragment> {
 // AliasWrapper
 // ---------------------------------------------------------------------------
 
-/// Parsed alias and visibility rules injected by a host that already holds
+/// Parsed alias rules injected by a host that already holds
 /// canonical URLs, avoiding a serialize-and-parse round trip through layer
 /// configuration.
 #[derive(Default, Clone)]
 pub struct AliasRules {
     pub aliases: Vec<(Url, Url)>,
-    pub visibility: Vec<(Url, AddressVisibility)>,
 }
 
 /// [`WrapperFactory`] for the `alias` wrapper kind ([`ALIAS_KIND`]).
 #[derive(Default)]
 pub struct AliasWrapperFactory {
     /// When set, created wrappers seed their rule set from these in-process
-    /// [`AliasRules`] directly, bypassing the `aliases`/`visibility` TOML config
+    /// [`AliasRules`] directly, bypassing the `aliases` TOML config
     /// keys. Bespoke Stack builders already hold the catalogs as parsed `Url`s,
     /// so injecting them skips a
     /// pointless serialize→parse round-trip (and its `.expect("… serialize")`
@@ -2315,7 +3068,7 @@ pub struct AliasWrapperFactory {
 
 impl AliasWrapperFactory {
     /// Build a factory whose wrappers seed from `rules` directly, ignoring the
-    /// `aliases`/`visibility` config keys — the in-process bespoke-Stack
+    /// `aliases` config key — the in-process bespoke-Stack
     /// injection. The cacheless [`AliasWrapperFactory::default`] stays registered
     /// as the default for the external-TOML config path.
     pub fn with_rules(rules: AliasRules) -> Self {
@@ -2328,7 +3081,31 @@ impl WrapperFactory for AliasWrapperFactory {
     fn descriptor(&self) -> LayerKindDescriptor {
         // Alias is the connection owner (accepts_connections = true); it owns
         // the connection lifecycle.
-        descriptor(ALIAS_KIND, LayerType::Wrapper, true)
+        let mut descriptor = descriptor(ALIAS_KIND, LayerType::Wrapper, true);
+        // The one layer key. The schema has no array kind, so the field is
+        // `Text` and its help gives the shape.
+        descriptor.config_schema.push(config_field(
+            "aliases",
+            "Aliases",
+            ConfigFieldKind::Text,
+            "Static alias rules: a TOML array of `{ from = \"<prefix>\", to = \"<target>\" }` \
+             tables, each rewriting addresses under `from` onto `to` (default none)",
+        ));
+        // Retired, and refused in `create_wrapper`. A host refuses a layer key
+        // its kind does not declare before it calls the factory, so the key is
+        // declared to let that refusal, which names the replacements, reach
+        // the operator.
+        descriptor.config_schema.push(ConfigField {
+            advanced: true,
+            ..config_field(
+                "visibility",
+                "Visibility (retired)",
+                ConfigFieldKind::Text,
+                "Retired: a layer that sets it is refused. Use a `hide` layer or an \
+                 authorization policy",
+            )
+        });
+        descriptor
     }
 
     async fn create_wrapper(
@@ -2353,25 +3130,26 @@ impl WrapperFactory for AliasWrapperFactory {
         // post-parse view in which the fragment still exists. That is the whole
         // of the divergence: it is the string boundary that can enforce the
         // rule, and an in-process caller building `Url`s is past it. Every
-        // other refusal is in `validate_alias_rules` and
-        // `validate_visibility_rules` below, which both paths reach.
-        let (aliases, visibility) = match &self.rules {
-            Some(rules) => (
-                rules
-                    .aliases
-                    .iter()
-                    .map(|(from, to)| (canonicalize(from.clone()), canonicalize(to.clone())))
-                    .collect::<Vec<_>>(),
-                rules
-                    .visibility
-                    .iter()
-                    .map(|(address, visibility)| (canonicalize(address.clone()), *visibility))
-                    .collect::<Vec<_>>(),
-            ),
-            None => (
-                parse_prefix_rules(config, "aliases")?,
-                parse_visibility_rules(config, "visibility")?,
-            ),
+        // other refusal is in `validate_alias_rules`, which both paths reach.
+        // The retired `visibility` key is refused before the alias source is
+        // chosen, so it fails closed on both paths. Gating it inside the `None`
+        // arm let an injected-rules (`with_rules`) build silently drop an
+        // operator-supplied `visibility`, while the TOML path failed — a
+        // bespoke stack could build against invalid config the config path
+        // rejects.
+        if config.contains_key("visibility") {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "alias layer does not accept `visibility`; use a hide layer or authorization policy",
+            ));
+        }
+        let aliases = match &self.rules {
+            Some(rules) => rules
+                .aliases
+                .iter()
+                .map(|(from, to)| (canonicalize(from.clone()), canonicalize(to.clone())))
+                .collect::<Vec<_>>(),
+            None => parse_prefix_rules(config, "aliases")?,
         };
         // Eager validation: a cycling or over-cap rule set is rejected at
         // build time, so dispatch-time `ChainTooLong` occurs only under
@@ -2379,15 +3157,12 @@ impl WrapperFactory for AliasWrapperFactory {
         validate_alias_rules(&aliases)?;
         // Construction. The runtime path validates separately, in
         // `add_connection`'s commit closure and in `preview` — the check has to
-        // run wherever a rule ENTERS the set, because the fail-open it closes
-        // does not care which path admitted the second spelling: two spellings
-        // of one scope tie on rank and `max_by_key` hands the answer to
-        // whichever the iterator reaches last, so a `Hidden` rule is silently
-        // overridden by a `Visible` one.
-        validate_visibility_rules(&visibility)?;
+        // run wherever a rule enters the set because two spellings of one
+        // scope tie on rank and `max_by_key` hands the answer to whichever the
+        // iterator reaches last.
         // Construction-time rules seed the mutable set. Each gets a fresh id so
         // every row is a uniformly identified connection; the caller-facing
-        // config shape (the `aliases`/`visibility` keys) is unchanged.
+        // config shape (`aliases`) is unchanged.
         let source = AliasSource::Static {
             layer: ConfigLayer::Programmatic,
         };
@@ -2401,31 +3176,11 @@ impl WrapperFactory for AliasWrapperFactory {
                     source: source.clone(),
                     display_name: None,
                     user_metadata: UserMetadata::new(),
-                    // Construction-time alias visibility arrives as separate
-                    // `visibility` overrides, so the
-                    // rule itself carries no intrinsic visibility.
-                    visibility: None,
                     derived_from: None,
                 })
                 .collect(),
-            visibility: visibility
-                .into_iter()
-                .map(|(address, visibility)| VisibilityOverride {
-                    id: ConnectionId(fresh_id("alias")),
-                    address,
-                    visibility,
-                    source: source.clone(),
-                    display_name: None,
-                    user_metadata: UserMetadata::new(),
-                })
-                .collect(),
         };
-        let wrapper = Arc::new(AliasWrapper::new(
-            name.to_string(),
-            self.descriptor(),
-            inner,
-            rules,
-        ));
+        let wrapper = AliasWrapper::new(name.to_string(), self.descriptor(), inner, rules);
         // Adopt the backend connections that already exist below (a backend
         // factory seeds a static connection from its own layer config before
         // this wrapper wraps it), deriving hidden alias rules from any that
@@ -2438,8 +3193,8 @@ impl WrapperFactory for AliasWrapperFactory {
     }
 }
 
-/// Multi-hop virtual→target alias rewriting + address visibility, plus
-/// synthesis of live alias roots. Owns credentialless alias/visibility
+/// Multi-hop virtual→target alias rewriting plus synthesis of live alias
+/// roots. Owns credentialless alias
 /// connections whose rule state ([`RuleSet`]) is atomically swapped under the
 /// write guard of a [`Sequenced`]; mutations broadcast synthesized root-change
 /// and connection-change events on the `list_address_roots` /
@@ -2451,6 +3206,8 @@ impl WrapperFactory for AliasWrapperFactory {
 /// [`AliasWrapper::notify_root_change`]), so driving any slot under
 /// `futures::executor::block_on` — as the plugin test layer does — works.
 struct AliasWrapper {
+    /// Lets a delegated replacement own the wrapper until its reconciliation finishes.
+    weak_self: Weak<Self>,
     name: String,
     descriptor: LayerKindDescriptor,
     inner: LayerHandle,
@@ -2552,6 +3309,10 @@ struct AliasWrapper {
     /// permanently changed live routing. Holding this across the whole
     /// sequence makes the precheck's answer still true at the commit.
     ///
+    /// Delegated replacement holds this from the inner swap through the
+    /// derived-rule handoff. An overlapping replacement must not skip its
+    /// spelling because an earlier incumbent still owns the local rule.
+    ///
     /// Async, because it is held across the eviction's inner calls — bounded
     /// by [`INNER_CONNECTION_SCAN_TIMEOUT`]. Acquired only by this wrapper's
     /// own mutation paths and never while a rule guard is held, and the
@@ -2602,7 +3363,7 @@ impl Drop for AliasWrapper {
 
 /// The outcome of [`AliasWrapper::resolve`]: the address to dispatch and the
 /// alias hops applied to reach it (empty when no rewrite applied), which the
-/// response side replays in reverse ([`inverse_chain`]/[`project_back`]) to
+/// response side replays in reverse ([`Projection`]/[`project_back`]) to
 /// map returned addresses back to the caller's space.
 struct ResolvedAddress {
     address: Url,
@@ -2614,12 +3375,9 @@ struct ResolvedAddress {
     /// replacement). `None` when no rewrite applied, or if the rule vanished
     /// between the walk and the source lookup within the same snapshot.
     first_hop_source: Option<AliasSource>,
-    /// Visibility rules captured by [`AliasWrapper::resolve`] from the same
-    /// atomic rule snapshot used for suppression and alias resolution. Keeping
-    /// the pairs here lets `root_info_for` evaluate the actual caller-facing
-    /// root after the inner lookup without re-locking and observing newer
-    /// rules than the dispatch used.
-    visibility: Vec<(Url, AddressVisibility)>,
+    /// Whether the first applied hop is an automatically derived backend
+    /// spelling. Direct root introspection preserves its hidden presentation.
+    first_hop_derived: bool,
 }
 
 impl AliasWrapper {
@@ -2628,8 +3386,9 @@ impl AliasWrapper {
         descriptor: LayerKindDescriptor,
         inner: LayerHandle,
         rules: RuleSet,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             name,
             descriptor,
             inner,
@@ -2639,7 +3398,39 @@ impl AliasWrapper {
             shutdown: CancellationToken::new(),
             derivations: Mutex::new(HashMap::new()),
             mutations: tokio::sync::Mutex::new(()),
-        }
+        })
+    }
+
+    /// Keep the inner mutation and its derived rules on the same owned task.
+    async fn replace_and_reconcile(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let incumbent_key = request.input.key.clone();
+        let requested_target = incumbent_key.target.clone();
+        // Keep retained spellings stable through derivation, including when
+        // another replacement targets this call's successor.
+        let mutation = self.mutations.lock().await;
+        bail_if_cancelled(&cancel)?;
+        let connection = self
+            .inner
+            .replace_connection(request, cancel.clone())
+            .await?;
+        // Retarget retained spellings before any inner scan can suspend: the
+        // incumbent's backend root has already retired at the inner commit.
+        let owner = derived_owner(&connection, &requested_target);
+        self.handoff_derived_rules(&connection, &owner, &incumbent_key, false, &mutation)
+            .await?;
+        self.derive_for_registered(
+            &connection,
+            &requested_target,
+            cancel,
+            Some(&incumbent_key),
+            Some(mutation),
+        )
+        .await?;
+        Ok(connection)
     }
 
     /// Open the in-flight window for `owner`'s derivation, before the first
@@ -2660,42 +3451,40 @@ impl AliasWrapper {
         self.rules.read().clone()
     }
 
-    /// Reject suppressed caller addresses, then follow the alias-rule chain
-    /// via the shared [`walk_chain`]: per-hop
+    /// Follow the alias-rule chain via the shared [`walk_chain`]: per-hop
     /// specificity — the walk asks the inner stack for the real root covering
     /// each intermediate address, and a rule applies only when strictly more
     /// specific — bounded by [`MAX_ALIAS_HOPS`] + cycle detection
     /// (`AliasChainTooLong`, unreachable short of a concurrent rule change
     /// thanks to eager validation).
-    ///
-    /// Suppression is checked on the **caller-supplied** address only:
-    /// addresses reached through a rewrite are exempt, because a rule
-    /// targeting a suppressed namespace is the encapsulation model itself
-    /// (the mount's physical target is suppressed by construction and only
-    /// reachable through the rule).
-    ///
-    /// Suppressed rejection is `NoRoute` — indistinguishable from an
-    /// unconfigured namespace, per the settled suppression model: a suppressed
-    /// namespace is omitted from projected introspection entirely, and a
-    /// `NotConfigured` (or any distinct) error would leak that a suppressed
-    /// configuration exists.
     async fn resolve(
         &self,
         addr: &Url,
         cancel: Option<CancellationToken>,
     ) -> Result<ResolvedAddress> {
         let rules = self.current_rules();
-        // NOTE: `visibility_pairs`/`alias_pairs` each clone a fresh `Vec`
-        // per dispatch. The rule set is atomically swapped under an `RwLock`, so
+        // NOTE: `alias_pairs` clones a fresh `Vec` per dispatch. The rule set
+        // is atomically swapped under an `RwLock`, so
         // a cache would need its own invalidation keyed to the swap; deferred as
         // a straightforward-but-not-trivial follow-up (the clones are small).
-        let visibility = rules.visibility_pairs();
-        if visibility_of_in(&visibility, addr) == AddressVisibility::Suppressed {
-            return Err(Error::new(ErrorCode::NoRoute, "no route matches address"));
+        self.walk_chain_async(&rules, addr, Lookup::Settled, cancel)
+            .await
+    }
+
+    /// The inner layer's root for `url`, looked up as `lookup` says.
+    async fn inner_root_info(
+        &self,
+        url: &Url,
+        cx: &Extensions,
+        lookup: Lookup,
+        cancel: Option<CancellationToken>,
+    ) -> Result<RootInfo> {
+        if lookup == Lookup::NoWait
+            && let Some(answer) = self.inner.root_info_for_cached(url, cx)
+        {
+            return answer;
         }
-        let mut resolved = self.walk_chain_async(&rules, addr, cancel).await?;
-        resolved.visibility = visibility;
-        Ok(resolved)
+        self.inner.root_info_for(url, cx, cancel).await
     }
 
     /// Async twin of the synchronous [`walk_chain`]: identical per-hop
@@ -2707,15 +3496,21 @@ impl AliasWrapper {
     /// stream-projection closures where awaiting is impossible.
     ///
     /// THE shared walk for every awaiting caller — data dispatch
-    /// ([`Self::resolve`], which layers the caller-address suppression check on
-    /// top), auth delegation ([`Self::resolve_auth_delegation`]), and connection
+    /// ([`Self::resolve`]), auth delegation ([`Self::resolve_auth_delegation`]), and connection
     /// ownership
     /// ([`Layer::owning_target_for`]) — so the load-bearing per-hop specificity
-    /// rule cannot drift between them.
+    /// rule cannot drift between them. Data dispatch probes with
+    /// [`Lookup::Settled`]; the connection callers probe with
+    /// [`Lookup::NoWait`], since the connection they manage may be what a
+    /// held lookup waits for.
+    ///
+    /// A probe cancelled by the caller's token ends the walk as cancelled,
+    /// never as an uncovered hop that rewrites the address.
     async fn walk_chain_async(
         &self,
         rules: &RuleSet,
         addr: &Url,
+        probe: Lookup,
         cancel: Option<CancellationToken>,
     ) -> Result<ResolvedAddress> {
         // The caller's own address decides this, once: every hop carries the
@@ -2732,13 +3527,13 @@ impl AliasWrapper {
             // lets the rule apply. A real root at least as specific as the rule
             // interrupts the alias chain at this hop.
             let covered = match self
-                .inner
-                .root_info_for(&current, &Extensions::new(), cancel.clone())
+                .inner_root_info(&current, &Extensions::new(), probe, cancel.clone())
                 .await
             {
-                Ok(info) if address::is_ancestor_or_self(&info.root, &current) => {
+                Ok(info) if address::root_covers(&info, &current) => {
                     Specificity::of(&info.root) >= Specificity::of(&from)
                 }
+                Err(error) if error.code() == ErrorCode::Cancelled => return Err(error),
                 _ => false,
             };
             if covered {
@@ -2762,25 +3557,89 @@ impl AliasWrapper {
             current = address::replace_prefix(&current, &from, &to)?;
             hops.push((from, to));
         }
-        let mut resolved = ResolvedAddress {
-            address: current,
-            hops,
-            first_hop_source: None,
-            // `resolve` fills this from the same snapshot after the walk. The
-            // auth/ownership callers of this lower-level helper do not project
-            // caller-facing root metadata.
-            visibility: Vec::new(),
+        Ok(Self::stamp_first_hop(
+            rules,
+            ResolvedAddress {
+                address: current,
+                hops,
+                first_hop_source: None,
+                first_hop_derived: false,
+            },
+        ))
+    }
+
+    fn project_root_info(
+        resolved: &ResolvedAddress,
+        inner_info: Result<RootInfo>,
+    ) -> Result<RootInfo> {
+        // Not rewritten — no matching alias, or one outweighed by a more
+        // specific real route. Alias is a transform, so preserve the child's
+        // presentation metadata unchanged.
+        let Some((from, to)) = resolved.hops.first() else {
+            return inner_info;
         };
+        // Rewritten: present the caller-facing alias root of the FIRST hop +
+        // `Alias` source/state. `list_address_roots` advertises aliases only
+        // when their terminal is `Live`; a direct query still reports a bare,
+        // `Dangling` alias root for `NoRoute` from the inner stack so operators
+        // can diagnose an unresolved local alias.
+        let (mut info, state) = match inner_info {
+            Ok(mut info) => {
+                let state = match info.alias_state.as_ref() {
+                    Some(state) if !matches!(state, AliasState::Live) => state.clone(),
+                    _ => AliasState::Live,
+                };
+                if !matches!(state, AliasState::Live)
+                    || !ovstorage_layer::is_unscoped_file_root(&info)
+                {
+                    info.user_metadata
+                        .remove(ovstorage_layer::UNSCOPED_FILE_ROOT_METADATA_KEY);
+                }
+                (info, state)
+            }
+            Err(error) if error.code() == ErrorCode::NoRoute => {
+                (bare_alias_root(from), AliasState::Dangling)
+            }
+            Err(error) => return Err(error),
+        };
+        info.root = from.clone();
+        info.source = RouteSource::Alias {
+            to: to.clone(),
+            // Threaded from `resolve`; falls back to `Static
+            // { Programmatic }` only if the rule vanished within the snapshot.
+            alias_source: resolved
+                .first_hop_source
+                .clone()
+                .unwrap_or(AliasSource::Static {
+                    layer: ConfigLayer::Programmatic,
+                }),
+        };
+        info.alias_state = Some(state);
+        // Derived spellings are addressable aliases with hidden presentation.
+        // Authored aliases remain caller-facing mounts unless a `hide` wrapper
+        // above this layer changes their presentation.
+        info.visibility = if resolved.first_hop_derived {
+            AddressVisibility::Hidden
+        } else {
+            AddressVisibility::Visible
+        };
+        info.visible = !resolved.first_hop_derived;
+        Ok(info)
+    }
+
+    fn stamp_first_hop(rules: &RuleSet, mut resolved: ResolvedAddress) -> ResolvedAddress {
         // Capture the first applied hop's source from the SAME snapshot
         // so `root_info_for` needn't re-lock and re-scan the rules.
-        if let Some((from, to)) = resolved.hops.first() {
-            resolved.first_hop_source = rules
+        if let Some((from, to)) = resolved.hops.first()
+            && let Some(rule) = rules
                 .aliases
                 .iter()
                 .find(|rule| &rule.from == from && &rule.to == to)
-                .map(|rule| rule.source.clone());
+        {
+            resolved.first_hop_source = Some(rule.source.clone());
+            resolved.first_hop_derived = rule.derived_from.is_some();
         }
-        Ok(resolved)
+        resolved
     }
 
     /// Start the post-commit advertised-root delta as owned background
@@ -2847,13 +3706,9 @@ impl AliasWrapper {
     /// Compute what the rule change from `old` → `new` does to the advertised
     /// root set (both projected against `inner`'s current roots via the same
     /// [`project_advertised_roots`] the snapshot uses) and broadcast the delta.
-    /// Projecting through that helper is what keeps the emission leak-proof:
-    /// suppressed namespaces are already filtered out, so delta events can
-    /// only carry advertised (visible or marked-hidden) roots. Re-querying
-    /// `inner` here (rather than tracking its roots) also folds in visibility
-    /// flips and chain interactions — Visible↔Hidden and a distant alias
-    /// flipping Live↔Dangling show up as `Updated`. Nothing is emitted when
-    /// the projection is unchanged.
+    /// Re-querying `inner` here (rather than tracking its roots) folds in chain
+    /// interactions, so a distant alias flipping Live↔Dangling appears in the
+    /// update stream. Nothing is emitted when the projection is unchanged.
     ///
     /// Takes owned state rather than `&self` because it runs detached; see
     /// [`AliasWrapper::notify_root_change`].
@@ -2952,16 +3807,8 @@ impl AliasWrapper {
                 return;
             }
         };
-        let before = project_advertised_roots(
-            &old.alias_projection(),
-            &old.visibility_pairs(),
-            inner_roots.clone(),
-        );
-        let after = project_advertised_roots(
-            &new.alias_projection(),
-            &new.visibility_pairs(),
-            inner_roots,
-        );
+        let before = project_advertised_roots(&old.alias_projection(), inner_roots.clone());
+        let after = project_advertised_roots(&new.alias_projection(), inner_roots);
         let added: Vec<RootInfo> = after
             .iter()
             .filter(|root| !before.iter().any(|prev| prev.root == root.root))
@@ -3052,6 +3899,188 @@ impl AliasWrapper {
         queried.map(|(snapshot, _updates)| snapshot.connections)
     }
 
+    async fn derive_for_registered(
+        &self,
+        connection: &Connection,
+        requested_target: &str,
+        cancel: Option<CancellationToken>,
+        incumbent: Option<&ConnectionKey>,
+        mutation: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> Result<()> {
+        // A backend row advertising accepted URL spellings gets its
+        // hidden derived alias rules installed here, on the registration
+        // that produced it. After the delegate returned — the
+        // registration is committed and its row is the source of truth
+        // for the addresses the rules rewrite onto. Additions derive
+        // best-effort; replacements report incomplete reconciliation without
+        // unwinding the committed backend connection.
+        // Skipped entirely (empty inner-rows degradation included) for a
+        // row that carries no spellings, so ordinary registrations pay no
+        // extra inner listing.
+        if connection
+            .user_metadata
+            .contains_key(ACCEPTED_URL_SPELLINGS_KEY)
+        {
+            // Opened BEFORE the inner listing, because that await is the
+            // window a `remove_connection` for this very connection can
+            // land in — and a removal there finds no derived rules to
+            // withdraw. See the `derivations` field.
+            let owner = derived_owner(connection, requested_target);
+            let _derivation = self.begin_derivation(&owner);
+            // Bounded: the registration below has already committed, so a
+            // scan that never answers must not hold this call — and the
+            // caller's committed connection — open indefinitely.
+            match self.scan_inner_connections(cancel.clone()).await {
+                Ok(inner_rows) => {
+                    self.install_derived_rules(
+                        connection,
+                        &owner,
+                        &inner_rows,
+                        cancel,
+                        incumbent,
+                        mutation,
+                    )
+                    .await;
+                }
+                // FAIL CLOSED. An empty row set means "no inner alias
+                // layer owns any of these scopes", and derivation acts on
+                // it — but a scan that could not RUN is not that answer,
+                // it is the absence of one. Treating the two alike would
+                // let a transient inner failure re-derive a scope an inner
+                // wrapper owns, changing which rewrite wins until the
+                // connection re-registers.
+                //
+                // An addition stands and can derive on re-registration.
+                // Replacement has transferred retained rules to the live
+                // successor; a failed scan also withdraws dropped spellings.
+                Err(error) => {
+                    if let Some(incumbent) = incumbent {
+                        let mutation = match mutation {
+                            Some(mutation) => mutation,
+                            None => self.mutations.lock().await,
+                        };
+                        self.handoff_derived_rules(connection, &owner, incumbent, true, &mutation)
+                            .await?;
+                        return Err(Error::new(
+                            ErrorCode::CommitAmbiguous,
+                            format!(
+                                "connection replacement committed, but alias reconciliation \
+                                 could not scan inner connections: {}",
+                                error.message()
+                            ),
+                        ));
+                    }
+                    tracing::warn!(
+                        error = %error.message(),
+                        target = %owner.target,
+                        id = %owner.id.0,
+                        "alias wrapper could not scan inner connections \
+                         for already-owned scopes; deriving no aliases for \
+                         this registration and retaining existing rules"
+                    );
+                }
+            }
+        } else if let Some(incumbent) = incumbent {
+            self.withdraw_derived_rules(incumbent, mutation).await;
+        }
+        Ok(())
+    }
+
+    /// Transfer known scopes as soon as the inner replacement commits. The
+    /// successor row can update existing rules, but does not establish whether
+    /// an inner wrapper already owns a new scope. Dropped spellings stay until
+    /// the scan admits new ones, or are withdrawn when that scan fails.
+    async fn handoff_derived_rules(
+        &self,
+        connection: &Connection,
+        owner: &ConnectionKey,
+        incumbent: &ConnectionKey,
+        retire_missing: bool,
+        _mutation: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<()> {
+        let successors = derived_rules_from_connection(connection, owner);
+        let committed = self.rules.commit(|rules, commit| {
+            if let Some(removed) = self.derivations.lock().get_mut(&derivation_key(incumbent)) {
+                *removed = true;
+            }
+            let old: Arc<RuleSet> = rules.clone();
+            let mut candidate = (*old).clone();
+            let mut updated = Vec::new();
+            let mut removed = Vec::new();
+            candidate.aliases.retain_mut(|rule| {
+                if rule.derived_from.as_ref() != Some(incumbent) {
+                    return true;
+                }
+                let scope = ovstorage_layer::node_key(&rule.from);
+                if let Some(successor) = successors
+                    .iter()
+                    .find(|successor| ovstorage_layer::node_key(&successor.from) == scope)
+                {
+                    rule.derived_from = Some(owner.clone());
+                    rule.to = successor.to.clone();
+                    rule.source = successor.source.clone();
+                    updated.push(rule.clone());
+                    true
+                } else if retire_missing {
+                    removed.push(rule.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if updated.is_empty() && removed.is_empty() {
+                return None;
+            }
+            let reconciled = match validate_alias_rules(&candidate.alias_pairs()) {
+                Ok(()) => true,
+                Err(error) => {
+                    // Preserve validity when withdrawal exposes an authored cycle
+                    // or retargeting closes one. Ownership still passes to the
+                    // successor, and the caller reports incomplete reconciliation.
+                    tracing::warn!(
+                        error = %error.message(),
+                        target = %owner.target,
+                        id = %owner.id.0,
+                        "could not reconcile retained aliases after replacement; \
+                         transferring ownership while retaining the existing rewrites"
+                    );
+                    candidate = (*old).clone();
+                    updated.clear();
+                    removed.clear();
+                    for rule in &mut candidate.aliases {
+                        if rule.derived_from.as_ref() == Some(incumbent) {
+                            rule.derived_from = Some(owner.clone());
+                            updated.push(rule.clone());
+                        }
+                    }
+                    false
+                }
+            };
+            let new = Arc::new(candidate);
+            *rules = Arc::clone(&new);
+            for rule in &updated {
+                commit.send(ConnectionChange::Updated(alias_connection(
+                    rule, &self.name,
+                )));
+            }
+            for id in removed {
+                commit.send(ConnectionChange::Removed { id });
+            }
+            Some((old, new, commit.defer(), reconciled))
+        });
+        if let Some((old, new, deferred, reconciled)) = committed {
+            self.notify_root_change(deferred, old, new).await;
+            if !reconciled {
+                return Err(Error::new(
+                    ErrorCode::CommitAmbiguous,
+                    "connection replacement committed, but retained alias rewrites \
+                     could not be reconciled",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn adopt_preexisting_connections(&self, cancel: Option<CancellationToken>) -> Result<()> {
         // The update stream is dropped: later registrations cross this
         // wrapper's own vtable, which is the hook that covers them.
@@ -3095,8 +4124,15 @@ impl AliasWrapper {
             };
             let owner = derived_owner(connection, target);
             let _derivation = self.begin_derivation(&owner);
-            self.install_derived_rules(connection, &owner, &connections, cancel.clone())
-                .await;
+            self.install_derived_rules(
+                connection,
+                &owner,
+                &connections,
+                cancel.clone(),
+                None,
+                None,
+            )
+            .await;
             // Checked per adopted connection rather than once at the end: the
             // installs above are awaits too, so a token that fires partway
             // through leaves the wrapper half-adopted, which is the state the
@@ -3126,10 +4162,8 @@ impl AliasWrapper {
     /// which interrupts the outer chain), but they defeated eviction — an
     /// explicit rule evicted only the local copy while the surviving inner copy
     /// kept answering, routing past the operator's rewrite. The pre-filter keys
-    /// on inner alias-kind rows rather than `root_info_for` so an inner
-    /// visibility override on the scope (a suppression) also counts as
-    /// ownership rather than reading as "no route" and re-opening the scope one
-    /// layer up.
+    /// on inner alias-kind rows rather than `root_info_for` because connection
+    /// ownership is the authoritative answer even when a route is unavailable.
     ///
     /// **A local EXPLICIT rule on a candidate's scope evicts downstream too.**
     /// The registration can arrive with the operator's rule already in place —
@@ -3151,17 +4185,19 @@ impl AliasWrapper {
     /// It does NOT mean "the scan failed". Both callers withhold derivation
     /// entirely on a failed scan rather than passing an empty slice, because
     /// the pre-filter below is what keeps this wrapper from re-deriving a
-    /// scope an inner wrapper owns — a suppression included — and an absent
-    /// answer is not evidence that nobody owns it.
+    /// scope an inner wrapper owns, and an absent answer is not evidence that
+    /// nobody owns it.
     async fn install_derived_rules(
         &self,
         connection: &Connection,
         owner: &ConnectionKey,
         inner_rows: &[Connection],
         cancel: Option<CancellationToken>,
+        incumbent: Option<&ConnectionKey>,
+        mutation: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) {
         let mut candidates = derived_rules_from_connection(connection, owner);
-        if candidates.is_empty() {
+        if candidates.is_empty() && incumbent.is_none() {
             return;
         }
         // Scopes one of THIS wrapper's explicit rules already owns: the
@@ -3188,8 +4224,8 @@ impl AliasWrapper {
             }
             !taken
         });
-        // Scopes an inner alias layer already owns (any alias-kind row — an
-        // explicit or derived rule, or a visibility override).
+        // Scopes an inner alias layer already owns (an explicit or derived
+        // alias rule).
         let owned: Vec<&Url> = inner_rows
             .iter()
             .filter(|row| row.backend_kind == ALIAS_KIND)
@@ -3211,7 +4247,8 @@ impl AliasWrapper {
             }
             keep
         });
-        self.install_candidates(candidates, owner).await;
+        self.install_candidates(candidates, owner, incumbent, mutation)
+            .await;
         // Best-effort HERE, unlike the explicit-add path: derivation rides on a
         // registration that already committed and has no caller of its own to
         // report to, and the operator's rule is already winning locally. The
@@ -3224,16 +4261,30 @@ impl AliasWrapper {
     /// The commit half of [`Self::install_derived_rules`]: same discipline as
     /// `add_connection`'s local arm — dedup + validation + swap + sends are
     /// one critical section, and the root delta is ticketed under the guard.
-    async fn install_candidates(&self, candidates: Vec<AliasRule>, owner: &ConnectionKey) {
-        if candidates.is_empty() {
+    async fn install_candidates(
+        &self,
+        mut candidates: Vec<AliasRule>,
+        owner: &ConnectionKey,
+        incumbent: Option<&ConnectionKey>,
+        mutation: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) {
+        if candidates.is_empty() && incumbent.is_none() {
             return;
         }
         let key = derivation_key(owner);
         // Derived installs take the same serialization: they are rule
         // mutations too, and one landing inside an explicit add's sequence
         // could invalidate the candidate it already evicted for.
-        let mutation = self.mutations.lock().await;
+        let mutation = match mutation {
+            Some(mutation) => mutation,
+            None => self.mutations.lock().await,
+        };
         let committed = self.rules.commit(|rules, commit| {
+            if let Some(incumbent) = incumbent
+                && let Some(removed) = self.derivations.lock().get_mut(&derivation_key(incumbent))
+            {
+                *removed = true;
+            }
             // Read under the same guard that serializes the withdrawal's own
             // commit: a removal of this connection that got there first has
             // already set the mark, and these rules would be born orphaned.
@@ -3244,18 +4295,34 @@ impl AliasWrapper {
                     "the connection was removed while its aliases were being \
                      derived; installing none"
                 );
-                return None;
+                candidates.clear();
             }
             let old: Arc<RuleSet> = rules.clone();
             let mut candidate = (*old).clone();
+            // Retained spellings already belong to the successor. Admit new
+            // scopes and retire the incumbent's remaining rules together.
+            let mut removed = Vec::new();
+            if let Some(incumbent) = incumbent {
+                candidate.aliases.retain(|rule| {
+                    if rule.derived_from.as_ref() == Some(incumbent) {
+                        removed.push(rule.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             let mut installed: Vec<AliasRule> = Vec::new();
             for rule in candidates {
                 let scope = ovstorage_layer::node_key(&rule.from);
-                if candidate
+                if let Some(existing) = candidate
                     .aliases
                     .iter()
-                    .any(|existing| ovstorage_layer::node_key(&existing.from) == scope)
+                    .find(|existing| ovstorage_layer::node_key(&existing.from) == scope)
                 {
+                    if incumbent.is_some() && existing.derived_from.as_ref() == Some(owner) {
+                        continue;
+                    }
                     tracing::warn!(
                         scope = %origin_only(&rule.from),
                         target = %owner.target,
@@ -3279,14 +4346,31 @@ impl AliasWrapper {
                 }
                 installed.push(rule);
             }
-            if installed.is_empty() {
+            if installed.is_empty() && removed.is_empty() {
                 // Nothing changed: no swap, no events, no ticket.
+                return None;
+            }
+            // Removing a shielding rule can expose a cycle. Keep the old
+            // rules when the replacement would leave an invalid rule set.
+            if incumbent.is_some()
+                && let Err(error) = validate_alias_rules(&candidate.alias_pairs())
+            {
+                tracing::warn!(
+                    target = %owner.target,
+                    id = %owner.id.0,
+                    error = %error.message(),
+                    "replacing derived aliases would leave an invalid rule set; \
+                     keeping the existing rules"
+                );
                 return None;
             }
             let new = Arc::new(candidate);
             *rules = Arc::clone(&new);
             for rule in &installed {
                 commit.send(ConnectionChange::Added(alias_connection(rule, &self.name)));
+            }
+            for id in removed {
+                commit.send(ConnectionChange::Removed { id });
             }
             Some((old, new, commit.defer()))
         });
@@ -3301,9 +4385,16 @@ impl AliasWrapper {
     /// `remove_connection` succeeds. Matching is on the full `(target, id)`
     /// key: ids are unique only within an owner, so an id-only match could
     /// withdraw rules derived from a different layer's connection.
-    async fn withdraw_derived_rules(&self, owner: &ConnectionKey) {
+    async fn withdraw_derived_rules(
+        &self,
+        owner: &ConnectionKey,
+        mutation: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) {
         let key = derivation_key(owner);
-        let mutation = self.mutations.lock().await;
+        let mutation = match mutation {
+            Some(mutation) => mutation,
+            None => self.mutations.lock().await,
+        };
         let committed = self.rules.commit(|rules, commit| {
             // Marked under the guard, before anything is read: a derivation
             // for this connection still in flight commits after this one and
@@ -3332,8 +4423,8 @@ impl AliasWrapper {
             // a more-specific rule can unmask a cycle it shielded. Unlike
             // there, a caller-facing refusal is not available — the backend
             // connection is already gone — so the safe degradation is to KEEP
-            // the derived rules (they advertise as `Dangling`, which is a
-            // legal state) rather than commit an invalid set. That outcome is
+            // the derived rules (their connection rows remain `Dangling`, which
+            // is a legal state) rather than commit an invalid set. That outcome is
             // an operator-visible one, so it is named in the generated-alias
             // section of `docs/public/configuration.md`: the rows stay listed
             // against a connection that is gone, and removing one by its own
@@ -3524,8 +4615,7 @@ impl AliasWrapper {
     /// Resolve an alias-keyed auth op to the downstream connection it delegates
     /// to: find the alias rule by id, walk its chain (the same
     /// bounded walk + per-hop specificity as data dispatch via the shared
-    /// [`Self::walk_chain_async`] — but WITHOUT the caller-address suppression check:
-    /// the caller owns the row, and auth on a hidden mount must keep working) to
+    /// [`Self::walk_chain_async`]) to
     /// the terminal physical address, and identify the owning connection.
     /// Returns the rule, the backend [`ConnectionKey`] to forward, and the
     /// applied hops (for re-projecting responses back into alias space).
@@ -3538,8 +4628,7 @@ impl AliasWrapper {
     /// Edge cases are typed, never silent, and never disclose the resolved
     /// physical terminal to the caller (only the alias's own `from`/`to`, which
     /// the caller already knows): an unknown id is `NotFound`; a
-    /// visibility-override row is `Unsupported` (credentialless by
-    /// construction); a dangling terminal is `NoRoute`; a terminal served by a
+    /// a dangling terminal is `NoRoute`; a terminal served by a
     /// route with no owning connection (a static route) is `PreconditionFailed`.
     async fn resolve_auth_delegation(
         &self,
@@ -3549,17 +4638,10 @@ impl AliasWrapper {
     ) -> Result<AuthDelegation> {
         let rules = self.current_rules();
         let Some(rule) = rules.aliases.iter().find(|rule| rule.id == key.id).cloned() else {
-            if rules.visibility.iter().any(|row| row.id == key.id) {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "visibility-override connections are credentialless; \
-                     there is nothing to authenticate",
-                ));
-            }
             return Err(Error::new(ErrorCode::NotFound, "connection does not exist"));
         };
         let resolved = self
-            .walk_chain_async(&rules, &rule.from, cancel.clone())
+            .walk_chain_async(&rules, &rule.from, Lookup::NoWait, cancel.clone())
             .await?;
         let terminal = resolved.address;
         // ONE `root_info_for` yields BOTH the owning connection id and the
@@ -3574,8 +4656,7 @@ impl AliasWrapper {
         // configuration), never the chain-resolved physical terminal — the same
         // leak-proofing the success path applies to `current_addresses`.
         let info = self
-            .inner
-            .root_info_for(&terminal, cx, cancel.clone())
+            .inner_root_info(&terminal, cx, Lookup::NoWait, cancel.clone())
             .await
             .map_err(|err| {
                 Error::new(
@@ -3625,6 +4706,19 @@ impl AliasWrapper {
             hops: resolved.hops,
         })
     }
+}
+
+/// How a route lookup made by the alias layer may answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    /// The held [`Layer::root_info_for`]: it waits for the route state to
+    /// settle, so it describes the route the operation it guards will take.
+    Settled,
+    /// The no-wait [`Layer::root_info_for_cached`] first, which answers from
+    /// the table as published and may not be current; only when it declines,
+    /// the held lookup. For connection management, whose connection may be
+    /// what a held lookup waits for.
+    NoWait,
 }
 
 /// The resolved target of an alias-keyed auth op: the alias
@@ -3709,7 +4803,7 @@ fn project_delegated_connection(
     };
     projected.capabilities = backend.capabilities;
     projected.last_probed = backend.last_probed;
-    let chain = inverse_chain(hops);
+    let chain = Projection::of_hops(hops);
     let mut addresses = Vec::new();
     for address in &backend.current_addresses {
         let mapped = project_back(&chain, address)?;
@@ -3770,6 +4864,11 @@ fn project_auth_events(
     }))
 }
 
+// `owned_targets`/`list_kinds` delegate through the trait defaults (which
+// already compose this connection-owning wrapper's own name with `inner`);
+// every other slot below is bespoke: address-bearing ops rewrite + project,
+// `list_connections` unions this wrapper's rules with `inner`'s, and the
+// connection-lifecycle ops gate on the wrapper as target.
 #[async_trait]
 impl Layer for AliasWrapper {
     fn name(&self) -> &str {
@@ -3780,17 +4879,19 @@ impl Layer for AliasWrapper {
         self.descriptor.clone()
     }
 
-    /// `owned_targets`/`list_kinds` delegate through the trait defaults (which
-    /// already compose this connection-owning wrapper's own name with `inner`);
-    /// every other slot below is bespoke: address-bearing ops rewrite + project,
-    /// `list_connections` unions this wrapper's rules with `inner`'s, and the
-    /// connection-lifecycle ops gate on the wrapper as target.
     fn inner_layer(&self) -> Option<&LayerHandle> {
         Some(&self.inner)
     }
 
     fn supports_buffered_write_capture(&self) -> bool {
         self.inner.supports_buffered_write_capture()
+    }
+
+    fn invalidate_cached_metadata_subtree(&self, prefix: &Url) {
+        let rules = self.current_rules();
+        for candidate in invalidation_candidates(&rules.alias_pairs_for(prefix), prefix) {
+            self.inner.invalidate_cached_metadata_subtree(&candidate);
+        }
     }
 
     /// Resolve this alias's own rules before asking the child, so connection
@@ -3808,12 +4909,29 @@ impl Layer for AliasWrapper {
     ) -> Option<String> {
         let rules = self.current_rules();
         let resolved = self
-            .walk_chain_async(&rules, url, cancel.clone())
+            .walk_chain_async(&rules, url, Lookup::NoWait, cancel.clone())
             .await
             .ok()?;
         self.inner
             .owning_target_for(&resolved.address, cx, cancel)
             .await
+    }
+
+    fn root_info_for_cached(&self, url: &Url, cx: &Extensions) -> Option<Result<RootInfo>> {
+        let rules = self.rules.try_read()?.clone();
+        let resolved = match walk_chain_if_ready(&rules.alias_pairs_for(url), url, |addr| {
+            let info = self.inner.root_info_for_cached(addr, &Extensions::new())?;
+            Some(
+                info.ok()
+                    .filter(|info| address::root_covers(info, addr))
+                    .map(|info| Specificity::of(&info.root)),
+            )
+        })? {
+            Ok(resolved) => Self::stamp_first_hop(&rules, resolved),
+            Err(error) => return Some(Err(error)),
+        };
+        let inner_info = self.inner.root_info_for_cached(&resolved.address, cx)?;
+        Some(Self::project_root_info(&resolved, inner_info))
     }
 
     async fn root_info_for(
@@ -3827,63 +4945,7 @@ impl Layer for AliasWrapper {
             .inner
             .root_info_for(&resolved.address, cx, cancel)
             .await;
-        // Not rewritten — no matching alias, or one outweighed by a more
-        // specific real route. Combine the inner marker with the local rule at
-        // the root the child actually reports, matching the direct-root
-        // projection in `list_address_roots`. The most-restrictive combine
-        // prevents a local `Visible` rule from widening an incoming `Hidden`
-        // or `Suppressed` root.
-        let Some((from, to)) = resolved.hops.first() else {
-            return inner_info.map(|mut info| {
-                let visibility = most_restrictive_visibility(
-                    info.visibility,
-                    visibility_of_in(&resolved.visibility, &info.root),
-                );
-                info.visibility = visibility;
-                info.visible = visibility == AddressVisibility::Visible;
-                info
-            });
-        };
-        // Rewritten: present the caller-facing alias root of the FIRST hop +
-        // `Alias` source/state. `list_address_roots` advertises aliases only
-        // when their terminal is `Live`; a direct query still reports a bare,
-        // `Dangling` alias root for `NoRoute` from the inner stack so operators
-        // can diagnose an unresolved local alias.
-        let (mut info, state) = match inner_info {
-            Ok(info) => {
-                let state = match info.alias_state.as_ref() {
-                    Some(state) if !matches!(state, AliasState::Live) => state.clone(),
-                    _ => AliasState::Live,
-                };
-                (info, state)
-            }
-            Err(error) if error.code() == ErrorCode::NoRoute => {
-                (bare_alias_root(from), AliasState::Dangling)
-            }
-            Err(error) => return Err(error),
-        };
-        info.root = from.clone();
-        info.source = RouteSource::Alias {
-            to: to.clone(),
-            // Threaded from `resolve`; falls back to `Static
-            // { Programmatic }` only if the rule vanished within the snapshot.
-            alias_source: resolved
-                .first_hop_source
-                .clone()
-                .unwrap_or(AliasSource::Static {
-                    layer: ConfigLayer::Programmatic,
-                }),
-        };
-        info.alias_state = Some(state);
-        // Alias roots are caller-facing mounts distinct from their physical
-        // targets, so they carry the rule visibility for the first-hop root,
-        // exactly as the synthesized listing root does. In particular, a
-        // visible alias may encapsulate a hidden/suppressed target, while a
-        // hidden alias remains routable but unlisted by ordinary clients.
-        let visibility = visibility_of_in(&resolved.visibility, from);
-        info.visibility = visibility;
-        info.visible = visibility == AddressVisibility::Visible;
-        Ok(info)
+        Self::project_root_info(&resolved, inner_info)
     }
 
     async fn list_address_roots(
@@ -3898,17 +4960,10 @@ impl Layer for AliasWrapper {
             .map(|item| item.map_err(|error| Error::new(ErrorCode::Internal, error.to_string())));
         let rules = self.current_rules();
         let (mut snapshot, inner_stream) = self.inner.list_address_roots(cx, cancel).await?;
-        // Retain `Visible` and marked-`Hidden` roots while omitting
-        // `Suppressed`, and synthesize a root for every non-suppressed alias
-        // with a Live terminal state — including aliases over Hidden/Suppressed
-        // targets. The caller-facing mount carries its own rule visibility,
-        // distinct from its physical `rewrite_to` target.
+        // Pass inner roots through and synthesize a root for every alias with
+        // a live terminal state. Derived aliases carry hidden presentation.
         let mut inner_roots = snapshot.roots.clone();
-        snapshot.roots = project_advertised_roots(
-            &rules.alias_projection(),
-            &rules.visibility_pairs(),
-            snapshot.roots,
-        );
+        snapshot.roots = project_advertised_roots(&rules.alias_projection(), snapshot.roots);
         // The wrapper always exposes an update stream now, because runtime rule
         // mutations synthesize root changes even when `inner` is static.
         snapshot.updates = true;
@@ -3927,12 +4982,7 @@ impl Layer for AliasWrapper {
                 let projected = inner_stream.map(move |change| {
                     let rules = rules_handle.read().clone();
                     change.map(|change| {
-                        project_root_change(
-                            &rules.alias_projection(),
-                            &rules.visibility_pairs(),
-                            change,
-                            &mut inner_roots,
-                        )
+                        project_root_change(&rules.alias_projection(), change, &mut inner_roots)
                     })
                 });
                 Box::pin(futures::stream::select(local, projected))
@@ -3948,8 +4998,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let info = self.inner.stat(request, cancel).await?;
         project_info(&chain, info)
     }
@@ -3960,8 +5010,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<ReadResult> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let result = self.inner.read(request, cancel).await?;
         project_read_result(&chain, result)
     }
@@ -3972,8 +5022,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let result = self.inner.write(request, cancel).await?;
         project_write_result(&chain, result)
     }
@@ -3984,8 +5034,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let result = self.inner.write_stream(request, cancel).await?;
         project_write_result(&chain, result)
     }
@@ -4010,8 +5060,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<WriteStep> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let step = self.inner.continue_write(request, cancel).await?;
         project_write_step(&chain, step)
     }
@@ -4037,11 +5087,11 @@ impl Layer for AliasWrapper {
         let destination = self
             .resolve(&request.input.destination, cancel.clone())
             .await?;
-        request.input.source = source.address;
-        request.input.destination = destination.address;
         // The returned step carries the destination address, so it projects
         // back through the destination's applied chain.
-        let chain = inverse_chain(&destination.hops);
+        let chain = Projection::back(&destination, &request.input.destination);
+        request.input.source = source.address;
+        request.input.destination = destination.address;
         let step = self.inner.copy(request, cancel).await?;
         project_write_step(&chain, step)
     }
@@ -4068,8 +5118,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let info = self.inner.update_metadata(request, cancel).await?;
         project_item_info(&chain, info)
     }
@@ -4092,23 +5142,10 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<LocalDelegate> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let delegate = self.inner.materialize(request, cancel).await?;
         project_delegate(&chain, delegate)
-    }
-
-    async fn list(
-        &self,
-        mut request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        let resolved = self.resolve(&request.input.prefix, cancel.clone()).await?;
-        request.input.prefix = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
-        let mut page = self.inner.list(request, cancel).await?;
-        project_items(&chain, &mut page.items)?;
-        Ok(page)
     }
 
     async fn list_stream(
@@ -4116,17 +5153,9 @@ impl Layer for AliasWrapper {
         mut request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
         let resolved = self.resolve(&request.input.prefix, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.prefix);
         request.input.prefix = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let stream = self.inner.list_stream(request, cancel).await?;
         Ok(Box::pin(stream.map(move |item| {
             item.and_then(|info| project_info(&chain, info))
@@ -4137,13 +5166,14 @@ impl Layer for AliasWrapper {
         &self,
         mut request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
-        let mut page = self.inner.list_versions(request, cancel).await?;
-        project_items(&chain, &mut page.items)?;
-        Ok(page)
+        let stream = self.inner.list_versions(request, cancel).await?;
+        Ok(Box::pin(stream.map(move |item| {
+            item.and_then(|info| project_info(&chain, info))
+        })))
     }
 
     async fn get_latest_version(
@@ -4152,8 +5182,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<ObjectInfo> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let info = self.inner.get_latest_version(request, cancel).await?;
         project_info(&chain, info)
     }
@@ -4164,8 +5194,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<ChangeStream> {
         let resolved = self.resolve(&request.input.prefix, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.prefix);
         request.input.prefix = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let stream = self.inner.watch_directory(request, cancel).await?;
         Ok(project_change_stream(chain, stream))
     }
@@ -4176,8 +5206,8 @@ impl Layer for AliasWrapper {
         cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
         let resolved = self.resolve(&request.input.address, cancel.clone()).await?;
+        let chain = Projection::back(&resolved, &request.input.address);
         request.input.address = resolved.address;
-        let chain = inverse_chain(&resolved.hops);
         let info = self.inner.create_directory(request, cancel).await?;
         project_item_info(&chain, info)
     }
@@ -4196,28 +5226,25 @@ impl Layer for AliasWrapper {
 
     /// This connection-owning wrapper's rules unioned with `inner`'s
     /// connections (`self ∪ inner`, per the RFC identity table). Subscribes to
-    /// the local connection-change broadcast BEFORE snapshotting so a mutation
-    /// racing the snapshot is delivered on the stream, not lost.
+    /// the local connection-change broadcast under the snapshot's read guard
+    /// so each mutation is either in the snapshot or delivered on the stream.
     async fn list_connections(
         &self,
         cx: &Extensions,
         cancel: Option<CancellationToken>,
     ) -> Result<(ConnectionSnapshot, Option<ConnectionUpdateStream>)> {
-        let local = BroadcastStream::new(self.rules.subscribe_primary())
+        let (rules, receiver) = {
+            let rules = self.rules.read();
+            (rules.clone(), self.rules.subscribe_primary())
+        };
+        let local = BroadcastStream::new(receiver)
             .map(|item| item.map_err(|error| Error::new(ErrorCode::Internal, error.to_string())));
-        let rules = self.current_rules();
         let (inner_snapshot, inner_stream) = self.inner.list_connections(cx, cancel).await?;
         let mut connections: Vec<Connection> = rules
             .aliases
             .iter()
             .map(|rule| alias_connection(rule, &self.name))
             .collect();
-        connections.extend(
-            rules
-                .visibility
-                .iter()
-                .map(|rule| visibility_connection(rule, &self.name)),
-        );
         // Connection ids are unique only WITHIN an owner. This union places
         // alias-wrapper-owned ids and inner ids into one flat id-space, so a
         // collision between the two id-spaces is possible; a caller that needs
@@ -4237,17 +5264,55 @@ impl Layer for AliasWrapper {
         // physical terminal.
         let has_local_rows = !connections.is_empty();
         let inner_has_updates = inner_stream.is_some();
-        connections.extend(inner_snapshot.connections);
         // Merge `inner`'s connection updates (a backend below can add/remove
         // connections at runtime) with the local broadcast. `inner`'s
         // connections pass through unprojected — they are the backend's own,
         // not results of forward-rewritten requests.
         let merged: ConnectionUpdateStream = match inner_stream {
-            Some(inner_stream) => Box::pin(futures::stream::select(local, inner_stream)),
+            Some(inner_stream) => {
+                let mut local_rows = connections.clone();
+                Box::pin(
+                    futures::stream::select(
+                        local.map(|change| (true, change)),
+                        inner_stream.map(|change| (false, change)),
+                    )
+                    .map(move |(is_local, change)| {
+                        let mut change = change?;
+                        match (&mut change, is_local) {
+                            (
+                                ConnectionChange::Added(row) | ConnectionChange::Updated(row),
+                                true,
+                            ) => {
+                                if let Some(retained) =
+                                    local_rows.iter_mut().find(|retained| retained.id == row.id)
+                                {
+                                    *retained = row.clone();
+                                } else {
+                                    local_rows.push(row.clone());
+                                }
+                            }
+                            (ConnectionChange::Removed { id }, true) => {
+                                local_rows.retain(|row| row.id != *id);
+                            }
+                            (ConnectionChange::Snapshot(rows), false) => {
+                                // A replacement describes the whole wrapper. Use only
+                                // delivered local changes: current rules can include
+                                // mutations still queued on the local stream.
+                                let mut combined = local_rows.clone();
+                                combined.append(rows);
+                                *rows = combined;
+                            }
+                            _ => {}
+                        }
+                        Ok(change)
+                    }),
+                )
+            }
             None => Box::pin(local),
         };
+        connections.extend(inner_snapshot.connections);
         // `updates` must reflect a real live stream for the listed rows. The
-        // local rule-mutation broadcast covers alias/visibility rows; inner rows
+        // local rule-mutation broadcast covers alias rows; inner rows
         // are live only when `inner` itself supplies an update stream. Report
         // `true` only when a live source actually exists — not unconditionally,
         // which would promise live updates for inner rows that a static inner
@@ -4264,7 +5329,7 @@ impl Layer for AliasWrapper {
 
     // --- connection lifecycle ---------------------------------------
     //
-    // When the request targets this wrapper, the alias/visibility rule set is
+    // When the request targets this wrapper, the alias rule set is
     // mutated directly; otherwise it delegates to the inner connection owner.
 
     async fn probe(
@@ -4292,11 +5357,7 @@ impl Layer for AliasWrapper {
             persisted: connection.persist,
         };
         match parse_rule_fragment(connection)? {
-            RuleFragment::Alias {
-                from,
-                to,
-                visibility,
-            } => {
+            RuleFragment::Alias { from, to } => {
                 // Chain-validate the prospective rule set (current + candidate)
                 // exactly as `add_connection` would, but discard it — including
                 // the derived-rule eviction, or a probe would report
@@ -4310,7 +5371,6 @@ impl Layer for AliasWrapper {
                     source,
                     display_name: connection.display_name.clone(),
                     user_metadata: UserMetadata::new(),
-                    visibility,
                     derived_from: None,
                 });
                 validate_alias_rules(&candidate.alias_pairs())?;
@@ -4318,26 +5378,6 @@ impl Layer for AliasWrapper {
                     candidate.aliases.last().expect("just pushed"),
                     &self.name,
                 ))
-            }
-            RuleFragment::Visibility {
-                address,
-                visibility,
-            } => {
-                // Preview what `add_connection` would do, including its
-                // rejection, so a request that will be refused previews as
-                // refused rather than as accepted.
-                let rule = VisibilityOverride {
-                    id,
-                    address,
-                    visibility,
-                    source,
-                    display_name: connection.display_name.clone(),
-                    user_metadata: UserMetadata::new(),
-                };
-                let mut candidate = (*self.current_rules()).clone();
-                candidate.visibility.push(rule.clone());
-                validate_visibility_rules(&standalone_visibility_pairs(&candidate.visibility))?;
-                Ok(visibility_connection(&rule, &self.name))
             }
         }
     }
@@ -4350,60 +5390,8 @@ impl Layer for AliasWrapper {
         if request.input.target != self.name {
             let requested_target = request.input.target.clone();
             let connection = self.inner.add_connection(request, cancel.clone()).await?;
-            // A backend row advertising accepted URL spellings gets its
-            // hidden derived alias rules installed here, on the registration
-            // that produced it. After the delegate returned — the
-            // registration is committed and its row is the source of truth
-            // for the addresses the rules rewrite onto — and infallibly, so
-            // generation can never unwind a registration that succeeded.
-            // Skipped entirely (empty inner-rows degradation included) for a
-            // row that carries no spellings, so ordinary registrations pay no
-            // extra inner listing.
-            if connection
-                .user_metadata
-                .contains_key(ACCEPTED_URL_SPELLINGS_KEY)
-            {
-                // Opened BEFORE the inner listing, because that await is the
-                // window a `remove_connection` for this very connection can
-                // land in — and a removal there finds no derived rules to
-                // withdraw. See the `derivations` field.
-                let owner = derived_owner(&connection, &requested_target);
-                let _derivation = self.begin_derivation(&owner);
-                // Bounded: the registration below has already committed, so a
-                // scan that never answers must not hold this call — and the
-                // caller's committed connection — open indefinitely.
-                match self.scan_inner_connections(cancel.clone()).await {
-                    Ok(inner_rows) => {
-                        self.install_derived_rules(&connection, &owner, &inner_rows, cancel)
-                            .await;
-                    }
-                    // FAIL CLOSED. An empty row set means "no inner alias
-                    // layer owns any of these scopes", and derivation acts on
-                    // it — but a scan that could not RUN is not that answer,
-                    // it is the absence of one. Treating the two alike would
-                    // let a transient inner failure re-derive a scope an inner
-                    // wrapper owns, including one an operator suppressed
-                    // there: this wrapper's rule rewrites the address to the
-                    // canonical form before the request ever reaches that
-                    // suppression, so a deliberately unroutable spelling
-                    // silently becomes routable, and stays so until the
-                    // connection re-registers.
-                    //
-                    // The registration itself stands — generation never costs
-                    // a registration that succeeded — and a later
-                    // re-registration derives once the inner layer answers.
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error.message(),
-                            target = %owner.target,
-                            id = %owner.id.0,
-                            "alias wrapper could not scan inner connections \
-                             for already-owned scopes; deriving no aliases for \
-                             this registration"
-                        );
-                    }
-                }
-            }
+            self.derive_for_registered(&connection, &requested_target, cancel, None, None)
+                .await?;
             return Ok(connection);
         }
         // Held from here through the commit below: the precheck, the
@@ -4423,10 +5411,8 @@ impl Layer for AliasWrapper {
         // Captured before the fragment moves into the commit closure: an
         // explicit alias rule must also evict derived copies an INNER alias
         // wrapper holds on the same scope (see the pre-commit call below).
-        let explicit_rule = match &fragment {
-            RuleFragment::Alias { from, to, .. } => Some((from.clone(), to.clone())),
-            RuleFragment::Visibility { .. } => None,
-        };
+        let RuleFragment::Alias { from, to } = &fragment;
+        let explicit_rule = Some((from.clone(), to.clone()));
         // Explicit beats derived ACROSS stacked alias wrappers too: the local
         // eviction inside the commit reaches only this wrapper's own rows, but
         // a derived copy held by an inner alias layer covers the same scope at
@@ -4472,11 +5458,7 @@ impl Layer for AliasWrapper {
             }
             let mut candidate = (*old).clone();
             let new_connection = match fragment {
-                RuleFragment::Alias {
-                    from,
-                    to,
-                    visibility,
-                } => {
+                RuleFragment::Alias { from, to } => {
                     // An explicit rule evicts derived rules on the same scope
                     // (see [`evict_derived_duplicates`]): the operator's
                     // authored `from`→`to` wins over the auto-generated one,
@@ -4490,7 +5472,6 @@ impl Layer for AliasWrapper {
                         source,
                         display_name,
                         user_metadata: UserMetadata::new(),
-                        visibility,
                         derived_from: None,
                     };
                     candidate.aliases.push(rule.clone());
@@ -4504,27 +5485,6 @@ impl Layer for AliasWrapper {
                         commit.send(ConnectionChange::Removed { id: evicted });
                     }
                     alias_connection(&rule, &self.name)
-                }
-                RuleFragment::Visibility {
-                    address,
-                    visibility,
-                } => {
-                    let rule = VisibilityOverride {
-                        id,
-                        address,
-                        visibility,
-                        source,
-                        display_name,
-                        user_metadata: UserMetadata::new(),
-                    };
-                    candidate.visibility.push(rule.clone());
-                    // Mirrors the `validate_alias_rules` call in the `Alias`
-                    // arm. Without it a runtime add could introduce a second
-                    // spelling of a scope the TOML already scoped, and the two
-                    // tie on rank — so the later `Visible` silently un-hides a
-                    // subtree the operator hid, with no error surfaced.
-                    validate_visibility_rules(&standalone_visibility_pairs(&candidate.visibility))?;
-                    visibility_connection(&rule, &self.name)
                 }
             };
             let new = Arc::new(candidate);
@@ -4552,6 +5512,48 @@ impl Layer for AliasWrapper {
         Ok(new_connection)
     }
 
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        if request.input.key.target == self.name {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "alias rules are not route-serving connections; change them by remove-then-add",
+            ));
+        }
+        bail_if_cancelled(&cancel)?;
+        let wrapper = self.weak_self.upgrade().expect("a live alias wrapper");
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // Own the inner call as well as the handoff: a child can commit and
+        // then suspend before returning its successor. Dropping the caller
+        // must not drop the only future that can reconcile that commit.
+        let replacement = async move {
+            let result = wrapper.replace_and_reconcile(request, cancel).await;
+            let _ = send.send(result);
+        };
+        // A process-owned executor keeps the handoff alive across caller-runtime
+        // shutdown and supplies Tokio I/O and timers to the inner layer.
+        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_name("ovs-alias-replace")
+                    .on_thread_start(ovstorage_plugin::runtime_thread::mark_runtime_thread)
+                    .build()
+                    .expect("build the alias replacement runtime")
+            })
+            .spawn(replacement);
+        receive.await.map_err(|_| {
+            Error::new(
+                ErrorCode::CommitAmbiguous,
+                "alias replacement worker stopped; re-read the connection snapshot",
+            )
+        })?
+    }
+
     async fn remove_connection(
         &self,
         key: Request<ConnectionKey>,
@@ -4563,7 +5565,7 @@ impl Layer for AliasWrapper {
             // The backend connection is gone; its derived alias rules go with
             // it. After the delegate returned, so a refused removal
             // withdraws nothing.
-            self.withdraw_derived_rules(&owner).await;
+            self.withdraw_derived_rules(&owner, None).await;
             return Ok(());
         }
         // Serialized against the explicit-add sequence, whose precheck must
@@ -4575,24 +5577,19 @@ impl Layer for AliasWrapper {
         let (old, new, deferred) = self.rules.commit(|rules, commit| {
             let old: Arc<RuleSet> = rules.clone();
             let mut candidate = (*old).clone();
-            let removed = if let Some(pos) =
-                candidate.aliases.iter().position(|rule| &rule.id == id)
-            {
-                let removed = candidate.aliases.remove(pos).id;
-                // Removing a more-specific alias can expose a cycle it shielded:
-                // e.g. removing `a:/// -> b:///guard/` unmasks a latent
-                // `a:/// <-> b:///` loop. Re-validate the post-remove set before
-                // committing the swap, rejecting a removal that would leave the
-                // rule set invalid.
-                validate_alias_rules(&candidate.alias_pairs())?;
-                removed
-            } else if let Some(pos) = candidate.visibility.iter().position(|rule| &rule.id == id) {
-                // Visibility overrides don't participate in chains, so removing
-                // one can't affect chain validity.
-                candidate.visibility.remove(pos).id
-            } else {
-                return Err(Error::new(ErrorCode::NotFound, "connection does not exist"));
-            };
+            let removed =
+                if let Some(pos) = candidate.aliases.iter().position(|rule| &rule.id == id) {
+                    let removed = candidate.aliases.remove(pos).id;
+                    // Removing a more-specific alias can expose a cycle it shielded:
+                    // e.g. removing `a:/// -> b:///guard/` unmasks a latent
+                    // `a:/// <-> b:///` loop. Re-validate the post-remove set before
+                    // committing the swap, rejecting a removal that would leave the
+                    // rule set invalid.
+                    validate_alias_rules(&candidate.alias_pairs())?;
+                    removed
+                } else {
+                    return Err(Error::new(ErrorCode::NotFound, "connection does not exist"));
+                };
             let new = Arc::new(candidate);
             *rules = Arc::clone(&new);
             // Sent and ticketed under the guard, as in `add_connection`: an
@@ -4602,11 +5599,9 @@ impl Layer for AliasWrapper {
             Ok((old, new, commit.defer()))
         })?;
         drop(mutation);
-        // The synthesized root-change emission is projected through
-        // `project_advertised_roots`, so a removed alias into a suppressed
-        // namespace can only surface its (advertised) alias root, never the
-        // suppressed target — and a later request to the now-unconfigured
-        // namespace is `NoRoute`, indistinguishable from never-configured.
+        // The synthesized root-change emission is projected through the same
+        // helper as the snapshot, so the stream remains consistent with a
+        // fresh listing after removal.
         self.notify_root_change(deferred, old, new).await;
         Ok(())
     }
@@ -4677,33 +5672,13 @@ impl Layer for AliasWrapper {
                 candidate.aliases.iter_mut().find(|rule| &rule.id == id)
             {
                 apply_presentation_patch(&mut rule.display_name, &mut rule.user_metadata, patch)?;
-                // `patch.visible` drives the alias's intrinsic visibility,
-                // honored rather than silently ignored. The two-state bool never
-                // downgrades an already-`Suppressed` alias.
-                if let Some(visible) = patch.visible {
-                    rule.visibility = Some(patched_visibility(rule.visibility, visible));
+                if patch.visible.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "alias visibility is not configurable; use the hide layer",
+                    ));
                 }
                 alias_connection(rule, &self.name)
-            } else if let Some(rule) = candidate.visibility.iter_mut().find(|rule| &rule.id == id) {
-                apply_presentation_patch(&mut rule.display_name, &mut rule.user_metadata, patch)?;
-                // A visibility override's two-state `visible` maps onto its
-                // value; reaching `Suppressed` at runtime is an add/remove, and
-                // `visible: false` must never downgrade `Suppressed` (leak-proof)
-                // to `Hidden`.
-                if let Some(visible) = patch.visible {
-                    rule.visibility = patched_visibility(Some(rule.visibility), visible);
-                    // Re-validate this rule, because the patch can turn a rule
-                    // the loader accepted into one it refuses. A prefix
-                    // carrying credentials loads while it hides — hiding more
-                    // than the rule spells is the safe direction — and this
-                    // patch is the one operation that can make that same rule
-                    // `Visible`, which is the direction that publishes a path
-                    // under every credential. Validating only where a rule
-                    // ENTERS the set would leave the refusal asserted at one
-                    // door and unenforced at the other.
-                    validate_visibility_rules(&[(rule.address.clone(), rule.visibility)])?;
-                }
-                visibility_connection(rule, &self.name)
             } else {
                 return Err(Error::new(ErrorCode::NotFound, "connection does not exist"));
             };
@@ -4716,6 +5691,32 @@ impl Layer for AliasWrapper {
         drop(mutation);
         self.notify_root_change(deferred, old, new).await;
         Ok(updated)
+    }
+
+    /// Alias-keyed token reads delegate to the downstream backend connection
+    /// the alias resolves to, like credential updates; other targets pass
+    /// through to the inner layer.
+    async fn current_access_token(
+        &self,
+        key: Request<ConnectionKey>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        if key.input.target != self.name {
+            return self.inner.current_access_token(key, cancel).await;
+        }
+        let AuthDelegation {
+            rule, backend_key, ..
+        } = self
+            .resolve_auth_delegation(&key.input, &key.extensions, cancel.clone())
+            .await?;
+        let forwarded = Request {
+            extensions: key.extensions,
+            input: backend_key,
+        };
+        self.inner
+            .current_access_token(forwarded, cancel)
+            .await
+            .map_err(|err| reproject_auth_error(&rule, err))
     }
 
     /// Alias-keyed interactive auth delegates to the downstream backend
@@ -4758,27 +5759,11 @@ impl Layer for AliasWrapper {
     }
 }
 
-/// Map a two-state `visible` patch onto a three-category visibility, preserving
-/// a leak-proof `Suppressed` on `visible: false`: the bool cannot express
-/// `Suppressed`, so it must not silently downgrade it to the weaker `Hidden`
-/// (which returns `NotFound` rather than `NoRoute` and is not leak-proof).
-/// `current == None` (an alias with no intrinsic visibility) is the default
-/// `Visible`.
-fn patched_visibility(current: Option<AddressVisibility>, visible: bool) -> AddressVisibility {
-    if visible {
-        AddressVisibility::Visible
-    } else if current == Some(AddressVisibility::Suppressed) {
-        AddressVisibility::Suppressed
-    } else {
-        AddressVisibility::Hidden
-    }
-}
-
 /// Apply an [`AttributePatch`]'s presentation fields (`display_name`,
 /// `user_metadata`) to a rule. `access_mode` is ignored — alias connections are
-/// credentialless and carry no access mode. Rejects a patch that writes any of
-/// the wrapper-managed discriminator keys
-/// (`ALIAS_TO_KEY`/`ALIAS_VISIBILITY_KEY`/`ALIAS_DERIVED_FROM_KEY`)
+/// credentialless and carry no access mode. Rejects a patch that writes either
+/// of the wrapper-managed discriminator keys
+/// (`ALIAS_TO_KEY`/`ALIAS_DERIVED_FROM_KEY`)
 /// into stored `user_metadata`: those are stamped on read from the rule's own
 /// fields, so accepting them verbatim would either corrupt the round-trip (an
 /// authored rule forged as generated) or be silently overwritten at projection
@@ -4794,9 +5779,9 @@ fn apply_presentation_patch(
 ) -> Result<()> {
     for key in patch.user_metadata.keys() {
         if key == ALIAS_TO_KEY
-            || key == ALIAS_VISIBILITY_KEY
             || key == ALIAS_DERIVED_FROM_KEY
             || key == SCHEME_FALLBACK_KEY
+            || key == UNSCOPED_FILE_ROOT_KEY
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -4821,294 +5806,10 @@ fn apply_presentation_patch(
 }
 
 #[cfg(test)]
-mod config_shape_tests {
-    //! Parser coverage for the config shape produced by the host.
-    //!
-    //! The local marshaler is a hand-maintained mirror of
-    //! `ovstorage::config::config_value_from_toml`. Host-side integration tests
-    //! in `ovstorage/tests/build_stack.rs` bind the real marshaler to this
-    //! parser.
-    use super::*;
-
-    fn config_value_from_toml(key: &str, value: &toml::Value) -> Result<ConfigValue> {
-        match value {
-            toml::Value::String(value) => Ok(ConfigValue::String(value.clone())),
-            toml::Value::Integer(value) => Ok(ConfigValue::Int(*value)),
-            toml::Value::Boolean(value) => Ok(ConfigValue::Bool(*value)),
-            toml::Value::Table(_) | toml::Value::Array(_) => {
-                let mut wrapper = toml::value::Table::new();
-                wrapper.insert(key.to_string(), value.clone());
-                toml::to_string(&toml::Value::Table(wrapper))
-                    .map(ConfigValue::Toml)
-                    .map_err(|error| Error::new(ErrorCode::InvalidArgument, error.to_string()))
-            }
-            toml::Value::Float(_) | toml::Value::Datetime(_) => Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!("config field '{key}' has an unsupported type"),
-            )),
-        }
-    }
-
-    /// Marshal `[[<key>]]`-shaped operator TOML through the mirrored host shape
-    /// into a `LayerConfig`.
-    fn marshaled_layer_config(key: &str, toml_body: &str) -> LayerConfig {
-        let table: toml::Value = toml::from_str(toml_body).unwrap();
-        let value = table.get(key).expect("array lives under the config key");
-        let mut config = LayerConfig::new();
-        config.insert(key.to_string(), config_value_from_toml(key, value).unwrap());
-        config
-    }
-
-    #[test]
-    fn operator_authored_aliases_parse_into_rules() {
-        let config = marshaled_layer_config(
-            "aliases",
-            "[[aliases]]\nfrom = \"ov:///pub/\"\nto = \"file:///srv/\"\n",
-        );
-        let rules = parse_prefix_rules(&config, "aliases").unwrap();
-        assert_eq!(rules.len(), 1, "operator alias rule was dropped: {rules:?}");
-        assert_eq!(rules[0].0.as_str(), "ov:///pub/");
-        assert_eq!(rules[0].1.as_str(), "file:///srv/");
-    }
-
-    #[test]
-    fn operator_authored_visibility_parse_into_rules() {
-        let config = marshaled_layer_config(
-            "visibility",
-            "[[visibility]]\naddress = \"file:///srv/secret/\"\nvisibility = \"suppressed\"\n",
-        );
-        let rules = parse_visibility_rules(&config, "visibility").unwrap();
-        assert_eq!(rules.len(), 1, "operator visibility rule was dropped");
-        assert_eq!(rules[0].0.as_str(), "file:///srv/secret/");
-        assert_eq!(rules[0].1, AddressVisibility::Suppressed);
-    }
-
-    /// A query-bearing visibility prefix is refused, in every direction.
-    ///
-    /// The failure it prevents is a fail-open, which is why it is a load error
-    /// rather than the warning a widened `Hidden` rule gets. Selection is
-    /// `is_ancestor_or_self`, which for a query-bearing prefix requires exact
-    /// query equality; 0.2.0's `is_prefix_of` admitted an `&`-aligned
-    /// extension. Measured against this tree:
-    ///
-    /// ```text
-    /// prefix https://h/private?v=1  addr https://h/private?v=1              covered
-    /// prefix https://h/private?v=1  addr https://h/private?v=1&download=1   NOT covered
-    /// ```
-    ///
-    /// So a `Suppressed` rule that covered the second address on 0.2.0 stops
-    /// covering it, the address matches no rule, and `unwrap_or` makes it
-    /// `Visible` — hidden content advertised, with no load error and nothing
-    /// logged.
-    ///
-    /// The `Visible` row is deliberate: this refuses every direction, not just
-    /// the ones that fail open, because a rule that matches one spelling of a
-    /// pin and not its extensions is not what any operator meant to write.
-    ///
-    /// Load-bearing line: the `prefix.query().is_some()` refusal in
-    /// `validate_visibility_rules`. Deleting it turns the first two assertions
-    /// red and leaves the query-free row green.
-    #[test]
-    fn a_query_bearing_visibility_prefix_is_refused() {
-        for visibility in [
-            AddressVisibility::Suppressed,
-            AddressVisibility::Hidden,
-            AddressVisibility::Visible,
-        ] {
-            let error = validate_visibility_rules(&[(
-                Url::parse("s3://b/secret/?v=1").unwrap(),
-                visibility,
-            )])
-            .expect_err("a query-bearing visibility prefix must not load");
-            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{visibility:?}");
-            assert!(
-                error.message().contains("query"),
-                "the refusal must name what it refused: {}",
-                error.message()
-            );
-        }
-
-        // The query is not echoed: it is the part being refused and the part a
-        // signature lives in.
-        let error = validate_visibility_rules(&[(
-            Url::parse("https://h/private?sig=SECRET").unwrap(),
-            AddressVisibility::Suppressed,
-        )])
-        .expect_err("still refused");
-        assert!(
-            !error.message().contains("SECRET"),
-            "the refusal leaked the signature: {}",
-            error.message()
-        );
-
-        // The query-free rule still loads, or the refusal would have cost
-        // every working visibility configuration.
-        validate_visibility_rules(&[(
-            Url::parse("s3://b/secret/").unwrap(),
-            AddressVisibility::Suppressed,
-        )])
-        .expect("a query-free visibility prefix is the ordinary case");
-    }
-
-    /// A query and a fragment are both refused, in every rule field.
-    ///
-    /// An address names a node and neither component is part of what names it,
-    /// so a config address carrying one is a component the operator believes is
-    /// working that no code consults — and dropping it silently is what this
-    /// refusal exists to stop.
-    ///
-    /// **The two are caught at different places, and that is structural.** A
-    /// query survives `address::parse`, so `validate_alias_rules` and
-    /// `validate_visibility_rules` can see it and do — which is what covers
-    /// `AliasWrapperFactory::with_rules`, whose caller hands over `Url` values
-    /// and never a string. A fragment does not survive: `canonicalize` strips
-    /// it, so the only view that still contains one is the operator's raw
-    /// string in `parse_url`.
-    ///
-    /// The good input is asserted beside each refusal, because a strip and a
-    /// refusal are indistinguishable to a test that only checks the honest
-    /// spelling loaded.
-    #[test]
-    fn a_query_or_a_fragment_is_refused_in_every_rule_field() {
-        // Fragment: on `from`, on `to`, and on a visibility address.
-        for (key, toml, what) in [
-            (
-                "aliases",
-                "[[aliases]]\nfrom = \"ov:///pub#note\"\nto = \"file:///srv/\"\n",
-                "a fragment on `from`",
-            ),
-            (
-                "aliases",
-                "[[aliases]]\nfrom = \"ov:///pub\"\nto = \"file:///srv/#note\"\n",
-                "a fragment on `to`",
-            ),
-            (
-                "visibility",
-                "[[visibility]]\naddress = \"file:///srv/secret#note\"\nvisibility = \"suppressed\"\n",
-                "a fragment on a visibility address",
-            ),
-            (
-                "aliases",
-                "[[aliases]]\nfrom = \"ov:///pub?v=1\"\nto = \"file:///srv/\"\n",
-                "a query on `from`",
-            ),
-            (
-                "aliases",
-                "[[aliases]]\nfrom = \"ov:///pub\"\nto = \"file:///srv/?v=1\"\n",
-                "a query on `to`",
-            ),
-            (
-                "visibility",
-                "[[visibility]]\naddress = \"file:///srv/secret?v=1\"\nvisibility = \"suppressed\"\n",
-                "a query on a visibility address",
-            ),
-        ] {
-            let config = marshaled_layer_config(key, toml);
-            let error = match key {
-                "aliases" => parse_prefix_rules(&config, key),
-                _ => parse_visibility_rules(&config, key).map(|_| Vec::new()),
-            }
-            .err()
-            .unwrap_or_else(|| panic!("{what} must be refused"));
-            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{what}");
-            let component = if what.contains("fragment") {
-                "fragment"
-            } else {
-                "query"
-            };
-            assert!(
-                error.message().contains(component),
-                "{what}: the refusal must name what it refused: {}",
-                error.message()
-            );
-        }
-
-        // The good input: the same rules without either component load, and
-        // they load as the addresses that were written.
-        let aliases = marshaled_layer_config(
-            "aliases",
-            "[[aliases]]\nfrom = \"ov:///pub\"\nto = \"file:///srv/\"\n",
-        );
-        let rules = parse_prefix_rules(&aliases, "aliases").expect("the ordinary rule loads");
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].0.as_str(), "ov:///pub");
-        assert_eq!(rules[0].1.as_str(), "file:///srv/");
-
-        let visibility = marshaled_layer_config(
-            "visibility",
-            "[[visibility]]\naddress = \"file:///srv/secret\"\nvisibility = \"suppressed\"\n",
-        );
-        let vis = parse_visibility_rules(&visibility, "visibility")
-            .expect("the ordinary visibility rule loads");
-        assert_eq!(vis[0].0.as_str(), "file:///srv/secret");
-
-        // `%23` and `%3F` are literal key bytes and survive as ones, which is
-        // what stops the refusals above from being a blanket ban on `#` and
-        // `?`.
-        let escaped = marshaled_layer_config(
-            "aliases",
-            "[[aliases]]\nfrom = \"ov:///pub%23note%3Fx/\"\nto = \"file:///srv/\"\n",
-        );
-        assert_eq!(
-            parse_prefix_rules(&escaped, "aliases").unwrap()[0]
-                .0
-                .as_str(),
-            "ov:///pub%23note%3Fx/"
-        );
-
-        // The `Url`-typed path has no string to scan, so the query refusal
-        // there is the validators'. Both sides, or `to` would be the exception
-        // the rule says there is not.
-        for (from, to) in [
-            ("ov:///pub/?v=1", "file:///srv/"),
-            ("ov:///pub/", "some-other:///?hello"),
-        ] {
-            let error =
-                validate_alias_rules(&[(Url::parse(from).unwrap(), Url::parse(to).unwrap())])
-                    .expect_err("a query on either side must be refused");
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
-        }
-        validate_alias_rules(&[(
-            Url::parse("ov:///pub/").unwrap(),
-            Url::parse("file:///srv/").unwrap(),
-        )])
-        .expect("the query-free pair is the ordinary case");
-    }
-
-    #[test]
-    fn legacy_inline_rule_and_entry_spelling_still_parse() {
-        // Hand-built `ConfigValue::Toml` fragments (older tests, direct callers)
-        // use the inline `[[rule]]`/`[[entry]]` array names; `#[serde(alias)]`
-        // keeps them working alongside the canonical config-key spelling.
-        let mut config = LayerConfig::new();
-        config.insert(
-            "aliases".to_string(),
-            ConfigValue::Toml(
-                "[[rule]]\nfrom = \"ov:///pub/\"\nto = \"file:///srv/\"\n".to_string(),
-            ),
-        );
-        config.insert(
-            "visibility".to_string(),
-            ConfigValue::Toml(
-                "[[entry]]\naddress = \"file:///srv/secret/\"\nvisibility = \"hidden\"\n"
-                    .to_string(),
-            ),
-        );
-        assert_eq!(parse_prefix_rules(&config, "aliases").unwrap().len(), 1);
-        assert_eq!(
-            parse_visibility_rules(&config, "visibility").unwrap().len(),
-            1
-        );
-    }
-}
-
-#[cfg(test)]
 mod same_node_scope_tests {
     //! Two spellings of one scope must not both load.
     //!
-    //! They tie on rank, so declaration order decides which one wins — and for
-    //! visibility that inversion fails **open**, turning a `Hidden` rule into a
-    //! `Visible` one.
+    //! They tie on rank, so declaration order decides which rewrite wins.
     use super::*;
 
     fn url(value: &str) -> Url {
@@ -5181,9 +5882,7 @@ mod same_node_scope_tests {
         // The duplicate `from` refusal below renders the same way, but nothing
         // can reach it carrying a secret: a `from` with a query or with
         // credentials is refused before the dedup runs. Its rendering is
-        // defensive, and the reachable case of the same shape is the
-        // visibility list, which has no such guard — see
-        // `a_visible_rule_carrying_credentials_is_refused`.
+        // defensive.
 
         // The honest cases. A `to` names the backend the rewrite reaches, so
         // its credentials are the ones the operator meant to send.
@@ -5259,63 +5958,7 @@ mod same_node_scope_tests {
         }
     }
 
-    /// A `Visible` visibility rule carrying credentials does not load; a
-    /// `Hidden` one does.
-    ///
-    /// The rank ignores userinfo, so a credential-bearing rule covers its path
-    /// for every credential rather than the one written. For `Visible` that
-    /// widening publishes addresses a live rule did not publish before, which
-    /// is the direction that cannot be taken back — the same asymmetry the
-    /// authz policy loader draws between an allow and a deny. A widened
-    /// `Hidden` or `Suppressed` rule hides more than it was written to, so it
-    /// loads unchanged and the test says so.
-    #[test]
-    fn a_visible_rule_carrying_credentials_is_refused() {
-        let error = validate_visibility_rules(&[(
-            url("https://reader:tok,en@origin.invalid/team/"),
-            AddressVisibility::Visible,
-        )])
-        .expect_err("a credential-bearing visible rule must be refused");
-        assert_eq!(error.code(), ErrorCode::InvalidArgument);
-        assert!(
-            !error.message().contains("tok,en"),
-            "the refusal leaked the credential: {}",
-            error.message()
-        );
-
-        // The safe direction, and an ordinary rule, both still load.
-        validate_visibility_rules(&[(
-            url("https://reader:token@origin.invalid/team/"),
-            AddressVisibility::Hidden,
-        )])
-        .expect("hiding more than the rule was written to is the safe direction");
-        validate_visibility_rules(&[(
-            url("https://origin.invalid/team/"),
-            AddressVisibility::Visible,
-        )])
-        .expect("a visible rule with no credentials is unaffected");
-
-        // The duplicate refusal is reachable with a credential, because the
-        // guard above lets the hiding directions through.
-        let duplicate = validate_visibility_rules(&[
-            (
-                url("https://reader:tok,en@origin.invalid/team/"),
-                AddressVisibility::Hidden,
-            ),
-            (
-                url("https://reader:tok,en@origin.invalid/team"),
-                AddressVisibility::Suppressed,
-            ),
-        ])
-        .expect_err("two spellings of one visibility scope must be refused");
-        assert!(
-            !duplicate.message().contains("tok,en"),
-            "the duplicate refusal leaked the credential: {}",
-            duplicate.message()
-        );
-    }
-
-    /// No alias or visibility load diagnostic echoes the configured string.
+    /// No alias load diagnostic echoes the configured string.
     ///
     /// `address::parse` refuses an authority-less URL and deliberately
     /// withholds the opaque payload, because for a cannot-be-a-base URL
@@ -5395,28 +6038,6 @@ mod same_node_scope_tests {
         }
     }
 
-    #[test]
-    fn two_spellings_of_one_visibility_scope_fail_to_load() {
-        for (first, second) in [
-            ("alias:///team", "alias:///team/"),
-            ("alias:///team/", "alias:///team"),
-        ] {
-            let rules = vec![
-                (url(first), AddressVisibility::Hidden),
-                (url(second), AddressVisibility::Visible),
-            ];
-            let error = validate_visibility_rules(&rules)
-                .expect_err("two spellings of one visibility scope must be refused");
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
-        }
-
-        validate_visibility_rules(&[
-            (url("alias:///team/"), AddressVisibility::Hidden),
-            (url("alias:///other/"), AddressVisibility::Visible),
-        ])
-        .unwrap();
-    }
-
     /// Rank on depth, not on how the scope was spelled — asserted as an
     /// **outcome**.
     ///
@@ -5424,7 +6045,7 @@ mod same_node_scope_tests {
     /// asserted `2 > 1`. That could not fail: canonicalization erases the
     /// premise (`alias:///%74eam/` becomes `alias:///team/`, 14 bytes against
     /// the 22 the test was reasoning about), and neither
-    /// `longest_matching_rule` nor `visibility_of_in` was ever called, so
+    /// `longest_matching_rule` was never called, so
     /// reverting the ranking to `as_str().len()` left it green.
     ///
     /// Finding a real disagreement needs care, because nesting normally makes
@@ -5453,14 +6074,8 @@ mod same_node_scope_tests {
         let shallow = url("omniverse://longuser:pw@h/team");
         let deep = url("omniverse://h/team/reports");
         let addr = url("omniverse://h/team/reports/q3.usd");
-        assert!(
-            shallow.as_str().len() > deep.as_str().len(),
-            "the shallower rule must be the LONGER string, or byte length would not misrank it"
-        );
-        assert!(
-            address::node_segment_count(&deep) > address::node_segment_count(&shallow),
-            "and the deeper rule must genuinely be deeper"
-        );
+        assert!(shallow.as_str().len() > deep.as_str().len());
+        assert!(address::node_segment_count(&deep) > address::node_segment_count(&shallow));
 
         let rules = vec![
             (shallow.clone(), url("backend:///shallow/")),
@@ -5485,24 +6100,13 @@ mod same_node_scope_tests {
         // point is the metric, not the tie-break.
         let reversed = vec![
             (deep.clone(), url("backend:///deep/")),
-            (shallow.clone(), url("backend:///shallow/")),
+            (shallow, url("backend:///shallow/")),
         ];
         let (from, _) = longest_matching_rule(&reversed, &addr).expect("a rule covers the address");
         assert_eq!(
             from.as_str(),
             deep.as_str(),
             "the metric is order-independent"
-        );
-
-        // Visibility ranks on the same metric, through a different call path.
-        let visibility = vec![
-            (shallow, AddressVisibility::Hidden),
-            (deep, AddressVisibility::Visible),
-        ];
-        assert_eq!(
-            visibility_of_in(&visibility, &addr),
-            AddressVisibility::Visible,
-            "the deeper rule decides visibility too"
         );
     }
 
@@ -5535,20 +6139,76 @@ mod same_node_scope_tests {
             resolved.address
         );
     }
-}
 
-/// The standalone visibility overrides as scope pairs.
-///
-/// Deliberately NOT `RuleSet::visibility_pairs`, which also folds in each alias
-/// rule's intrinsic visibility. An alias `from` and a standalone override
-/// naming the same scope is a documented, tolerated tie; two standalone
-/// overrides naming that scope are the ambiguity `validate_visibility_rules`
-/// rejects, and they are what a runtime add can introduce.
-fn standalone_visibility_pairs(rules: &[VisibilityOverride]) -> Vec<(Url, AddressVisibility)> {
-    rules
-        .iter()
-        .map(|rule| (rule.address.clone(), rule.visibility))
-        .collect()
+    #[tokio::test]
+    async fn a_case_insensitive_real_root_interrupts_the_async_alias_chain() {
+        struct ReportedRoot {
+            request: Url,
+            root: RootInfo,
+        }
+
+        #[async_trait]
+        impl Layer for ReportedRoot {
+            fn name(&self) -> &str {
+                "reported-root"
+            }
+
+            fn descriptor(&self) -> LayerKindDescriptor {
+                descriptor("reported-root", LayerType::Backend, false)
+            }
+
+            async fn root_info_for(
+                &self,
+                address: &Url,
+                _cx: &Extensions,
+                _cancel: Option<CancellationToken>,
+            ) -> Result<RootInfo> {
+                assert_eq!(address, &self.request);
+                Ok(self.root.clone())
+            }
+        }
+
+        let request = url("file:///c:/data/x");
+        let from = url("file:///c:/");
+        let to = url("backend:///elsewhere/");
+        for case_insensitive in [false, true] {
+            let mut root = bare_alias_root(&url("file:///C:/data/"));
+            root.case_insensitive = case_insensitive;
+            let inner = Arc::new(ReportedRoot {
+                request: request.clone(),
+                root,
+            });
+            let rules = RuleSet {
+                aliases: vec![AliasRule {
+                    id: ConnectionId("test-alias".to_string()),
+                    from: from.clone(),
+                    to: to.clone(),
+                    source: AliasSource::Static {
+                        layer: ConfigLayer::Programmatic,
+                    },
+                    display_name: None,
+                    user_metadata: UserMetadata::new(),
+                    derived_from: None,
+                }],
+            };
+            validate_alias_rules(&rules.alias_pairs()).unwrap();
+            let wrapper = AliasWrapper::new(
+                "alias".to_string(),
+                descriptor(ALIAS_KIND, LayerType::Wrapper, true),
+                inner,
+                rules,
+            );
+
+            let resolved = wrapper.resolve(&request, None).await.unwrap();
+            if case_insensitive {
+                assert_eq!(resolved.address, request);
+                assert!(resolved.hops.is_empty());
+            } else {
+                assert_eq!(resolved.address, url("backend:///elsewhere/data/x"));
+                assert_eq!(resolved.hops, vec![(from.clone(), to.clone())]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5562,7 +6222,6 @@ mod list_stream_tests {
 
     struct ListingLayer {
         items: Vec<ObjectInfo>,
-        buffered_prefix: Mutex<Option<Url>>,
         streamed_prefix: Mutex<Option<Url>>,
         stream_opens: AtomicUsize,
     }
@@ -5575,18 +6234,6 @@ mod list_stream_tests {
 
         fn descriptor(&self) -> LayerKindDescriptor {
             descriptor("listing", LayerType::Backend, false)
-        }
-
-        async fn list(
-            &self,
-            request: Request<ListRequest>,
-            _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            *self.buffered_prefix.lock().unwrap() = Some(request.input.prefix);
-            Ok(ListPage {
-                items: self.items.clone(),
-                next_page_token: None,
-            })
         }
 
         async fn list_stream(
@@ -5625,7 +6272,6 @@ mod list_stream_tests {
                 Url::parse("alias:///public/").unwrap(),
                 Url::parse("physical:///bucket/").unwrap(),
             )],
-            visibility: Vec::new(),
         })
         .create_wrapper("alias", &LayerConfig::new(), inner, None)
         .await
@@ -5639,17 +6285,11 @@ mod list_stream_tests {
                 item("physical:///bucket/a"),
                 item("physical:///bucket/sub/b"),
             ],
-            buffered_prefix: Mutex::new(None),
             streamed_prefix: Mutex::new(None),
             stream_opens: AtomicUsize::new(0),
         });
         let alias = wrapper(inner.clone()).await;
 
-        let buffered = alias
-            .list(request(ListOptions::default()), None)
-            .await
-            .unwrap()
-            .items;
         let streamed = alias
             .list_stream(request(ListOptions::default()), None)
             .await
@@ -5660,7 +6300,6 @@ mod list_stream_tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
 
-        assert_eq!(streamed, buffered);
         assert_eq!(
             streamed
                 .iter()
@@ -5671,42 +6310,182 @@ mod list_stream_tests {
         );
         let physical_prefix = Url::parse("physical:///bucket/").unwrap();
         assert_eq!(
-            *inner.buffered_prefix.lock().unwrap(),
-            Some(physical_prefix.clone()),
-        );
-        assert_eq!(
             *inner.streamed_prefix.lock().unwrap(),
             Some(physical_prefix),
         );
+        assert_eq!(inner.stream_opens.load(Ordering::SeqCst), 1);
     }
 
+    /// An alias from an S3 bucket's https endpoint to its `s3:` address maps
+    /// both https spellings of a key onto the key. Results come back in the
+    /// caller's own spelling of the listed prefix, without the caller's
+    /// userinfo, and a child's own name is projected as listed.
     #[tokio::test]
-    async fn rejects_page_windows_without_resolving_or_opening_inner() {
-        let inner = Arc::new(ListingLayer {
+    async fn an_https_alias_onto_a_key_scheme_keeps_the_callers_spelling() {
+        for (prefix, expected) in [
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/a%2Bb/",
+                [
+                    "https://bucket.s3.us-west-2.amazonaws.com/a%2Bb/c+d",
+                    "https://bucket.s3.us-west-2.amazonaws.com/a%2Bb/e",
+                ],
+            ),
+            (
+                "https://user:secret@bucket.s3.us-west-2.amazonaws.com/a+b/",
+                [
+                    "https://bucket.s3.us-west-2.amazonaws.com/a+b/c+d",
+                    "https://bucket.s3.us-west-2.amazonaws.com/a+b/e",
+                ],
+            ),
+        ] {
+            let inner = Arc::new(ListingLayer {
+                items: vec![item("s3://bucket/a+b/c+d"), item("s3://bucket/a+b/e")],
+                streamed_prefix: Mutex::new(None),
+                stream_opens: AtomicUsize::new(0),
+            });
+            let alias = AliasWrapperFactory::with_rules(AliasRules {
+                aliases: vec![(
+                    address::parse("https://bucket.s3.us-west-2.amazonaws.com/").unwrap(),
+                    address::parse("s3://bucket/").unwrap(),
+                )],
+            })
+            .create_wrapper("alias", &LayerConfig::new(), inner.clone(), None)
+            .await
+            .unwrap();
+            let listed = alias
+                .list_stream(
+                    Request::new(ListRequest {
+                        prefix: address::parse(prefix).unwrap(),
+                        options: ListOptions::default(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                inner
+                    .streamed_prefix
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(Url::as_str),
+                Some("s3://bucket/a+b/"),
+                "{prefix} names the key prefix `a+b/`"
+            );
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|info| info.address.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{prefix}"
+            );
+        }
+    }
+
+    /// The retired `visibility` key fails closed even when the alias source is
+    /// injected via `with_rules`. Gating the refusal inside the config-parsing
+    /// branch let a bespoke stack build while silently dropping the key that
+    /// the TOML path rejects; the check runs before the source is chosen.
+    #[tokio::test]
+    async fn injected_rules_still_refuse_a_retired_visibility_key() {
+        let inner: LayerHandle = Arc::new(ListingLayer {
             items: Vec::new(),
-            buffered_prefix: Mutex::new(None),
             streamed_prefix: Mutex::new(None),
             stream_opens: AtomicUsize::new(0),
         });
-        let alias = wrapper(inner.clone()).await;
+        let mut config = LayerConfig::new();
+        config.insert(
+            "visibility".to_string(),
+            ConfigValue::Toml(
+                "[[visibility]]\naddress = \"file:///srv/\"\nvisibility = \"suppressed\"\n"
+                    .to_string(),
+            ),
+        );
+        let error = match AliasWrapperFactory::with_rules(AliasRules {
+            aliases: vec![(
+                Url::parse("alias:///public/").unwrap(),
+                Url::parse("physical:///bucket/").unwrap(),
+            )],
+        })
+        .create_wrapper("alias", &config, inner, None)
+        .await
+        {
+            Ok(_) => panic!("an injected-rules build must still refuse `visibility`"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error.message().contains("visibility"),
+            "the refusal must name the offending key: {}",
+            error.message()
+        );
+    }
+}
 
-        for options in [
-            ListOptions {
-                max_results: Some(1),
-                ..ListOptions::default()
-            },
-            ListOptions {
-                page_token: Some("next".to_string()),
-                ..ListOptions::default()
-            },
-        ] {
-            let error = match alias.list_stream(request(options), None).await {
-                Ok(_) => panic!("a page window must be rejected"),
-                Err(error) => error,
+#[cfg(test)]
+mod change_stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn projection_preserves_pull_and_push_forms_and_frames() {
+        for push in [false, true] {
+            let from = Url::parse("alias:///public/").unwrap();
+            let to = Url::parse("physical:///bucket/").unwrap();
+            let frames = vec![
+                Ok(ChangeEvent::Opened),
+                Ok(ChangeEvent::Object {
+                    address: to.join("item").unwrap(),
+                    kind: ChangeKind::Created,
+                    etag: Some("etag".into()),
+                    version: None,
+                    size: Some(7),
+                    mtime: None,
+                    at: std::time::SystemTime::UNIX_EPOCH,
+                }),
+                Ok(ChangeEvent::Lapsed { since: None }),
+                Err(Error::new(ErrorCode::Transient, "watch failed")),
+            ];
+            let stream = if push {
+                ChangeStream::from_stream(futures::stream::iter(frames))
+            } else {
+                ChangeStream::from_iter(frames.into_iter())
             };
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+            let projected =
+                project_change_stream(Projection::of_hops(&[(from.clone(), to)]), stream);
+            assert_eq!(projected.is_push(), push);
+            let mut events = projected.into_stream();
+            assert!(matches!(
+                events.next().await.unwrap().unwrap(),
+                ChangeEvent::Opened
+            ));
+            let ChangeEvent::Object {
+                address,
+                kind,
+                etag,
+                size,
+                ..
+            } = events.next().await.unwrap().unwrap()
+            else {
+                panic!("expected object event");
+            };
+            assert_eq!(address, from.join("item").unwrap());
+            assert_eq!(kind, ChangeKind::Created);
+            assert_eq!(etag.as_deref(), Some("etag"));
+            assert_eq!(size, Some(7));
+            assert!(matches!(
+                events.next().await.unwrap().unwrap(),
+                ChangeEvent::Lapsed { since: None }
+            ));
+            let error = events.next().await.unwrap().unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Transient);
+            assert_eq!(error.message(), "watch failed");
+            assert!(events.next().await.is_none());
         }
-        assert_eq!(inner.stream_opens.load(Ordering::SeqCst), 0);
-        assert_eq!(*inner.streamed_prefix.lock().unwrap(), None);
     }
 }

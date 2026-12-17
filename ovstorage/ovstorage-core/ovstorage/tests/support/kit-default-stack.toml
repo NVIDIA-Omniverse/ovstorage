@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Runtime configuration from Kit's omni.storage.stack/data/default-stack.toml.
+[ovstorage]
+root = "alias"
+
+[ovstorage.layers.alias]
+inner = "cache"
+
+[ovstorage.layers.cache]
+kind = "byte_cache"
+inner = "redirects"
+cache_root = "${kit:cache_root}"
+max_bytes = 10737418240
+max_object_bytes = 1073741824
+when_unusable = "pass_through"
+
+[ovstorage.layers.redirects]
+kind = "redirect_follower"
+inner = "router"
+
+[ovstorage.layers.router]
+children = ["file", "s3-metadata", "http-metadata", "omniverse-storage-service-metadata", "nucleus"]
+
+[ovstorage.layers.file]
+
+[ovstorage.layers.s3-metadata]
+kind = "metadata_cache"
+inner = "s3"
+ttl_seconds = 30
+max_entries = 65536
+
+[ovstorage.layers.s3]
+anonymous_fallback = ["s3"]
+
+[ovstorage.layers.http-metadata]
+kind = "metadata_cache"
+inner = "http"
+ttl_seconds = 30
+max_entries = 65536
+
+[ovstorage.layers.http]
+anonymous_fallback = ["http", "https"]
+
+[ovstorage.layers.omniverse-storage-service-metadata]
+kind = "metadata_cache"
+inner = "omniverse-storage-service"
+ttl_seconds = 30
+max_entries = 65536
+
+[ovstorage.layers.omniverse-storage-service]
+kind = "omniverse-storage-service"
+
+[ovstorage.layers.nucleus]
+
+[[ovstorage.connections]]
+backend_kind = "s3"
+display_name = "omniverse-content-production"
+config = { bucket = "omniverse-content-production", region = "us-west-2" }
+
+[[ovstorage.connections]]
+backend_kind = "file"
+display_name = "local"
+config = { root = "file:///" }

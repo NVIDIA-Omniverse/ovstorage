@@ -3,7 +3,7 @@
  */
 
 /*
- * Sanitizer driver for the stream cancellation/error and live-handoff
+ * Sanitizer driver for cache invalidation, stream cancellation/error, and live-handoff
  * contracts.
  *
  * The cancel-races-Failed contract requires the dispatcher to release the
@@ -11,7 +11,7 @@
  * requires import failures to dispose (or deliberately retain) a foreign
  * handle per the ABI handshake — behaviors observable only as leaks.
  * tools/ovtasks builds this TU together with the distribution sources,
- * tests/cc/streams_c.c, and tests/cc/handoff_c.c under
+ * tests/cc/streams_c.c, tests/cc/cache_cancel_c.c, and tests/cc/handoff_c.c under
  * AddressSanitizer+LeakSanitizer and runs it inside
  * `make c-source-examples`, so a regression that stops freeing a
  * plugin-minted error (or leaks an exported root proxy) fails CI.
@@ -150,10 +150,14 @@ static int ovc_test_abi_alloc_protocol_held(void)
 #endif
 
 int ovstorage_c_source_runtime_contracts(void);
+int ovstorage_c_source_cache_invalidation_cancellation(void);
 int ovstorage_c_source_stream_cancel_contracts(void);
+int ovstorage_c_source_connection_watch_contract(void);
 int ovstorage_c_source_auth_cancel_failed_step(void);
 int ovstorage_c_source_auth_nul_progress(void);
 int ovstorage_c_source_pump_reap_contract(void);
+int ovstorage_c_source_file_backend_etag_precondition(void);
+int ovstorage_c_source_file_backend_copy_precondition_order(void);
 int ovstorage_c_source_auth_terminal_contract(void);
 int ovstorage_c_source_default_vtables_reserved_null(void);
 int ovstorage_c_source_connection_ownership_contract(void);
@@ -267,12 +271,26 @@ int main(void)
         /* The runtime contract runs first: it fixes the process-global
          * worker pool the pump-reap contract's runtime submits need. */
         {"runtime_contracts", ovstorage_c_source_runtime_contracts},
+        {"cache_invalidation_cancellation",
+         ovstorage_c_source_cache_invalidation_cancellation},
         {"stream_cancel_contracts",
          ovstorage_c_source_stream_cancel_contracts},
+        {"connection_watch_contract",
+         ovstorage_c_source_connection_watch_contract},
         {"auth_cancel_failed_step",
          ovstorage_c_source_auth_cancel_failed_step},
         {"auth_nul_progress", ovstorage_c_source_auth_nul_progress},
         {"pump_reap_contract", ovstorage_c_source_pump_reap_contract},
+        /* Each refusal owns exactly one identity context: setting it a
+         * second time would leak the first. */
+        {"file_backend_etag_precondition",
+         ovstorage_c_source_file_backend_etag_precondition},
+        /* A copy compares if_source before the destination precondition and
+         * again on the opened source: a refusal from the first comparison
+         * ends the copy, or a later check would mint a second error over
+         * it. */
+        {"file_backend_copy_precondition_order",
+         ovstorage_c_source_file_backend_copy_precondition_order},
         {"auth_terminal_contract",
          ovstorage_c_source_auth_terminal_contract},
         {"default_vtables_reserved_null",

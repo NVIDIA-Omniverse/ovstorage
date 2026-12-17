@@ -80,7 +80,7 @@ pub type BodyStreamNextFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
     out_chunk: *mut Bytes,
     out_error: *mut Error,
-) -> StreamStep;
+) -> u32;
 
 /// Plugin-consumable chunk iterator. `state` is opaque to the
 /// plugin; `next_fn` and `drop_fn` are non-null. The plugin calls
@@ -145,12 +145,20 @@ unsafe impl Send for ReadResultBytes {}
 
 /// Optional RAII lease pinning a delegate's backing file against
 /// reclamation (e.g. cache eviction) for as long as the delegate — or
-/// any clone of it — is held. It crosses the ABI so a host-minted lease
-/// survives an `export_handle` / `import_handle` boundary instead of
-/// being dropped at encode.
+/// any clone of it — is held. It crosses the ABI so a lease survives an
+/// `export_handle` / `import_handle` boundary, and a plugin's delegate
+/// (the byte cache's and hub cache's hits, for example) reaches the host,
+/// instead of being dropped at encode.
 ///
-/// `state == NULL` encodes "no lease": every plugin-produced delegate,
-/// and any host delegate without an eviction pin. When `state` is
+/// A producer that attaches a lease makes the delegate *pinned*, and
+/// must keep the guarantee `ovstorage.h` states on
+/// `OvStorage_LocalDelegate`: until the lease is released it never
+/// unlinks, renames over, truncates or writes the file at the path, and
+/// the file's bytes match the delegate's info.
+///
+/// `state == NULL` encodes "no lease": an unpinned delegate, which names
+/// the live source file (a file backend's, or a cache passing an inner
+/// delegate through). When `state` is
 /// non-null the consumer owns it and drives `drop_fn(state)` exactly once
 /// — when the last clone of the delegate is dropped — releasing the
 /// producer-side pin. `drop_fn` is `NULL` iff `state` is `NULL`; both the
@@ -236,11 +244,14 @@ pub enum ReadResultTag {
     Stream = 3,
 }
 
+abi_discriminant!(ReadResultTag: u32 { Bytes, LocalDelegate, Redirect, Stream });
+
 /// What the plugin's `read` returned.
 #[repr(C)]
 #[derive(Debug)]
 pub struct ReadResult {
-    pub tag: ReadResultTag,
+    /// A [`ReadResultTag`] discriminant.
+    pub tag: u32,
     pub bytes: core::mem::MaybeUninit<ReadResultBytes>,
     pub local_delegate: core::mem::MaybeUninit<LocalDelegate>,
     pub redirect: core::mem::MaybeUninit<ReadRedirect>,
@@ -252,7 +263,7 @@ unsafe impl Send for ReadResult {}
 impl ReadResult {
     pub fn from_bytes(value: ReadResultBytes) -> Self {
         Self {
-            tag: ReadResultTag::Bytes,
+            tag: ReadResultTag::Bytes.to_raw(),
             bytes: core::mem::MaybeUninit::new(value),
             local_delegate: core::mem::MaybeUninit::uninit(),
             redirect: core::mem::MaybeUninit::uninit(),
@@ -262,7 +273,7 @@ impl ReadResult {
 
     pub fn from_local_delegate(value: LocalDelegate) -> Self {
         Self {
-            tag: ReadResultTag::LocalDelegate,
+            tag: ReadResultTag::LocalDelegate.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             local_delegate: core::mem::MaybeUninit::new(value),
             redirect: core::mem::MaybeUninit::uninit(),
@@ -272,7 +283,7 @@ impl ReadResult {
 
     pub fn from_redirect(value: ReadRedirect) -> Self {
         Self {
-            tag: ReadResultTag::Redirect,
+            tag: ReadResultTag::Redirect.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             local_delegate: core::mem::MaybeUninit::uninit(),
             redirect: core::mem::MaybeUninit::new(value),
@@ -282,7 +293,7 @@ impl ReadResult {
 
     pub fn from_stream(value: ReadResultStream) -> Self {
         Self {
-            tag: ReadResultTag::Stream,
+            tag: ReadResultTag::Stream.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             local_delegate: core::mem::MaybeUninit::uninit(),
             redirect: core::mem::MaybeUninit::uninit(),
@@ -294,11 +305,13 @@ impl ReadResult {
 impl Drop for ReadResult {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                ReadResultTag::Bytes => self.bytes.assume_init_drop(),
-                ReadResultTag::LocalDelegate => self.local_delegate.assume_init_drop(),
-                ReadResultTag::Redirect => self.redirect.assume_init_drop(),
-                ReadResultTag::Stream => self.stream.assume_init_drop(),
+            match ReadResultTag::from_raw(self.tag) {
+                Some(ReadResultTag::Bytes) => self.bytes.assume_init_drop(),
+                Some(ReadResultTag::LocalDelegate) => self.local_delegate.assume_init_drop(),
+                Some(ReadResultTag::Redirect) => self.redirect.assume_init_drop(),
+                Some(ReadResultTag::Stream) => self.stream.assume_init_drop(),
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
@@ -329,11 +342,14 @@ pub enum WriteStepTag {
     Redirects = 1,
 }
 
+abi_discriminant!(WriteStepTag: u32 { Done, Redirects });
+
 /// What the plugin's `write` / `continue_write` returned this turn.
 #[repr(C)]
 #[derive(Debug)]
 pub struct WriteStep {
-    pub tag: WriteStepTag,
+    /// A [`WriteStepTag`] discriminant.
+    pub tag: u32,
     pub done: core::mem::MaybeUninit<WriteResult>,
     pub redirects: core::mem::MaybeUninit<WriteRedirectBatch>,
 }
@@ -343,7 +359,7 @@ unsafe impl Send for WriteStep {}
 impl WriteStep {
     pub fn from_done(value: WriteResult) -> Self {
         Self {
-            tag: WriteStepTag::Done,
+            tag: WriteStepTag::Done.to_raw(),
             done: core::mem::MaybeUninit::new(value),
             redirects: core::mem::MaybeUninit::uninit(),
         }
@@ -351,7 +367,7 @@ impl WriteStep {
 
     pub fn from_redirects(value: WriteRedirectBatch) -> Self {
         Self {
-            tag: WriteStepTag::Redirects,
+            tag: WriteStepTag::Redirects.to_raw(),
             done: core::mem::MaybeUninit::uninit(),
             redirects: core::mem::MaybeUninit::new(value),
         }
@@ -361,9 +377,11 @@ impl WriteStep {
 impl Drop for WriteStep {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                WriteStepTag::Done => self.done.assume_init_drop(),
-                WriteStepTag::Redirects => self.redirects.assume_init_drop(),
+            match WriteStepTag::from_raw(self.tag) {
+                Some(WriteStepTag::Done) => self.done.assume_init_drop(),
+                Some(WriteStepTag::Redirects) => self.redirects.assume_init_drop(),
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
@@ -374,7 +392,8 @@ impl Drop for WriteStep {
 #[repr(C)]
 #[derive(Debug)]
 pub struct BackendItemInfo {
-    pub kind: ObjectKindV1,
+    /// An [`ObjectKindV1`] discriminant.
+    pub kind: u8,
     pub etag: Optional<Str>,
     pub version: Optional<Str>,
     pub size: Optional<u64>,
@@ -384,7 +403,8 @@ pub struct BackendItemInfo {
     pub system_metadata: Optional<SystemMetadata>,
     pub user_metadata: Optional<UserMetadata>,
     pub modified_by: Optional<Str>,
-    pub etag_strength: EtagStrengthV1,
+    /// An [`EtagStrengthV1`] discriminant.
+    pub etag_strength: u8,
     /// See `crate::BackendItemInfo::versioned_address`. Tail-appended in ABI
     /// v19.
     pub versioned_address: Optional<Str>,

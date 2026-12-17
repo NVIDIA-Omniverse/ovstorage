@@ -76,7 +76,6 @@ class _Info:
 class _Page:
     def __init__(self, items: list[_Info]) -> None:
         self.items = items
-        self.next_page_token = None
 
 
 class _MatrixLeaf(ovstorage.LayerBase):

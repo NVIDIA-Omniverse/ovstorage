@@ -454,3 +454,80 @@ async fn a_hub_that_goes_away_is_unavailable_and_a_restart_reconnects() {
     handle.close().await.expect("the close succeeds");
     hub.wait_for_open_handles(0).await;
 }
+
+#[tokio::test]
+async fn a_lost_connection_is_signalled_its_leases_go_stale_and_reconnect_skips_the_cooldown() {
+    let (_dir, hub) = hub().await;
+    // A cooldown no test outlasts: only `reconnect` can dial through it.
+    let client = HubCacheClient::new(HubClientConfig {
+        endpoint: hub.endpoint(),
+        client_name: "fake-hub-test".to_string(),
+        timeout: Duration::from_secs(5),
+        cooldown: Duration::from_secs(3600),
+    });
+    fill(&client, "warm", "bin", b"warm bytes").await;
+    let ReadOpen::Opened(held) = client
+        .open_for_read("warm", "test", "bin")
+        .await
+        .expect("the open succeeds")
+    else {
+        panic!("a committed key opens for reading");
+    };
+    assert!(held.is_live());
+    let mut losses = client.connection_losses();
+    assert_eq!(*losses.borrow_and_update(), 0);
+
+    hub.drop_connections();
+    tokio::time::timeout(Duration::from_secs(5), losses.changed())
+        .await
+        .expect("the loss is signalled")
+        .expect("the client is alive");
+    assert_eq!(*losses.borrow_and_update(), 1);
+    assert!(
+        !held.is_live(),
+        "the hub dropped the lease with its connection"
+    );
+    hub.wait_for_open_handles(0).await;
+    // The lost connection started the cooldown, so an ordinary call fails
+    // fast, and `reconnect` dials through it.
+    assert!(client.unavailable());
+    client.reconnect().await.expect("the hub is listening");
+    let ReadOpen::Opened(again) = client
+        .open_for_read("warm", "test", "bin")
+        .await
+        .expect("the reconnected client opens")
+    else {
+        panic!("the entry is still cached");
+    };
+    assert!(again.is_live());
+    assert!(!held.is_live());
+    // The stale handle releases nothing; the live one releases its lease.
+    drop(held);
+    again.close().await.expect("the close succeeds");
+    client.quiesce().await;
+    hub.wait_for_open_handles(0).await;
+    assert!(!losses.has_changed().expect("the client is alive"));
+}
+
+#[tokio::test]
+async fn eviction_takes_only_entries_no_client_holds() {
+    let (_dir, hub) = hub().await;
+    let client = client_for(&hub);
+    fill(&client, "held", "bin", b"held bytes").await;
+    fill(&client, "free", "bin", b"free bytes").await;
+    let ReadOpen::Opened(handle) = client
+        .open_for_read("held", "test", "bin")
+        .await
+        .expect("the open succeeds")
+    else {
+        panic!("a committed key opens for reading");
+    };
+
+    assert_eq!(hub.evict_unleased(), 1);
+    assert_eq!(hub.entry("free"), None);
+    assert!(handle.path().exists());
+
+    handle.close().await.expect("the close succeeds");
+    assert_eq!(hub.evict_unleased(), 1);
+    assert_eq!(hub.entry("held"), None);
+}

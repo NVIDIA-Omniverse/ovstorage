@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// A C++17 host, built as a shared library, that owns its ovstorage stack: it
-// includes only host.hpp, openusd_host.hpp and ovstorage's C header, and links
-// ovstorage::usd_resolver_host from the installed package.
+// This C++17 host compiles ovstorage's C sources into its shared library and
+// links ovstorage::usd_resolver_openusd to pass the plugin an exported stack.
 
 #include "ovstorage_usd_resolver/host.hpp"
 #include "ovstorage_usd_resolver/openusd_host.hpp"
@@ -40,34 +39,41 @@ OVS_INSTALLED_HOST_EXPORT int ovs_installed_host_consumer_run(const char* plugin
     const std::string config = "[ovstorage]\nroot = \"file\"\n\n[ovstorage.layers.file]\n\n"
                                "[[ovstorage.connections]]\nbackend_kind = \"file\"\nconfig = { root = '"
         + std::string(fileRoot) + "' }\n";
-    OvStorage_Error error{};
-    OvStorage_StackConfig* stackConfig = nullptr;
-    OvStorage_Registry* registry = ovstorage_registry_create();
-    OvStorage_LayerHandle* stack = nullptr;
+    ovstorage_error_t error{};
+    ovstorage_stack_config_t* stackConfig = nullptr;
+    ovstorage_registry_t* registry = ovstorage_create_registry();
+    ovstorage_layer_handle_t* stack = nullptr;
     const bool built = registry
-        && ovstorage_stack_config_from_toml_str(config.c_str(), &stackConfig, &error) == OvStorage_Status_Ok
-        && ovstorage_stack_build_from_config(stackConfig, registry, nullptr, &stack, &error) == OvStorage_Status_Ok;
-    if (!built)
+        && ovstorage_create_stack_config_from_toml_string(config.c_str(), &stackConfig, &error) == OVSTORAGE_STATUS_OK
+        && ovstorage_build_stack_from_config_sync(stackConfig, registry, nullptr, &stack, &error) == OVSTORAGE_STATUS_OK;
+    OvStoragePlugin_LayerHandle exported{};
+    if (!built || ovstorage_export_handle(stack, &exported, &error) != OVSTORAGE_STATUS_OK)
     {
-        const char* message = ovstorage_error_message(&error);
-        std::cerr << "stack build failed: " << (message ? message : "no error message") << '\n';
-        ovstorage_error_clear(&error);
-        ovstorage_stack_config_destroy(stackConfig);
-        ovstorage_registry_destroy(registry);
+        const char* message = ovstorage_get_error_message(&error);
+        std::cerr << (built ? "stack export failed: " : "stack build failed: ")
+                  << (message ? message : "no error message") << '\n';
+        ovstorage_clear_error(&error);
+        ovstorage_destroy_layer_handle(stack);
+        ovstorage_destroy_stack_config(stackConfig);
+        ovstorage_destroy_registry(registry);
         return 1;
     }
 
-    // The runtime keeps its own reference, so the host's handle can go first.
-    auto created = resolver::createRuntimeForStack(stack);
-    ovstorage_layer_handle_destroy(stack);
-    ovstorage_stack_config_destroy(stackConfig);
-    ovstorage_registry_destroy(registry);
-    if (!created.ok() || !created.runtime)
+    auto created = resolver::createStorageForSharedStack(exported);
+    if (created.status.code == resolver::StorageErrorCode::InvalidArgument)
+    {
+        // Only this refusal leaves the exported handle with the host.
+        exported.vtable->drop(exported.state);
+    }
+    ovstorage_destroy_layer_handle(stack);
+    ovstorage_destroy_stack_config(stackConfig);
+    ovstorage_destroy_registry(registry);
+    if (!created.ok() || !created.storage)
     {
         std::cerr << "adopt: " << created.status.message << '\n';
         return 1;
     }
-    if (resolver::makeContext(created.runtime, "installed-host-consumer").IsEmpty())
+    if (resolver::makeContext(created.storage, "installed-host-consumer").IsEmpty())
     {
         std::cerr << "empty context\n";
         return 1;

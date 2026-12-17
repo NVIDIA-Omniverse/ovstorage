@@ -3,7 +3,10 @@
 
 //! Loads the crate's cdylib via `dlopen` and exercises an end-to-end
 //! vtable-slot slice across the ABI-v2 plugin FFI. The cdylib path is
-//! set by `build.rs` as `OVSTORAGE_PLUGIN_TEST_SO`.
+//! resolved beside the running test binary using the filename from `build.rs`.
+
+#[path = "../../ovstorage/tests/support/identity_stack.rs"]
+mod identity_stack;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -18,7 +21,20 @@ use ovstorage_plugin_test::{
     Route, ScenarioRegistry, ScriptedResponse, start_responder_with_redirect,
 };
 
-const PLUGIN_PATH: &str = env!("OVSTORAGE_PLUGIN_TEST_SO");
+// Cargo can reuse build-script output after target/ moves to another checkout.
+// Use only the platform filename from build.rs and resolve the profile directory
+// beside this running test binary, which Cargo places in <profile>/deps/.
+fn plugin_path() -> std::path::PathBuf {
+    let executable = std::env::current_exe().expect("test executable path");
+    let profile_dir = executable
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("test executable is under <profile>/deps");
+    let filename = std::path::Path::new(env!("OVSTORAGE_PLUGIN_TEST_SO"))
+        .file_name()
+        .expect("test plugin filename");
+    profile_dir.join(filename)
+}
 
 /// Host substrate is set-once-per-process; tests share one auth_dir
 /// and isolate via unique connection IDs.
@@ -34,11 +50,10 @@ fn shared_substrate_auth_dir() -> &'static tempfile::TempDir {
 async fn open_stack() -> Arc<Stack> {
     let _ = shared_substrate_auth_dir();
     // SAFETY: the test harness intentionally opts into this test-only plugin.
-    let mut factories =
-        unsafe { ovstorage::load_layer_plugin(PLUGIN_PATH, true) }.expect("load test layer plugin");
-    let plugin_dir = std::path::Path::new(PLUGIN_PATH)
-        .parent()
-        .expect("test plugin path has a parent");
+    let mut factories = unsafe { ovstorage::load_layer_plugin(plugin_path(), true) }
+        .expect("load test layer plugin");
+    let plugin_path = plugin_path();
+    let plugin_dir = plugin_path.parent().expect("test plugin path has a parent");
     for stem in ["ovstorage_plugin_core", "ovstorage_plugin_http"] {
         let path = plugin_dir.join(format!(
             "{}{stem}{}",
@@ -54,6 +69,8 @@ async fn open_stack() -> Arc<Stack> {
     }
     ovstorage::host::build_stack(
         &StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("redirect_follower".into()),
             layers: HashMap::from([
                 (
@@ -81,6 +98,7 @@ async fn open_stack() -> Arc<Stack> {
                 ),
             ]),
             connections: Vec::new(),
+            ..Default::default()
         },
         factories,
     )
@@ -94,8 +112,8 @@ async fn open_stack() -> Arc<Stack> {
 async fn open_stack_with(layer_config: &[(&str, &str)]) -> Arc<Stack> {
     let _ = shared_substrate_auth_dir();
     // SAFETY: the test harness intentionally opts into this test-only plugin.
-    let factories =
-        unsafe { ovstorage::load_layer_plugin(PLUGIN_PATH, true) }.expect("load test layer plugin");
+    let factories = unsafe { ovstorage::load_layer_plugin(plugin_path(), true) }
+        .expect("load test layer plugin");
     let config: HashMap<String, toml::Value> = layer_config
         .iter()
         .map(|(key, value)| {
@@ -107,6 +125,8 @@ async fn open_stack_with(layer_config: &[(&str, &str)]) -> Arc<Stack> {
         .collect();
     ovstorage::host::build_stack(
         &StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("test".into()),
             layers: HashMap::from([(
                 "test".into(),
@@ -117,6 +137,7 @@ async fn open_stack_with(layer_config: &[(&str, &str)]) -> Arc<Stack> {
                 },
             )]),
             connections: Vec::new(),
+            ..Default::default()
         },
         factories,
     )
@@ -185,15 +206,16 @@ async fn dlopen_round_trip_through_in_memory_store() {
     assert_eq!(bytes, b"hello");
 
     let listing = stack
-        .list_page(prefix.clone(), ListOptions::default(), None)
+        .list_collect(prefix.clone(), ListOptions::default(), usize::MAX, None)
         .await
         .expect("list");
+    assert!(!listing.truncated);
     assert!(listing.items.iter().any(|item| item.address == object));
 }
 
 /// The shared list-stream scenario runs against the loaded test plugin, not
 /// its in-process Rust type, so every stream entry and the cancellation frame
-/// cross the v17 pull-iterator ABI.
+/// cross the pull-iterator ABI.
 #[tokio::test]
 async fn dlopen_list_stream_conformance_scenario() {
     let stack = open_stack().await;
@@ -646,7 +668,7 @@ async fn dlopen_an_unattributed_single_target_plugin_is_filled_in_everywhere() {
 #[test]
 fn dlopen_test_plugin_is_rejected_without_allow_flag() {
     let _ = shared_substrate_auth_dir();
-    let result = unsafe { ovstorage::load_layer_plugin(PLUGIN_PATH, false) };
+    let result = unsafe { ovstorage::load_layer_plugin(plugin_path(), false) };
     let error = result.err().expect("loader must reject test_only plugin");
     assert_eq!(
         error.code(),
@@ -668,7 +690,8 @@ fn dlopen_test_plugin_is_rejected_without_allow_flag() {
 fn bulk_load_skips_test_plugin_without_allow_flag() {
     let _ = shared_substrate_auth_dir();
     let staging = tempfile::tempdir().expect("staging tempdir");
-    let plugin_src = std::path::Path::new(PLUGIN_PATH);
+    let plugin_path = plugin_path();
+    let plugin_src = plugin_path.as_path();
     let plugin_name = plugin_src.file_name().expect("plugin filename");
     std::fs::copy(plugin_src, staging.path().join(plugin_name))
         .expect("copy test plugin into staging dir");
@@ -711,4 +734,111 @@ async fn next_action_crosses_the_plugin_abi() {
         "the plugin's recovery hint must reach the host across the .so \
          boundary, not be dropped with the plugin's copy of the codec"
     );
+}
+
+#[tokio::test]
+async fn dlopen_read_identity_scenarios() {
+    let stack = open_stack_with(&[]).await;
+    let prefix = add_connection(&stack, &[]).await;
+    let registry = ScenarioRegistry::with_defaults();
+    for name in ["pinned-read", "byte-cache-outcome", "strong-etag-content"] {
+        let entry = identity_stack::drive(
+            registry.get(name).unwrap(),
+            stack.clone(),
+            prefix.join(name).unwrap(),
+            &(),
+        )
+        .await;
+        assert!(entry.is_pass(), "{name}: {:?}", entry.outcome);
+    }
+}
+
+#[tokio::test]
+async fn in_process_drivers_distinguish_faults_and_cache_rejections() {
+    use ovstorage_plugin::{BackendFactory, LayerConfig};
+    use ovstorage_plugin_test::{ScenarioOutcome, TestLayerFactory};
+    let registry = ScenarioRegistry::with_defaults();
+    for (name, fault, expected) in [
+        ("pinned-read", "", ""),
+        ("strong-etag-content", "", ""),
+        ("byte-cache-outcome", "", ""),
+        ("pinned-read", "empty-match", "read returned"),
+        ("pinned-read", "bare-refusal", "expected identity refusal"),
+        ("pinned-read", "unchecked-redirect", "stale pin accepted"),
+        (
+            "strong-etag-content",
+            "reused-strong",
+            "identifies different bytes",
+        ),
+        ("byte-cache-outcome", "unspecified", "unspecified_etag"),
+        (
+            "byte-cache-outcome",
+            "split-spelling",
+            "cache gave no reason",
+        ),
+    ] {
+        let mut cfg = LayerConfig::from([(
+            "test_root".into(),
+            ConfigValue::String("test://fixture/".into()),
+        )]);
+        if !fault.is_empty() {
+            cfg.insert(
+                "test_identity_fault".into(),
+                ConfigValue::String(fault.into()),
+            );
+        }
+        let origin = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        if fault == "unchecked-redirect" {
+            let store = origin.clone();
+            let http = ovstorage_plugin_test::ScriptedHttpServer::spawn_handler(move |_| {
+                let (bytes, etag) = store.lock().unwrap().clone();
+                ovstorage_plugin_test::CannedHttpResponse::new("200 OK", bytes)
+                    .with_header("x-identity", etag)
+            });
+            cfg.insert(
+                "test_redirect_url".into(),
+                ConfigValue::String(http.endpoint().into()),
+            );
+        }
+        let layer = TestLayerFactory::default()
+            .create_backend("test", &cfg, None)
+            .await
+            .unwrap();
+        let entry = identity_stack::drive(
+            registry.get(name).unwrap(),
+            layer,
+            "test://fixture/object".parse().unwrap(),
+            &RedirectSeed(origin),
+        )
+        .await;
+        match entry.outcome {
+            ScenarioOutcome::Passed => assert!(expected.is_empty(), "{fault} passed"),
+            ScenarioOutcome::Skipped { reason } => {
+                assert_eq!(fault, "unspecified");
+                assert_eq!(reason, expected);
+            }
+            ScenarioOutcome::Failed { reason } => assert!(
+                !expected.is_empty() && fault != "unspecified" && reason.contains(expected),
+                "{name} {fault}: {reason}"
+            ),
+        }
+    }
+}
+
+struct RedirectSeed(Arc<std::sync::Mutex<(String, String)>>);
+#[async_trait::async_trait]
+impl ovstorage_plugin_test::identity::IdentitySeed for RedirectSeed {
+    async fn put(
+        &self,
+        layer: &dyn ovstorage_plugin::Layer,
+        addr: &Url,
+        bytes: &[u8],
+    ) -> ovstorage_plugin::Result<Option<ovstorage_plugin::ObjectInfo>> {
+        let info = ().put(layer, addr, bytes).await?.unwrap();
+        *self.0.lock().unwrap() = (
+            String::from_utf8(bytes.to_vec()).unwrap(),
+            info.etag.clone().unwrap(),
+        );
+        Ok(Some(info))
+    }
 }

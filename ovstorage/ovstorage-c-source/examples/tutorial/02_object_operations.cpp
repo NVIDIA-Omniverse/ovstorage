@@ -36,13 +36,13 @@ int main()
     if (!tutorial::ok("stat", stated)) return 1;
     std::cout << "stat: " << stated.value().size() << " bytes\n";
 
-    // list operates on a directory-like prefix. The returned view owns this
-    // page, so addresses are read while `listed` remains in scope.
-    auto listed = ovstorage::sync_wait(storage.list(root));
+    // list_stream operates on a directory-like prefix and delivers entries
+    // incrementally, so no page or continuation token is exposed.
+    auto listed = ovstorage::sync_wait(storage.list_stream(
+        root, {}, nullptr, [](const ovstorage::InfoView& info) {
+            std::cout << "list: " << info.address() << '\n';
+        }));
     if (!tutorial::ok("list", listed)) return 1;
-    for (std::size_t index = 0; index < listed.value().size(); ++index) {
-        std::cout << "list: " << listed.value().address(index) << '\n';
-    }
 
     // delete_object targets this exact address; it does not recursively remove
     // the connection root or other objects that share the prefix.

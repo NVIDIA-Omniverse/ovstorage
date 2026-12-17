@@ -35,7 +35,7 @@ use ovstorage_plugin::*;
 
 use crate::auth::Authenticator;
 use crate::{
-    DEFAULT_ENDPOINT, GcsBackend, GcsConnectionConfig, build_http_client, gcs_capabilities,
+    DEFAULT_ENDPOINT, GcsBackend, GcsConnectionConfig, build_http_clients, gcs_capabilities,
     optional_int, optional_text,
 };
 
@@ -150,12 +150,14 @@ fn optional_endpoint(policy: &LayerConfig, layer_name: &str) -> Result<Option<Ur
             "must not embed credentials in the URL",
         ));
     }
-    let parsed = address::parse(&raw).map_err(|error| {
-        endpoint_refused(
-            layer_name,
-            &format!("must be an absolute URL: {}", error.message()),
-        )
-    })?;
+    let parsed = address::ConfigAddress::scope(&raw)
+        .map(address::ConfigAddress::into_url)
+        .map_err(|error| {
+            endpoint_refused(
+                layer_name,
+                &format!("must be an absolute URL: {}", error.message()),
+            )
+        })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(endpoint_refused(layer_name, "must use http or https"));
     }
@@ -208,10 +210,15 @@ fn raw_authority(raw: &str) -> &str {
 /// backend the fallback mints: the credential is the same literal nothing for
 /// all of them, and a per-bucket client would only multiply connection pools.
 pub(crate) struct GcsSchemeFallback {
+    content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
+    cache_http: Option<crate::content_cache::CacheClient>,
     root: RootInfo,
     endpoint: Option<String>,
     http: reqwest::Client,
     auth: Arc<Authenticator>,
+    /// Stack product token, stamped on every per-bucket config so the
+    /// redirects a fallback backend mints carry it as its client does.
+    product_token: Option<String>,
     cache: FallbackCache<String, GcsBackend>,
 }
 
@@ -227,8 +234,10 @@ impl GcsSchemeFallback {
     /// client with the same ranged-read support.
     pub(crate) fn new(
         policy: FallbackPolicy,
+        product_token: Option<String>,
         layer_kind: &str,
         icon: Option<Vec<u8>>,
+        content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
     ) -> Result<Self> {
         let endpoint = policy
             .endpoint
@@ -238,8 +247,7 @@ impl GcsSchemeFallback {
         // stands in for the buckets the fallback will meet.
         let placeholder =
             GcsConnectionConfig::anonymous_for_bucket("placeholder", endpoint.clone())?;
-        let mut capabilities = read_only_capabilities(gcs_capabilities(&placeholder));
-        capabilities.supports_list_stream = true;
+        let capabilities = read_only_capabilities(gcs_capabilities(&placeholder));
         let mut root = scheme_fallback_root(SCHEME, layer_kind, capabilities, icon)?;
         // The shared constructor does not know the backend, so it leaves the
         // strategy at its default. The fallback mints the same `GcsBackend` a
@@ -248,7 +256,8 @@ impl GcsSchemeFallback {
         // would look less capable through the fallback than through a
         // connection, and the direct and brokered answers could disagree.
         root.range_read_strategy = RangeReadStrategy::Native;
-        let http = build_http_client()?;
+        let (http, cache_http) =
+            build_http_clients(content_cache.as_ref(), product_token.as_deref())?;
         // A literal empty bundle is the whole of the anonymity guarantee: the
         // authenticator resolves it to `CredentialSource::Anonymous` and runs no
         // discovery chain, so no ADC file, no metadata server and no
@@ -258,7 +267,10 @@ impl GcsSchemeFallback {
             root,
             endpoint,
             http,
+            cache_http,
+            content_cache,
             auth,
+            product_token,
             cache: FallbackCache::new(policy.max_backends, policy.mints_per_minute),
         })
     }
@@ -345,10 +357,18 @@ impl GcsSchemeFallback {
     /// the endpoint is judged, and the client is assembled from the shared
     /// parts. The first-touch log names the bucket origin only — never a key.
     fn mint(&self, bucket: &str) -> Result<GcsBackend> {
-        let config = GcsConnectionConfig::anonymous_for_bucket(bucket, self.endpoint.clone())?;
+        let mut config = GcsConnectionConfig::anonymous_for_bucket(bucket, self.endpoint.clone())?
+            .with_product_token(self.product_token.clone());
+        config.content_cache = self.content_cache.clone();
         let endpoint = address::parse(self.endpoint())?;
         refuse_instance_metadata(&endpoint)?;
-        let backend = GcsBackend::new(config.clone(), self.http.clone(), self.auth.clone());
+        let backend = GcsBackend::new(
+            config.clone(),
+            self.http.clone(),
+            self.cache_http.clone(),
+            self.auth.clone(),
+            &Default::default(),
+        );
         tracing::info!(
             target: "ovstorage.fallback",
             scheme = SCHEME,
@@ -394,7 +414,7 @@ mod tests {
 
     fn built(policy_table: LayerConfig) -> GcsSchemeFallback {
         let policy = FallbackPolicy::parse(&policy_table, "gcs").expect("policy parses");
-        GcsSchemeFallback::new(policy, "gcs", None).expect("fallback builds")
+        GcsSchemeFallback::new(policy, None, "gcs", None, None).expect("fallback builds")
     }
 
     #[test]
@@ -565,7 +585,7 @@ mod tests {
             "the fallback root advertises what a connection root does"
         );
         let caps = &root.capabilities;
-        assert!(caps.supports_list && caps.supports_list_stream);
+        assert!(caps.supports_list);
         assert!(caps.supports_version_listing && caps.supports_access_check);
         assert!(!caps.supports_write && !caps.supports_write_stream);
         assert!(!caps.supports_write_redirect && !caps.supports_delete);

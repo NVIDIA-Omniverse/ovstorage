@@ -81,18 +81,18 @@ impl BrokerClientTransport for Broker {
         &self,
         prefix: Url,
         options: ovstorage::ListOptions,
-    ) -> ovstorage::Result<ovstorage::ListPage> {
+    ) -> ovstorage::Result<ovstorage::ListStream> {
         let context = default_context();
-        Broker::list(self, &context, prefix, options).await
+        Broker::list(self, &context, prefix, options, None).await
     }
 
     async fn list_versions(
         &self,
         address: Url,
         options: ovstorage::ListVersionsOptions,
-    ) -> ovstorage::Result<Vec<ovstorage::ObjectInfo>> {
+    ) -> ovstorage::Result<ovstorage::ListStream> {
         let context = default_context();
-        Broker::list_versions(self, &context, address, options).await
+        Broker::list_versions(self, &context, address, options, None).await
     }
 
     async fn get_latest_version(&self, address: Url) -> ovstorage::Result<ovstorage::ObjectInfo> {

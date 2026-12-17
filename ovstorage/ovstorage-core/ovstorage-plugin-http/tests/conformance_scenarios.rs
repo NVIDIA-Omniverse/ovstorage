@@ -10,14 +10,16 @@
 //! scenarios assert the observable outcome (success shape or the exact
 //! `failure_contract` error code) and push `ScenarioReport::passed`.
 //!
-//! Anonymous HTTP is read-only: `HttpBackend::capabilities()` is the
-//! empty set and only `stat` + `read` are implemented. Applicability is
+//! Anonymous HTTP is read-only: only `stat` + `read` are implemented. Applicability is
 //! decided from the registry's own gating metadata — a scenario whose
 //! `required_capabilities` or `required_profile` floor demands a
 //! capability the plugin does not advertise SKIPs with the missing bit
 //! named. The `capability-gate-*-unsupported` family DRIVES instead:
 //! with every optional bit disabled, the typed `Unsupported` refusal is
 //! the plugin's shipped contract, not a test configuration.
+
+#[path = "../../ovstorage/tests/support/identity_stack.rs"]
+mod identity_stack;
 
 use std::collections::HashMap;
 
@@ -32,8 +34,9 @@ use ovstorage_plugin::{
 };
 use ovstorage_plugin_http::{HttpBackend, HttpBackendLayerFactory};
 use ovstorage_plugin_test::{
-    CAPABILITY_GATE_SCENARIOS, CannedHttpResponse, ConformanceReport, FailureContract, Scenario,
-    ScenarioRegistry, ScenarioReport, ScenarioRunner, ScriptedHttpServer,
+    CAPABILITY_GATE_SCENARIOS, CannedHttpResponse, ConformanceReport, FailureContract, OutcomePin,
+    Scenario, ScenarioOutcomeMap, ScenarioRegistry, ScenarioReport, ScenarioRunner,
+    ScriptedHttpServer,
 };
 
 // === Layer / connection helpers ===
@@ -53,6 +56,11 @@ async fn empty_layer() -> LayerHandle {
 /// both halves of that split.
 async fn connected_layer(response: CannedHttpResponse) -> (LayerHandle, ScriptedHttpServer) {
     let server = ScriptedHttpServer::spawn(response);
+    let layer = connect(&server).await;
+    (layer, server)
+}
+
+async fn connect(server: &ScriptedHttpServer) -> LayerHandle {
     let layer = empty_layer().await;
     let mut config = HashMap::new();
     config.insert(
@@ -85,7 +93,7 @@ async fn connected_layer(response: CannedHttpResponse) -> (LayerHandle, Scripted
         0,
         "an anonymous connection add must not reach the wire"
     );
-    (layer, server)
+    layer
 }
 
 fn object_address(server: &ScriptedHttpServer, key: &str) -> Url {
@@ -110,6 +118,8 @@ fn advertises(caps: &Capabilities, requirement: &str) -> bool {
         "supports_if_match_write" => caps.supports_if_match_write,
         "supports_no_overwrite_write" => caps.supports_no_overwrite_write,
         "supports_native_metadata_patch" => caps.supports_native_metadata_patch,
+        "supports_copy" => caps.supports_copy,
+        "supports_rename" => caps.supports_rename,
         "supports_server_side_copy" => caps.supports_server_side_copy,
         "supports_server_side_rename" => caps.supports_server_side_rename,
         "supports_atomic_rename" => caps.supports_atomic_rename,
@@ -118,6 +128,7 @@ fn advertises(caps: &Capabilities, requirement: &str) -> bool {
         "supports_write_stream" => caps.supports_write_stream,
         "supports_write_redirect" => caps.supports_write_redirect,
         "supports_delete" => caps.supports_delete,
+        "supports_if_match_delete" => caps.supports_if_match_delete,
         "supports_list" => caps.supports_list,
         "supports_recursive_list" => caps.supports_recursive_list,
         "supports_create_directory" => caps.supports_create_directory,
@@ -138,8 +149,8 @@ fn slot_requirement(slot: &str) -> Option<&'static str> {
         "write_redirect" | "continue_write" => Some("supports_write_redirect"),
         "delete" => Some("supports_delete"),
         "list" => Some("supports_list"),
-        "copy" => Some("supports_server_side_copy"),
-        "rename" => Some("supports_server_side_rename"),
+        "copy" => Some("supports_copy"),
+        "rename" => Some("supports_rename"),
         "create_directory" => Some("supports_create_directory"),
         "delete_directory" => Some("supports_delete_directory"),
         "list_versions" => Some("supports_version_listing"),
@@ -179,6 +190,13 @@ fn unmet_requirement(scenario: &Scenario) -> Option<&'static str> {
     }
     let profile_floor = scenario.required_profile.capabilities();
     for &slot in scenario.vtable_slots {
+        // The scripted origin supplies the object for this read-only probe;
+        // the registry's setup write does not require an HTTP mutation.
+        if (scenario.name == "read-if-match-stale" && slot == "write")
+            || scenario.name == "strong-etag-content"
+        {
+            continue;
+        }
         if unsupported_refusal_slot(scenario) == Some(slot) {
             continue;
         }
@@ -305,6 +323,57 @@ async fn drive_read_streamed_empty(scenario: &Scenario) -> ScenarioReport {
         return fail(scenario, "read must be exactly one GET request".into());
     }
     pass(scenario)
+}
+
+/// A scripted 412 refuses the supplied validator before returning any bytes.
+async fn drive_read_if_match_stale(scenario: &Scenario) -> ScenarioReport {
+    let (layer, server) = connected_layer(
+        CannedHttpResponse::new("412 Precondition Failed", "")
+            .with_header("ETag", "\"current-etag\""),
+    )
+    .await;
+    let result = layer
+        .read(
+            Request::new(ReadRequest {
+                address: object_address(&server, "obj.txt"),
+                options: ReadOptions {
+                    if_match: Some("stale-etag".into()),
+                    ..ReadOptions::default()
+                },
+            }),
+            None,
+        )
+        .await;
+    let requests = server.requests();
+    if requests.len() != 1 || !requests[0].starts_with("GET /obj.txt ") {
+        return fail(
+            scenario,
+            format!("expected one GET for the stale read, got {requests:?}"),
+        );
+    }
+    match result {
+        Err(err) if err.code() == ErrorCode::PreconditionFailed => {
+            if err.context()
+                != Some(&ovstorage_plugin::ErrorContext::Identity {
+                    new_etag: Some("current-etag".into()),
+                })
+            {
+                return fail(
+                    scenario,
+                    format!("expected current identity context, got {err:?}"),
+                );
+            }
+            pass(scenario)
+        }
+        Err(err) => fail(
+            scenario,
+            format!("expected PreconditionFailed on read, got {err:?}"),
+        ),
+        Ok(result) => fail(
+            scenario,
+            format!("stale read unexpectedly succeeded: {result:?}"),
+        ),
+    }
 }
 
 /// Shared driver for every scenario whose contract is a typed
@@ -457,9 +526,8 @@ async fn invoke_slot(layer: &LayerHandle, server: &ScriptedHttpServer, method: &
 #[tokio::test]
 async fn conformance_scenarios_cover_the_registry() {
     let registry = ScenarioRegistry::with_defaults();
-    let runner = ScenarioRunner::new(&registry);
+    let runner = ScenarioRunner::for_roots(&registry, &[HttpBackend::capabilities()]);
     let mut report = ConformanceReport::new();
-    let mut driven: Vec<&'static str> = Vec::new();
 
     for scenario in registry.iter() {
         // Applicability gate first: any scenario demanding a capability
@@ -477,34 +545,24 @@ async fn conformance_scenarios_cover_the_registry() {
             .find(|(name, _)| *name == scenario.name)
             .map(|&(_, slot)| slot);
         let entry = match scenario.name {
-            "stat-basic-objectinfo" => {
-                driven.push(scenario.name);
-                drive_stat_basic_objectinfo(scenario).await
+            "pinned-read" | "byte-cache-outcome" | "strong-etag-content" => {
+                drive_identity(scenario).await
             }
-            "stat-not-found" => {
-                driven.push(scenario.name);
-                drive_stat_not_found(scenario).await
-            }
-            "read-streamed-empty" => {
-                driven.push(scenario.name);
-                drive_read_streamed_empty(scenario).await
-            }
+            "stat-basic-objectinfo" => drive_stat_basic_objectinfo(scenario).await,
+            "stat-not-found" => drive_stat_not_found(scenario).await,
+            "read-streamed-empty" => drive_read_streamed_empty(scenario).await,
+            "read-if-match-stale" => drive_read_if_match_stale(scenario).await,
             // Anonymous HTTP is read-only by construction; `write` is the
             // contract's probed mutation.
             "readonly-connection-rejects-mutations" => {
-                driven.push(scenario.name);
                 drive_unsupported_refusal(scenario, "write").await
             }
             // The stable gate id: `delete` is genuinely unsupported here,
             // so the layer's own capability refusal is observed directly.
-            "compat-gates-v1-capability" => {
-                driven.push(scenario.name);
-                drive_unsupported_refusal(scenario, "delete").await
-            }
+            "compat-gates-v1-capability" => drive_unsupported_refusal(scenario, "delete").await,
             // Backend-side: this layer itself must refuse `materialize`, which
             // is observable here without any host wrapper above it.
             "materialize-unsupported-without-cache" => {
-                driven.push(scenario.name);
                 drive_unsupported_refusal(scenario, "materialize").await
             }
             "metadata-unsupported-not-called" => runner.skip(
@@ -516,10 +574,7 @@ async fn conformance_scenarios_cover_the_registry() {
                 // capability-gate-<op>-unsupported: the plugin ships with
                 // every optional bit disabled, so the self-gate refusal is
                 // its real contract rather than a test knob.
-                Some(slot) => {
-                    driven.push(scenario.name);
-                    drive_unsupported_refusal(scenario, slot).await
-                }
+                Some(slot) => drive_unsupported_refusal(scenario, slot).await,
                 None => runner.skip(
                     scenario.name,
                     "no provider driver wired; extend tests/conformance_scenarios.rs",
@@ -549,27 +604,51 @@ async fn conformance_scenarios_cover_the_registry() {
         "skips must be visible in the rendered report"
     );
 
-    // Pin the driven set so silently-lost coverage fails loudly.
-    driven.sort_unstable();
-    assert_eq!(
-        driven,
-        vec![
-            "capability-gate-check-access-unsupported",
-            "capability-gate-create-directory-unsupported",
-            "capability-gate-delete-directory-unsupported",
-            "capability-gate-delete-unsupported",
-            "capability-gate-list-versions-unsupported",
-            "capability-gate-update-metadata-unsupported",
-            "capability-gate-watch-directory-unsupported",
-            "capability-gate-write-redirect-unsupported",
-            "compat-gates-v1-capability",
-            "materialize-unsupported-without-cache",
-            "read-streamed-empty",
-            "readonly-connection-rejects-mutations",
-            "stat-basic-objectinfo",
-            "stat-not-found",
+    ScenarioOutcomeMap::from_report(&report).assert_pinned(
+        &registry,
+        &[
+        ("capability-gate-check-access-unsupported", OutcomePin::Pass),
+        ("capability-gate-create-directory-unsupported", OutcomePin::Pass),
+        ("capability-gate-delete-directory-unsupported", OutcomePin::Pass),
+        ("capability-gate-delete-unsupported", OutcomePin::Pass),
+        ("capability-gate-list-versions-unsupported", OutcomePin::Pass),
+        ("capability-gate-update-metadata-unsupported", OutcomePin::Pass),
+        ("capability-gate-watch-directory-unsupported", OutcomePin::Pass),
+        ("capability-gate-write-redirect-unsupported", OutcomePin::Pass),
+        ("compat-gates-v1-capability", OutcomePin::Pass),
+        ("copy-to-self-preserves-content", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_copy`")),
+        ("delete-directory-on-file-type-mismatch", OutcomePin::Skip("read-only anonymous HTTP does not advertise `has_real_directories`")),
+        ("delete-existing-object", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write`")),
+        ("delete-missing-is-ok", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_delete`")),
+        ("delete-on-directory-type-mismatch", OutcomePin::Skip("read-only anonymous HTTP does not advertise `has_real_directories`")),
+        ("list-entry-fields-match-listing", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_list`")),
+        ("list-on-file-type-mismatch", OutcomePin::Skip("read-only anonymous HTTP does not advertise `has_real_directories`")),
+        ("list-one-level-vs-recursive", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+        ("list-stream-parity-and-cancel", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_list`")),
+        ("materialize-unsupported-without-cache", OutcomePin::Pass),
+        ("metadata-unsupported-not-called", OutcomePin::Skip("recorder-based negative assertion; expected_calls verification is test-backend-only")),
+        ("protocol-slots-pass-through", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write_redirect`")),
+        ("read-if-match-stale", OutcomePin::Pass),
+        ("read-on-directory-type-mismatch", OutcomePin::Skip("read-only anonymous HTTP does not advertise `has_real_directories`")),
+        ("read-streamed-empty", OutcomePin::Pass),
+        ("readonly-connection-rejects-mutations", OutcomePin::Pass),
+        ("rename-no-overwrite-existing", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_rename`")),
+        ("retry-never-replays-continue-write", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write_redirect`")),
+        ("pinned-read", OutcomePin::Skip("read reports no etag to compare")),
+            ("byte-cache-outcome", OutcomePin::Skip("no_etag")),
+            ("strong-etag-content", OutcomePin::Pass),
+            ("stat-basic-objectinfo", OutcomePin::Pass),
+        ("stat-not-found", OutcomePin::Pass),
+        ("watch-concurrent-cross-prefix-no-split", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_watch_directory`")),
+        ("watch-directory-option-superset", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_watch_directory`")),
+        ("write-creates-missing-ancestors", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write`")),
+        ("write-done-inline", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write`")),
+        ("write-if-match-stale", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_if_match_write`")),
+        ("write-no-overwrite-existing", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_no_overwrite_write`")),
+        ("write-redirect-commits-on-done", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write_redirect`")),
+        ("write-redirect-nothing-observable-mid-flight", OutcomePin::Skip("read-only anonymous HTTP does not advertise `supports_write_redirect`")),
+
         ],
-        "the driven scenario set changed; update the pin deliberately"
     );
 }
 
@@ -622,4 +701,53 @@ async fn a_credentialed_add_probes_the_origin_exactly_once() {
         "a credentialed add spends exactly one probe: {:?}",
         server.requests()
     );
+}
+
+// RFC 9110 §8.8.3: HEAD and GET may carry an opaque representation tag.
+// A GET is also allowed to omit metadata sent on HEAD.
+#[derive(Default, Clone)]
+struct Origin(std::sync::Arc<std::sync::Mutex<(usize, String)>>);
+#[async_trait::async_trait]
+impl ovstorage_plugin_test::identity::IdentitySeed for Origin {
+    async fn put(
+        &self,
+        _: &dyn ovstorage_plugin::Layer,
+        _: &Url,
+        bytes: &[u8],
+    ) -> Result<Option<ovstorage_plugin::ObjectInfo>> {
+        let mut current = self.0.lock().unwrap();
+        current.0 += 1;
+        current.1 = String::from_utf8(bytes.to_vec()).unwrap();
+        Ok(None)
+    }
+}
+async fn drive_identity(s: &Scenario) -> ScenarioReport {
+    for get_tag in [true, false] {
+        let seed = Origin::default();
+        let source = seed.clone();
+        let server = ScriptedHttpServer::spawn_handler(move |raw| {
+            let state = source.0.lock().unwrap();
+            let tag = format!("\"{}\"", state.0);
+            let response = CannedHttpResponse::new("200 OK", state.1.clone());
+            if raw.starts_with("HEAD ") || get_tag {
+                response.with_header("ETag", tag)
+            } else {
+                response
+            }
+        });
+        let report = identity_stack::drive(
+            s,
+            connect(&server).await,
+            object_address(&server, "object"),
+            &seed,
+        )
+        .await;
+        if !get_tag {
+            return report;
+        }
+        if !report.is_pass() {
+            return fail(s, format!("tagged GET: {:?}", report.outcome));
+        }
+    }
+    unreachable!()
 }

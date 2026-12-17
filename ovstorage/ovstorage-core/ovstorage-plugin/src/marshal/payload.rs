@@ -87,25 +87,26 @@ unsafe extern "C" fn body_stream_next_thunk(
     state: *mut core::ffi::c_void,
     out_chunk: *mut ffi::Bytes,
     out_error: *mut ffi::Error,
-) -> ffi::StreamStep {
+) -> u32 {
     unsafe {
         let s = &mut *(state as *mut PluginBodyStreamState);
         if s.terminal {
-            return ffi::StreamStep::Ended;
+            return ffi::StreamStep::Ended.to_raw();
         }
+        let _marked = crate::runtime_thread::enter_runtime_thread();
         match s.stream.next_chunk() {
             None => {
                 s.terminal = true;
-                ffi::StreamStep::Ended
+                ffi::StreamStep::Ended.to_raw()
             }
             Some(Ok(bytes)) => {
                 std::ptr::write(out_chunk, primitive::bytes_to_ffi(bytes));
-                ffi::StreamStep::Yielded
+                ffi::StreamStep::Yielded.to_raw()
             }
             Some(Err(err)) => {
                 std::ptr::write(out_error, error::to_ffi(&err));
                 s.terminal = true;
-                ffi::StreamStep::Failed
+                ffi::StreamStep::Failed.to_raw()
             }
         }
     }
@@ -118,6 +119,7 @@ unsafe extern "C" fn body_stream_drop_thunk(state: *mut core::ffi::c_void) {
     if state.is_null() {
         return;
     }
+    let _marked = crate::runtime_thread::enter_runtime_thread();
     crate::ffi_runtime::guard_drop("BodyStream", || unsafe {
         let _owned = Box::from_raw(state as *mut PluginBodyStreamState);
     });
@@ -142,22 +144,28 @@ impl Iterator for BodyStreamIter {
         let step = unsafe {
             (self.stream.next_fn)(self.stream.state, chunk.as_mut_ptr(), error.as_mut_ptr())
         };
-        match step {
-            ffi::StreamStep::Ended => {
+        match ffi::StreamStep::from_raw(step) {
+            Some(ffi::StreamStep::Ended) => {
                 self.terminal = true;
                 None
             }
-            ffi::StreamStep::Yielded => {
+            Some(ffi::StreamStep::Yielded) => {
                 let bytes = unsafe { chunk.assume_init() };
                 Some(Ok(unsafe { primitive::bytes_from_ffi(bytes) }))
             }
             // Body streams are terminal-on-error; `TransientError` folds
             // into `Failed`.
-            ffi::StreamStep::Failed | ffi::StreamStep::TransientError => {
+            Some(ffi::StreamStep::Failed | ffi::StreamStep::TransientError) => {
                 self.terminal = true;
                 let err_ffi = unsafe { error.assume_init() };
                 let err = unsafe { error::from_ffi(err_ffi) };
                 Some(Err(err))
+            }
+            // A step no variant carries: neither out-pointer is known to be
+            // written, so nothing is read or freed, and the stream ends.
+            None => {
+                self.terminal = true;
+                Some(Err(unknown_discriminant::<ffi::StreamStep>(step)))
             }
         }
     }
@@ -250,6 +258,21 @@ unsafe extern "C" fn lease_drop_thunk(state: *mut core::ffi::c_void) {
 }
 
 pub fn read_result_to_ffi(value: ReadResult) -> ffi::ReadResult {
+    read_result_to_ffi_with_cancel(value, None)
+}
+
+/// [`read_result_to_ffi`] for the result of a `read` slot call, given that
+/// call's host cancellation guard.
+///
+/// A `Stream` keeps the guard for the stream's lifetime, so a host cancel
+/// that arrives after `read` returned still ends the stream: a pull that
+/// starts after the cancel returns `Cancelled`, and the source stream is
+/// dropped, which aborts its transfer even while the source is stalled.
+/// Other variants release the guard at once.
+pub(crate) fn read_result_to_ffi_with_cancel(
+    value: ReadResult,
+    cancel_guard: Option<ffi::CancelTokenLocal>,
+) -> ffi::ReadResult {
     match value {
         ReadResult::Bytes { bytes, info } => ffi::ReadResult::from_bytes(ffi::ReadResultBytes {
             bytes: primitive::bytes_to_ffi(bytes),
@@ -258,7 +281,7 @@ pub fn read_result_to_ffi(value: ReadResult) -> ffi::ReadResult {
         ReadResult::Stream { stream, info } => {
             // Bridge async stream → sync FFI iterator via bounded mpsc.
             // Capacity 16: peak memory ≈ chunk_size × 16.
-            let body_stream = body_stream_from_async_stream(stream);
+            let body_stream = body_stream_from_async_stream(stream, cancel_guard);
             ffi::ReadResult::from_stream(ffi::ReadResultStream {
                 stream: body_stream_to_ffi(body_stream),
                 info: metadata::object_info_to_ffi(info),
@@ -273,26 +296,120 @@ pub fn read_result_to_ffi(value: ReadResult) -> ffi::ReadResult {
     }
 }
 
+enum ReadBridgeItem {
+    Chunk(Vec<u8>),
+    End,
+    Failed(Error),
+}
+
 /// Bridge a `ReadStream` to the sync FFI iterator via a bounded
 /// async-channel. `bytes::Bytes` → `Vec<u8>` is one copy at the
 /// boundary; the FFI `Bytes` type owns its buffer.
-fn body_stream_from_async_stream(stream: ReadStream) -> BodyStream {
-    use futures::StreamExt;
-    let (tx, rx) = async_channel::bounded::<Result<Vec<u8>, Error>>(16);
+///
+/// Clean completion sends `End`; source errors and caught producer panics
+/// send `Failed`. Channel closure without a terminal marker is an internal
+/// error because producer termination does not establish a complete read.
+/// Every terminal outcome latches the iterator so later pulls return `None`.
+///
+/// With a `cancel_guard`, the iterator holds the guard, so the host token
+/// stays connected for as long as the caller holds the stream. A pull that
+/// starts after a host cancel returns `Failed(Cancelled)`, even when chunks
+/// or the end marker are already queued. A cancel that lands while a pull is
+/// in progress races that pull: it may still return one item that was already
+/// queued, as if the cancel had come just after it, and the next pull reports
+/// the cancel unless that item ended the stream. The pump races its source
+/// pull and its channel send against the same signal, so a cancel drops the
+/// source stream promptly even while the source stalls or the channel is full.
+/// Dropping the iterator also stops the pump and drops the source.
+fn body_stream_from_async_stream(
+    stream: ReadStream,
+    cancel_guard: Option<ffi::CancelTokenLocal>,
+) -> BodyStream {
+    use futures::{FutureExt, StreamExt};
+    let (tx, rx) = async_channel::bounded::<ReadBridgeItem>(16);
+    let panic_sender = tx.clone();
+    // Fires on a host cancel, through the guard's token, or when the iterator
+    // is dropped.
+    let stop = match cancel_guard.as_ref() {
+        Some(guard) => guard.token().child_token(),
+        None => tokio_util::sync::CancellationToken::new(),
+    };
+    let pump_stop = stop.clone();
     tokio::spawn(async move {
-        let mut s = stream;
-        while let Some(item) = s.next().await {
-            let item: Result<Vec<u8>, Error> = item.map(|b| b.to_vec());
-            let is_err = item.is_err();
-            if tx.send(item).await.is_err() {
-                return;
+        let pump = std::panic::AssertUnwindSafe(async move {
+            let mut stream = stream;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = pump_stop.cancelled() => return,
+                    next = stream.next() => next,
+                };
+                let item = match next {
+                    Some(Ok(bytes)) => ReadBridgeItem::Chunk(bytes.to_vec()),
+                    Some(Err(error)) => ReadBridgeItem::Failed(error),
+                    None => ReadBridgeItem::End,
+                };
+                let last = !matches!(item, ReadBridgeItem::Chunk(_));
+                let sent = tokio::select! {
+                    biased;
+                    _ = pump_stop.cancelled() => return,
+                    sent = tx.send(item) => sent,
+                };
+                if sent.is_err() || last {
+                    return;
+                }
             }
-            if is_err {
-                return;
-            }
+        })
+        .catch_unwind()
+        .await;
+
+        if pump.is_err() {
+            let _ = panic_sender
+                .send(ReadBridgeItem::Failed(Error::new(
+                    ErrorCode::Internal,
+                    "plugin panicked inside a ReadStream",
+                )))
+                .await;
         }
     });
-    BodyStream::from_iter(std::iter::from_fn(move || rx.recv_blocking().ok()))
+    let cancelled = || Error::new(ErrorCode::Cancelled, "read stream cancelled by host");
+    let stop_on_drop = stop.clone().drop_guard();
+    let mut finished = false;
+    BodyStream::from_iter(std::iter::from_fn(move || {
+        // The iterator owns both: the guard keeps the host token connected,
+        // and dropping `stop_on_drop` with the iterator stops the pump.
+        let _ = (&cancel_guard, &stop_on_drop);
+        if finished {
+            return None;
+        }
+        if stop.is_cancelled() {
+            finished = true;
+            return Some(Err(cancelled()));
+        }
+        match rx.recv_blocking() {
+            Ok(ReadBridgeItem::Chunk(chunk)) => Some(Ok(chunk)),
+            Ok(ReadBridgeItem::End) => {
+                finished = true;
+                None
+            }
+            Ok(ReadBridgeItem::Failed(error)) => {
+                finished = true;
+                Some(Err(error))
+            }
+            // A cancelled pump exits without a terminal marker.
+            Err(_) if stop.is_cancelled() => {
+                finished = true;
+                Some(Err(cancelled()))
+            }
+            Err(_) => {
+                finished = true;
+                Some(Err(Error::new(
+                    ErrorCode::Internal,
+                    "read stream ended without an end-of-stream marker",
+                )))
+            }
+        }
+    }))
 }
 
 /// # Safety
@@ -301,7 +418,7 @@ fn body_stream_from_async_stream(stream: ReadStream) -> BodyStream {
 /// [`read_result_to_ffi`] or by an FFI counterpart.
 pub unsafe fn read_result_from_ffi(value: ffi::ReadResult) -> Result<ReadResult, Error> {
     unsafe {
-        let result = match value.tag {
+        let result = match discriminant::<ffi::ReadResultTag>(value.tag)? {
             ffi::ReadResultTag::Bytes => {
                 let bytes_payload = std::ptr::read(value.bytes.as_ptr());
                 std::mem::forget(value);
@@ -339,6 +456,7 @@ pub unsafe fn read_result_from_ffi(value: ffi::ReadResult) -> Result<ReadResult,
                 std::thread::Builder::new()
                     .name("ovs-read-bridge".into())
                     .spawn(move || {
+                        crate::runtime_thread::mark_runtime_thread();
                         let mut iter = body;
                         while let Some(chunk) = iter.next_chunk() {
                             let item = chunk.map(bytes::Bytes::from);
@@ -387,7 +505,7 @@ pub fn write_step_to_ffi(value: WriteStep) -> ffi::WriteStep {
 /// [`write_step_to_ffi`] or by an FFI counterpart.
 pub unsafe fn write_step_from_ffi(value: ffi::WriteStep) -> Result<WriteStep, Error> {
     unsafe {
-        let step = match value.tag {
+        let step = match discriminant::<ffi::WriteStepTag>(value.tag)? {
             ffi::WriteStepTag::Done => {
                 let done_ffi = std::ptr::read(value.done.as_ptr());
                 std::mem::forget(value);
@@ -475,8 +593,8 @@ pub unsafe fn backend_item_info_from_ffi(
         });
 
         Ok(BackendItemInfo {
-            etag_strength: identity::etag_strength_from_ffi(etag_strength_ffi),
-            kind: identity::object_kind_from_ffi(kind_ffi),
+            etag_strength: identity::etag_strength_from_ffi(etag_strength_ffi)?,
+            kind: identity::object_kind_from_ffi(kind_ffi)?,
             etag: etag?,
             version: version?,
             size: size?,

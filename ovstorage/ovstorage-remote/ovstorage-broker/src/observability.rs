@@ -6,7 +6,8 @@
 //! All broker metrics are emitted via the `metrics` crate API.
 //! Metric families on `/metrics`:
 //!
-//! - `broker_rpc_seconds` (Histogram, label `op`)
+//! - `broker_rpc_seconds` (Histogram, labels `op`, `status`) — observed per
+//!   gRPC call by `crate::rpc_metrics::RpcMetrics`
 //! - `broker_cache_metadata_hits_total` (Counter, label `kind`:
 //!   stat / list / list_versions)
 //! - `broker_cache_object_hits_total` (Counter)
@@ -38,10 +39,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use opentelemetry::metrics::{Meter, MeterProvider as _};
-use opentelemetry_otlp::WithExportConfig as _;
+use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use ovstorage_plugin::metrics_recorder::{BYTE_SIZE_BOUNDARIES, LATENCY_SECONDS_BOUNDARIES};
 use serde::Deserialize;
 
 // --- Metric name constants ---
@@ -56,6 +58,10 @@ pub const REDIRECT_EMISSIONS: &str = "broker_redirect_emissions_total";
 pub const CONTINUATION_SEAL_REFUSALS: &str = "broker_continuation_seal_refusals_total";
 pub const LIFECYCLE_EVENTS: &str = "broker_lifecycle_events_total";
 pub const UPTIME_SECONDS: &str = "broker_uptime_seconds";
+
+const RPC_SECONDS_BUCKETS: &[f64] = &[
+    0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
 
 /// `[observability]` config; both fields opt-in. Setting
 /// `otlp_endpoint` installs a secondary OTLP push recorder alongside
@@ -154,7 +160,14 @@ impl Recorder for OtelRecorder {
 
     fn register_histogram(&self, key: &Key, _metadata: &Metadata<'_>) -> Histogram {
         let labels = Self::to_otel_labels(key);
-        let inner = self.meter.f64_histogram(key.name().to_string()).build();
+        let mut builder = self.meter.f64_histogram(key.name().to_string());
+        // Apply the bucket schema RFC-0066 retained for this instrument —
+        // a plugin's histogram advice or a configured View — so buckets
+        // emitted from a loaded plugin match the host's configuration.
+        if let Some(boundaries) = ovstorage::histogram_boundaries(key.name()) {
+            builder = builder.with_boundaries(boundaries);
+        }
+        let inner = builder.build();
         Histogram::from_arc(Arc::new(OtelBridgeHistogram { inner, labels }))
     }
 }
@@ -346,15 +359,7 @@ static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 pub fn install_recorders(
     config: Option<&BrokerObservabilityConfig>,
 ) -> ovstorage::Result<(PrometheusHandle, MetricsGuard)> {
-    let prometheus_recorder = PrometheusBuilder::new()
-        .set_buckets_for_metric(
-            metrics_exporter_prometheus::Matcher::Full(RPC_SECONDS.to_owned()),
-            &[
-                0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-            ],
-        )
-        .map_err(|e| ovstorage::Error::new(ovstorage::ErrorCode::Internal, e.to_string()))?
-        .build_recorder();
+    let prometheus_recorder = build_prometheus_recorder()?;
     let prometheus_handle = prometheus_recorder.handle();
 
     // Store handle for the scrape route regardless of whether a second
@@ -408,6 +413,50 @@ pub fn install_recorders(
     ))
 }
 
+/// Histograms whose names end here are byte sizes and take the SRD's
+/// byte-size buckets rather than the latency default.
+const BYTE_SIZE_SUFFIX: &str = "_bytes";
+
+/// Build the Prometheus recorder with every histogram on an explicit
+/// bucket schema, and mirror that schema into the plugin metrics View
+/// registry so plugin advice is checked against what the exporter does.
+///
+/// The exporter has no per-instrument bucket hook, so the schema is set
+/// exporter-wide: `broker_rpc_seconds` keeps its RPC buckets, `*_bytes`
+/// histograms take the byte-size buckets, and every other histogram —
+/// host-emitted or plugin-emitted — takes the latency buckets. Every
+/// histogram therefore renders as `_bucket` series.
+fn build_prometheus_recorder() -> ovstorage::Result<PrometheusRecorder> {
+    let internal = |e: metrics_exporter_prometheus::BuildError| {
+        ovstorage::Error::new(ovstorage::ErrorCode::Internal, e.to_string())
+    };
+    let recorder = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(RPC_SECONDS.to_owned()),
+            RPC_SECONDS_BUCKETS,
+        )
+        .map_err(internal)?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Suffix(BYTE_SIZE_SUFFIX.to_owned()),
+            BYTE_SIZE_BOUNDARIES,
+        )
+        .map_err(internal)?
+        .set_buckets(LATENCY_SECONDS_BOUNDARIES)
+        .map_err(internal)?
+        .build_recorder();
+    ovstorage::configure_histogram_view(RPC_SECONDS, RPC_SECONDS_BUCKETS)?;
+    ovstorage::configure_histogram_suffix_view(BYTE_SIZE_SUFFIX, BYTE_SIZE_BOUNDARIES)?;
+    ovstorage::configure_histogram_fallback_view(LATENCY_SECONDS_BOUNDARIES)?;
+    Ok(recorder)
+}
+
+/// The production Prometheus recorder, for tests that scrape what a code path
+/// emits through a local recorder.
+#[cfg(test)]
+pub(crate) fn build_test_prometheus_recorder() -> PrometheusRecorder {
+    build_prometheus_recorder().expect("build the broker Prometheus recorder")
+}
+
 /// Access the prometheus handle installed by [`install_recorders`].
 /// Returns `None` when called before installation (tests that don't
 /// call `install_recorders` will get a no-op).
@@ -416,13 +465,13 @@ pub fn prometheus_handle() -> Option<PrometheusHandle> {
 }
 
 fn build_otlp_meter_provider(endpoint: &str) -> ovstorage::Result<SdkMeterProvider> {
-    // The exporter's HTTP client is a reqwest copy linked without a rustls
-    // crypto provider (see `reqwest-otlp` in `Cargo.toml`); it resolves the
-    // process-wide default at connect time. Install `ring`, the provider
-    // behind every other TLS client in the broker, unless one is already set.
+    // Install ring as the process-wide default unless the host selected one.
+    // The shared OTLP client uses its own explicit ring-backed TLS config.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let http_client = ovstorage::build_otlp_http_client("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT")?;
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
+        .with_http_client(http_client)
         .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
         .with_endpoint(endpoint)
         .build()
@@ -478,6 +527,10 @@ pub fn spawn_prometheus_listener(
             format!("broker observability: failed to bind Prometheus listener at {bind}: {err}"),
         )
     })?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+    )]
     listener.set_nonblocking(true).map_err(|err| {
         ovstorage::Error::new(
             ovstorage::ErrorCode::Internal,
@@ -539,6 +592,126 @@ async fn serve_metrics(State(handle): State<PrometheusHandle>) -> Response {
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[test]
+    fn otel_exports_histograms_with_host_boundaries() {
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+        use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+        use opentelemetry_sdk::metrics::{PeriodicReader, Temporality};
+        use std::sync::Mutex;
+
+        type Buckets = (Vec<f64>, Vec<u64>);
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<Buckets>>>);
+
+        impl PushMetricExporter for Capture {
+            async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+                for metric in metrics.scope_metrics().flat_map(|scope| scope.metrics()) {
+                    if let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
+                    {
+                        for point in histogram.data_points() {
+                            self.0
+                                .lock()
+                                .unwrap()
+                                .push((point.bounds().collect(), point.bucket_counts().collect()));
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn force_flush(&self) -> OTelSdkResult {
+                Ok(())
+            }
+
+            fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+                Ok(())
+            }
+
+            fn temporality(&self) -> Temporality {
+                Temporality::Cumulative
+            }
+        }
+
+        let capture = Capture::default();
+        let reader = PeriodicReader::builder(capture.clone())
+            .with_interval(Duration::from_secs(3600))
+            .build();
+        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let recorder = OtelRecorder::new(&provider);
+        let name = "broker_test_histogram_boundaries";
+        ovstorage::configure_histogram_view(name, &[0.25, 0.75]).unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            for value in [0.1, 0.5, 1.0] {
+                metrics::histogram!(name).record(value);
+            }
+        });
+        provider.force_flush().unwrap();
+        assert_eq!(
+            *capture.0.lock().unwrap(),
+            vec![(vec![0.25, 0.75], vec![1, 1, 1])]
+        );
+        provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn prometheus_preserves_rpc_and_plugin_latency_buckets() {
+        let recorder = build_prometheus_recorder().unwrap();
+        let handle = recorder.handle();
+        let name = "broker_test_plugin_latency";
+        let bytes = "broker_test_plugin_fill_bytes";
+        assert_eq!(
+            ovstorage::histogram_boundaries(RPC_SECONDS),
+            Some(RPC_SECONDS_BUCKETS.to_vec())
+        );
+        assert_eq!(
+            ovstorage::histogram_boundaries(name),
+            Some(LATENCY_SECONDS_BOUNDARIES.to_vec())
+        );
+        assert_eq!(
+            ovstorage::histogram_boundaries(bytes),
+            Some(BYTE_SIZE_BOUNDARIES.to_vec())
+        );
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!(RPC_SECONDS).record(0.001);
+            metrics::histogram!(name).record(0.01);
+            metrics::histogram!(bytes).record(4096.0);
+        });
+
+        let rendered = handle.render();
+        assert_prometheus_buckets(&rendered, RPC_SECONDS, RPC_SECONDS_BUCKETS);
+        assert_prometheus_buckets(&rendered, name, LATENCY_SECONDS_BOUNDARIES);
+        assert_prometheus_buckets(&rendered, bytes, BYTE_SIZE_BOUNDARIES);
+    }
+
+    fn assert_prometheus_buckets(rendered: &str, name: &str, expected: &[f64]) {
+        let prefix = format!("{name}_bucket{{le=\"");
+        for boundary in expected {
+            let expected_line = format!("{prefix}{boundary}\"}}");
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.starts_with(&expected_line)),
+                "bucket {boundary} is absent from scrape:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with(&format!("{prefix}+Inf\"}}"))),
+            "+Inf bucket is absent from scrape:\n{rendered}"
+        );
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.starts_with(&prefix))
+                .count(),
+            expected.len() + 1,
+            "unexpected bucket schema in scrape:\n{rendered}"
+        );
+    }
 
     fn fresh_prometheus_handle() -> PrometheusHandle {
         PrometheusBuilder::new().build_recorder().handle()

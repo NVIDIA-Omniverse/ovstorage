@@ -74,6 +74,15 @@ function(assert_json_error
             "got '${_message}'")
     endif()
 
+    if(expected_command STREQUAL "doctor")
+        string(JSON _range_read_type TYPE "${_stdout}" operations 0 range_read)
+        if(NOT _range_read_type STREQUAL "NULL")
+            message(FATAL_ERROR
+                "${case_name}: expected null range_read without bridge metadata, "
+                "got type '${_range_read_type}'")
+        endif()
+    endif()
+
     message(STATUS
         "${case_name}: exit=${_result}, code=${_code}, category=${_category}")
 endfunction()

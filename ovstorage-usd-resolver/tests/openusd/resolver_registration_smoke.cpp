@@ -6,10 +6,13 @@
 #include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/ar/resolverContextBinder.h>
+#include <pxr/usd/pcp/errors.h>
+#include <pxr/usd/usd/stage.h>
 
 #include "ovstorage_usd_resolver/configuration.hpp"
 #include "ovstorage_usd_resolver/openusd_context.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/openusd_host.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/fake_storage_bridge.hpp"
 
 #include <algorithm>
@@ -56,6 +59,7 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
+    const std::string scheme = ovstorage::usd_resolver::defaultResolverOptions().remoteUriSchemes.front();
     const std::string pluginResourceDirectory = argv[1];
     const auto root = std::filesystem::temp_directory_path() / "ovstorage-usd-resolver-registration-smoke";
     std::filesystem::remove_all(root);
@@ -66,10 +70,6 @@ int main(int argc, char** argv)
         std::ofstream stream(localAssetPath, std::ios::binary);
         stream << "#usda 1.0\n# local\n";
     }
-    // A second local file whose name we can also address by bare name
-    // once we chdir into `root`. Used by the bare-name coverage to
-    // prove OpenUSD's default resolver handles the open, not this URI
-    // resolver.
     const auto bareLocalName = std::string("bare-local.usda");
     const auto bareLocalPath = root / bareLocalName;
     {
@@ -78,57 +78,24 @@ int main(int argc, char** argv)
     }
 
     auto objects = std::make_shared<ObjectMap>();
-    (*objects)["https://example.com/root.usd"] = bytes("#usda 1.0\n# remote\n");
+    const std::string remote = scheme + "://example.com/root.usd";
+    (*objects)[remote] = bytes("#usda 1.0\n# remote\n");
 
-    // Collect every trace-sink event the runtime emits. The runtime
-    // emits `create_identifier` / `resolve` / `open_asset` events only
-    // when this URI resolver is actually called for a given path.
-    // For non-URI paths OpenUSD's dispatch routes to the default
-    // filesystem resolver directly, so the sink stays silent. That
-    // absence is what proves the "URI resolver stays out of the way
-    // for bare/local names" contract.
-    struct TraceEventRecord
+    std::mutex traceMutex;
+    std::vector<ovstorage::usd_resolver::ResolverTraceEvent> traceEvents;
+    auto storage = ovstorage::usd_resolver::test_support::makeStorageCapturingBridge(
+        objects, false, [&](const ovstorage::usd_resolver::ResolverTraceEvent& event) {
+            std::lock_guard<std::mutex> lock(traceMutex);
+            traceEvents.push_back(event);
+        });
+    require(storage.ok(), "resolver storage with a trace sink is created");
+    if (!storage.ok())
     {
-        std::string operation;
-        std::string identifier;
-    };
-    auto traceEvents = std::make_shared<std::vector<TraceEventRecord>>();
-    auto traceMutex = std::make_shared<std::mutex>();
-    auto traceSink = [traceEvents, traceMutex](
-        const ovstorage::usd_resolver::ResolverTraceEvent& event) {
-        std::lock_guard<std::mutex> lock(*traceMutex);
-        traceEvents->push_back({ event.operation, event.identifier });
-    };
-
-    auto runtime = ovstorage::usd_resolver::test_support::makeRuntime(objects);
-    require(runtime.ok(), "resolver runtime creation succeeds");
-    require(static_cast<bool>(runtime.runtime), "resolver runtime handle is populated");
-    if (!runtime.ok() || !runtime.runtime)
-    {
-        std::cerr << "FAIL: runtime not usable, aborting: " << runtime.status.message << '\n';
         return EXIT_FAILURE;
     }
 
-    // The URI-resolver-ownership check needs to know exactly which
-    // paths the URI resolver was called for. Re-create the runtime
-    // with a traceSink attached. (makeRuntime doesn't take a
-    // traceSink, so re-run the same configuration path but with the
-    // sink installed.)
-    {
-        ovstorage::usd_resolver::ResolverOptions options =
-            ovstorage::usd_resolver::defaultResolverOptions();
-        options.storageBridgeFactory = [objects]() {
-            return std::unique_ptr<ovstorage::usd_resolver::StorageBridge>(
-                new ovstorage::usd_resolver::test_support::FakeStorageBridge(objects));
-        };
-        options.traceSink = traceSink;
-        auto traced = ovstorage::usd_resolver::createResolverRuntime(std::move(options));
-        require(traced.ok() && static_cast<bool>(traced.runtime),
-            "resolver runtime with trace sink is created");
-        runtime = std::move(traced);
-    }
-
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
+    ArSetPreferredResolver(ovstorage::usd_resolver::kPrimaryResolverTypeName);
 
     ArResolver& resolver = ArGetResolver();
 
@@ -141,32 +108,62 @@ int main(int argc, char** argv)
         require(readAssetText(localAsset, "local asset read") == "#usda 1.0\n# local\n", "local asset bytes match");
     }
 
-    const ArResolvedPath remoteResolved = resolver.Resolve("https://example.com/root.usd");
-    require(
-        remoteResolved.GetPathString() == "https://example.com/root.usd",
-        "remote HTTPS URI resolves through registered URI resolver");
-    require(!resolver.OpenAsset(remoteResolved), "remote HTTPS asset fails closed without ovstorage context");
+    const auto unboundRemote = resolver.Resolve(remote);
+    require(unboundRemote == ArResolvedPath(remote), "unbound core URI resolves for the diagnostic on open");
+    // Compose before any direct OpenAsset can consume the rate-limited error for this cause.
+    const auto referenceLayer = root / "reference.usda";
+    {
+        std::ofstream stream(referenceLayer, std::ios::binary);
+        stream << "#usda 1.0\ndef Xform \"Model\" (references = @" << remote << "@</Model>) {}\n";
+    }
+    {
+        const auto stage = UsdStage::Open(referenceLayer.string());
+        require(static_cast<bool>(stage), "the local layer opens without a storage context");
+        if (stage)
+        {
+            const auto errors = stage->GetCompositionErrors();
+            require(errors.size() == 1, "the unbound remote reference produces one composition error");
+            for (const auto& error : errors)
+            {
+                const auto text = error->ToString();
+                require(text.find("could not open '" + remote + "': no ovstorage storage reaches this thread") !=
+                            std::string::npos &&
+                        text.find("no process default is registered") != std::string::npos &&
+                        text.find("Keep ScopedDefaultContext(storage) active") != std::string::npos,
+                    "composition reports the failing URI, missing storage and binding remedy: " + text);
+            }
+        }
+    }
+    require(!resolver.OpenAsset(unboundRemote), "remote URI asset fails closed without ovstorage context");
 
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "registration-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.result.storage, "registration-smoke");
     ArResolverContextBinder binder(context);
+    const ArResolvedPath remoteResolved = resolver.Resolve(remote);
+    require(remoteResolved.GetPathString() == remote, "remote URI resolves through the chained primary");
+    {
+        std::lock_guard<std::mutex> lock(traceMutex);
+        require(std::any_of(traceEvents.begin(), traceEvents.end(), [&](const auto& event) {
+            return event.operation == "resolve.end" && event.identifier == remote && event.status.ok();
+        }), "bound storage traces the successful remote resolve");
+    }
 
     auto remoteAsset = resolver.OpenAsset(remoteResolved);
-    require(static_cast<bool>(remoteAsset), "remote HTTPS asset opens with ovstorage context");
+    require(static_cast<bool>(remoteAsset), "remote URI asset opens with ovstorage context");
     if (remoteAsset)
     {
         require(readAssetText(remoteAsset, "remote asset read") == "#usda 1.0\n# remote\n", "remote asset bytes match");
     }
 
-    // URI-resolver-ownership coverage. All assertions below run under
-    // the bound ovstorage context so we can prove the URI resolver
-    // stays out of the way for bare/local names even when a caller has
-    // configured this resolver for remote URIs.
+    // KeepLocal applies even while the storage that served the remote URI is bound.
+    {
+        std::lock_guard<std::mutex> lock(traceMutex);
+        traceEvents.clear();
+    }
+    const auto routeQueries = storage.bridge->routesIdentifierCallCount();
+    const auto boundLocal = resolver.Resolve(localAssetPath.string());
+    require(boundLocal == localResolved && resolver.OpenAsset(boundLocal),
+        "the absolute local file still resolves and opens under the bound context");
 
-    // (a) A bare name that exists in the working directory is opened
-    //     through OpenUSD's default filesystem resolver, not through
-    //     this URI resolver. The trace sink stays silent for the bare
-    //     name because our `_Resolve` is never invoked.
-    const std::size_t traceCountBeforeBare = traceEvents->size();
     const auto previousCwd = std::filesystem::current_path();
     std::filesystem::current_path(root);
     const ArResolvedPath bareResolved = resolver.Resolve(bareLocalName);
@@ -186,55 +183,31 @@ int main(int argc, char** argv)
     }
     std::filesystem::current_path(previousCwd);
 
-    // (b) A missing bare name is not turned into an ovstorage request.
-    //     OpenUSD's default filesystem resolver returns empty and we
-    //     never see it.
     const ArResolvedPath missingBareResolved = resolver.Resolve("missing-bare.usda");
     require(
         !missingBareResolved,
         "missing bare local name fails closed via default filesystem resolver "
         "(no ovstorage lookup)");
 
-    // (c) The trace sink saw NO events referencing a bare-name
-    //     identifier while the two Resolve calls above ran. That
-    //     absence is the core claim: URI-resolver ownership is
-    //     restricted to the configured URI schemes, and OpenUSD's
-    //     dispatch handles the rest. This is a stronger check than
-    //     "Resolve returned empty" — it proves the URI resolver's
-    //     `_CreateIdentifier`, `_Resolve`, and `_OpenAsset` were
-    //     never called at all for these paths.
-    std::vector<TraceEventRecord> eventsSinceBare;
+    require(storage.bridge->routesIdentifierCallCount() == routeQueries,
+        "absolute and bare local paths never query a storage route");
     {
-        std::lock_guard<std::mutex> lock(*traceMutex);
-        eventsSinceBare.assign(traceEvents->begin() + traceCountBeforeBare, traceEvents->end());
-    }
-    for (const auto& event : eventsSinceBare)
-    {
-        require(
-            event.identifier.find(bareLocalName) == std::string::npos &&
-                event.identifier.find("missing-bare.usda") == std::string::npos,
-            "trace sink did not record any event for bare local names: " +
-                event.operation + " " + event.identifier);
+        std::lock_guard<std::mutex> lock(traceMutex);
+        require(traceEvents.empty(), "absolute and bare local paths emit no storage trace");
     }
 
-    // (d) A relative reference inside an explicit remote layer
-    //     anchors to that layer's remote identifier. `CreateIdentifier`
-    //     is what OpenUSD's SDF layer stack calls when composing a
-    //     sublayer path against its parent's ArResolvedPath, so this
-    //     check is the direct API-level equivalent of the
-    //     `openusd_ovstorage_bridge_http` end-to-end smoke's
-    //     "root+child both compose" assertion.
+    // Relative dependencies of a routed layer stay under the remote anchor.
     const std::string relativeInsideRemote = resolver.CreateIdentifier(
         "./materials/paint.usd",
-        ArResolvedPath("https://example.com/scenes/robot.usd"));
+        ArResolvedPath(scheme + "://example.com/scenes/robot.usd"));
     require(
-        relativeInsideRemote == "https://example.com/scenes/materials/paint.usd",
+        relativeInsideRemote == scheme + "://example.com/scenes/materials/paint.usd",
         "relative reference inside explicit remote layer anchors to the remote layer");
     const std::string relativeInsideRemoteWithParent = resolver.CreateIdentifier(
         "../textures/albedo.png",
-        ArResolvedPath("https://example.com/scenes/robot.usd"));
+        ArResolvedPath(scheme + "://example.com/scenes/robot.usd"));
     require(
-        relativeInsideRemoteWithParent == "https://example.com/textures/albedo.png",
+        relativeInsideRemoteWithParent == scheme + "://example.com/textures/albedo.png",
         "parent-relative reference inside explicit remote layer anchors to the remote layer");
 
     std::filesystem::remove_all(root);

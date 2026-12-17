@@ -46,6 +46,8 @@ typedef struct BuildCompletion {
     /* Static process-lifetime string per the code-name contract. */
     const char *error_code_name;
     char error_message[512];
+    /* What ovstorage_is_runtime_thread answered inside the callback. */
+    int on_runtime_thread;
 } BuildCompletion;
 
 static int build_completion_init(BuildCompletion *completion)
@@ -116,6 +118,7 @@ static void on_build(OvStorage_Status status,
 
     (void)pthread_mutex_lock(&completion->mutex);
     ++completion->fire_count;
+    completion->on_runtime_thread = ovstorage_is_runtime_thread();
     completion->status = status;
     completion->handle = handle;
     completion->had_error = error != NULL;
@@ -272,6 +275,12 @@ int ovstorage_c_source_stack_build_async_contract(void)
     if (!build_completion_succeeded("async build", &completion)) {
         goto cleanup;
     }
+    if (!completion.on_runtime_thread || ovstorage_is_runtime_thread()) {
+        fprintf(stderr,
+                "the async build callback must run on a marked runtime "
+                "thread, and the caller must stay unmarked\n");
+        goto cleanup;
+    }
     /* Success consumed the builder; only the handle needs releasing. */
     stack = NULL;
     ovstorage_layer_handle_destroy(completion.handle);
@@ -298,7 +307,8 @@ int ovstorage_c_source_stack_build_async_contract(void)
     if (completion.fire_count != 1 ||
         completion.status != OvStorage_Status_InvalidArgument ||
         completion.handle != NULL || !completion.had_error ||
-        strstr(completion.error_message, "root not set") == NULL) {
+        strstr(completion.error_message, "root not set") == NULL ||
+        completion.on_runtime_thread) {
         fprintf(stderr,
                 "build with the root unset fired %d time(s) with status %d "
                 "instead of an inline InvalidArgument rejection: %s\n",

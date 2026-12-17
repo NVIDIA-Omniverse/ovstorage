@@ -37,29 +37,30 @@ use crate::{
     AddressVisibility, AliasSource, AliasState, AttributePatch, AuthenticateRequest,
     ConnectionChange, ConnectionId, ConnectionKey, ConnectionSnapshot, ConnectionUpdateStream,
     Error, ErrorCode, Extensions, LayerConfig, LayerConnectionRequest, LayerKindDescriptor,
-    LayerType, ListPage, RangeReadStrategy, RootInfo, RootInfoChange, RootInfoSnapshot,
-    RootInfoUpdateStream, RouteSource, UpdateConnectionAttributesRequest,
-    UpdateConnectionCredentialsRequest, VersionPage, marshal,
+    LayerType, RangeReadStrategy, ReplaceConnectionRequest, RootInfo, RootInfoChange,
+    RootInfoSnapshot, RootInfoUpdateStream, RouteSource, UpdateConnectionAttributesRequest,
+    UpdateConnectionCredentialsRequest, marshal,
 };
 
 // =====================================================================
 // Rust -> FFI: identity / kind
 // =====================================================================
 
-pub(crate) fn layer_type_to_ffi(value: LayerType) -> ffi::LayerType {
-    match value {
+pub(crate) fn layer_type_to_ffi(value: LayerType) -> u32 {
+    let value = match value {
         LayerType::Backend => ffi::LayerType::Backend,
         LayerType::Wrapper => ffi::LayerType::Wrapper,
         LayerType::Router => ffi::LayerType::Router,
-    }
+    };
+    value.to_raw()
 }
 
-pub fn layer_type_from_ffi(value: ffi::LayerType) -> LayerType {
-    match value {
+pub fn layer_type_from_ffi(value: u32) -> Result<LayerType, Error> {
+    Ok(match marshal::discriminant::<ffi::LayerType>(value)? {
         ffi::LayerType::Backend => LayerType::Backend,
         ffi::LayerType::Wrapper => LayerType::Wrapper,
         ffi::LayerType::Router => LayerType::Router,
-    }
+    })
 }
 
 pub(crate) fn layer_kind_descriptor_to_ffi(value: LayerKindDescriptor) -> ffi::LayerKindDescriptor {
@@ -96,39 +97,41 @@ pub(crate) fn layer_kind_descriptor_to_ffi(value: LayerKindDescriptor) -> ffi::L
 // Rust -> FFI: per-root introspection (RootInfo and friends)
 // =====================================================================
 
-fn range_read_strategy_to_ffi(value: RangeReadStrategy) -> ffi::RangeReadStrategy {
-    match value {
+fn range_read_strategy_to_ffi(value: RangeReadStrategy) -> u32 {
+    let value = match value {
         RangeReadStrategy::Native => ffi::RangeReadStrategy::Native,
         RangeReadStrategy::CachedReadThrough => ffi::RangeReadStrategy::CachedReadThrough,
         RangeReadStrategy::MaterializeOnly => ffi::RangeReadStrategy::MaterializeOnly,
         RangeReadStrategy::Unsupported => ffi::RangeReadStrategy::Unsupported,
-    }
+    };
+    value.to_raw()
 }
 
-fn address_visibility_to_ffi(value: AddressVisibility) -> ffi::AddressVisibility {
-    match value {
+fn address_visibility_to_ffi(value: AddressVisibility) -> u32 {
+    let value = match value {
         AddressVisibility::Visible => ffi::AddressVisibility::Visible,
         AddressVisibility::Hidden => ffi::AddressVisibility::Hidden,
         AddressVisibility::Suppressed => ffi::AddressVisibility::Suppressed,
-    }
+    };
+    value.to_raw()
 }
 
 fn alias_source_to_ffi(value: AliasSource) -> ffi::AliasSource {
     match value {
         AliasSource::Static { layer } => ffi::AliasSource {
-            tag: ffi::AliasSourceTag::Static,
+            tag: ffi::AliasSourceTag::Static.to_raw(),
             layer: marshal::connection::config_layer_to_ffi(layer),
             persisted: false,
             broker_principal: ffi::Optional::none(),
         },
         AliasSource::Runtime { persisted } => ffi::AliasSource {
-            tag: ffi::AliasSourceTag::Runtime,
+            tag: ffi::AliasSourceTag::Runtime.to_raw(),
             layer: marshal::connection::config_layer_to_ffi(crate::ConfigLayer::Programmatic),
             persisted,
             broker_principal: ffi::Optional::none(),
         },
         AliasSource::BrokerDelivered { broker_principal } => ffi::AliasSource {
-            tag: ffi::AliasSourceTag::BrokerDelivered,
+            tag: ffi::AliasSourceTag::BrokerDelivered.to_raw(),
             layer: marshal::connection::config_layer_to_ffi(crate::ConfigLayer::Programmatic),
             persisted: false,
             broker_principal: ffi::Optional::some(marshal::primitive::str_to_ffi(broker_principal)),
@@ -139,15 +142,15 @@ fn alias_source_to_ffi(value: AliasSource) -> ffi::AliasSource {
 fn alias_state_to_ffi(value: AliasState) -> ffi::AliasState {
     match value {
         AliasState::Live => ffi::AliasState {
-            tag: ffi::AliasStateTag::Live,
+            tag: ffi::AliasStateTag::Live.to_raw(),
             reason: ffi::Optional::none(),
         },
         AliasState::Dangling => ffi::AliasState {
-            tag: ffi::AliasStateTag::Dangling,
+            tag: ffi::AliasStateTag::Dangling.to_raw(),
             reason: ffi::Optional::none(),
         },
         AliasState::ChainTooLong { reason } => ffi::AliasState {
-            tag: ffi::AliasStateTag::ChainTooLong,
+            tag: ffi::AliasStateTag::ChainTooLong.to_raw(),
             reason: ffi::Optional::some(marshal::primitive::str_to_ffi(reason)),
         },
     }
@@ -155,7 +158,7 @@ fn alias_state_to_ffi(value: AliasState) -> ffi::AliasState {
 
 fn route_source_to_ffi(value: RouteSource) -> ffi::RouteSource {
     let mut out = ffi::RouteSource {
-        tag: ffi::RouteSourceTag::Static,
+        tag: ffi::RouteSourceTag::Static.to_raw(),
         layer: marshal::connection::config_layer_to_ffi(crate::ConfigLayer::Programmatic),
         connection_id: ffi::Optional::none(),
         broker_principal: ffi::Optional::none(),
@@ -164,11 +167,11 @@ fn route_source_to_ffi(value: RouteSource) -> ffi::RouteSource {
     };
     match value {
         RouteSource::Static { layer } => {
-            out.tag = ffi::RouteSourceTag::Static;
+            out.tag = ffi::RouteSourceTag::Static.to_raw();
             out.layer = marshal::connection::config_layer_to_ffi(layer);
         }
         RouteSource::ConnectionContributed { connection_id } => {
-            out.tag = ffi::RouteSourceTag::ConnectionContributed;
+            out.tag = ffi::RouteSourceTag::ConnectionContributed.to_raw();
             out.connection_id =
                 ffi::Optional::some(marshal::connection::connection_id_to_ffi(connection_id));
         }
@@ -176,19 +179,53 @@ fn route_source_to_ffi(value: RouteSource) -> ffi::RouteSource {
             broker_principal,
             connection_id,
         } => {
-            out.tag = ffi::RouteSourceTag::BrokerDelivered;
+            out.tag = ffi::RouteSourceTag::BrokerDelivered.to_raw();
             out.connection_id =
                 ffi::Optional::some(marshal::connection::connection_id_to_ffi(connection_id));
             out.broker_principal =
                 ffi::Optional::some(marshal::primitive::str_to_ffi(broker_principal));
         }
         RouteSource::Alias { to, alias_source } => {
-            out.tag = ffi::RouteSourceTag::Alias;
+            out.tag = ffi::RouteSourceTag::Alias.to_raw();
             out.alias_to = ffi::Optional::some(marshal::address::object_address_to_ffi(to));
             out.alias_source = ffi::Optional::some(alias_source_to_ffi(alias_source));
         }
     }
     out
+}
+
+fn transport_security_to_ffi(value: crate::TransportSecurity) -> ffi::TransportSecurity {
+    match value {
+        crate::TransportSecurity::Default => ffi::TransportSecurity::Default,
+        crate::TransportSecurity::Required => ffi::TransportSecurity::Required,
+        crate::TransportSecurity::Plaintext => ffi::TransportSecurity::Plaintext,
+    }
+}
+
+fn service_source_to_ffi(value: crate::ServiceSource) -> ffi::ServiceSource {
+    match value {
+        crate::ServiceSource::Discovered => ffi::ServiceSource::Discovered,
+        crate::ServiceSource::Declared => ffi::ServiceSource::Declared,
+    }
+}
+
+/// Encode the provider-set fields of a service entry. The host-stamped
+/// fields (`auth_*`, `provider`) do not cross the plugin
+/// ABI: the consuming host stamps its own at its public boundary.
+pub(crate) fn service_entry_to_ffi(value: crate::ServiceEntry) -> ffi::ServiceEntry {
+    ffi::ServiceEntry {
+        kind: marshal::primitive::str_to_ffi(value.kind),
+        endpoint: marshal::primitive::str_to_ffi(value.endpoint),
+        transport: marshal::primitive::str_to_ffi(value.transport),
+        tls: transport_security_to_ffi(value.tls).to_raw(),
+        source: service_source_to_ffi(value.source).to_raw(),
+        requested_realm: marshal::primitive::optional_to_ffi(
+            value.requested_realm,
+            marshal::primitive::str_to_ffi,
+        ),
+        metadata: marshal::metadata::user_metadata_to_ffi(value.metadata),
+        _reserved: [std::ptr::null_mut(); 4],
+    }
 }
 
 pub(crate) fn root_info_to_ffi(value: RootInfo) -> ffi::RootInfo {
@@ -218,7 +255,16 @@ pub(crate) fn root_info_to_ffi(value: RootInfo) -> ffi::RootInfo {
             value.owning_target,
             marshal::primitive::str_to_ffi,
         ),
-        _reserved: [std::ptr::null_mut(); 5],
+        case_insensitive: value.case_insensitive,
+        services: marshal::primitive::list_to_ffi(value.services, service_entry_to_ffi),
+        services_refreshed_at_unix_nanos: value.services_refreshed_at_unix_nanos,
+        // The last reserved tail slot, reinterpreted as a flag word; a route
+        // that says nothing leaves it zero, which advertises no property.
+        flags: if value.reads_in_place {
+            ffi::RootInfo::READS_IN_PLACE
+        } else {
+            0
+        },
     }
 }
 
@@ -252,7 +298,7 @@ pub(crate) fn root_info_change_to_ffi(value: RootInfoChange) -> ffi::RootInfoCha
         RootInfoChange::Updated(roots) => (ffi::RootInfoChangeTag::Updated, roots),
     };
     ffi::RootInfoChange {
-        tag,
+        tag: tag.to_raw(),
         roots: marshal::primitive::list_to_ffi(roots, root_info_to_ffi),
     }
 }
@@ -262,7 +308,7 @@ pub(crate) fn root_info_change_to_ffi(value: RootInfoChange) -> ffi::RootInfoCha
 /// only the tagged field), so the absent payloads are an empty list / `None`.
 pub(crate) fn connection_change_to_ffi(value: ConnectionChange) -> ffi::ConnectionChange {
     let mut change = ffi::ConnectionChange {
-        tag: ffi::ConnectionChangeTag::Snapshot,
+        tag: ffi::ConnectionChangeTag::Snapshot.to_raw(),
         connection: marshal::primitive::optional_to_ffi(None, marshal::auth::connection_to_ffi),
         connections: marshal::primitive::list_to_ffi(Vec::new(), marshal::auth::connection_to_ffi),
         removed_id: marshal::primitive::optional_to_ffi(
@@ -272,28 +318,28 @@ pub(crate) fn connection_change_to_ffi(value: ConnectionChange) -> ffi::Connecti
     };
     match value {
         ConnectionChange::Added(connection) => {
-            change.tag = ffi::ConnectionChangeTag::Added;
+            change.tag = ffi::ConnectionChangeTag::Added.to_raw();
             change.connection = marshal::primitive::optional_to_ffi(
                 Some(connection),
                 marshal::auth::connection_to_ffi,
             );
         }
         ConnectionChange::Updated(connection) => {
-            change.tag = ffi::ConnectionChangeTag::Updated;
+            change.tag = ffi::ConnectionChangeTag::Updated.to_raw();
             change.connection = marshal::primitive::optional_to_ffi(
                 Some(connection),
                 marshal::auth::connection_to_ffi,
             );
         }
         ConnectionChange::Removed { id } => {
-            change.tag = ffi::ConnectionChangeTag::Removed;
+            change.tag = ffi::ConnectionChangeTag::Removed.to_raw();
             change.removed_id = marshal::primitive::optional_to_ffi(
                 Some(id),
                 marshal::connection::connection_id_to_ffi,
             );
         }
         ConnectionChange::Snapshot(connections) => {
-            change.tag = ffi::ConnectionChangeTag::Snapshot;
+            change.tag = ffi::ConnectionChangeTag::Snapshot.to_raw();
             change.connections =
                 marshal::primitive::list_to_ffi(connections, marshal::auth::connection_to_ffi);
         }
@@ -316,26 +362,6 @@ pub fn root_info_change_to_ffi_for_test(value: RootInfoChange) -> ffi::RootInfoC
 #[cfg(feature = "test-codec")]
 pub fn connection_change_to_ffi_for_test(value: ConnectionChange) -> ffi::ConnectionChange {
     connection_change_to_ffi(value)
-}
-
-pub(crate) fn list_page_to_ffi(value: ListPage) -> ffi::ListPage {
-    ffi::ListPage {
-        items: marshal::primitive::list_to_ffi(value.items, marshal::metadata::object_info_to_ffi),
-        next_page_token: marshal::primitive::optional_to_ffi(
-            value.next_page_token,
-            marshal::primitive::str_to_ffi,
-        ),
-    }
-}
-
-pub(crate) fn version_page_to_ffi(value: VersionPage) -> ffi::VersionPage {
-    ffi::VersionPage {
-        items: marshal::primitive::list_to_ffi(value.items, marshal::metadata::object_info_to_ffi),
-        next_page_token: marshal::primitive::optional_to_ffi(
-            value.next_page_token,
-            marshal::primitive::str_to_ffi,
-        ),
-    }
 }
 
 // =====================================================================
@@ -378,7 +404,21 @@ pub unsafe fn extensions_from_ffi(ptr: *const ffi::Extensions) -> Result<Extensi
 /// and authorization spelled however the caller wrote it.
 pub(crate) unsafe fn url_from_ffi(value: ffi::Str) -> Result<crate::Url, Error> {
     let raw = unsafe { marshal::primitive::str_from_ffi(value)? };
-    let url = crate::Url::parse(&raw).map_err(|e| {
+    url_from_raw(&raw)
+}
+
+/// Borrow and canonicalize a URL from a synchronous ABI slot. Unlike
+/// [`url_from_ffi`], this leaves the producer-owned string for the caller to
+/// release after the slot returns.
+pub(crate) unsafe fn borrowed_url_from_ffi(value: &ffi::Str) -> Result<crate::Url, Error> {
+    let raw = unsafe { marshal::primitive::str_borrow(value)? };
+    url_from_raw(raw)
+}
+
+/// Parse, validate and canonicalize an address string, the rule both
+/// [`url_from_ffi`] and [`borrowed_url_from_ffi`] apply.
+fn url_from_raw(raw: &str) -> Result<crate::Url, Error> {
+    let url = crate::Url::parse(raw).map_err(|e| {
         Error::new(
             ErrorCode::InvalidArgument,
             format!("invalid address URL: {e}"),
@@ -402,7 +442,7 @@ pub(crate) unsafe fn url_from_ffi(value: ffi::Str) -> Result<crate::Url, Error> 
             ),
         ));
     }
-    Ok(ovstorage_layer::canonicalize(url))
+    ovstorage_layer::try_canonicalize_parsed(raw, url)
 }
 
 /// Consume a `List<ConnectionConfigEntry>` config payload into a
@@ -435,6 +475,18 @@ pub(crate) unsafe fn layer_connection_request_from_ffi(
     } = request;
     Ok(LayerConnectionRequest {
         target: unsafe { marshal::primitive::str_from_ffi(target)? },
+        connection: unsafe { marshal::descriptor::connection_request_from_ffi(connection)? },
+    })
+}
+
+pub(crate) unsafe fn replace_connection_request_from_ffi(
+    request: ffi::ReplaceConnectionRequest,
+) -> Result<ReplaceConnectionRequest, Error> {
+    let ffi::ReplaceConnectionRequest {
+        key, connection, ..
+    } = request;
+    Ok(ReplaceConnectionRequest {
+        key: unsafe { connection_key_from_ffi(key)? },
         connection: unsafe { marshal::descriptor::connection_request_from_ffi(connection)? },
     })
 }
@@ -521,9 +573,9 @@ pub(crate) unsafe fn update_connection_attributes_request_from_ffi(
 
 use crate::{
     BackendFactory, ChangeStream, ContinueWriteRequest, CopyRequest, CreateDirectoryRequest,
-    DeleteDirectoryRequest, DeleteRequest, Layer, ListRequest, ListVersionsRequest, ReadRequest,
-    RenameRequest, Request, RouterFactory, StatRequest, UpdateMetadataRequest,
-    WatchDirectoryRequest, WrapperFactory, WriteRequest,
+    DeleteDirectoryRequest, DeleteRequest, Layer, LayerConfigUpdateRequest, ListRequest,
+    ListVersionsRequest, ReadRequest, RenameRequest, Request, RouterFactory, StatRequest,
+    UpdateMetadataRequest, WatchDirectoryRequest, WrapperFactory, WriteRequest,
 };
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -697,7 +749,7 @@ unsafe fn list_request(value: ffi::ListRequest) -> Result<Request<ListRequest>, 
         extensions: unsafe { extensions_from_ffi(extensions)? },
         input: ListRequest {
             prefix: unsafe { url_from_ffi(prefix)? },
-            options: unsafe { marshal::options::list_options_from_ffi(options)? },
+            options: marshal::options::list_options_from_ffi(options)?,
         },
     })
 }
@@ -715,7 +767,7 @@ unsafe fn list_versions_request(
         extensions: unsafe { extensions_from_ffi(extensions)? },
         input: ListVersionsRequest {
             address: unsafe { url_from_ffi(address)? },
-            options: unsafe { marshal::options::list_versions_options_from_ffi(options)? },
+            options: marshal::options::list_versions_options_from_ffi(options)?,
         },
     })
 }
@@ -733,7 +785,7 @@ unsafe fn watch_directory_request(
         extensions: unsafe { extensions_from_ffi(extensions)? },
         input: WatchDirectoryRequest {
             prefix: unsafe { url_from_ffi(prefix)? },
-            options: unsafe { marshal::options::watch_directory_options_from_ffi(options)? },
+            options: marshal::options::watch_directory_options_from_ffi(options)?,
         },
     })
 }
@@ -770,6 +822,26 @@ unsafe fn delete_directory_request(
         input: DeleteDirectoryRequest {
             address: unsafe { url_from_ffi(address)? },
             options: unsafe { marshal::options::delete_directory_options_from_ffi(options)? },
+        },
+    })
+}
+
+unsafe fn update_layer_config_request(
+    value: ffi::UpdateLayerConfigRequest,
+) -> Result<Request<LayerConfigUpdateRequest>, Error> {
+    let ffi::UpdateLayerConfigRequest {
+        extensions,
+        target,
+        key,
+        value,
+        ..
+    } = value;
+    Ok(Request {
+        extensions: unsafe { extensions_from_ffi(extensions)? },
+        input: LayerConfigUpdateRequest {
+            target: unsafe { marshal::primitive::str_from_ffi(target)? },
+            key: unsafe { marshal::primitive::str_from_ffi(key)? },
+            value: unsafe { marshal::descriptor::config_value_from_ffi(value)? },
         },
     })
 }
@@ -992,11 +1064,11 @@ unsafe extern "C" fn list_entry_next_thunk(
     state: *mut core::ffi::c_void,
     out_item: *mut ffi::ObjectInfo,
     out_error: *mut ffi::Error,
-) -> ffi::StreamStep {
+) -> u32 {
     unsafe {
         let state = &mut *(state as *mut ListEntryState);
         if state.terminal {
-            return ffi::StreamStep::Ended;
+            return ffi::StreamStep::Ended.to_raw();
         }
         // `next_fn` is the blocking half of the FFI pull iterator. The async
         // producer runs independently on the plugin runtime and cannot get
@@ -1005,16 +1077,16 @@ unsafe extern "C" fn list_entry_next_thunk(
         match pulled {
             Ok(Ok(ListEntryFrame::Item(item))) => {
                 std::ptr::write(out_item, item);
-                ffi::StreamStep::Yielded
+                ffi::StreamStep::Yielded.to_raw()
             }
             Ok(Ok(ListEntryFrame::Error(error))) => {
                 std::ptr::write(out_error, error);
                 state.terminal = true;
-                ffi::StreamStep::Failed
+                ffi::StreamStep::Failed.to_raw()
             }
             Ok(Err(_closed)) => {
                 state.terminal = true;
-                ffi::StreamStep::Ended
+                ffi::StreamStep::Ended.to_raw()
             }
             Err(_) => {
                 std::ptr::write(
@@ -1025,7 +1097,7 @@ unsafe extern "C" fn list_entry_next_thunk(
                     )),
                 );
                 state.terminal = true;
-                ffi::StreamStep::Failed
+                ffi::StreamStep::Failed.to_raw()
             }
         }
     }
@@ -1047,8 +1119,12 @@ fn change_stream_to_ffi_with_cancel(
     stream: ChangeStream,
     cancel_guard: Option<ffi::CancelTokenLocal>,
 ) -> ffi::BackendChangeStream {
-    let backend: crate::BackendChangeStream =
-        Box::new(stream.map(|r| r.map(marshal::change::change_event_to_backend)));
+    let backend: crate::BackendChangeStream = Box::new(stream.filter_map(|r| {
+        r.map_or_else(
+            |error| Some(Err(error)),
+            |event| marshal::change::change_event_to_backend(event).map(Ok),
+        )
+    }));
     crate::ffi_runtime::stream::change_stream_to_ffi_with_cancel(backend, cancel_guard)
 }
 
@@ -1111,24 +1187,24 @@ unsafe fn drive_blocking_update_next<FfiItem, T, EncodeFn>(
     terminal: &mut bool,
     encode: EncodeFn,
     panic_msg: &str,
-) -> ffi::StreamStep
+) -> u32
 where
     EncodeFn: FnOnce(T) -> FfiItem,
 {
     match pulled {
         Ok(Some(Ok(item))) => {
             unsafe { std::ptr::write(out_item, encode(item)) };
-            ffi::StreamStep::Yielded
+            ffi::StreamStep::Yielded.to_raw()
         }
         Ok(Some(Err(error))) => {
             unsafe { std::ptr::write(out_error, marshal::error::to_ffi(&error)) };
             // Recoverable: the stream stays live so the host watcher resyncs
             // rather than treating this as EOF. `terminal` is NOT latched.
-            ffi::StreamStep::TransientError
+            ffi::StreamStep::TransientError.to_raw()
         }
         Ok(None) => {
             *terminal = true;
-            ffi::StreamStep::Ended
+            ffi::StreamStep::Ended.to_raw()
         }
         Err(_) => {
             unsafe {
@@ -1138,7 +1214,7 @@ where
                 )
             };
             *terminal = true;
-            ffi::StreamStep::Failed
+            ffi::StreamStep::Failed.to_raw()
         }
     }
 }
@@ -1150,12 +1226,13 @@ unsafe extern "C" fn root_info_change_next_thunk(
     state: *mut core::ffi::c_void,
     out_item: *mut ffi::RootInfoChange,
     out_error: *mut ffi::Error,
-) -> ffi::StreamStep {
+) -> u32 {
     unsafe {
         let s = &mut *(state as *mut RootInfoChangeState);
         if s.terminal {
-            return ffi::StreamStep::Ended;
+            return ffi::StreamStep::Ended.to_raw();
         }
+        let _marked = crate::runtime_thread::enter_runtime_thread();
         // Race the pull against the host token. Without this the guard would
         // only keep the token ALLOCATED: a cancel firing while this pull is
         // parked on a quiet stream could not be observed, and the host's
@@ -1199,6 +1276,7 @@ unsafe extern "C" fn root_info_change_next_thunk(
 // through the stream pointer to free its erased state.
 /// cbindgen:ignore
 unsafe extern "C" fn root_info_change_drop_thunk(state: *mut core::ffi::c_void) {
+    let _marked = crate::runtime_thread::enter_runtime_thread();
     crate::ffi_runtime::guard_drop("RootInfoChangeStream", || unsafe {
         let _ = Box::from_raw(state as *mut RootInfoChangeState);
     });
@@ -1240,12 +1318,13 @@ unsafe extern "C" fn connection_change_next_thunk(
     state: *mut core::ffi::c_void,
     out_item: *mut ffi::ConnectionChange,
     out_error: *mut ffi::Error,
-) -> ffi::StreamStep {
+) -> u32 {
     unsafe {
         let s = &mut *(state as *mut ConnectionChangeState);
         if s.terminal {
-            return ffi::StreamStep::Ended;
+            return ffi::StreamStep::Ended.to_raw();
         }
+        let _marked = crate::runtime_thread::enter_runtime_thread();
         // Race the pull against the host token. Without this the guard would
         // only keep the token ALLOCATED: a cancel firing while this pull is
         // parked on a quiet stream could not be observed, and the host's
@@ -1289,6 +1368,7 @@ unsafe extern "C" fn connection_change_next_thunk(
 // called through the stream pointer to free its erased state.
 /// cbindgen:ignore
 unsafe extern "C" fn connection_change_drop_thunk(state: *mut core::ffi::c_void) {
+    let _marked = crate::runtime_thread::enter_runtime_thread();
     crate::ffi_runtime::guard_drop("ConnectionChangeStream", || unsafe {
         let _ = Box::from_raw(state as *mut ConnectionChangeState);
     });
@@ -1319,6 +1399,11 @@ unsafe extern "C" fn layer_drop_thunk(state: *mut core::ffi::c_void) {
     }
     #[cfg(debug_assertions)]
     handoff_accounting::forget(state);
+    // The binding ticket outlives the destructor, even when another image's
+    // retirement thread calls this slot. Claim it before the allocation can
+    // be freed and its address reused by a concurrent export.
+    #[cfg(any(test, feature = "binding-lifecycle"))]
+    let _export = crate::binding_lifecycle::take_export_for_drop(state);
     crate::ffi_runtime::guard_drop("Layer", || unsafe {
         let _ = Box::from_raw(state as *mut Arc<dyn Layer>);
     });
@@ -1420,13 +1505,6 @@ layer_async_op!(
     marshal::metadata::object_info_to_ffi
 );
 layer_async_op!(
-    read_thunk,
-    ffi::ReadRequest,
-    read_request,
-    read,
-    marshal::payload::read_result_to_ffi
-);
-layer_async_op!(
     write_thunk,
     ffi::WriteRequest,
     body_request,
@@ -1484,15 +1562,38 @@ layer_async_op!(
     materialize,
     marshal::payload::local_delegate_to_ffi
 );
-layer_async_op!(
-    list_thunk,
-    ffi::ListRequest,
-    list_request,
-    list,
-    list_page_to_ffi
-);
-// `list_stream` is hand-written so the open-time cancel guard moves into the
-// returned pull iterator rather than being dropped when the open completes.
+// `read` is hand-written so a `ReadResult::Stream` keeps the open-time cancel
+// guard: a host cancel after `read` returns still ends the stream.
+/// cbindgen:ignore
+unsafe extern "C" fn read_thunk(
+    state: *mut core::ffi::c_void,
+    request: *const ffi::ReadRequest,
+    cancel: *const ffi::CancelTokenFFI,
+    on_complete: ffi::OnComplete,
+    user_data: *mut core::ffi::c_void,
+) {
+    let req = match unsafe { decode_async_request(request, "ReadRequest", "read", read_request) } {
+        Ok(request) => request,
+        Err(error) => return fire_complete_err(error, on_complete, user_data),
+    };
+    let layer = unsafe { clone_layer_arc(state) };
+    let cancel_local = crate::ffi_runtime::local_cancel(cancel);
+    crate::ffi_runtime::spawn_async_stream_thunk(
+        "read",
+        cancel_local,
+        on_complete,
+        user_data,
+        move |cancel_token| Box::pin(async move { layer.read(req, cancel_token).await }),
+        move |result, cancel_guard| {
+            Some(abi_alloc::AbiOwned::new(
+                marshal::payload::read_result_to_ffi_with_cancel(result, cancel_guard),
+            ))
+        },
+    );
+}
+// `list_stream` and `list_versions` are hand-written so the open-time cancel
+// guard moves into the returned pull iterator rather than being dropped when
+// the open completes.
 /// cbindgen:ignore
 unsafe extern "C" fn list_stream_thunk(
     state: *mut core::ffi::c_void,
@@ -1522,13 +1623,40 @@ unsafe extern "C" fn list_stream_thunk(
         },
     );
 }
-layer_async_op!(
-    list_versions_thunk,
-    ffi::ListVersionsRequest,
-    list_versions_request,
-    list_versions,
-    version_page_to_ffi
-);
+/// cbindgen:ignore
+unsafe extern "C" fn list_versions_thunk(
+    state: *mut core::ffi::c_void,
+    request: *const ffi::ListVersionsRequest,
+    cancel: *const ffi::CancelTokenFFI,
+    on_complete: ffi::OnComplete,
+    user_data: *mut core::ffi::c_void,
+) {
+    let req = match unsafe {
+        decode_async_request(
+            request,
+            "ListVersionsRequest",
+            "list_versions",
+            list_versions_request,
+        )
+    } {
+        Ok(request) => request,
+        Err(error) => return fire_complete_err(error, on_complete, user_data),
+    };
+    let layer = unsafe { clone_layer_arc(state) };
+    let cancel_local = crate::ffi_runtime::local_cancel(cancel);
+    crate::ffi_runtime::spawn_async_stream_thunk(
+        "list_versions",
+        cancel_local,
+        on_complete,
+        user_data,
+        move |cancel_token| Box::pin(async move { layer.list_versions(req, cancel_token).await }),
+        move |stream, cancel_guard| {
+            Some(abi_alloc::AbiOwned::new(
+                list_entry_stream_to_ffi_with_cancel(stream, cancel_guard),
+            ))
+        },
+    );
+}
 layer_async_op!(
     get_latest_version_thunk,
     ffi::ReadRequest,
@@ -1536,8 +1664,8 @@ layer_async_op!(
     get_latest_version,
     marshal::metadata::object_info_to_ffi
 );
-// `watch_directory` is the one streaming slot on the async-op path, so it is
-// hand-written rather than macro-generated: it uses `spawn_async_stream_thunk`
+// `watch_directory` is hand-written rather than macro-generated: it uses
+// `spawn_async_stream_thunk`
 // to retain the cancel guard in the returned stream state instead of dropping
 // it when the open future resolves. Body otherwise mirrors
 // `layer_async_op!`.
@@ -1578,6 +1706,225 @@ unsafe extern "C" fn watch_directory_thunk(
         },
     );
 }
+
+/// Own the copied sink as a unit when moving it into a task or bridge thread.
+/// `ChangeSink`'s Send contract requires serialized callbacks through terminal.
+#[derive(Clone, Copy)]
+struct WatchChangeSink(ffi::ChangeSink);
+
+impl WatchChangeSink {
+    unsafe fn from_ptr(sink: *const ffi::ChangeSink) -> Result<Self, Error> {
+        if sink.is_null() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "ChangeSink pointer must not be null",
+            ));
+        }
+        // Validate the size before accessing fields beyond the prefix.
+        let declared = unsafe { sink.cast::<usize>().read() };
+        ffi::validate_struct_size::<ffi::ChangeSink>(declared, "ChangeSink")?;
+        // Option<extern fn> has the same layout as extern fn and accepts NULL.
+        // Read the callbacks this way before copying the sink: a NULL callback
+        // cannot be represented by ChangeSink's non-nullable function pointers.
+        let on_event = unsafe {
+            std::ptr::addr_of!((*sink).on_event)
+                .cast::<Option<ffi::ChangeSinkOnEventFn>>()
+                .read()
+        };
+        let on_terminal = unsafe {
+            std::ptr::addr_of!((*sink).on_terminal)
+                .cast::<Option<ffi::ChangeSinkOnTerminalFn>>()
+                .read()
+        };
+        if on_event.is_none() || on_terminal.is_none() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "ChangeSink on_event and on_terminal must not be null",
+            ));
+        }
+        // SAFETY: the sink is large enough and both function pointers are valid.
+        Ok(Self(unsafe { sink.read() }))
+    }
+
+    fn event(self, event: crate::ChangeEvent) {
+        if let Some(event) = marshal::change::change_event_to_backend(event) {
+            let event = marshal::change::backend_change_event_to_ffi(event);
+            // SAFETY: delivery has one owner and begins after open completion.
+            unsafe { (self.0.on_event)(self.0.context, event) };
+        }
+    }
+
+    fn terminal(self, result: Result<(), Error>) {
+        let (step, error) = match result {
+            Ok(()) => (ffi::StreamStep::Ended.to_raw(), std::ptr::null_mut()),
+            Err(error) => (
+                ffi::StreamStep::Failed.to_raw(),
+                abi_alloc::abi_box(marshal::error::to_ffi(&error)),
+            ),
+        };
+        // SAFETY: the sink remains valid through this single terminal callback.
+        unsafe { (self.0.on_terminal)(self.0.context, step, error) };
+    }
+}
+
+#[cfg(feature = "test-codec")]
+fn watch_bridge_thread_counter() -> &'static std::sync::atomic::AtomicUsize {
+    use std::sync::atomic::AtomicUsize;
+
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    &COUNT
+}
+
+fn deliver_watch_push(
+    stream: ChangeStream,
+    cancel_guard: Option<ffi::CancelTokenLocal>,
+    sink: WatchChangeSink,
+    layer: Arc<dyn Layer>,
+) {
+    let cancel = cancel_guard
+        .as_ref()
+        .map(|guard| guard.token_clone())
+        .unwrap_or_default();
+    if stream.is_push() {
+        crate::ffi_runtime::runtime().spawn(async move {
+            use futures::{FutureExt as _, StreamExt as _};
+            let _layer = layer;
+            let outcome = AssertUnwindSafe(async move {
+                let mut stream = stream.into_stream();
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        event = stream.next() => event,
+                    };
+                    match event {
+                        Some(event) => sink.event(event?),
+                        None => break,
+                    }
+                }
+                Ok(())
+            })
+            .catch_unwind()
+            .await;
+            sink.terminal(outcome.unwrap_or_else(|_| {
+                Err(Error::new(
+                    ErrorCode::Internal,
+                    "plugin push watch panicked",
+                ))
+            }));
+            drop(cancel_guard);
+        });
+    } else {
+        // A pull may block independently of cancellation. Serialize delivery
+        // with a runtime task that can consume the sink and end the watch while
+        // next() is blocked. The bridge retains the Layer, stream and cancel
+        // guard until the producer returns, and cannot deliver after terminal.
+        // Cancellation waits for any callback executing under this mutex;
+        // the sink contract requires consumers to return promptly.
+        let delivery = Arc::new(tokio::sync::Mutex::new(Some(sink)));
+        let thread_delivery = Arc::clone(&delivery);
+        let cancel_delivery = Arc::clone(&delivery);
+        let finished = tokio_util::sync::CancellationToken::new();
+        let thread_finished = finished.clone();
+        let thread_cancel = cancel.clone();
+        let cancel_guard = Arc::new(cancel_guard);
+        let thread_cancel_guard = Arc::clone(&cancel_guard);
+        let spawned = std::thread::Builder::new()
+            .name("ovs-watch-bridge".into())
+            .spawn(move || {
+                #[cfg(feature = "test-codec")]
+                watch_bridge_thread_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::runtime_thread::mark_runtime_thread();
+                let _layer = layer;
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    let mut stream = stream;
+                    while !thread_cancel.is_cancelled() {
+                        match stream.next() {
+                            Some(event) => {
+                                let sink = thread_delivery.blocking_lock();
+                                if thread_cancel.is_cancelled() {
+                                    break;
+                                }
+                                let Some(sink) = *sink else { break };
+                                sink.event(event?);
+                            }
+                            None => break,
+                        }
+                    }
+                    Ok(())
+                }));
+                if let Some(sink) = delivery.blocking_lock().take() {
+                    sink.terminal(outcome.unwrap_or_else(|_| {
+                        Err(Error::new(
+                            ErrorCode::Internal,
+                            "plugin pull watch panicked",
+                        ))
+                    }));
+                }
+                thread_finished.cancel();
+                drop(thread_cancel_guard);
+            });
+        match spawned {
+            Ok(_) => {
+                crate::ffi_runtime::runtime().spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = finished.cancelled() => {}
+                        _ = cancel.cancelled() => {
+                            if let Some(sink) = cancel_delivery.lock().await.take() {
+                                sink.terminal(Ok(()));
+                            }
+                        }
+                    }
+                    drop(cancel_guard);
+                });
+            }
+            Err(error) => {
+                sink.terminal(Err(Error::new(
+                    ErrorCode::Internal,
+                    format!("could not spawn watch bridge: {error}"),
+                )));
+            }
+        }
+    }
+}
+
+/// cbindgen:ignore
+unsafe extern "C" fn watch_directory_push_thunk(
+    owner: *const ffi::LayerHandle,
+    request: *const ffi::WatchDirectoryRequest,
+    cancel: *const ffi::CancelTokenFFI,
+    sink: *const ffi::ChangeSink,
+    on_complete: ffi::OnComplete,
+    user_data: *mut core::ffi::c_void,
+) {
+    let req = match unsafe {
+        decode_async_request(
+            request,
+            "WatchDirectoryRequest",
+            "watch_directory_push",
+            watch_directory_request,
+        )
+    } {
+        Ok(req) => req,
+        Err(error) => return fire_complete_err(error, on_complete, user_data),
+    };
+    let sink = match unsafe { WatchChangeSink::from_ptr(sink) } {
+        Ok(sink) => sink,
+        Err(error) => return fire_complete_err(error, on_complete, user_data),
+    };
+    let layer = unsafe { clone_layer_arc((*owner).state) };
+    let delivery_layer = Arc::clone(&layer);
+    crate::ffi_runtime::spawn_async_push_thunk(
+        "watch_directory_push",
+        crate::ffi_runtime::local_cancel(cancel),
+        on_complete,
+        user_data,
+        move |cancel| Box::pin(async move { layer.watch_directory(req, cancel).await }),
+        move |stream, cancel_guard| deliver_watch_push(stream, cancel_guard, sink, delivery_layer),
+    );
+}
+
 layer_async_op!(
     create_directory_thunk,
     ffi::CreateDirectoryRequest,
@@ -1591,6 +1938,12 @@ layer_async_unit_op!(
     delete_directory_request,
     delete_directory
 );
+layer_async_unit_op!(
+    update_layer_config_thunk,
+    ffi::UpdateLayerConfigRequest,
+    update_layer_config_request,
+    update_layer_config
+);
 
 // Connection-management async slots.
 
@@ -1600,6 +1953,15 @@ unsafe fn layer_connection_request(
     Ok(Request {
         extensions: unsafe { extensions_from_ffi(value.extensions)? },
         input: unsafe { layer_connection_request_from_ffi(value)? },
+    })
+}
+
+unsafe fn replace_connection_request(
+    value: ffi::ReplaceConnectionRequest,
+) -> Result<Request<ReplaceConnectionRequest>, Error> {
+    Ok(Request {
+        extensions: unsafe { extensions_from_ffi(value.extensions)? },
+        input: unsafe { replace_connection_request_from_ffi(value)? },
     })
 }
 
@@ -1652,6 +2014,29 @@ layer_async_op!(
     layer_connection_request,
     add_connection,
     marshal::auth::connection_to_ffi
+);
+layer_async_op!(
+    replace_connection_thunk,
+    ffi::ReplaceConnectionRequest,
+    replace_connection_request,
+    replace_connection,
+    marshal::auth::connection_to_ffi
+);
+unsafe fn current_access_token_request(
+    value: ffi::CurrentAccessTokenRequest,
+) -> Result<Request<ConnectionKey>, Error> {
+    Ok(Request {
+        extensions: unsafe { extensions_from_ffi(value.extensions)? },
+        input: unsafe { connection_key_from_ffi(value.key)? },
+    })
+}
+
+layer_async_op!(
+    current_access_token_thunk,
+    ffi::CurrentAccessTokenRequest,
+    current_access_token_request,
+    current_access_token,
+    marshal::auth::access_token_to_ffi
 );
 layer_async_unit_op!(
     remove_connection_thunk,
@@ -1806,6 +2191,7 @@ fn run_sync<R>(
     body: impl FnOnce() -> Result<R, Error>,
     write_ok: impl FnOnce(R),
 ) -> *mut ffi::Error {
+    let _marked = crate::runtime_thread::enter_runtime_thread();
     match std::panic::catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(value)) => {
             write_ok(value);
@@ -1841,16 +2227,112 @@ unsafe extern "C" fn list_kinds_thunk(
     )
 }
 
+// The byte cache's construction result is an immutable diagnostic, separate
+// from an error delivering the query itself.
+/// cbindgen:ignore
+unsafe extern "C" fn byte_cache_failure_thunk(
+    state: *mut core::ffi::c_void,
+    target: *const ffi::Str,
+    out: *mut *mut ffi::Error,
+) -> *mut ffi::Error {
+    run_sync(
+        "byte_cache_failure",
+        || {
+            if target.is_null() || out.is_null() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "byte_cache_failure target or output is null",
+                ));
+            }
+            let target = unsafe { marshal::primitive::str_borrow(&*target)? };
+            let layer = unsafe { &*(state as *const Arc<dyn Layer>) };
+            layer.byte_cache_failure(target)
+        },
+        |reason| {
+            let reason = reason
+                .map(|error| abi_alloc::abi_box(marshal::error::to_ffi(&error)))
+                .unwrap_or(std::ptr::null_mut());
+            unsafe { std::ptr::write(out, reason) };
+        },
+    )
+}
+
+// `invalidate_cached_metadata_subtree` is a synchronous cache-maintenance slot. The
+// Layer hook itself is infallible; decoding the borrowed ABI URL can still
+// fail and is reported through the ABI error return.
+/// cbindgen:ignore
+unsafe extern "C" fn invalidate_cached_metadata_subtree_thunk(
+    state: *mut core::ffi::c_void,
+    prefix: *const ffi::Str,
+) -> *mut ffi::Error {
+    run_sync(
+        "invalidate_cached_metadata_subtree",
+        || {
+            if prefix.is_null() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "invalidate_cached_metadata_subtree prefix is null",
+                ));
+            }
+            let prefix = unsafe { borrowed_url_from_ffi(&*prefix)? };
+            let layer = unsafe { &*(state as *const Arc<dyn Layer>) };
+            layer.invalidate_cached_metadata_subtree(&prefix);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
 // =====================================================================
 // Async runtime-state introspection slot thunks (callback-shaped)
 //
 // `root_info_for` / `list_address_roots` / `list_connections` inspect live
-// backend state, so they are async + cancellable like the object ops
-// rather than dispatching through `run_sync` (which now serves only
-// `list_kinds`). `root_info_for` is a one-shot (`spawn_async_thunk`); the
-// two `list_*` slots retain the cancel guard in their returned change
+// backend state, so their async slots are cancellable like the object ops.
+// `root_info_for` can first be probed synchronously when the layer opts in.
+// The two `list_*` slots retain the cancel guard in their returned change
 // stream via `spawn_async_stream_thunk`, mirroring `watch_directory`.
 // =====================================================================
+
+// The request is borrowed for the entire probe, including when the caller
+// needs it for the async slot. Keep conversion and marshaling inside the panic
+// wall as the slot can be invoked directly by a C host.
+/// cbindgen:ignore
+unsafe extern "C" fn root_info_for_cached_thunk(
+    state: *mut core::ffi::c_void,
+    request: *const ffi::RootInfoForRequest,
+    out: *mut *mut ffi::RootInfo,
+    out_error: *mut *mut ffi::Error,
+) -> bool {
+    let mut ready = true;
+    let error = run_sync(
+        "root_info_for_cached",
+        || {
+            let size = unsafe { request.cast::<usize>().as_ref() }.copied();
+            if size.is_none_or(|size| size < std::mem::size_of::<ffi::RootInfoForRequest>()) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "invalid root_info_for request",
+                ));
+            }
+            let request = unsafe { &*request };
+            let url = unsafe { borrowed_url_from_ffi(&request.url)? };
+            let cx = unsafe { extensions_from_ffi(request.extensions)? };
+            let layer = unsafe { &*state.cast::<Arc<dyn Layer>>() };
+            match layer.root_info_for_cached(&url, &cx) {
+                Some(info) => info.map(|info| Some(abi_alloc::abi_box(root_info_to_ffi(info)))),
+                None => Ok(None),
+            }
+        },
+        |result| match result {
+            Some(result) => unsafe { out.write(result) },
+            None => ready = false,
+        },
+    );
+    if !error.is_null() {
+        unsafe { out_error.write(error) };
+    }
+    ready
+}
 
 /// Decode a `RootInfoForRequest` into the `root_info_for` arguments: the
 /// resolved URL to introspect and the borrowed request-context extensions.
@@ -1897,6 +2379,7 @@ unsafe extern "C" fn root_info_for_thunk(
     };
     let layer = unsafe { clone_layer_arc(state) };
     let cancel_local = crate::ffi_runtime::local_cancel(cancel);
+    tracing::trace!("spawning root_info_for task");
     crate::ffi_runtime::spawn_async_thunk(
         "root_info_for",
         cancel_local,
@@ -2073,7 +2556,7 @@ const LAYER_VTABLE_INIT: ffi::LayerVTableV1 = ffi::LayerVTableV1 {
     update_metadata: update_metadata_thunk,
     check_access: check_access_thunk,
     materialize: materialize_thunk,
-    list: list_thunk,
+    list_stream: list_stream_thunk,
     list_versions: list_versions_thunk,
     get_latest_version: get_latest_version_thunk,
     watch_directory: watch_directory_thunk,
@@ -2086,8 +2569,14 @@ const LAYER_VTABLE_INIT: ffi::LayerVTableV1 = ffi::LayerVTableV1 {
     update_connection_credentials: update_connection_credentials_thunk,
     update_connection_attributes: update_connection_attributes_thunk,
     authenticate_connection: authenticate_connection_thunk,
-    list_stream: list_stream_thunk,
-    _reserved: [None; 15],
+    update_layer_config: Some(update_layer_config_thunk),
+    invalidate_cached_metadata_subtree: invalidate_cached_metadata_subtree_thunk,
+    replace_connection: replace_connection_thunk,
+    watch_directory_push: Some(watch_directory_push_thunk),
+    current_access_token: Some(current_access_token_thunk),
+    byte_cache_failure: Some(byte_cache_failure_thunk),
+    root_info_for_cached: Some(root_info_for_cached_thunk),
+    _reserved: [None; 10],
 };
 
 /// Process-wide Layer vtable installed in every `LayerHandle` produced
@@ -2190,6 +2679,8 @@ pub fn export_handle(layer: Arc<dyn Layer>) -> ffi::LayerHandle {
     let state = leak_layer(layer);
     #[cfg(debug_assertions)]
     handoff_accounting::register(state, handoff_accounting::Origin::Exported);
+    #[cfg(any(test, feature = "binding-lifecycle"))]
+    crate::binding_lifecycle::register_export(state);
     ffi::LayerHandle {
         state,
         vtable: &LAYER_VTABLE,
@@ -2258,6 +2749,8 @@ pub unsafe fn import_handle(handle: ffi::LayerHandle) -> Result<Arc<dyn Layer>, 
         // Same-binary fast path: `state` is this image's canonical
         // `Box<Arc<dyn Layer>>` (`leak_layer`), so unwrap it directly.
         let state = handle.state;
+        #[cfg(any(test, feature = "binding-lifecycle"))]
+        let _export = crate::binding_lifecycle::take_export(state);
         let arc = unsafe { *Box::from_raw(state as *mut Arc<dyn Layer>) };
         #[cfg(debug_assertions)]
         handoff_accounting::forget(state);
@@ -2360,6 +2853,14 @@ pub fn debug_assert_no_live_exports(context: &str) {
     );
 }
 
+/// Cumulative number of pull-watch bridge threads started in this linked
+/// image. Tests comparing exact deltas must isolate their watches
+/// from other bridge spawns in the same image.
+#[cfg(feature = "test-codec")]
+pub fn watch_bridge_threads_spawned_for_test() -> usize {
+    watch_bridge_thread_counter().load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `test-codec` only: a by-value copy of this image's [`LAYER_VTABLE`].
 /// Tests leak a copy at a fresh address to stand in for "the same vtable in
 /// a second linked image" (defeating the same-binary ptr-eq fast path with
@@ -2456,6 +2957,44 @@ impl LayerPlugin {
 /// pointer, reclaimed by `plugin_drop_thunk`.
 pub fn leak_plugin(plugin: LayerPlugin) -> *mut core::ffi::c_void {
     Box::into_raw(Box::new(plugin)) as *mut core::ffi::c_void
+}
+
+/// Bind the init table to this image's host, or return a refusal result.
+/// The generated init thunk calls this before installing logging or factories.
+///
+/// # Safety
+///
+/// `host` must satisfy [`marshal::try_register_host`]'s table and lifetime contract.
+pub unsafe fn bind_host_or_refuse(
+    host: *const ffi::HostCallbacks,
+) -> Option<ffi::PluginInitResultV1> {
+    // SAFETY: the caller guarantees the table's validity and lifetime.
+    if let marshal::HostRegistration::Conflict { .. } = unsafe { marshal::try_register_host(host) }
+    {
+        // SAFETY: the rejecting table follows the same init ABI contract.
+        // Route directly to it: the registered host belongs to another runtime.
+        if let Some(rejecting_host) = unsafe { marshal::HostCallbacks::from_raw(host) } {
+            // Warning: the loader returns this refusal to its caller as an error.
+            rejecting_host.log(
+                ffi::LogLevelV1::Warn,
+                "ovstorage_plugin::init",
+                "plugin image is already bound to a different host identity; exactly one runtime copy loads a plugin file; other copies import",
+            );
+        }
+        return Some(refused_plugin_init());
+    }
+    None
+}
+
+fn refused_plugin_init() -> ffi::PluginInitResultV1 {
+    ffi::PluginInitResultV1 {
+        struct_size: std::mem::size_of::<ffi::PluginInitResultV1>(),
+        abi_version: ffi::OVSTORAGE_PLUGIN_ABI_V2_VERSION,
+        plugin_state: std::ptr::null_mut(),
+        plugin_vtable: &PLUGIN_VTABLE,
+        kinds: std::ptr::null(),
+        kind_count: 0,
+    }
 }
 
 /// Build the complete `PluginInitResultV1` for a v2 cdylib: leak the
@@ -2782,7 +3321,7 @@ mod tests {
 
     use crate::{
         CancellationToken, ChangeEvent, ChangeKind, ChangeStream, Result, Url,
-        WatchDirectoryCursor, WatchDirectoryOptions,
+        WatchDirectoryOptions,
     };
 
     #[test]
@@ -2902,6 +3441,529 @@ mod tests {
         );
     }
 
+    struct PushWatchTestLayer {
+        calls: Arc<AtomicUsize>,
+        push: bool,
+        park: bool,
+        open_error: bool,
+        stream_error: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Layer for PushWatchTestLayer {
+        fn name(&self) -> &str {
+            "push-watch-test"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            test_layer_descriptor(self.name())
+        }
+
+        async fn watch_directory(
+            &self,
+            _request: Request<WatchDirectoryRequest>,
+            cancel: Option<CancellationToken>,
+        ) -> Result<ChangeStream> {
+            use futures::StreamExt as _;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.open_error {
+                return Err(Error::new(ErrorCode::PermissionDenied, "watch denied"));
+            }
+            let mut events = vec![
+                Ok(ChangeEvent::Opened),
+                Ok(ChangeEvent::Object {
+                    address: Url::parse("test://root/a.bin").unwrap(),
+                    kind: ChangeKind::Created,
+                    etag: Some("etag".into()),
+                    version: Some("version".into()),
+                    size: Some(42),
+                    mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+                    at: std::time::SystemTime::UNIX_EPOCH,
+                }),
+                Ok(ChangeEvent::Lapsed { since: None }),
+            ];
+            if self.stream_error {
+                events.push(Err(Error::new(ErrorCode::Transient, "watch failed")));
+                // A terminal error must stop delivery even if the source has more.
+                events.push(Ok(ChangeEvent::Lapsed { since: None }));
+            }
+            if self.push {
+                let tail = if self.park {
+                    futures::stream::pending().boxed()
+                } else {
+                    futures::stream::empty().boxed()
+                };
+                Ok(ChangeStream::from_stream(
+                    futures::stream::iter(events).chain(tail),
+                ))
+            } else {
+                let mut events = events.into_iter();
+                let park = self.park;
+                let cancel = cancel.unwrap_or_default();
+                Ok(ChangeStream::from_iter(std::iter::from_fn(move || {
+                    if let Some(event) = events.next() {
+                        return Some(event);
+                    }
+                    while park && !cancel.is_cancelled() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    None
+                })))
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    enum PushWatchMessage {
+        Event(
+            Box<crate::BackendChangeEvent>,
+            std::thread::ThreadId,
+            String,
+            bool,
+        ),
+        Terminal(u32, Option<ErrorCode>),
+    }
+
+    struct PushWatchCapture {
+        sender: std::sync::mpsc::Sender<PushWatchMessage>,
+        completed: AtomicBool,
+    }
+
+    unsafe extern "C" fn capture_push_event(
+        context: *mut core::ffi::c_void,
+        event: ffi::BackendChangeEvent,
+    ) {
+        let capture = unsafe { &*context.cast::<PushWatchCapture>() };
+        assert!(capture.completed.load(Ordering::SeqCst));
+        let event = unsafe { marshal::change::backend_change_event_from_ffi(event) }.unwrap();
+        let thread = std::thread::current();
+        capture
+            .sender
+            .send(PushWatchMessage::Event(
+                Box::new(event),
+                thread.id(),
+                thread.name().unwrap_or_default().to_owned(),
+                crate::runtime_thread::is_runtime_thread(),
+            ))
+            .unwrap();
+    }
+
+    unsafe extern "C" fn capture_push_terminal(
+        context: *mut core::ffi::c_void,
+        step: u32,
+        error: *mut ffi::Error,
+    ) {
+        // Terminal consumes the sink's retained reference, disconnecting its
+        // channel when this callback returns. Admission failure reclaims it
+        // in the test because that path must never invoke either sink callback.
+        let capture = unsafe { Arc::from_raw(context.cast::<PushWatchCapture>()) };
+        assert!(capture.completed.load(Ordering::SeqCst));
+        let error = if error.is_null() {
+            None
+        } else {
+            Some(unsafe { marshal::error::from_ffi(abi_alloc::abi_unbox(error)) }.code())
+        };
+        capture
+            .sender
+            .send(PushWatchMessage::Terminal(step, error))
+            .unwrap();
+    }
+
+    struct PushOpenCapture {
+        sink: Arc<PushWatchCapture>,
+        entered: std::sync::mpsc::Sender<Result<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    extern "C" fn capture_push_open(
+        status: i32,
+        result: *mut core::ffi::c_void,
+        error: *mut ffi::Error,
+        context: *mut core::ffi::c_void,
+    ) {
+        let capture = unsafe { Box::from_raw(context.cast::<PushOpenCapture>()) };
+        assert!(result.is_null(), "push open carries no stream payload");
+        let result = if status == ffi::FFI_STATUS_OK {
+            assert!(error.is_null());
+            Ok(())
+        } else {
+            Err(unsafe { marshal::error::from_ffi(abi_alloc::abi_unbox(error)) })
+        };
+        capture.entered.send(result).unwrap();
+        capture
+            .release
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        capture.sink.completed.store(true, Ordering::SeqCst);
+    }
+
+    fn exercise_push_watch(push: bool, park: bool, open_error: bool, stream_error: bool) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = export_handle(Arc::new(PushWatchTestLayer {
+            calls: Arc::clone(&calls),
+            push,
+            park,
+            open_error,
+            stream_error,
+        }));
+        let token = CancellationToken::new();
+        let cancel = {
+            let _enter = crate::ffi_runtime::runtime().enter();
+            ffi::cancel_token_to_ffi(token.clone())
+        };
+        let (sender, events) = std::sync::mpsc::channel();
+        let capture = Arc::new(PushWatchCapture {
+            sender,
+            completed: AtomicBool::new(false),
+        });
+        let context = Arc::into_raw(Arc::clone(&capture)).cast_mut().cast();
+        let (entered, opening) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let completion = Box::new(PushOpenCapture {
+            sink: capture,
+            entered,
+            release: gate,
+        });
+        let request =
+            crate::consume_v2::build_watch_directory(Request::new(WatchDirectoryRequest {
+                prefix: Url::parse("test://root/").unwrap(),
+                options: WatchDirectoryOptions::default(),
+            }));
+        {
+            let sink = ffi::ChangeSink {
+                struct_size: std::mem::size_of::<ffi::ChangeSink>(),
+                context,
+                on_event: capture_push_event,
+                on_terminal: capture_push_terminal,
+                _reserved: [std::ptr::null_mut(); 4],
+            };
+            unsafe {
+                ((*handle.vtable).watch_directory_push.unwrap())(
+                    &handle,
+                    &request,
+                    cancel.as_ffi_ptr(),
+                    &sink,
+                    capture_push_open,
+                    Box::into_raw(completion).cast(),
+                );
+            }
+        } // The sink itself is borrowed only for the synchronous prologue.
+        std::mem::forget(request);
+        let timeout = std::time::Duration::from_secs(5);
+        let opened = opening.recv_timeout(timeout).unwrap();
+        let before_return = events.recv_timeout(std::time::Duration::from_millis(20));
+        release.send(()).unwrap();
+        assert!(matches!(
+            before_return,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        if open_error {
+            assert_eq!(opened.unwrap_err().code(), ErrorCode::PermissionDenied);
+            unsafe { drop(Arc::from_raw(context.cast::<PushWatchCapture>())) };
+        } else {
+            opened.unwrap();
+            let PushWatchMessage::Event(event, first_thread, name, marked) =
+                events.recv_timeout(timeout).unwrap()
+            else {
+                panic!("expected object event");
+            };
+            assert!(marked, "push delivery runs on a marked {name} thread");
+            assert_eq!(
+                name,
+                if push {
+                    "ovs-plugin-rt"
+                } else {
+                    "ovs-watch-bridge"
+                }
+            );
+            match *event {
+                crate::BackendChangeEvent::Object {
+                    address,
+                    kind,
+                    etag,
+                    version,
+                    size,
+                    mtime,
+                    at,
+                } => {
+                    assert_eq!(address.as_str(), "test://root/a.bin");
+                    assert_eq!(kind, ChangeKind::Created);
+                    assert_eq!(etag.as_deref(), Some("etag"));
+                    assert_eq!(version.as_deref(), Some("version"));
+                    assert_eq!(size, Some(42));
+                    assert_eq!(mtime, Some(std::time::SystemTime::UNIX_EPOCH));
+                    assert_eq!(at, std::time::SystemTime::UNIX_EPOCH);
+                }
+                _ => panic!("expected object payload"),
+            }
+            let PushWatchMessage::Event(event, thread, _, _) =
+                events.recv_timeout(timeout).unwrap()
+            else {
+                panic!("expected gap event");
+            };
+            assert!(
+                matches!(*event, crate::BackendChangeEvent::Lapsed { since: None }),
+                "expected gap event"
+            );
+            assert_eq!(thread, first_thread, "one delivery thread per subscription");
+            if park {
+                token.cancel();
+            }
+            let PushWatchMessage::Terminal(step, error) = events.recv_timeout(timeout).unwrap()
+            else {
+                panic!("expected terminal after final event");
+            };
+            assert_eq!(
+                step,
+                if stream_error {
+                    ffi::StreamStep::Failed.to_raw()
+                } else {
+                    ffi::StreamStep::Ended.to_raw()
+                }
+            );
+            assert_eq!(error, stream_error.then_some(ErrorCode::Transient));
+        }
+        assert!(
+            matches!(
+                events.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "no extra events or terminals, and sink context released"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn watch_directory_push_thunk_bridges_pull_layer_once() {
+        exercise_push_watch(false, true, false, false);
+    }
+
+    struct BlockedPullWatchStream {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        dropped: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Iterator for BlockedPullWatchStream {
+        type Item = Result<ChangeEvent>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.entered.send(()).unwrap();
+            self.release
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Some(Ok(ChangeEvent::Lapsed { since: None }))
+        }
+    }
+
+    impl Drop for BlockedPullWatchStream {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+        }
+    }
+
+    struct BlockedPullWatchLayer {
+        stream: std::sync::Mutex<Option<BlockedPullWatchStream>>,
+        dropped: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Drop for BlockedPullWatchLayer {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Layer for BlockedPullWatchLayer {
+        fn name(&self) -> &str {
+            "blocked-pull-watch"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            test_layer_descriptor(self.name())
+        }
+
+        async fn watch_directory(
+            &self,
+            _request: Request<WatchDirectoryRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<ChangeStream> {
+            Ok(ChangeStream::from_iter(
+                self.stream.lock().unwrap().take().unwrap(),
+            ))
+        }
+    }
+
+    #[test]
+    fn watch_directory_push_thunk_cancels_while_pull_is_blocked() {
+        #[cfg(feature = "test-codec")]
+        let bridges_before = crate::watch_bridge_threads_spawned_for_test();
+        let timeout = std::time::Duration::from_secs(5);
+        let (entered, pulling) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let (stream_dropped, stream_drops) = std::sync::mpsc::channel();
+        let (layer_dropped, layer_drops) = std::sync::mpsc::channel();
+        let handle = export_handle(Arc::new(BlockedPullWatchLayer {
+            stream: std::sync::Mutex::new(Some(BlockedPullWatchStream {
+                entered,
+                release,
+                dropped: stream_dropped,
+            })),
+            dropped: layer_dropped,
+        }));
+        let cancel = {
+            let _enter = crate::ffi_runtime::runtime().enter();
+            ffi::cancel_token_to_ffi(CancellationToken::new())
+        };
+        let (sender, events) = std::sync::mpsc::channel();
+        let capture = Arc::new(PushWatchCapture {
+            sender,
+            completed: AtomicBool::new(false),
+        });
+        let context = Arc::into_raw(Arc::clone(&capture)).cast_mut().cast();
+        let (entered, opening) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let completion = Box::new(PushOpenCapture {
+            sink: capture,
+            entered,
+            release: gate,
+        });
+        let request =
+            crate::consume_v2::build_watch_directory(Request::new(WatchDirectoryRequest {
+                prefix: Url::parse("test://root/").unwrap(),
+                options: WatchDirectoryOptions::default(),
+            }));
+        let sink = ffi::ChangeSink {
+            struct_size: std::mem::size_of::<ffi::ChangeSink>(),
+            context,
+            on_event: capture_push_event,
+            on_terminal: capture_push_terminal,
+            _reserved: [std::ptr::null_mut(); 4],
+        };
+        unsafe {
+            ((*handle.vtable).watch_directory_push.unwrap())(
+                &handle,
+                &request,
+                cancel.as_ffi_ptr(),
+                &sink,
+                capture_push_open,
+                Box::into_raw(completion).cast(),
+            );
+        }
+        std::mem::forget(request);
+        opening.recv_timeout(timeout).unwrap().unwrap();
+        release.send(()).unwrap();
+        pulling.recv_timeout(timeout).unwrap();
+        // The bridge counts itself before entering the pull. Other tests in
+        // this image can start bridges concurrently.
+        #[cfg(feature = "test-codec")]
+        assert!(crate::watch_bridge_threads_spawned_for_test() > bridges_before);
+        cancel.cancel_producer();
+        assert!(matches!(
+            events.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(PushWatchMessage::Terminal(step, None)) if step == ffi::StreamStep::Ended.to_raw()
+        ));
+        assert!(matches!(
+            events.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+        drop(handle);
+        assert!(matches!(
+            stream_drops.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            layer_drops.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        // Release a late event only after terminal has freed the sink context.
+        // The bridge must discard it and retain the producer through this wait.
+        resume.send(()).unwrap();
+        stream_drops.recv_timeout(timeout).unwrap();
+        layer_drops.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            pulling.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn watch_directory_push_thunk_drives_push_stream() {
+        exercise_push_watch(true, false, false, false);
+        exercise_push_watch(true, true, false, false);
+    }
+
+    #[test]
+    fn watch_directory_push_thunk_reports_open_error_without_sink_calls() {
+        exercise_push_watch(false, false, true, false);
+    }
+
+    #[test]
+    fn watch_directory_push_thunk_reports_terminal_error() {
+        exercise_push_watch(false, false, false, true);
+        exercise_push_watch(true, false, false, true);
+    }
+
+    #[test]
+    fn watch_directory_push_thunk_rejects_invalid_sink() {
+        // A prefix-only allocation proves validation does not read the tail.
+        let size = std::mem::size_of::<ffi::ChangeSink>() - 1;
+        let valid_sink = ffi::ChangeSink {
+            struct_size: std::mem::size_of::<ffi::ChangeSink>(),
+            context: std::ptr::null_mut(),
+            on_event: capture_push_event,
+            on_terminal: capture_push_terminal,
+            _reserved: [std::ptr::null_mut(); 4],
+        };
+        let mut null_event = std::mem::MaybeUninit::new(valid_sink);
+        let mut null_terminal = std::mem::MaybeUninit::new(valid_sink);
+        let mut null_callbacks = std::mem::MaybeUninit::new(valid_sink);
+        // Keep malformed C inputs in MaybeUninit so the test never constructs
+        // a Rust ChangeSink containing invalid non-nullable function pointers.
+        unsafe {
+            for sink in [null_event.as_mut_ptr(), null_callbacks.as_mut_ptr()] {
+                std::ptr::addr_of_mut!((*sink).on_event)
+                    .cast::<Option<ffi::ChangeSinkOnEventFn>>()
+                    .write(None);
+            }
+            for sink in [null_terminal.as_mut_ptr(), null_callbacks.as_mut_ptr()] {
+                std::ptr::addr_of_mut!((*sink).on_terminal)
+                    .cast::<Option<ffi::ChangeSinkOnTerminalFn>>()
+                    .write(None);
+            }
+        }
+        for sink in [
+            std::ptr::null(),
+            (&size as *const usize).cast(),
+            null_event.as_ptr(),
+            null_terminal.as_ptr(),
+            null_callbacks.as_ptr(),
+        ] {
+            let request =
+                crate::consume_v2::build_watch_directory(Request::new(WatchDirectoryRequest {
+                    prefix: Url::parse("test://root/").unwrap(),
+                    options: WatchDirectoryOptions::default(),
+                }));
+            let capture = DecodeCapture::default();
+            unsafe {
+                watch_directory_push_thunk(
+                    std::ptr::null_mut(),
+                    &request,
+                    std::ptr::null(),
+                    sink,
+                    capture_decode_error,
+                    (&capture as *const DecodeCapture).cast_mut().cast(),
+                );
+            }
+            std::mem::forget(request);
+            assert_eq!(capture.status.load(Ordering::SeqCst), ffi::FFI_STATUS_ERR);
+            assert_eq!(
+                *capture.code.lock().unwrap(),
+                Some(ErrorCode::InvalidArgument)
+            );
+        }
+    }
+
     struct ParkedWatchLayer {
         dropped: Arc<AtomicBool>,
     }
@@ -2928,7 +3990,6 @@ mod tests {
                 size: None,
                 mtime: None,
                 at: std::time::SystemTime::UNIX_EPOCH,
-                cursor: WatchDirectoryCursor(vec![1]),
             }))
         }
     }
@@ -2966,7 +4027,7 @@ mod tests {
             _request: Request<WatchDirectoryRequest>,
             _cancel: Option<CancellationToken>,
         ) -> Result<ChangeStream> {
-            Ok(Box::new(ParkedWatchStream {
+            Ok(ChangeStream::from_iter(ParkedWatchStream {
                 yielded: false,
                 dropped: self.dropped.clone(),
             }))
@@ -3081,40 +4142,49 @@ mod tests {
         (state, stream)
     }
 
-    struct BufferedOnlyListLayer;
+    struct TwoEntryListLayer;
 
     #[async_trait::async_trait]
-    impl Layer for BufferedOnlyListLayer {
+    impl Layer for TwoEntryListLayer {
         fn name(&self) -> &str {
-            "buffered-only-list"
+            "two-entry-list"
         }
 
         fn descriptor(&self) -> LayerKindDescriptor {
             test_layer_descriptor(self.name())
         }
 
-        async fn list(
+        async fn list_stream(
             &self,
             _request: Request<ListRequest>,
             _cancel: Option<CancellationToken>,
-        ) -> Result<ListPage> {
-            Ok(ListPage {
-                items: vec![list_entry(0), list_entry(1)],
-                next_page_token: None,
-            })
+        ) -> Result<crate::ListStream> {
+            Ok(Box::pin(futures::stream::iter([
+                Ok(list_entry(0)),
+                Ok(list_entry(1)),
+            ])))
+        }
+
+        async fn list_versions(
+            &self,
+            _request: Request<ListVersionsRequest>,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<crate::ListStream> {
+            Ok(Box::pin(futures::stream::iter([
+                Ok(list_entry(0)),
+                Ok(list_entry(1)),
+            ])))
         }
     }
 
-    #[test]
-    fn list_stream_thunk_serves_the_buffered_trait_default() {
-        let (state, stream) = open_list_stream(Arc::new(BufferedOnlyListLayer));
+    fn drain_two_entries(state: *mut core::ffi::c_void, stream: ffi::ListEntryStream) {
         let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
 
         for expected in ["test://root/000.bin", "test://root/001.bin"] {
             let mut item = std::mem::MaybeUninit::<ffi::ObjectInfo>::uninit();
             let step =
                 unsafe { (stream.next_fn)(stream.state, item.as_mut_ptr(), error.as_mut_ptr()) };
-            assert_eq!(step, ffi::StreamStep::Yielded);
+            assert_eq!(step, ffi::StreamStep::Yielded.to_raw());
             let decoded = unsafe {
                 marshal::metadata::object_info_from_ffi(item.assume_init())
                     .expect("thunk-emitted ObjectInfo decodes")
@@ -3124,10 +4194,130 @@ mod tests {
         let mut item = std::mem::MaybeUninit::<ffi::ObjectInfo>::uninit();
         assert_eq!(
             unsafe { (stream.next_fn)(stream.state, item.as_mut_ptr(), error.as_mut_ptr()) },
-            ffi::StreamStep::Ended
+            ffi::StreamStep::Ended.to_raw()
         );
 
         drop(stream);
+        unsafe { layer_drop_thunk(state) };
+    }
+
+    #[test]
+    fn list_versions_thunk_streams_entries_then_ends() {
+        let state = leak_layer(Arc::new(TwoEntryListLayer));
+        let request = crate::consume_v2::build_list_versions(Request::new(ListVersionsRequest {
+            address: Url::parse("test://root/a.bin").unwrap(),
+            options: crate::ListVersionsOptions::default(),
+        }));
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<ffi::ListEntryStream>>();
+        unsafe {
+            (LAYER_VTABLE.list_versions)(
+                state,
+                &request,
+                std::ptr::null(),
+                capture_list_stream,
+                Box::into_raw(Box::new(sender)).cast(),
+            )
+        };
+        std::mem::forget(request);
+        let stream = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .expect("list_versions completes with a stream");
+        drain_two_entries(state, stream);
+    }
+
+    #[test]
+    fn list_stream_thunk_streams_entries_then_ends() {
+        let (state, stream) = open_list_stream(Arc::new(TwoEntryListLayer));
+        drain_two_entries(state, stream);
+    }
+
+    type MarkerLog = Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>;
+
+    /// Records the marker when the host stream holding it is released.
+    struct ReleaseProbe(MarkerLog);
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("drop", crate::runtime_thread::is_runtime_thread()));
+        }
+    }
+
+    /// An empty host update stream that records the marker on every poll and
+    /// on drop.
+    fn marker_probe_stream<T>(
+        log: &MarkerLog,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<T>> + Send>>
+    where
+        T: Send + 'static,
+    {
+        let probe = ReleaseProbe(Arc::clone(log));
+        let seen = Arc::clone(log);
+        Box::pin(futures::stream::poll_fn(move |_| {
+            let _held = &probe;
+            seen.lock()
+                .unwrap()
+                .push(("next", crate::runtime_thread::is_runtime_thread()));
+            std::task::Poll::Ready(None)
+        }))
+    }
+
+    #[test]
+    fn foreign_pulls_and_releases_of_host_update_streams_run_marked() {
+        let log = MarkerLog::default();
+        let roots = root_info_change_stream_to_ffi_with_cancel(marker_probe_stream(&log), None);
+        let mut item = std::mem::MaybeUninit::<ffi::RootInfoChange>::uninit();
+        let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
+        // SAFETY: the handle was just minted; dropping it runs `drop_fn` once.
+        let step = unsafe { (roots.next_fn)(roots.state, item.as_mut_ptr(), error.as_mut_ptr()) };
+        assert_eq!(step, ffi::StreamStep::Ended.to_raw());
+        drop(roots);
+        assert_eq!(*log.lock().unwrap(), [("next", true), ("drop", true)]);
+
+        let log = MarkerLog::default();
+        let connections =
+            connection_change_stream_to_ffi_with_cancel(marker_probe_stream(&log), None);
+        let mut item = std::mem::MaybeUninit::<ffi::ConnectionChange>::uninit();
+        // SAFETY: as above.
+        let step = unsafe {
+            (connections.next_fn)(connections.state, item.as_mut_ptr(), error.as_mut_ptr())
+        };
+        assert_eq!(step, ffi::StreamStep::Ended.to_raw());
+        drop(connections);
+        assert_eq!(*log.lock().unwrap(), [("next", true), ("drop", true)]);
+        assert!(!crate::runtime_thread::is_runtime_thread());
+    }
+
+    struct InvalidationProbeLayer(std::sync::Mutex<Option<bool>>);
+
+    #[async_trait::async_trait]
+    impl Layer for InvalidationProbeLayer {
+        fn name(&self) -> &str {
+            "invalidation-probe"
+        }
+
+        fn descriptor(&self) -> LayerKindDescriptor {
+            test_layer_descriptor(self.name())
+        }
+
+        fn invalidate_cached_metadata_subtree(&self, _prefix: &Url) {
+            *self.0.lock().unwrap() = Some(crate::runtime_thread::is_runtime_thread());
+        }
+    }
+
+    #[test]
+    fn a_synchronous_slot_runs_marked_as_a_runtime_thread() {
+        let layer = Arc::new(InvalidationProbeLayer(std::sync::Mutex::new(None)));
+        let state = leak_layer(layer.clone());
+        let prefix = marshal::primitive::str_ref_to_ffi("test://root/");
+        let error = unsafe { (LAYER_VTABLE.invalidate_cached_metadata_subtree)(state, &prefix) };
+        assert!(error.is_null());
+        drop(prefix);
+        assert_eq!(*layer.0.lock().unwrap(), Some(true));
+        assert!(!crate::runtime_thread::is_runtime_thread());
         unsafe { layer_drop_thunk(state) };
     }
 
@@ -3163,13 +4353,13 @@ mod tests {
 
         assert_eq!(
             unsafe { (stream.next_fn)(stream.state, item.as_mut_ptr(), error.as_mut_ptr()) },
-            ffi::StreamStep::Failed
+            ffi::StreamStep::Failed.to_raw()
         );
         let error = unsafe { marshal::error::from_ffi(error.assume_init()) };
         assert_eq!(error.code(), ErrorCode::Transient);
         assert_eq!(
             unsafe { (stream.next_fn)(stream.state, item.as_mut_ptr(), std::ptr::null_mut()) },
-            ffi::StreamStep::Ended,
+            ffi::StreamStep::Ended.to_raw(),
             "a list entry error is terminal, unlike an update-stream resync frame"
         );
 
@@ -3280,7 +4470,7 @@ mod tests {
         let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
         assert_eq!(
             unsafe { (stream.next_fn)(stream.state, item.as_mut_ptr(), error.as_mut_ptr()) },
-            ffi::StreamStep::Yielded
+            ffi::StreamStep::Yielded.to_raw()
         );
         let item = unsafe {
             marshal::metadata::object_info_from_ffi(item.assume_init())
@@ -3354,7 +4544,7 @@ mod tests {
         let mut error = std::mem::MaybeUninit::<ffi::Error>::uninit();
         assert_eq!(
             unsafe { (stream.next_fn)(stream.state, item.as_mut_ptr(), error.as_mut_ptr()) },
-            ffi::StreamStep::Failed
+            ffi::StreamStep::Failed.to_raw()
         );
         let error = unsafe { marshal::error::from_ffi(error.assume_init()) };
         assert_eq!(error.code(), ErrorCode::Cancelled);
@@ -3546,5 +4736,135 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "the producer was never reclaimed"
         );
+    }
+
+    #[test]
+    fn binding_exports_remain_pending_until_producer_drop_finishes() {
+        // The lifecycle account is image-wide. An isolated child keeps other
+        // tests' exports from changing the counts asserted here.
+        const CHILD: &str = "OVSTORAGE_BINDING_EXPORT_LIFETIME_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "thunks_v2::tests::binding_exports_remain_pending_until_producer_drop_finishes",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "export lifecycle child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        const BUDGET: Duration = Duration::from_secs(5);
+        struct BlockedDropLayer {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Layer for BlockedDropLayer {
+            fn name(&self) -> &str {
+                "blocked-export-drop"
+            }
+
+            fn descriptor(&self) -> LayerKindDescriptor {
+                test_layer_descriptor(self.name())
+            }
+        }
+
+        impl Drop for BlockedDropLayer {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(BUDGET).unwrap();
+            }
+        }
+
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 0);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 0);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = export_handle(Arc::new(BlockedDropLayer {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 1);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 0);
+        #[cfg(not(debug_assertions))]
+        assert_eq!(live_export_count(), 0);
+
+        // A foreign image calls this drop slot without minting a host CallPin.
+        // Its retained export must remain observable through producer teardown,
+        // even after the debug handle map has removed the state pointer.
+        let dropping = std::thread::spawn(move || drop(handle));
+        entered_rx.recv_timeout(BUDGET).unwrap();
+        assert!(crate::consume_v2::foreign_teardown_pending().is_settled());
+        assert_eq!(live_export_count(), 0);
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 1);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 1);
+        release_tx.send(()).unwrap();
+        dropping.join().unwrap();
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 0);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 0);
+
+        // A same-image import transfers the Arc back without any foreign owner.
+        let original: Arc<dyn Layer> = Arc::new(TwoEntryListLayer);
+        let handle = export_handle(Arc::clone(&original));
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 1);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 0);
+        let imported = unsafe { import_handle(handle) }.unwrap();
+        assert!(Arc::ptr_eq(&original, &imported));
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 0);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 0);
+        drop(imported);
+        drop(original);
+
+        // Ordinary and factory handles use the same drop slot without having
+        // registered a binding export, so neither decrements this account.
+        let state = leak_layer(Arc::new(TwoEntryListLayer));
+        unsafe { layer_drop_thunk(state) };
+        drop(mint_factory_handle(
+            std::ptr::null_mut(),
+            Arc::new(TwoEntryListLayer),
+        ));
+        assert_eq!(crate::binding_lifecycle::pending_exports(), 0);
+        assert_eq!(crate::binding_lifecycle::exports_dropping(), 0);
+    }
+
+    #[test]
+    fn url_from_raw_normalizes_dot_segments_and_refuses_root_escapes() {
+        for (raw, expected) in [
+            ("s3://b/a//../b", "s3://b/a/b"),
+            ("s3://b/a%2F..%2Fb", "s3://b/b"),
+            (
+                "omniverse://server/root/private//../public/x",
+                "omniverse://server/root/private/public/x",
+            ),
+            (
+                "omniverse://server/root/private%2F..%2Fpublic/x",
+                "omniverse://server/root/public/x",
+            ),
+        ] {
+            assert_eq!(url_from_raw(raw).unwrap().as_str(), expected, "{raw}");
+        }
+        for refused in ["s3://b/a/../../b", "s3://b/a%2F..%2F..%2Fb"] {
+            let error = url_from_raw(refused).expect_err(refused);
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{refused}");
+        }
+
+        assert_eq!(
+            url_from_raw("omniverse://server//path").unwrap().as_str(),
+            "omniverse://server/path"
+        );
+        assert_eq!(url_from_raw("s3://b/a%2Fb").unwrap().as_str(), "s3://b/a/b");
     }
 }

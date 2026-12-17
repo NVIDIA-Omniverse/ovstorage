@@ -80,6 +80,7 @@ set(OVSTORAGE_C_SOURCES
     src/dispatch.c
     src/file_backend.c
     src/host_callbacks.c
+    src/mapped_bytes.c
     src/plat.c
     src/plugin_values.c
     src/registry.c

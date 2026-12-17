@@ -94,8 +94,9 @@ pub enum Profile {
     DirectoriesReal,
     /// Atomic rename; non-atomic backends fall through to copy+delete.
     AtomicRename,
-    /// `watch_directory` survives cursor reconnect.
-    WatchDirectoryResumable,
+    /// `watch_directory` delivers a live change stream with an explicit
+    /// `Lapsed` gap signal.
+    WatchDirectory,
     /// `read`/`write` may return a redirect.
     Redirects,
     /// Read may return `LocalDelegate`.
@@ -108,8 +109,8 @@ impl Profile {
     pub fn capabilities(self) -> Capabilities {
         let mut caps = Capabilities::empty();
         caps.supports_list = true;
-        caps.supports_list_stream = true;
         caps.supports_delete = true;
+        caps.supports_if_match_delete = true;
         caps.supports_create_directory = true;
         caps.supports_delete_directory = true;
         caps.supports_write = true;
@@ -135,7 +136,7 @@ impl Profile {
                 caps.supports_rename = true;
                 caps.supports_atomic_rename = true;
             }
-            Profile::WatchDirectoryResumable => {
+            Profile::WatchDirectory => {
                 caps.supports_watch_directory = true;
                 caps.watch_directory_kinds = ChangeKindSet {
                     created: true,
@@ -161,8 +162,9 @@ impl Scenario {
     ///
     /// Callers seed `prefix` with at least two entries visible in each mode,
     /// then make this single call. Keeping the assertions here prevents each
-    /// provider driver from subtly choosing a different cancellation or
-    /// paging contract.
+    /// provider driver from subtly choosing a different repeatability or
+    /// cancellation contract: a full listing must be stable across two
+    /// consecutive streams, and cancellation must be terminal.
     pub async fn drive_list_stream_parity_and_cancel(
         &self,
         layer: &dyn Layer,
@@ -180,16 +182,39 @@ impl Scenario {
                 })
             };
 
-            let buffered = match layer.list(request(), None).await {
-                Ok(page) => page.items,
+            let mut reference = match layer.list_stream(request(), None).await {
+                Ok(stream) => stream,
+                Err(error)
+                    if recursive
+                        && error.code() == ErrorCode::Unsupported
+                        && layer
+                            .root_info_for(&prefix, &Default::default(), None)
+                            .await
+                            .is_ok_and(|root| !root.capabilities.supports_recursive_list) =>
+                {
+                    return ScenarioReport::skipped(self, "recursive listing not supported".into());
+                }
                 Err(error) => {
                     return ScenarioReport::failed(
                         self,
-                        format!("buffered list failed (recursive={recursive}): {error}"),
+                        format!("list_stream failed to open (recursive={recursive}): {error}"),
                         Vec::new(),
                     );
                 }
             };
+            let mut buffered = Vec::new();
+            while let Some(entry) = reference.next().await {
+                match entry {
+                    Ok(entry) => buffered.push(entry),
+                    Err(error) => {
+                        return ScenarioReport::failed(
+                            self,
+                            format!("list_stream failed (recursive={recursive}): {error}"),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
             if buffered.len() < 2 {
                 return ScenarioReport::failed(
                     self,
@@ -229,8 +254,8 @@ impl Scenario {
                 return ScenarioReport::failed(
                     self,
                     format!(
-                        "list_stream order/content differs from buffered list \
-                         (recursive={recursive}): streamed={streamed:?}, buffered={buffered:?}"
+                        "list_stream is not repeatable over an unchanged directory \
+                         (recursive={recursive}): second={streamed:?}, first={buffered:?}"
                     ),
                     Vec::new(),
                 );
@@ -327,50 +352,6 @@ impl Scenario {
                     Vec::new(),
                 );
             }
-
-            for paging in [
-                ListOptions {
-                    recursive,
-                    max_results: Some(1),
-                    ..ListOptions::default()
-                },
-                ListOptions {
-                    recursive,
-                    page_token: Some("conformance-page-token".to_string()),
-                    ..ListOptions::default()
-                },
-            ] {
-                let outcome = layer
-                    .list_stream(
-                        Request::new(ListRequest {
-                            prefix: prefix.clone(),
-                            options: paging,
-                        }),
-                        None,
-                    )
-                    .await;
-                match outcome {
-                    Err(error) if error.code() == ErrorCode::InvalidArgument => {}
-                    Err(error) => {
-                        return ScenarioReport::failed(
-                            self,
-                            format!(
-                                "list_stream paging returned {:?}, expected InvalidArgument \
-                                 (recursive={recursive})",
-                                error.code()
-                            ),
-                            Vec::new(),
-                        );
-                    }
-                    Ok(_) => {
-                        return ScenarioReport::failed(
-                            self,
-                            format!("list_stream accepted paging fields (recursive={recursive})"),
-                            Vec::new(),
-                        );
-                    }
-                }
-            }
         }
 
         ScenarioReport::passed(self, Vec::new())
@@ -430,6 +411,26 @@ impl ScenarioRegistry {
     /// Register the harness's default scenario set.
     pub fn with_defaults() -> Self {
         let mut reg = Self::new();
+        for (name, slots) in [
+            ("pinned-read", &["read", "stat"][..]),
+            ("byte-cache-outcome", &["read", "stat"][..]),
+            (
+                "strong-etag-content",
+                &["write", "read", "stat", "copy", "rename", "delete"][..],
+            ),
+        ] {
+            reg.insert(Scenario {
+                name,
+                vtable_slots: slots,
+                required_profile: Profile::Minimal,
+                required_capabilities: &[],
+                required_config: &[],
+                allowed_hosts: &["127.0.0.1"],
+                expected_calls: &[],
+                failure_contract: FailureContract::Success,
+                report_tags: &["identity"],
+            });
+        }
         reg.insert(Scenario {
             name: "stat-basic-objectinfo",
             vtable_slots: &["stat"],
@@ -474,6 +475,31 @@ impl ScenarioRegistry {
             }],
             failure_contract: FailureContract::Success,
             report_tags: &["read", "smoke"],
+        });
+        // A stale caller precondition refused before yielding bytes reports
+        // `PreconditionFailed` on read, as on every other verb.
+        reg.insert(Scenario {
+            name: "read-if-match-stale",
+            vtable_slots: &["write", "read"],
+            required_profile: Profile::Minimal,
+            required_capabilities: &[],
+            required_config: &[],
+            allowed_hosts: &[],
+            expected_calls: &[
+                ExpectedCall {
+                    method: "write",
+                    allow_extra: false,
+                },
+                ExpectedCall {
+                    method: "read",
+                    allow_extra: false,
+                },
+            ],
+            failure_contract: FailureContract::Errors {
+                method: "read",
+                code: ErrorCode::PreconditionFailed,
+            },
+            report_tags: &["read", "preconditions"],
         });
         reg.insert(Scenario {
             name: "write-done-inline",
@@ -574,7 +600,7 @@ impl ScenarioRegistry {
             name: "copy-to-self-preserves-content",
             vtable_slots: &["write", "copy", "read"],
             required_profile: Profile::Minimal,
-            required_capabilities: &["supports_server_side_copy"],
+            required_capabilities: &["supports_copy"],
             required_config: &[],
             allowed_hosts: &[],
             expected_calls: &[
@@ -606,8 +632,8 @@ impl ScenarioRegistry {
         reg.insert(Scenario {
             name: "rename-no-overwrite-existing",
             vtable_slots: &["write", "rename"],
-            required_profile: Profile::AtomicRename,
-            required_capabilities: &["supports_server_side_rename", "supports_no_overwrite_write"],
+            required_profile: Profile::ConditionalWrites,
+            required_capabilities: &["supports_rename", "supports_no_overwrite_write"],
             required_config: &[],
             allowed_hosts: &[],
             expected_calls: &[
@@ -632,7 +658,7 @@ impl ScenarioRegistry {
         });
         reg.insert(Scenario {
             name: "list-one-level-vs-recursive",
-            vtable_slots: &["list"],
+            vtable_slots: &["list_stream"],
             required_profile: Profile::Minimal,
             required_capabilities: &[],
             required_config: &[],
@@ -646,17 +672,14 @@ impl ScenarioRegistry {
         });
         reg.insert(Scenario {
             name: "list-stream-parity-and-cancel",
-            vtable_slots: &["list", "list_stream"],
+            vtable_slots: &["list_stream"],
             required_profile: Profile::Minimal,
-            // The slot is callable whenever buffered listing is available:
-            // layers without a native bounded path use the compatibility
-            // adapter and leave supports_list_stream false.
             required_capabilities: &["supports_list"],
             required_config: &[],
             allowed_hosts: &[],
-            // TestBackend records the backend walk as `list` for both the
-            // buffered and streamed surfaces. Slot coverage is carried by
-            // `vtable_slots`; real-provider drivers assert outcomes directly.
+            // TestBackend records the backend walk as `list`. Slot coverage is
+            // carried by `vtable_slots`; real-provider drivers assert outcomes
+            // directly.
             expected_calls: &[ExpectedCall {
                 method: "list",
                 allow_extra: true,
@@ -729,7 +752,7 @@ impl ScenarioRegistry {
         });
         reg.insert(Scenario {
             name: "list-on-file-type-mismatch",
-            vtable_slots: &["write", "list"],
+            vtable_slots: &["write", "list_stream"],
             required_profile: Profile::DirectoriesReal,
             required_capabilities: &["has_real_directories"],
             required_config: &[],
@@ -1009,6 +1032,94 @@ impl ScenarioRegistry {
             },
             report_tags: &["materialize", "host-wrapper"],
         });
+        // A stale `IfDestExists::MatchEtag` against an existing object is
+        // refused with `PreconditionFailed` before any byte commits: the
+        // first write seeds the target, the second names an etag the target
+        // does not have. Gated on the one bit the precondition needs,
+        // `supports_if_match_write`, and not on the `ConditionalWrites`
+        // profile, whose `supports_no_overwrite_write` half this scenario
+        // never exercises.
+        //
+        // LIMITATION: the registry pins the op shape and the code. Each
+        // DRIVER asserts the two halves it cannot express: the refusal
+        // carries `ErrorContext::Identity { new_etag }` (`None` where the
+        // backend cannot observe the etag), and nothing was committed (the
+        // seeded bytes and etag survive, or no committing request left).
+        reg.insert(Scenario {
+            name: "write-if-match-stale",
+            vtable_slots: &["write"],
+            required_profile: Profile::Minimal,
+            required_capabilities: &["supports_if_match_write"],
+            required_config: &[],
+            allowed_hosts: &[],
+            expected_calls: &[
+                ExpectedCall {
+                    method: "write",
+                    allow_extra: false,
+                },
+                ExpectedCall {
+                    method: "write",
+                    allow_extra: false,
+                },
+            ],
+            failure_contract: FailureContract::Errors {
+                method: "write",
+                code: ErrorCode::PreconditionFailed,
+            },
+            report_tags: &["write", "preconditions"],
+        });
+        // Deleting a target that does not exist answers `Ok(())`, never
+        // `NotFound`: "after `Ok` the addressed object is absent" already
+        // holds. The scenario has two legs against one missing target.
+        //
+        // The unguarded leg (`DeleteOptions::default()`) is driven by every
+        // backend with a delete slot. The guarded leg (`if_match` set) also
+        // answers `Ok(())`, the precondition holding vacuously, and is driven
+        // where the connection advertises `supports_if_match_delete`. A
+        // connection without the bit refuses any `if_match` with a typed
+        // `Unsupported` before looking at the target, so its driver runs the
+        // unguarded leg alone. The bit is deliberately absent from
+        // `required_capabilities`: listing it would skip the unguarded leg on
+        // backends that can prove it. `allow_extra` admits both the one- and
+        // the two-delete shape.
+        reg.insert(Scenario {
+            name: "delete-missing-is-ok",
+            vtable_slots: &["delete"],
+            required_profile: Profile::Minimal,
+            required_capabilities: &[],
+            required_config: &[],
+            allowed_hosts: &[],
+            expected_calls: &[ExpectedCall {
+                method: "delete",
+                allow_extra: true,
+            }],
+            failure_contract: FailureContract::Success,
+            report_tags: &["delete", "idempotent"],
+        });
+        // A provider that sets `wants_list_backed_stat` drives this with one
+        // listed `File` entry and a direct stat of the same object, checked by
+        // [`crate::list_entry_fields_findings`]: `list_entry_fields` names
+        // exactly the fields the entry carries as `stat` reports them.
+        reg.insert(Scenario {
+            name: "list-entry-fields-match-listing",
+            vtable_slots: &["list_stream", "stat"],
+            required_profile: Profile::Minimal,
+            required_capabilities: &["supports_list", "wants_list_backed_stat"],
+            required_config: &[],
+            allowed_hosts: &[],
+            expected_calls: &[
+                ExpectedCall {
+                    method: "list",
+                    allow_extra: true,
+                },
+                ExpectedCall {
+                    method: "stat",
+                    allow_extra: true,
+                },
+            ],
+            failure_contract: FailureContract::Success,
+            report_tags: &["list", "stat", "metadata-cache"],
+        });
         reg
     }
 
@@ -1056,11 +1167,167 @@ mod tests {
         assert!(reg.get("stat-basic-objectinfo").is_some());
         assert!(reg.get("write-done-inline").is_some());
         assert!(reg.get("delete-existing-object").is_some());
+        let stale_read = reg
+            .get("read-if-match-stale")
+            .expect("stale read precondition scenario is registered");
+        assert_eq!(
+            stale_read.failure_contract,
+            FailureContract::Errors {
+                method: "read",
+                code: ErrorCode::PreconditionFailed,
+            }
+        );
         let list_stream = reg
             .get("list-stream-parity-and-cancel")
             .expect("streaming list scenario is registered");
-        assert_eq!(list_stream.vtable_slots, &["list", "list_stream"]);
+        assert_eq!(list_stream.vtable_slots, &["list_stream"]);
         assert_eq!(list_stream.required_capabilities, &["supports_list"]);
+    }
+
+    /// The stale write guard is gated on the one bit it exercises, so a
+    /// backend that enforces a destination etag without advertising
+    /// no-overwrite writes is not skipped by a profile it has no use for.
+    #[test]
+    fn write_if_match_stale_requires_only_the_if_match_write_bit() {
+        let reg = ScenarioRegistry::with_defaults();
+        let stale_write = reg
+            .get("write-if-match-stale")
+            .expect("stale write precondition scenario is registered");
+        assert_eq!(stale_write.vtable_slots, &["write"]);
+        assert_eq!(stale_write.required_profile, Profile::Minimal);
+        assert_eq!(
+            stale_write.required_capabilities,
+            &["supports_if_match_write"]
+        );
+        assert!(
+            !stale_write
+                .required_profile
+                .capabilities()
+                .supports_no_overwrite_write
+        );
+        assert_eq!(
+            stale_write.expected_calls,
+            &[
+                ExpectedCall {
+                    method: "write",
+                    allow_extra: false,
+                },
+                ExpectedCall {
+                    method: "write",
+                    allow_extra: false,
+                },
+            ]
+        );
+        assert_eq!(
+            stale_write.failure_contract,
+            FailureContract::Errors {
+                method: "write",
+                code: ErrorCode::PreconditionFailed,
+            }
+        );
+        assert_eq!(stale_write.report_tags, &["write", "preconditions"]);
+    }
+
+    /// The idempotent delete needs a delete slot and nothing else: the
+    /// guarded leg's bit stays out of the gate so the unguarded leg is driven
+    /// on a connection that cannot evaluate `if_match`, and the call shape
+    /// admits one delete or two.
+    #[test]
+    fn delete_missing_is_ok_gates_on_the_delete_slot_alone() {
+        let reg = ScenarioRegistry::with_defaults();
+        let missing_delete = reg
+            .get("delete-missing-is-ok")
+            .expect("missing-target delete scenario is registered");
+        assert_eq!(missing_delete.vtable_slots, &["delete"]);
+        assert_eq!(missing_delete.required_profile, Profile::Minimal);
+        assert!(missing_delete.required_capabilities.is_empty());
+        assert_eq!(
+            missing_delete.expected_calls,
+            &[ExpectedCall {
+                method: "delete",
+                allow_extra: true,
+            }]
+        );
+        assert_eq!(missing_delete.failure_contract, FailureContract::Success);
+        assert_eq!(missing_delete.report_tags, &["delete", "idempotent"]);
+    }
+
+    /// Scenario names are append-only: a published name is never renamed or
+    /// dropped, and a new one joins the end of this list. The registry holds
+    /// exactly these plus the `capability-gate-*` family.
+    #[test]
+    fn registry_with_defaults_holds_exactly_the_published_names() {
+        const PUBLISHED: &[&str] = &[
+            "stat-basic-objectinfo",
+            "stat-not-found",
+            "read-streamed-empty",
+            "read-if-match-stale",
+            "write-done-inline",
+            "write-creates-missing-ancestors",
+            "write-no-overwrite-existing",
+            "delete-existing-object",
+            "copy-to-self-preserves-content",
+            "rename-no-overwrite-existing",
+            "list-one-level-vs-recursive",
+            "list-stream-parity-and-cancel",
+            "metadata-unsupported-not-called",
+            "delete-on-directory-type-mismatch",
+            "delete-directory-on-file-type-mismatch",
+            "list-on-file-type-mismatch",
+            "read-on-directory-type-mismatch",
+            "readonly-connection-rejects-mutations",
+            "watch-directory-option-superset",
+            "watch-concurrent-cross-prefix-no-split",
+            "compat-gates-v1-capability",
+            "write-redirect-commits-on-done",
+            "write-redirect-nothing-observable-mid-flight",
+            "retry-never-replays-continue-write",
+            "protocol-slots-pass-through",
+            "materialize-unsupported-without-cache",
+            "write-if-match-stale",
+            "delete-missing-is-ok",
+            "pinned-read",
+            "byte-cache-outcome",
+            "strong-etag-content",
+            "list-entry-fields-match-listing",
+        ];
+        let reg = ScenarioRegistry::with_defaults();
+        let mut expected: Vec<&str> = PUBLISHED
+            .iter()
+            .copied()
+            .chain(CAPABILITY_GATE_SCENARIOS.iter().map(|&(name, _)| name))
+            .collect();
+        expected.sort_unstable();
+        let registered: Vec<&str> = reg.iter().map(|scenario| scenario.name).collect();
+        assert_eq!(registered, expected);
+        assert_eq!(reg.len(), PUBLISHED.len() + CAPABILITY_GATE_SCENARIOS.len());
+    }
+
+    #[test]
+    fn copy_rename_contracts_require_availability_not_mechanism() {
+        let reg = ScenarioRegistry::with_defaults();
+        let copy = reg.get("copy-to-self-preserves-content").unwrap();
+        assert_eq!(copy.required_capabilities, &["supports_copy"]);
+        let rename = reg.get("rename-no-overwrite-existing").unwrap();
+        assert_eq!(
+            rename.required_capabilities,
+            &["supports_rename", "supports_no_overwrite_write"],
+        );
+        assert_eq!(rename.required_profile, Profile::ConditionalWrites);
+        for scenario in [copy, rename] {
+            assert!(
+                !scenario
+                    .required_profile
+                    .capabilities()
+                    .supports_atomic_rename
+            );
+            assert!(
+                scenario
+                    .required_capabilities
+                    .iter()
+                    .all(|bit| !bit.contains("server_side"))
+            );
+        }
     }
 
     #[test]
@@ -1073,7 +1340,6 @@ mod tests {
     fn profile_minimal_advertises_floor_capabilities() {
         let caps = Profile::Minimal.capabilities();
         assert!(caps.supports_list);
-        assert!(caps.supports_list_stream);
         assert!(!caps.supports_native_metadata_patch);
     }
 

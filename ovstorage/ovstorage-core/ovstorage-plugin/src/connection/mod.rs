@@ -35,7 +35,10 @@ pub mod promotion;
 mod set;
 
 pub use driver::{
-    AuthErrorClass, ConnectionAuthDriver, GrantPolicy, Obtained, ProbeOutcome, Refreshed,
+    AuthErrorClass, ConnectionAuthDriver, GrantPolicy, Obtained, PersistOutcome, ProbeOutcome,
+    Refreshed, StoredCredentials, SuppliedAnonymousCommit, SuppliedBearerCommit, WriteKind,
     default_classify,
 };
 pub use set::{ConnectionSet, ConnectionSetConfig};
+
+pub use crate::oauth_secret_store::Expect;

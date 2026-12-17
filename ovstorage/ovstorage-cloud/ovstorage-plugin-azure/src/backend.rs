@@ -14,16 +14,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::{Stream, StreamExt as _};
+use ovstorage_plugin::content_cache::RequestClass;
 use ovstorage_plugin::{
     AccessDecision, AccessOps, CancellationToken, Capabilities, ChangeKindSet, ChecksumAlgorithm,
     ChecksumSet, CopyOptions, CreateDirectoryOptions, DeleteDirectoryOptions, DeleteOptions, Error,
-    ErrorCode, ErrorContext, EtagStrength, HttpRequest, IfDestExists, ListOptions,
+    ErrorCode, ErrorContext, EtagStrength, HttpRequest, IfDestExists, InfoFields, ListOptions,
     ListVersionsOptions, MESSAGE_METADATA_KEY, MtimeFormat, ObjectInfo, ObjectKind, ReadOptions,
-    ReadRedirect, RedirectBodySource, RedirectCredential, RedirectResultBatch, RedirectScope,
-    RenameOptions, ResolvedTarget, ResponseParsing, Result, ResultCapture, StatOptions,
-    UpdateMetadataOptions, VersionListOrder, WatchDirectoryOptions, WriteOptions, WriteRedirect,
-    WriteRedirectBatch, WriteResult, address, normalize_optional_wire_etag, race_cancel,
-    reject_pinned_for_mutation, validate_redirect_results,
+    ReadRedirect, RedactedUrl, RedirectBodySource, RedirectCredential, RedirectResultBatch,
+    RedirectScope, RenameOptions, ResolvedTarget, ResponseParsing, Result, ResultCapture,
+    StatOptions, UpdateMetadataOptions, VersionListOrder, WatchDirectoryOptions, WriteOptions,
+    WriteRedirect, WriteRedirectBatch, WriteResult, address, normalize_optional_wire_etag,
+    race_cancel, reject_pinned_for_mutation, validate_redirect_results,
 };
 
 /// Pull the legacy `(if_match_etag, no_overwrite)` pair out of the new
@@ -71,34 +72,17 @@ enum FlatDirectoryProbe {
     Inferred,
 }
 
-const PINNED_VERSION_KEYS: &[&str] = &["versionid"];
+pub(crate) const PINNED_VERSION_KEYS: &[&str] = &["versionid"];
 pub use ovstorage_plugin::{BackendChangeStream, BackendItemInfo, ReadResult, WriteStep};
 
 use tracing::{Instrument, debug_span};
 
 use crate::auth::{AuthSource, AzureAuth};
-use crate::client::{AzureClient, AzureRequest, map_status_to_error};
-#[cfg(test)]
-use crate::client::{OperationEvidence, with_operation_evidence};
+use crate::client::{
+    AzureClient, AzureRequest, OperationEvidence, map_status_to_error, with_operation_evidence,
+};
 use crate::config::{AzureAddress, AzureConnectionConfig};
 use crate::convert::require_etag_only_if_match;
-
-/// Display wrapper that strips query params and fragment from a URL before logging.
-/// Signed URLs (SAS tokens) embed credentials in query strings; this prevents accidental leakage.
-struct RedactedUrl<'a>(&'a ovstorage_plugin::Url);
-
-impl std::fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let u = self.0;
-        write!(
-            f,
-            "{}://{}{}",
-            u.scheme(),
-            u.host_str().unwrap_or(""),
-            u.path()
-        )
-    }
-}
 
 use crate::parse::{
     HNS_SYSTEM_METADATA_HEADERS, SYSTEM_METADATA_HEADERS, blob_to_object_info,
@@ -148,7 +132,7 @@ const SAS_LIFETIME_SECS: i64 = 5 * 60;
 /// on to witness, and it is the same trade as the other two — the probe is one
 /// witness among a connection's traffic, and a service that refuses a
 /// credential refuses the operations too.
-const AZURE_HNS_KIND_PROBE_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const AZURE_HNS_KIND_PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
 const AZURE_COPY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const AZURE_COPY_POLL_DEADLINE: Duration = Duration::from_secs(60 * 30);
@@ -194,6 +178,14 @@ pub struct AzureBackend {
 }
 
 impl AzureBackend {
+    /// Lead every redirect the host follows with the stack product token.
+    fn redirect_headers(&self, headers: Vec<(String, String)>) -> Vec<(String, String)> {
+        ovstorage_plugin::product_identity::redirect_headers(
+            self.config.product_token.as_deref(),
+            headers,
+        )
+    }
+
     pub(crate) fn new(config: AzureConnectionConfig, auth: AzureAuth) -> Result<Self> {
         Self::with_auth(config, auth)
     }
@@ -210,7 +202,24 @@ impl AzureBackend {
     #[doc(hidden)]
     pub fn with_auth(config: AzureConnectionConfig, auth: AzureAuth) -> Result<Self> {
         crate::cleartext::warn_on_cleartext_endpoint(&config, auth.source());
-        let client = AzureClient::new(config.account.clone(), auth)?;
+        let client = AzureClient::new(
+            config.account.clone(),
+            auth,
+            config.product_token.as_deref(),
+            config.content_cache.clone(),
+            config.content_cache_connect_timeout,
+        )?
+        // The containers this connection's requests address, on each of its
+        // endpoints: its own on the blob and DFS tiers, and the change feed's.
+        .with_shared_key_scopes([
+            format!("{}/{}", config.blob_url_base(), config.container),
+            format!("{}/{}", config.dfs_url_base(), config.container),
+            format!(
+                "{}/{}",
+                config.change_feed_base_url(),
+                crate::subscription::CHANGE_FEED_CONTAINER
+            ),
+        ])?;
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -230,6 +239,11 @@ impl AzureBackend {
     /// success or HTTP error alike — so the driver can judge the verdict
     /// leniently from the status + `x-ms-error-code`; a transport/IdP failure
     /// surfaces as `Err` for the driver to classify.
+    ///
+    /// Control plane, so it goes direct to the origin even with a content
+    /// cache configured: the driver passes any 2xx and any transport failure,
+    /// so a cached answer or a dead proxy would otherwise pass a credential the
+    /// service never checked.
     pub(crate) async fn verify_probe(&self) -> Result<crate::client::AzureResponse> {
         let base_url = format!("{}/{}", self.config.blob_url_base(), self.config.container);
         let canonical_path = self.canonical_path_for_blob_container();
@@ -240,6 +254,7 @@ impl AzureBackend {
         ];
         let req = AzureRequest {
             method: reqwest::Method::GET,
+            class: RequestClass::ControlPlane,
             url: format!("{}?{}", base_url, encode_query(&query)),
             canonical_path: &canonical_path,
             canonical_query: query,
@@ -270,6 +285,7 @@ impl AzureBackend {
         ];
         let req = AzureRequest {
             method: reqwest::Method::GET,
+            class: RequestClass::Metadata,
             url: format!("{}?{}", base_url, encode_query(&query)),
             canonical_path: &canonical_path,
             canonical_query: query,
@@ -353,6 +369,26 @@ impl AzureBackend {
             ));
         }
         Ok(parsed)
+    }
+
+    /// Set `versioned_address` on a write or copy result from the version the
+    /// response to that operation named, spelled exactly as `stat` spells it.
+    ///
+    /// `info` is built by `parse_object_info` from that response, so
+    /// `info.version` is its `x-ms-version-id` and `info.address` the address
+    /// written, which is the address `stat` builds its pin from. A container
+    /// without versioning returns no id; an HNS account and a key ending in
+    /// `/` (a directory marker) are unpinned on `stat`, so they are here too.
+    fn with_written_version_pin(&self, mut info: ObjectInfo, blob_key: &str) -> Result<ObjectInfo> {
+        info.versioned_address = if self.config.hierarchical_namespace || blob_key.ends_with('/') {
+            None
+        } else {
+            info.version
+                .as_deref()
+                .map(|version_id| version_address(&info.address, version_id))
+                .transpose()?
+        };
+        Ok(info)
     }
 
     fn blob_url(&self, blob_key: &str) -> String {
@@ -572,14 +608,22 @@ pub(crate) fn azure_capabilities(
     caps.supports_write_stream = true;
     caps.supports_write_redirect = !anonymous;
     caps.supports_delete = true;
+    caps.supports_if_match_delete = true;
     caps.supports_server_side_copy = true;
     caps.supports_copy = true;
     caps.supports_version_listing = true;
     caps.version_list_order = Some(VersionListOrder::Oldest);
     caps.has_real_directories = hierarchical_namespace;
     caps.supports_list = true;
-    caps.supports_list_stream = true;
     caps.wants_list_backed_stat = true;
+    let file_fields = InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG;
+    // List Blobs carries Content-Type. DFS List Paths omits it.
+    caps.list_entry_fields = if hierarchical_namespace {
+        file_fields
+    } else {
+        file_fields | InfoFields::CONTENT_TYPE
+    };
+    caps.stat_fields = file_fields | InfoFields::CONTENT_TYPE;
     caps.supports_recursive_list = true;
     caps.supports_create_directory = true;
     caps.supports_delete_directory = true;
@@ -601,7 +645,6 @@ pub(crate) fn azure_capabilities(
     } else {
         ChangeKindSet::empty()
     };
-    caps.watch_directory_resumable = false;
     caps.watch_directory_max_lag = supports_watch_directory.then_some(Duration::from_secs(120));
     caps
 }
@@ -619,6 +662,7 @@ impl HnsStatusProbe {
     fn request(&self) -> AzureRequest<'_> {
         AzureRequest {
             method: reqwest::Method::HEAD,
+            class: RequestClass::Metadata,
             url: self.url.clone(),
             canonical_path: &self.canonical_path,
             canonical_query: self.canonical_query.clone(),
@@ -669,6 +713,7 @@ impl AzureBackend {
         let canonical_path = self.canonical_path_for_blob(blob_key);
         let req = AzureRequest {
             method: reqwest::Method::HEAD,
+            class: RequestClass::Metadata,
             url,
             canonical_path: &canonical_path,
             canonical_query,
@@ -681,6 +726,25 @@ impl AzureBackend {
             body: None,
         };
         self.client.send(req).await
+    }
+
+    /// Test-only view of [`Self::refusal_epoch`], for integration tests that
+    /// assert what a response routed through a content cache may and may not
+    /// prove about the credential. Sits here rather than beside the other
+    /// `__test_only_*` hooks in `lib.rs` because the epoch is the backend's.
+    #[doc(hidden)]
+    pub fn __test_only_refusal_epoch(&self) -> u64 {
+        self.refusal_epoch()
+    }
+
+    /// Test-only: run `future` with `evidence` installed as the operation's
+    /// acceptance sink, exactly as `AzureLayer`'s witness wraps an operation.
+    #[doc(hidden)]
+    pub async fn __test_only_with_operation_evidence<T>(
+        evidence: Arc<OperationEvidence>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        with_operation_evidence(evidence, future).await
     }
 
     pub async fn stat(
@@ -708,7 +772,13 @@ impl AzureBackend {
                     if !response.ok() {
                         return Err(map_status_to_error(&response, "stat"));
                     }
-                    parse_object_info(target.resolved_address.clone(), &response.headers, true)
+                    let info = parse_object_info(
+                        target.resolved_address.clone(),
+                        &response.headers,
+                        true,
+                    )?;
+                    check_pinned_answer(&response, version_id.as_deref(), &info)?;
+                    Ok(info)
                 } else {
                     let response = self.head_blob(&blob_key, version_id.as_deref()).await?;
                     // Flat Azure-Blob is a prefix namespace: the
@@ -721,7 +791,13 @@ impl AzureBackend {
                     // `DirectoryInferred`.
                     let trailing_slash = blob_key.ends_with('/');
                     if response.status == 404 {
-                        if trailing_slash && version_id.is_none() {
+                        // A pinned request names one version of one blob:
+                        // the current prefix is no answer to it. The pin
+                        // is the address's or one the SAS names.
+                        if trailing_slash
+                            && version_id.is_none()
+                            && response.pinned_version.is_none()
+                        {
                             match self
                                 .flat_directory_probe(&blob_key, &target.resolved_address)
                                 .await?
@@ -757,6 +833,7 @@ impl AzureBackend {
                         &response.headers,
                         false,
                     )?;
+                    check_pinned_answer(&response, version_id.as_deref(), &info)?;
                     // `x-ms-version-id` rides on every `Get Blob Properties`
                     // answer from a versioned container, so the pin is free
                     // and populated whatever the flag says; a caller pin is
@@ -837,7 +914,7 @@ impl AzureBackend {
     async fn hns_reports_directory(&self, blob_key: &str, version_id: Option<&str>) -> bool {
         let probe = self.hns_get_status_probe(blob_key, version_id);
         let answered = tokio::time::timeout(
-            AZURE_HNS_KIND_PROBE_DEADLINE,
+            self.config.hns_kind_probe_deadline,
             self.client.send_advisory(probe.request()),
         )
         .await;
@@ -865,7 +942,7 @@ impl AzureBackend {
             Err(_elapsed) => {
                 tracing::debug!(
                     plugin = "azure",
-                    deadline_secs = AZURE_HNS_KIND_PROBE_DEADLINE.as_secs(),
+                    deadline_ms = self.config.hns_kind_probe_deadline.as_millis(),
                     "azure read: directory preflight timed out; proceeding without a kind verdict"
                 );
                 false
@@ -935,9 +1012,17 @@ impl AzureBackend {
                 // Read from the same `AuthSource` the match below signs with, so
                 // the declared scope and the installed credential cannot drift.
                 let credential = redirect_credential(self.client.auth().source());
+                // With a content cache the SAS expiry is epoch-aligned so every
+                // read of one blob within an epoch mints the identical URL and
+                // the shared cache can serve it; without one it is per request.
+                let window = ovstorage_plugin::content_cache::presign_window(
+                    self.config.content_cache.as_ref(),
+                    SystemTime::now(),
+                    Duration::from_secs(SAS_LIFETIME_SECS as u64),
+                );
                 let signed_url = match self.client.auth().source() {
                     AuthSource::SharedKey { account_key_bytes } => {
-                        let expiry = format_sas_expiry(SAS_LIFETIME_SECS);
+                        let expiry = format_sas_timestamp(window.expires_at());
                         let sas = service_sas_query(
                             account_key_bytes,
                             &ServiceSasRequest {
@@ -971,6 +1056,7 @@ impl AzureBackend {
                 let mut checksum_headers = std::collections::HashMap::new();
                 checksum_headers.insert(ChecksumAlgorithm::md5(), "Content-MD5".into());
                 let mut response_parsing = ResponseParsing {
+                    declared_etag: None,
                     etag_header: Some("etag".into()),
                     etag_strength: EtagStrength::Unspecified,
                     version_header: Some("x-ms-version-id".into()),
@@ -981,6 +1067,7 @@ impl AzureBackend {
                         .iter()
                         .map(|s| (*s).into())
                         .collect(),
+                    user_metadata_header_prefixes: vec!["x-ms-meta-".into()],
                     content_checksum_header: Some("Content-MD5".into()),
                     content_checksum_algorithm: Some(ChecksumAlgorithm::md5()),
                     checksum_headers,
@@ -995,13 +1082,12 @@ impl AzureBackend {
 
                 let scope_prefix =
                     format!("{}/{}/", self.config.blob_url_base(), self.config.container);
-                let now = SystemTime::now();
-                let expires_at = now + Duration::from_secs(SAS_LIFETIME_SECS as u64);
+                let expires_at = window.expires_at();
                 Ok(ReadResult::Redirect(ReadRedirect {
                     request: HttpRequest {
                         method: "GET".into(),
                         url: signed_url,
-                        headers,
+                        headers: self.redirect_headers(headers),
                     },
                     response_parsing,
                     expires_at,
@@ -1063,6 +1149,7 @@ impl AzureBackend {
                 };
                 let req = AzureRequest {
                     method: reqwest::Method::PUT,
+                    class: RequestClass::Write,
                     url: blob_url,
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -1095,6 +1182,7 @@ impl AzureBackend {
                     &response.headers,
                     self.config.hierarchical_namespace,
                 )?;
+                let info = self.with_written_version_pin(info, &blob_key)?;
                 Ok(WriteResult { info })
             }
             .instrument(span),
@@ -1107,6 +1195,11 @@ impl AzureBackend {
     /// to finalize). For known-size streams at or below
     /// `AZURE_SINGLE_PUT_THRESHOLD_BYTES` we drain the body once and
     /// submit a single `Put Blob` instead.
+    ///
+    /// `size_hint` is advisory: the drain stops at the threshold whatever
+    /// the hint says, and a body that turns out larger carries on through
+    /// the staged path with the bytes already read, so an understated hint
+    /// never makes this buffer the whole body.
     ///
     /// Errors from the underlying `BodyStream` propagate as-is; we do
     /// not silently drop chunks via `filter_map(|i| i.ok())`.
@@ -1145,20 +1238,46 @@ impl AzureBackend {
                 // Inline path: known size that fits a single `Put Blob`.
                 // We still drain the body fully before issuing the
                 // request so a mid-stream error surfaces as an upload
-                // failure (no partial blob is ever created).
-                if let Some(total) = opts.size_hint
-                    && total <= AZURE_SINGLE_PUT_THRESHOLD_BYTES
-                {
-                    let mut buf: Vec<u8> = Vec::with_capacity(total as usize);
-                    for chunk in body.by_ref() {
-                        let chunk = chunk?;
-                        buf.extend_from_slice(&chunk);
+                // failure (no partial blob is ever created). The hint is
+                // only advisory, so the drain itself stops at the
+                // threshold: a body that outgrows it is carried, with the
+                // frame that crossed it, into the staged path below.
+                let inline = match opts.size_hint {
+                    Some(total) if total <= AZURE_SINGLE_PUT_THRESHOLD_BYTES => {
+                        let threshold = AZURE_SINGLE_PUT_THRESHOLD_BYTES as usize;
+                        let mut buf: Vec<u8> = Vec::with_capacity(total as usize);
+                        let mut overflow = None;
+                        for chunk in body.by_ref() {
+                            let chunk = chunk?;
+                            if buf.len().saturating_add(chunk.len()) > threshold {
+                                overflow = Some(chunk);
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        match overflow {
+                            None => Some(buf),
+                            Some(chunk) => {
+                                let tail = std::mem::replace(
+                                    &mut body,
+                                    ovstorage_plugin::BodyStream::from_iter(std::iter::empty()),
+                                );
+                                body = ovstorage_plugin::BodyStream::from_iter(
+                                    [Ok(buf), Ok(chunk)].into_iter().chain(tail),
+                                );
+                                None
+                            }
+                        }
                     }
+                    _ => None,
+                };
+                if let Some(buf) = inline {
                     let mut extra_headers: Vec<(String, String)> =
                         vec![("x-ms-blob-type".into(), "BlockBlob".into())];
                     extra_headers.extend(self.user_metadata_headers(Some(&user_metadata)));
                     let req = AzureRequest {
                         method: reqwest::Method::PUT,
+                        class: RequestClass::Write,
                         url: blob_url,
                         canonical_path: &canonical_path,
                         canonical_query: vec![],
@@ -1191,13 +1310,12 @@ impl AzureBackend {
                         &response.headers,
                         self.config.hierarchical_namespace,
                     )?;
+                    let info = self.with_written_version_pin(info, &blob_key)?;
                     return Ok(WriteResult { info });
                 }
 
-                // Staged path: stream into 4 MiB blocks, `Put Block`
-                // each, finalize with `Put Block List`. Block IDs are
-                // deterministic (sha256(blob_key)[..12] || seq) so a
-                // retry of the same chunk overwrites cleanly.
+                // One namespace per upload keeps retries stable and concurrent writes isolated.
+                let upload_ns = upload_block_namespace(&blob_key);
                 let block_size = AZURE_BLOCK_SIZE_BYTES as usize;
                 let max_blocks = AZURE_STAGED_MAX_BYTES / AZURE_BLOCK_SIZE_BYTES;
                 let mut buffer: Vec<u8> = Vec::with_capacity(block_size);
@@ -1230,7 +1348,7 @@ impl AzureBackend {
                                     ),
                                 ));
                             }
-                            let id = block_id(&blob_key, seq);
+                            let id = staged_block_id(&upload_ns, seq);
                             let id_url_safe = urlencoding::encode(&id);
                             let url = format!("{blob_url}?comp=block&blockid={id_url_safe}");
                             let req_query: Vec<(String, String)> = vec![
@@ -1241,6 +1359,7 @@ impl AzureBackend {
                             buffer = Vec::with_capacity(block_size);
                             let req = AzureRequest {
                                 method: reqwest::Method::PUT,
+                                class: RequestClass::Write,
                                 url,
                                 canonical_path: &canonical_path,
                                 canonical_query: req_query,
@@ -1276,7 +1395,7 @@ impl AzureBackend {
                             ),
                         ));
                     }
-                    let id = block_id(&blob_key, seq);
+                    let id = staged_block_id(&upload_ns, seq);
                     let id_url_safe = urlencoding::encode(&id);
                     let url = format!("{blob_url}?comp=block&blockid={id_url_safe}");
                     let req_query: Vec<(String, String)> = vec![
@@ -1286,6 +1405,7 @@ impl AzureBackend {
                     let bytes = std::mem::take(&mut buffer);
                     let req = AzureRequest {
                         method: reqwest::Method::PUT,
+                        class: RequestClass::Write,
                         url,
                         canonical_path: &canonical_path,
                         canonical_query: req_query,
@@ -1316,6 +1436,7 @@ impl AzureBackend {
                 ));
                 let req = AzureRequest {
                     method: reqwest::Method::PUT,
+                    class: RequestClass::Write,
                     url: format!("{blob_url}?comp=blocklist"),
                     canonical_path: &canonical_path,
                     canonical_query: vec![("comp".into(), "blocklist".into())],
@@ -1349,6 +1470,7 @@ impl AzureBackend {
                     &response.headers,
                     self.config.hierarchical_namespace,
                 )?;
+                let info = self.with_written_version_pin(info, &blob_key)?;
                 Ok(WriteResult { info })
             }
             .instrument(span),
@@ -1389,13 +1511,6 @@ impl AzureBackend {
         race_cancel(
             cancel.as_ref(),
             async move {
-                // Two paths:
-                //   - size_hint ≤ 256 MiB (or unknown): single SAS-signed `Put Blob` PUT redirect.
-                //     Continuation carries an empty block list; `continue_write` extracts ETag from captured headers.
-                //   - size_hint > 256 MiB: stage `Put Block` redirects per 4 MiB chunk, deterministic
-                //     IDs via SHA-256(blob_key)[..12] + 4-byte BE seq. `continue_write` reads only the
-                //     block *count* back — it regenerates the ids from the key it derives from the
-                //     authorized address — and issues `Put Block List` to commit.
                 let blob_key = self.require_blob_address(&target)?.key.clone();
                 let blob_url = self.blob_url(&blob_key);
                 let now = SystemTime::now();
@@ -1440,12 +1555,12 @@ impl AzureBackend {
                     let total_blocks = total.div_ceil(AZURE_BLOCK_SIZE_BYTES);
                     let mut redirects: Vec<WriteRedirect> =
                         Vec::with_capacity(total_blocks as usize);
-                    let mut block_ids: Vec<String> = Vec::with_capacity(total_blocks as usize);
+                    let nonce = upload_block_namespace(&blob_key);
+                    let namespace = redirect_block_namespace(&blob_key, &nonce);
                     for seq in 0..total_blocks {
                         let offset = seq * AZURE_BLOCK_SIZE_BYTES;
                         let len = AZURE_BLOCK_SIZE_BYTES.min(total - offset);
-                        let id = block_id(&blob_key, seq as u32);
-                        block_ids.push(id.clone());
+                        let id = staged_block_id(&namespace, seq as u32);
                         let id_url_safe = urlencoding::encode(&id);
                         let block_query = format!("comp=block&blockid={id_url_safe}");
                         let mut headers: Vec<(String, String)> =
@@ -1492,7 +1607,7 @@ impl AzureBackend {
                             request: HttpRequest {
                                 method: "PUT".into(),
                                 url,
-                                headers,
+                                headers: self.redirect_headers(headers),
                             },
                             body_source: RedirectBodySource::UserBytes { offset, len },
                             result_capture: ResultCapture {
@@ -1508,7 +1623,10 @@ impl AzureBackend {
                     let (if_match_cont, no_overwrite_cont) = split_if_dest(&opts.if_dest);
                     let continuation = WriteContinuation {
                         blob_key,
-                        block_ids,
+                        plan: BlockPlan::Staged {
+                            nonce,
+                            count: total_blocks as u32,
+                        },
                         user_metadata: if user_metadata.is_empty() {
                             None
                         } else {
@@ -1586,7 +1704,7 @@ impl AzureBackend {
                     request: HttpRequest {
                         method: "PUT".into(),
                         url: signed_url,
-                        headers: request_headers,
+                        headers: self.redirect_headers(request_headers),
                     },
                     body_source: RedirectBodySource::UserBytes {
                         offset: 0,
@@ -1607,7 +1725,7 @@ impl AzureBackend {
                 };
                 let continuation = WriteContinuation {
                     blob_key,
-                    block_ids: Vec::new(),
+                    plan: BlockPlan::Single([]),
                     user_metadata: opts.user_metadata.clone(),
                     if_match: if_match_single,
                     no_overwrite: no_overwrite_single,
@@ -1685,7 +1803,7 @@ impl AzureBackend {
                 // Deriving here also applies the account/container containment
                 // check to both branches below.
                 let blob_key = self.require_blob_address(&target)?.key;
-                if continuation.block_ids.is_empty() {
+                let BlockPlan::Staged { nonce, count } = continuation.plan else {
                     // Single PutBlob: the redirect itself committed; build ObjectInfo from captured headers.
                     let captured = results.results.first().ok_or_else(|| {
                         Error::new(
@@ -1710,24 +1828,30 @@ impl AzureBackend {
                         &headers,
                         self.config.hierarchical_namespace,
                     )?;
+                    // The redirect captures `x-ms-version-id`, where the
+                    // service names the version this PUT created. Like the
+                    // etag beside it, it comes from the caller's captured
+                    // headers and reaches only that caller.
+                    let info = self.with_written_version_pin(info, &blob_key)?;
                     return Ok(WriteStep::Done(WriteResult { info }));
-                }
+                };
                 // One `blob_key` local feeds both the URL and the canonical path
                 // because the latter is what the SharedKey signature is computed
                 // over; deriving them from different values breaks signing.
                 let blob_url = self.blob_url(&blob_key);
                 let canonical_path = self.canonical_path_for_blob(&blob_key);
-                if continuation.block_ids.len() != redirects.redirects.len() {
+                if count == 0
+                    || u64::from(count) > AZURE_STAGED_MAX_BYTES / AZURE_BLOCK_SIZE_BYTES
+                    || count as usize != redirects.redirects.len()
+                {
                     return Err(Error::new(
                         ErrorCode::InvalidArgument,
-                        "Azure staged continuation block count does not match the redirect batch",
+                        "Azure staged continuation has an invalid block count for the redirect batch",
                     ));
                 }
-                // The staged ids are `block_id(blob_key, seq)` over a contiguous
-                // `0..n`, so they are regenerated from the derived key. Only the
-                // count comes from the continuation.
-                let block_ids: Vec<String> = (0..continuation.block_ids.len() as u32)
-                    .map(|seq| block_id(&blob_key, seq))
+                let namespace = redirect_block_namespace(&blob_key, &nonce);
+                let block_ids: Vec<String> = (0..count)
+                    .map(|seq| staged_block_id(&namespace, seq))
                     .collect();
                 let xml = build_block_list_xml(&block_ids);
                 let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -1759,6 +1883,7 @@ impl AzureBackend {
 
                 let req = AzureRequest {
                     method: reqwest::Method::PUT,
+                    class: RequestClass::Write,
                     url: format!("{blob_url}?comp=blocklist"),
                     canonical_path: &canonical_path,
                     canonical_query: vec![("comp".into(), "blocklist".into())],
@@ -1779,6 +1904,7 @@ impl AzureBackend {
                     &response.headers,
                     self.config.hierarchical_namespace,
                 )?;
+                let info = self.with_written_version_pin(info, &blob_key)?;
                 Ok(WriteStep::Done(WriteResult { info }))
             }
             .instrument(span),
@@ -1820,6 +1946,7 @@ impl AzureBackend {
                 let if_match = opts.if_match;
                 let req = AzureRequest {
                     method: reqwest::Method::DELETE,
+                    class: RequestClass::Write,
                     url,
                     canonical_path: &canonical_path,
                     canonical_query,
@@ -1880,57 +2007,29 @@ impl AzureBackend {
             config: self.config.clone(),
             client: self.client.clone(),
         };
-        // The service refuses `include=versions` together with a `delimiter`,
-        // so only a recursive flagged listing can carry version ids in the
-        // page itself; a non-recursive one buys each pin with a `Get Blob
-        // Properties` call inside `list_blob_page`.
-        let include_versions = opts.versioned_address && opts.recursive;
-
         Ok(Box::pin(async_stream::try_stream! {
-            let mut continuation = opts.page_token.clone();
-            let mut remaining = opts.max_results;
+            // The service's marker or continuation token is followed privately
+            // by the walk; it never crosses the Layer surface.
+            let mut continuation: Option<String> = None;
             loop {
-                let mut page = race_cancel(cancel.as_ref(), async {
+                let page = race_cancel(cancel.as_ref(), async {
                     if backend.config.hierarchical_namespace {
-                        list_hns_page(
-                            &backend,
-                            &prefix_str,
-                            &opts,
-                            continuation.as_deref(),
-                            remaining,
-                        )
-                        .await
+                        list_hns_page(&backend, &prefix_str, &opts, continuation.as_deref()).await
                     } else {
                         list_blob_page(
                             &backend,
                             &prefix_str,
                             &opts,
-                            include_versions,
                             continuation.as_deref(),
-                            remaining,
                         )
                         .await
                     }
                 })
                 .await?;
 
-                let stop_after_page = if let Some(rem) = remaining.as_mut() {
-                    if (page.items.len() as u32) >= *rem {
-                        page.items.truncate(*rem as usize);
-                        true
-                    } else {
-                        *rem -= page.items.len() as u32;
-                        false
-                    }
-                } else {
-                    false
-                };
                 let next = page.next_continuation_token.clone();
                 yield page;
 
-                if stop_after_page {
-                    break;
-                }
                 match next {
                     Some(next) if !next.is_empty() => continuation = Some(next),
                     _ => break,
@@ -1941,20 +2040,19 @@ impl AzureBackend {
 
     /// Materialize one prefix by draining the shared Azure page walk.
     ///
-    /// The truncation and continuation behavior remains owned by
-    /// `Self::list_pages`, so buffered callers retain their existing native
-    /// paging behavior. `list_stream` is the bounded-residency surface.
+    /// A backend-internal convenience over the same walk `list_stream`
+    /// exposes; not a Layer slot. `list_stream` is the bounded-residency
+    /// surface.
     ///
-    /// `ListOptions.versioned_address` costs differ by shape. A recursive
-    /// flagged listing adds `include=versions` to each page request: every
+    /// Requesting `VERSION` or a versioned address costs extra on flat namespaces.
+    /// A recursive version lookup adds `include=versions` to each page request: every
     /// version of every blob under the prefix travels in the response and
     /// only the current one is kept, so a page carries fewer items than
     /// `maxresults`. A non-recursive flagged listing keeps the delimiter
     /// request (the service refuses `include=versions` alongside a
     /// `delimiter`) and buys one `Get Blob Properties` call per `File` it
-    /// lists; a failed lookup fails the page. `BlobPrefix` entries and
-    /// markers carry no pin, and HNS listings never do. Without the flag a
-    /// listing carries no version ids and `versioned_address` is `None`.
+    /// lists. A failed lookup fails collection. `BlobPrefix` entries and
+    /// markers carry no pin, and HNS listings never do.
     pub async fn list(
         &self,
         prefix: ResolvedTarget,
@@ -1971,10 +2069,18 @@ impl AzureBackend {
         race_cancel(
             cancel_for_race.as_ref(),
             async move {
+                let pin_files = self.list_needs_blob_properties(&opts);
                 let mut pages = self.list_pages(prefix, opts, cancel).await?;
                 let mut items = Vec::new();
                 while let Some(page) = pages.next().await {
-                    items.extend(page?.items);
+                    let page = page?;
+                    if pin_files {
+                        for item in page.items {
+                            items.push(pin_listed_blob(self, item).await?);
+                        }
+                    } else {
+                        items.extend(page.items);
+                    }
                 }
                 Ok(items)
             }
@@ -1997,96 +2103,119 @@ impl AzureBackend {
         opts: ListOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<ovstorage_plugin::ListStream> {
-        if opts.max_results.is_some() || opts.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-        let requested_prefix = prefix.resolved_address.clone();
-        let stream_cancel = cancel.clone();
-        let pages = self.list_pages(prefix, opts, cancel).await?;
-        Ok(flatten_list_pages(pages, requested_prefix, stream_cancel))
+        self.open_list_stream(prefix, opts, cancel, None).await
     }
 
+    fn list_needs_blob_properties(&self, opts: &ListOptions) -> bool {
+        !self.config.hierarchical_namespace && !opts.recursive && list_needs_versions(opts)
+    }
+
+    /// Fold directory entries for Layer callers before paying for file properties.
+    pub(crate) async fn open_list_stream(
+        &self,
+        prefix: ResolvedTarget,
+        opts: ListOptions,
+        cancel: Option<CancellationToken>,
+        fold_with_real_directories: Option<bool>,
+    ) -> Result<ovstorage_plugin::ListStream> {
+        let requested_prefix = prefix.resolved_address.clone();
+        let recursive = opts.recursive;
+        let pin_files = self.list_needs_blob_properties(&opts);
+        let pages = self.list_pages(prefix, opts, cancel.clone()).await?;
+        let mut entries = flatten_list_pages(pages, requested_prefix.clone(), cancel.clone());
+        if let Some(has_real_directories) = fold_with_real_directories {
+            entries = Box::pin(ovstorage_plugin::IncrementalListFold::new(
+                entries,
+                &requested_prefix,
+                has_real_directories,
+                recursive,
+            ));
+        }
+        if pin_files {
+            let backend = AzureBackend {
+                config: self.config.clone(),
+                client: self.client.clone(),
+            };
+            let mut source = entries;
+            entries = Box::pin(async_stream::try_stream! {
+                while let Some(item) = source.next().await {
+                    yield pin_listed_blob(&backend, item?).await?;
+                }
+            });
+        }
+        Ok(ovstorage_plugin::cancel_list_stream(entries, cancel))
+    }
+
+    /// Stream the retained versions of one blob, oldest first.
+    ///
+    /// `List Blobs` with `include=versions` is keyed by prefix and pages on
+    /// `NextMarker`. The walk follows that marker privately, fetching the next
+    /// response only when the consumer polls past the current one, and skips
+    /// blobs that merely share the prefix.
     pub async fn list_versions(
         &self,
         target: ResolvedTarget,
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<Vec<ObjectInfo>> {
-        let span = debug_span!(
-            "azure.list_versions",
-            op = "list",
-            plugin = "azure",
-            object.address = %RedactedUrl(&target.resolved_address),
-        );
-        race_cancel(
-            cancel.as_ref(),
-            async move {
-                let parsed = self.require_blob_address(&target)?;
-                let blob_key = parsed.key.clone();
-                let base_url = format!("{}/{}", self.config.blob_url_base(), self.config.container);
-                let canonical_path = self.canonical_path_for_blob_container();
-                let mut items: Vec<ObjectInfo> = Vec::new();
-                let mut marker: Option<String> = opts.page_token.clone();
-                let mut remaining: Option<u32> = opts.max_results;
-                loop {
-                    let mut query: Vec<(String, String)> = vec![
-                        ("restype".into(), "container".into()),
-                        ("comp".into(), "list".into()),
-                        ("prefix".into(), blob_key.clone()),
-                        ("include".into(), "versions".into()),
-                    ];
-                    if let Some(rem) = remaining {
-                        query.push(("maxresults".into(), rem.to_string()));
-                    }
-                    if let Some(m) = &marker {
-                        query.push(("marker".into(), m.clone()));
-                    }
-                    let url_with_query = format!("{}?{}", base_url, encode_query(&query));
-                    let req = AzureRequest {
-                        method: reqwest::Method::GET,
-                        url: url_with_query,
-                        canonical_path: &canonical_path,
-                        canonical_query: query,
-                        extra_headers: vec![],
-                        content_type: None,
-                        content_md5: None,
-                        if_match: None,
-                        if_none_match: None,
-                        range: None,
-                        body: None,
-                    };
-                    let response = self.client.send(req).await?;
-                    if !response.ok() {
-                        return Err(map_status_to_error(&response, "list_versions"));
-                    }
-                    let parsed = parse_blob_list_xml(response.body_str()?)?;
-                    let mut page: Vec<ObjectInfo> = Vec::new();
-                    for blob in parsed.items.iter().filter(|b| b.name == blob_key) {
-                        if let Some(item) = blob_to_version_item(blob, &self.config.address_root)? {
-                            page.push(item);
-                        }
-                    }
-                    if let Some(rem) = remaining.as_mut() {
-                        if (page.len() as u32) >= *rem {
-                            page.truncate(*rem as usize);
-                            items.extend(page);
-                            return Ok(items);
-                        }
-                        *rem -= page.len() as u32;
-                    }
-                    items.extend(page);
-                    match parsed.next_marker {
-                        Some(next) if !next.is_empty() => marker = Some(next),
-                        _ => return Ok(items),
+    ) -> Result<ovstorage_plugin::ListStream> {
+        let ListVersionsOptions {} = opts;
+        race_cancel(cancel.as_ref(), async { Ok(()) }).await?;
+        let parsed = self.require_blob_address(&target)?;
+        let blob_key = parsed.key;
+        let base_url = format!("{}/{}", self.config.blob_url_base(), self.config.container);
+        let canonical_path = self.canonical_path_for_blob_container();
+        let backend = AzureBackend {
+            config: self.config.clone(),
+            client: self.client.clone(),
+        };
+        let stream_cancel = cancel.clone();
+        let stream = async_stream::try_stream! {
+            let mut marker: Option<String> = None;
+            loop {
+                let mut query: Vec<(String, String)> = vec![
+                    ("restype".into(), "container".into()),
+                    ("comp".into(), "list".into()),
+                    ("prefix".into(), blob_key.clone()),
+                    ("include".into(), "versions".into()),
+                ];
+                if let Some(m) = &marker {
+                    query.push(("marker".into(), m.clone()));
+                }
+                let url_with_query = format!("{}?{}", base_url, encode_query(&query));
+                let req = AzureRequest {
+                    method: reqwest::Method::GET,
+                    class: RequestClass::Metadata,
+                    url: url_with_query,
+                    canonical_path: &canonical_path,
+                    canonical_query: query,
+                    extra_headers: vec![],
+                    content_type: None,
+                    content_md5: None,
+                    if_match: None,
+                    if_none_match: None,
+                    range: None,
+                    body: None,
+                };
+                let response = race_cancel(cancel.as_ref(), backend.client.send(req)).await?;
+                if !response.ok() {
+                    Err(map_status_to_error(&response, "list_versions"))?;
+                }
+                let parsed = parse_blob_list_xml(response.body_str()?)?;
+                for blob in parsed.items.iter().filter(|b| b.name == blob_key) {
+                    if let Some(item) = blob_to_version_item(blob, &backend.config.address_root)? {
+                        yield item;
                     }
                 }
+                match parsed.next_marker {
+                    Some(next) if !next.is_empty() => marker = Some(next),
+                    _ => break,
+                }
             }
-            .instrument(span),
-        )
-        .await
+        };
+        Ok(ovstorage_plugin::cancel_list_stream(
+            Box::pin(stream),
+            stream_cancel,
+        ))
     }
 
     pub async fn get_latest_version(
@@ -2115,6 +2244,9 @@ impl AzureBackend {
                     &response.headers,
                     self.config.hierarchical_namespace,
                 )?;
+                // A pinned call is a `stat` of that version, so its answer
+                // is held to the pin as `stat`'s is.
+                check_pinned_answer(&response, pinned.as_deref(), &info)?;
                 let value = pinned
                     .or_else(|| info.version.clone())
                     .ok_or_else(|| {
@@ -2188,6 +2320,7 @@ impl AzureBackend {
                     let canonical_path = self.canonical_path_for_dfs(&key);
                     let req = AzureRequest {
                         method: reqwest::Method::PUT,
+                        class: RequestClass::Write,
                         url,
                         canonical_path: &canonical_path,
                         canonical_query: vec![("resource".into(), "directory".into())],
@@ -2231,6 +2364,7 @@ impl AzureBackend {
                 let extra_headers = vec![("x-ms-blob-type".into(), "BlockBlob".into())];
                 let req = AzureRequest {
                     method: reqwest::Method::PUT,
+                    class: RequestClass::Write,
                     url,
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -2284,6 +2418,7 @@ impl AzureBackend {
                     let canonical_path = self.canonical_path_for_dfs(&key);
                     let req = AzureRequest {
                         method: reqwest::Method::DELETE,
+                        class: RequestClass::Write,
                         url: self.dfs_url(&key),
                         canonical_path: &canonical_path,
                         canonical_query: vec![],
@@ -2316,6 +2451,7 @@ impl AzureBackend {
                 let canonical_path = self.canonical_path_for_blob(&marker_key);
                 let req = AzureRequest {
                     method: reqwest::Method::DELETE,
+                    class: RequestClass::Write,
                     url,
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -2387,6 +2523,7 @@ impl AzureBackend {
                 };
                 let req = AzureRequest {
                     method: reqwest::Method::PUT,
+                    class: RequestClass::Write,
                     url: dest_url,
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -2407,15 +2544,43 @@ impl AzureBackend {
                         "copy",
                     ));
                 }
-                let mut status = response
+                // The version this copy created, as the Copy Blob response
+                // names it.
+                let copied_version = response
                     .headers
-                    .first("x-ms-copy-status")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "success".into());
+                    .first("x-ms-version-id")
+                    .map(str::to_string);
+                let copy_id = response
+                    .headers
+                    .first("x-ms-copy-id")
+                    .filter(|copy_id| !copy_id.is_empty())
+                    .map(str::to_string);
+                // A Copy Blob answer without a status the service documents
+                // shows neither a completed copy nor a pending one, so no
+                // result is built from it and no poll is sent.
+                let Some(status) = recognized_copy_status(&response.headers) else {
+                    return Err(copy_outcome_unknown(
+                        "Azure Copy Blob accepted the copy without a recognized copy status",
+                        &response.headers,
+                    ));
+                };
+                let mut status = status.to_string();
                 let started = std::time::Instant::now();
                 let dest_blob_url = self.blob_url(&dest_key);
                 let dest_canonical = self.canonical_path_for_blob(&dest_key);
                 while status.eq_ignore_ascii_case("pending") {
+                    // The service finishes a pending copy later and records
+                    // how it ended in the destination's properties, which the
+                    // next write or copy to the blob clears or replaces. The
+                    // copy id is what ties a read of them to this copy, so a
+                    // pending copy that names none cannot be followed.
+                    let Some(copy_id) = copy_id.as_deref() else {
+                        return Err(copy_outcome_unknown(
+                            "Azure Copy Blob reported a pending copy without a copy id \
+                             to follow it by",
+                            &response.headers,
+                        ));
+                    };
                     if started.elapsed() > AZURE_COPY_POLL_DEADLINE {
                         return Err(Error::new(
                             ErrorCode::Transient,
@@ -2425,6 +2590,7 @@ impl AzureBackend {
                     tokio::time::sleep(AZURE_COPY_POLL_INTERVAL).await;
                     let head = AzureRequest {
                         method: reqwest::Method::HEAD,
+                        class: RequestClass::Metadata,
                         url: dest_blob_url.clone(),
                         canonical_path: &dest_canonical,
                         canonical_query: vec![],
@@ -2440,11 +2606,7 @@ impl AzureBackend {
                     if !probe.ok() {
                         return Err(map_status_to_error(&probe, "copy poll"));
                     }
-                    status = probe
-                        .headers
-                        .first("x-ms-copy-status")
-                        .map(str::to_string)
-                        .unwrap_or_else(|| "success".into());
+                    status = polled_copy_status(&probe.headers, copy_id)?;
                     response = probe;
                 }
                 if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("aborted") {
@@ -2461,6 +2623,14 @@ impl AzureBackend {
                     &response.headers,
                     self.config.hierarchical_namespace,
                 )?;
+                let mut info = self.with_written_version_pin(info, &dest_key)?;
+                if info.version != copied_version {
+                    // The poll that completed this copy names a version the
+                    // Copy Blob response did not. Its copy id shows the blob
+                    // is still this copy's, but nothing shows that this copy
+                    // created that version, so the result carries no pin.
+                    info.versioned_address = None;
+                }
                 Ok(WriteStep::Done(WriteResult { info }))
             }
             .instrument(span),
@@ -2520,6 +2690,7 @@ impl AzureBackend {
                     };
                     let req = AzureRequest {
                         method: reqwest::Method::PUT,
+                        class: RequestClass::Write,
                         url,
                         canonical_path: &canonical_path,
                         canonical_query: vec![],
@@ -2541,6 +2712,21 @@ impl AzureBackend {
                         ));
                     }
                     return Ok(());
+                }
+                // Copy-then-delete destroys the object when both ends name the
+                // same blob: Copy Blob onto itself succeeds and the delete then
+                // removes the only copy. Both addresses are already pinned to
+                // the configured account and container, so the keys decide.
+                if self.require_blob_address(&src)?.key == self.require_blob_address(&dest)?.key {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "azure rename source and destination resolve to the same object",
+                    )
+                    .with_next_action(
+                        "Name a different destination. Without a hierarchical \
+                         namespace, rename is copy-then-delete, which cannot be \
+                         performed in place.",
+                    ));
                 }
                 let _ = self
                     .copy(
@@ -2623,6 +2809,7 @@ impl AzureBackend {
             let head_path = self.canonical_path_for_blob(&blob_key);
             let head_req = AzureRequest {
                 method: reqwest::Method::HEAD,
+                class: RequestClass::Metadata,
                 url: head_url,
                 canonical_path: &head_path,
                 canonical_query: vec![],
@@ -2665,6 +2852,7 @@ impl AzureBackend {
             let extra_headers = self.user_metadata_headers(Some(&metadata));
             let req = AzureRequest {
                 method: reqwest::Method::PUT,
+                class: RequestClass::Write,
                 url,
                 canonical_path: &canonical_path,
                 canonical_query: vec![("comp".into(), "metadata".into())],
@@ -2738,6 +2926,7 @@ impl AzureBackend {
                 let canonical_path = self.canonical_path_for_blob(&blob_key);
                 let req = AzureRequest {
                     method: reqwest::Method::HEAD,
+                    class: RequestClass::Metadata,
                     url,
                     canonical_path: &canonical_path,
                     canonical_query: vec![],
@@ -2794,19 +2983,118 @@ fn copy_failure_detail(headers: &crate::parse::HeaderMap) -> String {
         ),
         None => "no copy status description".to_string(),
     };
+    with_request_id(detail, headers)
+}
+
+/// Append the well-formed `x-ms-request-id` of the response `headers` came
+/// from to `detail`: the correlation handle a copy error carries in place of
+/// provider text.
+fn with_request_id(detail: String, headers: &crate::parse::HeaderMap) -> String {
     match crate::error_body::request_id(headers) {
         Some(id) => format!("{detail}; request_id={id}"),
         None => detail,
     }
 }
 
+/// The values the service documents for `x-ms-copy-status`.
+const AZURE_COPY_STATUSES: [&str; 4] = ["pending", "success", "failed", "aborted"];
+
+/// The `x-ms-copy-status` of `headers` when it is one the service documents.
+/// A missing, empty or other value says nothing about how a copy stands.
+fn recognized_copy_status(headers: &crate::parse::HeaderMap) -> Option<&str> {
+    headers.first("x-ms-copy-status").filter(|status| {
+        AZURE_COPY_STATUSES
+            .iter()
+            .any(|known| status.eq_ignore_ascii_case(known))
+    })
+}
+
+/// The `x-ms-copy-status` a `Get Blob Properties` poll reports for the copy
+/// `copy_id`: `pending`, `success`, `failed` or `aborted`.
+///
+/// The copy properties of a blob describe the last copy to it, and the service
+/// drops them when a later write lands, so a poll speaks for this copy only
+/// when it carries this copy's id. A poll that carries another id, or none, is
+/// [`copy_destination_modified`]. One that carries this id without a status
+/// the service documents does not say how the copy ended, and is
+/// [`copy_outcome_unknown`] rather than a completion.
+fn polled_copy_status(headers: &crate::parse::HeaderMap, copy_id: &str) -> Result<String> {
+    if headers.first("x-ms-copy-id") != Some(copy_id) {
+        return Err(copy_destination_modified(headers));
+    }
+    match recognized_copy_status(headers) {
+        Some(status) => Ok(status.to_string()),
+        None => Err(copy_outcome_unknown(
+            "Azure copy poll named this copy without a recognized copy status",
+            headers,
+        )),
+    }
+}
+
+/// The error for a copy the service accepted without showing how it stands.
+/// `observed` names what the response that carried `headers` leaves out.
+///
+/// The copy may have completed, failed or still be in progress, so the
+/// destination may or may not hold its bytes. `CommitAmbiguous` is not
+/// retried: a replay would copy over whatever the destination holds.
+fn copy_outcome_unknown(observed: &str, headers: &crate::parse::HeaderMap) -> Error {
+    Error::new(
+        ErrorCode::CommitAmbiguous,
+        with_request_id(
+            format!("{observed}, so the outcome of this copy is unknown"),
+            headers,
+        ),
+    )
+    .with_next_action(
+        "Inspect the destination before copying again: this copy may have \
+         completed, failed or still be in progress, and a repeated copy \
+         overwrites what the destination holds.",
+    )
+}
+
+/// The error for a pending copy whose destination stopped reporting it.
+///
+/// `headers` answer a `Get Blob Properties` poll that carries another copy's
+/// id, or no copy id. The service refuses writes to a blob while a copy to it
+/// is pending, so this copy has ended and another operation has modified the
+/// destination since. How this copy ended is recorded nowhere, and the etag,
+/// version, size and times in `headers` belong to that other operation, so no
+/// result is built from them.
+///
+/// `CommitAmbiguous` is not retried. A replay would copy over what the other
+/// operation left at the destination.
+fn copy_destination_modified(headers: &crate::parse::HeaderMap) -> Error {
+    let reported = match headers.first("x-ms-copy-id") {
+        Some(_) => "another copy",
+        None => "no copy",
+    };
+    Error::new(
+        ErrorCode::CommitAmbiguous,
+        with_request_id(
+            format!(
+                "Azure copy destination was modified by another operation before this \
+                 copy's completion could be observed: its properties report {reported}, \
+                 so the outcome of this copy is unknown"
+            ),
+            headers,
+        ),
+    )
+    .with_next_action(
+        "Inspect the destination before copying again: another operation \
+         modified it after this copy ended, and a repeated copy overwrites \
+         what it holds.",
+    )
+}
+
+fn list_needs_versions(opts: &ListOptions) -> bool {
+    opts.versioned_address || opts.fields.contains(InfoFields::VERSION)
+}
+
 async fn list_blob_page(
     backend: &AzureBackend,
     prefix: &str,
     opts: &ListOptions,
-    include_versions: bool,
     marker: Option<&str>,
-    remaining: Option<u32>,
 ) -> Result<AzureListPage> {
     let base_url = format!(
         "{}/{}",
@@ -2822,18 +3110,26 @@ async fn list_blob_page(
     if !opts.recursive {
         query.push(("delimiter".into(), "/".into()));
     }
-    if let Some(rem) = remaining {
-        query.push(("maxresults".into(), rem.to_string()));
-    }
     if let Some(marker) = marker {
         query.push(("marker".into(), marker.to_string()));
     }
-    if include_versions {
-        query.push(("include".into(), "versions".into()));
+    let include_versions = opts.recursive && list_needs_versions(opts);
+    let include = match (
+        include_versions,
+        opts.fields.contains(InfoFields::USER_METADATA),
+    ) {
+        (true, true) => Some("versions,metadata"),
+        (true, false) => Some("versions"),
+        (false, true) => Some("metadata"),
+        (false, false) => None,
+    };
+    if let Some(include) = include {
+        query.push(("include".into(), include.into()));
     }
     let url_with_query = format!("{}?{}", base_url, encode_query(&query));
     let req = AzureRequest {
         method: reqwest::Method::GET,
+        class: RequestClass::Metadata,
         url: url_with_query,
         canonical_path: &canonical_path,
         canonical_query: query,
@@ -2850,53 +3146,37 @@ async fn list_blob_page(
         return Err(map_status_to_error(&response, "list"));
     }
     let parsed = parse_blob_list_xml(response.body_str()?)?;
-    let mut items = list_xml_to_object_infos(&parsed, &backend.config.address_root)?;
-    if opts.versioned_address && !include_versions {
-        pin_listed_blobs(backend, &mut items).await?;
-    }
+    let items = list_xml_to_object_infos(&parsed, &backend.config.address_root, include_versions)?;
     Ok(AzureListPage {
         items,
         next_continuation_token: parsed.next_marker.filter(|next| !next.is_empty()),
     })
 }
 
-/// Pin every `File` item of a delimiter listing with one `Get Blob
-/// Properties` call each.
-///
-/// A delimiter listing cannot carry version ids (`include=versions` and
-/// `delimiter` are mutually exclusive on the service), so a flagged
-/// non-recursive page pays one HEAD per blob it lists. The lookup goes
-/// through `stat`'s header parsing and its answer replaces the listed facts,
-/// so etag, size, mtime and `version` describe the same version the pin
-/// names. A failed lookup fails the page.
-async fn pin_listed_blobs(backend: &AzureBackend, items: &mut [ObjectInfo]) -> Result<()> {
-    for item in items
-        .iter_mut()
-        .filter(|item| item.kind == ObjectKind::File)
-    {
-        let blob_key = AzureAddress::parse(&item.address)?.key;
-        let response = backend.head_blob(&blob_key, None).await?;
-        if !response.ok() {
-            return Err(map_status_to_error(&response, "list blob properties"));
-        }
-        let properties = parse_object_info(item.address.clone(), &response.headers, false)?;
-        // The HEAD describes the blob at one moment and its version id names
-        // that moment, so its facts replace the listing's: pin and metadata
-        // describe one version even when the blob was overwritten between the
-        // two calls.
-        let versioned_address = properties
-            .version
-            .as_deref()
-            .map(|version_id| version_address(&item.address, version_id))
-            .transpose()?;
-        *item = ObjectInfo {
-            address: item.address.clone(),
-            kind: item.kind,
-            versioned_address,
-            ..properties
-        };
+/// A delimiter listing cannot include versions. Get the pin and the file's
+/// metadata from one properties response so they describe the same version.
+async fn pin_listed_blob(backend: &AzureBackend, item: ObjectInfo) -> Result<ObjectInfo> {
+    if !item.kind.is_file() {
+        return Ok(item);
     }
-    Ok(())
+    let blob_key = AzureAddress::parse(&item.address)?.key;
+    let response = backend.head_blob(&blob_key, None).await?;
+    if !response.ok() {
+        return Err(map_status_to_error(&response, "list blob properties"));
+    }
+    let mut properties = parse_object_info(item.address, &response.headers, false)?;
+    if !properties.kind.is_file() {
+        return Err(Error::new(
+            ErrorCode::ObjectModified,
+            "blob properties no longer describe the listed file",
+        ));
+    }
+    properties.versioned_address = properties
+        .version
+        .as_deref()
+        .map(|version_id| version_address(&properties.address, version_id))
+        .transpose()?;
+    Ok(properties)
 }
 
 /// The DFS spelling of a path key: no trailing separator.
@@ -2936,7 +3216,6 @@ async fn list_hns_page(
     prefix: &str,
     opts: &ListOptions,
     continuation: Option<&str>,
-    remaining: Option<u32>,
 ) -> Result<AzureListPage> {
     let base_url = format!(
         "{}/{}",
@@ -2951,15 +3230,13 @@ async fn list_hns_page(
     if !prefix.is_empty() {
         query.push(("directory".into(), prefix.to_string()));
     }
-    if let Some(rem) = remaining {
-        query.push(("maxresults".into(), rem.to_string()));
-    }
     if let Some(continuation) = continuation {
         query.push(("continuation".into(), continuation.to_string()));
     }
     let url = format!("{}?{}", base_url, encode_query(&query));
     let req = AzureRequest {
         method: reqwest::Method::GET,
+        class: RequestClass::Metadata,
         url,
         canonical_path: &canonical_path,
         canonical_query: query,
@@ -2990,8 +3267,9 @@ async fn list_hns_page(
 
 /// Flatten Azure pages without reading ahead of the current response.
 ///
-/// Unlike buffered `list`, this walk has no cumulative item or page limit: the
-/// consumer controls progress and the open-time cancellation token bounds an
+/// Unlike the backend-internal buffered `list` helper, this walk has no
+/// cumulative item or page limit: the consumer controls progress and the
+/// open-time cancellation token bounds an
 /// abandoned walk. The continuation guard is fixed-size, so stream residency
 /// remains one response plus a constant amount of pagination state.
 fn flatten_list_pages(
@@ -3057,15 +3335,48 @@ fn flatten_list_pages(
     })
 }
 
-/// Deterministic block ID for a blob's `seq`-th block. Layout:
-/// `sha256(blob_key)[..12] || seq.to_be_bytes()` → 16 bytes, std base64 → 24 chars.
-/// Uniform length satisfies Azure's "same length per blob" requirement.
-pub(crate) fn block_id(blob_key: &str, seq: u32) -> String {
-    use base64::Engine as _;
+/// A redirect continuation supplies only the upload nonce. Binding it to
+/// the authorized key here keeps a substituted continuation from selecting
+/// another blob's block IDs, even on routes without a broker seal.
+fn redirect_block_namespace(blob_key: &str, nonce: &[u8; 12]) -> [u8; 12] {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(blob_key.as_bytes());
+    let digest = Sha256::new()
+        .chain_update(nonce)
+        .chain_update(blob_key.as_bytes())
+        .finalize();
+    let mut namespace = [0; 12];
+    namespace.copy_from_slice(&digest[..12]);
+    namespace
+}
+
+/// Distinct 12-byte namespace for one upload, mixed from OS-seeded
+/// randomness (`RandomState`), wall-clock time, PID, a counter and the key.
+/// Redirects use this as a nonce to reproduce the key binding at commit.
+pub(crate) fn upload_block_namespace(blob_key: &str) -> [u8; 12] {
+    use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    let r1 = RandomState::new().hash_one(blob_key);
+    let r2 = RandomState::new().hash_one(monotonic_id());
+    let mut hasher = Sha256::new();
+    hasher.update(blob_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(r1.to_be_bytes());
+    hasher.update(r2.to_be_bytes());
+    hasher.update(monotonic_id().to_be_bytes());
+    hasher.update(std::process::id().to_be_bytes());
+    let digest = hasher.finalize();
+    let mut ns = [0u8; 12];
+    ns.copy_from_slice(&digest[..12]);
+    ns
+}
+
+/// The 12-byte namespace and big-endian sequence give every block a
+/// 16-byte ID (24 Base64 characters), stable across retries of that part.
+pub(crate) fn staged_block_id(namespace: &[u8; 12], seq: u32) -> String {
+    use base64::Engine as _;
     let mut raw = [0u8; 16];
-    raw[..12].copy_from_slice(&digest[..12]);
+    raw[..12].copy_from_slice(namespace);
     raw[12..].copy_from_slice(&seq.to_be_bytes());
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
@@ -3081,19 +3392,24 @@ pub(crate) fn build_block_list_xml(block_ids_b64: &[String]) -> String {
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The single-PUT marker is exactly `[]`. A staged plan is an object so
+/// a decoder expecting an array of IDs cannot silently commit by count.
+/// Conversely, a nonempty legacy array cannot identify an isolated upload.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum BlockPlan {
+    Single([(); 0]),
+    Staged { nonce: [u8; 12], count: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WriteContinuation {
-    /// The blob this continuation was minted for. Written to the encoded form
-    /// but never read back from it — `decode` drops the caller's value and
-    /// `continue_write` derives the key from the authorized request address —
-    /// so it survives only to keep a continuation decodable by a peer replica
-    /// running an earlier build while an upload is in flight.
+    /// Retain the single-PUT wire shape. Only the authorized request
+    /// address can supply the blob key at completion.
+    #[serde(skip_deserializing)]
     pub blob_key: String,
-    /// The staged block ids. Only their *count* is read back: each id is
-    /// `block_id(blob_key, seq)` over a contiguous `0..n`, so `continue_write`
-    /// regenerates the list from the derived key. An empty list marks the
-    /// single `Put Blob` redirect, whose own response is the commit.
-    pub block_ids: Vec<String>,
+    #[serde(rename = "block_ids")]
+    plan: BlockPlan,
     pub user_metadata: Option<ovstorage_plugin::UserMetadata>,
     pub if_match: Option<String>,
     pub no_overwrite: bool,
@@ -3102,60 +3418,19 @@ pub(crate) struct WriteContinuation {
 
 impl WriteContinuation {
     pub fn encode(&self) -> Vec<u8> {
-        // JSON keeps the format human-debuggable; host treats it as opaque.
-        serde_json::to_vec(&WriteContinuationWire {
-            blob_key: &self.blob_key,
-            block_ids: &self.block_ids,
-            user_metadata: self.user_metadata.as_ref(),
-            if_match: self.if_match.as_deref(),
-            no_overwrite: self.no_overwrite,
-            content_type: &self.content_type,
-        })
-        .expect("WriteContinuation serializes")
+        serde_json::to_vec(self).expect("WriteContinuation serializes")
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let wire: WriteContinuationOwned = serde_json::from_slice(bytes).map_err(|e| {
+        serde_json::from_slice(bytes).map_err(|e| {
             Error::new(
                 ErrorCode::InvalidArgument,
-                format!("Azure write continuation is malformed: {e}"),
+                format!(
+                    "Malformed or incompatible Azure write continuation ({e}). Restart the upload."
+                ),
             )
-        })?;
-        Ok(Self {
-            // The caller's copy of the blob key is dropped on the floor rather
-            // than parsed: `continue_write` derives it from the authorized
-            // address, and a field that is never populated cannot be read by
-            // mistake later.
-            blob_key: String::new(),
-            block_ids: wire.block_ids,
-            user_metadata: wire.user_metadata,
-            if_match: wire.if_match,
-            no_overwrite: wire.no_overwrite,
-            content_type: wire.content_type,
         })
     }
-}
-
-#[derive(serde::Serialize)]
-struct WriteContinuationWire<'a> {
-    blob_key: &'a str,
-    block_ids: &'a [String],
-    user_metadata: Option<&'a ovstorage_plugin::UserMetadata>,
-    if_match: Option<&'a str>,
-    no_overwrite: bool,
-    content_type: &'a str,
-}
-
-/// Decode-side mirror. `blob_key` is absent by design: serde ignores the
-/// unknown field, so a caller cannot get one through and `decode` has nothing
-/// to put in the struct's slot.
-#[derive(serde::Deserialize)]
-struct WriteContinuationOwned {
-    block_ids: Vec<String>,
-    user_metadata: Option<ovstorage_plugin::UserMetadata>,
-    if_match: Option<String>,
-    no_overwrite: bool,
-    content_type: String,
 }
 
 /// Wrap a raw ETag value in double-quotes if the caller passed it
@@ -3201,6 +3476,38 @@ fn encode_query(params: &[(String, String)]) -> String {
         .join("&")
 }
 
+/// Hold the answer to a `stat`, or to a pinned `get_latest_version`, to the
+/// version the request was pinned to.
+///
+/// The pin is the one the request carried on the wire, which the client
+/// kept on every hop to the account's origin: the address's `versionid`, or
+/// one a SAS names. A redirect may still lead to another origin, whose URL
+/// is its own and is judged only by what it answers. An answer that names a
+/// version must name the pinned one. An answer from another origin must
+/// name it: without `x-ms-version-id` nothing says which version the
+/// properties belong to, and they would be returned under the pin.
+fn check_pinned_answer(
+    response: &crate::client::AzureResponse,
+    address_pin: Option<&str>,
+    info: &ObjectInfo,
+) -> Result<()> {
+    let Some(pin) = response.pinned_version.as_deref().or(address_pin) else {
+        return Ok(());
+    };
+    match info.version.as_deref() {
+        Some(answered) if answered != pin => Err(Error::new(
+            ErrorCode::Unsupported,
+            "Azure answered a request pinned to a version with the properties of another version",
+        )),
+        None if response.answered_elsewhere => Err(Error::new(
+            ErrorCode::Unsupported,
+            "Azure redirected a request pinned to a version to another origin, whose answer \
+             does not name the version",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn synthesize_redirect_response(
     result: &ovstorage_plugin::RedirectResult,
 ) -> crate::client::AzureResponse {
@@ -3212,6 +3519,8 @@ fn synthesize_redirect_response(
         status: result.status_code,
         headers,
         body: result.captured_body.clone(),
+        answered_elsewhere: false,
+        pinned_version: None,
     }
 }
 
@@ -3229,10 +3538,17 @@ fn synthesize_redirect_response(
 /// -- which is SharedKey-signed and mints no SAS -- kept working, which is
 /// what made this look like a partial outage rather than a formatting bug.
 fn format_sas_expiry(seconds_from_now: i64) -> String {
+    format_sas_timestamp(SystemTime::now() + Duration::from_secs(seconds_from_now.max(0) as u64))
+}
+
+/// Format an absolute instant as a SAS `se`/`st` timestamp (whole seconds,
+/// literal `Z`; see [`format_sas_expiry`] for why nothing finer is allowed).
+/// Read redirects pass an epoch-aligned instant here when a content cache is
+/// configured, so identical instants must format identically.
+fn format_sas_timestamp(at: SystemTime) -> String {
     use time::OffsetDateTime;
     use time::macros::format_description;
-    let target = OffsetDateTime::now_utc() + time::Duration::seconds(seconds_from_now);
-    target
+    OffsetDateTime::from(at)
         .format(format_description!(
             "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
         ))
@@ -3510,6 +3826,7 @@ mod tests {
 
     fn fixture_config() -> AzureConnectionConfig {
         AzureConnectionConfig {
+            product_token: None,
             account: "acct".into(),
             container: "container".into(),
             endpoint_suffix: "core.windows.net".into(),
@@ -3519,14 +3836,34 @@ mod tests {
             change_feed_enabled: false,
             change_feed_segment_lag_seconds: 60,
             change_feed_poll_interval_seconds: 15,
+            content_cache: None,
             test_change_feed_endpoint: None,
             test_endpoint_override: None,
+            hns_kind_probe_deadline: AZURE_HNS_KIND_PROBE_DEADLINE,
+            content_cache_connect_timeout: ovstorage_plugin::content_cache::CONNECT_TIMEOUT,
             address_root: address::parse("azure://acct/container/").unwrap(),
         }
     }
 
+    /// Each scripted listener closes its socket after one response, so the
+    /// response must say so: without `connection: close` the client pools the
+    /// socket and can send the next request down it before it sees the FIN,
+    /// losing that request under a loaded test run.
+    fn close_after_response(response: String) -> String {
+        if response
+            .to_ascii_lowercase()
+            .contains("\r\nconnection: close\r\n")
+        {
+            return response;
+        }
+        match response.split_once("\r\n") {
+            Some((status, rest)) => format!("{status}\r\nconnection: close\r\n{rest}"),
+            None => response,
+        }
+    }
+
     /// Serve one canned response per accepted connection, in order, and close
-    /// the connection once the queue is empty. Returns the `http://host:port`
+    /// each socket after its response. Returns the `http://host:port`
     /// the caller points a config or an Entra host at.
     async fn spawn_scripted_listener(responses: Vec<String>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3534,7 +3871,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            let mut queue: std::collections::VecDeque<String> = responses.into();
+            let mut queue: std::collections::VecDeque<String> =
+                responses.into_iter().map(close_after_response).collect();
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 8192];
                 let _ = socket.read(&mut buf).await;
@@ -3559,7 +3897,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            let mut queue: std::collections::VecDeque<String> = responses.into();
+            let mut queue: std::collections::VecDeque<String> =
+                responses.into_iter().map(close_after_response).collect();
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 8192];
                 let read = socket.read(&mut buf).await.unwrap_or(0);
@@ -3851,11 +4190,12 @@ mod tests {
         .await;
         // The preflight's verdict is `file`, so the read proceeds to mint the
         // redirect — which is what asks for the second token.
-        let storage_endpoint = spawn_scripted_listener(vec![format!(
+        let storage_endpoint = spawn_scripted_listener(vec![
             "HTTP/1.1 200 OK\r\nx-ms-resource-type: file\r\n\
              x-ms-request-id: 1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed\r\n\
              content-length: 0\r\n\r\n"
-        )])
+                .to_string(),
+        ])
         .await;
 
         let config = AzureConnectionConfig {
@@ -4067,11 +4407,12 @@ mod tests {
             ),
         ])
         .await;
-        let storage_endpoint = spawn_scripted_listener(vec![format!(
+        let storage_endpoint = spawn_scripted_listener(vec![
             "HTTP/1.1 200 OK\r\nx-ms-resource-type: file\r\n\
              x-ms-request-id: 1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed\r\n\
              content-length: 0\r\n\r\n"
-        )])
+                .to_string(),
+        ])
         .await;
 
         let config = AzureConnectionConfig {
@@ -4214,12 +4555,16 @@ mod tests {
     fn capabilities_track_hns_flag() {
         let flat = azure_capabilities(false, false, false);
         let hns = azure_capabilities(true, true, false);
+        let fields = InfoFields::SIZE | InfoFields::MTIME | InfoFields::ETAG;
+        assert_eq!(flat.list_entry_fields, fields | InfoFields::CONTENT_TYPE);
+        assert_eq!(hns.list_entry_fields, fields);
+        assert_eq!(flat.stat_fields, fields | InfoFields::CONTENT_TYPE);
+        assert_eq!(hns.stat_fields, fields | InfoFields::CONTENT_TYPE);
         assert!(!flat.has_real_directories);
         assert!(hns.has_real_directories);
         assert!(hns.supports_server_side_rename);
         assert!(!flat.supports_server_side_rename);
         assert!(flat.supports_list);
-        assert!(flat.supports_list_stream);
         assert!(flat.supports_native_metadata_patch);
         assert!(flat.supports_version_listing);
         assert_eq!(flat.version_list_order, Some(VersionListOrder::Oldest));
@@ -4232,7 +4577,6 @@ mod tests {
         assert!(!watched.watch_directory_kinds.modified);
         assert!(watched.watch_directory_kinds.deleted);
         assert!(watched.watch_directory_kinds.metadata_changed);
-        assert!(!watched.watch_directory_resumable);
         assert_eq!(
             watched.watch_directory_max_lag,
             Some(Duration::from_secs(120))
@@ -4252,17 +4596,14 @@ mod tests {
         metadata.insert("author".into(), "alice".into());
         let cont = WriteContinuation {
             blob_key: "docs/manual.bin".into(),
-            block_ids: vec!["AAA=".into(), "BBB=".into()],
-            user_metadata: Some(metadata.clone()),
+            plan: BlockPlan::Single([]),
+            user_metadata: Some(metadata),
             if_match: Some("0xETAG".into()),
             no_overwrite: false,
             content_type: "application/octet-stream".into(),
         };
         let bytes = cont.encode();
-        // The blob key still rides the encoded blob so a peer replica on an
-        // earlier build can decode it, ...
-        // A mirror of the shape an older build parses, not a substring match.
-        // Every field the pre-derivation decoder required.
+        // Single PUTs can be completed on either side of a rolling upgrade.
         #[derive(serde::Deserialize)]
         #[allow(dead_code)]
         struct LegacyWriteContinuation {
@@ -4275,19 +4616,34 @@ mod tests {
         }
         let legacy: LegacyWriteContinuation = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(legacy.blob_key, "docs/manual.bin");
-        assert_eq!(legacy.block_ids.len(), 2);
+        assert!(legacy.block_ids.is_empty());
         assert_eq!(legacy.content_type, "application/octet-stream");
         let decoded = WriteContinuation::decode(&bytes).unwrap();
-        // ... but it is never read back, so the round trip is equal in every
-        // field except that one.
         assert_eq!(decoded.blob_key, "");
+        assert_eq!(decoded.plan, BlockPlan::Single([]));
+
+        // Both mixed-version pairings must reject staged plans to prevent commits by count.
+        let staged = WriteContinuation {
+            plan: BlockPlan::Staged {
+                nonce: [7; 12],
+                count: 2,
+            },
+            ..cont
+        };
+        let bytes = staged.encode();
+        assert!(serde_json::from_slice::<LegacyWriteContinuation>(&bytes).is_err());
+        let decoded = WriteContinuation::decode(&bytes).unwrap();
         assert_eq!(
             decoded,
             WriteContinuation {
                 blob_key: String::new(),
-                ..cont
+                ..staged
             }
         );
+        let mut legacy = serde_json::to_value(decoded).unwrap();
+        legacy["block_ids"] = serde_json::json!(["AAA=", "BBB="]);
+        let err = WriteContinuation::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
 
     #[tokio::test]
@@ -4315,13 +4671,8 @@ mod tests {
             .await
             .expect("write_redirect emits batch");
         assert_eq!(batch.redirects.len(), 75, "75 × 4 MiB = 300 MiB");
-        // The continuation carries only the count; `continue_write` regenerates
-        // the ids from the blob key it derives from the authorized address.
         let cont = WriteContinuation::decode(&batch.continuation).unwrap();
-        assert_eq!(cont.block_ids.len(), 75);
-        // Azure's "same length per blob" requirement is a property of `block_id`
-        // itself and is pinned by `block_id_is_deterministic_and_uniform_length`;
-        // asserting it again over base64 of a fixed 16 bytes cannot fail.
+        assert!(matches!(cont.plan, BlockPlan::Staged { count: 75, .. }));
         match batch.redirects[0].body_source {
             RedirectBodySource::UserBytes { offset, len } => {
                 assert_eq!(offset, 0);
@@ -4346,17 +4697,24 @@ mod tests {
     }
 
     #[test]
-    fn block_id_is_deterministic_and_uniform_length() {
-        let a0 = block_id("docs/manual.bin", 0);
-        let a0_again = block_id("docs/manual.bin", 0);
-        let a1 = block_id("docs/manual.bin", 1);
-        let b0 = block_id("other/blob.bin", 0);
-        assert_eq!(a0, a0_again, "deterministic per (key, seq)");
+    fn staged_block_id_isolates_uploads_with_uniform_width() {
+        let ns_a = upload_block_namespace("docs/manual.bin");
+        let ns_b = upload_block_namespace("docs/manual.bin");
+        assert_ne!(
+            ns_a, ns_b,
+            "distinct uploads to one blob get distinct namespaces"
+        );
+
+        let a0 = staged_block_id(&ns_a, 0);
+        let a0_retry = staged_block_id(&ns_a, 0);
+        let a1 = staged_block_id(&ns_a, 1);
+        let b0 = staged_block_id(&ns_b, 0);
+        assert_eq!(a0, a0_retry, "same upload and seq stays stable for retries");
         assert_ne!(a0, a1, "different seq produces different id");
-        assert_ne!(a0, b0, "different blob key produces different id");
-        assert_eq!(a0.len(), a1.len(), "all blocks share the same id length");
-        assert_eq!(a0.len(), b0.len(), "across blobs ids share length");
+        assert_ne!(a0, b0, "same blob and seq across uploads do not collide");
         assert_eq!(a0.len(), 24);
+        assert_eq!(a0.len(), a1.len());
+        assert_eq!(a0.len(), b0.len());
     }
 
     #[tokio::test]
@@ -4451,7 +4809,7 @@ mod tests {
         assert_eq!(batch.redirects.len(), 1);
         let cont = WriteContinuation::decode(&batch.continuation).unwrap();
         assert!(
-            cont.block_ids.is_empty(),
+            matches!(cont.plan, BlockPlan::Single([])),
             "single PutBlob has an empty block list"
         );
     }
@@ -4465,7 +4823,7 @@ mod tests {
 </Blobs></EnumerationResults>"#;
         let parsed = parse_blob_list_xml(xml).unwrap();
         let address_root = address::parse("azure://acct/container/").unwrap();
-        let items = list_xml_to_object_infos(&parsed, &address_root).unwrap();
+        let items = list_xml_to_object_infos(&parsed, &address_root, false).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(
             items[0].address.as_str(),
@@ -4488,7 +4846,7 @@ mod tests {
 </Blobs></EnumerationResults>"#;
         let parsed = parse_blob_list_xml(xml).unwrap();
         let address_root = address::parse("azure://acct/container/").unwrap();
-        let items = list_xml_to_object_infos(&parsed, &address_root).unwrap();
+        let items = list_xml_to_object_infos(&parsed, &address_root, false).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(
             items[0].address.as_str(),
@@ -4884,14 +5242,17 @@ mod tests {
         };
         let token = ovstorage_plugin::CancellationToken::new();
         token.cancel();
-        let err = AzureBackend::list_versions(
+        let err = match AzureBackend::list_versions(
             &backend,
             target,
             ListVersionsOptions::default(),
             Some(token),
         )
         .await
-        .unwrap_err();
+        {
+            Err(err) => err,
+            Ok(_) => panic!("a cancelled token must be observed before the stream opens"),
+        };
         assert_eq!(err.code(), ErrorCode::Cancelled);
     }
 
@@ -5088,7 +5449,7 @@ mod tests {
 
     /// The loopback `__test_endpoint` hook carries no path, so the canonical
     /// paths it signs must stay byte-identical to the natural-host form —
-    /// `tests/precondition.rs` and the conformance scenarios depend on it.
+    /// `tests/blob/precondition.rs` and the conformance scenarios depend on it.
     #[test]
     fn bare_test_endpoint_override_leaves_canonical_paths_unprefixed() {
         let backend = shared_key_backend_with(AzureConnectionConfig {

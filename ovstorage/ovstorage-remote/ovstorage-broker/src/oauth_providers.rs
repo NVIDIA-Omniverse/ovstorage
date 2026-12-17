@@ -447,9 +447,17 @@ pub struct OAuthProviderConfig {
     /// for this kind before composing the Stack.
     pub backend_kind: String,
     pub client_id: String,
-    /// HTTPS authorization endpoint. Literal loopback HTTP is accepted for
-    /// local development.
-    pub authorization_endpoint: String,
+    /// HTTPS OpenID `authorization_endpoint`, where the PKCE flow sends the
+    /// browser. Required for `kind = "pkce"`. Literal loopback HTTP is
+    /// accepted for local development.
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    /// HTTPS OpenID `device_authorization_endpoint` (RFC 8628 section 3.1),
+    /// where the device flow posts its device-authorization request. Required
+    /// for `kind = "device"`. Literal loopback HTTP is accepted for local
+    /// development.
+    #[serde(default)]
+    pub device_authorization_endpoint: Option<String>,
     /// HTTPS token endpoint. Literal loopback HTTP is accepted for local
     /// development. OAuth HTTP clients do not follow redirects.
     pub token_endpoint: String,
@@ -479,10 +487,21 @@ impl OAuthProviderConfig {
         // Isolation between co-located brokers is structural: each broker's
         // secrets live in the `auth.sqlite` under its own state root, so no
         // handle namespacing is needed to keep deployments apart.
+        let optional_endpoint = |field: &str, value: Option<&String>| {
+            value
+                .map(|value| {
+                    parse_oauth_endpoint_url(&format!("oauth_providers.{name}.{field}"), value)
+                })
+                .transpose()
+        };
         let endpoints = OAuthEndpoints {
-            authorization_endpoint: parse_oauth_endpoint_url(
-                &format!("oauth_providers.{name}.authorization_endpoint"),
-                &self.authorization_endpoint,
+            authorization_endpoint: optional_endpoint(
+                "authorization_endpoint",
+                self.authorization_endpoint.as_ref(),
+            )?,
+            device_authorization_endpoint: optional_endpoint(
+                "device_authorization_endpoint",
+                self.device_authorization_endpoint.as_ref(),
             )?,
             token_endpoint: parse_oauth_endpoint_url(
                 &format!("oauth_providers.{name}.token_endpoint"),
@@ -508,6 +527,7 @@ impl OAuthProviderConfig {
             }
             OAuthProviderKind::Device => OAuthStrategy::Device,
         };
+        self.require_flow_endpoint(name, &endpoints)?;
         let provider = OAuthCredentialProvider::new(
             name,
             self.backend_kind.clone(),
@@ -517,6 +537,39 @@ impl OAuthProviderConfig {
             strategy,
         );
         Ok(Arc::new(provider))
+    }
+
+    /// Refuse a provider whose `kind` starts at an endpoint the block does not
+    /// name: PKCE needs `authorization_endpoint` and device needs
+    /// `device_authorization_endpoint`. Each kind reads only its own key.
+    fn require_flow_endpoint(
+        &self,
+        name: &str,
+        endpoints: &OAuthEndpoints,
+    ) -> ovstorage::Result<()> {
+        let (kind, field, present) = match self.kind {
+            OAuthProviderKind::Pkce => (
+                "pkce",
+                "authorization_endpoint",
+                endpoints.authorization_endpoint.is_some(),
+            ),
+            OAuthProviderKind::Device => (
+                "device",
+                "device_authorization_endpoint",
+                endpoints.device_authorization_endpoint.is_some(),
+            ),
+        };
+        if present {
+            return Ok(());
+        }
+        let mut message = format!("oauth_providers.{name}: kind = \"{kind}\" requires {field}");
+        if matches!(self.kind, OAuthProviderKind::Device) && self.authorization_endpoint.is_some() {
+            message.push_str(
+                "; authorization_endpoint is the browser (PKCE) endpoint and is not used for \
+                 the device-authorization request",
+            );
+        }
+        Err(Error::new(ErrorCode::InvalidArgument, message))
     }
 }
 
@@ -588,15 +641,129 @@ pub fn build_oauth_provider_registry(
 mod tests {
     use super::*;
 
+    thread_local! {
+        static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn test_state_root(prefix: &str) -> std::path::PathBuf {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .expect("create OAuth test state directory");
+        let path = dir.path().to_path_buf();
+        TEST_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+        path
+    }
+
     fn config() -> OAuthProviderConfig {
         OAuthProviderConfig {
             kind: OAuthProviderKind::Pkce,
             backend_kind: "http".into(),
             client_id: "client".into(),
-            authorization_endpoint: "https://idp.example/authorize".into(),
+            authorization_endpoint: Some("https://idp.example/authorize".into()),
+            device_authorization_endpoint: None,
             token_endpoint: "https://idp.example/token".into(),
             scope: None,
             redirect_base: Some("http://127.0.0.1/callback".into()),
+        }
+    }
+
+    fn device_config() -> OAuthProviderConfig {
+        OAuthProviderConfig {
+            kind: OAuthProviderKind::Device,
+            authorization_endpoint: None,
+            device_authorization_endpoint: Some("https://idp.example/device_authorization".into()),
+            redirect_base: None,
+            ..config()
+        }
+    }
+
+    /// Each endpoint key lands in its own `OAuthEndpoints` field; a key the
+    /// block omits stays absent.
+    #[test]
+    fn oauth_provider_config_fills_each_endpoint_from_its_own_key() {
+        let pkce = build(&config()).unwrap();
+        assert_eq!(
+            pkce.endpoints()
+                .authorization_endpoint
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "https://idp.example/authorize"
+        );
+        assert!(pkce.endpoints().device_authorization_endpoint.is_none());
+
+        let device = build(&device_config()).unwrap();
+        assert!(device.endpoints().authorization_endpoint.is_none());
+        assert_eq!(
+            device
+                .endpoints()
+                .device_authorization_endpoint
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "https://idp.example/device_authorization"
+        );
+    }
+
+    /// A provider kind requires the endpoint its flow starts at and never
+    /// takes the other key in its place.
+    #[test]
+    fn oauth_provider_config_requires_the_endpoint_its_kind_starts_at() {
+        let mut pkce_without_authorization = config();
+        pkce_without_authorization.authorization_endpoint = None;
+        pkce_without_authorization.device_authorization_endpoint =
+            Some("https://idp.example/device_authorization".into());
+        let error = build(&pkce_without_authorization).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("kind = \"pkce\" requires authorization_endpoint"),
+            "{}",
+            error.message()
+        );
+
+        let mut device_with_browser_endpoint = device_config();
+        device_with_browser_endpoint.device_authorization_endpoint = None;
+        device_with_browser_endpoint.authorization_endpoint =
+            Some("https://idp.example/authorize".into());
+        let error = build(&device_with_browser_endpoint).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("kind = \"device\" requires device_authorization_endpoint"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("browser (PKCE) endpoint"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn oauth_provider_config_parses_the_device_authorization_key() {
+        let parsed: OAuthProviderConfig = toml::from_str(
+            r#"
+kind = "device"
+backend_kind = "http"
+client_id = "ovstorage-broker"
+device_authorization_endpoint = "https://idp.example/device_authorization"
+token_endpoint = "https://idp.example/token"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, device_config_with_client("ovstorage-broker"));
+        build(&parsed).expect("a device provider names its device endpoint");
+    }
+
+    fn device_config_with_client(client_id: &str) -> OAuthProviderConfig {
+        OAuthProviderConfig {
+            client_id: client_id.into(),
+            ..device_config()
         }
     }
 
@@ -642,14 +809,7 @@ mod tests {
             ("provider-a".to_string(), config()),
             ("provider-b".to_string(), config()),
         ]);
-        let state_root = std::env::temp_dir().join(format!(
-            "ovstorage-oauth-slot-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let state_root = test_state_root("ovstorage-oauth-slot-test-");
 
         let error = build_oauth_provider_registry(
             &configs,
@@ -680,14 +840,7 @@ mod tests {
     }
 
     fn build(config: &OAuthProviderConfig) -> ovstorage::Result<Arc<OAuthCredentialProvider>> {
-        let state_root = std::env::temp_dir().join(format!(
-            "ovstorage-oauth-config-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let state_root = test_state_root("ovstorage-oauth-config-test-");
         config.build(
             "provider",
             Arc::new(
@@ -700,9 +853,17 @@ mod tests {
     #[test]
     fn oauth_provider_config_requires_https_or_literal_loopback_endpoints() {
         let mut insecure_authorization = config();
-        insecure_authorization.authorization_endpoint = "http://idp.example/authorize".into();
+        insecure_authorization.authorization_endpoint = Some("http://idp.example/authorize".into());
         assert_eq!(
             build(&insecure_authorization).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+
+        let mut insecure_device = device_config();
+        insecure_device.device_authorization_endpoint =
+            Some("http://idp.example/device_authorization".into());
+        assert_eq!(
+            build(&insecure_device).unwrap_err().code(),
             ErrorCode::InvalidArgument
         );
 

@@ -7,7 +7,7 @@
 //! [`SecretBundle`]s via `ConnectionRequest`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ovstorage_plugin::{
     ConfigValue, ConnectionRequest, Error, ErrorCode, Result, SecretBundle, SecretBytes,
@@ -15,10 +15,10 @@ use ovstorage_plugin::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Where the byte cache lives: one root, which holds its blobs and, under
+/// `ovcache-1/state/`, its index.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StateConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_root: Option<PathBuf>,
 }
@@ -168,9 +168,94 @@ pub fn config_value_from_toml(key: &str, value: &toml::Value) -> Result<ConfigVa
     }
 }
 
+/// `value` rendered by the `toml` serializer as a TOML string, for splicing
+/// into config text: the result parses back to exactly `value`. The serializer
+/// writes a literal string (`'C:\Users\...'`) when `value` holds a backslash or
+/// double quote and no single quote, and an escaped basic string otherwise, so a
+/// Windows path never reaches a parser as a run of `\U`-style escapes.
+pub fn toml_string_literal(value: &str) -> String {
+    toml::Value::String(value.to_owned()).to_string()
+}
+
+/// `path` as a TOML string (see [`toml_string_literal`]) that parses back to
+/// the same path.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] — `path` is not valid UTF-8, which a TOML
+///   string cannot carry.
+pub fn toml_path_literal(path: &Path) -> Result<String> {
+    let value = path.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "path {} is not valid UTF-8 and cannot be written as a TOML string",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(toml_string_literal(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parses `literal` as the value of key `v` and returns the string it holds.
+    fn parse_back(literal: &str) -> String {
+        let document: toml::Table = format!("v = {literal}\n")
+            .parse()
+            .unwrap_or_else(|error| panic!("{literal} must parse as TOML: {error}"));
+        document["v"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn toml_string_literal_round_trips_windows_paths_and_quote_mixes() {
+        let windows = r"C:\Users\RUNNER~1\AppData\Local\Temp\ovstorage-broker-test";
+        assert!(
+            windows.contains(r"\U"),
+            "the corpus must hold the escape that failed"
+        );
+        assert!(
+            format!("v = \"{windows}\"\n")
+                .parse::<toml::Table>()
+                .is_err(),
+            "a raw basic-string splice of the same path must fail, or this test proves nothing"
+        );
+        assert_eq!(
+            toml_string_literal(windows),
+            format!("'{windows}'"),
+            "a backslash path with no single quote is written as a literal string"
+        );
+        for value in [
+            windows,
+            r"C:\Users\O'Brien\Temp",
+            r#"C:\Temp\say "hi"\x"#,
+            r#"C:\Temp\it's "quoted"\x"#,
+            "/tmp/ovstorage-broker-test",
+            "/tmp/it's",
+            "",
+            "line\nbreak\ttab",
+        ] {
+            assert_eq!(parse_back(&toml_string_literal(value)), value);
+        }
+    }
+
+    #[test]
+    fn toml_path_literal_round_trips_the_path() {
+        let path = Path::new(r"C:\Users\RUNNER~1\AppData\Local\Temp\x");
+        let literal = toml_path_literal(path).unwrap();
+        assert_eq!(Path::new(&parse_back(&literal)), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toml_path_literal_refuses_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        let error = toml_path_literal(path).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    }
 
     #[test]
     fn connection_config_to_request_substitutes_env_vars() {

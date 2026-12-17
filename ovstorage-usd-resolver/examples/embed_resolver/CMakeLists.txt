@@ -7,10 +7,11 @@ add_executable(ovstorage_usd_resolver_embed
 set_target_properties(ovstorage_usd_resolver_embed PROPERTIES
     OUTPUT_NAME ovstorage-usd-resolver-embed
 )
-target_compile_features(ovstorage_usd_resolver_embed PRIVATE cxx_std_20)
+target_compile_features(ovstorage_usd_resolver_embed PRIVATE cxx_std_17)
 target_link_libraries(ovstorage_usd_resolver_embed
     PRIVATE
-        ovstorage::usd_resolver_ovstorage_bridge
+        ovs_ovstorage_capi
+        ovstorage::usd_resolver_core
         ovstorage_usd_resolver_openusd
         usd_m
 )

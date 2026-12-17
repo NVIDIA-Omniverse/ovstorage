@@ -1,3 +1,10 @@
+---
+description: >-
+  How a USD request travels from UsdStage::Open through the ovstorage resolver
+  and storage stack to S3, HTTP or other storage and back, including
+  materialization, reloads, USDZ packages and saves.
+---
+
 # How USD content flows through ovstorage
 
 This page follows one USD request from `UsdStage::Open` to the bytes on a storage backend and back. It explains what each component does, when data is actually fetched, and how saves reach storage. Exact contracts are in the resolver [architecture reference](../ovstorage-usd-resolver/docs/architecture.md) and [configuration reference](../ovstorage-usd-resolver/docs/configuration.md).
@@ -7,7 +14,7 @@ This page follows one USD request from `UsdStage::Open` to the bytes on a storag
 | Component | Responsibility |
 | --- | --- |
 | **OpenUSD** (`Usd`, `Sdf`, `Ar`) | Composes stages, parses layers, owns package (USDZ) internals, and keeps opened layers in its layer registry |
-| **ovstorage USD resolver** | An `ArResolver` URI plugin. It decides which asset paths are remote, anchors relative paths, enforces the scheme gate, and hands OpenUSD local files for remote objects |
+| **ovstorage USD resolver** | A chained primary `ArResolver`. It checks routes, anchors relative paths, and hands OpenUSD local files for remote objects |
 | **StorageBridge** | The narrow contract between the resolver and ovstorage: `stat`, read, `materialize`, and write, with normalized errors |
 | **ovstorage Stack** | The Layers declared in `ovstorage.toml`: optional wrappers (cache, retry, redirect, alias), a router, and backend plugins holding connections and credentials |
 | **Origin** | The storage service itself, such as an S3 bucket, an HTTP server, or a local filesystem |
@@ -16,19 +23,29 @@ The resolver holds no byte cache and no credentials. Caching, routing, retries, 
 
 ## What the resolver claims
 
-The resolver registers for the URI schemes advertised at build time (`OVS_USD_RESOLVER_URI_SCHEMES`, default `s3;http;https;hf`). OpenUSD reads that list from the plugin's `plugInfo.json` when it discovers plugins. A runtime may narrow the list but can't widen it. The configured ovstorage
-stack supplies routing and backend capabilities; there is no special ban on
-`omni` or `omniverse`. As with any additional scheme, they require registration
-and an appropriate provider route. Avoid competing resolver registrations.
+The plugin registers one chained primary resolver, `OvStorageUsdPrimaryResolver`.
+Select it before the first OpenUSD resolver use. It serves identifiers routed by
+the configured ovstorage stack, including `omniverse://` when a provider routes
+that address. `ResolverOptions::remoteUriSchemes` narrows the fixed remote
+schemes (`s3`, `http`, `https`, `hf`) for a storage.
 
 | Asset path | Handled by |
 | --- | --- |
-| Absolute URI in a claimed scheme, such as `s3://bucket/scene/root.usd` | This resolver |
+| URI with a matching route, such as `s3://bucket/scene/root.usd` | This resolver |
 | Relative path inside a remote layer, such as `./props/chair.usd` | This resolver, anchored to the layer's URI |
-| Local file or bare search path | OpenUSD's default filesystem resolver; ovstorage is never involved |
-| URI in a scheme not advertised by this build | Another registered resolver, if any |
+| Local file or bare search path | OpenUSD's filesystem resolver by default |
+| URI without a matching route | A host-selected downstream resolver handles it. With the default downstream, opening an enabled core URL reports the missing storage or route. Other unrouted `scheme://` URLs resolve to an empty path. |
 
-Remote calls reach ovstorage only while a resolver context naming a runtime is bound on the calling thread. In Python that is `Runtime(config).bind()`. In C++ it is `setDefaultResolverRuntime` with `ScopedDefaultContext`, or `ArResolverContextBinder` with `makeOpenUsdResolverContext`. Each worker thread binds its own context.
+The primary uses the storage available to the calling thread: a bound ovstorage
+context's `ResolverStorage`, or the process default when no ovstorage context
+is bound. Register the default with Python `set_default_storage(storage)` or
+C++ `setDefaultResolverStorage(storage)`; it serves unbound reads and writes on
+every thread. Python `storage.bind()` and C++ `ScopedDefaultContext` or
+`ArResolverContextBinder` with `makeOpenUsdResolverContext` override it,
+including null or read-only storage. Workers needing that selection bind their
+own copy. Saves use the binding present when they run, not automatically the
+storage used to open the stage. Legacy `DefaultStorageScope` arguments are
+deprecated and ignored; omit them.
 
 ## Opening a remote stage
 
@@ -43,14 +60,19 @@ sequenceDiagram
     participant Be as Backend plugin
     participant Org as Origin storage
 
-    App->>Res: bind context (Runtime.bind / ScopedDefaultContext)
+    App->>Res: bind context (Storage.bind / ScopedDefaultContext)
     App->>Usd: UsdStage::Open("s3://bucket/scene/root.usd")
-    Usd->>Res: CreateIdentifier(path) — normalize + scheme gate, no I/O
+    Usd->>Res: CreateIdentifier(path) — check route and normalize
     Usd->>Res: Resolve(identifier)
     opt resolveVerifiesExistence
         Res->>Br: stat(identifier)
         Br->>Stk: stat
         Stk-->>Br: Info or NotFound
+    end
+    opt identifier names a layer
+        Res->>Br: stat(identifier) for GetAssetInfo
+        Br->>Stk: stat
+        Stk-->>Br: size and ETag
     end
     Res-->>Usd: ArResolvedPath (same identifier)
     Usd->>Res: OpenAsset(resolved)
@@ -76,8 +98,8 @@ sequenceDiagram
     Usd->>Usd: parse layer, discover sublayers/references/payloads
 ```
 
-1. **Identify.** `CreateIdentifier` normalizes the path, or joins a relative path to its anchor, and checks the scheme. No storage I/O happens.
-2. **Resolve.** By default `Resolve` returns the identifier unchanged, so resolution costs nothing. Hosts that need `Resolve` to prove existence turn on `resolveVerifiesExistence`. It issues a `stat` and caches only successes and authoritative `NotFound` results, with time limits and a size bound.
+1. **Identify.** `CreateIdentifier` normalizes the path, or joins a relative path to its anchor, after checking the storage route.
+2. **Resolve.** By default `Resolve` returns a routed identifier without fetching the object. Hosts that need `Resolve` to prove existence turn on `resolveVerifiesExistence`. It issues a `stat` and caches only successes and authoritative `NotFound` results, with time limits and a size bound. In either mode, `Resolve` of a layer (an identifier with a USD file format's extension) issues the `stat` that `GetAssetInfo` reports, because OpenUSD asks for a new layer's asset info while it holds a lock every layer open takes, and a storage request made there would make layers open one at a time.
 3. **Open.** `OpenAsset` strips any SDF format arguments and package inner path, then asks the bridge to **materialize** the outer object. OpenUSD gets an ordinary `ArFilesystemAsset` over a local file. That file stays valid as long as the asset holds its lease.
 4. **Compose.** OpenUSD parses the layer and repeats the same steps for each sublayer, reference, and loaded payload.
 
@@ -100,15 +122,19 @@ sequenceDiagram
     participant Br as StorageBridge
     Usd->>Res: CreateIdentifier("./props/chair.usd", anchor=root.usd URI)
     Res-->>Usd: s3://bucket/scene/props/chair.usd
-    Usd->>Res: Resolve → OpenAsset
+    Usd->>Res: Resolve
+    Res->>Br: stat (for GetAssetInfo)
+    Usd->>Res: GetAssetInfo
+    Res-->>Usd: version, size (no request)
+    Usd->>Res: OpenAsset
     Res->>Br: materialize (same path as above)
-    Usd->>Res: GetModificationTimestamp / GetAssetInfo
+    Usd->>Res: GetModificationTimestamp
     Res->>Br: stat
     Note over Usd,Res: dropping the ArAsset releases the lease<br/>and ovstorage owns local-file cleanup
 ```
 
 - `GetModificationTimestamp` reports the backend's modification time from `stat`. OpenUSD uses it to decide whether a layer needs reloading.
-- `GetAssetInfo` sets `version` from the provider's object version or its ETag, and fills `resolverInfo` with `url`, `size`, and `etag`.
+- `GetAssetInfo` sets `version` from the object's ETag, and fills `resolverInfo` with `url`, `size`, and `etag`. When OpenUSD opens a layer, it answers from the `stat` the preceding `Resolve` made and sends no request of its own; a call that no `Resolve` directly preceded issues the `stat` itself.
 - OpenUSD keeps opened layers in its registry, so reopening a stage in the same process may fetch nothing. Payloads opened with `UsdStage::LoadNone` aren't fetched until they're loaded.
 
 ## Packages (USDZ)

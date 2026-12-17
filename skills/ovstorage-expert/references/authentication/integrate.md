@@ -20,7 +20,7 @@ The Python sequence is in [Interactive authentication](../../../../ovstorage/doc
 3. Consume every event. Open or show `OpenBrowser` URLs before `expires_at_unix_nanos`. Show the `DeviceCode` URL and code and keep pulling, because the layer polls the provider itself. Stop on `Succeeded`, `Failed`, or `Cancelled`, and `aclose()` the stream to abandon a flow.
 4. If `Succeeded` carries tokens, re-apply them with `update_connection_credentials`.
 
-C and C++ expose the same events and capability (`OvStorage_AuthEvent`, `OvStorage_InteractiveAuthCapability`): see the [C++ guide](../../../../ovstorage/docs/public/library-cpp/README.md) and the [C ABI](../../../../ovstorage/ovstorage-c-source/README.md). For Rust, see the [library README](../../../../ovstorage/docs/public/library-rust/README.md).
+C and C++ expose the same events and capability (`ovstorage_auth_event_t`, `ovstorage_interactive_auth_capability_t`): see the [C++ guide](../../../../ovstorage/docs/public/library-cpp/README.md) and the [C ABI](../../../../ovstorage/ovstorage-c-source/README.md). For Rust, see the [library README](../../../../ovstorage/docs/public/library-rust/README.md).
 
 ## Lifecycle facts to design around
 

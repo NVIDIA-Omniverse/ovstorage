@@ -27,18 +27,42 @@ Implementation rules:
 - do not add resolver-side materialized-byte caches, byte budgets, or a
   `release()`-style path-detach on top of the lease; there is no
   resolver-owned materialization cache, and `MaterializedAsset` is
-  intentionally move-only with no detach verb. The one distinct metadata
-  cache is the bounded per-runtime Resolve-existence cache controlled by
-  `ResolverOptions`; keep it separate from byte ownership (see
-  `docs/architecture.md` "Cache Boundary" for both invariants);
+  intentionally move-only with no detach verb. The only metadata caches are
+  the bounded per-storage Resolve-existence cache controlled by
+  `ResolverOptions` and the stat results one cache scope keeps
+  (`ResolverStorage::statInScope`); keep both separate from byte ownership
+  (see `docs/architecture.md` "Cache Boundary" for the invariants);
+- answer `_GetModificationTimestamp` from a reused stat only inside a cache
+  scope, never from one that started before the scope began: OpenUSD compares
+  the timestamp to decide whether to re-read a layer;
+- name the fields each stat caller reads. Outside a cache scope,
+  `_GetAssetInfo` requests size and entity tag, and `_GetModificationTimestamp`
+  requests only modification time. Set `ArAssetInfo.version` to the object's
+  entity tag on every route. Inside a scope, share one `ScopedStat::Metadata`
+  result with all three fields. Use `ScopedStat::Existence` for status-only
+  probes and `ScopedStat::ExistenceThenMetadata` for Resolve's check so a
+  scoped layer open can reuse the metadata;
+- make no storage request in `_GetAssetInfo` for a layer OpenUSD is opening:
+  OpenUSD calls it under Sdf's layer-registry lock, which every layer open
+  takes. `_Resolve` makes asset info's stat for an identifier Sdf can open as
+  a layer (`detail::statForAssetInfo`), and `_GetAssetInfo` answers from it
+  (`detail::assetInfoStat`). Outside a scope the result is handed to the same
+  thread's next `_GetAssetInfo` once; never keep it across `Resolve` calls or
+  past a write, and never let it change what `_Resolve` returns (see
+  `docs/architecture.md` "Cache Boundary"; `openusd_layer_open_overlap`);
+- with no cache scope open, Resolve's check never takes a missing answer the
+  storage keeps (`CachedAbsence::Reprobe`): its caller may have just created
+  the object through another client. Only the probes of names a lookup tries,
+  the MDL look-here-first check and the search-root walk, reuse one
+  (`CachedAbsence::Reuse`); `routeStat` chooses by `ScopedStat` (#435);
 - callers that need a file past the lease's lifetime must
   `std::filesystem::copy_file` before the `MaterializedAsset` drops;
-- keep shared runtime options in
+- keep shared storage options in
   `include/ovstorage_usd_resolver/configuration.hpp`;
 - use the configured `StorageBridgeFactory` for storage access instead of
   process-global raw handles;
 - treat the resolver's isolation key as a host-facing label only. It is not a
-  cache-partition key; Resolve-existence state is already scoped by runtime;
+  cache-partition key; Resolve-existence state is already scoped by storage;
 - do not call provider SDKs directly;
 - classify concrete ovstorage failures by status and stable `Error::code_name()`,
   never by message text. Only object-operation `NotFound` with that exact
@@ -58,6 +82,15 @@ Implementation rules:
 - treat every header under `include/ovstorage_usd_resolver/` as public preview
   API; describe consumer-visible changes in `CHANGELOG.md` and update the API
   stability policy when its inventory or compatibility posture changes;
+- annotate new non-inline public core/plugin entry points with
+  `OVS_USD_RESOLVER_CORE_API` / `OVS_USD_RESOLVER_OPENUSD_API` from
+  [`export.hpp`](../include/ovstorage_usd_resolver/export.hpp). Update the
+  matching inventory in [`tests/exports/`](../tests/exports/) and the
+  [`Linux version script`](../src/resolver_exports.map). Use
+  `OVS_USD_RESOLVER_TYPE_VISIBLE` for cross-library RTTI/vtables, not class-wide
+  `dllexport` on classes with standard-library data members. Static bridge/host
+  archive entry points need no export annotations. Follow the
+  [native export policy](../docs/api-stability.md#native-export-surface);
 - add or update tests with every behavior change.
 
 Before changing a release-blocking contract, check

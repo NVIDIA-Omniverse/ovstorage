@@ -27,8 +27,9 @@
 //     moot: there is no resolver-side mutex any more.
 
 #include "ovstorage_usd_resolver/materialization_cache.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "ovstorage_usd_resolver/storage_bridge.hpp"
+#include "../support/fake_lease.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -54,6 +55,10 @@
 
 namespace
 {
+
+using ovstorage::usd_resolver::test_support::FakeLocalLease;
+using ovstorage::usd_resolver::test_support::createFakeLeaseFile;
+using ovstorage::usd_resolver::test_support::fakeLeasePathString;
 
 int g_failures = 0;
 
@@ -96,44 +101,6 @@ std::filesystem::path testRoot(const std::string& name)
 #endif
     return std::filesystem::temp_directory_path() /
         ("ovstorage-usd-resolver-materialized-asset-" + std::to_string(processId) + "-" + name);
-}
-
-// FakeLocalLease — owns a temp file path; unlinks on destruction.
-// This mirrors `OvstorageLocalLease` on the concrete-bridge side: it
-// exists solely to hold the local file alive for the caller's use.
-class FakeLocalLease final : public ovstorage::usd_resolver::LocalLeaseHandle
-{
-public:
-    explicit FakeLocalLease(std::filesystem::path path)
-        : m_path(std::move(path))
-    {
-    }
-
-    ~FakeLocalLease() override
-    {
-        if (!m_path.empty())
-        {
-            std::error_code ec;
-            std::filesystem::remove(m_path, ec);
-        }
-    }
-
-    FakeLocalLease(const FakeLocalLease&) = delete;
-    FakeLocalLease& operator=(const FakeLocalLease&) = delete;
-
-private:
-    std::filesystem::path m_path;
-};
-
-std::filesystem::path allocateTempLeasePath(std::string_view label)
-{
-    static std::atomic<std::uint64_t> counter{ 0 };
-    const auto seq = counter.fetch_add(1, std::memory_order_relaxed);
-    std::string name = "ovstorage-usd-resolver-lease-"
-        + std::string(label)
-        + "-"
-        + std::to_string(seq);
-    return std::filesystem::temp_directory_path() / name;
 }
 
 // Fake bridge whose `materialize` writes bytes to a fresh temp path
@@ -216,34 +183,14 @@ public:
             };
         }
 
-        auto path = allocateTempLeasePath("materialize");
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
-        if (!output.is_open())
+        std::error_code error;
+        auto file = createFakeLeaseFile(identifier, item->second, error);
+        if (!file)
         {
             return {
                 ovstorage::usd_resolver::StorageStatus::error(
                     ovstorage::usd_resolver::StorageErrorCode::BackendError,
-                    "fake bridge could not open temp lease"),
-                {},
-                nullptr,
-                std::nullopt
-            };
-        }
-        if (!item->second.empty())
-        {
-            output.write(
-                reinterpret_cast<const char*>(item->second.data()),
-                static_cast<std::streamsize>(item->second.size()));
-        }
-        output.close();
-        if (!output)
-        {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-            return {
-                ovstorage::usd_resolver::StorageStatus::error(
-                    ovstorage::usd_resolver::StorageErrorCode::BackendError,
-                    "fake bridge could not write temp lease"),
+                    "fake bridge could not create temp lease file: " + error.message()),
                 {},
                 nullptr,
                 std::nullopt
@@ -254,8 +201,8 @@ public:
         metadata.size = item->second.size();
         return {
             ovstorage::usd_resolver::StorageStatus::success(),
-            path.string(),
-            std::make_unique<FakeLocalLease>(std::move(path)),
+            fakeLeasePathString(*file),
+            std::make_unique<FakeLocalLease>(std::move(file)),
             std::move(metadata)
         };
     }
@@ -364,7 +311,7 @@ void testMaterializationResultOkTracksStatus()
     require(!err.ok(), "MaterializationResult::ok tracks failure");
 }
 
-// Runtime-over-fake harness for the concurrent-read-during-write and
+// Storage-over-fake harness for the concurrent-read-during-write and
 // concurrent-same-URL-materialize invariant smokes.
 //
 // The regression these smokes lock in is a resolver-side
@@ -373,29 +320,29 @@ void testMaterializationResultOkTracksStatus()
 // `bridge->materialize` (as an earlier version did) misses that shape
 // entirely: `LeaseFakeStorageBridge` allocates temp paths via a
 // monotonic `std::atomic<uint64_t>` counter that is unique by
-// construction. Whatever the runtime does above it cannot make the
+// construction. Whatever the storage does above it cannot make the
 // counter emit the same value twice, so the assertion is tautological.
 //
-// The fix is to route the smokes through a real `ResolverRuntime`
-// created via `createResolverRuntime` with a factory that hands the
-// runtime ownership of a forwarder over the shared
+// The fix is to route the smokes through a real `ResolverStorage`
+// created via `createResolverStorage` with a factory that hands the
+// storage ownership of a forwarder over the shared
 // `LeaseFakeStorageBridge`. A future author who reintroduces a
 // resolver-side path cache (e.g. `MaterializationCache::destinationFor(url)`)
-// sits between `runtime->materialize` and the bridge — and the
+// sits between `storage->materialize` and the bridge — and the
 // distinct-path assertion then covers that layer.
-struct RuntimeWithLeaseBridge
+struct StorageWithLeaseBridge
 {
-    ovstorage::usd_resolver::ResolverRuntimeCreateResult result;
+    ovstorage::usd_resolver::ResolverStorageCreateResult result;
     std::shared_ptr<LeaseFakeStorageBridge> bridge;
 };
 
-RuntimeWithLeaseBridge makeRuntimeOverLeaseBridge(
+StorageWithLeaseBridge makeStorageOverLeaseBridge(
     std::shared_ptr<LeaseFakeStorageBridge> bridge)
 {
     using namespace ovstorage::usd_resolver;
 
     // Forward every bridge call to the shared `LeaseFakeStorageBridge`.
-    // The runtime owns this forwarder via `unique_ptr`; the shared
+    // The storage owns this forwarder via `unique_ptr`; the shared
     // bridge outlives it because tests retain the `shared_ptr` for
     // `materializeCalls()` inspection.
     class ForwardingBridge final : public StorageBridge
@@ -418,13 +365,13 @@ RuntimeWithLeaseBridge makeRuntimeOverLeaseBridge(
         std::shared_ptr<LeaseFakeStorageBridge> m_inner;
     };
 
-    RuntimeWithLeaseBridge out;
+    StorageWithLeaseBridge out;
     out.bridge = std::move(bridge);
     auto options = defaultResolverOptions();
     options.storageBridgeFactory = [bridge = out.bridge]() -> std::unique_ptr<StorageBridge> {
         return std::make_unique<ForwardingBridge>(bridge);
     };
-    out.result = createResolverRuntime(std::move(options));
+    out.result = createResolverStorage(std::move(options));
     return out;
 }
 
@@ -452,21 +399,21 @@ RuntimeWithLeaseBridge makeRuntimeOverLeaseBridge(
 // future re-implementation of a resolver-owned cache with
 // `destinationFor(url)`) would fail the distinct-path assertion.
 //
-// Materialize goes through a real `ResolverRuntime` — the layer a
+// Materialize goes through a real `ResolverStorage` — the layer a
 // resolver-side path cache would live in — so the assertion covers
-// the runtime, not just the fake bridge's per-call counter.
+// the storage, not just the fake bridge's per-call counter.
 void testConcurrentReadDuringWriteKeepsLeaseBytes()
 {
     using namespace ovstorage::usd_resolver;
 
     auto sharedBridge = std::make_shared<LeaseFakeStorageBridge>();
     sharedBridge->add("https://example.com/root.usd", "pre-write");
-    auto rt = makeRuntimeOverLeaseBridge(sharedBridge);
-    require(rt.result.ok() && static_cast<bool>(rt.result.runtime),
-        "distinct-lease-paths: runtime constructed over LeaseFakeStorageBridge");
-    auto runtime = rt.result.runtime;
+    auto rt = makeStorageOverLeaseBridge(sharedBridge);
+    require(rt.result.ok() && static_cast<bool>(rt.result.storage),
+        "distinct-lease-paths: storage constructed over LeaseFakeStorageBridge");
+    auto storage = rt.result.storage;
 
-    auto materializeResult = runtime->materialize("https://example.com/root.usd");
+    auto materializeResult = storage->materialize("https://example.com/root.usd");
     require(materializeResult.status.ok(), "distinct-lease-paths: initial materialize succeeds");
     require(materializeResult.asset.valid(), "distinct-lease-paths: held asset is valid");
     MaterializedAsset heldAsset = std::move(materializeResult.asset);
@@ -485,7 +432,7 @@ void testConcurrentReadDuringWriteKeepsLeaseBytes()
     writeRequest.identifier = "https://example.com/root.usd";
     writeRequest.bytes = bytesOf("post-write-bytes-are-longer");
     writeRequest.precondition = StorageWritePrecondition::overwrite();
-    auto writeResult = runtime->write(writeRequest);
+    auto writeResult = storage->write(writeRequest);
     require(writeResult.status.ok(), "distinct-lease-paths: write commits successfully");
 
     // The held lease's file is not the write target — it exists on
@@ -497,9 +444,9 @@ void testConcurrentReadDuringWriteKeepsLeaseBytes()
 
     // A fresh materialize after the write MUST return a distinct
     // temp path. If path reuse crept back in, `freshPath == heldPath`
-    // and this assertion fails. Materialize goes through the runtime
+    // and this assertion fails. Materialize goes through the storage
     // so the assertion covers a future resolver-side `destinationFor(url)`.
-    auto freshResult = runtime->materialize("https://example.com/root.usd");
+    auto freshResult = storage->materialize("https://example.com/root.usd");
     require(freshResult.status.ok(), "distinct-lease-paths: post-write materialize succeeds");
     require(freshResult.asset.valid(), "distinct-lease-paths: post-write asset is valid");
     MaterializedAsset freshAsset = std::move(freshResult.asset);
@@ -552,7 +499,7 @@ void testConcurrentReadDuringWriteKeepsLeaseBytes()
 // but would be caught by an actual bridge-callback-reentry
 // reproduction, which lives elsewhere.
 //
-// Materialize goes through a real `ResolverRuntime` — the layer any
+// Materialize goes through a real `ResolverStorage` — the layer any
 // resolver-side coalescing / path-reuse regression would sit in — so
 // the pairwise-distinct assertion actually covers that layer, not
 // just the fake bridge's per-call counter.
@@ -563,10 +510,10 @@ void testConcurrentSameUrlMaterialize()
     auto sharedBridge = std::make_shared<LeaseFakeStorageBridge>();
     const std::string payload = "concurrent-materialize-payload";
     sharedBridge->add("https://example.com/root.usd", payload);
-    auto rt = makeRuntimeOverLeaseBridge(sharedBridge);
-    require(rt.result.ok() && static_cast<bool>(rt.result.runtime),
-        "concurrent-materialize: runtime constructed over LeaseFakeStorageBridge");
-    auto runtime = rt.result.runtime;
+    auto rt = makeStorageOverLeaseBridge(sharedBridge);
+    require(rt.result.ok() && static_cast<bool>(rt.result.storage),
+        "concurrent-materialize: storage constructed over LeaseFakeStorageBridge");
+    auto storage = rt.result.storage;
 
     constexpr int kThreadCount = 8;
     std::vector<MaterializedAsset> assets(kThreadCount);
@@ -588,7 +535,7 @@ void testConcurrentSameUrlMaterialize()
             {
                 std::this_thread::yield();
             }
-            auto result = runtime->materialize("https://example.com/root.usd");
+            auto result = storage->materialize("https://example.com/root.usd");
             statuses[index] = result.status;
             if (result.status.ok())
             {
@@ -639,7 +586,7 @@ void testConcurrentSameUrlMaterialize()
     // Every thread reached the bridge — no resolver-side coalescing.
     // The serialization regression this test guards against is the
     // "one thread wins the mutex, others wait" shape; here every
-    // thread must show up at the bridge below the runtime.
+    // thread must show up at the bridge below the storage.
     require(sharedBridge->materializeCalls() >= kThreadCount,
         "concurrent-materialize: every thread's materialize call reached the bridge (no resolver-side serialization)");
 

@@ -21,14 +21,14 @@ use ovstorage::layers::{
 };
 use ovstorage::{
     AddressVisibility, AuthEvent, AuthenticateRequest, ConnectionAuthState, ConnectionKey,
-    ErrorCode, InteractiveAuthCapability, Layer, LayerConnectionRequest, LayerSpec, MetadataCache,
+    InteractiveAuthCapability, Layer, LayerConnectionRequest, LayerSpec, MetadataCache,
     MetadataCacheConfig, ReadOptions, ReadRequest, ReadResult, Request, RootInfoChange, Stack,
     StatOptions, StatRequest, WriteOptions, WriteRequest,
 };
 use ovstorage_cache::{Cache, CacheConfig};
 use ovstorage_plugin_cache::{ByteCacheWrapperFactory, MetadataCacheWrapperFactory};
 use ovstorage_plugin_core::{
-    AliasWrapperFactory, CopyRenameFallbackWrapperFactory, RetryWrapperFactory,
+    AliasWrapperFactory, CopyRenameFallbackWrapperFactory, HideWrapperFactory, RetryWrapperFactory,
 };
 use ovstorage_plugin_http::RedirectFollowerWrapperFactory;
 
@@ -78,7 +78,6 @@ async fn bespoke_broker_stack(broker_address: &str, credentials: SecretBundle) -
     std::fs::create_dir_all(&cache_root).unwrap();
     let byte_cache = Arc::new(
         Cache::open(CacheConfig {
-            state_root: cache_root.join("state"),
             cache_root: cache_root.join("cache"),
         })
         .expect("open byte cache"),
@@ -91,6 +90,7 @@ async fn bespoke_broker_stack(broker_address: &str, credentials: SecretBundle) -
     register_default_layer_factories(Stack::builder("alias"))
         .backend_factory(broker)
         .wrapper_factory(Arc::new(AliasWrapperFactory::default()))
+        .wrapper_factory(Arc::new(HideWrapperFactory))
         .wrapper_factory(Arc::new(CopyRenameFallbackWrapperFactory))
         .wrapper_factory(Arc::new(ByteCacheWrapperFactory::with_cache(byte_cache)))
         .wrapper_factory(Arc::new(MetadataCacheWrapperFactory::with_cache(
@@ -144,6 +144,10 @@ async fn bespoke_broker_stack(broker_address: &str, credentials: SecretBundle) -
 fn spawn_oidc_discovery_doc(idp_base: &str) -> (String, tokio::sync::oneshot::Sender<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio's from_std requires a non-blocking listener and owns every socket it accepts"
+    )]
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}/.well-known/openid-configuration");
@@ -282,126 +286,6 @@ async fn bespoke_app_stack_round_trips_object_ops() {
     remove_dir_all_retry(root).unwrap();
 }
 
-/// A broker-delivered `Hidden` root remains routable through the dlopen'd
-/// client while a `Suppressed` sibling is omitted from its route table.
-#[tokio::test(flavor = "multi_thread")]
-async fn bespoke_app_stack_routes_hidden_broker_root_and_drops_suppressed_root() {
-    let visible_root = unique_temp_dir();
-    let hidden_root = unique_temp_dir();
-    let suppressed_root = unique_temp_dir();
-    for root in [&visible_root, &hidden_root, &suppressed_root] {
-        std::fs::create_dir_all(root).unwrap();
-    }
-    let visible_prefix = address_for_path(&visible_root);
-    let hidden_prefix = address_for_path(&hidden_root);
-    let suppressed_prefix = address_for_path(&suppressed_root);
-    let broker = Arc::new(Broker::new(
-        BrokerStackFixture::new()
-            .file(&visible_root)
-            .file(&hidden_root)
-            .file(&suppressed_root)
-            .visibility(hidden_prefix.clone(), AddressVisibility::Hidden)
-            .visibility(suppressed_prefix.clone(), AddressVisibility::Suppressed)
-            .build_stack()
-            .await,
-    ));
-    let server = spawn_broker_grpc_tcp_listener(broker, "127.0.0.1:0".parse().unwrap()).unwrap();
-
-    let stack = bespoke_broker_stack(&server.endpoint_url(), SecretBundle::default()).await;
-
-    let (snapshot, updates) = stack
-        .list_address_roots(&ovstorage::Extensions::new(), None)
-        .await
-        .expect("list broker-delivered address roots");
-    drop(updates);
-    assert_eq!(
-        snapshot
-            .roots
-            .iter()
-            .find(|root| root.root == hidden_prefix)
-            .map(|root| (root.visibility, root.visible)),
-        Some((AddressVisibility::Hidden, false)),
-        "the client snapshot must retain the Hidden broker root: {:?}",
-        snapshot.roots
-    );
-    assert_eq!(
-        snapshot
-            .roots
-            .iter()
-            .find(|root| root.root == visible_prefix)
-            .map(|root| (root.visibility, root.visible)),
-        Some((AddressVisibility::Visible, true)),
-        "the visible broker root must remain unchanged: {:?}",
-        snapshot.roots
-    );
-    assert!(
-        snapshot
-            .roots
-            .iter()
-            .all(|root| root.root != suppressed_prefix),
-        "the client snapshot must omit the Suppressed broker root: {:?}",
-        snapshot.roots
-    );
-
-    let hidden_object = address::join_relative(&hidden_prefix, "hidden.txt").unwrap();
-    let hidden_payload = b"hidden broker root remains addressable".to_vec();
-    ovstorage::ext::LayerExt::write(
-        &stack,
-        hidden_object.clone(),
-        Body::Bytes(hidden_payload.clone()),
-        WriteOptions::default(),
-        None,
-    )
-    .await
-    .expect("write through the Hidden broker root");
-    let (hidden_bytes, hidden_info) = ovstorage::ext::LayerExt::read_bytes(
-        &stack,
-        hidden_object.clone(),
-        ReadOptions::default(),
-        None,
-    )
-    .await
-    .expect("read_bytes through the Hidden broker root");
-    assert_eq!(hidden_bytes, hidden_payload);
-    assert_eq!(hidden_info.size, Some(hidden_payload.len() as u64));
-    let hidden_stat =
-        ovstorage::ext::LayerExt::stat(&stack, hidden_object, StatOptions::default(), None)
-            .await
-            .expect("stat through the Hidden broker root");
-    assert_eq!(hidden_stat.size, Some(hidden_payload.len() as u64));
-
-    let visible_object = address::join_relative(&visible_prefix, "visible.txt").unwrap();
-    let visible_payload = b"visible broker root".to_vec();
-    ovstorage::ext::LayerExt::write(
-        &stack,
-        visible_object.clone(),
-        Body::Bytes(visible_payload.clone()),
-        WriteOptions::default(),
-        None,
-    )
-    .await
-    .expect("write through the Visible broker root");
-    let (visible_bytes, visible_info) =
-        ovstorage::ext::LayerExt::read_bytes(&stack, visible_object, ReadOptions::default(), None)
-            .await
-            .expect("read_bytes through the Visible broker root");
-    assert_eq!(visible_bytes, visible_payload);
-    assert_eq!(visible_info.size, Some(visible_payload.len() as u64));
-
-    let suppressed_object = address::join_relative(&suppressed_prefix, "suppressed.txt").unwrap();
-    let error =
-        ovstorage::ext::LayerExt::stat(&stack, suppressed_object, StatOptions::default(), None)
-            .await
-            .expect_err("the Suppressed broker root must not be routable");
-    assert_eq!(error.code(), ErrorCode::NoRoute);
-
-    drop(stack);
-    shutdown_test_server(server).await;
-    remove_dir_all_retry(visible_root).unwrap();
-    remove_dir_all_retry(hidden_root).unwrap();
-    remove_dir_all_retry(suppressed_root).unwrap();
-}
-
 /// Tier-1 interactive sign-in on the bespoke Stack: a credential-less broker
 /// connection parks awaiting auth, then `authenticate_connection` (PKCE/browser)
 /// drives the broker's identity-provider flow to a resolved bearer and
@@ -433,15 +317,17 @@ async fn bespoke_app_stack_drives_tier1_interactive_signin() {
     let discovery_config = crate::discovery::BrokerDiscoveryConfig {
         name: "test".into(),
         services: vec![crate::discovery::BrokerDiscoveryService {
-            service_type: "ovstorage-broker".into(),
-            endpoint: grpc_endpoint.clone(),
+            name: "test".into(),
+            grpc_url: Some(grpc_endpoint.clone()),
+            grpc_services: vec![ovstorage_broker_protocol::BROKER_SERVICE_NAME.into()],
+            rest_url: None,
         }],
         auth_config: Some(crate::discovery::BrokerAuthConfigDocument {
             openid_configuration: oidc_url,
             clients,
         }),
         bind: None,
-        broker_endpoint: None,
+        external_endpoint: None,
     };
     let disco_state =
         crate::discovery::BrokerDiscoveryState::new(discovery_config, grpc_endpoint.clone());
@@ -540,19 +426,43 @@ async fn bespoke_app_stack_drives_tier1_interactive_signin() {
     remove_dir_all_retry(root).unwrap();
 }
 
-/// End-to-end wiring of the N1 v2 FFI update-stream bridge to a bespoke Stack
+#[tokio::test]
+async fn host_generated_presentation_rules_use_the_hide_layer() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let prefix = address_for_path(&root);
+    let stack = BrokerStackFixture::new()
+        .file(&root)
+        .hide(prefix.clone())
+        .build_stack()
+        .await;
+
+    let (snapshot, updates) = stack
+        .list_address_roots(&ovstorage::Extensions::new(), None)
+        .await
+        .expect("list roots through broker stack");
+    drop(updates);
+    let hidden = snapshot
+        .roots
+        .iter()
+        .find(|candidate| candidate.root == prefix)
+        .expect("hidden root remains advertised");
+    assert_eq!(hidden.visibility, AddressVisibility::Hidden);
+    assert!(!hidden.visible);
+
+    drop(stack);
+    remove_dir_all_retry(root).unwrap();
+}
+
+/// End-to-end wiring of the v2 FFI update-stream bridge to a bespoke Stack
 /// client: the broker's published address roots reach the client through the
-/// dlopen'd broker-client backend, and the client advertises a LIVE
-/// `RootInfoUpdateStream` — its background root-watcher opens the broker's
-/// `WatchAddressRoots` RPC and republishes onto that stream.
+/// dlopen'd broker-client backend, and the client advertises a live
+/// `RootInfoUpdateStream`.
 ///
-/// NOTE: a SIGHUP-driven root *delta* cannot be observed end-to-end today
-/// because the broker daemon's `watch_address_roots` is snapshot-once
-/// (`grpc.rs`: "Snapshot-once today; deltas land when the route table can
-/// mutate at runtime") and discards the Stack's update stream
-/// (`broker.rs::list_address_roots` drops `_updates`). The client bridge below
-/// is ready to consume deltas the instant the daemon emits them; wiring that
-/// server-side emission is a broker-daemon follow-up, not the client port.
+/// The background root-watcher opens a fresh transport and fetches the
+/// discovery document before `WatchAddressRoots`. Holding that fetch until
+/// the test subscribes guarantees that the broker's snapshot-once response
+/// is republished onto the subscribed update stream.
 #[tokio::test(flavor = "multi_thread")]
 async fn bespoke_app_stack_receives_broker_roots_over_the_live_update_bridge() {
     let root = unique_temp_dir();
@@ -561,7 +471,15 @@ async fn bespoke_app_stack_receives_broker_roots_over_the_live_update_bridge() {
     let broker = Arc::new(Broker::new(file_broker_stack(&root).await));
     let server = spawn_broker_grpc_tcp_listener(broker, "127.0.0.1:0".parse().unwrap()).unwrap();
 
-    let stack = bespoke_broker_stack(&server.endpoint_url(), SecretBundle::default()).await;
+    let grpc_endpoint = server.endpoint_url();
+    let disco = ScriptedDiscovery::spawn(
+        crate::discovery::BrokerDiscoveryConfig::default(),
+        crate::discovery::BrokerDiscoveryConfig::default(),
+        &grpc_endpoint,
+    )
+    .await;
+
+    let stack = bespoke_broker_stack(&disco.base_url, SecretBundle::default()).await;
 
     let (snapshot, updates) = stack
         .list_address_roots(&ovstorage::Extensions::new(), None)
@@ -581,15 +499,13 @@ async fn bespoke_app_stack_receives_broker_roots_over_the_live_update_bridge() {
             .collect::<Vec<_>>()
     );
 
-    // Exercise the LIVE republish, not just the initial snapshot: the broker
-    // daemon is snapshot-once, so the client's background root-watcher opens
-    // `WatchAddressRoots`, receives one `Snapshot` frame, and republishes it
-    // through the bridge (`apply_backend_roots_change` -> `rebuild_and_notify`)
-    // onto this update stream. The watcher spins up its own OS thread, tokio
-    // runtime, and RPC, so that republish lands well after this subscription —
-    // drain the stream until the republished Snapshot arrives.
+    // The root watcher opens a fresh transport and fetches the discovery
+    // document before `WatchAddressRoots`. Holding that fetch holds its
+    // snapshot republish through the live bridge until this subscription
+    // exists; release it, then drain until the republished Snapshot arrives.
     use futures::StreamExt as _;
     let mut updates = updates.expect("the Stack client exposes a RootInfoUpdateStream");
+    disco.release();
     let republished = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             match updates.next().await {
@@ -612,7 +528,9 @@ async fn bespoke_app_stack_receives_broker_roots_over_the_live_update_bridge() {
             .collect::<Vec<_>>()
     );
 
+    drop(updates);
     drop(stack);
     shutdown_test_server(server).await;
+    drop(disco);
     remove_dir_all_retry(root).unwrap();
 }

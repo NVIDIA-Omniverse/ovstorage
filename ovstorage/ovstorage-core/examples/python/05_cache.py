@@ -49,7 +49,6 @@ async def run(url: str, plugin_dir: str | None) -> None:
                     "metadata-cache",
                     {
                         "cache_root": ovstorage.ConfigValue.string(str(work / "content")),
-                        "state_root": ovstorage.ConfigValue.string(str(work / "state")),
                     },
                 )
             )
@@ -81,10 +80,10 @@ async def run(url: str, plugin_dir: str | None) -> None:
             info = await storage.stat(url)
             print(f"stat {attempt}: size={info.size}, etag={info.etag}")
 
-        # The content and state roots are application-owned locations. Keeping
-        # them separate makes cached bytes distinct from SQLite bookkeeping.
-        print("content cache:", work / "content")
-        print("cache state:  ", work / "state")
+        # The cache root is an application-owned location. It holds the cached
+        # bytes and, under `ovcache-1/state/`, the SQLite index that tracks them.
+        print("cache root: ", work / "content")
+        print("cache index:", work / "content" / "ovcache-1" / "state")
         # Release the cache Layer and its SQLite state before TemporaryDirectory
         # removes the files. This ordering is required on Windows.
         del storage

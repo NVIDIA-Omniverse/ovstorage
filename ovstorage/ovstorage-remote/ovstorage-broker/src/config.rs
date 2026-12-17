@@ -142,9 +142,8 @@ impl BrokerConfig {
 /// not `[listener.auth]`, which selects the per-listener authentication
 /// policy and decides who may talk to the broker; this decides where the
 /// broker keeps the credentials it uses to talk to *backends*. It is also not
-/// a byte-cache `state_root`: those are layer config under
-/// `[ovstorage.layers.*]` and hold cache index state, which is safe to delete.
-/// This directory is not.
+/// the byte cache's index, which lives under the byte_cache layer's
+/// `cache_root` and is safe to delete with it. This directory is not.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthStateConfig {
@@ -289,8 +288,29 @@ pub struct BrokerListenerConfig {
     pub bind: String,
     #[serde(default)]
     pub tls: Option<BrokerListenerTlsConfig>,
+    /// Asserts that an external TLS-terminating proxy fronts this listener and
+    /// that `trusted_peers` names that proxy. Required by the trusted authn
+    /// modes (`trusted_unsigned_jwt`, `trusted_forwarded_headers`) and by
+    /// plugin authentication that reads proxy-forwarded identity headers.
+    /// Requires a non-empty `trusted_peers` and a TCP bind.
     #[serde(default)]
     pub trusted_proxy: bool,
+    /// Explicit opt-in to serve plaintext TCP beyond loopback without a
+    /// `[listener.tls]` block and without a proxy claim. It means: this
+    /// listener has no transport security, credentials and data cross the
+    /// network in clear, and network policy (or equivalent) is the only
+    /// protection. Without it, a plaintext TCP bind on a non-loopback address
+    /// is refused unless `trusted_proxy` and `trusted_peers` describe a
+    /// TLS-terminating proxy. Rejected together with `[listener.tls]` and on
+    /// non-TCP binds, where it would mean nothing.
+    #[serde(default)]
+    pub allow_plaintext: bool,
+    /// CIDR access list for TCP peers. Empty means no restriction. When
+    /// non-empty, only peers inside one of the listed networks may connect,
+    /// in every authn mode; any other peer is refused before authentication.
+    /// With `trusted_proxy = true` the list also names the proxy peers whose
+    /// forwarded identity headers are honored. Changing it requires a broker
+    /// restart.
     #[serde(default)]
     pub trusted_peers: Vec<String>,
     /// Per-listener auth block, resolved by

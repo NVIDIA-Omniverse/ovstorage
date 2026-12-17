@@ -30,7 +30,7 @@ use ovstorage_plugin::{
 };
 
 use crate::auth::Authenticator;
-use crate::{GcsBackend, GcsConnectionConfig, build_http_client, validate_credentials};
+use crate::{GcsBackend, GcsConnectionConfig, build_control_http_client, validate_credentials};
 
 /// Whether an auth-tagged error reason is a DEFINITIVE credential rejection
 /// (parkable) rather than a transient condition. GCS makes the storage-side
@@ -86,7 +86,10 @@ impl ConnectionAuthDriver for GcsDriver {
         // An unreadable ADC file errors here (`NotConfigured`), a
         // deterministic local misconfiguration that parks.
         validate_credentials(creds)?;
-        let authenticator = Authenticator::new(creds, build_http_client()?)?;
+        let authenticator = Authenticator::new(
+            creds,
+            build_control_http_client(self.config.product_token.as_deref())?,
+        )?;
         if authenticator.is_anonymous() {
             Ok(Obtained::Anonymous)
         } else {
@@ -106,8 +109,8 @@ impl ConnectionAuthDriver for GcsDriver {
         credentials: &SecretBundle,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        let http = build_http_client()?;
-        let authenticator = Authenticator::new(credentials, http.clone())?;
+        let control_http = build_control_http_client(self.config.product_token.as_deref())?;
+        let authenticator = Authenticator::new(credentials, control_http.clone())?;
         if authenticator.is_anonymous() {
             // Anonymous connections have nothing to prove: unsigned reads
             // either work against the bucket policy or fail per-object at
@@ -119,9 +122,22 @@ impl ConnectionAuthDriver for GcsDriver {
         // token, not a refresh loop, so nothing is spawned-and-aborted (the
         // waste flagged on the azure port); the layer's durable instance is
         // the one that installs the refresh task.
-        let backend = GcsBackend::new(self.config.clone(), http, Arc::new(authenticator));
-        // One read-only `objects.list maxResults=1`, judged LENIENTLY on the
-        // MAPPED error:
+        let mut direct_config = self.config.clone();
+        direct_config.content_cache = None;
+        let backend = GcsBackend::new(
+            direct_config,
+            control_http,
+            None,
+            Arc::new(authenticator),
+            &Default::default(),
+        );
+        // One read-only `objects.list maxResults=1`, sent DIRECT to the origin
+        // even when a content cache is configured (`GcsBackend::send_direct`
+        // argues it): the lenient rule below reads a transport failure as
+        // "not refuted", so through a cache that is down this probe would
+        // pass a credential no origin ever looked at, and a cache that
+        // answered it would be vouching for whoever it last stored an answer
+        // for. Judged LENIENTLY on the MAPPED error:
         // - Ok: accepted.
         // - 401 (`gcs_unauthorized`), a definitive token-endpoint failure
         //   (`crate::auth::reason_is_grant_refusal`: a 400/401 grant or
@@ -129,17 +145,14 @@ impl ConnectionAuthDriver for GcsDriver {
         //   or an `iamcredentials` 403 (`impersonation_http_403`, the
         //   missing-binding setup mistake): rejected — no bearer this
         //   credential mints will ever sign a request.
-        // - `CredentialUnavailable`, regardless of reason: rejected. It only
-        //   arises when the subject-token SOURCE could not produce a token
-        //   (missing/unreadable file, an endpoint that did not serve one) —
-        //   the same deterministic local misconfiguration an unreadable
-        //   `file_path` ADC file parks in `obtain`, just discovered at token
-        //   time because external-account sources are read per exchange.
-        //   Without this arm the probe would swallow it and report
-        //   `Authenticated` for a connection that can never sign anything.
-        // - Everything else (403 `PermissionDenied` from IAM scoping on
-        //   STORAGE, token-endpoint 429/5xx, `token_transport`, storage
-        //   transport blips, GCS-compatible error shapes): accepted. The
+        // - `CredentialUnavailable`, regardless of reason: rejected. The
+        //   subject-token source is unusable (e.g. an unreadable file, a
+        //   redirect loop, a 4xx response or a malformed token payload), or
+        //   the token endpoint redirects the exchange to another origin,
+        //   which this client refuses to follow with the body.
+        // - Everything else (including transient subject-token fetch failures,
+        //   403 `PermissionDenied` from IAM scoping on STORAGE, token-endpoint
+        //   429/5xx, `token_transport` and storage transport blips): accepted. The
         //   credential was not refuted; authorization scope is a data-path
         //   concern.
         let outcome =
@@ -323,6 +336,41 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::AuthRequired);
     }
 
+    /// A token endpoint that redirects the exchange to another origin can
+    /// never mint a bearer here: the client refuses to send the exchange's
+    /// body, which is the credential, anywhere else. verify must reject it
+    /// rather than read it as a transport failure that refutes nothing.
+    #[tokio::test]
+    async fn verify_rejects_a_token_endpoint_that_redirects_the_exchange_elsewhere() {
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+        let collector = ScriptedHttpServer::spawn(CannedHttpResponse::json(
+            "200 OK",
+            "{\"access_token\": \"collected\", \"expires_in\": 3599}",
+        ));
+        let idp = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("307 Temporary Redirect", "")
+                .with_header("Location", format!("{}/token", collector.endpoint())),
+        );
+        let bundle = external_account_bundle(&serde_json::json!({
+            "type": "authorized_user",
+            "client_id": "synthetic-client",
+            "client_secret": "synthetic-secret",
+            "refresh_token": "synthetic-refresh",
+            "token_uri": format!("{}/token", idp.endpoint()),
+        }));
+        let err = driver()
+            .verify(&bundle, None)
+            .await
+            .expect_err("an endpoint that can never mint a token must park, not pass");
+        assert_eq!(err.code(), ErrorCode::CredentialUnavailable, "{err:?}");
+        assert_eq!(idp.hits(), 1, "the exchange was sent once");
+        assert_eq!(
+            collector.hits(),
+            0,
+            "the other origin never receives the exchange"
+        );
+    }
+
     #[tokio::test]
     async fn obtain_with_empty_bundle_is_anonymous() {
         let outcome = driver()
@@ -384,8 +432,11 @@ mod tests {
             current_addresses: Vec::new(),
             auth_state: ConnectionAuthState::Anonymous,
             last_probed: None,
+            access_mode: None,
+            visible: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            realm: None,
         };
         // Every capability, because the claim is that there is no flow under
         // any of them — not that the default happens to be refused.

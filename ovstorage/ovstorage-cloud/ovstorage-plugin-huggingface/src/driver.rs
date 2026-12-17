@@ -22,6 +22,7 @@ use ovstorage_plugin::{
 };
 use parking_lot::RwLock;
 
+use crate::watch::{TokenSignal, token_signal};
 use crate::{HfConnectionConfig, api, map_reqwest_error, map_status};
 
 /// Deadline on the single verify round-trip; bounded so a stalled endpoint
@@ -102,6 +103,11 @@ pub(crate) struct HfDriver {
     /// the fence is structural, kept so a future interactive driver inherits
     /// correct semantics.
     identity_gen: AtomicU64,
+    /// Raised each time `activate` installs a token, so the connection's
+    /// bucket watch compares the token its stream was opened under with the
+    /// cell. The cell's writer raises it because every path that installs a
+    /// token passes through `activate`, whatever the caller does afterwards.
+    token_changed: TokenSignal,
 }
 
 impl HfDriver {
@@ -115,7 +121,15 @@ impl HfDriver {
             http,
             live_token,
             identity_gen: AtomicU64::new(0),
+            token_changed: token_signal(),
         }
+    }
+
+    /// Raise `signal` on every installed token in place of the driver's own
+    /// private one. The connection's backend holds the same signal.
+    pub(crate) fn with_token_signal(mut self, signal: TokenSignal) -> Self {
+        self.token_changed = signal;
+        self
     }
 }
 
@@ -199,10 +213,14 @@ impl ConnectionAuthDriver for HfDriver {
                 }
             }
             Err(err) => {
+                // The cause is logged because a lenient pass hides it from the
+                // caller: a rejected certificate on the endpoint looks exactly
+                // like a network blip from the outside.
                 let error = map_reqwest_error(err);
                 tracing::debug!(
                     plugin = "huggingface",
                     error.code = ?error.code(),
+                    error.message = %error.message(),
                     "huggingface verify: transport failure treated as pass"
                 );
                 Ok(())
@@ -219,6 +237,9 @@ impl ConnectionAuthDriver for HfDriver {
         }
         if let Some(token) = validate_credentials(credentials)? {
             *self.live_token.write() = Some(token);
+            // Returns once the bucket watch hands on nothing further that
+            // was read under the token this one replaced.
+            self.token_changed.raise().await;
         }
         Ok(true)
     }
@@ -261,7 +282,7 @@ mod tests {
     fn driver() -> HfDriver {
         HfDriver::new(
             test_config(),
-            crate::build_http_client(false).unwrap(),
+            crate::build_http_client(false, None).unwrap(),
             Arc::new(RwLock::new(None)),
         )
     }
@@ -350,7 +371,7 @@ mod tests {
         let cell = Arc::new(RwLock::new(None));
         let driver = HfDriver::new(
             test_config(),
-            crate::build_http_client(false).unwrap(),
+            crate::build_http_client(false, None).unwrap(),
             cell.clone(),
         );
         let committed = driver.activate(&token_bundle("hf_new"), 0).await.unwrap();
@@ -363,12 +384,45 @@ mod tests {
         let cell = Arc::new(RwLock::new(None));
         let driver = HfDriver::new(
             test_config(),
-            crate::build_http_client(false).unwrap(),
+            crate::build_http_client(false, None).unwrap(),
             cell.clone(),
         );
         let committed = driver.activate(&token_bundle("hf_stale"), 7).await.unwrap();
         assert!(!committed, "a stale-fenced activate reports NOT committed");
         assert!(cell.read().is_none(), "stale gen must not install");
+    }
+
+    #[tokio::test]
+    async fn activate_bumps_the_token_signal_and_a_stale_generation_skip_does_not() {
+        let signal = token_signal();
+        let mut changes = signal.subscribe();
+        let cell = Arc::new(RwLock::new(None));
+        let driver = HfDriver::new(
+            test_config(),
+            crate::build_http_client(false, None).unwrap(),
+            cell.clone(),
+        )
+        .with_token_signal(signal.clone());
+        assert!(!changes.has_changed().unwrap());
+
+        // A stale generation installs nothing and raises nothing.
+        assert!(!driver.activate(&token_bundle("hf_stale"), 7).await.unwrap());
+        assert!(!changes.has_changed().unwrap());
+
+        // An anonymous bundle writes no token, so there is nothing to compare.
+        assert!(driver.activate(&SecretBundle::default(), 0).await.unwrap());
+        assert!(!changes.has_changed().unwrap());
+
+        // An installed token raises the signal once the cell holds it.
+        assert!(driver.activate(&token_bundle("hf_new"), 0).await.unwrap());
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), 1);
+        assert_eq!(cell.read().as_ref().unwrap().as_bytes(), b"hf_new");
+
+        // The same token supplied again raises it too: the signal only asks
+        // the watch to compare.
+        assert!(driver.activate(&token_bundle("hf_new"), 0).await.unwrap());
+        assert_eq!(*changes.borrow_and_update(), 2);
     }
 
     /// A static token has no non-interactive refresh: the trait-default
@@ -389,6 +443,8 @@ mod tests {
             Capabilities, ConnectionAuthState, ConnectionId, ConnectionSource, UserMetadata,
         };
         let connection = Connection {
+            access_mode: None,
+            visible: None,
             id: ConnectionId("c1".into()),
             backend_kind: "huggingface".into(),
             display_name: "huggingface".into(),
@@ -399,6 +455,7 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            realm: None,
         };
         // Every capability: the claim is that no flow exists under any of
         // them, not that the default happens to be refused.

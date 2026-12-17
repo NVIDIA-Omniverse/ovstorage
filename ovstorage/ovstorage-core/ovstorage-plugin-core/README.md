@@ -5,6 +5,7 @@ composition Layers:
 
 - `router`
 - `alias`
+- `hide`
 - `copy_rename_fallback`
 - `retry`
 

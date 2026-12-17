@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "ovstorage.h"
+#include "../../../../ovstorage-c-source/src/internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +29,8 @@ typedef void (*EmitFn)(uint8_t level);
 typedef struct {
     size_t counts[5];
     size_t unknown;
+    /* Plugin records the sink saw on a thread not marked as a runtime thread. */
+    size_t off_runtime_thread;
     size_t in_flight;
     size_t max_in_flight;
     pthread_mutex_t mutex;
@@ -156,6 +158,9 @@ static void capture(void *opaque, OvStorage_PluginLogLevel level,
         message != NULL && message_len != 0 &&
         level <= OvStorage_PluginLogLevel_Error;
     (void)pthread_mutex_lock(&state->mutex);
+    if (!ovstorage_is_runtime_thread()) {
+        ++state->off_runtime_thread;
+    }
     ++state->in_flight;
     if (state->in_flight > state->max_in_flight) {
         state->max_in_flight = state->in_flight;
@@ -170,6 +175,25 @@ static void capture(void *opaque, OvStorage_PluginLogLevel level,
     (void)pthread_mutex_lock(&state->mutex);
     --state->in_flight;
     (void)pthread_mutex_unlock(&state->mutex);
+}
+
+static void capture_host(void *opaque, OvStorage_PluginLogLevel level,
+                         const char *target, size_t target_len,
+                         const char *message, size_t message_len)
+{
+    Capture *state = opaque;
+
+    /* The host's own record is emitted on the caller's thread, not a plugin's. */
+    if (ovstorage_is_runtime_thread() ||
+        level != OvStorage_PluginLogLevel_Warn ||
+        target_len != sizeof("ovstorage.stack") - 1 ||
+        memcmp(target, "ovstorage.stack", target_len) != 0 ||
+        message_len != sizeof("host warning") - 1 ||
+        memcmp(message, "host warning", message_len) != 0) {
+        ++state->unknown;
+    } else {
+        ++state->counts[level];
+    }
 }
 
 typedef struct {
@@ -454,9 +478,49 @@ int ovstorage_c_source_plugin_log_contract(const char *fixture_path)
             goto cleanup;
         }
     }
+    if (capture_state.off_runtime_thread != 0 || ovstorage_is_runtime_thread()) {
+        fprintf(stderr,
+                "a plugin log callback was not marked as a runtime thread, "
+                "or the mark outlived the callback\n");
+        goto cleanup;
+    }
     if (!stderr_capture_end(&stderr_capture, stderr_output, sizeof(stderr_output)) ||
         strstr(stderr_output, "ovstorage plugin") != NULL) {
         fprintf(stderr, "a configured sink also wrote plugin records to stderr\n");
+        goto cleanup;
+    }
+    memset(capture_state.counts, 0, sizeof(capture_state.counts));
+    capture_state.unknown = 0;
+    options.level = OvStorage_PluginLogLevel_Warn;
+    options.sink = capture_host;
+    if (ovstorage_set_plugin_log_options(&options, &error) != OvStorage_Status_Ok) goto cleanup;
+    if (!stderr_capture_begin(&stderr_capture)) goto cleanup;
+    ovc_host_log_emit(OvStorage_PluginLogLevel_Warn, "ovstorage.stack", "host warning");
+    if (capture_state.counts[OvStorage_PluginLogLevel_Warn] != 1 ||
+        capture_state.unknown != 0) {
+        fprintf(stderr, "host WARN did not reach the configured sink intact\n");
+        goto cleanup;
+    }
+    options.level = OvStorage_PluginLogLevel_Error;
+    if (ovstorage_set_plugin_log_options(&options, &error) != OvStorage_Status_Ok) goto cleanup;
+    ovc_host_log_emit(OvStorage_PluginLogLevel_Warn, "ovstorage.stack", "host warning");
+    if (capture_state.counts[OvStorage_PluginLogLevel_Warn] != 1 ||
+        capture_state.unknown != 0) {
+        fprintf(stderr, "Error threshold did not suppress host WARN\n");
+        goto cleanup;
+    }
+    if (!stderr_capture_end(&stderr_capture, stderr_output, sizeof(stderr_output)) ||
+        stderr_output[0] != '\0') goto cleanup;
+
+    options.level = OvStorage_PluginLogLevel_Warn;
+    options.sink = NULL;
+    options.sink_state = NULL;
+    if (ovstorage_set_plugin_log_options(&options, &error) != OvStorage_Status_Ok) goto cleanup;
+    if (!stderr_capture_begin(&stderr_capture)) goto cleanup;
+    ovc_host_log_emit(OvStorage_PluginLogLevel_Warn, "ovstorage.stack", "host warning");
+    if (!stderr_capture_end(&stderr_capture, stderr_output, sizeof(stderr_output)) ||
+        strcmp(stderr_output, "ovstorage plugin [WARN] ovstorage.stack: host warning\n") != 0) {
+        fprintf(stderr, "host WARN stderr format differs from plugin logs\n");
         goto cleanup;
     }
     result = EXIT_SUCCESS;

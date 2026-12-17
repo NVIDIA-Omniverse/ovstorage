@@ -18,8 +18,12 @@ service BrokerService {
   rpc WriteRedirect(WriteRedirectRequest) returns (WriteRedirectResponse);
   rpc ContinueWrite(ContinueWriteRequest) returns (ContinueWriteResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
-  rpc List(ListRequest) returns (ListResponse);
-  rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse);
+  // Server-streaming: each frame carries a bounded batch of entries in the
+  // upstream's emission order. The daemon follows any upstream continuation
+  // privately; no page window or token crosses this RPC.
+  rpc List(ListRequest) returns (stream ListResponse);
+  // Server-streaming with the same frame shape as `List`.
+  rpc ListVersions(ListVersionsRequest) returns (stream ListVersionsResponse);
   rpc GetLatestVersion(GetLatestVersionRequest) returns (GetLatestVersionResponse);
   rpc WatchDirectory(WatchDirectoryRequest) returns (stream WatchDirectoryResponse);
   rpc CreateDirectory(CreateDirectoryRequest) returns (CreateDirectoryResponse);
@@ -45,7 +49,8 @@ service BrokerService {
 message ObjectInfo {
   string address = 1;
   // File / directory discriminator. Mirrors `ovstorage_plugin::ObjectKind`.
-  // Default `OBJECT_KIND_FILE = 0` matches `ObjectKind::default() == File`.
+  // Required: an omitted kind is `OBJECT_KIND_UNSPECIFIED`, which a decoder
+  // refuses rather than read as a file.
   ObjectKind kind = 2;
   optional string etag = 3;
   // Backend-specific version identifier (S3 versionId, GCS generation).
@@ -65,8 +70,12 @@ message ObjectInfo {
   // Out-of-band trust declaration for `etag`. The zero value means peers that
   // omit this field decode fail-safe as unspecified.
   EtagStrength etag_strength = 12;
-  // The address that names this version of the object; absent when the
-  // backend does not version it or the caller did not ask.
+  // The address that names this version of the object. On a `Stat` or
+  // `List` answer, absent means the backend does not version it, or the
+  // caller did not ask and the answer was not free. A write or copy result
+  // may carry the pin of the version that operation created; absent there
+  // means only that the result supplies no known pin, and does not
+  // establish that the object is unversioned.
   optional string versioned_address = 13;
 }
 
@@ -76,8 +85,11 @@ enum EtagStrength {
   ETAG_STRENGTH_WEAK = 2;
 }
 
+// Zero is the unspecified arm, so a peer that omits the field is refused
+// rather than read as a file. `FILE` is 4: every other kind keeps its tag.
 enum ObjectKind {
-  OBJECT_KIND_FILE = 0;
+  OBJECT_KIND_UNSPECIFIED = 0;
+  OBJECT_KIND_FILE = 4;
   OBJECT_KIND_DIRECTORY = 1;
   OBJECT_KIND_DIRECTORY_MARKER = 2;
   OBJECT_KIND_DIRECTORY_INFERRED = 3;
@@ -86,15 +98,17 @@ enum ObjectKind {
 // Destination-side precondition for `write` / `copy` / `rename`. Mirrors
 // `ovstorage_plugin::IfDestExists`. Shape: enum discriminator + optional
 // etag (only populated when `kind == IF_DEST_EXISTS_KIND_MATCH_ETAG`).
-// Chosen over `oneof` so the default-zero variant (`OVERWRITE`) is the
-// wire-default — no tag bytes on the common path.
+// An absent message means `OVERWRITE`; a present one must name its kind, and
+// `IF_DEST_EXISTS_KIND_UNSPECIFIED` is refused.
 message IfDestExists {
   IfDestExistsKind kind = 1;
   optional string match_etag = 2;
 }
 
+// `OVERWRITE` is 3: every other kind keeps its tag.
 enum IfDestExistsKind {
-  IF_DEST_EXISTS_KIND_OVERWRITE = 0;
+  IF_DEST_EXISTS_KIND_UNSPECIFIED = 0;
+  IF_DEST_EXISTS_KIND_OVERWRITE = 3;
   IF_DEST_EXISTS_KIND_FAIL = 1;
   IF_DEST_EXISTS_KIND_MATCH_ETAG = 2;
 }
@@ -123,10 +137,16 @@ message ByteRange {
 }
 
 message StatOptions {
+  // Legacy mirror for peers that predate fields. Set true for any nonempty
+  // request. True with zero fields requests size, mtime, etag, permissions
+  // and modified_by.
   bool full_metadata = 1;
   // Cost knob: when set, a versioning backend populates
   // `ObjectInfo.versioned_address` even where the lookup is not free.
   bool versioned_address = 2;
+  // Requested InfoFields bits. Zero requests a plain answer unless
+  // full_metadata is true. Receivers drop unknown bits.
+  uint32 fields = 3;
 }
 
 message ReadOptions {
@@ -151,17 +171,21 @@ message DeleteOptions {
 
 message ListOptions {
   bool recursive = 1;
-  optional uint32 max_results = 2;
-  string page_token = 3;
+  reserved 2, 3;
+  // Legacy mirror for peers that predate fields. Set true for any nonempty
+  // request. True with zero fields requests size, mtime, etag, permissions
+  // and modified_by.
   bool full_metadata = 4;
   // Cost knob: when set, a versioning backend populates
   // `ObjectInfo.versioned_address` on every item even where it is not free.
   bool versioned_address = 5;
+  // Requested InfoFields bits. Zero requests a plain answer unless
+  // full_metadata is true. Receivers drop unknown bits.
+  uint32 fields = 6;
 }
 
 message ListVersionsOptions {
-  optional uint32 max_results = 1;
-  string page_token = 2;
+  reserved 1, 2;
 }
 
 message CreateDirectoryOptions {}
@@ -186,20 +210,25 @@ message RenameOptions {
   optional string message = 3;
 }
 
-message ListPage {
-  repeated ObjectInfo items = 1;
-  string next_page_token = 2;
-}
-
 message AddressRoot {
   string address = 1;
   string display_name = 2;
   string backend_kind = 3;
   string connection_id = 4;
+  // An omitted visibility is `ADDRESS_VISIBILITY_UNSPECIFIED`; a decoder
+  // treats it as `SUPPRESSED`, the same fail-closed reading an unknown value
+  // gets.
   AddressVisibility visibility = 5;
   map<string, string> user_metadata = 6;
   // Full capability profile of the upstream backend serving this root.
   Capabilities capabilities = 7;
+  // ASCII path matching rule of the upstream root; absent means exact.
+  bool case_insensitive = 8;
+  // The per-root services fields are removed: the broker client publishes the
+  // services of the broker's discovery document as Discovered entries and
+  // reads none from the wire. Keep these numbers and names out of use.
+  reserved 9, 10;
+  reserved "services", "services_refreshed_at_unix_nanos";
 }
 
 // Mirror of `ovstorage_plugin::Capabilities`. Field-by-field copy so
@@ -229,12 +258,14 @@ message Capabilities {
   bool supports_create_directory = 18;
   bool supports_delete_directory = 19;
   bool supports_version_listing = 20;
+  // Absent means the backend declares no order. A present value must name
+  // one: `VERSION_LIST_ORDER_UNSPECIFIED` is refused.
   optional VersionListOrder version_list_order = 21;
   bool populates_effective_permissions_on_stat = 22;
   bool supports_access_check = 23;
   bool supports_watch_directory = 24;
   ChangeKindSet watch_directory_kinds = 25;
-  bool watch_directory_resumable = 26;
+  reserved 26;
   optional uint64 watch_directory_max_lag_millis = 27;
   optional uint64 redirect_size_threshold = 28;
   // Availability bits. Appended rather than placed next to their
@@ -247,10 +278,20 @@ message Capabilities {
   // copy/rename across a mixed-version deployment.
   optional bool supports_copy = 29;
   optional bool supports_rename = 30;
+  // `optional` for the same mixed-version reason as supports_copy/rename.
+  // Absence decodes as `supports_delete`, matching the pre-field behavior
+  // where a conditional delete was attempted when delete was available.
+  optional bool supports_if_match_delete = 31;
+  // InfoFields guaranteed on listing entries. Absence declares an empty set.
+  uint32 list_entry_fields = 32;
+  // InfoFields guaranteed on direct stats. Absence declares an empty set.
+  uint32 stat_fields = 33;
 }
 
+// `NEWEST` is 3: every other order keeps its tag.
 enum VersionListOrder {
-  VERSION_LIST_ORDER_NEWEST = 0;
+  VERSION_LIST_ORDER_UNSPECIFIED = 0;
+  VERSION_LIST_ORDER_NEWEST = 3;
   VERSION_LIST_ORDER_OLDEST = 1;
   VERSION_LIST_ORDER_UNORDERED = 2;
 }
@@ -262,8 +303,10 @@ message ChangeKindSet {
   bool metadata_changed = 4;
 }
 
+// `VISIBLE` is 3: every other visibility keeps its tag.
 enum AddressVisibility {
-  ADDRESS_VISIBILITY_VISIBLE = 0;
+  ADDRESS_VISIBILITY_UNSPECIFIED = 0;
+  ADDRESS_VISIBILITY_VISIBLE = 3;
   ADDRESS_VISIBILITY_HIDDEN = 1;
   ADDRESS_VISIBILITY_SUPPRESSED = 2;
 }
@@ -321,6 +364,8 @@ message ResponseParsing {
   optional string version_header = 2;
   optional string size_header = 3;
   optional string mtime_header = 4;
+  // Required even when no `mtime_header` is set: an omitted format is
+  // `MTIME_FORMAT_UNSPECIFIED`, which a decoder refuses.
   MtimeFormat mtime_format = 5;
   repeated string system_metadata_headers = 6;
   optional string content_checksum_header = 7;
@@ -328,6 +373,9 @@ message ResponseParsing {
   repeated ChecksumHeader checksum_headers = 9;
   // Declaration for a custom etag_header; zero is the untrusted default.
   EtagStrength etag_strength = 10;
+  repeated string user_metadata_header_prefixes = 11;
+  // Producer-declared validator reported in place of a response header; see the Layer type docs.
+  optional string declared_etag = 12;
 }
 
 message ChecksumHeader {
@@ -335,8 +383,10 @@ message ChecksumHeader {
   string header = 2;
 }
 
+// `RFC1123` is 3: every other format keeps its tag.
 enum MtimeFormat {
-  MTIME_FORMAT_RFC1123 = 0;
+  MTIME_FORMAT_UNSPECIFIED = 0;
+  MTIME_FORMAT_RFC1123 = 3;
   MTIME_FORMAT_ISO8601 = 1;
   MTIME_FORMAT_UNIX_SECONDS = 2;
 }
@@ -389,13 +439,15 @@ message ChangeEvent {
   oneof event {
     ObjectChange object = 1;
     LapsedChange lapsed = 2;
+    Empty opened = 3;
   }
 }
 
 // Tag order mirrors `ObjectInfo`: address, then descriptive scalars,
-// then the watch-stream-specific `at` / `cursor` trailing pair.
+// then the watch-stream-specific `at`.
 message ObjectChange {
   string address = 1;
+  // Required: `CHANGE_KIND_UNSPECIFIED` is refused.
   ChangeKind kind = 2;
   // Post-change etag, mirroring `ChangeEvent::Object::etag`.
   optional string etag = 3;
@@ -404,16 +456,21 @@ message ObjectChange {
   // Signed millis since the Unix epoch; see ObjectInfo.mtime_unix_millis.
   optional int64 mtime_unix_millis = 6;
   uint64 at_unix_millis = 7;
-  bytes cursor = 8;
+  reserved 8;
 }
 
+// Continuity was lost: changes may have gone unobserved since
+// `since_unix_millis` (or since the subscription opened). The client relists
+// to rebuild derived state and keeps consuming.
 message LapsedChange {
   optional uint64 since_unix_millis = 1;
-  bytes cursor = 2;
+  reserved 2;
 }
 
+// `CREATED` is 4: every other kind keeps its tag.
 enum ChangeKind {
-  CHANGE_KIND_CREATED = 0;
+  CHANGE_KIND_UNSPECIFIED = 0;
+  CHANGE_KIND_CREATED = 4;
   CHANGE_KIND_MODIFIED = 1;
   CHANGE_KIND_DELETED = 2;
   CHANGE_KIND_METADATA_CHANGED = 3;
@@ -451,19 +508,18 @@ message ErrorAuthContext {
 // Stage of a compound operation (mirrors `PartialStage`). Named by what the
 // stage acts on rather than by the operation, so one vocabulary serves every
 // compound operation.
-// These THREE enums reserve 0 for UNSPECIFIED and the decoder REJECTS it.
-// proto3 has no field presence for scalars, so an omitted field decodes as
-// zero: if zero were a real value, a truncated or malformed message would
-// silently assert it. That is intolerable for `rollback`, where the zero slot
-// would otherwise read as "undoing the committed stage restores the prior
-// state" — telling a caller it is safe to delete data that is already durable.
+// Every enum in this file reserves 0 for UNSPECIFIED. proto3 has no field
+// presence for scalars, so an omitted field decodes as zero: if zero were a
+// real value, a truncated or malformed message would silently assert it. That
+// is intolerable for `rollback`, where the zero slot would otherwise read as
+// "undoing the committed stage restores the prior state" — telling a caller it
+// is safe to delete data that is already durable. For these THREE enums the
+// decoder REJECTS the unspecified arm and drops the context it came in.
 //
-// Most enums above do NOT do this — `IF_DEST_EXISTS_KIND_OVERWRITE`,
-// `ADDRESS_VISIBILITY_VISIBLE`, `OBJECT_KIND_FILE`, `VERSION_LIST_ORDER_NEWEST`,
-// `CHANGE_KIND_CREATED` and `MTIME_FORMAT_RFC1123` all sit at zero. They
-// shipped in v0.2.0 and cannot be renumbered on the wire, so the pattern is
-// applied to new enums rather than retrofitted. `REDIRECT_CREDENTIAL` is the
-// existing precedent for a field where the wrong default is dangerous.
+// The other enums read it as follows. `OBJECT_KIND`, `IF_DEST_EXISTS_KIND`,
+// `VERSION_LIST_ORDER`, `MTIME_FORMAT` and `CHANGE_KIND` are refused with
+// `InvalidArgument`; `ADDRESS_VISIBILITY` reads as `SUPPRESSED`; `ETAG_STRENGTH`
+// and `REDIRECT_CREDENTIAL` decode to their fail-safe unspecified reading.
 enum PartialStage {
   PARTIAL_STAGE_UNSPECIFIED = 0;
   PARTIAL_STAGE_OBJECT_DATA = 1;
@@ -619,8 +675,9 @@ message ListRequest {
   ListOptions options = 2;
 }
 
+// One frame of a streamed listing: a bounded batch of entries.
 message ListResponse {
-  ListPage page = 1;
+  repeated ObjectInfo items = 1;
 }
 
 message ListVersionsRequest {
@@ -644,7 +701,7 @@ message WatchDirectoryRequest {
   string prefix = 1;
   bool recursive = 2;
   bool include_metadata_changes = 3;
-  bytes since = 4;
+  reserved 4;
   uint64 poll_interval_millis = 5;
 }
 

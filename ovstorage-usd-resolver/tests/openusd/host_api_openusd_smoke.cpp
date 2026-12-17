@@ -11,7 +11,7 @@
 //      host test library) builds the one stack: an HTTP provider over two
 //      loopback origins, with a counting layer on top;
 //   3. the resolver adopts it through export -> import
-//      (`createRuntimeForSharedStack`) and the host gets an ArResolverContext;
+//      (`createStorageForSharedStack`) and the host gets an ArResolverContext;
 //   4. ovstage-style: the context is bound on the creating thread, captured
 //      with `ArGetResolver().GetCurrentContext()`, and re-bound on a worker
 //      that opens and composes the remote stage (sublayer, reference,
@@ -32,6 +32,7 @@
 #include <pxr/usd/ar/resolverContextBinder.h>
 #include <pxr/usd/usd/stage.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -102,7 +103,7 @@ int main(int argc, char** argv)
         const auto registered = ovsr::registerResolverPlugin(ovsr::test_support::pathToUtf8(relative), false);
         require(registered.ok(), "resolver plugin registers (relative path) before first OpenUSD use: "
             + registered.message);
-        // A host would choose any preferred primary resolver here, then verify.
+        ArSetPreferredResolver(ovsr::kPrimaryResolverTypeName);
         const auto verified = ovsr::verifyResolverDispatch();
         require(verified.ok(), "deferred dispatch check passes after registration: " + verified.message);
         const auto again = ovsr::registerResolverPlugin(resources, true);
@@ -130,7 +131,13 @@ int main(int argc, char** argv)
                               "    def Xform \"Payload\" (\n        payload = @"
         + dependencyRootUrl + "payload.usda@</PayloadSource>\n    )\n    {\n    }\n}\n";
     const std::string childPayload = "#usda 1.0\n\ndef Xform \"ChildFromRelativeSublayer\"\n{\n}\n";
-    ovsr::test_support::LocalHttpServer server(rootPayload, childPayload);
+    // The close checks use fresh identifiers; the server matches the full
+    // request target, so register their query variants as existing objects.
+    ovsr::test_support::LocalHttpServer server(rootPayload, childPayload,
+        ovsr::test_support::LocalHttpServer::ExtraObjects{
+            { "/root.usda?close", rootPayload },
+            { "/root.usda?after-close", rootPayload },
+        });
     require(server.ok(), "root origin starts: " + server.error());
     const std::string rootUrl = "http://127.0.0.1:" + std::to_string(server.port()) + "/";
     const std::string rootAssetUrl = rootUrl + "root.usda";
@@ -160,17 +167,17 @@ int main(int argc, char** argv)
     auto options = ovsr::defaultResolverOptions();
     options.resolveVerifiesExistence = true; // ovstage treats Resolve() as an existence signal
     options.traceSink = trace.sink();
-    auto created = ovsr::createRuntimeForSharedStack(exported, std::move(options));
-    require(created.ok() && created.runtime, "resolver adopts the host stack: " + created.status.message);
-    if (!created.runtime)
+    auto created = ovsr::createStorageForSharedStack(exported, std::move(options));
+    require(created.ok() && created.storage, "resolver adopts the host stack: " + created.status.message);
+    if (!created.storage)
     {
         ovs_foreign_host_shutdown();
         return EXIT_FAILURE;
     }
-    ArResolverContext context = ovsr::makeContext(created.runtime, "host");
+    ArResolverContext context = ovsr::makeContext(created.storage, "host");
     require(!context.IsEmpty(), "makeContext returns a non-empty ArResolverContext");
 
-    // Unbound opens fail closed: there is no default runtime and no fallback
+    // Unbound opens fail closed: there is no default storage and no fallback
     // stack the resolver could build for itself.
     {
         ArResolver& resolver = ArGetResolver();
@@ -187,8 +194,8 @@ int main(int argc, char** argv)
         captured = ArGetResolver().GetCurrentContext();
     }
     const auto* capturedObject = captured.Get<ovsr::OpenUsdResolverContext>();
-    require(capturedObject != nullptr && capturedObject->runtime() == created.runtime,
-        "GetCurrentContext() inside the host binder captures the host runtime");
+    require(capturedObject != nullptr && capturedObject->storage() == created.storage,
+        "GetCurrentContext() inside the host binder captures the host storage");
 
     const auto countsBefore = foreignCounts();
     trace.clear();
@@ -245,16 +252,83 @@ int main(int argc, char** argv)
     // Teardown order a host may choose: its own handle first.
     // ------------------------------------------------------------------
     ovs_foreign_host_release();
-    require(foreignCounts().drops == 0, "resolver runtime keeps the host stack alive after the host lets go");
-    // The runtime is shared by the returned handle and every context copy;
+    require(foreignCounts().drops == 0, "resolver storage keeps the host stack alive after the host lets go");
+    // The storage is shared by the returned handle and every context copy;
     // the import is released with the last of them.
-    created.runtime.reset();
+    created.storage.reset();
     captured = ArResolverContext();
-    require(foreignCounts().drops == 0, "a live context still pins the runtime and the host stack");
+    require(foreignCounts().drops == 0, "a live context still pins the storage and the host stack");
     context = ArResolverContext();
-    require(foreignCounts().drops == 1, "the last runtime reference releases the host export exactly once");
+    require(foreignCounts().drops == 1, "the last storage reference releases the host export exactly once");
     // Only now may the host unload the plugins its Layers came from.
     ovs_foreign_host_shutdown();
+
+    // ------------------------------------------------------------------
+    // 6. Explicit close with a stray context.
+    // ------------------------------------------------------------------
+    {
+        const bool rebuilt = ovs_foreign_host_build(toml.c_str(), plugins, 1, error, sizeof(error)) == 1;
+        require(rebuilt, std::string("foreign host rebuilds its HTTP stack for explicit close: ") + error);
+        if (!rebuilt)
+        {
+            return EXIT_FAILURE;
+        }
+        OvStoragePlugin_LayerHandle closeExported{};
+        require(ovs_foreign_host_export(&closeExported, error, sizeof(error)) == 1,
+            std::string("foreign host exports its stack for explicit close: ") + error);
+        auto closeOptions = ovsr::defaultResolverOptions();
+        closeOptions.resolveVerifiesExistence = true;
+        closeOptions.traceSink = trace.sink();
+        auto closeCreated = ovsr::createStorageForSharedStack(closeExported, std::move(closeOptions));
+        require(closeCreated.ok() && closeCreated.storage,
+            "resolver adopts the explicit-close stack: " + closeCreated.status.message);
+        if (!closeCreated.storage)
+        {
+            ovs_foreign_host_shutdown();
+            return EXIT_FAILURE;
+        }
+        auto storage = std::move(closeCreated.storage);
+        UsdStageRefPtr stage;
+        ArResolverContext stray;
+        {
+            const ArResolverContext closeContext = ovsr::makeContext(storage, "host-close");
+            ArResolverContextBinder binder(closeContext);
+            // A fresh identifier avoids reusing the earlier stage's root layer.
+            stage = UsdStage::Open(rootAssetUrl + "?close");
+            require(static_cast<bool>(stage), "stage opens through the explicit-close context");
+            stray = closeContext;
+        }
+
+        const std::size_t leases = storage->close();
+        std::cout << "explicit close reports " << leases << " live lease(s)\n";
+        // USDA readers may release the root asset before the stage is dropped.
+        require(leases <= 1, "close reports at most the stage's root-asset lease");
+        ovs_foreign_host_release();
+        require(foreignCounts().drops == 1,
+            "host release drops the closed stack once while the stage and stray context survive");
+        if (stage)
+        {
+            stage->Reload();
+        }
+        stage.Reset();
+        require(storage->close() == 0, "close reports no leases after the stage is released");
+        // Stages are released before provider plugins, even though HTTP uses
+        // resolver-owned temporary-file leases that do not call provider code.
+        ovs_foreign_host_shutdown();
+
+        trace.clear();
+        {
+            ArResolverContextBinder binder(stray);
+            require(!UsdStage::Open(rootAssetUrl + "?after-close"),
+                "stage open through the stray context fails closed after provider unload");
+            require(!ArGetResolver().OpenAsset(ArResolvedPath(rootAssetUrl + "?after-close")),
+                "asset open through the stray context fails closed after provider unload");
+        }
+        require(trace.snapshot().empty(), "the closed storage has no route to serve the stray-context opens");
+        storage.reset();
+        stray = ArResolverContext();
+        require(foreignCounts().drops == 1, "destroying the stray context last does not drop the stack again");
+    }
 
     if (g_failures != 0)
     {

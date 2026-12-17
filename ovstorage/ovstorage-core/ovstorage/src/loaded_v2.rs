@@ -41,21 +41,17 @@ pub(crate) const PLUGIN_VTABLE_ABI_MISMATCH_MESSAGE: &str =
 // =====================================================================
 
 /// A `dlopen`'d ABI-v2 cdylib: the plugin-scoped state and vtable from
-/// `ovstorage_plugin_init_v1`, plus the keep-alive boxes. The host drops
+/// `ovstorage_plugin_init_v1`, plus the library handle. The host drops
 /// `plugin_state` via `plugin_vtable.drop` after every Layer handle the
-/// plugin produced has been dropped; the library and host-callback boxes
-/// stay pinned for the process lifetime (a plugin may stash the host
-/// pointer), preserving the callback context for every exported handle.
+/// plugin produced has been dropped. The library stays mapped for the
+/// process lifetime, and `loader.rs` owns the process-static host callback
+/// tables and state, preserving the callback context for every exported handle.
 pub(crate) struct HostPluginV2 {
     plugin_state: *mut c_void,
     plugin_vtable: *const ffi::PluginVTableV1,
     manifest: PluginManifest,
     #[allow(dead_code)]
     library: std::mem::ManuallyDrop<libloading::Library>,
-    #[allow(dead_code)]
-    callbacks: std::mem::ManuallyDrop<Box<ffi::HostCallbacks>>,
-    #[allow(dead_code)]
-    state: std::mem::ManuallyDrop<Box<crate::loader::HostCallbacksState>>,
     /// The kinds this cdylib advertised, decoded from the init result.
     kinds: Vec<LayerKindDescriptor>,
 }
@@ -67,20 +63,19 @@ unsafe impl Sync for HostPluginV2 {}
 
 impl HostPluginV2 {
     /// Assemble a `HostPluginV2` from the pieces the loader gathered. The
-    /// loader owns dlopen + manifest validation + the host-callback
-    /// substrate; this just records them and decodes the advertised
-    /// kinds.
+    /// loader handles dlopen, manifest validation, and host callbacks;
+    /// this records the library and manifest and decodes the advertised kinds.
     pub(crate) fn from_parts(
         library: libloading::Library,
-        callbacks: Box<ffi::HostCallbacks>,
-        state: Box<crate::loader::HostCallbacksState>,
         manifest: PluginManifest,
         init: ffi::PluginInitResultV1,
     ) -> Result<Arc<Self>> {
         if init.plugin_vtable.is_null() || init.plugin_state.is_null() {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                "v2 plugin init returned a null plugin_state or plugin_vtable",
+                "v2 plugin init returned a null plugin_state or plugin_vtable; \
+                 image may already be bound to another runtime copy's host callbacks in this process; \
+                 load each plugin file from exactly one copy",
             ));
         }
         // SAFETY: checked non-null above; the loader keeps the plugin image
@@ -140,8 +135,6 @@ impl HostPluginV2 {
             plugin_vtable: init.plugin_vtable,
             manifest,
             library: std::mem::ManuallyDrop::new(library),
-            callbacks: std::mem::ManuallyDrop::new(callbacks),
-            state: std::mem::ManuallyDrop::new(state),
             kinds,
         }))
     }
@@ -151,12 +144,11 @@ impl HostPluginV2 {
         &self.manifest
     }
 
-    /// The kinds this cdylib advertised. The identity fields AND the
-    /// credential schema/method lists are cloned out of the borrowed manifest
-    /// (`layer_kind_descriptor_clone_from_ffi`) so discovery and connection
-    /// management see the plugin's actual authentication contract. Only
-    /// `config_schema` remains empty here (available live via
-    /// the `descriptor` vtable slot on an instantiated layer).
+    /// The kinds this cdylib advertised. The identity fields, the config
+    /// schema, AND the credential schema/method lists are cloned out of the
+    /// borrowed manifest (`layer_kind_descriptor_clone_from_ffi`) so discovery,
+    /// connection management, and descriptor-gated connection defaults see the
+    /// plugin's actual contract before any layer is instantiated.
     pub(crate) fn kinds(&self) -> &[LayerKindDescriptor] {
         &self.kinds
     }
@@ -214,9 +206,8 @@ impl Drop for HostPluginV2 {
 /// `dlopen` runs platform loader hooks; load only trusted plugin paths.
 pub(crate) unsafe fn load_v2_plugin(
     path: &std::path::Path,
-    provider: Arc<crate::loader::HostCallbacksProvider>,
+    callbacks: &'static ffi::HostCallbacks,
     allow_test_plugins: bool,
-    host_kind: ffi::HostKindV1,
 ) -> Result<Arc<HostPluginV2>> {
     unsafe {
         let library = libloading::Library::new(path).map_err(|error| {
@@ -249,7 +240,6 @@ pub(crate) unsafe fn load_v2_plugin(
             ));
         }
 
-        let (callbacks, state) = crate::loader::build_host_callbacks(provider, host_kind);
         let init: ffi::PluginInitResultV1 = {
             let init_symbol: libloading::Symbol<ffi::PluginInitV1> = library
                 .get(b"ovstorage_plugin_init_v1\0")
@@ -259,7 +249,7 @@ pub(crate) unsafe fn load_v2_plugin(
                         format!("plugin init symbol is missing: {error}"),
                     )
                 })?;
-            init_symbol(&*callbacks)
+            init_symbol(callbacks)
         };
 
         if init.struct_size < std::mem::size_of::<ffi::PluginInitResultV1>() {
@@ -281,7 +271,7 @@ pub(crate) unsafe fn load_v2_plugin(
             ));
         }
 
-        HostPluginV2::from_parts(library, callbacks, state, manifest, init)
+        HostPluginV2::from_parts(library, manifest, init)
     }
 }
 
@@ -430,7 +420,15 @@ unsafe fn clone_opt_str(value: &ffi::Optional<ffi::Str>) -> Result<Option<String
 
 /// Borrow-clone every element of a plugin-owned `List<T>` without consuming
 /// or freeing the source (the plugin still owns the allocation).
+///
+/// An empty list may arrive as `{NULL, 0}` from a C plugin that zero-initialises
+/// the field instead of allocating the documented one-element sentinel; treat
+/// it as empty like the owned decoder (`list_from_ffi`) does rather than
+/// handing a null pointer to `from_raw_parts`.
 unsafe fn clone_list<T, U>(list: &ffi::List<T>, clone: impl Fn(&T) -> Result<U>) -> Result<Vec<U>> {
+    if list.ptr.is_null() || list.len == 0 {
+        return Ok(Vec::new());
+    }
     unsafe { std::slice::from_raw_parts(list.ptr, list.len) }
         .iter()
         .map(clone)
@@ -461,26 +459,100 @@ unsafe fn credential_method_clone_from_ffi(
     })
 }
 
+/// Borrow-clone a manifest [`ffi::ConfigValue`] the plugin still owns.
+unsafe fn config_value_clone_from_ffi(value: &ffi::ConfigValue) -> Result<ConfigValue> {
+    Ok(
+        match marshal::discriminant::<ffi::ConfigValueTag>(value.tag)? {
+            ffi::ConfigValueTag::String => {
+                ConfigValue::String(unsafe { clone_str(value.string_value.assume_init_ref())? })
+            }
+            ffi::ConfigValueTag::Int => ConfigValue::Int(value.int_value),
+            ffi::ConfigValueTag::Bool => ConfigValue::Bool(value.bool_value),
+            ffi::ConfigValueTag::Toml => {
+                ConfigValue::Toml(unsafe { clone_str(value.toml_value.assume_init_ref())? })
+            }
+        },
+    )
+}
+
+/// Borrow-clone a manifest [`ffi::EnumSource`] the plugin still owns.
+unsafe fn enum_source_clone_from_ffi(value: &ffi::EnumSource) -> Result<EnumSource> {
+    Ok(
+        match marshal::discriminant::<ffi::EnumSourceTag>(value.tag)? {
+            ffi::EnumSourceTag::Static => EnumSource::Static(unsafe {
+                clone_list(value.static_choices.assume_init_ref(), |s| clone_str(s))?
+            }),
+            ffi::EnumSourceTag::Discovered => EnumSource::Discovered,
+        },
+    )
+}
+
+/// Borrow-clone a manifest [`ffi::ConfigFieldKind`] the plugin still owns.
+unsafe fn config_field_kind_clone_from_ffi(
+    value: &ffi::ConfigFieldKind,
+) -> Result<ConfigFieldKind> {
+    Ok(
+        match marshal::discriminant::<ffi::ConfigFieldKindTag>(value.tag)? {
+            ffi::ConfigFieldKindTag::Url => ConfigFieldKind::Url,
+            ffi::ConfigFieldKindTag::Text => ConfigFieldKind::Text,
+            ffi::ConfigFieldKindTag::Integer => ConfigFieldKind::Integer,
+            ffi::ConfigFieldKindTag::Bool => ConfigFieldKind::Bool,
+            ffi::ConfigFieldKindTag::Enum => ConfigFieldKind::Enum {
+                source: unsafe { enum_source_clone_from_ffi(value.enum_source.assume_init_ref())? },
+            },
+            ffi::ConfigFieldKindTag::Path => ConfigFieldKind::Path,
+        },
+    )
+}
+
+/// Borrow-clone a manifest [`ffi::ConfigField`] the plugin still owns.
+///
+/// The Stack applies host-supplied connection defaults (for example the
+/// `[ovstorage.content_cache]` keys) only to backend kinds whose descriptor
+/// declares the field, so a dropped `config_schema` silently disables those
+/// defaults for every dlopen'd plugin. Clone it as faithfully as the
+/// credential lists.
+unsafe fn config_field_clone_from_ffi(value: &ffi::ConfigField) -> Result<ConfigField> {
+    Ok(ConfigField {
+        key: unsafe { clone_str(&value.key)? },
+        display_name: unsafe { clone_str(&value.display_name)? },
+        kind: unsafe { config_field_kind_clone_from_ffi(&value.kind)? },
+        required: value.required,
+        default: if value.default.is_some() {
+            Some(unsafe { config_value_clone_from_ffi(value.default.value.assume_init_ref())? })
+        } else {
+            None
+        },
+        help: unsafe { clone_opt_str(&value.help)? },
+        example: unsafe { clone_opt_str(&value.example)? },
+        group: unsafe { clone_opt_str(&value.group)? },
+        advanced: value.advanced,
+    })
+}
+
 /// **Clone** a kind descriptor that the host only *borrows* — the manifest
 /// `kinds` array, owned by the plugin and freed via `plugin_vtable.drop`.
-/// Copies the identity fields AND the credential schema/method lists without
-/// consuming the source. The credential lists are cloned faithfully so a
-/// credentialed plugin is never misreported as anonymous. The
-/// `config_schema` is still left empty (live via the `descriptor` slot on an
-/// instantiated layer; hydrating it here is the remaining N4 follow-up).
+/// Copies the identity fields AND the config schema and credential
+/// schema/method lists without consuming the source. The credential lists are
+/// cloned faithfully so a credentialed plugin is never misreported as
+/// anonymous; the config schema is cloned so descriptor-gated connection
+/// defaults (`StackBuilder::connection_config_defaults`) reach dlopen'd
+/// backends exactly as they reach in-process ones.
 unsafe fn layer_kind_descriptor_clone_from_ffi(
     value: &ffi::LayerKindDescriptor,
 ) -> Result<LayerKindDescriptor> {
     Ok(LayerKindDescriptor {
         kind: unsafe { clone_str(&value.kind)? },
-        layer_type: ovstorage_plugin::thunks_v2::layer_type_from_ffi(value.layer_type),
+        layer_type: ovstorage_plugin::thunks_v2::layer_type_from_ffi(value.layer_type)?,
         display_name: unsafe { clone_str(&value.display_name)? },
         description: if value.description.is_some() {
             Some(unsafe { clone_str(value.description.value.assume_init_ref())? })
         } else {
             None
         },
-        config_schema: Vec::new(),
+        config_schema: unsafe {
+            clone_list(&value.config_schema, |f| config_field_clone_from_ffi(f))?
+        },
         credential_schema: unsafe {
             clone_list(&value.credential_schema, |f| {
                 credential_field_clone_from_ffi(f)
@@ -755,6 +827,54 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::IncompatibleType);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn wrapping_plugin_layer_rejects_null_push_slot_and_drops_handle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn drop_layer(state: *mut c_void) {
+            let drops = unsafe { Box::from_raw(state as *mut Arc<AtomicUsize>) };
+            drops.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn layer_name(_state: *mut c_void, out: *mut ffi::Str) {
+            unsafe { out.write(marshal::primitive::str_to_ffi("null-push-slot".into())) };
+        }
+
+        let plugin = Arc::new(HostPluginV2 {
+            plugin_state: std::ptr::null_mut(),
+            plugin_vtable: std::ptr::null(),
+            manifest: PluginManifest {
+                abi_version: ffi::OVSTORAGE_PLUGIN_ABI_V2_VERSION,
+                name: "null-push-slot".into(),
+                version: "0.1.0".into(),
+                test_only: true,
+            },
+            library: std::mem::ManuallyDrop::new(libloading::Library::from(
+                libloading::os::unix::Library::this(),
+            )),
+            kinds: Vec::new(),
+        });
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut vtable = ovstorage_plugin::thunks_v2::layer_vtable_template_for_test();
+        vtable.drop = drop_layer;
+        vtable.name = layer_name;
+        vtable.watch_directory_push = None;
+        let handle = ffi::LayerHandle {
+            state: Box::into_raw(Box::new(Arc::clone(&drops))) as *mut c_void,
+            vtable: &vtable,
+        };
+
+        let error = wrap_plugin_layer(plugin, handle)
+            .err()
+            .expect("the loaded-plugin path must validate the required push slot");
+        assert_eq!(error.code(), ErrorCode::IncompatibleType);
+        assert_eq!(
+            error.message(),
+            "foreign LayerVTableV1 leaves watch_directory_push NULL"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
     /// Records every `plugin_state` a rejected vtable's `drop` slot
     /// reclaims, so tests can require the reclamation rather than assume it.
     static DROPPED_PLUGIN_STATES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -940,20 +1060,11 @@ mod tests {
             test_only: true,
         };
 
-        let refresh_dir = tempfile::tempdir().expect("refresh-lock dir");
-        let provider = crate::loader::HostCallbacksProvider::new(
-            Arc::new(
-                crate::auth::SqliteSecretStore::open(refresh_dir.path()).expect("secret store"),
-            ),
-            Arc::new(crate::auth::AuthRefreshLock::open(refresh_dir.path()).expect("refresh lock")),
-        );
-        let (callbacks, state) =
-            crate::loader::build_host_callbacks(provider, ffi::HostKindV1::Library);
         // A handle on this image: `from_parts` takes ownership of a library,
         // and no plugin cdylib is guaranteed present for a unit test.
         let library = libloading::Library::from(libloading::os::unix::Library::this());
 
-        let error = HostPluginV2::from_parts(library, callbacks, state, manifest, init)
+        let error = HostPluginV2::from_parts(library, manifest, init)
             .err()
             .expect("a stale factory vtable must not assemble into a loaded plugin");
         assert_eq!(error.code(), ErrorCode::IncompatibleType);
@@ -986,7 +1097,7 @@ mod tests {
         for declared in [true, false] {
             let ffi_descriptor = ffi::LayerKindDescriptor {
                 struct_size: std::mem::size_of::<ffi::LayerKindDescriptor>(),
-                layer_type: ffi::LayerType::Backend,
+                layer_type: ffi::LayerType::Backend.to_raw(),
                 accepts_connections: true,
                 auth_capable: false,
                 supports_user_metadata: declared,
@@ -1029,7 +1140,7 @@ mod tests {
     fn manifest_clone_carries_credential_lists() {
         let ffi_descriptor = ffi::LayerKindDescriptor {
             struct_size: std::mem::size_of::<ffi::LayerKindDescriptor>(),
-            layer_type: ffi::LayerType::Backend,
+            layer_type: ffi::LayerType::Backend.to_raw(),
             accepts_connections: true,
             supports_user_metadata: true,
             kind: marshal::primitive::str_to_ffi("cred-kind".to_string()),
@@ -1089,8 +1200,185 @@ mod tests {
         assert_eq!(consumed.credential_methods, cloned.credential_methods);
     }
 
+    /// The borrowed-manifest clone must carry the plugin's config schema:
+    /// `StackBuilder` applies host-supplied connection defaults only to kinds
+    /// whose descriptor declares the keys, so an empty clone silently turns
+    /// those defaults off for every dlopen'd backend.
+    #[test]
+    fn manifest_clone_carries_config_schema() {
+        let config_schema = vec![
+            ConfigField {
+                key: "content_cache_url".into(),
+                display_name: "Content cache URL".into(),
+                kind: ConfigFieldKind::Url,
+                required: false,
+                default: None,
+                help: Some("host-stamped".into()),
+                example: Some("https://cache.example:8443".into()),
+                group: None,
+                advanced: true,
+            },
+            ConfigField {
+                key: "content_cache_tls_verify".into(),
+                display_name: "Verify content cache TLS".into(),
+                kind: ConfigFieldKind::Bool,
+                required: false,
+                default: Some(ConfigValue::Bool(true)),
+                help: None,
+                example: None,
+                group: Some("proxy".into()),
+                advanced: true,
+            },
+            ConfigField {
+                key: "region".into(),
+                display_name: "Region".into(),
+                kind: ConfigFieldKind::Enum {
+                    source: EnumSource::Static(vec!["us-west-2".into(), "eu-west-1".into()]),
+                },
+                required: true,
+                default: Some(ConfigValue::String("us-west-2".into())),
+                help: None,
+                example: None,
+                group: None,
+                advanced: false,
+            },
+            ConfigField {
+                key: "workers".into(),
+                display_name: "Workers".into(),
+                kind: ConfigFieldKind::Enum {
+                    source: EnumSource::Discovered,
+                },
+                required: false,
+                default: Some(ConfigValue::Int(4)),
+                help: None,
+                example: None,
+                group: None,
+                advanced: false,
+            },
+            ConfigField {
+                key: "extra".into(),
+                display_name: "Extra".into(),
+                kind: ConfigFieldKind::Path,
+                required: false,
+                default: Some(ConfigValue::Toml("[t]\nk = 1\n".into())),
+                help: None,
+                example: None,
+                group: None,
+                advanced: false,
+            },
+        ];
+        let ffi_descriptor = ffi::LayerKindDescriptor {
+            struct_size: std::mem::size_of::<ffi::LayerKindDescriptor>(),
+            layer_type: ffi::LayerType::Backend.to_raw(),
+            accepts_connections: true,
+            supports_user_metadata: true,
+            kind: marshal::primitive::str_to_ffi("schema-kind".to_string()),
+            display_name: marshal::primitive::str_to_ffi("Schema".to_string()),
+            description: ffi::Optional::none(),
+            config_schema: marshal::primitive::list_to_ffi(
+                config_schema.clone(),
+                marshal::descriptor::config_field_to_ffi,
+            ),
+            credential_schema: marshal::primitive::list_to_ffi(
+                Vec::new(),
+                marshal::descriptor::credential_field_to_ffi,
+            ),
+            credential_methods: marshal::primitive::list_to_ffi(
+                Vec::new(),
+                marshal::descriptor::credential_method_to_ffi,
+            ),
+            icon: ffi::Optional::none(),
+            auth_capable: false,
+            _reserved: [std::ptr::null_mut(); 8],
+        };
+
+        let cloned = unsafe { layer_kind_descriptor_clone_from_ffi(&ffi_descriptor).unwrap() };
+        assert_eq!(cloned.config_schema, config_schema);
+
+        // The clone did not consume the source: the owned decoder still
+        // round-trips the same schema (and frees the allocation).
+        let consumed = unsafe { layer_kind_descriptor_from_ffi(ffi_descriptor).unwrap() };
+        assert_eq!(consumed.config_schema, config_schema);
+    }
+
+    /// A C plugin may zero-initialise a list field (`{NULL, 0}`) instead of
+    /// allocating the documented one-element sentinel. The borrow-clone must
+    /// read that as empty, for the manifest lists and for the nested
+    /// `EnumSource::static_choices`, instead of building a slice from NULL.
+    #[test]
+    fn manifest_clone_treats_null_lists_as_empty() {
+        fn null_list<T>() -> ffi::List<T> {
+            ffi::List {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            }
+        }
+        fn zeroed_descriptor(
+            config_schema: ffi::List<ffi::ConfigField>,
+        ) -> ffi::LayerKindDescriptor {
+            ffi::LayerKindDescriptor {
+                struct_size: std::mem::size_of::<ffi::LayerKindDescriptor>(),
+                layer_type: ffi::LayerType::Backend.to_raw(),
+                accepts_connections: true,
+                supports_user_metadata: false,
+                kind: marshal::primitive::str_to_ffi("zeroed-kind".to_string()),
+                display_name: marshal::primitive::str_to_ffi("Zeroed".to_string()),
+                description: ffi::Optional::none(),
+                config_schema,
+                credential_schema: null_list(),
+                credential_methods: null_list(),
+                icon: ffi::Optional::none(),
+                auth_capable: false,
+                _reserved: [std::ptr::null_mut(); 8],
+            }
+        }
+
+        // A populated schema whose enum field carries a `{NULL, 0}` choice list.
+        let null_choices = ffi::ConfigField {
+            key: marshal::primitive::str_to_ffi("region".to_string()),
+            display_name: marshal::primitive::str_to_ffi("Region".to_string()),
+            kind: ffi::ConfigFieldKind::enum_kind(ffi::EnumSource::from_static(null_list())),
+            required: false,
+            default: ffi::Optional::none(),
+            help: ffi::Optional::none(),
+            example: ffi::Optional::none(),
+            group: ffi::Optional::none(),
+            advanced: false,
+        };
+        let with_field = zeroed_descriptor(marshal::primitive::list_to_ffi(
+            vec![null_choices],
+            |field| field,
+        ));
+        let cloned = unsafe { layer_kind_descriptor_clone_from_ffi(&with_field).unwrap() };
+        assert!(cloned.credential_schema.is_empty());
+        assert!(cloned.credential_methods.is_empty());
+        assert_eq!(cloned.config_schema.len(), 1);
+        assert_eq!(
+            cloned.config_schema[0].kind,
+            ConfigFieldKind::Enum {
+                source: EnumSource::Static(Vec::new()),
+            }
+        );
+        // The owned decoder agrees, and frees the fixture exactly once.
+        let consumed = unsafe { layer_kind_descriptor_from_ffi(with_field).unwrap() };
+        assert_eq!(consumed.config_schema, cloned.config_schema);
+
+        // Every list zeroed, including the schema itself.
+        let all_null = zeroed_descriptor(null_list());
+        let cloned = unsafe { layer_kind_descriptor_clone_from_ffi(&all_null).unwrap() };
+        assert!(cloned.config_schema.is_empty());
+        assert!(cloned.credential_schema.is_empty());
+        assert!(cloned.credential_methods.is_empty());
+        let consumed = unsafe { layer_kind_descriptor_from_ffi(all_null).unwrap() };
+        assert!(consumed.config_schema.is_empty());
+    }
+
     fn sample_root(url: &str) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: Url::parse(url).unwrap(),
             display_name: Some("Sample".into()),
             layer_kind: "mini-v2".into(),
@@ -1121,6 +1409,9 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -1171,7 +1462,7 @@ mod tests {
         state: *mut c_void,
         out_item: *mut ffi::RootInfoChange,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         let counter = unsafe { &mut *(state as *mut u32) };
         let step = *counter;
         *counter += 1;
@@ -1184,7 +1475,7 @@ mod tests {
                         ovstorage_plugin::thunks_v2::root_info_change_to_ffi_for_test(change),
                     );
                 }
-                ffi::StreamStep::Yielded
+                ffi::StreamStep::Yielded.to_raw()
             }
             1 => {
                 unsafe {
@@ -1193,7 +1484,7 @@ mod tests {
                         marshal::error::to_ffi(&Error::new(ErrorCode::Internal, "boom")),
                     );
                 }
-                ffi::StreamStep::Failed
+                ffi::StreamStep::Failed.to_raw()
             }
             _ => panic!("iterator polled the FFI stream after a terminal Failed frame"),
         }
@@ -1235,7 +1526,7 @@ mod tests {
         state: *mut c_void,
         out_item: *mut ffi::RootInfoChange,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         let counter = unsafe { &mut *(state as *mut u32) };
         let step = *counter;
         *counter += 1;
@@ -1249,7 +1540,7 @@ mod tests {
                         ovstorage_plugin::thunks_v2::root_info_change_to_ffi_for_test(change),
                     );
                 }
-                ffi::StreamStep::Yielded
+                ffi::StreamStep::Yielded.to_raw()
             }
             1 => {
                 unsafe {
@@ -1258,9 +1549,9 @@ mod tests {
                         marshal::error::to_ffi(&Error::new(ErrorCode::Internal, "resync")),
                     );
                 }
-                ffi::StreamStep::TransientError
+                ffi::StreamStep::TransientError.to_raw()
             }
-            3 => ffi::StreamStep::Ended,
+            3 => ffi::StreamStep::Ended.to_raw(),
             _ => panic!("iterator polled the FFI stream after Ended"),
         }
     }
@@ -1270,7 +1561,7 @@ mod tests {
         state: *mut c_void,
         out_item: *mut ffi::ConnectionChange,
         out_error: *mut ffi::Error,
-    ) -> ffi::StreamStep {
+    ) -> u32 {
         let counter = unsafe { &mut *(state as *mut u32) };
         let step = *counter;
         *counter += 1;
@@ -1288,7 +1579,7 @@ mod tests {
                         ovstorage_plugin::thunks_v2::connection_change_to_ffi_for_test(change),
                     );
                 }
-                ffi::StreamStep::Yielded
+                ffi::StreamStep::Yielded.to_raw()
             }
             1 => {
                 unsafe {
@@ -1297,9 +1588,9 @@ mod tests {
                         marshal::error::to_ffi(&Error::new(ErrorCode::Internal, "resync")),
                     );
                 }
-                ffi::StreamStep::TransientError
+                ffi::StreamStep::TransientError.to_raw()
             }
-            3 => ffi::StreamStep::Ended,
+            3 => ffi::StreamStep::Ended.to_raw(),
             _ => panic!("iterator polled the FFI stream after Ended"),
         }
     }

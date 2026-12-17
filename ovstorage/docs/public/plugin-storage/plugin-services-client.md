@@ -4,10 +4,11 @@ The `omniverse-storage-service` plugin: the reference implementation
 of the `Backend` Layer contract against the Omniverse Storage Service over Storage API
 gRPC + OIDC. Lives in
 `ovstorage-services-client/ovstorage-plugin-services-client/`
-and compiles against the canonical contracts at
-`ovstorage-services/apis/storage-api/proto/` (v1alpha) and
-`ovstorage-services/apis/notifications-api/consumer/protos/`
-(v1beta).
+and compiles against the Storage API (v1alpha) and Notifications API
+consumer (v1beta) contracts vendored in
+`ovstorage-services-client/ovstorage-services-protos/proto/`. The full API
+contracts, conformance material, and service deployment guides are in the
+[Omniverse Storage Developer Guide](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/index.html).
 
 **Public surface**
 
@@ -22,8 +23,8 @@ and compiles against the canonical contracts at
   - `address` (**required**, URL): where the service is. It
     takes either of two forms, told apart by the scheme:
     - **A discovery root** — `https://host`, `http://host`, or a bare
-      `host[:port]`. The HTTP root that serves `/api/v1/services`
-      (returns the gRPC endpoint) and `/api/v1/auth-config` (returns
+      `host[:port]`. The HTTP root that serves services discovery
+      (`/api/v2/services`, falling back to `/api/v1/services`; returns the gRPC endpoints) and `/api/v1/auth-config` (returns
       OIDC client configuration). HTTPS by default; the plugin infers
       `http` only for `localhost`, `.local` hostnames, or IP literals.
     - **A direct gRPC endpoint** — `grpcs://host[:port]` (TLS) or
@@ -35,6 +36,9 @@ and compiles against the canonical contracts at
     A bare `host:port` is always a discovery root, even when the host
     is literally named `grpc` — the direct form requires the `://`
     separator.
+  - `notification_address` (optional, URL, direct gRPC only): names the
+    notification-consumer gRPC endpoint for
+    [directory watching on a direct endpoint](#directory-watching-on-a-direct-endpoint).
   - `oidc_client_name` (optional, string, default `"default"`):
     selects which entry from `auth-config.clients` drives the OIDC
     flow.
@@ -44,7 +48,7 @@ and compiles against the canonical contracts at
     [Credentials over a cleartext link](#credentials-over-a-cleartext-link).
   - `persistence_id` (optional, string): durable account
     discriminator. See
-    [Stored credentials belong to one account](#stored-credentials-belong-to-one-account).
+    [Stored credentials are shared by persistence_id](#stored-credentials-are-shared-by-persistence_id).
 - **Credential methods.** The descriptor offers three
   `CredentialMethod`s; the UI picks one per connection:
   - **`interactive`** (default; PKCE for browsers, device flow for
@@ -65,8 +69,10 @@ and compiles against the canonical contracts at
   - **`token`** (pre-issued OIDC token bundle; direct gRPC only). Uses the
     `oauth` secret field for a host-held or host-minted access token. This is
     the credential shape used with a direct gRPC endpoint, where the plugin has
-    no sign-in flow to drive. If a programmatic caller supplies an `OAuthToken`
-    bundle, the direct endpoint uses only its access token.
+    no sign-in flow to drive. A direct endpoint uses only the access token from
+    a programmatically supplied `OAuthToken` bundle. For host bundles supplied
+    to discovery connections, see
+    [A host-supplied bearer](#a-host-supplied-bearer-and-how-to-rotate-it).
   - **`client_credentials`** (machine-to-machine for service
     identities). Uses the `client_id` and `client_secret` credential
     fields and authenticates to the IDP directly, with no user sign-in.
@@ -81,6 +87,18 @@ and compiles against the canonical contracts at
     For a discovery URL, `connect` omits `token` from the picker and rejects
     `--auth token` before prompting; use `interactive` or
     `client_credentials` instead.
+
+**Product identity.** A stack-wide product identity (see
+`docs/public/configuration.md`, *Product identity*) reaches every request a
+connection makes. The sanitized `name/version` token is the `User-Agent` of
+the connection's HTTP requests (`/api/v2/services`, `/api/v1/services`, `/api/v1/auth-config`,
+the OIDC discovery document and every token grant, including background
+refreshes), leads the `user-agent` of every gRPC channel ahead of tonic's own
+identification, and leads the `User-Agent` of every read or write redirect
+the plugin hands the host to follow. Seeded, runtime and probed connections
+all carry it; the stack declaration takes precedence over reserved keys a
+caller places in a connection's own config. Without a declared name, HTTP
+requests carry no `User-Agent` and gRPC channels send only tonic's.
 
 ### Connecting straight to a gRPC endpoint
 
@@ -115,14 +133,78 @@ rather than pretending otherwise:
   of a connection that does. That is a consequence rather than a
   policy: the secret store holds OAuth *refresh tokens*, and this mode has
   nowhere to redeem one.
-- `watch_directory` is **not advertised**. Directory watching runs over
-  the `notification-consumer` service, and only `/api/v1/services` can
-  name that endpoint. Asking the transport for it returns
-  `NotConfigured` naming the missing service. Every other capability is
-  served by the `storage` endpoint and is unaffected.
+- `watch_directory` is **not advertised unless `notification_address`
+  names the notification-consumer gRPC endpoint**. Every other capability
+  is served by the `storage` endpoint and is unaffected.
 
 To use OIDC sign-in against such a deployment, configure a discovery
 URL instead — the two forms are alternatives, not a pair.
+
+#### Directory watching on a direct endpoint
+
+Set `notification_address` alongside the storage address to enable
+directory watching:
+
+```toml
+[connections.config]
+address = "grpcs://storage.internal:50051"
+notification_address = "grpcs://notifications.internal:50052"
+
+[connections.credentials]
+oauth = "${OVS_STORAGE_TOKEN}"
+```
+
+Every notification subscription carries the same host-supplied bearer
+used by the storage endpoint. The notification address uses the same
+direct-endpoint validator: it requires a host and a `grpc://` or
+`grpcs://` scheme, and refuses userinfo, paths, queries, fragments,
+percent-encoded hosts and non-ASCII hosts. `grpcs://` uses TLS;
+`grpc://` uses plaintext and is accepted only for the same local/private
+hosts as the storage endpoint. Sending credentials to a plaintext
+notification endpoint off loopback requires
+`allow_plaintext_credentials = true`, even when the storage endpoint
+uses TLS. See [Credentials over a cleartext link](#credentials-over-a-cleartext-link).
+
+A discovery URL refuses `notification_address` with a configuration
+error because discovery already names the notification-consumer endpoint.
+Without the key, a direct connection does not advertise directory
+watching; asking its transport for the notification-consumer endpoint
+returns `NotConfigured` naming `notification_address`.
+
+On a direct or a discovered connection alike, a watch survives the stream
+ends the plugin can recover from: a transient or capacity fault, a clean
+close by the service, and the broker cancelling the stream's consumer (an
+`Internal` whose message says "The broker cancelled this stream's
+consumer"). The plugin re-subscribes with the service's private reconnect
+token. When there is no token, or the service refuses it, the plugin
+subscribes afresh and yields one `Lapsed` so the host re-lists.
+Consecutive losses with no frame in between are retried a bounded number
+of times. Any other end, including every other `Internal`, is not retried.
+
+A watch also follows the connection's bearer. Each install of a new
+bearer — `update_connection_credentials`, and on a discovery connection
+a background refresh — moves every open watch that has received a
+message from the service to it, resuming with the service's reconnect
+token and yielding no `Lapsed`; a watch that has received nothing yet
+moves when its first message arrives. The watch keeps delivering from
+its old subscription until the replacement is open. A change the
+service hands the old subscription in the moment between the
+replacement opening and the old one closing can still be missed, so a
+host that must not miss a change re-lists the prefix after it rotates.
+If the service refuses to resume, if the new bearer is for another
+principal (an interactive sign-in, or client credentials with a
+different `client_id`), or if the old bearer is refused before a quiet
+watch has moved, the watch yields one `Lapsed` and continues on a fresh
+subscription. If the replacement cannot be opened, the watch stays on
+the old bearer and re-subscribes on the new one when the old stream
+ends. A watch ends with `AuthRequired` only when no new bearer was
+installed since it opened.
+See [A host-supplied bearer, and how to rotate it](#a-host-supplied-bearer-and-how-to-rotate-it).
+
+An `Err` item is always the **last item of the stream**. On it, a host
+should re-open the watch and re-list the prefix. Each such end logs one
+WARN on target `ovstorage::services_client` naming the redacted prefix and
+the error code. A host that drops the stream itself logs nothing.
 
 ### A host-supplied bearer, and how to rotate it
 
@@ -145,6 +227,27 @@ oauth = "${OVS_STORAGE_TOKEN}"
 or handed over programmatically as an OAuth token bundle, in which case
 the refresh token is ignored — see below.
 
+On a discovery connection, a host-supplied bundle is also host-owned. The
+plugin ignores its refresh token, emitting one WARN per connection with no
+secret in the log line. For OAuth-token bundles without client credentials, it
+serves the access token as supplied with no expiry reported. It writes nothing
+to, reads nothing from, and removes nothing from
+the secret store, including while the connection is parked. For an access-only
+bundle, a data-path 401 surfaces to the caller; rotate the bundle through
+`update_connection_credentials`. A completed interactive sign-in hands the
+connection back to the plugin, which stores its own sign-in as usual.
+Client-credentials bundles retain their expiry and permit M2M re-grants. For
+operations that support recovery, a data-path 401 triggers a
+`client_credentials` grant and retries the operation once with the resulting
+bearer. Replacing the bundle with an access-only bundle disables those re-grants.
+
+Starting a host credential update during interactive sign-in can cause the
+plugin to conservatively refuse that sign-in's persistence with a `Transient` error,
+even if the update subsequently fails without changing ownership or the stored
+credential. The sign-in's live tokens may already be installed, but its
+persistence callback leaves ownership and the stored credential untouched.
+Retry sign-in after the update settles to complete the ownership transfer.
+
 An `${...}` reference is resolved when the host reads its configuration,
 and an **unset** variable fails that read — which is a startup failure,
 not a connection failure, exactly as it is for every other credential in
@@ -163,13 +266,71 @@ call. The check runs where the credential is taken, so a malformed token
 parks that one connection instead of failing the host at startup. Bytes
 outside ASCII are *not* refused: an HTTP header value may carry them.
 
-Because the plugin cannot mint a successor, **rotation is the host's
-job**, and the standard credential-update call is how it is done:
+**This host-driven rotation contract applies to direct gRPC endpoints.**
+On a discovery connection, every explicit `update_connection_credentials`
+call is a potential account change, even if the host supplies a bearer for
+its current account. It re-discovers roots and lapses directory watches
+without reusing their reconnect tokens; if discovery fails, the old roots
+are withdrawn. Plugin-driven same-identity refreshes preserve continuity.
+
+Because the plugin cannot mint a successor for a direct endpoint,
+**rotation is the host's job**, and the standard credential-update call
+is how it is done:
 `update_connection_credentials` with a fresh `oauth` bundle replaces
-the bearer on a **live** connection — no teardown, no re-add, and the
-same call re-publishes the connection's routes when the deployment
-answers. A host that refreshes its own token on a timer simply calls it
+the bearer on a **live** connection — no teardown, no re-add. The call
+completes only after the connection's address roots are re-listed and
+installed, so the `current_addresses` of the connection it returns are
+routable as they stand. When both `ListTopLevelAddresses` and the usable
+literal-prefix routes from `ListRoutes` are empty, the call fails with
+`NotConfigured`, and a discovery error is returned as the call's error
+rather than reported as success. On a connection that already routes,
+that error arrives after the credential change itself
+has been committed: the new bearer is verified and installed (or the
+credential removed, for an empty bundle) and the connection is
+authenticated (or anonymous) on it; only the root refresh failed, and
+the previous routes stay published. Retrying the same call re-lists the
+roots; a host must not read the error as the rotation not having
+happened. A host that refreshes its own token on a timer simply calls it
 again each time.
+
+After `update_connection_credentials` installs the replacement bearer,
+every new notification subscription and every watch bridge reconnect
+carries it, and every open directory watch moves to it:
+
+- An open watch moves to each newly installed bearer **with no
+  `Lapsed`**. It opens a replacement subscription on the new bearer,
+  presenting the service's reconnect token, which names the queue the
+  old subscription consumes from. Until the replacement is open the
+  watch keeps reading and delivering the old subscription; it then takes
+  what the old subscription has already received and closes it. A
+  change the service hands the old subscription in the moment between
+  the replacement opening and the old one closing can still be missed,
+  and nothing signals it, so a host that must not miss a change should
+  re-list the prefix after it rotates the bearer.
+- A watch that has received nothing from the service yet moves when its
+  first message arrives. If the old bearer is refused before that, the
+  watch re-subscribes on the new bearer and yields one `Lapsed`, because
+  nothing shows where the old subscription stopped.
+- If the service refuses to resume, the replacement is a fresh
+  subscription and the watch yields **one `Lapsed`**, so the host
+  re-lists the prefix. The same happens when the new bearer is for
+  another principal — an interactive sign-in, an explicit credential update
+  on a discovery connection, or client credentials with a different `client_id`
+  — because a reconnect token is never offered on
+  another principal's bearer. A bearer supplied directly as an access
+  token names no principal the plugin can read, so a host that swaps in
+  another principal's access token should re-open its watches rather
+  than rely on this.
+- If the replacement **cannot be opened**, the watch stays on the old
+  bearer. When the old stream later ends because that bearer is refused,
+  the watch re-subscribes on the new one, within the same bounded retries
+  as any other recoverable loss.
+- A watch ends with `AuthRequired` **only when no new bearer was
+  installed** since its stream opened. Rotating before the old token
+  expires is therefore enough to keep a watch alive past that expiry.
+
+Directory watching introduces no OAuth flow, refresh token or
+credential-store write; rotation remains host-driven.
 
 To drop the credential, call the same update with a bundle that names no
 credential — an **empty** one, or one carrying only blank values under
@@ -243,9 +404,11 @@ recover it, and the remedy is a fresh token from the host.
 
 ### Credentials over a cleartext link
 
-**Scope: this is about a DIRECT endpoint**, one whose `address` is a
-`grpc://` value. A discovery connection is not covered — see the note at
-the end of this section.
+**Scope: this is about a DIRECT connection**, whose storage `address`
+or `notification_address` uses `grpc://`. The credential gate applies
+to both endpoints: either plaintext endpoint off loopback requires the
+opt-in, even if the other uses TLS. A discovery connection is not
+covered — see the note at the end of this section.
 
 `grpc://` is plaintext. On a direct endpoint, sending a bearer token over
 one is **off by default**, and the operator turns it on per connection:
@@ -395,15 +558,105 @@ as secret.
 
 Connection setup is two-stage when `address` names a discovery root.
 The plugin fetches `{address}/api/v1/auth-config` to learn which OIDC
-issuer and client to authenticate against, then `{address}/api/v1/services`
-to learn the gRPC endpoint. The services fetch is deferred to the first
+issuer and client to authenticate against, then runs services discovery to learn the gRPC endpoints, exactly as Client Library 2 does: `{address}/api/v2/services` first, falling back once to `{address}/api/v1/services` when that request fails for any reason (401/403 included) or its document is unusable. A document is read by its `schema-version` (1 or 2), or by the version of the path it was served at when it has none. Each gRPC client resolves its own fully-qualified service (`nvidia.omniverse.storage.fileobject.v1alpha.FileObjectService`, …, `nvidia.omniverse.notifications.consumer.v1beta.EventConsumerService`) against the advertised names, ignoring the version segment; a schema-version 1 `type`/`apis` entry is translated into those names first. Services published at one URL share a gRPC channel. The services fetch is deferred to the first
 RPC rather than run while the connection is being assembled, but that
 first RPC still happens during connection setup — `instantiate`
 discovers the address roots. The issuer's OIDC discovery document
 (`/.well-known/openid-configuration`) supplies the auth/token/device
 endpoints. A bearer-token interceptor wraps every outgoing gRPC call
-with the current access token; expiry triggers an automatic
-refresh-token grant against the discovered token endpoint.
+with the current access token.
+
+Automatic refresh applies only to a credential the plugin can renew itself: a sign-in the plugin completed (an interactive sign-in, or one continued from the secret store), whose refresh token it redeems against the discovered token endpoint, and a `client_id`/`client_secret` pair, which it re-grants. The background refresh wakes ahead of that credential's expiry. A sign-in whose identity provider issues no refresh token cannot be renewed: the connection reports it with no expiry, serves it until the server rejects it, and then needs a new sign-in. An access token the host supplies is the host's to renew: the connection reports it as `Authenticated` with no expiry, whatever `expires_at` the bundle carries, and schedules nothing on it. The server judges the token, so one whose supplied `expires_at` has passed still works while the server accepts it. When the server rejects it, the call returns `AuthRequired`, and the host rotates it with `update_connection_credentials`.
+
+A deployment that publishes no auth-config (`/api/v1/auth-config` answers 404) is anonymous. A credential supplied for such a connection is ignored, whatever it holds (an access token, a refresh token, or both): the connection comes up `Anonymous` and sends no `authorization` header, and the plugin logs one WARN per connection that names the redacted discovery address and carries no secret. A later credential update on the same connection does not repeat it. An empty credential bundle is the ordinary anonymous case and logs nothing.
+
+During credential validation, an HTTP 401 from `/api/v1/services` (reached after the v2 probe falls back) records
+`AuthRequired` and parks the connection as an auth failure in `AwaitingAuth`,
+with reason `NeverAuthenticated` at bring-up or `CredentialsRotated` after a
+credential update; HTTP 403 records `PermissionDenied` with the same
+auth-failure park reasons. Other non-2xx responses and transport failures
+remain `Transient` and park with reason `BackendUnreachable` at bring-up.
+
+An operation on an address that no root serves returns `NoRoute`. When
+registered connections are parked with no roots in `AwaitingAuth` or
+`AuthFailed`, the message can also report fixed auth-state labels, including
+before authentication permits discovery of their object addresses. Permission
+denial is distinguished from a sign-in failure. The labels reach callers
+through the core Router as well and contain no connection identifiers,
+endpoint URLs or last-attempt error text. Through the Router, these diagnostics
+are best-effort and may be absent when connection snapshots are not promptly
+available; the message then remains `no route matches address`. The built-in
+authorization layer exposes these labels only to callers allowed to list
+connections. When present, the labels let a host distinguish "not signed in"
+from "no such root". With no such connection, the message is exactly
+`no route matches address`.
+
+The connection's route table combines `ListTopLevelAddresses` (browsable,
+`visibility=Visible`) with literal-prefix `ListRoutes` entries
+(`visibility=Hidden`, routable but not browsable). A route such as
+`https://storage.example/**` installs a hidden server root; explicit folders
+from the browse list stay visible below it. An address published by both
+sources stays visible, and routes already covered by a published root are
+omitted. A principal with grants only inside a root can use typed URLs,
+bookmarks, and references without receiving a browsable root. Diagnostics
+include hidden roots and their visibility. With permissions enabled, a
+Storage Service filters `ListRoutes` per caller under its `list_routes`
+operation, so a below-root principal receives a hidden root only when the
+deployment grants that action on the root, remapped through
+`config.permissions.actionNames` so the grant does not also confer read.
+
+Only patterns ending in `/**` with no other `*` are admitted, through the
+same address validation as browsable roots. Other patterns and invalid
+prefixes are omitted with an aggregated warning; wildcard routing is not
+supported. `Unimplemented` from `ListRoutes` is treated as an empty route
+list for compatibility with servers that implement only the browse RPC.
+Other discovery errors propagate.
+
+**Explicit credential updates on discovery connections are identity
+replacements, including same-account bearer rotations.** The plugin cannot
+prove that an opaque host-supplied bearer names the current account, so
+`update_connection_credentials` advances the identity generation and
+invalidates in-flight discovery and watcher snapshots. Every accepted
+replacement:
+
+- re-discovers the roots for the supplied credentials;
+- makes each open directory watch yield `Lapsed` and subscribe fresh,
+  without the previous principal's reconnect token;
+- replaces the refresh token and cached machine credentials, clearing any
+  slot absent from the new bundle; and
+- withdraws the previous roots and parks the connection as
+  `AwaitingAuth/BackendUnreachable` if post-install discovery fails, even
+  transiently. The replacement credentials remain installed; retrying the
+  update or signing in again retries discovery.
+
+For continuity-preserving discovery renewal, let the plugin's OAuth
+refresh-token or client-credentials flow refresh the current identity.
+These routine refreshes preserve the identity generation and published
+roots, resume directory watches with their reconnect tokens, and retain
+cached grant credentials when the refresh response omits them. A host
+that instead calls `update_connection_credentials` on a timer accepts the
+replacement behavior above on every call. Direct endpoints retain the
+[host-driven rotation contract](#a-host-supplied-bearer-and-how-to-rotate-it)
+and fence discovery snapshots on bearer changes.
+
+An interactive sign-in's `Succeeded` event carries a connection whose
+address roots are discovered and installed in the route table, so a host
+may route to them as soon as it observes the event, with no polling of
+the root list. If discovery in the post-sign-in session-establishment step
+fails or both discovery sources publish no usable roots, the flow reports
+`Failed` with that error (`NotConfigured` for an empty address space) and the
+connection is parked
+`AwaitingAuth` with reason `BackendUnreachable`. This is separate from
+credential-validation failures described above: the sign-in's credentials
+remain installed, so a later `update_connection_credentials` or `reauth`
+retries discovery. A connection that already routes keeps its routes across
+a same-identity token refresh; a further interactive sign-in discovers roots
+again for the account that signed in, since the roots a deployment publishes
+belong to the account that asked. An explicit credential update on a discovery
+connection also establishes a new identity and re-discovers its roots.
+If that discovery fails, the previous
+account's roots are withdrawn rather than kept, so the new bearer is
+never sent to roots its account did not publish.
 
 The `grpc` value in the discovery response is interpreted per the
 standard gRPC name-resolution scheme: `grpc://host:port` for
@@ -415,86 +668,186 @@ names a discovery service, never a gRPC endpoint. A bare `host:port` (no scheme)
 defaults to plaintext for local addresses (`localhost`, `*.local`,
 loopback / private IPs) and TLS for everything else, so a public
 domain typed without a scheme isn't silently downgraded. The
-deployment guides in the vendored `ovstorage-services/` subtree
-may use older wording around `http://` vs. `grpc://`; the rules
-above are what this client actually applies.
+service deployment guides may use older wording around `http://` vs.
+`grpc://`; the rules above are what this client actually applies.
 
-### Stored credentials belong to one account
+### Associated services on a root
 
-A stored refresh token is keyed on the discovery URL, the OIDC client,
-and the connection's `persistence_id`, and it carries a record of the
-identity — issuer, client, principal — the provider minted it for.
-Warm continuation adopts a stored credential only after the sign-in it
-drives authenticates as that same identity; a session that comes back
-as somebody else is refused and the connection prompts for an
-interactive sign-in.
+Every root a connection publishes carries the same services list (`RootInfo::services`), derived from the services document the connection's discovery fetched; `services_refreshed_at_unix_nanos` is when that document was fetched. The list is:
+
+| Discovery entry | Published entry |
+|---|---|
+| Each fully-qualified gRPC service a schema-version 2 entry advertises, other than the storage services | `transport = "grpc"`, `kind` = the service name (the Live Edit service is `nvidia.omniverse.live.v1alpha.LiveService`), `endpoint` = the entry's gRPC URL |
+| A schema-version 2 entry with a REST URL and no gRPC service | `transport = "http"`, `kind` = the entry's `name`, `endpoint` = its REST URL |
+
+- The storage services (`FileObjectService`, `FileFolderService`, `VersioningService`, `CapabilitiesService` and `MetadataService` in the `nvidia.omniverse.storage` packages, any version) are the connection itself and are never published; another service an entry advertises beside them is.
+- An endpoint is published only when it parses as a URL naming a host, with a valid port if it has one and no userinfo, in a scheme that fits its transport. A gRPC URL is read through the same rule this plugin dials with (the `grpc` value rules above) and names no path, query or fragment; a REST URL is `http://` or `https://`.
+- `tls` is how this plugin itself would dial the endpoint: `grpcs://` and `https://` are `Required`, `grpc://` and `http://` are `Plaintext`, and a bare gRPC `host:port` is `Plaintext` for a host the plugin dials in cleartext (localhost, `*.local`, loopback, private and link-local addresses) and `Default` (TLS) for any other.
+- Every entry has `source = Discovered` and requests no realm; ovstorage stamps the realm and auth connection from the connection that published the root.
+- An entry whose URL is missing or fails the check above, or a REST entry with no name, is dropped with a WARN, and does not claim its `(transport, kind)`. At most one entry per `(transport, kind)` is published: the first in document order wins, and each later one is dropped with a WARN.
+- A schema-version 1 document (the `/api/v1/services` fallback) publishes no services: it is translated into the names this plugin dials, so it never yields a Live Edit entry.
+- A direct gRPC endpoint has no discovery, so its roots carry an empty list with `services_refreshed_at_unix_nanos = 0`.
+
+The document is fetched once per connection, so roots discovered again later (after a sign-in as another account, for example) carry the same list and refresh time.
+
+### Stored credentials are shared by persistence_id
+
+The discovery URL, the OIDC client, and the connection's `persistence_id`
+select one durable key. Its `oauth_pair` record contains the refresh token,
+access token, their available expirations, and a generation, written atomically
+as one unit. Its `sign_in_generation` marks the first generation of a sign-in:
+refresh rotations preserve it, while a new interactive sign-in or explicit
+credential replacement advances it.
+
+Only plugin-owned sign-ins — an interactive sign-in or a warm-continue from
+the stored row — read, write, or remove that row. A connection serving a
+host-supplied bundle neither adopts a stored sign-in nor deletes one, so
+removing it leaves another tool's sign-in in place. Supplying a host bundle
+to a plugin-owned connection also leaves its earlier stored row untouched.
+If verification rejects that update, the parked connection neither adopts nor
+removes the earlier row. Pending writes for the plugin's existing sign-in can
+still complete until the host replacement commits, preserving any refresh
+successor already consumed by the plugin. A completed interactive sign-in
+restores the plugin's access to the row.
 
 Set `persistence_id` when two connections point at one discovery URL
 and OIDC client but are meant for different accounts — for example a
 personal and a service account on one deployment. Give each connection
 its own value (`alice-work`, `ci-runner`). It is a durable key, not a
-label: choose it once and leave it. Changing it moves the connection to
-a fresh credential and requires signing in again, and it is deliberately
-separate from `display_name` so renaming a connection never disturbs its
-credential.
+label: choose it once and leave it. Adding or changing the effective
+`persistence_id` moves the connection to a fresh credential and requires
+signing in again. Any refresh token under the previous key remains stored;
+the connection using the new key does not reference it. The host application
+or operator that manages the secret store is responsible for removing unused
+entries; changing `persistence_id` does not delete them. The key is deliberately
+separate from `display_name` so renaming a connection never disturbs its credential.
 
-Where two connections without distinct `persistence_id` values are live
-at once **in one process**, neither can tell which of them a stored
-credential belongs to. Both then sign in interactively and neither
-writes to the shared entry — including the write an interactive sign-in
-itself performs — with a warning naming the key.
+The shared `validate_persistence_id` rule rejects surrounding whitespace
+with `InvalidArgument` at connection creation; it does not trim the value.
 
-A connection that has shared its key with a sibling stays in that state
-for as long as it is live, even after the sibling goes away: nothing it
-does afterwards establishes whose the stored lineage was while both
-existed. That holds for the newcomer too — a connection created onto a
-key another one already holds is ambiguous from birth, and removing the
-older connection does not promote it. Give the connections distinct
-`persistence_id` values **and reconnect** to clear it.
+This also serves two components of one application that do not know about
+each other — for example, two plugins of one host application, each with
+its own Stack. Give each component a distinct, stable `persistence_id`.
 
-Connections are restored one at a time, so the first of a same-key pair
-is genuinely the sole claimant at the moment it loads: it adopts the
-stored credential and begins serving on it before the second exists. When
-the second is restored and claims the key, that adoption is retracted —
-the first connection is refused at its next credential operation and
-signs in again, which binds it to whoever actually signs in.
+Set the value once per Stack with Rust `StackBuilder::persistence_id`,
+Python `Stack(persistence_id=...)`, C `ovstorage_set_stack_persistence_id`,
+or C++ `Stack::set_persistence_id`.
+For stacks loaded from TOML, set `persistence_id` per connection in each
+`[ovstorage.connections.config]` table. Python `Stack.from_config()` does
+not accept a stack-level `persistence_id` option.
 
-The bound on that: the first connection keeps serving on the adopted
-credential from its adoption until its **next credential operation**,
-which with a valid access token is typically up to that token's lifetime.
-It is not invalidated the instant the sibling appears. Setting
-`persistence_id` prevents the window entirely, because the two
-connections never derive the same key in the first place.
+Eligibility follows the connection
+request's `backend_kind`: its backend schema must declare `persistence_id`,
+regardless of the target layer, which may be a wrapper. Rust and Python use
+the Rust `StackBuilder` to discover these schemas from registered backend
+factories and backend kinds listed by attached layers, including wrappers.
+C and C++ copy backend kind names and schema eligibility from each registry
+supplied to `ovstorage_add_layer_to_stack`; factories pinned by declared layers
+take priority.
+A registered backend kind does not need its own layer to receive injection.
+A kind outside those copied snapshots receives no injection in C or C++.
+An explicit per-connection value,
+including an empty string, takes precedence over the stack-level value.
+`StackBuilder::connection_config_defaults` applies only to kinds whose
+registered backend factory declares every default key. For those kinds, a
+default `persistence_id`, including an empty string, takes precedence over
+the stack-level value. In Rust and Python, a kind exposed solely by an
+attached handle receives no host defaults, so its declared `persistence_id`
+can still receive the stack-level value. An explicit per-connection
+`persistence_id` and a host default for that key are mutually exclusive:
+using both rejects the connection with `InvalidArgument`, even if their
+values match or are empty, regardless of backend eligibility.
+The kind name for this plugin is `omniverse-storage-service`.
 
-Worth stating plainly, because it bounds what any amount of machinery can
-do here: without `persistence_id` the system has **no information**
-distinguishing the two connections. Detecting the collision when the
-sibling appears and forcing both to re-authenticate is the best available
-answer, not a way-station to a better one.
+When component Stacks are attached inside an outer Stack, eligible connection
+and probe requests that lack `persistence_id` inherit the outer Stack's value
+first. The attached Stacks preserve that key, so their distinct stack-level
+values do not separate these requests. Leave the outer Stack's value unset
+or supply the intended per-connection value explicitly to retain distinct
+component IDs. This applies to requests traversing the outer Stack; it does
+not change connections already created in an inner Stack or requests sent
+directly to it.
 
+If an inner Stack supplies `persistence_id` through
+`connection_config_defaults`, it rejects connections and probes carrying
+an outer-injected or explicit value with `InvalidArgument`, even if the
+values match or are empty. To use the inner default, leave the outer value
+unset and omit the per-connection key.
 
-That detection is process-local, and it is the only mechanism that
-covers a missing `persistence_id`. Two applications running as one OS
-user each see themselves as the sole claimant of a shared key, and the
-stored identity record cannot separate them either: the second process
-warm-continues on the stored lineage, so it authenticates as that
-lineage's owner and verification passes. **Set `persistence_id` whenever
-one discovery URL and OIDC client serve more than one account** — it is
-the only discriminator that holds across processes.
+The secret store is the source of truth. At each refresh wake, the connection
+re-reads its durable record under the host's cross-process refresh lock:
 
-A stored refresh token is keyed on the discovery URL, the OIDC client
-and `persistence_id`, and the entry carries the identity record above.
-An entry that cannot be attributed to an account is not adoptable: the
-connection prompts for one interactive sign-in, after which the entry
-is written and bound in place and warm continuation resumes. A record
-naming
-no identity at all is refused the same way, and never written: if a
-deployment's provider issues opaque access tokens *and* its
-`oidc_client_name` is empty, nothing about the account can be recorded,
-so no credential is persisted and each start signs in again. Set
-`oidc_client_name` to give the entry a durable lineage. A `persistence_id`
-does not substitute here: it separates the keys, but the record stored
-under each still has to name the account it belongs to.
+- **Unchanged:** use the current refresh token when a grant is due.
+- **Changed:** adopt the stored credential and its expirations. A usable access
+  token can serve requests immediately. If the stored access cannot be used,
+  a working connection keeps its current access and remembers a rotated refresh
+  credential only when the sign-in generation is unchanged. A new sign-in
+  generation requires a grant before adopting the new credential, even while
+  the current access still works. Within one sign-in, it grants when its access
+  needs refreshing, after a 401, or while parked.
+- **Gone:** stop using the removed refresh token. If the access-token expiry is
+  known, keep serving until that deadline, then wait for a new sign-in. Without
+  a known expiry, the token can keep serving until the server rejects it;
+  deletion alone sets no client-side deadline.
+- **Read failed:** preserve the in-memory credential and retry later; a failed
+  read does not mean the record is gone.
+
+A refresh writes the complete record atomically only if the stored generation
+still matches the one it read. A connection with no stored record writes only
+if the key is still absent. This compare-and-swap is emulated with a read and
+write under the existing host refresh lock, without a plugin ABI extension.
+A conflict preserves the peer's record; the connection adopts that record
+instead of overwriting it. A completed interactive sign-in publishes the
+chosen credential unconditionally under the same lock.
+
+Adoption performs no account identity check. A process restarting with this
+key also resumes whichever credential the store holds; a running connection
+uses the same rule. For connections to the same endpoint and client,
+`persistence_id` is the only account separator and the credential-sharing
+boundary. Giving two different accounts the same `persistence_id` is an
+operator configuration error: either connection can adopt the other's account.
+Use distinct, stable values for accounts that must stay separate.
+
+This applies across processes as well as across Stacks. A daemon and a CLI
+sharing the same durable key converge on whatever credential the store holds.
+If another process removes it, a connection with a known access-token expiry
+keeps serving until that deadline, then waits for a new sign-in. Without a known
+expiry, it can keep serving until the server rejects the token. The timer keeps
+checking the store, parks at most once per episode, and never latches
+`AuthFailed` or permanently fails the connection. A later stored credential can
+resume it. A parked connection with a stable key observes the store every
+`min_refresh_delay` (30 seconds by default), including before its first stored
+credential. An authenticated connection without a known access-token expiry
+uses this cadence only after it has held a stored credential.
+An unchanged record on these observation wakes does not trigger a grant.
+A working connection also observes a changed refresh-only record from the same
+sign-in without granting or writing another generation. A new sign-in generation
+triggers adoption on the next observation wake, so a shared daemon follows a
+CLI's account change without waiting for a 401.
+
+If a connection has never held a stored credential, its first sign-in can
+succeed only in memory when persistence fails. Without a known access expiry,
+this authenticated state has no store-observation or persistence-retry timer,
+even with persistence debt. It does not automatically discover a peer sign-in.
+After restoring storage, sign in again to establish a stored credential; a
+successful recovery triggered by a backend authentication error can also
+persist it. After a restart, another sign-in is needed if the store contains no
+usable credential.
+
+Upgrading from the legacy single-field layout requires one interactive sign-in.
+The legacy `refresh_token` and `identity_binding` fields are never read or
+migrated into the stored pair. Writing the new pair during sign-in leaves
+these fields in place under the same key; a later durable delete or purge
+removes them.
+
+A real trust boundary requires process separation. The broker provides a
+process boundary but is
+[not recommended for new deployments](plugin-broker.md#broker-storage-plugin-kind-broker).
+There is no recommended broker-based path for new deployments. Existing
+deployments can use the [broker operator guide](../broker-operator/README.md),
+with separate `ovstorage-broker` deployments for separate trust scopes.
+`persistence_id` provides credential hygiene within an application, not
+isolation from code sharing its process.
 
 Because `interactive` gathers no credential fields, cold-start authentication
 runs through the plugin's `authenticate(...)` entry point. The host
@@ -503,7 +856,59 @@ redirect) or `Headless` (RFC 8628 device flow). Both surface
 `AuthEvent` updates the host can render to the user. The result is
 an `OAuthToken` the host installs as the connection's credentials.
 
-**Precondition shape**
+### Token reads by the stack owner
+
+A connection reached through discovery reports the realm `discovery:<discovery root>/` in `Connection.realm`; a direct-endpoint connection reports none. The stack owner's credential authority (`ovstorage_get_access_token`, `ovstorage::CredentialAuthority::token_for`) reads the connection's current OIDC access token, refreshing it first when it is inside the connection's refresh skew, and `ovstorage_watch_tokens` reports each change: `Rotated` when a sign-in, refresh, or credential update installs a new access token, and `Revoked` when the connection parks after a rejected refresh, is removed, or is closed. A host-supplied static bearer is not an access token the plugin manages, so a read answers `Unsupported`; a parked connection answers `AuthRequired`. The refresh token never leaves the plugin.
+
+### Signing out
+
+Signing out has two host-facing operations:
+
+1. **Drop the local session:** drop or close the Stack. Nothing durable
+   changes; another connection can resume the stored credential.
+2. **Forget the stored credential on this machine:** call
+   `remove_connection`. It deletes the stored credential only for a
+   plugin-owned sign-in. A connection using a host-supplied bundle removes
+   nothing. A stored credential from an earlier plugin-owned sign-in is kept
+   when the host bundle is supplied and when `remove_connection` runs; remove
+   that credential separately from the host's secret store, retaining the
+   generation watermark described below. For a plugin-owned connection, the
+   credential may remain stored if another live connection in the same
+   connection set shares its stable id, or if the durable delete fails; the
+   latter failure is recorded but does not make removal fail. A successful
+   removal therefore does not guarantee that the
+   durable credential was deleted. When deletion runs and succeeds, the
+   stored credential is gone from this machine. This does not revoke tokens
+   already issued: they remain valid at the identity provider
+   until they expire, and other processes on this machine may keep serving
+   until their access tokens expire or the server rejects them. To invalidate
+   credentials at the provider, use its revocation or account tools.
+
+Deletion retains the non-secret `oauth_pair_generation` entry under the same
+key. This generation watermark prevents a later sign-in from reusing a deleted
+pair's generation, so a stale refresh cannot overwrite it. Keep the watermark
+when cleaning up secret-store entries. If deletion encounters an unreadable
+generation, it retains an exhausted watermark and future writes to that key
+fail closed with `CredentialUnavailable` (`OAuth pair generation exhausted`).
+Interactive sign-in can still succeed and serve requests from memory, but its
+credential is not saved; restarting requires another sign-in. The logs report
+`interactive refresh-token persist failed; durable store not updated (memory authoritative)`
+on target `ovstorage.omniverse_storage_service.auth`, and
+`interactive credential reconciliation failed` on target `ovstorage.connection`.
+After removing the corrupt credential, choose a new `persistence_id` and sign in
+again to resume durable storage.
+
+### Reads under service overload
+
+When the service sheds load, the plugin retries `stat`, `read`, `get_latest_version`, `check_access`, and listings of objects or versions. For either kind of listing, one budget covers opening the stream and receiving its first entry. Once the caller receives an entry, subsequent errors go directly to the caller. The plugin retries only `Transient` (for example, gRPC `UNAVAILABLE` with “reset reason: overflow”) and `ResourceExhausted` (gRPC `RESOURCE_EXHAUSTED`). It returns `DeadlineExceeded` immediately. Writes and all other mutations get one attempt under this policy.
+
+The plugin makes up to five attempts, including the first. If an attempt takes at least 5 s and fails, the plugin returns the error without starting another attempt. Without a server hint, the plugin uses full jitter, choosing a random wait between zero and 100 ms before the first retry and doubling the upper bound for each subsequent retry. These waits total at most 1.5 s. If retries end in an overload error, the caller receives the service’s last error with the attempt count.
+
+The service can set the wait with `grpc-retry-pushback-ms` in milliseconds or, when that header is absent, `Retry-After` in whole seconds or as an HTTP date. The plugin caps each wait at 5 s, for at most 20 s of waiting between attempts. If `grpc-retry-pushback-ms` is negative, exceeds 2,147,483,647, or fails to parse as an integer, retries stop. When a streaming read fails during establishment, a retry hint in the final gRPC status takes precedence over one in the initial response headers.
+
+When a host `retry` layer retries the request, the plugin makes one attempt per call. That layer owns the only retry budget and uses its own backoff. Server pushback does not apply in this configuration. To turn off overload retries, configure that layer with `max_attempts = 1`.
+
+### Precondition shape
 
 The Storage API wire carries opaque `ResourceIdentity` values as
 precondition tokens. In this plugin, `encoded_identity` is an etag:
@@ -516,12 +921,18 @@ The service may mint different identities for the same bytes, but `Strong`
 requires only the other direction: equal tokens identify equal bytes. A
 non-empty encoded identity is therefore declared `Strong` in object metadata;
 that declaration follows the service contract rather than the opaque token's
-spelling. The plugin maps the Layer precondition fields onto the wire directly;
-it does not pre-`Stat` just to compare the current head when the caller already
-supplied the etag/identity token:
+spelling. Read pins compare with the current address; mutation preconditions
+map onto the service's conditional fields:
 
-- `ReadOptions::if_match` — `Option<String>` etag, forwarded as
-  `ReadRequest.resource_identity.encoded_identity`.
+- `ReadOptions::if_match` — `Option<String>` etag, compared with the identity
+  returned by `ReadFromAddress` as soon as its first frame names it, before
+  the client waits for a body or redirect frame. A mismatch returns
+  `PreconditionFailed` with the observed identity in `new_etag`, even when the
+  stream then fails. An answer without an identity returns its bytes without
+  enforcing the pin.
+  For a redirect, `Read(resource_identity)` binds the transfer to the observed
+  immutable version; this RPC alone selects retained versions and does not
+  test whether the address still names them.
 - `DeleteOptions::if_match` — `Option<String>` etag, forwarded as
   `DeleteRequest.previous_version.encoded_identity`.
 - `UpdateMetadataOptions::if_match` — returns `Unsupported`; the Storage API
@@ -550,24 +961,39 @@ supplied the etag/identity token:
 The etag is opaque to the Layer and is used only for optimistic
 concurrency. Version selection and version listing use addresses:
 Storage API `VersionInfo.resource_address` is the version-pinned address the
-plugin returns as `ObjectInfo.address`. If the Omniverse Storage Service rejects or can no
-longer read a supplied identity, the plugin maps that failure to
-`ObjectModified`; it does not reinterpret `ResourceIdentity` as an
-address query parameter.
+plugin returns as `ObjectInfo.address`. If the Omniverse Storage Service refuses
+a supplied read or copy source identity, the plugin reports `PreconditionFailed`
+with `ErrorContext::Identity { new_etag: None }`; it does not reinterpret
+`ResourceIdentity` as an address query parameter.
 
 Under `StatOptions::versioned_address` / `ListOptions::versioned_address`,
-`stat` and `list` obtain the newest `VersionInfo.resource_address` for each
-file through `VersioningService.EnumerateVersions` — one call per object,
-per file entry on `list`, where a failed lookup fails the page (the policy
-the `full_metadata` metadata fetch follows) — and return it verbatim as
-`ObjectInfo.versioned_address`. The selected `VersionInfo.resource_info`
-supplies the entry's etag, size and mtime, so the facts describe the version
-the pin names even when a write lands between the two calls; the address and
-kind stay the caller's, and a `full_metadata` merge lands on top. An address
-the service rejects as already a version address is echoed with the `Stat`
-facts it already describes; an object with no versions answers `None`;
-subfolders answer `None`. With the flag clear the field is `None`, because
-`Stat` and `ListStat` carry no version.
+`stat`, `list` and `list_stream` obtain a `VersionInfo.resource_address` for
+each file through `VersioningService.EnumerateVersions` — one call per object,
+per file entry on list, where a failed lookup fails the call. When the request names `USER_METADATA` or `MODIFIED_BY` and has a non-empty identity from `Stat` / `ListStat`, the plugin
+selects the version with that same identity, even if enumeration observes a
+newer head. If that identity is absent from the version stream, the original
+facts and identity metadata are returned without a pin. If neither field is requested, or if there is no observed identity, the newest version is
+selected. The selected `VersionInfo.resource_info` supplies the entry's etag,
+size and mtime, so the pin, facts and identity-keyed metadata describe the same
+version; the address and kind stay the caller's. The pin is returned verbatim
+as `ObjectInfo.versioned_address`. An address the service rejects as already
+a version address is echoed with the `Stat` facts it already describes; an
+object with no versions answers `None`; subfolders answer `None`. With the
+flag clear the field is `None`, because `Stat` and `ListStat` carry no version
+address.
+
+The Storage API has no folder `Stat`: its S3 backend rejects `x/`, and
+the conformance suite requires `NOT_FOUND` for a folder addressed as `x`.
+The plugin skips `Stat` for a trailing-slash address and probes with one
+`FileFolderService.ListStat` call on the trailing-slash URI, reading at most
+one frame before dropping the stream. A slash-less address costs one `Stat`,
+plus the same probe only if `Stat` answers `NOT_FOUND`. A successful probe,
+including an empty stream, returns `ObjectKind::Directory`; probe `NOT_FOUND`
+stays `NotFound`. The returned address keeps the caller's spelling, and a
+folder's `versioned_address` is `None`. When the request names `USER_METADATA` or `MODIFIED_BY`, one additional
+`MetadataService.GetMetadata` call on the trailing-slash URI runs concurrently
+with the folder probe and supplies metadata merged as for files;
+`InvalidArgument` or `Unimplemented` means no metadata, as it does for files.
 
 **Version address shape**
 
@@ -604,19 +1030,19 @@ returns it unchanged.
 | Layer method | gRPC RPC |
 |------------|----------|
 | `instantiate` | `CapabilitiesService.ListTopLevelAddresses` (after HTTP service discovery, or directly against a configured gRPC endpoint) |
-| `stat` | `FileObjectService.Stat`; plus `VersioningService.EnumerateVersions` when `StatOptions::versioned_address` is set |
+| `stat` | `FileObjectService.Stat` for a slash-less address; a trailing-slash address skips `Stat`, and it or a `Stat` answering `NOT_FOUND` triggers a one-frame `FileFolderService.ListStat` probe of the trailing-slash address, returning `ObjectKind::Directory` (`NOT_FOUND` stays `NotFound`); plus `VersioningService.EnumerateVersions` for files when `StatOptions::versioned_address` is set; plus, when `fields` includes `USER_METADATA` or `MODIFIED_BY`, `MetadataService.GetMetadata` at the caller's address (in parallel with `Stat`) and at the identity `Stat` returned, merged with the identity's keys winning, or on the trailing-slash URI for a folder |
 | `read` | `FileObjectService.ReadFromAddress` (server-stream); chunks → `ReadResult::Stream`, `Redirect` → `ReadResult::Redirect` |
 | `write` / `write_stream` | `FileObjectService.Write` (bidi); inline body, single `ResourceInfo` response |
 | `write_redirect` + `continue_write` | `FileObjectService.Write` returning `WriteRedirect` (single PUT) or `MultipartUpload` (parts), finalized via `CompleteRedirectUpload` / `CompleteMultipartUpload`; aborts via `AbortMultipartUpload` |
 | `delete` | `FileObjectService.Delete` |
-| `list` | `FileFolderService.ListStat` (server-stream); plus one `VersioningService.EnumerateVersions` per file entry when `ListOptions::versioned_address` is set |
+| `list` | `FileFolderService.ListStat` (server-stream); plus one `VersioningService.EnumerateVersions` per file entry when `ListOptions::versioned_address` is set; plus, when `fields` includes `USER_METADATA` or `MODIFIED_BY`, two concurrent `MetadataService.GetMetadata` reads per file entry (its address and its identity), merged as for `stat` |
 | `list_versions` | `VersioningService.EnumerateVersions` (server-stream; requires `resource_address`); each item's `versioned_address` is its own address |
 | `get_latest_version` | `VersioningService.EnumerateVersions` with `versions_order` selection; `FileObjectService.Stat` fallback when the service rejects an already version-pinned address; `versioned_address` is the returned address |
 | `create_directory` / `delete_directory` | `FileFolderService.CreateFolder` / `DeleteFolder` |
 | `copy` / `rename` | `FileObjectService.Copy` / `Move` |
 | `update_metadata` | `MetadataService.UpdateMetadata` (one RPC per key) |
-| `check_access` | `FileObjectService.Stat` to resolve the object, then `MetadataService.GetMetadata` for the `acl` user-metadata key (list of `read` / `write` / `admin` strings) |
-| `watch_directory` | `EventConsumerService.ConsumeNonDurableEvents` (bidi stream, filter on `omni.storage.{,dir_}{created,deleted}`) |
+| `check_access` | `FileObjectService.Stat` to resolve the object, then `MetadataService.GetMetadata` for the `acl` user-metadata key at the address and at the identity `Stat` returned, the identity's value winning (list of `read` / `write` / `admin` strings) |
+| `watch_directory` | Non-recursive only: `recursive: true` returns `Unsupported` before any request. `EventConsumerService.ConsumeNonDurableEvents` (live bidi stream, `STARTS_WITH_LAZY` prefix filter on `omni.storage.{,dir_}{created,deleted}`); the service reconnect token stays private to this subscription, and a continuity gap emits `Lapsed` so callers relist, except a change missed while a watch moves to a new bearer (see *Directory watching on a direct endpoint*); transient and capacity faults, a clean close and a broker cancel are re-subscribed, and an `Err` item is the stream's last, on which the host re-opens the watch and re-lists |
 | `watch_address_roots` | `CapabilitiesService.ListTopLevelAddresses`, single `Snapshot` (no delta feed today) |
 
 **`user_metadata` on a write lands in a second stage, and the object
@@ -628,6 +1054,57 @@ plugin writes the object, then issues one
 unchanged, so the service's own naming rules apply on top of the
 portable subset in
 [User-metadata keys](CONFORMANCE.md#user-metadata-keys).
+
+Post-commit annotations (`WriteOptions.user_metadata` and
+`WriteOptions.message` after inline write, single-redirect completion,
+and multipart completion, plus `CopyOptions.message` and
+`RenameOptions.message` after `Copy` and `Move`) are sent to the
+committed location the commit RPC returned — on the current wire, the
+response's `ResourceIdentity` (`encoded_identity`, standing in for the
+committed `ResourceAddress` + etag pair) — rather than the caller's
+destination address, which means "latest" and can land on a newer
+version if another write commits in between. When a commit response
+carries no identity (or an empty `encoded_identity`), the post-commit
+stage falls back to the destination resource address, degrading the same
+way `stat` and `list` do when `ResourceInfo` carries no identity.
+
+The metadata service keys metadata by the URI it is given: a versioned
+location (the identity a commit or `Stat` returns) holds per-version keys,
+and the caller's address holds versionless ones. A stat or list requesting `USER_METADATA` or `MODIFIED_BY` therefore reads metadata from both addresses. `stat` sends `GetMetadata` at the caller's
+address in parallel with `Stat`, then `GetMetadata` at the identity
+`Stat` returned; `list` and `list_stream` send the same two reads per
+file entry, concurrently, using the entry's address and identity. The
+two results are merged, and on a duplicate key the identity's value wins
+over the address's. When there is no identity (or an empty
+`encoded_identity`), or it equals the address, only the address's keys
+are returned, which is how the post-commit stage degrades too. A folder
+`stat` reads only the trailing-slash URI, concurrently with the existence
+probe; folders provide no identity. Either read answering
+`INVALID_ARGUMENT` or `UNIMPLEMENTED` contributes no keys; other errors
+fail the call.
+
+On the Storage API's filesystem reference service (the release bundle's
+`filesystem_example`), identity-keyed
+and address-keyed metadata are separate stores: a `GetMetadata` at the
+plain address returns none of the keys written at an identity, and a new
+version's identity starts with none of the previous version's keys. Post-
+commit annotations therefore round-trip only through the layered reads
+above (`stat` and `list` requesting either metadata field, and `check_access`); a
+caller that sends its own `GetMetadata` at the plain address does not see
+them, and after an overwrite they stay with the version they were
+written for.
+
+`check_access` reads the `acl` key the same way: at the caller's address
+and, concurrently, at the identity `Stat` returned, with the identity's
+value winning. `update_metadata` (including its read-back) addresses
+`MetadataService` with the URI the caller gave, version selector
+included. Because version
+selectors in Storage API addresses are opaque to the plugin,
+`update_metadata` forwards the caller's address as given without a
+client-side pinned-address guard, and whether a key is scoped per
+version or versionless (including `acl`, `modified_by`, `created_by`,
+and `x_ov_message`) belongs to the metadata service rather than the
+plugin.
 
 **A caller key that does not land fails the write with
 `PartialCompletion`.** The error carries `ErrorContext::Partial` naming
@@ -649,10 +1126,18 @@ so the same call fails the same way every time. There the choice is to
 accept the object without those keys or to route to a deployment whose
 metadata service exists — retrying is a loop.
 
-Re-apply the keys with `update_metadata` where that applies, or re-read
-them with a
-full-metadata `stat` (the ordinary stat conversion leaves
-`user_metadata` unset) to see which landed.
+Re-read the keys with a `stat` requesting `USER_METADATA` (the ordinary stat
+conversion leaves `user_metadata` unset) to see which landed for the
+version it reports. With a returned identity, the keys that landed
+belong to that identity, so a `stat` at the bare address shows them only
+while the committed version is still the latest. `update_metadata`
+patches the address as given: repairing at a bare address changes the
+annotation to versionless scope, where it can remain visible after a
+later overwrite without identity-keyed metadata. Re-apply keys this way
+only if versionless scope is acceptable. External serialization cannot
+make a bare-address repair version-exact; version-exact repair requires
+the committed version's metadata URI, which the `PartialCompletion`
+error does not carry.
 
 Two failures are deliberately not surfaced to the caller. A failure
 confined to the reserved `ovstorage_` namespace — `ovstorage_modified_by`
@@ -748,7 +1233,8 @@ RPC returns `PermissionDenied` if the storage server refuses;
 The backend starts from static support for `writes_are_atomic`,
 `supports_server_side_copy`, `supports_server_side_rename`,
 `supports_atomic_rename`, `supports_write`, `supports_write_stream`,
-`supports_write_redirect`, `supports_delete`, `supports_list`,
+`supports_write_redirect`, `supports_delete`, `supports_if_match_delete`,
+`supports_list`,
 `supports_native_metadata_patch`, `supports_version_listing`,
 `supports_access_check`, and `supports_watch_directory`. Per
 top-level address, it probes `GetFolderMode` to set directory
@@ -757,22 +1243,76 @@ capabilities and `GetOptimisticLockingSupport` to set
 the plugin keeps the descriptor defaults.
 
 A connection configured with a direct gRPC endpoint does not advertise
-`supports_watch_directory` at all, since the service that serves it
-cannot be located without discovery.
+`supports_watch_directory` unless `notification_address` is set.
 
-For a discovery connection the `watch_directory_kinds` set is
+For a discovery connection or a direct connection with
+`notification_address` set, the `watch_directory_kinds` set is
 `{created, deleted}` — the Omniverse
 Storage Service emits no `modified` or `metadata_changed` events for
 non-durable subscriptions, so the backend declares those off to avoid
 host dispatch surprise.
 
+`wants_list_backed_stat` is advertised: a `ListStat` entry carries the
+same identity fields as a `Stat` answer (the resource identity as a strong
+etag, the size and the modification time), so a `metadata_cache` above the
+connection may answer a plain object `stat` from the parent folder's listing,
+found or missing. The root declares `SIZE`, `MTIME` and `ETAG` in `list_entry_fields`, so a stat that asks for any of them, such as the USD resolver's, can be answered from the listing. `ResourceInfo` makes each of them optional, so an item that lacks one the stat asks for (or is listed without `resource_info` at all) is described by `Stat`. A direct `Stat` resolves these same three fields, including their absence, without an additional metadata request. A cached file entry can answer for requested values the listing supplied. A stat requesting `versioned_address` never fetches a listing, though a cached listing with the same flag can answer a plain field request.
+Without the bit, each probe of a missing object costs a `Stat` and then the
+trailing-slash `ListStat` folder probe.
+
+Two shapes always reach `Stat`. A path-suffixed version address such as
+`dir/scene.usd;2` (any `;` in the object's name, percent-encoded or not)
+names a version the folder's listing does not hold, since the listing shows
+only the live `scene.usd`; answering from it would report an existing
+version as missing. And a `ListStat` item without `resource_info` proves
+the object exists but carries no etag, size or modification time, so the
+listing does not stand in for its `stat`. The listing still answers absence
+for every name it does not hold.
+
 Notably **not** advertised (false): `supports_no_overwrite_write`,
-`supports_recursive_list`, `wants_list_backed_stat`,
+`supports_recursive_list`,
 `populates_subdirectory_metadata`,
 `populates_effective_permissions_on_stat`,
 `supports_metadata_rewrite_emulation`. The recursive-list gap means
 the host falls back to repeated one-level listings for subtree
 traversal.
+
+Recursive directory watching is **not supported**. A `watch_directory`
+with `recursive: true` returns `Unsupported` before any request is
+sent: a storage service can refuse the deep-prefix (`STARTS_WITH_GREEDY`)
+filter a recursive subscription needs. `Capabilities` has no bit for
+recursive watching, so this page is where the limit is advertised;
+`supports_watch_directory` covers non-recursive watches only. A host
+that needs a subtree watches each directory in it non-recursively.
+Those watches cover only the directories they were opened on, so the
+host keeps the set current itself:
+
+- **Setup.** Open each directory's watch, the subtree root included,
+  before listing that directory, so a change made during setup arrives
+  as an event instead of falling between the listing and the watch.
+  Reconcile the events seen during setup with the listings.
+- **A new subdirectory** arrives as a `Created` event on its parent's
+  watch. The event does not say the address is a directory, so the host
+  stats it. If it is one, the host opens a watch on it, then lists it to
+  catch anything created before that watch opened.
+- **A deleted directory.** On a `Deleted` event for a watched directory
+  the host drops its watch and the watches of every directory under it.
+- **A lapse.** On a `Lapsed` or a final `Err` item the host re-lists the
+  subtree and reconciles its watches with what it finds.
+- **A failed step**, during setup or afterwards. When a stat, a listing
+  or a watch open finds the directory gone (`NotFound`) or not a
+  directory, the host drops it from the set and goes on with the rest.
+  Any other failure of one of those steps is recovered by retrying the
+  step with backoff, or by re-listing the parent as on `Lapsed`. Each
+  failed step on each address has its own bound, which its retries and
+  re-lists both count against. It resets only when that same step on
+  that same address succeeds, so neither a successful re-list nor a
+  success elsewhere in the subtree starts it over. The bound belongs to
+  the address for the life of the subtree watch: an address dropped on
+  `NotFound` and re-added by a later listing keeps its count. When any
+  bound is reached, the subtree watch has failed: the host closes its
+  watches and reports the error, as the plugin ends a watch with a final
+  `Err`.
 
 The statically-advertised bits describe what the **protocol** offers,
 not what the connected deployment implements. A service that has not
@@ -789,9 +1329,7 @@ Credentials live in `SecretBundle::oauth` and are redacted in
 `Debug` output. The bearer-token interceptor is the only place the
 plaintext access token is read *on the request path*; it's installed
 into the `tonic::transport::Channel`'s request layer and not exposed
-elsewhere in the plugin's API. The connection driver also decodes the
-token during a grant, to check the identity a session authenticates as
-against the one the stored credential is bound to. Operators who route private prefixes to this
+elsewhere in the plugin's API. Operators who route private prefixes to this
 backend must trust the Omniverse Storage Service's TLS configuration and the
 OIDC issuer; the plugin does not pin server certificates beyond the
 default rustls root-cert store.

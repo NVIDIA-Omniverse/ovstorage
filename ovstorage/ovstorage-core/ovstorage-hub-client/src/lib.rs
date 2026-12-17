@@ -48,7 +48,7 @@ pub(crate) mod wire;
 #[cfg(any(test, feature = "fake-hub"))]
 pub mod fake;
 
-pub use client::{HubCacheClient, ReadHandle, WriteHandle};
+pub use client::{HubCacheClient, ReadHandle, Settlement, SubmittedRemove, WriteHandle};
 pub use keys::{HubKey, KeyScheme, hub_key};
 pub use types::{
     DEFAULT_HUB_ENDPOINT, HubClientConfig, HubError, HubResultCode, ReadOpen, WriteOpen,

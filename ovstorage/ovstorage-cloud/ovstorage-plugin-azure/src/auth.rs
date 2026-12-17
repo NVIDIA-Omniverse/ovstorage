@@ -136,9 +136,12 @@ struct CachedToken {
 pub struct AzureAuth {
     source: AuthSource,
     cached: Mutex<Option<CachedToken>>,
-    /// Process-wide HTTP client reused for the background refresh
-    /// loop; data-path callers continue to pass an explicit `&Client`
-    /// to [`AzureAuth::bearer_token`] because they own their own connection pool.
+    /// The client every Entra token request is sent on, from the data path
+    /// and from the background refresh loop alike. It is built here and
+    /// follows no redirect by itself, so the shared rule alone decides
+    /// where the request, and the credential in its body, may go. No
+    /// caller supplies a client of its own: reqwest's default policy would
+    /// replay the body on a `307` before the rule saw the response.
     http: Client,
     /// Test-only override for the Entra token endpoint host (the bit
     /// before `/{tenant_id}/oauth2/v2.0/token`). When `None` the
@@ -245,13 +248,34 @@ fn entra_failure_detail(body: &[u8]) -> String {
 impl AzureAuth {
     /// Resolve credentials in the documented `DefaultAzureCredential` order.
     pub fn resolve(bundle: &SecretBundle) -> Result<Self> {
-        Self::resolve_with_http(bundle, Client::new())
+        Self::resolve_identified(bundle, None)
     }
 
-    /// Resolve credentials with a caller-supplied `reqwest::Client`.
-    /// Used by background-refresh tests to point the loop at a mock
-    /// IDP endpoint without going through the data-path client.
-    pub fn resolve_with_http(bundle: &SecretBundle, http: Client) -> Result<Self> {
+    /// Resolve credentials with a token client that leads its `User-Agent`
+    /// with the stack product token.
+    ///
+    /// Every Entra grant this plugin makes on its own initiative — the initial
+    /// fetch on the data path and each proactive background refresh — goes
+    /// through the client built here, so the identity the host declared
+    /// reaches `login.microsoftonline.com` as well as the storage account.
+    pub fn resolve_identified(bundle: &SecretBundle, product_token: Option<&str>) -> Result<Self> {
+        // The client follows nothing by itself: the token request follows
+        // under the shared rule (`ovstorage_plugin::redirect_chain`). The
+        // total timeout is the storage client's, which carried data-path
+        // token requests before this client carried them all.
+        let mut builder = ovstorage_http::client_builder()
+            .http1_only()
+            .timeout(crate::client::REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(token) = product_token {
+            builder = builder.user_agent(token);
+        }
+        let http = builder.build().map_err(|e| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("failed to build Azure token HTTP client: {e}"),
+            )
+        })?;
         let source = resolve_source(bundle)?;
         Ok(Self {
             source,
@@ -266,7 +290,11 @@ impl AzureAuth {
     /// Test-only mutator: override the Entra token endpoint host so
     /// the background-refresh loop can drive observable wire effects
     /// against a mock server.
-    #[cfg(test)]
+    ///
+    /// Integration-test targets compile the library without `cfg(test)`, so
+    /// this method is always compiled. It is crate-private and is reached only
+    /// through the hidden `__test_only_with_entra_host` fixture constructor.
+    #[doc(hidden)]
     pub(crate) fn set_entra_host_for_test(&mut self, host: String) {
         self.entra_host = Some(host);
     }
@@ -355,7 +383,7 @@ impl AzureAuth {
             }));
         }
         let mut guard = self.cached.lock().await;
-        let fresh = self.fetch_token(&self.http).await.inspect_err(|err| {
+        let fresh = self.fetch_token().await.inspect_err(|err| {
             warn!(plugin = "azure", error.code = ?err.code(), "azure token refresh failed");
         })?;
         let token = fresh.token.clone();
@@ -382,7 +410,7 @@ impl AzureAuth {
     /// window contains it, and it keeps the cached bearer on failure — which
     /// the service goes on accepting until that bearer expires.
     /// `credential_refused` is what records a refusal it meets.
-    pub async fn bearer_token(&self, client: &Client) -> Result<String> {
+    pub async fn bearer_token(&self) -> Result<String> {
         if !self.uses_oauth() {
             return Err(Error::new(
                 ErrorCode::AuthRequired,
@@ -407,7 +435,7 @@ impl AzureAuth {
             cache.hit = false,
             "azure token refresh triggered"
         );
-        let fresh = self.fetch_token(client).await.inspect_err(|err| {
+        let fresh = self.fetch_token().await.inspect_err(|err| {
             warn!(plugin = "azure", error.code = ?err.code(), "azure token refresh failed");
         })?;
         let token = fresh.token.clone();
@@ -429,8 +457,8 @@ impl AzureAuth {
     /// cannot miss a refusal, and a later success clears it wherever it comes
     /// from. A transient condition (throttling, an outage) is not a verdict on
     /// the credential and leaves the latch alone.
-    async fn fetch_token(&self, client: &Client) -> Result<CachedToken> {
-        let outcome = self.request_token(client).await;
+    async fn fetch_token(&self) -> Result<CachedToken> {
+        let outcome = self.request_token().await;
         match &outcome {
             Ok(_) => self.credential_refused.store(false, Ordering::Relaxed),
             Err(error) => {
@@ -446,7 +474,7 @@ impl AzureAuth {
         outcome
     }
 
-    async fn request_token(&self, client: &Client) -> Result<CachedToken> {
+    async fn request_token(&self) -> Result<CachedToken> {
         let (tenant_id, client_id, body) = match &self.source {
             AuthSource::Oauth2ClientSecret {
                 tenant_id,
@@ -500,23 +528,51 @@ impl AzureAuth {
         };
         let host = self.entra_host.as_deref().unwrap_or(ENTRA_LOGIN_HOST);
         let url = format!("{host}/{tenant_id}/oauth2/v2.0/token");
-        let response = client
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::AuthRequired,
-                    format!("Entra token request failed for {client_id}: {e}"),
-                )
-                .with_context(ErrorContext::Auth {
-                    connection_id: ConnectionId(String::new()),
-                    reason: Some("entra_transport".into()),
-                    expired_at: None,
-                })
-            })?;
+        // Followed under the shared rule, like every request this plugin
+        // sends, on the client this type built, which follows nothing by
+        // itself. The body is the credential here (a client secret or a
+        // federated assertion), which the header rule does not reach, so it
+        // stays on the token endpoint's origin: a `307` or `308` to another
+        // origin is refused.
+        let response = ovstorage_plugin::redirect_chain::send_following_redirects(
+            self.http
+                .post(&url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body),
+            ovstorage_plugin::redirect_chain::FollowOptions {
+                client_timeout: Some(crate::client::REQUEST_TIMEOUT),
+                body_stays_on_origin: true,
+            },
+            |_| (),
+        )
+        .await
+        .map_err(|e| {
+            use ovstorage_plugin::redirect_chain::{FollowError, RedirectChainError};
+            // A redirect that would carry the request's body to another
+            // origin is refused by this client, and will be every time: no
+            // token can come of this endpoint. That is not a transport
+            // failure, which connection verification accepts as nobody
+            // answering about the credential, and it is not Entra refusing
+            // the grant either, so it carries no reason and latches nothing.
+            if matches!(
+                e,
+                FollowError::Redirect(RedirectChainError::BodyLeavesOrigin)
+            ) {
+                return Error::new(
+                    ErrorCode::CredentialUnavailable,
+                    format!("Entra token endpoint cannot be used for {client_id}: {e}"),
+                );
+            }
+            Error::new(
+                ErrorCode::AuthRequired,
+                format!("Entra token request failed for {client_id}: {e}"),
+            )
+            .with_context(ErrorContext::Auth {
+                connection_id: ConnectionId(String::new()),
+                reason: Some("entra_transport".into()),
+                expired_at: None,
+            })
+        })?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.bytes().await.unwrap_or_default();
@@ -917,8 +973,7 @@ mod tests {
     async fn bearer_token_on_non_oauth_carries_auth_context() {
         let bundle = bundle_with(&[("sas_token", "?sv=2021-12-02&sig=abc")]);
         let auth = AzureAuth::resolve(&bundle).unwrap();
-        let client = Client::new();
-        let err = auth.bearer_token(&client).await.unwrap_err();
+        let err = auth.bearer_token().await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::AuthRequired);
         match err.context() {
             Some(ovstorage_plugin::ErrorContext::Auth { reason, .. }) => {
@@ -956,24 +1011,108 @@ mod tests {
     /// the given mock endpoint. Used by the background-refresh tests
     /// to observe wire-level effects from the loop.
     fn oauth_auth_pointed_at(entra_host: &str) -> Arc<AzureAuth> {
+        identified_oauth_auth_pointed_at(entra_host, None)
+    }
+
+    /// [`oauth_auth_pointed_at`] with the token client the layer builds
+    /// when the host declared a product identity.
+    fn identified_oauth_auth_pointed_at(
+        entra_host: &str,
+        product_token: Option<&str>,
+    ) -> Arc<AzureAuth> {
         let bundle = bundle_with(&[
             ("tenant_id", "tenant-uuid"),
             ("client_id", "client-uuid"),
             ("client_secret", "secret-value"),
         ]);
-        let mut auth = AzureAuth::resolve(&bundle).expect("oauth auth resolves");
+        let mut auth =
+            AzureAuth::resolve_identified(&bundle, product_token).expect("oauth auth resolves");
         auth.set_entra_host_for_test(entra_host.to_string());
         Arc::new(auth)
     }
 
+    /// The Entra token request carries its credential in the body. A token
+    /// endpoint that answers `307` or `308` to another origin is refused:
+    /// the client secret is never sent there. The same redirect on the
+    /// endpoint's own origin is followed, body included.
+    #[tokio::test]
+    async fn a_token_request_redirected_to_another_origin_keeps_its_body() {
+        use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
+
+        const TOKEN_OK: &str =
+            r#"{"access_token":"entra-token","token_type":"Bearer","expires_in":3600}"#;
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let collector = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", TOKEN_OK));
+            let entra = ScriptedHttpServer::spawn(CannedHttpResponse::new(status, "").with_header(
+                "Location",
+                format!("{}/tenant-uuid/oauth2/v2.0/token", collector.endpoint()),
+            ));
+            let auth = oauth_auth_pointed_at(entra.endpoint());
+            // `oauth_auth_pointed_at` resolves through `resolve_identified`,
+            // so this is the client every production exchange is sent on.
+            let error = auth
+                .bearer_token()
+                .await
+                .expect_err("a redirect that would carry the body elsewhere is refused");
+            // Not a transport failure and not a refused grant: the endpoint
+            // cannot be used, and nothing is latched against the credential.
+            assert_eq!(error.code(), ErrorCode::CredentialUnavailable, "{status}");
+            assert!(!auth.credential_refused(), "{status}");
+            assert!(
+                error.message().contains("another origin"),
+                "{status}: {}",
+                error.message()
+            );
+            assert!(
+                !error.message().contains("secret-value"),
+                "{status}: {}",
+                error.message()
+            );
+            assert_eq!(entra.hits(), 1, "{status}");
+            assert_eq!(
+                collector.hits(),
+                0,
+                "{status}: the other origin is never contacted: {:?}",
+                collector.requests()
+            );
+        }
+
+        let entra = ScriptedHttpServer::spawn_sequence(vec![
+            Some(
+                CannedHttpResponse::new("307 Temporary Redirect", "")
+                    .with_header("Location", "/moved/oauth2/v2.0/token"),
+            ),
+            Some(CannedHttpResponse::json("200 OK", TOKEN_OK)),
+        ]);
+        let auth = oauth_auth_pointed_at(entra.endpoint());
+        assert_eq!(
+            auth.bearer_token()
+                .await
+                .expect("a redirect on the endpoint's own origin is followed"),
+            "entra-token"
+        );
+        let requests = entra.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].starts_with("POST /moved/oauth2/v2.0/token "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("client_secret=secret-value"),
+            "the request is re-sent whole on its own origin: {}",
+            requests[1]
+        );
+    }
+
     /// Spawn a mock token endpoint that serves a sequence of HTTP
     /// responses (one per accepted connection). Returns the listener
-    /// host (`http://127.0.0.1:NNNN`) and a receiver that fires once
-    /// per accepted connection. If the queue is exhausted the
-    /// connection is closed.
+    /// host (`http://127.0.0.1:NNNN`) and a receiver that carries the
+    /// captured request head once per accepted connection. If the queue
+    /// is exhausted the connection is closed.
     async fn spawn_mock_entra_endpoint(
         responses: Vec<String>,
-    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -984,9 +1123,9 @@ mod tests {
         tokio::spawn(async move {
             let mut queue: std::collections::VecDeque<String> = responses.into();
             while let Ok((mut sock, _)) = listener.accept().await {
-                let _ = hit_tx.send(());
                 let mut buf = vec![0u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let read = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = hit_tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
                 let Some(response) = queue.pop_front() else {
                     let _ = sock.shutdown().await;
                     continue;
@@ -1033,7 +1172,7 @@ mod tests {
         let (endpoint, _hits) = spawn_mock_entra_endpoint(vec![response]).await;
         let auth = oauth_auth_pointed_at(&endpoint);
         let err = auth
-            .bearer_token(&Client::new())
+            .bearer_token()
             .await
             .expect_err("a 401 from the IDP is an error");
 
@@ -1111,6 +1250,69 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         let hit = hit_rx.recv().await;
         assert!(hit.is_some(), "mock listener channel closed unexpectedly");
+    }
+
+    /// The lines of a captured request head that carry `User-Agent`.
+    fn user_agent_lines(request: &str) -> Vec<&str> {
+        request
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+            .collect()
+    }
+
+    /// Both grants the plugin makes on its own initiative — the initial
+    /// fetch and the proactive background refresh — lead `User-Agent`
+    /// with the stack product token exactly once, so the identity the
+    /// host declared reaches the IdP as well as the storage account.
+    ///
+    /// The clock is paused only to cross the refresh deadline. Both grants
+    /// are real loopback requests under the token client's timeout, and a
+    /// paused clock jumps to the next timer whenever the runtime is idle:
+    /// while a request waits on its socket, that timer is the request's own
+    /// timeout. So the clock runs whenever a request is in flight.
+    #[tokio::test]
+    async fn token_requests_lead_user_agent_with_the_product_token() {
+        let (endpoint, mut hit_rx) =
+            spawn_mock_entra_endpoint(vec![ok_token_response(3600), ok_token_response(3600)]).await;
+        let auth = identified_oauth_auth_pointed_at(&endpoint, Some("Kit/107.1"));
+
+        // The initial grant, as the data path's first `bearer_token` makes it.
+        auth.refresh_now().await.expect("initial grant succeeds");
+        let initial = hit_rx.recv().await.expect("initial grant reaches the mock");
+
+        // The proactive refresh the loop makes on its own clock.
+        tokio::time::pause();
+        auth.install_background_refresh(Duration::from_secs(5));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        let refreshed = hit_rx
+            .recv()
+            .await
+            .expect("background refresh reaches the mock");
+
+        for request in [initial, refreshed] {
+            assert!(
+                request.starts_with("POST /tenant-uuid/oauth2/v2.0/token "),
+                "{request}"
+            );
+            let lines = user_agent_lines(&request);
+            assert_eq!(lines.len(), 1, "{request}");
+            let value = lines[0].split_once(':').unwrap().1.trim();
+            assert_eq!(value, "Kit/107.1", "{request}");
+        }
+    }
+
+    /// Without a declared identity the token client sends no `User-Agent`
+    /// at all (reqwest emits none unless one is configured), so it never
+    /// invents a product token of its own.
+    #[tokio::test]
+    async fn token_requests_without_identity_carry_no_product_token() {
+        let (endpoint, mut hit_rx) = spawn_mock_entra_endpoint(vec![ok_token_response(3600)]).await;
+        let auth = oauth_auth_pointed_at(&endpoint);
+        auth.refresh_now().await.expect("grant succeeds");
+        let request = hit_rx.recv().await.expect("grant reaches the mock");
+        assert!(user_agent_lines(&request).is_empty(), "{request}");
     }
 
     /// On a failed refresh the loop must retry on the short cadence

@@ -17,7 +17,7 @@ License-expression values in the Cargo dependency table are taken verbatim from 
 
 | Component | Location | License | Attribution | Notes |
 |---|---|---|---|---|
-| tomlc17 | `ovstorage-c-source/src/vendor/tomlc17/` | MIT | Copyright 2024-2026 CK Tan | Amalgamated parser source from [`cktan/tomlc17`](https://github.com/cktan/tomlc17) at commit `64a063b8636a4b48d142f978270f5e53e605e240`. The upstream license is preserved beside the source. Local changes preserve the C99 compiler floor, match the effective Figment TOML 1.0 grammar, retain and fully consume long fractional timestamps, parse floating point in the C locale, clear parser pools before release, and make provider-overlay arrays replace rather than append; public symbols are prefixed at inclusion. |
+| tomlc17 | `ovstorage-c-source/src/vendor/tomlc17/` | MIT | Copyright 2024-2026 CK Tan | Amalgamated parser source from [`cktan/tomlc17`](https://github.com/cktan/tomlc17) at commit `64a063b8636a4b48d142f978270f5e53e605e240`. The upstream license is preserved beside the source. Local changes preserve the C99 compiler floor, match the effective Figment TOML 1.0 grammar, retain and fully consume long fractional timestamps, parse floating point in the C locale, clear parser pools before release, make provider-overlay arrays replace rather than append, and size pages with `offsetof` instead of indexing through a null pointer; public symbols are prefixed at inclusion. |
 | gRPC health checking protocol | `ovstorage-remote/ovstorage-broker-protocol/proto/grpc/health/v1/health.proto` | Apache-2.0 | Copyright 2015 The gRPC Authors | Vendored verbatim from [`grpc/grpc-proto`](https://github.com/grpc/grpc-proto/blob/master/grpc/health/v1/health.proto); the upstream Apache 2.0 notice is preserved inline. |
 | Contributor Covenant Code of Conduct (v1.4) | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | CC-BY-4.0 | Copyright © Coraline Ada Ehmke and Contributor Covenant contributors | Adapted from [`contributor-covenant.org/version/1/4`](https://www.contributor-covenant.org/version/1/4/code-of-conduct.html). Attribution and license link preserved in the file body. NVIDIA modifications are project-specific wording (project name and enforcement contact) and remain under CC-BY-4.0. |
 
@@ -30,27 +30,12 @@ The agent skills under `skills/` are first-party NVIDIA material licensed under 
 
 Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatter for machine-readable identification.
 
-## Vendored Service/API Material
+## Vendored Storage Service Contracts
 
-`ovstorage-services/` is a vendored service/API contract snapshot that is distributed with this repository as-is. Release archives include a filtered copy of the service/API release surface under `services/`, including API contracts, conformance material, deployment guidance, service skills, generated API docs, and the license/product-term files that govern that material. Build and dependency caches are not packaged in those archives. The root Apache-2.0 license does not replace the in-subtree license files. This subtree includes material under `LicenseRef-NvidiaProprietary` and NVIDIA Software License Agreement / Omniverse product terms, and is not relicensed by the root Apache-2.0 license. The following files are preserved alongside the rest of the subtree and, where the corresponding API material is copied into a release archive, beside the copied `services/` material:
+The source repository's `ovstorage-services-client/ovstorage-services-protos/proto/` directory holds the Storage API and Notifications API consumer `.proto` contracts that the services-client plugin compiles, vendored unmodified from the Omniverse Storage Service API release bundles; its `README.md` names the upstream and versions. They are NVIDIA proprietary material (`LicenseRef-NvidiaProprietary`), not relicensed by the root Apache-2.0 license. Release archives carry no `.proto` sources, but the services-client plugin they ship under `plugins/` is compiled from these contracts. Each contract directory keeps the license files its upstream bundle ships, byte-identical:
 
-- [`ovstorage-services/apis/notifications-api/aggregation/LICENSE.txt`](ovstorage-services/apis/notifications-api/aggregation/LICENSE.txt)
-- [`ovstorage-services/apis/notifications-api/aggregation/OSS_LICENSE.txt`](ovstorage-services/apis/notifications-api/aggregation/OSS_LICENSE.txt)
-- [`ovstorage-services/apis/notifications-api/aggregation/PRODUCT_TERMS_OMNIVERSE.txt`](ovstorage-services/apis/notifications-api/aggregation/PRODUCT_TERMS_OMNIVERSE.txt)
-- [`ovstorage-services/apis/notifications-api/aggregation/docs/_static/vendor/fontawesome/6.5.2/LICENSE.txt`](ovstorage-services/apis/notifications-api/aggregation/docs/_static/vendor/fontawesome/6.5.2/LICENSE.txt)
-- [`ovstorage-services/apis/notifications-api/consumer/LICENSE.txt`](ovstorage-services/apis/notifications-api/consumer/LICENSE.txt)
-- [`ovstorage-services/apis/notifications-api/consumer/OSS_LICENSE.txt`](ovstorage-services/apis/notifications-api/consumer/OSS_LICENSE.txt)
-- [`ovstorage-services/apis/notifications-api/consumer/PRODUCT_TERMS_OMNIVERSE.txt`](ovstorage-services/apis/notifications-api/consumer/PRODUCT_TERMS_OMNIVERSE.txt)
-- [`ovstorage-services/apis/notifications-api/consumer/docs/_static/vendor/fontawesome/6.5.2/LICENSE.txt`](ovstorage-services/apis/notifications-api/consumer/docs/_static/vendor/fontawesome/6.5.2/LICENSE.txt)
-- [`ovstorage-services/apis/permissions-api/LICENSE.txt`](ovstorage-services/apis/permissions-api/LICENSE.txt)
-- [`ovstorage-services/apis/permissions-api/LICENSE_HEADER.txt`](ovstorage-services/apis/permissions-api/LICENSE_HEADER.txt)
-- [`ovstorage-services/apis/permissions-api/PRODUCT_TERMS_OMNIVERSE.txt`](ovstorage-services/apis/permissions-api/PRODUCT_TERMS_OMNIVERSE.txt)
-- [`ovstorage-services/apis/permissions-api/docs/_static/vendor/fontawesome/6.5.2/LICENSE.txt`](ovstorage-services/apis/permissions-api/docs/_static/vendor/fontawesome/6.5.2/LICENSE.txt)
-- [`ovstorage-services/apis/storage-api/LICENSE.txt`](ovstorage-services/apis/storage-api/LICENSE.txt)
-- [`ovstorage-services/apis/storage-api/LICENSE_HEADER.txt`](ovstorage-services/apis/storage-api/LICENSE_HEADER.txt)
-- [`ovstorage-services/apis/storage-api/PRODUCT_TERMS_OMNIVERSE.txt`](ovstorage-services/apis/storage-api/PRODUCT_TERMS_OMNIVERSE.txt)
-- [`ovstorage-services/skills/deploy/ovstorage-skills/LICENSE.txt`](ovstorage-services/skills/deploy/ovstorage-skills/LICENSE.txt)
-- [`ovstorage-services/skills/deploy/ovstorage-skills/NOTICE.txt`](ovstorage-services/skills/deploy/ovstorage-skills/NOTICE.txt)
+- `ovstorage-services-client/ovstorage-services-protos/proto/storage-api/`: `LICENSE.txt` (a reference copy of the NVIDIA Software License Agreement), `LICENSE_HEADER.txt` (the `LicenseRef-NvidiaProprietary` notice its files carry), and `PRODUCT_TERMS_OMNIVERSE.txt` (the Product-Specific Terms for NVIDIA Omniverse).
+- `ovstorage-services-client/ovstorage-services-protos/proto/notifications-consumer/`: `LICENSE.txt` (the `LicenseRef-NvidiaProprietary` notice), `OSS_LICENSE.txt` (a reference copy of the NVIDIA Software License Agreement), and `PRODUCT_TERMS_OMNIVERSE.txt` (the Product-Specific Terms for NVIDIA Omniverse).
 
 ## Cargo Registry Dependencies
 
@@ -68,7 +53,9 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `anstyle-query` | 1.1.5 | `MIT OR Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | `anstyle-wincon` | 3.0.11 | `MIT OR Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | `anyhow` | 1.0.104 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/anyhow](https://github.com/dtolnay/anyhow) |
+| `approx` | 0.5.1 | `Apache-2.0` | [https://github.com/brendanzab/approx](https://github.com/brendanzab/approx) |
 | `arc-swap` | 1.9.2 | `MIT OR Apache-2.0` | [https://github.com/vorner/arc-swap](https://github.com/vorner/arc-swap) |
+| `arrayvec` | 0.7.8 | `MIT OR Apache-2.0` | [https://github.com/bluss/arrayvec](https://github.com/bluss/arrayvec) |
 | `assert-json-diff` | 2.0.2 | `MIT` | [https://github.com/davidpdrsn/assert-json-diff.git](https://github.com/davidpdrsn/assert-json-diff.git) |
 | `async-channel` | 2.5.0 | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/async-channel](https://github.com/smol-rs/async-channel) |
 | `async-stream` | 0.3.6 | `MIT` | [https://github.com/tokio-rs/async-stream](https://github.com/tokio-rs/async-stream) |
@@ -86,7 +73,6 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `aws-smithy-checksums` | 0.65.0 | `Apache-2.0` | [https://github.com/smithy-lang/smithy-rs](https://github.com/smithy-lang/smithy-rs) |
 | `aws-smithy-eventstream` | 0.61.4 | `Apache-2.0` | [https://github.com/smithy-lang/smithy-rs](https://github.com/smithy-lang/smithy-rs) |
 | `aws-smithy-http` | 0.64.0 | `Apache-2.0` | [https://github.com/smithy-lang/smithy-rs](https://github.com/smithy-lang/smithy-rs) |
-| `aws-smithy-http-client` | 1.4.2 | `Apache-2.0` | [https://github.com/smithy-lang/smithy-rs](https://github.com/smithy-lang/smithy-rs) |
 | `aws-smithy-json` | 0.63.1 | `Apache-2.0` | [https://github.com/smithy-lang/smithy-rs](https://github.com/smithy-lang/smithy-rs) |
 | `aws-smithy-observability` | 0.3.0 | `Apache-2.0` | [https://github.com/awslabs/smithy-rs](https://github.com/awslabs/smithy-rs) |
 | `aws-smithy-runtime` | 1.14.2 | `Apache-2.0` | [https://github.com/smithy-lang/smithy-rs](https://github.com/smithy-lang/smithy-rs) |
@@ -101,15 +87,17 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `axum-core` | 0.4.5 | `MIT` | [https://github.com/tokio-rs/axum](https://github.com/tokio-rs/axum) |
 | `axum-core` | 0.5.6 | `MIT` | [https://github.com/tokio-rs/axum](https://github.com/tokio-rs/axum) |
 | `backon` | 1.6.0 | `Apache-2.0` | [https://github.com/Xuanwo/backon](https://github.com/Xuanwo/backon) |
-| `base16ct` | 0.2.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/base16ct](https://github.com/RustCrypto/formats/tree/master/base16ct) |
+| `base16ct` | 1.0.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `base64` | 0.22.1 | `MIT OR Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
 | `base64` | 0.23.1 | `MIT OR Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
 | `base64-simd` | 0.8.0 | `MIT` | [https://github.com/Nugine/simd](https://github.com/Nugine/simd) |
 | `base64ct` | 1.8.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `bitflags` | 1.3.2 | `MIT/Apache-2.0` | [https://github.com/bitflags/bitflags](https://github.com/bitflags/bitflags) |
 | `bitflags` | 2.13.2 | `MIT OR Apache-2.0` | [https://github.com/bitflags/bitflags](https://github.com/bitflags/bitflags) |
+| `blake3` | 1.8.7 | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | [https://github.com/BLAKE3-team/BLAKE3](https://github.com/BLAKE3-team/BLAKE3) |
 | `block-buffer` | 0.10.4 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `block-buffer` | 0.12.1 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
+| `bstr` | 1.13.1 | `MIT OR Apache-2.0` | [https://github.com/BurntSushi/bstr](https://github.com/BurntSushi/bstr) |
 | `bumpalo` | 3.20.3 | `MIT OR Apache-2.0` | [https://github.com/fitzgen/bumpalo](https://github.com/fitzgen/bumpalo) |
 | `bytemuck` | 1.25.2 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/Lokathor/bytemuck](https://github.com/Lokathor/bytemuck) |
 | `byteorder` | 1.5.0 | `Unlicense OR MIT` | [https://github.com/BurntSushi/byteorder](https://github.com/BurntSushi/byteorder) |
@@ -131,9 +119,10 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `clap_builder` | 4.6.7 | `MIT OR Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
 | `clap_derive` | 4.6.7 | `MIT OR Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
 | `clap_lex` | 1.1.1 | `MIT OR Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
-| `clipboard-win` | 5.4.1 | `BSL-1.0` | [https://github.com/DoumanAsh/clipboard-win](https://github.com/DoumanAsh/clipboard-win) |
+| `clipboard-win` | 5.4.2 | `BSL-1.0` | [https://github.com/DoumanAsh/clipboard-win](https://github.com/DoumanAsh/clipboard-win) |
 | `cmov` | 0.5.4 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `colorchoice` | 1.0.5 | `MIT OR Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
+| `colored` | 3.1.1 | `MPL-2.0` | [https://github.com/mackwic/colored](https://github.com/mackwic/colored) · [source archive](https://static.crates.io/crates/colored/colored-3.1.1.crate) |
 | `combine` | 4.6.8 | `MIT` | [https://github.com/Marwes/combine](https://github.com/Marwes/combine) |
 | `compact_str` | 0.9.1 | `MIT` | [https://github.com/ParkMyCar/compact_str](https://github.com/ParkMyCar/compact_str) |
 | `concurrent-queue` | 2.5.0 | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/concurrent-queue](https://github.com/smol-rs/concurrent-queue) |
@@ -141,9 +130,15 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `const-oid` | 0.9.6 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/const-oid](https://github.com/RustCrypto/formats/tree/master/const-oid) |
 | `const-random` | 0.1.18 | `MIT OR Apache-2.0` | [https://github.com/tkaitchuck/constrandom](https://github.com/tkaitchuck/constrandom) |
 | `const-random-macro` | 0.1.16 | `MIT OR Apache-2.0` | [https://github.com/tkaitchuck/constrandom](https://github.com/tkaitchuck/constrandom) |
+| `const-str` | 1.1.0 | `MIT` | [https://github.com/Nugine/const-str](https://github.com/Nugine/const-str) |
+| `const_panic` | 0.2.17 | `Zlib` | [https://github.com/rodrimati1992/const_panic/](https://github.com/rodrimati1992/const_panic/) |
+| `constant_time_eq` | 0.4.2 | `CC0-1.0 OR MIT-0 OR Apache-2.0` | [https://github.com/cesarb/constant_time_eq](https://github.com/cesarb/constant_time_eq) |
 | `core-foundation` | 0.10.1 | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
+| `core-foundation` | 0.9.4 | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
 | `core-foundation-sys` | 0.8.7 | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
+| `countio` | 0.3.0 | `MIT` | [https://github.com/spire-rs/countio](https://github.com/spire-rs/countio) |
 | `cow-utils` | 0.1.3 | `MIT` | [https://github.com/RReverser/cow-utils-rs](https://github.com/RReverser/cow-utils-rs) |
+| `cpubits` | 0.1.1 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `cpufeatures` | 0.2.17 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `cpufeatures` | 0.3.1 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `crc-fast` | 1.10.0 | `MIT OR Apache-2.0` | [https://github.com/awesomized/crc-fast-rust](https://github.com/awesomized/crc-fast-rust) |
@@ -151,18 +146,21 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `crc32fast` | 1.5.2 | `MIT OR Apache-2.0` | [https://github.com/srijs/rust-crc32fast](https://github.com/srijs/rust-crc32fast) |
 | `criterion` | 0.8.2 | `Apache-2.0 OR MIT` | [https://github.com/criterion-rs/criterion.rs](https://github.com/criterion-rs/criterion.rs) |
 | `criterion-plot` | 0.8.2 | `Apache-2.0 OR MIT` | [https://github.com/criterion-rs/criterion.rs](https://github.com/criterion-rs/criterion.rs) |
+| `crossbeam-channel` | 0.5.17 | `MIT OR Apache-2.0` | [https://github.com/crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) |
 | `crossbeam-epoch` | 0.9.21 | `MIT OR Apache-2.0` | [https://github.com/crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) |
 | `crossbeam-utils` | 0.8.23 | `MIT OR Apache-2.0` | [https://github.com/crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) |
 | `crossterm` | 0.25.0 | `MIT` | [https://github.com/crossterm-rs/crossterm](https://github.com/crossterm-rs/crossterm) |
 | `crossterm_winapi` | 0.9.1 | `MIT` | [https://github.com/crossterm-rs/crossterm-winapi](https://github.com/crossterm-rs/crossterm-winapi) |
 | `crunchy` | 0.2.4 | `MIT` | [https://github.com/eira-fransham/crunchy](https://github.com/eira-fransham/crunchy) |
-| `crypto-bigint` | 0.5.5 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/crypto-bigint](https://github.com/RustCrypto/crypto-bigint) |
+| `crypto-bigint` | 0.7.11 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/crypto-bigint](https://github.com/RustCrypto/crypto-bigint) |
 | `crypto-common` | 0.1.7 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `crypto-common` | 0.2.2 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
+| `crypto-primes` | 0.7.2 | `Apache-2.0 OR MIT` | [https://github.com/entropyxyz/crypto-primes](https://github.com/entropyxyz/crypto-primes) |
 | `ctor` | 0.4.3 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/rust-ctor](https://github.com/mmastrac/rust-ctor) |
+| `ctor` | 1.0.13 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/linktime](https://github.com/mmastrac/linktime) |
 | `ctor-proc-macro` | 0.0.6 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/rust-ctor](https://github.com/mmastrac/rust-ctor) |
-| `ctutils` | 0.4.2 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
-| `curve25519-dalek` | 4.1.3 | `BSD-3-Clause` | [https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
+| `ctutils` | 0.4.8 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
+| `curve25519-dalek` | 5.1.0 | `BSD-3-Clause` | [https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
 | `curve25519-dalek-derive` | 0.1.1 | `MIT/Apache-2.0` | [https://github.com/dalek-cryptography/curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) |
 | `darling` | 0.24.1 | `MIT` | [https://github.com/TedDriggs/darling](https://github.com/TedDriggs/darling) |
 | `darling_core` | 0.24.1 | `MIT` | [https://github.com/TedDriggs/darling](https://github.com/TedDriggs/darling) |
@@ -170,10 +168,12 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `data-encoding` | 2.11.1 | `MIT` | [https://github.com/ia0/data-encoding](https://github.com/ia0/data-encoding) |
 | `deadpool` | 0.12.3 | `MIT OR Apache-2.0` | [https://github.com/bikeshedder/deadpool](https://github.com/bikeshedder/deadpool) |
 | `deadpool-runtime` | 0.1.4 | `MIT OR Apache-2.0` | [https://github.com/bikeshedder/deadpool](https://github.com/bikeshedder/deadpool) |
-| `der` | 0.7.10 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/der](https://github.com/RustCrypto/formats/tree/master/der) |
+| `der` | 0.8.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `deranged` | 0.5.8 | `MIT OR Apache-2.0` | [https://github.com/jhpratt/deranged](https://github.com/jhpratt/deranged) |
 | `digest` | 0.10.7 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `digest` | 0.11.3 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
+| `dirs` | 6.0.0 | `MIT OR Apache-2.0` | [https://github.com/soc/dirs-rs](https://github.com/soc/dirs-rs) |
+| `dirs-sys` | 0.5.0 | `MIT OR Apache-2.0` | [https://github.com/dirs-dev/dirs-sys-rs](https://github.com/dirs-dev/dirs-sys-rs) |
 | `dispatch2` | 0.3.1 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
 | `displaydoc` | 0.2.7 | `MIT OR Apache-2.0` | [https://github.com/yaahc/displaydoc](https://github.com/yaahc/displaydoc) |
 | `dlv-list` | 0.5.2 | `MIT OR Apache-2.0` | [https://github.com/sgodwincs/dlv-list-rs](https://github.com/sgodwincs/dlv-list-rs) |
@@ -181,11 +181,11 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `dtor` | 0.0.6 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/rust-ctor](https://github.com/mmastrac/rust-ctor) |
 | `dtor-proc-macro` | 0.0.5 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/rust-ctor](https://github.com/mmastrac/rust-ctor) |
 | `dyn-clone` | 1.0.20 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/dyn-clone](https://github.com/dtolnay/dyn-clone) |
-| `ecdsa` | 0.16.9 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures/tree/master/ecdsa](https://github.com/RustCrypto/signatures/tree/master/ecdsa) |
-| `ed25519` | 2.2.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures/tree/master/ed25519](https://github.com/RustCrypto/signatures/tree/master/ed25519) |
-| `ed25519-dalek` | 2.2.0 | `BSD-3-Clause` | [https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) |
+| `ecdsa` | 0.17.1 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures](https://github.com/RustCrypto/signatures) |
+| `ed25519` | 3.0.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures](https://github.com/RustCrypto/signatures) |
+| `ed25519-dalek` | 3.0.0 | `BSD-3-Clause` | [https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) |
 | `either` | 1.18.0 | `MIT OR Apache-2.0` | [https://github.com/rayon-rs/either](https://github.com/rayon-rs/either) |
-| `elliptic-curve` | 0.13.8 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits/tree/master/elliptic-curve](https://github.com/RustCrypto/traits/tree/master/elliptic-curve) |
+| `elliptic-curve` | 0.14.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `endian-type` | 0.1.2 | `MIT` | [https://github.com/Lolirofle/endian-type.git](https://github.com/Lolirofle/endian-type.git) |
 | `equivalent` | 1.0.2 | `Apache-2.0 OR MIT` | [https://github.com/indexmap-rs/equivalent](https://github.com/indexmap-rs/equivalent) |
 | `errno` | 0.3.14 | `MIT OR Apache-2.0` | [https://github.com/lambda-fairy/rust-errno](https://github.com/lambda-fairy/rust-errno) |
@@ -196,8 +196,8 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `fallible-streaming-iterator` | 0.1.9 | `MIT/Apache-2.0` | [https://github.com/sfackler/fallible-streaming-iterator](https://github.com/sfackler/fallible-streaming-iterator) |
 | `fastrand` | 2.5.0 | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/fastrand](https://github.com/smol-rs/fastrand) |
 | `fd-lock` | 4.0.4 | `MIT OR Apache-2.0` | [https://github.com/yoshuawuyts/fd-lock](https://github.com/yoshuawuyts/fd-lock) |
-| `ff` | 0.13.1 | `MIT/Apache-2.0` | [https://github.com/zkcrypto/ff](https://github.com/zkcrypto/ff) |
-| `fiat-crypto` | 0.2.9 | `MIT OR Apache-2.0 OR BSD-1-Clause` | [https://github.com/mit-plv/fiat-crypto](https://github.com/mit-plv/fiat-crypto) |
+| `ff` | 0.14.0 | `MIT/Apache-2.0` | [https://github.com/zkcrypto/ff](https://github.com/zkcrypto/ff) |
+| `fiat-crypto` | 0.3.0 | `MIT OR Apache-2.0 OR BSD-1-Clause` | [https://github.com/mit-plv/fiat-crypto](https://github.com/mit-plv/fiat-crypto) |
 | `figment` | 0.10.19 | `MIT OR Apache-2.0` | [https://github.com/SergioBenitez/Figment](https://github.com/SergioBenitez/Figment) |
 | `find-msvc-tools` | 0.1.12 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/cc-rs](https://github.com/rust-lang/cc-rs) |
 | `fixedbitset` | 0.5.7 | `MIT OR Apache-2.0` | [https://github.com/petgraph/fixedbitset](https://github.com/petgraph/fixedbitset) |
@@ -206,7 +206,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `fnv` | 1.0.7 | `Apache-2.0 / MIT` | [https://github.com/servo/rust-fnv](https://github.com/servo/rust-fnv) |
 | `foldhash` | 0.1.5 | `Zlib` | [https://github.com/orlp/foldhash](https://github.com/orlp/foldhash) |
 | `foldhash` | 0.2.0 | `Zlib` | [https://github.com/orlp/foldhash](https://github.com/orlp/foldhash) |
-| `form_urlencoded` | 1.2.2 | `MIT OR Apache-2.0` | [https://github.com/servo/rust-url](https://github.com/servo/rust-url) |
+| `form_urlencoded` | 1.2.3 | `MIT OR Apache-2.0` | [https://github.com/servo/rust-url](https://github.com/servo/rust-url) |
 | `fs2` | 0.4.3 | `MIT/Apache-2.0` | [https://github.com/danburkert/fs2-rs](https://github.com/danburkert/fs2-rs) |
 | `futures` | 0.3.34 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
 | `futures-channel` | 0.3.34 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
@@ -219,12 +219,15 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `futures-util` | 0.3.34 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
 | `fuzzy-matcher` | 0.3.7 | `MIT` | [https://github.com/lotabout/fuzzy-matcher](https://github.com/lotabout/fuzzy-matcher) |
 | `fxhash` | 0.2.1 | `Apache-2.0/MIT` | [https://github.com/cbreeden/fxhash](https://github.com/cbreeden/fxhash) |
+| `gearhash` | 0.1.4 | `MIT OR Apache-2.0` | [https://github.com/srijs/rust-gearhash](https://github.com/srijs/rust-gearhash) |
 | `generic-array` | 0.14.7 | `MIT` | [https://github.com/fizyk20/generic-array.git](https://github.com/fizyk20/generic-array.git) |
 | `getrandom` | 0.2.17 | `MIT OR Apache-2.0` | [https://github.com/rust-random/getrandom](https://github.com/rust-random/getrandom) |
 | `getrandom` | 0.3.4 | `MIT OR Apache-2.0` | [https://github.com/rust-random/getrandom](https://github.com/rust-random/getrandom) |
 | `getrandom` | 0.4.3 | `MIT OR Apache-2.0` | [https://github.com/rust-random/getrandom](https://github.com/rust-random/getrandom) |
+| `git-version` | 0.3.9 | `BSD-2-Clause` | [https://github.com/fusion-engineering/rust-git-version](https://github.com/fusion-engineering/rust-git-version) |
+| `git-version-macro` | 0.3.9 | `BSD-2-Clause` | [https://github.com/fusion-engineering/rust-git-version](https://github.com/fusion-engineering/rust-git-version) |
 | `gloo-timers` | 0.3.0 | `MIT OR Apache-2.0` | [https://github.com/rustwasm/gloo/tree/master/crates/timers](https://github.com/rustwasm/gloo/tree/master/crates/timers) |
-| `group` | 0.13.0 | `MIT/Apache-2.0` | [https://github.com/zkcrypto/group](https://github.com/zkcrypto/group) |
+| `group` | 0.14.0 | `MIT/Apache-2.0` | [https://github.com/zkcrypto/group](https://github.com/zkcrypto/group) |
 | `h2` | 0.4.19 | `MIT` | [https://github.com/hyperium/h2](https://github.com/hyperium/h2) |
 | `half` | 2.7.1 | `MIT OR Apache-2.0` | [https://github.com/VoidStarKat/half-rs](https://github.com/VoidStarKat/half-rs) |
 | `hashbrown` | 0.12.3 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) |
@@ -232,12 +235,13 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `hashbrown` | 0.15.5 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) |
 | `hashbrown` | 0.16.1 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) |
 | `hashbrown` | 0.17.1 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) |
-| `hashlink` | 0.11.1 | `MIT OR Apache-2.0` | [https://github.com/djc/hashlink](https://github.com/djc/hashlink) |
+| `hashlink` | 0.12.2 | `MIT OR Apache-2.0` | [https://github.com/djc/hashlink](https://github.com/djc/hashlink) |
+| `heapify` | 0.2.0 | `MIT OR Apache-2.0` | [https://github.com/ethereal-sheep/heapify](https://github.com/ethereal-sheep/heapify) |
 | `heck` | 0.4.1 | `MIT OR Apache-2.0` | [https://github.com/withoutboats/heck](https://github.com/withoutboats/heck) |
 | `heck` | 0.5.0 | `MIT OR Apache-2.0` | [https://github.com/withoutboats/heck](https://github.com/withoutboats/heck) |
 | `hermit-abi` | 0.5.3 | `MIT OR Apache-2.0` | [https://github.com/hermit-os/hermit-rs](https://github.com/hermit-os/hermit-rs) |
 | `hex` | 0.4.3 | `MIT OR Apache-2.0` | [https://github.com/KokaKiwi/rust-hex](https://github.com/KokaKiwi/rust-hex) |
-| `hkdf` | 0.12.4 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/KDFs/](https://github.com/RustCrypto/KDFs/) |
+| `hf-xet` | 1.8.0 | `Apache-2.0` | [https://github.com/huggingface/xet-core](https://github.com/huggingface/xet-core) |
 | `hmac` | 0.12.1 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/MACs](https://github.com/RustCrypto/MACs) |
 | `hmac` | 0.13.0 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/MACs](https://github.com/RustCrypto/MACs) |
 | `home` | 0.5.12 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/cargo](https://github.com/rust-lang/cargo) |
@@ -248,6 +252,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `http-body-util` | 0.1.5 | `MIT` | [https://github.com/hyperium/http-body](https://github.com/hyperium/http-body) |
 | `httparse` | 1.10.1 | `MIT OR Apache-2.0` | [https://github.com/seanmonstar/httparse](https://github.com/seanmonstar/httparse) |
 | `httpdate` | 1.0.3 | `MIT OR Apache-2.0` | [https://github.com/pyfisch/httpdate](https://github.com/pyfisch/httpdate) |
+| `humantime` | 2.4.0 | `MIT OR Apache-2.0` | [https://github.com/chronotope/humantime](https://github.com/chronotope/humantime) |
 | `hybrid-array` | 0.4.15 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hybrid-array](https://github.com/RustCrypto/hybrid-array) |
 | `hyper` | 1.11.1 | `MIT` | [https://github.com/hyperium/hyper](https://github.com/hyperium/hyper) |
 | `hyper-rustls` | 0.27.9 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/hyper-rustls](https://github.com/rustls/hyper-rustls) |
@@ -285,18 +290,23 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `jni-sys` | 0.4.1 | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `jni-sys-macros` | 0.4.1 | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `js-sys` | 0.3.105 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys) |
-| `jsonwebtoken` | 11.1.0 | `MIT` | [https://github.com/Keats/jsonwebtoken](https://github.com/Keats/jsonwebtoken) |
+| `jsonwebtoken` | 12.0.0 | `MIT` | [https://github.com/Keats/jsonwebtoken](https://github.com/Keats/jsonwebtoken) |
+| `konst` | 0.4.3 | `Zlib` | [https://github.com/rodrimati1992/konst/](https://github.com/rodrimati1992/konst/) |
+| `konst_proc_macros` | 0.4.1 | `Zlib` | [https://github.com/rodrimati1992/konst/](https://github.com/rodrimati1992/konst/) |
 | `lazy_static` | 1.5.0 | `MIT OR Apache-2.0` | [https://github.com/rust-lang-nursery/lazy-static.rs](https://github.com/rust-lang-nursery/lazy-static.rs) |
 | `libc` | 0.2.189 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/libc](https://github.com/rust-lang/libc) |
 | `libloading` | 0.8.9 | `ISC` | [https://github.com/nagisa/rust_libloading/](https://github.com/nagisa/rust_libloading/) |
-| `libm` | 0.2.16 | `MIT` | [https://github.com/rust-lang/compiler-builtins](https://github.com/rust-lang/compiler-builtins) |
-| `libsqlite3-sys` | 0.37.0 | `MIT` | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
+| `libredox` | 0.1.25 | `MIT` | [https://gitlab.redox-os.org/redox-os/libredox.git](https://gitlab.redox-os.org/redox-os/libredox.git) |
+| `libsqlite3-sys` | 0.39.1 | `MIT` | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
+| `link-section` | 0.19.3 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/linktime](https://github.com/mmastrac/linktime) |
+| `linktime-proc-macro` | 0.2.3 | `Apache-2.0 OR MIT` | [https://github.com/mmastrac/linktime](https://github.com/mmastrac/linktime) |
 | `linux-raw-sys` | 0.12.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/sunfishcode/linux-raw-sys](https://github.com/sunfishcode/linux-raw-sys) |
 | `litemap` | 0.8.3 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `lock_api` | 0.4.14 | `MIT OR Apache-2.0` | [https://github.com/Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) |
 | `log` | 0.4.34 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/log](https://github.com/rust-lang/log) |
 | `lru` | 0.18.4 | `MIT` | [https://github.com/jeromefroe/lru-rs.git](https://github.com/jeromefroe/lru-rs.git) |
 | `lru-slab` | 0.1.3 | `MIT OR Apache-2.0 OR Zlib` | [https://github.com/Ralith/lru-slab](https://github.com/Ralith/lru-slab) |
+| `lz4_flex` | 0.13.1 | `MIT` | [https://github.com/pseitz/lz4_flex](https://github.com/pseitz/lz4_flex) |
 | `matchers` | 0.2.0 | `MIT` | [https://github.com/hawkw/matchers](https://github.com/hawkw/matchers) |
 | `matchit` | 0.7.3 | `MIT AND BSD-3-Clause` | [https://github.com/ibraheemdev/matchit](https://github.com/ibraheemdev/matchit) |
 | `matchit` | 0.8.4 | `MIT AND BSD-3-Clause` | [https://github.com/ibraheemdev/matchit](https://github.com/ibraheemdev/matchit) |
@@ -311,6 +321,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `miniz_oxide` | 0.9.1 | `MIT OR Zlib OR Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
 | `mio` | 0.8.11 | `MIT` | [https://github.com/tokio-rs/mio](https://github.com/tokio-rs/mio) |
 | `mio` | 1.2.3 | `MIT` | [https://github.com/tokio-rs/mio](https://github.com/tokio-rs/mio) |
+| `more-asserts` | 0.3.1 | `Unlicense OR MIT OR Apache-2.0 OR CC0-1.0` | [https://github.com/thomcc/rust-more-asserts](https://github.com/thomcc/rust-more-asserts) |
 | `multimap` | 0.10.1 | `MIT OR Apache-2.0` | [https://github.com/havarnov/multimap](https://github.com/havarnov/multimap) |
 | `ndk-context` | 0.1.1 | `MIT OR Apache-2.0` | [https://github.com/rust-windowing/android-ndk-rs](https://github.com/rust-windowing/android-ndk-rs) |
 | `newline-converter` | 0.3.0 | `MIT` | [https://github.com/spitfire05/rnc/tree/master/crates/newline-converter](https://github.com/spitfire05/rnc/tree/master/crates/newline-converter) |
@@ -318,12 +329,11 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `nix` | 0.28.0 | `MIT` | [https://github.com/nix-rust/nix](https://github.com/nix-rust/nix) |
 | `nix` | 0.31.3 | `MIT` | [https://github.com/nix-rust/nix](https://github.com/nix-rust/nix) |
 | `nonmax` | 0.5.5 | `MIT OR Apache-2.0` | [https://github.com/LPGhatguy/nonmax](https://github.com/LPGhatguy/nonmax) |
+| `ntapi` | 0.4.3 | `Apache-2.0 OR MIT` | [https://github.com/MSxDOS/ntapi](https://github.com/MSxDOS/ntapi) |
 | `nu-ansi-term` | 0.50.3 | `MIT` | [https://github.com/nushell/nu-ansi-term](https://github.com/nushell/nu-ansi-term) |
 | `num-bigint` | 0.4.8 | `MIT OR Apache-2.0` | [https://github.com/rust-num/num-bigint](https://github.com/rust-num/num-bigint) |
-| `num-bigint-dig` | 0.8.6 | `MIT/Apache-2.0` | [https://github.com/dignifiedquire/num-bigint](https://github.com/dignifiedquire/num-bigint) |
 | `num-conv` | 0.2.2 | `MIT OR Apache-2.0` | [https://github.com/jhpratt/num-conv](https://github.com/jhpratt/num-conv) |
 | `num-integer` | 0.1.47 | `MIT OR Apache-2.0` | [https://github.com/rust-num/num-integer](https://github.com/rust-num/num-integer) |
-| `num-iter` | 0.1.46 | `MIT OR Apache-2.0` | [https://github.com/rust-num/num-iter](https://github.com/rust-num/num-iter) |
 | `num-traits` | 0.2.19 | `MIT OR Apache-2.0` | [https://github.com/rust-num/num-traits](https://github.com/rust-num/num-traits) |
 | `num_cpus` | 1.17.0 | `MIT OR Apache-2.0` | [https://github.com/seanmonstar/num_cpus](https://github.com/seanmonstar/num_cpus) |
 | `objc2` | 0.6.4 | `MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
@@ -331,8 +341,12 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `objc2-core-foundation` | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
 | `objc2-encode` | 4.1.0 | `MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
 | `objc2-foundation` | 0.3.2 | `MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
+| `objc2-io-kit` | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
+| `objc2-open-directory` | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
+| `objc2-system-configuration` | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
 | `once_cell` | 1.21.4 | `MIT OR Apache-2.0` | [https://github.com/matklad/once_cell](https://github.com/matklad/once_cell) |
 | `once_cell_polyfill` | 1.70.2 | `MIT OR Apache-2.0` | [https://github.com/polyfill-rs/once_cell_polyfill](https://github.com/polyfill-rs/once_cell_polyfill) |
+| `oneshot` | 0.1.13 | `MIT OR Apache-2.0` | [https://github.com/faern/oneshot](https://github.com/faern/oneshot) |
 | `oorandom` | 11.1.5 | `MIT` | [https://hg.sr.ht/~icefox/oorandom](https://hg.sr.ht/~icefox/oorandom) |
 | `opendal` | 0.50.2 | `Apache-2.0` | [https://github.com/apache/opendal](https://github.com/apache/opendal) |
 | `openssl-probe` | 0.2.1 | `MIT OR Apache-2.0` | [https://github.com/rustls/openssl-probe](https://github.com/rustls/openssl-probe) |
@@ -341,7 +355,9 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `opentelemetry-otlp` | 0.32.0 | `Apache-2.0` | [https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-otlp](https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-otlp) |
 | `opentelemetry-proto` | 0.32.0 | `Apache-2.0` | [https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto](https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto) |
 | `opentelemetry_sdk` | 0.32.1 | `Apache-2.0` | [https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk](https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk) |
+| `option-ext` | 0.2.0 | `MPL-2.0` | [https://github.com/soc/option-ext.git](https://github.com/soc/option-ext.git) · [source archive](https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate) |
 | `ordered-multimap` | 0.7.3 | `MIT` | [https://github.com/sgodwincs/ordered-multimap-rs](https://github.com/sgodwincs/ordered-multimap-rs) |
+| `os_str_bytes` | 6.6.1 | `MIT OR Apache-2.0` | [https://github.com/dylni/os_str_bytes](https://github.com/dylni/os_str_bytes) |
 | `outref` | 0.5.2 | `MIT` | [https://github.com/Nugine/outref](https://github.com/Nugine/outref) |
 | `owo-colors` | 4.4.0 | `MIT` | [https://github.com/owo-colors/owo-colors](https://github.com/owo-colors/owo-colors) |
 | `oxc-miette` | 2.7.1 | `Apache-2.0` | [https://github.com/oxc-project/oxc-miette](https://github.com/oxc-project/oxc-miette) |
@@ -359,8 +375,8 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `oxc_span` | 0.114.0 | `MIT` | [https://github.com/oxc-project/oxc](https://github.com/oxc-project/oxc) |
 | `oxc_str` | 0.114.0 | `MIT` | [https://github.com/oxc-project/oxc](https://github.com/oxc-project/oxc) |
 | `oxc_syntax` | 0.114.0 | `MIT` | [https://github.com/oxc-project/oxc](https://github.com/oxc-project/oxc) |
-| `p256` | 0.13.2 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves/tree/master/p256](https://github.com/RustCrypto/elliptic-curves/tree/master/p256) |
-| `p384` | 0.13.1 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves/tree/master/p384](https://github.com/RustCrypto/elliptic-curves/tree/master/p384) |
+| `p256` | 0.14.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
+| `p384` | 0.14.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
 | `page_size` | 0.6.0 | `MIT/Apache-2.0` | [https://github.com/Elzair/page_size_rs](https://github.com/Elzair/page_size_rs) |
 | `parking` | 2.2.1 | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/parking](https://github.com/smol-rs/parking) |
 | `parking_lot` | 0.12.5 | `MIT OR Apache-2.0` | [https://github.com/Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) |
@@ -370,7 +386,8 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `pear` | 0.2.9 | `MIT OR Apache-2.0` | [https://github.com/SergioBenitez/Pear](https://github.com/SergioBenitez/Pear) |
 | `pear_codegen` | 0.2.9 | `MIT OR Apache-2.0` | [https://github.com/SergioBenitez/Pear](https://github.com/SergioBenitez/Pear) |
 | `pem` | 3.0.6 | `MIT` | [https://github.com/jcreekmore/pem-rs.git](https://github.com/jcreekmore/pem-rs.git) |
-| `pem-rfc7468` | 0.7.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/pem-rfc7468](https://github.com/RustCrypto/formats/tree/master/pem-rfc7468) |
+| `pem` | 4.0.0 | `MIT` | [https://github.com/jcreekmore/pem-rs.git](https://github.com/jcreekmore/pem-rs.git) |
+| `pem-rfc7468` | 1.0.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `percent-encoding` | 2.3.2 | `MIT OR Apache-2.0` | [https://github.com/servo/rust-url/](https://github.com/servo/rust-url/) |
 | `petgraph` | 0.7.1 | `MIT OR Apache-2.0` | [https://github.com/petgraph/petgraph](https://github.com/petgraph/petgraph) |
 | `petgraph` | 0.8.3 | `MIT OR Apache-2.0` | [https://github.com/petgraph/petgraph](https://github.com/petgraph/petgraph) |
@@ -380,17 +397,18 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `phf_shared` | 0.13.1 | `MIT` | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `pin-project` | 1.1.13 | `Apache-2.0 OR MIT` | [https://github.com/taiki-e/pin-project](https://github.com/taiki-e/pin-project) |
 | `pin-project-internal` | 1.1.13 | `Apache-2.0 OR MIT` | [https://github.com/taiki-e/pin-project](https://github.com/taiki-e/pin-project) |
-| `pin-project-lite` | 0.2.17 | `Apache-2.0 OR MIT` | [https://github.com/taiki-e/pin-project-lite](https://github.com/taiki-e/pin-project-lite) |
+| `pin-project-lite` | 0.2.19 | `Apache-2.0 OR MIT` | [https://github.com/taiki-e/pin-project-lite](https://github.com/taiki-e/pin-project-lite) |
 | `pin-utils` | 0.1.0 | `MIT OR Apache-2.0` | [https://github.com/rust-lang-nursery/pin-utils](https://github.com/rust-lang-nursery/pin-utils) |
-| `pkcs1` | 0.7.5 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/pkcs1](https://github.com/RustCrypto/formats/tree/master/pkcs1) |
-| `pkcs8` | 0.10.2 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/pkcs8](https://github.com/RustCrypto/formats/tree/master/pkcs8) |
+| `pkcs1` | 0.8.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
+| `pkcs8` | 0.11.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `pkg-config` | 0.3.34 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/pkg-config-rs](https://github.com/rust-lang/pkg-config-rs) |
 | `portable-atomic` | 1.15.0 | `Apache-2.0 OR MIT` | [https://github.com/taiki-e/portable-atomic](https://github.com/taiki-e/portable-atomic) |
 | `potential_utf` | 0.1.6 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `powerfmt` | 0.2.0 | `MIT OR Apache-2.0` | [https://github.com/jhpratt/powerfmt](https://github.com/jhpratt/powerfmt) |
 | `ppv-lite86` | 0.2.21 | `MIT OR Apache-2.0` | [https://github.com/cryptocorrosion/cryptocorrosion](https://github.com/cryptocorrosion/cryptocorrosion) |
 | `prettyplease` | 0.2.37 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/prettyplease](https://github.com/dtolnay/prettyplease) |
-| `primeorder` | 0.13.6 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder](https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder) |
+| `primefield` | 0.14.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
+| `primeorder` | 0.14.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
 | `proc-macro2` | 1.0.107 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/proc-macro2](https://github.com/dtolnay/proc-macro2) |
 | `proc-macro2-diagnostics` | 0.10.1 | `MIT/Apache-2.0` | [https://github.com/SergioBenitez/proc-macro2-diagnostics](https://github.com/SergioBenitez/proc-macro2-diagnostics) |
 | `process-wrap` | 10.0.0 | `Apache-2.0 OR MIT` | [https://github.com/watchexec/process-wrap](https://github.com/watchexec/process-wrap) |
@@ -411,7 +429,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `protoc-bin-vendored-macos-aarch_64` | 3.2.0 | `MIT` | [https://github.com/stepancheg/rust-protoc-bin-vendored/](https://github.com/stepancheg/rust-protoc-bin-vendored/) |
 | `protoc-bin-vendored-macos-x86_64` | 3.2.0 | `MIT` | [https://github.com/stepancheg/rust-protoc-bin-vendored/](https://github.com/stepancheg/rust-protoc-bin-vendored/) |
 | `protoc-bin-vendored-win32` | 3.2.0 | `MIT` | [https://github.com/stepancheg/rust-protoc-bin-vendored/](https://github.com/stepancheg/rust-protoc-bin-vendored/) |
-| `pulldown-cmark` | 0.13.4 | `MIT` | [https://github.com/raphlinus/pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) |
+| `pulldown-cmark` | 0.13.6 | `MIT` | [https://github.com/raphlinus/pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) |
 | `pulldown-cmark-to-cmark` | 22.0.1 | `Apache-2.0` | [https://github.com/Byron/pulldown-cmark-to-cmark](https://github.com/Byron/pulldown-cmark-to-cmark) |
 | `pyo3` | 0.21.2 | `MIT OR Apache-2.0` | [https://github.com/pyo3/pyo3](https://github.com/pyo3/pyo3) |
 | `pyo3-async-runtimes` | 0.21.0 | `Apache-2.0` | [https://github.com/PyO3/pyo3-async-runtimes](https://github.com/PyO3/pyo3-async-runtimes) |
@@ -442,7 +460,9 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `rand_xoshiro` | 0.7.0 | `MIT OR Apache-2.0` | [https://github.com/rust-random/rngs](https://github.com/rust-random/rngs) |
 | `rapidhash` | 4.5.1 | `MIT OR Apache-2.0` | [https://github.com/hoxxep/rapidhash](https://github.com/hoxxep/rapidhash) |
 | `raw-cpuid` | 11.6.0 | `MIT` | [https://github.com/gz/rust-cpuid](https://github.com/gz/rust-cpuid) |
+| `redb` | 3.1.3 | `MIT OR Apache-2.0` | [https://github.com/cberner/redb](https://github.com/cberner/redb) |
 | `redox_syscall` | 0.5.18 | `MIT` | [https://gitlab.redox-os.org/redox-os/syscall](https://gitlab.redox-os.org/redox-os/syscall) |
+| `redox_users` | 0.5.3 | `MIT` | [https://gitlab.redox-os.org/redox-os/users](https://gitlab.redox-os.org/redox-os/users) |
 | `ref-cast` | 1.0.27 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/ref-cast](https://github.com/dtolnay/ref-cast) |
 | `ref-cast-impl` | 1.0.27 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/ref-cast](https://github.com/dtolnay/ref-cast) |
 | `regex` | 1.13.1 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/regex](https://github.com/rust-lang/regex) |
@@ -452,58 +472,64 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `reqsign` | 0.16.5 | `Apache-2.0` | [https://github.com/Xuanwo/reqsign](https://github.com/Xuanwo/reqsign) |
 | `reqwest` | 0.12.28 | `MIT OR Apache-2.0` | [https://github.com/seanmonstar/reqwest](https://github.com/seanmonstar/reqwest) |
 | `reqwest` | 0.13.5 | `MIT OR Apache-2.0` | [https://github.com/seanmonstar/reqwest](https://github.com/seanmonstar/reqwest) |
-| `rfc6979` | 0.4.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures/tree/master/rfc6979](https://github.com/RustCrypto/signatures/tree/master/rfc6979) |
+| `reqwest-middleware` | 0.5.2 | `MIT OR Apache-2.0` | [https://github.com/TrueLayer/reqwest-middleware](https://github.com/TrueLayer/reqwest-middleware) |
+| `rfc6979` | 0.6.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures](https://github.com/RustCrypto/signatures) |
 | `ring` | 0.17.14 | `Apache-2.0 AND ISC` | [https://github.com/briansmith/ring](https://github.com/briansmith/ring) |
-| `rmcp` | 3.4.0 | `Apache-2.0` | [https://github.com/modelcontextprotocol/rust-sdk/](https://github.com/modelcontextprotocol/rust-sdk/) |
-| `rmcp-macros` | 3.4.0 | `Apache-2.0` | [https://github.com/modelcontextprotocol/rust-sdk/](https://github.com/modelcontextprotocol/rust-sdk/) |
-| `rsa` | 0.9.10 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/RSA](https://github.com/RustCrypto/RSA) |
+| `rmcp` | 3.9.0 | `Apache-2.0` | [https://github.com/modelcontextprotocol/rust-sdk/](https://github.com/modelcontextprotocol/rust-sdk/) |
+| `rmcp-macros` | 3.9.0 | `Apache-2.0` | [https://github.com/modelcontextprotocol/rust-sdk/](https://github.com/modelcontextprotocol/rust-sdk/) |
+| `rsa` | 0.10.0 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/RSA](https://github.com/RustCrypto/RSA) |
 | `rsqlite-vfs` | 0.1.1 | `MIT` | — |
-| `rusqlite` | 0.39.0 | `MIT` | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
+| `rusqlite` | 0.41.1 | `MIT` | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
 | `rust-ini` | 0.21.3 | `MIT` | [https://github.com/zonyitoo/rust-ini](https://github.com/zonyitoo/rust-ini) |
 | `rustc-hash` | 2.1.3 | `Apache-2.0 OR MIT` | [https://github.com/rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) |
 | `rustc_version` | 0.4.1 | `MIT OR Apache-2.0` | [https://github.com/djc/rustc-version-rs](https://github.com/djc/rustc-version-rs) |
 | `rustix` | 1.1.4 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/rustix](https://github.com/bytecodealliance/rustix) |
-| `rustls` | 0.23.45 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
+| `rustls` | 0.23.46 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
 | `rustls-native-certs` | 0.8.4 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls-native-certs](https://github.com/rustls/rustls-native-certs) |
 | `rustls-pemfile` | 2.2.0 | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/pemfile](https://github.com/rustls/pemfile) |
 | `rustls-pki-types` | 1.15.1 | `MIT OR Apache-2.0` | [https://github.com/rustls/pki-types](https://github.com/rustls/pki-types) |
 | `rustls-platform-verifier` | 0.7.0 | `MIT OR Apache-2.0` | [https://github.com/rustls/rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier) |
 | `rustls-platform-verifier-android` | 0.1.1 | `MIT OR Apache-2.0` | [https://github.com/rustls/rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier) |
-| `rustls-webpki` | 0.103.15 | `ISC` | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
+| `rustls-webpki` | 0.103.16 | `ISC` | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | `rustversion` | 1.0.23 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/rustversion](https://github.com/dtolnay/rustversion) |
 | `rustyline` | 14.0.0 | `MIT` | [https://github.com/kkawakam/rustyline](https://github.com/kkawakam/rustyline) |
 | `ryu` | 1.0.23 | `Apache-2.0 OR BSL-1.0` | [https://github.com/dtolnay/ryu](https://github.com/dtolnay/ryu) |
+| `safe-transmute` | 0.11.3 | `MIT` | [https://github.com/nabijaczleweli/safe-transmute-rs](https://github.com/nabijaczleweli/safe-transmute-rs) |
 | `same-file` | 1.0.6 | `Unlicense/MIT` | [https://github.com/BurntSushi/same-file](https://github.com/BurntSushi/same-file) |
 | `schannel` | 0.1.29 | `MIT` | [https://github.com/steffengy/schannel-rs](https://github.com/steffengy/schannel-rs) |
 | `schemars` | 1.2.2 | `MIT` | [https://github.com/GREsau/schemars](https://github.com/GREsau/schemars) |
 | `schemars_derive` | 1.2.2 | `MIT` | [https://github.com/GREsau/schemars](https://github.com/GREsau/schemars) |
 | `scopeguard` | 1.2.0 | `MIT OR Apache-2.0` | [https://github.com/bluss/scopeguard](https://github.com/bluss/scopeguard) |
-| `sec1` | 0.7.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/sec1](https://github.com/RustCrypto/formats/tree/master/sec1) |
+| `sec1` | 0.8.1 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `security-framework` | 3.7.0 | `MIT OR Apache-2.0` | [https://github.com/kornelski/rust-security-framework](https://github.com/kornelski/rust-security-framework) |
 | `security-framework-sys` | 2.17.0 | `MIT OR Apache-2.0` | [https://github.com/kornelski/rust-security-framework](https://github.com/kornelski/rust-security-framework) |
 | `semver` | 1.0.28 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/semver](https://github.com/dtolnay/semver) |
 | `seq-macro` | 0.3.6 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/seq-macro](https://github.com/dtolnay/seq-macro) |
-| `serde` | 1.0.229 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_core` | 1.0.229 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_derive` | 1.0.229 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
+| `serde` | 1.0.230 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
+| `serde_core` | 1.0.230 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
+| `serde_derive` | 1.0.230 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
 | `serde_derive_internals` | 0.30.0 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_json` | 1.0.151 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
+| `serde_json` | 1.0.157 | `MIT OR Apache-2.0` | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
 | `serde_path_to_error` | 0.1.20 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/path-to-error](https://github.com/dtolnay/path-to-error) |
+| `serde_repr` | 0.1.21 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
 | `serde_spanned` | 0.6.9 | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `serde_spanned` | 1.1.1 | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `serde_urlencoded` | 0.7.1 | `MIT/Apache-2.0` | [https://github.com/nox/serde_urlencoded](https://github.com/nox/serde_urlencoded) |
+| `serde_with` | 3.24.0 | `MIT OR Apache-2.0` | [https://github.com/jonasbb/serde_with/](https://github.com/jonasbb/serde_with/) |
 | `serde_yaml` | 0.9.34+deprecated | `MIT OR Apache-2.0` | [https://github.com/dtolnay/serde-yaml](https://github.com/dtolnay/serde-yaml) |
+| `serdect` | 0.4.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `sha1` | 0.10.7 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | `sha1` | 0.11.0 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | `sha2` | 0.10.9 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | `sha2` | 0.11.0 | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | `sharded-slab` | 0.1.7 | `MIT` | [https://github.com/hawkw/sharded-slab](https://github.com/hawkw/sharded-slab) |
 | `shell-words` | 1.1.1 | `MIT/Apache-2.0` | [https://github.com/tmiasko/shell-words](https://github.com/tmiasko/shell-words) |
+| `shellexpand` | 3.1.2 | `MIT/Apache-2.0` | [https://gitlab.com/ijackson/rust-shellexpand](https://gitlab.com/ijackson/rust-shellexpand) |
 | `shlex` | 2.0.1 | `MIT OR Apache-2.0` | [https://github.com/comex/rust-shlex](https://github.com/comex/rust-shlex) |
 | `signal-hook` | 0.3.18 | `Apache-2.0/MIT` | [https://github.com/vorner/signal-hook](https://github.com/vorner/signal-hook) |
 | `signal-hook-mio` | 0.2.5 | `MIT OR Apache-2.0` | [https://github.com/vorner/signal-hook](https://github.com/vorner/signal-hook) |
 | `signal-hook-registry` | 1.4.8 | `MIT OR Apache-2.0` | [https://github.com/vorner/signal-hook](https://github.com/vorner/signal-hook) |
-| `signature` | 2.2.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits/tree/master/signature](https://github.com/RustCrypto/traits/tree/master/signature) |
+| `signature` | 3.0.0 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `simd-adler32` | 0.3.10 | `MIT` | [https://github.com/mcountryman/simd-adler32](https://github.com/mcountryman/simd-adler32) |
 | `simd_cesu8` | 1.2.0 | `Apache-2.0 OR MIT` | [https://github.com/seancroach/simd_cesu8](https://github.com/seancroach/simd_cesu8) |
 | `simdutf8` | 0.1.5 | `MIT OR Apache-2.0` | [https://github.com/rusticstuff/simdutf8](https://github.com/rusticstuff/simdutf8) |
@@ -516,17 +542,21 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `socket2` | 0.5.10 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/socket2](https://github.com/rust-lang/socket2) |
 | `socket2` | 0.6.5 | `MIT OR Apache-2.0` | [https://github.com/rust-lang/socket2](https://github.com/rust-lang/socket2) |
 | `spin` | 0.10.1 | `MIT` | [https://github.com/mvdnes/spin-rs.git](https://github.com/mvdnes/spin-rs.git) |
-| `spin` | 0.9.9 | `MIT` | [https://github.com/mvdnes/spin-rs.git](https://github.com/mvdnes/spin-rs.git) |
-| `spki` | 0.7.3 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats/tree/master/spki](https://github.com/RustCrypto/formats/tree/master/spki) |
+| `spki` | 0.8.1 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `sqlite-wasm-rs` | 0.5.5 | `MIT` | [https://github.com/Spxg/sqlite-wasm-rs](https://github.com/Spxg/sqlite-wasm-rs) |
 | `stable_deref_trait` | 1.2.1 | `MIT OR Apache-2.0` | [https://github.com/storyyeller/stable_deref_trait](https://github.com/storyyeller/stable_deref_trait) |
 | `static_assertions` | 1.1.0 | `MIT OR Apache-2.0` | [https://github.com/nvzqz/static-assertions-rs](https://github.com/nvzqz/static-assertions-rs) |
+| `statrs` | 0.18.0 | `MIT` | [https://github.com/statrs-dev/statrs](https://github.com/statrs-dev/statrs) |
 | `strsim` | 0.11.1 | `MIT` | [https://github.com/rapidfuzz/strsim-rs](https://github.com/rapidfuzz/strsim-rs) |
 | `subtle` | 2.6.1 | `BSD-3-Clause` | [https://github.com/dalek-cryptography/subtle](https://github.com/dalek-cryptography/subtle) |
+| `symlink` | 0.1.0 | `MIT/Apache-2.0` | [https://gitlab.com/chris-morgan/symlink](https://gitlab.com/chris-morgan/symlink) |
 | `syn` | 2.0.119 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/syn](https://github.com/dtolnay/syn) |
 | `syn` | 3.0.5 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/syn](https://github.com/dtolnay/syn) |
 | `sync_wrapper` | 1.0.2 | `Apache-2.0` | [https://github.com/Actyx/sync_wrapper](https://github.com/Actyx/sync_wrapper) |
 | `synstructure` | 0.14.0 | `MIT` | [https://github.com/mystor/synstructure](https://github.com/mystor/synstructure) |
+| `sysinfo` | 0.39.6 | `MIT` | [https://github.com/GuillaumeGomez/sysinfo](https://github.com/GuillaumeGomez/sysinfo) |
+| `system-configuration` | 0.7.0 | `MIT OR Apache-2.0` | [https://github.com/mullvad/system-configuration-rs](https://github.com/mullvad/system-configuration-rs) |
+| `system-configuration-sys` | 0.6.0 | `MIT OR Apache-2.0` | [https://github.com/mullvad/system-configuration-rs](https://github.com/mullvad/system-configuration-rs) |
 | `target-lexicon` | 0.12.16 | `Apache-2.0 WITH LLVM-exception` | [https://github.com/bytecodealliance/target-lexicon](https://github.com/bytecodealliance/target-lexicon) |
 | `tempfile` | 3.27.0 | `MIT OR Apache-2.0` | [https://github.com/Stebalien/tempfile](https://github.com/Stebalien/tempfile) |
 | `textwrap` | 0.16.4 | `MIT` | [https://github.com/mgeisler/textwrap](https://github.com/mgeisler/textwrap) |
@@ -542,12 +572,15 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `tinystr` | 0.8.4 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `tinytemplate` | 1.2.1 | `Apache-2.0 OR MIT` | [https://github.com/bheisler/TinyTemplate](https://github.com/bheisler/TinyTemplate) |
 | `tinyvec` | 1.13.3 | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/Lokathor/tinyvec](https://github.com/Lokathor/tinyvec) |
-| `tokio` | 1.53.1 | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
+| `tokio` | 1.53.3 | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-macros` | 2.7.2 | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
+| `tokio-retry` | 0.3.2 | `MIT` | [https://github.com/djc/tokio-retry](https://github.com/djc/tokio-retry) |
 | `tokio-rustls` | 0.26.5 | `MIT OR Apache-2.0` | [https://github.com/rustls/tokio-rustls](https://github.com/rustls/tokio-rustls) |
 | `tokio-stream` | 0.1.19 | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-tungstenite` | 0.24.0 | `MIT` | [https://github.com/snapview/tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) |
 | `tokio-util` | 0.7.19 | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
+| `tokio_with_wasm` | 0.8.8 | `MIT` | [https://github.com/cunarist/tokio-with-wasm](https://github.com/cunarist/tokio-with-wasm) |
+| `tokio_with_wasm_proc` | 0.8.8 | `MIT` | [https://github.com/cunarist/tokio-with-wasm](https://github.com/cunarist/tokio-with-wasm) |
 | `toml` | 0.8.23 | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `toml` | 0.9.12+spec-1.1.0 | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `toml_datetime` | 0.6.11 | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
@@ -568,6 +601,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `tower-layer` | 0.3.3 | `MIT` | [https://github.com/tower-rs/tower](https://github.com/tower-rs/tower) |
 | `tower-service` | 0.3.3 | `MIT` | [https://github.com/tower-rs/tower](https://github.com/tower-rs/tower) |
 | `tracing` | 0.1.44 | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
+| `tracing-appender` | 0.2.5 | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-attributes` | 0.1.31 | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-core` | 0.1.36 | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-log` | 0.2.0 | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
@@ -576,7 +610,9 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `tracing-subscriber` | 0.3.23 | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `try-lock` | 0.2.5 | `MIT` | [https://github.com/seanmonstar/try-lock](https://github.com/seanmonstar/try-lock) |
 | `tungstenite` | 0.24.0 | `MIT OR Apache-2.0` | [https://github.com/snapview/tungstenite-rs](https://github.com/snapview/tungstenite-rs) |
+| `twox-hash` | 2.1.5 | `MIT` | [https://github.com/shepmaster/twox-hash](https://github.com/shepmaster/twox-hash) |
 | `typenum` | 1.20.1 | `MIT OR Apache-2.0` | [https://github.com/paholg/typenum](https://github.com/paholg/typenum) |
+| `typewit` | 1.15.2 | `Zlib` | [https://github.com/rodrimati1992/typewit/](https://github.com/rodrimati1992/typewit/) |
 | `uncased` | 0.9.10 | `MIT OR Apache-2.0` | [https://github.com/SergioBenitez/uncased](https://github.com/SergioBenitez/uncased) |
 | `unicase` | 2.9.0 | `MIT OR Apache-2.0` | [https://github.com/seanmonstar/unicase](https://github.com/seanmonstar/unicase) |
 | `unicode-id-start` | 1.4.0 | `(MIT OR Apache-2.0) AND Unicode-3.0` | [https://github.com/Boshen/unicode-id-start](https://github.com/Boshen/unicode-id-start) |
@@ -587,7 +623,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `unindent` | 0.2.4 | `MIT OR Apache-2.0` | [https://github.com/dtolnay/indoc](https://github.com/dtolnay/indoc) |
 | `unsafe-libyaml` | 0.2.11 | `MIT` | [https://github.com/dtolnay/unsafe-libyaml](https://github.com/dtolnay/unsafe-libyaml) |
 | `untrusted` | 0.9.0 | `ISC` | [https://github.com/briansmith/untrusted](https://github.com/briansmith/untrusted) |
-| `url` | 2.5.8 | `MIT OR Apache-2.0` | [https://github.com/servo/rust-url](https://github.com/servo/rust-url) |
+| `url` | 2.5.9 | `MIT OR Apache-2.0` | [https://github.com/servo/rust-url](https://github.com/servo/rust-url) |
 | `urlencoding` | 2.1.3 | `MIT` | [https://github.com/kornelski/rust_urlencoding](https://github.com/kornelski/rust_urlencoding) |
 | `utf-8` | 0.7.6 | `MIT OR Apache-2.0` | [https://github.com/SimonSapin/rust-utf8](https://github.com/SimonSapin/rust-utf8) |
 | `utf8_iter` | 1.0.4 | `Apache-2.0 OR MIT` | [https://github.com/hsivonen/utf8_iter](https://github.com/hsivonen/utf8_iter) |
@@ -603,18 +639,23 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `walkdir` | 2.5.0 | `Unlicense/MIT` | [https://github.com/BurntSushi/walkdir](https://github.com/BurntSushi/walkdir) |
 | `want` | 0.3.1 | `MIT` | [https://github.com/seanmonstar/want](https://github.com/seanmonstar/want) |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/wasi](https://github.com/bytecodealliance/wasi) |
+| `wasi` | 0.14.7+wasi-0.2.4 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/wasi-rs](https://github.com/bytecodealliance/wasi-rs) |
 | `wasip2` | 1.0.4+wasi-0.2.12 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/wasi-rs](https://github.com/bytecodealliance/wasi-rs) |
+| `wasite` | 1.0.2 | `Apache-2.0 OR BSL-1.0 OR MIT` | [https://github.com/ardaku/wasite](https://github.com/ardaku/wasite) |
 | `wasm-bindgen` | 0.2.128 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) |
 | `wasm-bindgen-futures` | 0.4.78 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures) |
 | `wasm-bindgen-macro` | 0.2.128 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro) |
 | `wasm-bindgen-macro-support` | 0.2.128 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support) |
 | `wasm-bindgen-shared` | 0.2.128 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared) |
 | `wasm-streams` | 0.4.2 | `MIT OR Apache-2.0` | [https://github.com/MattiasBuelens/wasm-streams/](https://github.com/MattiasBuelens/wasm-streams/) |
+| `wasm-streams` | 0.5.0 | `MIT OR Apache-2.0` | [https://github.com/MattiasBuelens/wasm-streams/](https://github.com/MattiasBuelens/wasm-streams/) |
 | `web-sys` | 0.3.105 | `MIT OR Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys) |
 | `web-time` | 1.1.0 | `MIT OR Apache-2.0` | [https://github.com/daxpedda/web-time](https://github.com/daxpedda/web-time) |
 | `webbrowser` | 1.2.4 | `MIT OR Apache-2.0` | [https://github.com/amodm/webbrowser-rs](https://github.com/amodm/webbrowser-rs) |
-| `webpki-root-certs` | 1.0.9 | `CDLA-Permissive-2.0` | [https://github.com/rustls/webpki-roots](https://github.com/rustls/webpki-roots) |
-| `webpki-roots` | 1.0.9 | `CDLA-Permissive-2.0` | [https://github.com/rustls/webpki-roots](https://github.com/rustls/webpki-roots) |
+| `webpki-root-certs` | 1.0.10 | `CDLA-Permissive-2.0` | [https://github.com/rustls/webpki-roots](https://github.com/rustls/webpki-roots) |
+| `webpki-roots` | 0.26.11 | `CDLA-Permissive-2.0` | [https://github.com/rustls/webpki-roots](https://github.com/rustls/webpki-roots) |
+| `webpki-roots` | 1.0.10 | `CDLA-Permissive-2.0` | [https://github.com/rustls/webpki-roots](https://github.com/rustls/webpki-roots) |
+| `whoami` | 2.1.3 | `Apache-2.0 OR BSL-1.0 OR MIT` | [https://github.com/ardaku/whoami](https://github.com/ardaku/whoami) |
 | `winapi` | 0.3.9 | `MIT/Apache-2.0` | [https://github.com/retep998/winapi-rs](https://github.com/retep998/winapi-rs) |
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | `MIT/Apache-2.0` | [https://github.com/retep998/winapi-rs](https://github.com/retep998/winapi-rs) |
 | `winapi-util` | 0.1.11 | `Unlicense OR MIT` | [https://github.com/BurntSushi/winapi-util](https://github.com/BurntSushi/winapi-util) |
@@ -627,6 +668,7 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `windows-interface` | 0.59.3 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-link` | 0.2.1 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-numerics` | 0.3.1 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| `windows-registry` | 0.6.1 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-result` | 0.4.1 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-strings` | 0.5.1 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | 0.48.0 | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
@@ -655,11 +697,16 @@ Each `skills/<slug>/SKILL.md` carries `license: CC-BY-4.0` in its YAML frontmatt
 | `winnow` | 1.0.4 | `MIT` | [https://github.com/winnow-rs/winnow](https://github.com/winnow-rs/winnow) |
 | `wiremock` | 0.6.5 | `MIT/Apache-2.0` | [https://github.com/LukeMathWalker/wiremock-rs](https://github.com/LukeMathWalker/wiremock-rs) |
 | `wit-bindgen` | 0.57.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/wit-bindgen](https://github.com/bytecodealliance/wit-bindgen) |
+| `wnaf` | 0.14.1 | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
 | `writeable` | 0.6.4 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
+| `xet-client` | 1.8.0 | `Apache-2.0` | [https://github.com/huggingface/xet-core](https://github.com/huggingface/xet-core) |
+| `xet-core-structures` | 1.8.0 | `Apache-2.0` | [https://github.com/huggingface/xet-core](https://github.com/huggingface/xet-core) |
+| `xet-data` | 1.8.0 | `Apache-2.0` | [https://github.com/huggingface/xet-core](https://github.com/huggingface/xet-core) |
+| `xet-runtime` | 1.8.0 | `Apache-2.0` | [https://github.com/huggingface/xet-core](https://github.com/huggingface/xet-core) |
 | `xmlparser` | 0.13.6 | `MIT/Apache-2.0` | [https://github.com/RazrFalcon/xmlparser](https://github.com/RazrFalcon/xmlparser) |
 | `yansi` | 1.0.1 | `MIT OR Apache-2.0` | [https://github.com/SergioBenitez/yansi](https://github.com/SergioBenitez/yansi) |
 | `yoke` | 0.8.3 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
-| `yoke-derive` | 0.8.3 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
+| `yoke-derive` | 0.8.4 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `zerocopy` | 0.8.57 | `BSD-2-Clause OR Apache-2.0 OR MIT` | [https://github.com/google/zerocopy](https://github.com/google/zerocopy) |
 | `zerocopy-derive` | 0.8.57 | `BSD-2-Clause OR Apache-2.0 OR MIT` | [https://github.com/google/zerocopy](https://github.com/google/zerocopy) |
 | `zerofrom` | 0.1.8 | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |

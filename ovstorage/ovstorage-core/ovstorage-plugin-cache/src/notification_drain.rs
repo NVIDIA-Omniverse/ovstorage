@@ -35,6 +35,57 @@ pub(crate) const MANAGED_NOTIFICATION_DRAIN_EXTENSION: &str =
 
 type RootSweep = Arc<dyn Fn(&Url) + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchDrainPhase {
+    Opened,
+    BeforePublish,
+    BeforeSweep,
+    BeforeStream,
+    StreamEnded,
+    BeforeReopen,
+}
+
+#[cfg(feature = "test-seams")]
+pub type WatchDrainSeam = Arc<dyn Fn(WatchDrainPhase, &Url) + Send + Sync>;
+
+#[cfg(feature = "test-seams")]
+static WATCH_DRAIN_SEAM: std::sync::OnceLock<Mutex<Option<WatchDrainSeam>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "test-seams")]
+pub fn set_watch_drain_seam(seam: WatchDrainSeam) {
+    *WATCH_DRAIN_SEAM
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap() = Some(seam);
+}
+
+#[cfg(feature = "test-seams")]
+pub fn clear_watch_drain_seam() {
+    if let Some(seam) = WATCH_DRAIN_SEAM.get() {
+        *seam.lock().unwrap() = None;
+    }
+}
+
+// The seam is process-global, but a drain only ever knows its own prefix, so
+// every call site passes it: a test's seam closure filters on its target
+// prefix and ignores drains it does not own. Without the prefix, a drain
+// belonging to a DIFFERENT, concurrently running test can satisfy a wait this
+// closure was armed for, releasing the caller before its own drain reached
+// this phase.
+#[cfg(feature = "test-seams")]
+fn fire_watch_drain_seam(phase: WatchDrainPhase, prefix: &Url) {
+    if let Some(seam) = WATCH_DRAIN_SEAM
+        .get()
+        .and_then(|seam| seam.lock().unwrap().clone())
+    {
+        seam(phase, prefix);
+    }
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn fire_watch_drain_seam(_: WatchDrainPhase, _: &Url) {}
+
 /// Shared lifecycle state embedded by both cache wrappers.
 /// Records a cacheable commit from a context that has no layer to call.
 ///
@@ -79,6 +130,18 @@ impl CacheWatchState {
     /// `watch_invalidation = false` path.
     pub(crate) fn watches(&self) -> bool {
         self.scoped.scopes.enabled
+    }
+
+    /// Test observability: whether `scope` sits in the candidate table, i.e.
+    /// whether a `note_cached` was spent on it.
+    #[cfg(test)]
+    pub(crate) fn has_candidate_scope(&self, scope: &Url) -> bool {
+        self.scoped
+            .scopes
+            .table
+            .lock()
+            .map(|table| table.scopes.contains_key(scope.as_str()))
+            .unwrap_or(false)
     }
 
     /// A handle for recording a commit that lands after the call that started
@@ -156,6 +219,11 @@ impl Drop for CacheWatchState {
 
 /// Applies per-event invalidation and at most one terminal gap sweep.
 ///
+/// [`Self::into_change_stream`] keeps pull watches as iterators with inline
+/// hooks. With a Tokio runtime, push watches stay owner-driven and await each
+/// hook on the blocking pool before delivering the frame or reporting the end.
+/// Outside Tokio, the iterator drives either form and runs its hooks inline.
+///
 /// Ordinary caller streams sweep on an unexpected clean end. Managed cache
 /// drains pass `sweep_on_clean_end = false` because their reconnect loop treats
 /// finite clean batches as normal; errors remain coverage gaps and always
@@ -197,9 +265,105 @@ where
         }
     }
 
-    fn is_intentional_teardown(&self) -> bool {
-        self.teardown.as_ref().is_some_and(|t| t.is_cancelled())
+    pub(crate) fn into_change_stream(self) -> ChangeStream
+    where
+        F: 'static,
+        G: 'static,
+    {
+        if !self.inner.is_push() {
+            return ChangeStream::from_iter(self);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return ChangeStream::from_iter(self);
+        };
+
+        struct PushState<F, G> {
+            inner: futures::stream::BoxStream<'static, Result<ChangeEvent>>,
+            on_event: Option<F>,
+            on_gap: Option<G>,
+            teardown: Option<CancellationToken>,
+            sweep_on_clean_end: bool,
+            done: bool,
+            runtime: tokio::runtime::Handle,
+        }
+
+        let state = PushState {
+            inner: self.inner.into_stream(),
+            on_event: Some(self.on_event),
+            on_gap: self.on_gap,
+            teardown: self.teardown,
+            sweep_on_clean_end: self.sweep_on_clean_end,
+            done: self.done,
+            runtime,
+        };
+        let stream = futures::stream::unfold(state, |mut state| async move {
+            let next = if state.done {
+                None
+            } else {
+                state.inner.next().await
+            };
+            match next {
+                Some(Ok(event)) => {
+                    let mut hook = state.on_event.take().expect("live watch has an event hook");
+                    let task = state.runtime.spawn_blocking(move || {
+                        hook(&event);
+                        (hook, event)
+                    });
+                    let frame = match task.await {
+                        Ok((hook, event)) => {
+                            state.on_event = Some(hook);
+                            Ok(event)
+                        }
+                        Err(_) => {
+                            state.done = true;
+                            Err(Error::new(
+                                ErrorCode::Internal,
+                                "cache watch event hook failed",
+                            ))
+                        }
+                    };
+                    Some((frame, state))
+                }
+                Some(Err(error)) => {
+                    state.done = true;
+                    if let Some(on_gap) = state.on_gap.take()
+                        && let Err(join_error) = state.runtime.spawn_blocking(on_gap).await
+                    {
+                        tracing::debug!(
+                            target: "ovstorage.notification_drain",
+                            panicked = join_error.is_panic(), "cache watch gap sweep failed"
+                        );
+                    }
+                    Some((Err(error), state))
+                }
+                None => {
+                    let sweep = !state.done
+                        && state.sweep_on_clean_end
+                        && !is_intentional_teardown(state.teardown.as_ref());
+                    // A watch destructor can join a producer thread. Run it
+                    // on the blocking pool after any final gap sweep.
+                    let task = state.runtime.spawn_blocking(move || {
+                        if sweep && let Some(on_gap) = state.on_gap {
+                            on_gap();
+                        }
+                        drop(state.inner);
+                    });
+                    if let Err(error) = task.await {
+                        tracing::debug!(
+                            target: "ovstorage.notification_drain",
+                            panicked = error.is_panic(), "cache watch teardown failed"
+                        );
+                    }
+                    None
+                }
+            }
+        });
+        ChangeStream::from_stream(stream.fuse())
     }
+}
+
+fn is_intentional_teardown(teardown: Option<&CancellationToken>) -> bool {
+    teardown.is_some_and(CancellationToken::is_cancelled)
 }
 
 impl<F, G> Iterator for GapSweepStream<F, G>
@@ -225,7 +389,7 @@ where
             }
             None => {
                 self.done = true;
-                if self.sweep_on_clean_end && !self.is_intentional_teardown() {
+                if self.sweep_on_clean_end && !is_intentional_teardown(self.teardown.as_ref()) {
                     self.sweep();
                 }
                 None
@@ -288,7 +452,7 @@ const BARREN_ENDS_BEFORE_DISTRUST: u32 = 2;
 /// Small because a watch is expensive on both sides of this layer, and the
 /// number is set by the more expensive side:
 ///
-/// - here, [`drain_stream`] parks one `spawn_blocking` thread per live watch
+/// - here, [`drain_stream`] parks one `spawn_blocking` thread per live pull watch
 ///   for as long as it is open, and a `spawn_blocking` task cannot be aborted,
 ///   so a backend that does not observe watch cancellation holds that thread
 ///   until its stream ends;
@@ -1650,7 +1814,7 @@ enum StreamEnd {
     /// that answers every open this way is accepting watches without watching,
     /// and must not look like one that works.
     Barren,
-    /// It ran — long enough or with events — and then failed. The watch did
+    /// It ran — long enough or with Object events — and then failed. The watch did
     /// work, so it counts as having worked; the failure only sets the backoff.
     Faulted,
     /// It ran and ended cleanly. The ordinary reconnect.
@@ -3370,6 +3534,7 @@ async fn cache_watch_drain_loop(
         };
     }
     loop {
+        fire_watch_drain_seam(WatchDrainPhase::BeforeReopen, &prefix);
         if shutdown.is_cancelled() {
             exit!(DrainExitKind::Cancelled);
         }
@@ -3426,6 +3591,7 @@ async fn cache_watch_drain_loop(
         drop(layer);
         match opened {
             Ok(stream) => {
+                fire_watch_drain_seam(WatchDrainPhase::Opened, &prefix);
                 // The same guard the `Err` arm carries, and for the same
                 // reason. `ScopeDrain::stop` cancels without aborting, and this
                 // whole design is built for backends that do not observe watch
@@ -3455,6 +3621,7 @@ async fn cache_watch_drain_loop(
                 }
                 warned_open_failure = false;
                 ever_opened = true;
+                fire_watch_drain_seam(WatchDrainPhase::BeforePublish, &prefix);
                 match &role {
                     // A root watch that opens ends any scoped probing under it:
                     // one watch covers the whole root, so the supervisor
@@ -3506,9 +3673,12 @@ async fn cache_watch_drain_loop(
                 // backend cannot prove gap-free replay across the end-to-reopen
                 // window, so a mutation in that window would otherwise linger
                 // until TTL.
+                fire_watch_drain_seam(WatchDrainPhase::BeforeSweep, &prefix);
                 sweep_off_runtime(&sweep, &prefix).await;
+                fire_watch_drain_seam(WatchDrainPhase::BeforeStream, &prefix);
                 let started = tokio::time::Instant::now();
                 let outcome = drain_stream(stream, &shutdown).await;
+                fire_watch_drain_seam(WatchDrainPhase::StreamEnded, &prefix);
                 if matches!(outcome.end, DrainEnd::Cancelled) || shutdown.is_cancelled() {
                     exit!(DrainExitKind::Cancelled);
                 }
@@ -3821,45 +3991,55 @@ async fn cache_watch_drain_loop(
 }
 
 async fn drain_stream(stream: ChangeStream, shutdown: &CancellationToken) -> DrainOutcome {
+    use futures::FutureExt as _;
+
     let shutdown = shutdown.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut events = 0usize;
-        let mut stream = stream;
-        loop {
-            if shutdown.is_cancelled() {
-                return DrainOutcome {
-                    events,
-                    end: DrainEnd::Cancelled,
-                };
-            }
-            match stream.next() {
-                Some(Ok(_)) => events += 1,
-                Some(Err(_)) => {
-                    return DrainOutcome {
-                        events,
-                        end: DrainEnd::Error,
-                    };
-                }
-                None if shutdown.is_cancelled() => {
-                    return DrainOutcome {
-                        events,
-                        end: DrainEnd::Cancelled,
-                    };
-                }
-                None => {
-                    return DrainOutcome {
-                        events,
-                        end: DrainEnd::Clean,
-                    };
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or(DrainOutcome {
+    let failed = DrainOutcome {
         events: 0,
         end: DrainEnd::Error,
-    })
+    };
+    macro_rules! drain {
+        ($next:expr) => {{
+            let mut events = 0;
+            let end = loop {
+                if shutdown.is_cancelled() {
+                    break DrainEnd::Cancelled;
+                }
+                match $next {
+                    Some(Ok(ChangeEvent::Object { .. })) => events += 1,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break DrainEnd::Error,
+                    None if shutdown.is_cancelled() => break DrainEnd::Cancelled,
+                    None => break DrainEnd::Clean,
+                }
+            };
+            DrainOutcome { events, end }
+        }};
+    }
+    let task = if stream.is_push() {
+        // A pending push watch must leave the blocking pool available to its
+        // cache hooks. Keep ownership in this task through the off-worker drop
+        // even when a retiring root aborts the task awaiting the drain.
+        tokio::spawn(async move {
+            let mut stream = stream.into_stream();
+            let outcome = std::panic::AssertUnwindSafe(async { drain!(stream.next().await) })
+                .catch_unwind()
+                .await;
+            if tokio::task::spawn_blocking(move || drop(stream))
+                .await
+                .is_err()
+            {
+                return failed;
+            }
+            outcome.unwrap_or(failed)
+        })
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut stream = stream;
+            drain!(stream.next())
+        })
+    };
+    task.await.unwrap_or(failed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4005,6 +4185,10 @@ mod tests {
     /// otherwise.
     fn root_info(prefix: &str) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: url(prefix),
             display_name: None,
             layer_kind: "probe".to_string(),
@@ -6506,6 +6690,87 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn lapsed_only_stream_is_not_productive() {
+        let shutdown = CancellationToken::new();
+        let brief = Duration::from_millis(1);
+        let lapsed = ChangeEvent::Lapsed { since: None };
+        let stream = ChangeStream::from_iter(std::iter::once(Ok(lapsed)));
+        let outcome = drain_stream(stream, &shutdown).await;
+        assert_eq!(outcome.events, 0);
+        assert_eq!(StreamEnd::of(&outcome, brief), StreamEnd::Barren);
+
+        let object = ChangeEvent::Object {
+            address: url("mem:///a/obj"),
+            kind: ChangeKind::Modified,
+            etag: None,
+            version: None,
+            size: None,
+            mtime: None,
+            at: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let stream = ChangeStream::from_iter(std::iter::once(Ok(object)));
+        let outcome = drain_stream(stream, &shutdown).await;
+        assert_eq!(outcome.events, 1);
+        assert_eq!(StreamEnd::of(&outcome, brief), StreamEnd::Productive);
+    }
+
+    #[test]
+    fn managed_push_drain_runs_its_hook_with_one_blocking_thread() {
+        struct FiniteWatch {
+            event: Option<ChangeEvent>,
+            dropped: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        }
+
+        impl Iterator for FiniteWatch {
+            type Item = Result<ChangeEvent>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                self.event.take().map(Ok)
+            }
+        }
+
+        impl Drop for FiniteWatch {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(std::thread::current().id());
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let polling_thread = std::thread::current().id();
+        let event = ChangeEvent::Lapsed { since: None };
+        let (seen, observed) = std::sync::mpsc::channel();
+        let (dropped, drop_thread) = std::sync::mpsc::channel();
+        let drained = runtime.block_on(async {
+            let shutdown = CancellationToken::new();
+            let inner = FiniteWatch {
+                event: Some(event.clone()),
+                dropped,
+            };
+            let stream = GapSweepStream::new(
+                ChangeStream::from_stream(futures::stream::iter(inner)),
+                Some(shutdown.clone()),
+                false,
+                move |frame| seen.send(frame.clone()).unwrap(),
+                || {},
+            )
+            .into_change_stream();
+            tokio::time::timeout(Duration::from_secs(5), drain_stream(stream, &shutdown)).await
+        });
+        // A drain parked on the only blocking worker must also fail in bounded time.
+        runtime.shutdown_background();
+        assert_eq!(
+            drained.expect("managed push drain timed out").end,
+            DrainEnd::Clean
+        );
+        assert_eq!(observed.try_recv(), Ok(event));
+        assert_ne!(drop_thread.try_recv().unwrap(), polling_thread);
+    }
+
     /// Every `StreamEnd`, in both directions: what it is classified as, and
     /// what the backoff does with it.
     ///
@@ -6579,7 +6844,7 @@ mod tests {
             let swept = Arc::new(AtomicBool::new(false));
             let swept_on_gap = swept.clone();
             let mut stream = GapSweepStream::new(
-                Box::new(std::iter::empty()),
+                ChangeStream::from_iter(std::iter::empty()),
                 Some(cancel),
                 sweep_on_clean_end,
                 |_| {},
@@ -6588,6 +6853,150 @@ mod tests {
             assert!(stream.next().is_none());
             assert!(!swept.load(Ordering::SeqCst));
         }
+    }
+
+    #[tokio::test]
+    async fn push_watch_awaits_off_worker_hooks_in_frame_order() {
+        let events = [ChangeEvent::Opened, ChangeEvent::Lapsed { since: None }];
+        let inner = ChangeStream::from_stream(futures::stream::iter(events.clone().map(Ok)));
+        let polling_thread = std::thread::current().id();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut first_event = Some(wait);
+        let (event_hook, observed) = std::sync::mpsc::channel();
+        let gap_hook = event_hook.clone();
+        let stream = GapSweepStream::new(
+            inner,
+            None,
+            true,
+            move |event| {
+                assert_ne!(std::thread::current().id(), polling_thread);
+                if let Some(wait) = first_event.take() {
+                    wait.recv().unwrap();
+                }
+                event_hook.send(Some(event.clone())).unwrap();
+            },
+            move || {
+                assert_ne!(std::thread::current().id(), polling_thread);
+                gap_hook.send(None).unwrap();
+            },
+        )
+        .into_change_stream();
+        assert!(stream.is_push());
+        let mut stream = stream.into_stream();
+        // Hold the first hook open so its frame cannot be ready on this poll.
+        assert!(futures::poll!(stream.next()).is_pending());
+        release.send(()).unwrap();
+        for event in events {
+            assert_eq!(stream.next().await, Some(Ok(event.clone())));
+            assert_eq!(observed.try_recv(), Ok(Some(event)));
+            assert!(observed.try_recv().is_err());
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(observed.try_recv(), Ok(None));
+        assert!(stream.next().await.is_none());
+        assert!(observed.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn push_watch_sweeps_once_before_returning_inner_error() {
+        let error = Error::new(ErrorCode::Transient, "watch interrupted");
+        for panic_in_sweep in [false, true] {
+            let inner = ChangeStream::from_stream(futures::stream::iter([
+                Err(error.clone()),
+                Ok(ChangeEvent::Opened),
+            ]));
+            let sweeps = Arc::new(AtomicUsize::new(0));
+            let on_gap = sweeps.clone();
+            let mut stream = GapSweepStream::new(
+                inner,
+                None,
+                false,
+                |_| panic!("event after terminal error"),
+                move || {
+                    on_gap.fetch_add(1, Ordering::SeqCst);
+                    assert!(!panic_in_sweep, "gap hook panic");
+                },
+            )
+            .into_change_stream()
+            .into_stream();
+            assert_eq!(stream.next().await, Some(Err(error.clone())));
+            assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+            assert!(stream.next().await.is_none());
+            assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn push_watch_skips_clean_end_sweep_on_teardown_or_managed_drain() {
+        for caller_watch in [true, false] {
+            let cancel = CancellationToken::new();
+            let swept = Arc::new(AtomicBool::new(false));
+            let on_gap = swept.clone();
+            let mut stream = GapSweepStream::new(
+                ChangeStream::from_stream(futures::stream::empty()),
+                Some(cancel.clone()),
+                caller_watch,
+                |_| {},
+                move || on_gap.store(true, Ordering::SeqCst),
+            )
+            .into_change_stream()
+            .into_stream();
+            if caller_watch {
+                cancel.cancel();
+            }
+            assert!(stream.next().await.is_none());
+            assert!(!swept.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn pull_watch_keeps_inline_hooks() {
+        let polling_thread = std::thread::current().id();
+        let (event_hook, observed) = std::sync::mpsc::channel();
+        let gap_hook = event_hook.clone();
+        let mut stream = GapSweepStream::new(
+            ChangeStream::from_iter(std::iter::once(Ok(ChangeEvent::Opened))),
+            None,
+            true,
+            move |event| {
+                assert_eq!(std::thread::current().id(), polling_thread);
+                event_hook.send(Some(event.clone())).unwrap();
+            },
+            move || {
+                assert_eq!(std::thread::current().id(), polling_thread);
+                gap_hook.send(None).unwrap();
+            },
+        )
+        .into_change_stream();
+        assert!(!stream.is_push());
+        assert_eq!(stream.next(), Some(Ok(ChangeEvent::Opened)));
+        assert_eq!(observed.try_recv(), Ok(Some(ChangeEvent::Opened)));
+        assert!(stream.next().is_none());
+        assert_eq!(observed.try_recv(), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn panicking_push_event_hook_yields_one_internal_error() {
+        let inner = ChangeStream::from_stream(futures::stream::iter([
+            Ok(ChangeEvent::Opened),
+            Ok(ChangeEvent::Lapsed { since: None }),
+        ]));
+        let swept = Arc::new(AtomicBool::new(false));
+        let on_gap = swept.clone();
+        let mut stream = GapSweepStream::new(
+            inner,
+            None,
+            true,
+            |_| panic!("event hook panic"),
+            move || on_gap.store(true, Ordering::SeqCst),
+        )
+        .into_change_stream()
+        .into_stream();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Internal);
+        assert_eq!(error.message(), "cache watch event hook failed");
+        assert!(stream.next().await.is_none());
+        assert!(!swept.load(Ordering::SeqCst));
     }
 
     /// A retiring drain holds a watch and a blocking-pool thread until its
@@ -6923,7 +7332,7 @@ mod tests {
             // Retired while the open was in flight, and the backend answers
             // anyway rather than observing the token.
             self.cancel.cancel();
-            Ok(Box::new(std::iter::empty()))
+            Ok(ChangeStream::from_iter(std::iter::empty()))
         }
     }
 
@@ -8196,7 +8605,7 @@ mod tests {
             cancel: Option<CancellationToken>,
         ) -> Result<ChangeStream> {
             if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Ok(Box::new(std::iter::empty()));
+                return Ok(ChangeStream::from_iter(std::iter::empty()));
             }
             self.reopening.store(true, Ordering::SeqCst);
             if self.await_token
@@ -8483,7 +8892,7 @@ mod tests {
             });
             let cancel = CancellationToken::new();
             let before = opens.load(Ordering::SeqCst);
-            let task = tokio::spawn(scope_drain_task(
+            let mut drain = Box::pin(scope_drain_task(
                 Arc::downgrade(&layer),
                 root.clone(),
                 url(&format!("mem:///d{i}/")),
@@ -8501,14 +8910,14 @@ mod tests {
                     ),
                 }),
             ));
-            for _ in 0..2_000 {
-                if opens.load(Ordering::SeqCst) > before {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            // The backend fails immediately, so the drain first yields in retry backoff.
+            assert!(futures::poll!(&mut drain).is_pending());
+            assert_eq!(opens.load(Ordering::SeqCst), before + 1);
+            assert_eq!(state.probe_failures(&root), Some(i + 1));
             cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("the cancelled drain must exit during backoff");
         }
 
         assert_eq!(
@@ -8549,7 +8958,7 @@ mod tests {
                 self.opens.fetch_add(1, Ordering::SeqCst);
                 // Accepted, then one error item and over — no events, so
                 // `StreamEnd::Barren` with `DrainEnd::Error`.
-                Ok(Box::new(std::iter::once(Err(Error::new(
+                Ok(ChangeStream::from_iter(std::iter::once(Err(Error::new(
                     ErrorCode::Transient,
                     "reset",
                 )))))
@@ -8636,19 +9045,20 @@ mod tests {
                 let n = self.opens.fetch_add(1, Ordering::SeqCst);
                 if n < 2 {
                     // Accepted, over at once, nothing to show.
-                    return Ok(Box::new(std::iter::empty()));
+                    return Ok(ChangeStream::from_iter(std::iter::empty()));
                 }
                 // A stream with an EVENT is `worked()` regardless of uptime.
-                Ok(Box::new(std::iter::once(Ok(ChangeEvent::Object {
-                    address: url("mem:///a/obj"),
-                    kind: ChangeKind::Modified,
-                    etag: None,
-                    version: None,
-                    size: None,
-                    mtime: None,
-                    at: std::time::SystemTime::now(),
-                    cursor: Default::default(),
-                }))))
+                Ok(ChangeStream::from_iter(std::iter::once(Ok(
+                    ChangeEvent::Object {
+                        address: url("mem:///a/obj"),
+                        kind: ChangeKind::Modified,
+                        etag: None,
+                        version: None,
+                        size: None,
+                        mtime: None,
+                        at: std::time::SystemTime::now(),
+                    },
+                ))))
             }
         }
 
@@ -9384,7 +9794,7 @@ mod tests {
             ) -> Result<ChangeStream> {
                 self.opens.fetch_add(1, Ordering::SeqCst);
                 // Accepted, and over at once with nothing to show.
-                Ok(Box::new(std::iter::empty()))
+                Ok(ChangeStream::from_iter(std::iter::empty()))
             }
         }
 

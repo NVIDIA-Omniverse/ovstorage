@@ -102,10 +102,10 @@ there: on that path it reports only whether the kind accepts connections at
 all. Neither list is a statement that a connection of that kind exists; the
 gateway's connections are declared as config, not enumerated over REST.
 
-These are read-only. Connections, aliases, and address visibility are
+These are read-only. Connections, aliases, and address presentation are
 declared as data in the gateway's `[ovstorage]` Stack config and built by
 the standard loader at startup — not mutated through REST (see
-*Connection, alias, and visibility declaration* below).
+*Connection, alias, and hide declaration* below).
 
 ### OpenAPI
 
@@ -113,6 +113,16 @@ the standard loader at startup — not mutated through REST (see
 |---|---|
 | `GET /v1/openapi.json` | OpenAPI 3 (JSON), generated from the live router. |
 | `GET /v1/openapi.yaml` | Same document as YAML. |
+
+### Health
+
+| Method + path | Content |
+|---|---|
+| `GET /healthz` | Liveness probe: `200 OK` with body `ok`. Unauthenticated, outside `/v1/`. |
+
+The gateway builds its Stack and auth layer before it binds the listener, so a
+process that answers `/healthz` has finished startup; use `/healthz` as both the
+liveness and the readiness probe. It does not contact any backend.
 
 `ObjectInfo`, `Capabilities`, `WriteResult`, page envelopes, and error
 envelopes are JSON. `list`, `list_versions`, and
@@ -128,14 +138,20 @@ transfer encoding when the upstream `ReadResult` is `Stream` or
 exactly `true`/`false`/`1`/`0`; integers reject non-integer values
 with `400 InvalidArgument`.
 
-`full_metadata` and `versioned_address` are cost knobs, not inclusion lists.
-Leaving one clear says "spend no extra round-trips on this"; setting it says
-"I will pay". A backend that already has the value in hand returns it either
-way, so an absent field means "the backend has none" only when you asked, and
-a present field does not mean you asked. With `versioned_address` set, a
+On stat and list, `full_metadata=true` requests size, modification time, etag, effective permissions and last writer. Omitting the parameter or passing `false` requests the plain result. Backends may also return fields they have on hand.
+
+With `versioned_address` set, a
 versioning backend returns the pinned address for every object it versions;
 an absent `versioned_address` under the flag means the backend does not
 version this object.
+
+The `ObjectInfo` that a write (`PUT /v1/objects`) or a copy
+(`POST /v1/objects:copy`) returns may carry `versioned_address`, the pin of the
+version that operation created; the S3, Azure and GCS backends fill it. Its
+omission there means only that the result supplies no known pin. It does not
+establish that the object is unversioned or that versioning is off, and a
+later `stat` reports the version current at that time, which another writer
+may have created.
 
 ## Authentication
 
@@ -173,9 +189,12 @@ prefix = "s3://corp-prod/team/"
 
 The three `jwt_*` values are all required for `authn_mode = "jwt_verify"`.
 The JWKS document is fetched through a long-lived `reqwest::Client` with a
-10 s connect/read timeout and cached behind a 10-minute TTL. A token presenting
-an unknown `kid` triggers a one-shot refetch before being rejected, so routine
-IdP key rotation does not require a gateway restart. REST does not expose a
+10 s connect/read timeout and refreshed in the background every 5 minutes
+(300 s). A token presenting
+an unknown `kid` is rejected with `AuthRequired` and nudges the background
+refresher to refetch the key set out of band; retry the request shortly and it
+succeeds once the new set lands, so routine IdP key rotation does not require
+a gateway restart. REST does not expose a
 verified TLS client certificate, trusted-proxy peer, or forwarded identity
 headers to built-in authn, so its built-in form rejects `mtls`,
 `trusted_unsigned_jwt`, and `trusted_forwarded_headers` modes.
@@ -259,25 +278,21 @@ backend's capability bits (`supports_if_match_write`,
 honored or refused — read `GET /v1/capabilities?prefix=...` first when
 in doubt.
 
-## Connection, alias, and visibility declaration
+## Connection, alias, and hide declaration
 
 The gateway does not mutate routing state at runtime. Connections,
-aliases, and address visibility are **declared as data** in the
+aliases, and route presentation are **declared as data** in the
 `[ovstorage]` Stack config and built by the standard loader at startup —
 the same schema the CLI, MCP server, and broker load. There are no
-runtime connection, alias, or visibility REST endpoints.
+runtime connection, alias, or hide REST endpoints.
 
 - **Connections** are `[[ovstorage.connections]]` entries — a backend
   kind plus its `config` and `credentials` (with `${ENV}` substitution).
   See the *Configuration TOML shape* below.
-- **Aliases and visibility** are the `alias` layer's own data: an
-  `AliasWrapper` composed into the Stack. Rewrite rules
-  (`[[ovstorage.layers.alias.aliases]]`) map a virtual prefix onto a
-  physical target; visibility overrides
-  (`[[ovstorage.layers.alias.visibility]]`) mark a prefix `visible`
-  (the default), `hidden`, or `suppressed`. See
-  [`../configuration.md`](../configuration.md) for the full `alias`
-  schema.
+- **Aliases** are `{from, to}` rewrite rules on an `alias` layer.
+  **Hiding** is a presentation rule on a separate `hide` layer and never
+  changes addressability. Refusing a caller-named address is an authorization
+  policy `deny`. See [`../configuration.md`](../configuration.md).
 
 `GET /v1/address-roots` is the read-side view: it returns the current
 roots as `RootInfo` values, each carrying its `visibility`, with
@@ -285,6 +300,11 @@ roots as `RootInfo` values, each carrying its `visibility`, with
 of enumerating a mutable alias or connection registry.
 
 ## Configuration TOML shape
+
+With no `--config PATH`, the gateway reads `./ovstorage.toml` from its working
+directory. The release archive ships the template as
+`config/ovstorage-rest.toml`; pass it with `--config` or copy it to
+`./ovstorage.toml`.
 
 ```toml
 # ovstorage.toml — gateway-side
@@ -394,19 +414,27 @@ Errors return JSON:
 
 ```json
 {
-  "ok": false,
-  "code": "NotFound",
-  "message": "object not found: s3://my-bucket/missing.txt",
-  "audit_id": "..."
+  "error": {
+    "code": "NotFound",
+    "message": "object not found: s3://my-bucket/missing.txt"
+  }
 }
 ```
 
-`code` is one of the stable `ErrorCode` taxonomy
-(`NotFound`, `PreconditionFailed`, `Unsupported`, `PermissionDenied`,
-`Transient`, `BrokerUnavailable`, `ResourceExhausted`, …). Match on
-`code` rather than parsing `message`. Retry on `Transient`,
-`BrokerUnavailable`, and `ResourceExhausted` with exponential backoff;
-honor any `Retry-After` header.
+The HTTP status gives the coarse category; `error.code` is one of the stable
+`ErrorCode` taxonomy (`NotFound`, `PreconditionFailed`, `Unsupported`,
+`PermissionDenied`, `Transient`, `BrokerUnavailable`, `ResourceExhausted`, …).
+Match on `error.code` rather than parsing `error.message`. Two optional fields
+appear only when they apply and are omitted otherwise:
+
+- `error.next_action` — a recovery hint, when the producer attached one.
+- `error.partial` — present only on `PartialCompletion` (HTTP 409, a status
+  shared with `AlreadyExists`): `completed`, `failed`, `failed_outcome`, and
+  `rollback` say which stage committed and whether undoing it is safe.
+
+Retry on `Transient`, `BrokerUnavailable`, and `ResourceExhausted` with
+exponential backoff. The gateway does not send a `Retry-After` header; the
+client chooses its own backoff schedule.
 
 ## What's not in the REST surface
 

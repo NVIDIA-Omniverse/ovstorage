@@ -3,25 +3,25 @@
 //
 // The resolver no longer composes an ovstorage Stack itself. Tests
 // that need a working bridge now build the Stack on the test side
-// (the "host composes its own Stack" scenario) and hand a `LayerHandle`
+// (the "host composes its own Stack" scenario) and hand an `ovstorage_cxx17::Stack`
 // to `OvStorageBridgeOptions::layerHandle`.
 //
 // These helpers mirror the shape of what a real host (Kit, downstream
 // tooling, ovstorage's own CLI) would do. They deliberately do NOT
 // live inside the resolver — that would reintroduce composition
 // knowledge the resolver has intentionally shed. They live here, in
-// test support, because tests are one of the hosts.
+// test support, because tests are one of the hosts. The Registry owns loaded
+// plugins; ovstorage.h specifies that Stacks keep factory clones. Callers
+// keep the Registry alive for clarity, without a separate pinnedPlugins vector.
 
 #pragma once
 
 #include "../../support/platform.hpp"
 
-#include "ovstorage.hpp"
+#include "ovstorage_cxx17.hpp"
 
-#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,54 +29,37 @@
 namespace ovstorage::usd_resolver::test_support
 {
 
+namespace ov = ovstorage_cxx17;
+
+// Callers use `auto` and keep the registry alongside their stacks for clarity.
+inline ov::Registry createHostRegistry(std::string& outMessage)
+{
+    outMessage.clear();
+    auto created = ov::Registry::create();
+    if (!created)
+    {
+        outMessage = "host stack: " + created.status().to_string();
+        return {};
+    }
+    return std::move(created).value();
+}
+
 // Build a Stack with a single `file` backend rooted at `fileRoot`.
-// Returns a built LayerHandle, or an empty (default-constructed)
-// LayerHandle on failure; a diagnostic goes to `outMessage`.
-inline ::ovstorage::LayerHandle buildHostFileStack(
-    ::ovstorage::Registry& registry,
+// Returns an empty Stack on failure; a diagnostic goes to `outMessage`.
+inline ov::Stack buildHostFileStack(
+    ov::Registry& registry,
     const std::filesystem::path& fileRoot,
     std::string& outMessage)
 {
-    ::ovstorage::Stack stack;
-
-    auto addLayer = stack.add_layer(registry, "files", "file");
-    if (!addLayer)
-    {
-        outMessage = "host stack: add_layer(file) failed: " + addLayer.error().message();
-        return {};
-    }
-
-    // ovstorage's file backend addresses paths under a `file://<abs>/`
-    // root URL. Hand-roll the canonical Linux form (the initial
-    // platform target is Linux-only); no need to drag the resolver's
-    // private `detail::fileRootUrl` into test code.
-    const std::string rootUrl =
-        ovstorage::usd_resolver::test_support::fileRootUrl(fileRoot);
-
-    ::ovstorage::ConnectionRequest request("file");
-    if (!request.add_config("root", ::ovstorage::ConfigValue::string_(rootUrl)))
-    {
-        outMessage = "host stack: add_config(root) rejected " + rootUrl;
-        return {};
-    }
-    auto addConn = stack.add_connection("files", std::move(request));
-    if (!addConn)
-    {
-        outMessage = "host stack: add_connection failed: " + addConn.error().message();
-        return {};
-    }
-
-    auto setRoot = stack.set_root("files");
-    if (!setRoot)
-    {
-        outMessage = "host stack: set_root failed: " + setRoot.error().message();
-        return {};
-    }
-
-    auto built = ::ovstorage::sync_wait(stack.build());
+    const std::string rootUrl = fileRootUrl(fileRoot);
+    ov::StackBuilder builder;
+    builder.add_layer(registry, "files", "file")
+        .add_connection("files", ov::ConnectionRequest("file").config("root", rootUrl))
+        .set_root("files");
+    auto built = builder.build();
     if (!built)
     {
-        outMessage = "host stack: build failed: " + built.error().message();
+        outMessage = "host stack: " + built.status().to_string();
         return {};
     }
     return std::move(built).value();
@@ -86,66 +69,32 @@ inline ::ovstorage::LayerHandle buildHostFileStack(
 // URL prefixes the backend will claim (typically `{"http://",
 // "https://"}` for a broad HTTP client; `{"http://127.0.0.1:PORT/"}`
 // for a fixture). `pluginDir` must contain the http provider cdylib.
-// `pinnedPlugins` receives ownership of the loaded plugin so it stays
-// live for the returned handle's lifetime.
-inline ::ovstorage::LayerHandle buildHostHttpStack(
-    ::ovstorage::Registry& registry,
+// The Registry owns the loaded plugin.
+inline ov::Stack buildHostHttpStack(
+    ov::Registry& registry,
     const std::filesystem::path& pluginDir,
     const std::vector<std::string>& httpRootUrls,
-    std::vector<std::shared_ptr<::ovstorage::Plugin>>& pinnedPlugins,
     std::string& outMessage)
 {
-    const auto pluginPath = (pluginDir / ovstorage::usd_resolver::test_support::providerLibraryName("http")).string();
-    auto loaded = ::ovstorage::Plugin::load(pluginPath);
-    if (!loaded)
+    const auto pluginPath = (pluginDir / providerLibraryName("http")).string();
+    auto loaded = registry.load_plugin(pluginPath);
+    if (!loaded.ok())
     {
-        outMessage = "host stack: Plugin::load(http) failed: " + loaded.error().message();
-        return {};
-    }
-    auto pinned = std::make_shared<::ovstorage::Plugin>(std::move(loaded).value());
-    auto addPlugin = registry.add_plugin(*pinned);
-    if (!addPlugin)
-    {
-        outMessage = "host stack: Registry::add_plugin(http) failed: " + addPlugin.error().message();
-        return {};
-    }
-    pinnedPlugins.push_back(pinned);
-
-    ::ovstorage::Stack stack;
-    auto addLayer = stack.add_layer(registry, "web", "http");
-    if (!addLayer)
-    {
-        outMessage = "host stack: add_layer(http) failed: " + addLayer.error().message();
+        outMessage = "host stack: Registry::load_plugin(http) failed: " + loaded.to_string();
         return {};
     }
 
+    ov::StackBuilder builder;
+    builder.add_layer(registry, "web", "http");
     for (const auto& rootUrl : httpRootUrls)
     {
-        ::ovstorage::ConnectionRequest request("http");
-        if (!request.add_config("root_url", ::ovstorage::ConfigValue::string_(rootUrl)))
-        {
-            outMessage = "host stack: add_config(root_url) rejected " + rootUrl;
-            return {};
-        }
-        auto addConn = stack.add_connection("web", std::move(request));
-        if (!addConn)
-        {
-            outMessage = "host stack: add_connection(http) failed: " + addConn.error().message();
-            return {};
-        }
+        builder.add_connection("web", ov::ConnectionRequest("http").config("root_url", rootUrl));
     }
-
-    auto setRoot = stack.set_root("web");
-    if (!setRoot)
-    {
-        outMessage = "host stack: set_root failed: " + setRoot.error().message();
-        return {};
-    }
-
-    auto built = ::ovstorage::sync_wait(stack.build());
+    builder.set_root("web");
+    auto built = builder.build();
     if (!built)
     {
-        outMessage = "host stack: build failed: " + built.error().message();
+        outMessage = "host stack: " + built.status().to_string();
         return {};
     }
     return std::move(built).value();
@@ -221,31 +170,21 @@ inline bool applyAwsTestCredentials(
     return true;
 }
 
-// Load one plugin cdylib, register it, and retain its lifetime. Kept as a
-// small helper so `buildHostS3Stack` can assemble the exact plugin closure
-// required by its generated graph without duplicating boilerplate.
+// Load one plugin cdylib into the owning Registry. Kept as a small helper
+// so `buildHostS3Stack` can assemble the exact plugin closure required by
+// its generated graph without duplicating boilerplate.
 inline bool loadAndRegisterPlugin(
     const std::filesystem::path& pluginPath,
-    ::ovstorage::Registry& registry,
-    std::vector<std::shared_ptr<::ovstorage::Plugin>>& pinnedPlugins,
+    ov::Registry& registry,
     std::string& outMessage)
 {
-    auto loaded = ::ovstorage::Plugin::load(pluginPath.string());
-    if (!loaded)
+    auto loaded = registry.load_plugin(pluginPath.string());
+    if (!loaded.ok())
     {
-        outMessage = "host stack: Plugin::load(" + pluginPath.filename().string()
-            + ") failed: " + loaded.error().message();
+        outMessage = "host stack: Registry::load_plugin(" + pluginPath.filename().string()
+            + ") failed: " + loaded.to_string();
         return false;
     }
-    auto pinned = std::make_shared<::ovstorage::Plugin>(std::move(loaded).value());
-    auto addPlugin = registry.add_plugin(*pinned);
-    if (!addPlugin)
-    {
-        outMessage = "host stack: Registry::add_plugin(" + pluginPath.filename().string()
-            + ") failed: " + addPlugin.error().message();
-        return false;
-    }
-    pinnedPlugins.push_back(pinned);
     return true;
 }
 
@@ -257,65 +196,62 @@ inline bool loadAndRegisterPlugin(
 // `libovstorage_plugin_http.so` (the HTTP backend and `redirect_follower`
 // wrapper) to be present in `pluginDir`. A routed S3+HTTP graph also requires
 // `libovstorage_plugin_core.so`, which provides the `router` factory.
-inline ::ovstorage::LayerHandle buildHostS3Stack(
-    ::ovstorage::Registry& registry,
+inline ov::Stack buildHostS3Stack(
+    ov::Registry& registry,
     const std::filesystem::path& pluginDir,
     const std::vector<HostS3Connection>& connections,
-    std::vector<std::shared_ptr<::ovstorage::Plugin>>& pinnedPlugins,
     std::string& outMessage,
     const std::vector<std::string>& httpRootUrls = {})
 {
     if (!httpRootUrls.empty() &&
-        !loadAndRegisterPlugin(pluginDir / ovstorage::usd_resolver::test_support::providerLibraryName("core"),
-            registry, pinnedPlugins, outMessage))
+        !loadAndRegisterPlugin(pluginDir / providerLibraryName("core"),
+            registry, outMessage))
     {
         return {};
     }
-    if (!loadAndRegisterPlugin(pluginDir / ovstorage::usd_resolver::test_support::providerLibraryName("http"),
-            registry, pinnedPlugins, outMessage))
+    if (!loadAndRegisterPlugin(pluginDir / providerLibraryName("http"),
+            registry, outMessage))
     {
         return {};
     }
-    if (!loadAndRegisterPlugin(pluginDir / ovstorage::usd_resolver::test_support::providerLibraryName("s3"),
-            registry, pinnedPlugins, outMessage))
+    if (!loadAndRegisterPlugin(pluginDir / providerLibraryName("s3"),
+            registry, outMessage))
     {
         return {};
     }
 
-    ::ovstorage::Stack stack;
-    auto addLayer = stack.add_layer(registry, "s3", "s3");
-    if (!addLayer)
+    ov::StackBuilder builder;
+    builder.add_layer(registry, "s3", "s3");
+    if (!builder.ok())
     {
-        outMessage = "host stack: add_layer(s3) failed: " + addLayer.error().message();
+        outMessage = "host stack: " + builder.status().to_string();
         return {};
     }
 
-    auto addStringConfig = [](::ovstorage::ConnectionRequest& request,
+    auto addStringConfig = [](ov::ConnectionRequest& request,
         const char* key,
         const std::string& value) -> bool {
         if (value.empty())
         {
             return true;
         }
-        return request.add_config(key, ::ovstorage::ConfigValue::string_(value));
+        request.config(key, value);
+        return request.status().ok();
     };
-    auto addSecretCredential = [](::ovstorage::ConnectionRequest& request,
+    auto addSecretCredential = [](ov::ConnectionRequest& request,
         const char* key,
         const std::string& value) -> bool {
         if (value.empty())
         {
             return true;
         }
-        return request.add_credential(
-            key,
-            ::ovstorage::SecretValue::bytes(
-                reinterpret_cast<const std::uint8_t*>(value.data()),
-                value.size()));
+        request.credential(key, value);
+        return request.status().ok();
     };
 
     for (const auto& c : connections)
     {
-        ::ovstorage::ConnectionRequest request("s3");
+        ov::ConnectionRequest request("s3");
         if (!addStringConfig(request, "bucket", c.bucket) ||
             !addStringConfig(request, "region", c.region) ||
             !addStringConfig(request, "endpoint", c.endpoint) ||
@@ -357,16 +293,17 @@ inline ::ovstorage::LayerHandle buildHostS3Stack(
         }
         if (c.requesterPays)
         {
-            if (!request.add_config("force_request_payer", ::ovstorage::ConfigValue::bool_(true)))
+            request.config("force_request_payer", true);
+            if (!request.status().ok())
             {
                 outMessage = "host stack: add_config(force_request_payer) rejected";
                 return {};
             }
         }
-        auto addConn = stack.add_connection("s3", std::move(request));
-        if (!addConn)
+        builder.add_connection("s3", std::move(request));
+        if (!builder.ok())
         {
-            outMessage = "host stack: add_connection(s3) failed: " + addConn.error().message();
+            outMessage = "host stack: " + builder.status().to_string();
             return {};
         }
     }
@@ -374,72 +311,25 @@ inline ::ovstorage::LayerHandle buildHostS3Stack(
     std::string redirectInner = "s3";
     if (!httpRootUrls.empty())
     {
-        auto addHttp = stack.add_layer(registry, "web", "http");
-        if (!addHttp)
-        {
-            outMessage = "host stack: add_layer(http) failed: " + addHttp.error().message();
-            return {};
-        }
+        builder.add_layer(registry, "web", "http");
         for (const auto& rootUrl : httpRootUrls)
         {
-            ::ovstorage::ConnectionRequest request("http");
-            if (!request.add_config(
-                    "root_url", ::ovstorage::ConfigValue::string_(rootUrl)))
-            {
-                outMessage = "host stack: add_config(http.root_url) rejected " + rootUrl;
-                return {};
-            }
-            auto addConn = stack.add_connection("web", std::move(request));
-            if (!addConn)
-            {
-                outMessage = "host stack: add_connection(http) failed: " +
-                    addConn.error().message();
-                return {};
-            }
+            builder.add_connection("web", ov::ConnectionRequest("http").config("root_url", rootUrl));
         }
-
-        auto addRouter = stack.add_layer(registry, "routes", "router");
-        if (!addRouter)
-        {
-            outMessage = "host stack: add_layer(router) failed: " +
-                addRouter.error().message();
-            return {};
-        }
-        auto setChildren = stack.set_children("routes", { "s3", "web" });
-        if (!setChildren)
-        {
-            outMessage = "host stack: set_children(routes) failed: " +
-                setChildren.error().message();
-            return {};
-        }
+        builder.add_layer(registry, "routes", "router")
+            .set_children("routes", { "s3", "web" });
         redirectInner = "routes";
     }
 
     // Wrap the routed providers in a redirect_follower to handle the
     // presigned-URL redirects the S3 plugin emits on some operations.
-    auto addRedirect = stack.add_layer(registry, "redirects", "redirect_follower");
-    if (!addRedirect)
-    {
-        outMessage = "host stack: add_layer(redirect_follower) failed: " + addRedirect.error().message();
-        return {};
-    }
-    auto setInner = stack.set_inner("redirects", redirectInner);
-    if (!setInner)
-    {
-        outMessage = "host stack: set_inner(redirects) failed: " + setInner.error().message();
-        return {};
-    }
-    auto setRoot = stack.set_root("redirects");
-    if (!setRoot)
-    {
-        outMessage = "host stack: set_root failed: " + setRoot.error().message();
-        return {};
-    }
-
-    auto built = ::ovstorage::sync_wait(stack.build());
+    builder.add_layer(registry, "redirects", "redirect_follower")
+        .set_inner("redirects", redirectInner)
+        .set_root("redirects");
+    auto built = builder.build();
     if (!built)
     {
-        outMessage = "host stack: build failed: " + built.error().message();
+        outMessage = "host stack: " + built.status().to_string();
         return {};
     }
     return std::move(built).value();

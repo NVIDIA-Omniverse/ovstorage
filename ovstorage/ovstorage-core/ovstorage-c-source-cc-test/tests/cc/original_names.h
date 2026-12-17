@@ -1,0 +1,332 @@
+/* SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Independent list of the original public spellings and their intended
+ * targets. Keep it explicit so changing the header cannot change the test.
+ * Both standalone header probes include this after ovstorage.h. */
+#ifdef __cplusplus
+#include <type_traits>
+#define CHECK_TYPE(old, current) static_assert(std::is_same_v<old, current>)
+#define CHECK_CONSTANT(old, current) static_assert(old == current)
+#define CHECK_FUNCTION(old, current) static_assert(&old == &current)
+#else
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define CHECK_TYPE(old, current) _Static_assert(_Generic((old *)0, current *: 1, default: 0), #old)
+#else
+/* C99 checks pointer compatibility under the build's warnings-as-errors. */
+#define CHECK_TYPE(old, current) do { old *a = 0; current *b = a; (void)b; } while (0)
+#endif
+#define CHECK_CONSTANT(old, current) matches &= (old == current)
+#define CHECK_FUNCTION(old, current) matches &= (&old == &current)
+#endif
+
+static int original_names_match(void)
+{
+    int matches = 1;
+
+    CHECK_TYPE(OvStorage_Status, ovstorage_status_t);
+    CHECK_TYPE(OvStorage_ObjectKind, ovstorage_object_kind_t);
+    CHECK_TYPE(OvStorage_EtagStrength, ovstorage_etag_strength_t);
+    CHECK_TYPE(OvStorage_ConfigValueKind, ovstorage_config_value_kind_t);
+    CHECK_TYPE(OvStorage_VersionListOrder, ovstorage_version_list_order_t);
+    CHECK_TYPE(OvStorage_ConnectionSourceKind, ovstorage_connection_source_kind_t);
+    CHECK_TYPE(OvStorage_ConfigLayer, ovstorage_config_layer_t);
+    CHECK_TYPE(OvStorage_ConnectionAuthStateKind, ovstorage_connection_auth_state_kind_t);
+    CHECK_TYPE(OvStorage_AuthReason, ovstorage_auth_reason_t);
+    CHECK_TYPE(OvStorage_RangeReadStrategy, ovstorage_range_read_strategy_t);
+    CHECK_TYPE(OvStorage_TransportSecurity, ovstorage_transport_security_t);
+    CHECK_TYPE(OvStorage_ServiceSource, ovstorage_service_source_t);
+    CHECK_TYPE(OvStorage_AuthEventKind, ovstorage_auth_event_kind_t);
+    CHECK_TYPE(OvStorage_TokenChangeReason, ovstorage_token_change_reason_t);
+    CHECK_TYPE(OvStorage_ChangeKind, ovstorage_change_kind_t);
+    CHECK_TYPE(OvStorage_BackendChangeEventKind, ovstorage_backend_change_event_kind_t);
+    CHECK_TYPE(OvStorage_ConnectionChangeKind, ovstorage_connection_change_kind_t);
+    CHECK_TYPE(OvStorage_InteractiveAuthCapability, ovstorage_interactive_auth_capability_t);
+    CHECK_TYPE(OvStorage_AddressVisibility, ovstorage_address_visibility_t);
+    CHECK_TYPE(OvStorage_RouteSourceKind, ovstorage_route_source_kind_t);
+    CHECK_TYPE(OvStorage_AliasSourceKind, ovstorage_alias_source_kind_t);
+    CHECK_TYPE(OvStorage_AliasStateKind, ovstorage_alias_state_kind_t);
+    CHECK_TYPE(OvStorage_AuthEvent, ovstorage_auth_event_t);
+    CHECK_TYPE(OvStorage_CredentialAuthority, ovstorage_credential_authority_t);
+    CHECK_TYPE(OvStorage_CancelToken, ovstorage_cancel_token_t);
+    CHECK_TYPE(OvStorage_ConfigValue, ovstorage_config_value_t);
+    CHECK_TYPE(OvStorage_Connection, ovstorage_connection_t);
+    CHECK_TYPE(OvStorage_ConnectionList, ovstorage_connection_list_t);
+    CHECK_TYPE(OvStorage_ConnectionRequest, ovstorage_connection_request_t);
+    CHECK_TYPE(OvStorage_Info, ovstorage_info_t);
+    CHECK_TYPE(OvStorage_KindDescriptorList, ovstorage_kind_descriptor_list_t);
+    CHECK_TYPE(OvStorage_LayerHandle, ovstorage_layer_handle_t);
+    CHECK_TYPE(OvStorage_LocalDelegate, ovstorage_local_delegate_t);
+    CHECK_TYPE(OvStorage_Plugin, ovstorage_plugin_t);
+    CHECK_TYPE(OvStorage_Registry, ovstorage_registry_t);
+    CHECK_TYPE(OvStorage_RootInfo, ovstorage_root_info_t);
+    CHECK_TYPE(OvStorage_RootInfoList, ovstorage_root_info_list_t);
+    CHECK_TYPE(OvStorage_SecretBundle, ovstorage_secret_bundle_t);
+    CHECK_TYPE(OvStorage_SecretValue, ovstorage_secret_value_t);
+    CHECK_TYPE(OvStorage_Stack, ovstorage_stack_t);
+    CHECK_TYPE(OvStorage_StackConfig, ovstorage_stack_config_t);
+    CHECK_TYPE(OvStorage_UpdateMetadataOptions, ovstorage_update_metadata_options_t);
+    CHECK_TYPE(OvStorage_Error, ovstorage_error_t);
+    CHECK_TYPE(OvStorage_InitAuthSubstrateOptions, ovstorage_init_auth_substrate_options_t);
+    CHECK_TYPE(OvStorage_PluginLogLevel, ovstorage_plugin_log_level_t);
+    CHECK_TYPE(OvStorage_PluginLogSink, ovstorage_plugin_log_sink_t);
+    CHECK_TYPE(OvStorage_PluginLogOptions, ovstorage_plugin_log_options_t);
+    CHECK_TYPE(OvStorage_PluginMetricsSink, ovstorage_plugin_metrics_sink_t);
+    CHECK_TYPE(OvStorage_PluginMetricsOptions, ovstorage_plugin_metrics_options_t);
+    CHECK_TYPE(OvStorage_AccessOps, ovstorage_access_ops_t);
+    CHECK_TYPE(OvStorage_AccessDecision, ovstorage_access_decision_t);
+    CHECK_TYPE(OvStorage_Bytes, ovstorage_bytes_t);
+    CHECK_TYPE(OvStorage_InfoFields, ovstorage_info_fields_t);
+    CHECK_TYPE(OvStorage_StatOptions, ovstorage_stat_options_t);
+    CHECK_TYPE(OvStorage_InfoCallback, ovstorage_info_callback_t);
+    CHECK_TYPE(OvStorage_ReadOptions, ovstorage_read_options_t);
+    CHECK_TYPE(OvStorage_ReadBytesCallback, ovstorage_read_bytes_callback_t);
+    CHECK_TYPE(OvStorage_ReadStreamCallback, ovstorage_read_stream_callback_t);
+    CHECK_TYPE(OvStorage_ReadIntoCallback, ovstorage_read_into_callback_t);
+    CHECK_TYPE(OvStorage_ReadLocalFileCallback, ovstorage_read_local_file_callback_t);
+    CHECK_TYPE(OvStorage_WriteOptions, ovstorage_write_options_t);
+    CHECK_TYPE(OvStorage_WriteStreamStep, ovstorage_write_stream_step_t);
+    CHECK_TYPE(OvStorage_RedirectBodySourceKind, ovstorage_redirect_body_source_kind_t);
+    CHECK_TYPE(OvStorage_RedirectCredential, ovstorage_redirect_credential_t);
+    CHECK_TYPE(OvStorage_Header, ovstorage_header_t);
+    CHECK_TYPE(OvStorage_WriteRedirect, ovstorage_write_redirect_t);
+    CHECK_TYPE(OvStorage_WriteRedirectBatch, ovstorage_write_redirect_batch_t);
+    CHECK_TYPE(OvStorage_RedirectResult, ovstorage_redirect_result_t);
+    CHECK_TYPE(OvStorage_RedirectResultBatch, ovstorage_redirect_result_batch_t);
+    CHECK_TYPE(OvStorage_WriteRedirectCallback, ovstorage_write_redirect_callback_t);
+    CHECK_TYPE(OvStorage_WriteStepCallback, ovstorage_write_step_callback_t);
+    CHECK_TYPE(OvStorage_WriteStreamNext, ovstorage_write_stream_next_t);
+    CHECK_TYPE(OvStorage_WriteStreamDrop, ovstorage_write_stream_drop_t);
+    CHECK_TYPE(OvStorage_WriteStream, ovstorage_write_stream_t);
+    CHECK_TYPE(OvStorage_AttributePatch, ovstorage_attribute_patch_t);
+    CHECK_TYPE(OvStorage_StatusCallback, ovstorage_status_callback_t);
+    CHECK_TYPE(OvStorage_ListOptions, ovstorage_list_options_t);
+    CHECK_TYPE(OvStorage_ListEntryCallback, ovstorage_list_entry_callback_t);
+    CHECK_TYPE(OvStorage_WatchDirectoryOptions, ovstorage_watch_directory_options_t);
+    CHECK_TYPE(OvStorage_BackendChangeEvent, ovstorage_backend_change_event_t);
+    CHECK_TYPE(OvStorage_WatchDirectoryCallback, ovstorage_watch_directory_callback_t);
+    CHECK_TYPE(OvStorage_CheckAccessCallback, ovstorage_check_access_callback_t);
+    CHECK_TYPE(OvStorage_StackBuildOptions, ovstorage_stack_build_options_t);
+    CHECK_TYPE(OvStorage_StackBuildCallback, ovstorage_stack_build_callback_t);
+    CHECK_TYPE(OvStorage_ChangeKindSet, ovstorage_change_kind_set_t);
+    CHECK_TYPE(OvStorage_Capabilities, ovstorage_capabilities_t);
+    CHECK_TYPE(OvStorage_MetadataEntry, ovstorage_metadata_entry_t);
+    CHECK_TYPE(OvStorage_ChecksumEntry, ovstorage_checksum_entry_t);
+    CHECK_TYPE(OvStorage_ConnectionChangeEvent, ovstorage_connection_change_event_t);
+    CHECK_TYPE(OvStorage_ServiceEntry, ovstorage_service_entry_t);
+    CHECK_TYPE(OvStorage_ConnectionCallback, ovstorage_connection_callback_t);
+    CHECK_TYPE(OvStorage_ConnectionListCallback, ovstorage_connection_list_callback_t);
+    CHECK_TYPE(OvStorage_ConnectionChangeCallback, ovstorage_connection_change_callback_t);
+    CHECK_TYPE(OvStorage_AuthEventCallback, ovstorage_auth_event_callback_t);
+    CHECK_TYPE(OvStorage_RootInfoListCallback, ovstorage_root_info_list_callback_t);
+    CHECK_TYPE(OvStorage_RootInfoCallback, ovstorage_root_info_callback_t);
+    CHECK_TYPE(OvStorage_CopyOptions, ovstorage_copy_options_t);
+    CHECK_TYPE(OvStorage_TokenSelector, ovstorage_token_selector_t);
+    CHECK_TYPE(OvStorage_AccessToken, ovstorage_access_token_t);
+    CHECK_TYPE(OvStorage_AccessTokenCallback, ovstorage_access_token_callback_t);
+
+    CHECK_CONSTANT(OvStorage_Status_Ok, OVSTORAGE_STATUS_OK);
+    CHECK_CONSTANT(OvStorage_Status_NotFound, OVSTORAGE_STATUS_NOT_FOUND);
+    CHECK_CONSTANT(OvStorage_Status_AlreadyExists, OVSTORAGE_STATUS_ALREADY_EXISTS);
+    CHECK_CONSTANT(OvStorage_Status_PermissionDenied, OVSTORAGE_STATUS_PERMISSION_DENIED);
+    CHECK_CONSTANT(OvStorage_Status_PreconditionFailed, OVSTORAGE_STATUS_PRECONDITION_FAILED);
+    CHECK_CONSTANT(OvStorage_Status_Conflict, OVSTORAGE_STATUS_CONFLICT);
+    CHECK_CONSTANT(OvStorage_Status_DirectoryNotEmpty, OVSTORAGE_STATUS_DIRECTORY_NOT_EMPTY);
+    CHECK_CONSTANT(OvStorage_Status_Unsupported, OVSTORAGE_STATUS_UNSUPPORTED);
+    CHECK_CONSTANT(OvStorage_Status_InvalidArgument, OVSTORAGE_STATUS_INVALID_ARGUMENT);
+    CHECK_CONSTANT(OvStorage_Status_ObjectModified, OVSTORAGE_STATUS_OBJECT_MODIFIED);
+    CHECK_CONSTANT(OvStorage_Status_NoRoute, OVSTORAGE_STATUS_NO_ROUTE);
+    CHECK_CONSTANT(OvStorage_Status_Transient, OVSTORAGE_STATUS_TRANSIENT);
+    CHECK_CONSTANT(OvStorage_Status_Cancelled, OVSTORAGE_STATUS_CANCELLED);
+    CHECK_CONSTANT(OvStorage_Status_IncompatibleType, OVSTORAGE_STATUS_INCOMPATIBLE_TYPE);
+    CHECK_CONSTANT(OvStorage_Status_ResourceExhausted, OVSTORAGE_STATUS_RESOURCE_EXHAUSTED);
+    CHECK_CONSTANT(OvStorage_Status_PartialCompletion, OVSTORAGE_STATUS_PARTIAL_COMPLETION);
+    CHECK_CONSTANT(OvStorage_Status_PluginRejected, OVSTORAGE_STATUS_PLUGIN_REJECTED);
+    CHECK_CONSTANT(OvStorage_Status_ReadCapExceeded, OVSTORAGE_STATUS_READ_CAP_EXCEEDED);
+    CHECK_CONSTANT(OvStorage_Status_AlreadyInitialized, OVSTORAGE_STATUS_ALREADY_INITIALIZED);
+    CHECK_CONSTANT(OvStorage_Status_Internal, OVSTORAGE_STATUS_INTERNAL);
+    CHECK_CONSTANT(OvStorage_ObjectKind_File, OVSTORAGE_OBJECT_KIND_FILE);
+    CHECK_CONSTANT(OvStorage_ObjectKind_Directory, OVSTORAGE_OBJECT_KIND_DIRECTORY);
+    CHECK_CONSTANT(OvStorage_ObjectKind_DirectoryMarker, OVSTORAGE_OBJECT_KIND_DIRECTORY_MARKER);
+    CHECK_CONSTANT(OvStorage_ObjectKind_DirectoryInferred, OVSTORAGE_OBJECT_KIND_DIRECTORY_INFERRED);
+    CHECK_CONSTANT(OvStorage_ConfigValueKind_String, OVSTORAGE_CONFIG_VALUE_KIND_STRING);
+    CHECK_CONSTANT(OvStorage_ConfigValueKind_Int, OVSTORAGE_CONFIG_VALUE_KIND_INT);
+    CHECK_CONSTANT(OvStorage_ConfigValueKind_Bool, OVSTORAGE_CONFIG_VALUE_KIND_BOOL);
+    CHECK_CONSTANT(OvStorage_ConfigValueKind_Toml, OVSTORAGE_CONFIG_VALUE_KIND_TOML);
+    CHECK_CONSTANT(OvStorage_VersionListOrder_Newest, OVSTORAGE_VERSION_LIST_ORDER_NEWEST);
+    CHECK_CONSTANT(OvStorage_VersionListOrder_Oldest, OVSTORAGE_VERSION_LIST_ORDER_OLDEST);
+    CHECK_CONSTANT(OvStorage_VersionListOrder_Unordered, OVSTORAGE_VERSION_LIST_ORDER_UNORDERED);
+    CHECK_CONSTANT(OvStorage_ConnectionSourceKind_Static, OVSTORAGE_CONNECTION_SOURCE_KIND_STATIC);
+    CHECK_CONSTANT(OvStorage_ConnectionSourceKind_Runtime, OVSTORAGE_CONNECTION_SOURCE_KIND_RUNTIME);
+    CHECK_CONSTANT(OvStorage_ConnectionSourceKind_BrokerDelivered, OVSTORAGE_CONNECTION_SOURCE_KIND_BROKER_DELIVERED);
+    CHECK_CONSTANT(OvStorage_ConfigLayer_Programmatic, OVSTORAGE_CONFIG_LAYER_PROGRAMMATIC);
+    CHECK_CONSTANT(OvStorage_ConfigLayer_Env, OVSTORAGE_CONFIG_LAYER_ENV);
+    CHECK_CONSTANT(OvStorage_ConfigLayer_Project, OVSTORAGE_CONFIG_LAYER_PROJECT);
+    CHECK_CONSTANT(OvStorage_ConfigLayer_User, OVSTORAGE_CONFIG_LAYER_USER);
+    CHECK_CONSTANT(OvStorage_ConfigLayer_Machine, OVSTORAGE_CONFIG_LAYER_MACHINE);
+    CHECK_CONSTANT(OvStorage_ConnectionAuthStateKind_Authenticated, OVSTORAGE_CONNECTION_AUTH_STATE_KIND_AUTHENTICATED);
+    CHECK_CONSTANT(OvStorage_ConnectionAuthStateKind_AwaitingAuth, OVSTORAGE_CONNECTION_AUTH_STATE_KIND_AWAITING_AUTH);
+    CHECK_CONSTANT(OvStorage_ConnectionAuthStateKind_AuthFailed, OVSTORAGE_CONNECTION_AUTH_STATE_KIND_AUTH_FAILED);
+    CHECK_CONSTANT(OvStorage_ConnectionAuthStateKind_Anonymous, OVSTORAGE_CONNECTION_AUTH_STATE_KIND_ANONYMOUS);
+    CHECK_CONSTANT(OvStorage_AuthReason_NeverAuthenticated, OVSTORAGE_AUTH_REASON_NEVER_AUTHENTICATED);
+    CHECK_CONSTANT(OvStorage_AuthReason_RefreshTokenExpired, OVSTORAGE_AUTH_REASON_REFRESH_TOKEN_EXPIRED);
+    CHECK_CONSTANT(OvStorage_AuthReason_RefreshTokenRevoked, OVSTORAGE_AUTH_REASON_REFRESH_TOKEN_REVOKED);
+    CHECK_CONSTANT(OvStorage_AuthReason_CredentialsRotated, OVSTORAGE_AUTH_REASON_CREDENTIALS_ROTATED);
+    CHECK_CONSTANT(OvStorage_AuthReason_ManuallyRequested, OVSTORAGE_AUTH_REASON_MANUALLY_REQUESTED);
+    CHECK_CONSTANT(OvStorage_AuthReason_BackendUnreachable, OVSTORAGE_AUTH_REASON_BACKEND_UNREACHABLE);
+    CHECK_CONSTANT(OvStorage_AuthReason_Unknown, OVSTORAGE_AUTH_REASON_UNKNOWN);
+    CHECK_CONSTANT(OvStorage_RangeReadStrategy_Native, OVSTORAGE_RANGE_READ_STRATEGY_NATIVE);
+    CHECK_CONSTANT(OvStorage_RangeReadStrategy_CachedReadThrough, OVSTORAGE_RANGE_READ_STRATEGY_CACHED_READ_THROUGH);
+    CHECK_CONSTANT(OvStorage_RangeReadStrategy_MaterializeOnly, OVSTORAGE_RANGE_READ_STRATEGY_MATERIALIZE_ONLY);
+    CHECK_CONSTANT(OvStorage_RangeReadStrategy_Unsupported, OVSTORAGE_RANGE_READ_STRATEGY_UNSUPPORTED);
+    CHECK_CONSTANT(OvStorage_TransportSecurity_Default, OVSTORAGE_TRANSPORT_SECURITY_DEFAULT);
+    CHECK_CONSTANT(OvStorage_TransportSecurity_Required, OVSTORAGE_TRANSPORT_SECURITY_REQUIRED);
+    CHECK_CONSTANT(OvStorage_TransportSecurity_Plaintext, OVSTORAGE_TRANSPORT_SECURITY_PLAINTEXT);
+    CHECK_CONSTANT(OvStorage_ServiceSource_Discovered, OVSTORAGE_SERVICE_SOURCE_DISCOVERED);
+    CHECK_CONSTANT(OvStorage_ServiceSource_Declared, OVSTORAGE_SERVICE_SOURCE_DECLARED);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_OpenBrowser, OVSTORAGE_AUTH_EVENT_KIND_OPEN_BROWSER);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_DeviceCode, OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_Progress, OVSTORAGE_AUTH_EVENT_KIND_PROGRESS);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_Succeeded, OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_Failed, OVSTORAGE_AUTH_EVENT_KIND_FAILED);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_Cancelled, OVSTORAGE_AUTH_EVENT_KIND_CANCELLED);
+    CHECK_CONSTANT(OvStorage_AuthEventKind_TokenChanged, OVSTORAGE_AUTH_EVENT_KIND_TOKEN_CHANGED);
+    CHECK_CONSTANT(OvStorage_TokenChangeReason_Rotated, OVSTORAGE_TOKEN_CHANGE_REASON_ROTATED);
+    CHECK_CONSTANT(OvStorage_TokenChangeReason_Revoked, OVSTORAGE_TOKEN_CHANGE_REASON_REVOKED);
+    CHECK_CONSTANT(OvStorage_ChangeKind_Created, OVSTORAGE_CHANGE_KIND_CREATED);
+    CHECK_CONSTANT(OvStorage_ChangeKind_Modified, OVSTORAGE_CHANGE_KIND_MODIFIED);
+    CHECK_CONSTANT(OvStorage_ChangeKind_Deleted, OVSTORAGE_CHANGE_KIND_DELETED);
+    CHECK_CONSTANT(OvStorage_ChangeKind_MetadataChanged, OVSTORAGE_CHANGE_KIND_METADATA_CHANGED);
+    CHECK_CONSTANT(OvStorage_BackendChangeEventKind_Object, OVSTORAGE_BACKEND_CHANGE_EVENT_KIND_OBJECT);
+    CHECK_CONSTANT(OvStorage_BackendChangeEventKind_Lapsed, OVSTORAGE_BACKEND_CHANGE_EVENT_KIND_LAPSED);
+    CHECK_CONSTANT(OvStorage_BackendChangeEventKind_Opened, OVSTORAGE_BACKEND_CHANGE_EVENT_KIND_OPENED);
+    CHECK_CONSTANT(OvStorage_ConnectionChangeKind_Snapshot, OVSTORAGE_CONNECTION_CHANGE_KIND_SNAPSHOT);
+    CHECK_CONSTANT(OvStorage_ConnectionChangeKind_Added, OVSTORAGE_CONNECTION_CHANGE_KIND_ADDED);
+    CHECK_CONSTANT(OvStorage_ConnectionChangeKind_Updated, OVSTORAGE_CONNECTION_CHANGE_KIND_UPDATED);
+    CHECK_CONSTANT(OvStorage_ConnectionChangeKind_Removed, OVSTORAGE_CONNECTION_CHANGE_KIND_REMOVED);
+    CHECK_CONSTANT(OvStorage_InteractiveAuthCapability_None, OVSTORAGE_INTERACTIVE_AUTH_CAPABILITY_NONE);
+    CHECK_CONSTANT(OvStorage_InteractiveAuthCapability_Headless, OVSTORAGE_INTERACTIVE_AUTH_CAPABILITY_HEADLESS);
+    CHECK_CONSTANT(OvStorage_InteractiveAuthCapability_Browser, OVSTORAGE_INTERACTIVE_AUTH_CAPABILITY_BROWSER);
+    CHECK_CONSTANT(OvStorage_AddressVisibility_Visible, OVSTORAGE_ADDRESS_VISIBILITY_VISIBLE);
+    CHECK_CONSTANT(OvStorage_AddressVisibility_Hidden, OVSTORAGE_ADDRESS_VISIBILITY_HIDDEN);
+    CHECK_CONSTANT(OvStorage_AddressVisibility_Suppressed, OVSTORAGE_ADDRESS_VISIBILITY_SUPPRESSED);
+    CHECK_CONSTANT(OvStorage_RouteSourceKind_Static, OVSTORAGE_ROUTE_SOURCE_KIND_STATIC);
+    CHECK_CONSTANT(OvStorage_RouteSourceKind_ConnectionContributed, OVSTORAGE_ROUTE_SOURCE_KIND_CONNECTION_CONTRIBUTED);
+    CHECK_CONSTANT(OvStorage_RouteSourceKind_BrokerDelivered, OVSTORAGE_ROUTE_SOURCE_KIND_BROKER_DELIVERED);
+    CHECK_CONSTANT(OvStorage_RouteSourceKind_Alias, OVSTORAGE_ROUTE_SOURCE_KIND_ALIAS);
+    CHECK_CONSTANT(OvStorage_AliasSourceKind_Static, OVSTORAGE_ALIAS_SOURCE_KIND_STATIC);
+    CHECK_CONSTANT(OvStorage_AliasSourceKind_Runtime, OVSTORAGE_ALIAS_SOURCE_KIND_RUNTIME);
+    CHECK_CONSTANT(OvStorage_AliasSourceKind_BrokerDelivered, OVSTORAGE_ALIAS_SOURCE_KIND_BROKER_DELIVERED);
+    CHECK_CONSTANT(OvStorage_AliasStateKind_Live, OVSTORAGE_ALIAS_STATE_KIND_LIVE);
+    CHECK_CONSTANT(OvStorage_AliasStateKind_Dangling, OVSTORAGE_ALIAS_STATE_KIND_DANGLING);
+    CHECK_CONSTANT(OvStorage_AliasStateKind_ChainTooLong, OVSTORAGE_ALIAS_STATE_KIND_CHAIN_TOO_LONG);
+    CHECK_CONSTANT(OvStorage_PluginLogLevel_Trace, OVSTORAGE_PLUGIN_LOG_LEVEL_TRACE);
+    CHECK_CONSTANT(OvStorage_PluginLogLevel_Debug, OVSTORAGE_PLUGIN_LOG_LEVEL_DEBUG);
+    CHECK_CONSTANT(OvStorage_PluginLogLevel_Info, OVSTORAGE_PLUGIN_LOG_LEVEL_INFO);
+    CHECK_CONSTANT(OvStorage_PluginLogLevel_Warn, OVSTORAGE_PLUGIN_LOG_LEVEL_WARN);
+    CHECK_CONSTANT(OvStorage_PluginLogLevel_Error, OVSTORAGE_PLUGIN_LOG_LEVEL_ERROR);
+    CHECK_CONSTANT(OvStorage_WriteStreamStep_Chunk, OVSTORAGE_WRITE_STREAM_STEP_CHUNK);
+    CHECK_CONSTANT(OvStorage_WriteStreamStep_End, OVSTORAGE_WRITE_STREAM_STEP_END);
+    CHECK_CONSTANT(OvStorage_WriteStreamStep_Error, OVSTORAGE_WRITE_STREAM_STEP_ERROR);
+    CHECK_CONSTANT(OvStorage_RedirectBodySourceKind_Empty, OVSTORAGE_REDIRECT_BODY_SOURCE_KIND_EMPTY);
+    CHECK_CONSTANT(OvStorage_RedirectBodySourceKind_UserBytes, OVSTORAGE_REDIRECT_BODY_SOURCE_KIND_USER_BYTES);
+    CHECK_CONSTANT(OvStorage_RedirectBodySourceKind_Inline, OVSTORAGE_REDIRECT_BODY_SOURCE_KIND_INLINE);
+    CHECK_CONSTANT(OvStorage_RedirectCredential_Unspecified, OVSTORAGE_REDIRECT_CREDENTIAL_UNSPECIFIED);
+    CHECK_CONSTANT(OvStorage_RedirectCredential_None, OVSTORAGE_REDIRECT_CREDENTIAL_NONE);
+    CHECK_CONSTANT(OvStorage_RedirectCredential_Request, OVSTORAGE_REDIRECT_CREDENTIAL_REQUEST);
+    CHECK_CONSTANT(OvStorage_RedirectCredential_Connection, OVSTORAGE_REDIRECT_CREDENTIAL_CONNECTION);
+
+    CHECK_FUNCTION(ovstorage_error_clear, ovstorage_clear_error);
+    CHECK_FUNCTION(ovstorage_error_message, ovstorage_get_error_message);
+    CHECK_FUNCTION(ovstorage_error_code_name, ovstorage_get_error_code_name);
+    CHECK_FUNCTION(ovstorage_status_is_retryable, ovstorage_is_status_retryable);
+    CHECK_FUNCTION(ovstorage_version, ovstorage_get_version);
+    CHECK_FUNCTION(ovstorage_plugin_abi_version, ovstorage_get_plugin_abi_version);
+    CHECK_FUNCTION(ovstorage_cancel_token_create, ovstorage_create_cancel_token);
+    CHECK_FUNCTION(ovstorage_cancel_token_destroy, ovstorage_destroy_cancel_token);
+    CHECK_FUNCTION(ovstorage_cancel_token_cancel, ovstorage_request_cancellation);
+    CHECK_FUNCTION(ovstorage_cancel_token_is_canceled, ovstorage_is_cancellation_requested);
+    CHECK_FUNCTION(ovstorage_update_metadata_options_create, ovstorage_create_update_metadata_options);
+    CHECK_FUNCTION(ovstorage_update_metadata_options_destroy, ovstorage_destroy_update_metadata_options);
+    CHECK_FUNCTION(ovstorage_update_metadata_options_set, ovstorage_set_metadata_option);
+    CHECK_FUNCTION(ovstorage_update_metadata_options_remove, ovstorage_remove_metadata_option);
+    CHECK_FUNCTION(ovstorage_access_decision_clear, ovstorage_clear_access_decision);
+    CHECK_FUNCTION(ovstorage_bytes_destroy, ovstorage_destroy_bytes);
+    CHECK_FUNCTION(ovstorage_write_redirect_batch_destroy, ovstorage_destroy_write_redirect_batch);
+    CHECK_FUNCTION(ovstorage_info_destroy, ovstorage_destroy_info);
+    CHECK_FUNCTION(ovstorage_info_clone, ovstorage_clone_info);
+    CHECK_FUNCTION(ovstorage_local_delegate_destroy, ovstorage_destroy_local_delegate);
+    CHECK_FUNCTION(ovstorage_local_delegate_path, ovstorage_get_local_delegate_path);
+    CHECK_FUNCTION(ovstorage_local_delegate_is_pinned, ovstorage_is_local_delegate_pinned);
+    CHECK_FUNCTION(ovstorage_local_delegate_info, ovstorage_get_local_delegate_info);
+    CHECK_FUNCTION(ovstorage_config_value_create_string, ovstorage_create_config_value_from_string);
+    CHECK_FUNCTION(ovstorage_config_value_create_int, ovstorage_create_config_value_from_int);
+    CHECK_FUNCTION(ovstorage_config_value_create_bool, ovstorage_create_config_value_from_bool);
+    CHECK_FUNCTION(ovstorage_config_value_create_toml, ovstorage_create_config_value_from_toml);
+    CHECK_FUNCTION(ovstorage_config_value_destroy, ovstorage_destroy_config_value);
+    CHECK_FUNCTION(ovstorage_config_value_kind, ovstorage_get_config_value_kind);
+    CHECK_FUNCTION(ovstorage_config_value_as_string, ovstorage_get_config_value_as_string);
+    CHECK_FUNCTION(ovstorage_config_value_as_int, ovstorage_get_config_value_as_int);
+    CHECK_FUNCTION(ovstorage_config_value_as_bool, ovstorage_get_config_value_as_bool);
+    CHECK_FUNCTION(ovstorage_config_value_as_toml, ovstorage_get_config_value_as_toml);
+    CHECK_FUNCTION(ovstorage_secret_value_create_bytes, ovstorage_create_secret_value_from_bytes);
+    CHECK_FUNCTION(ovstorage_secret_value_create_file, ovstorage_create_secret_value_from_file);
+    CHECK_FUNCTION(ovstorage_secret_value_create_oauth_token, ovstorage_create_secret_value_from_oauth_token);
+    CHECK_FUNCTION(ovstorage_secret_value_create_mtls_cert_pair, ovstorage_create_secret_value_from_mtls_cert_pair);
+    CHECK_FUNCTION(ovstorage_secret_value_create_system_identity, ovstorage_create_secret_value_for_system_identity);
+    CHECK_FUNCTION(ovstorage_secret_value_destroy, ovstorage_destroy_secret_value);
+    CHECK_FUNCTION(ovstorage_connection_request_create, ovstorage_create_connection_request);
+    CHECK_FUNCTION(ovstorage_connection_request_destroy, ovstorage_destroy_connection_request);
+    CHECK_FUNCTION(ovstorage_connection_request_set_display_name, ovstorage_set_connection_request_display_name);
+    CHECK_FUNCTION(ovstorage_connection_request_set_persist, ovstorage_set_connection_request_persist);
+    CHECK_FUNCTION(ovstorage_connection_request_add_config, ovstorage_add_config_to_connection_request);
+    CHECK_FUNCTION(ovstorage_connection_request_add_credential, ovstorage_add_credential_to_connection_request);
+    CHECK_FUNCTION(ovstorage_secret_bundle_create, ovstorage_create_secret_bundle);
+    CHECK_FUNCTION(ovstorage_secret_bundle_destroy, ovstorage_destroy_secret_bundle);
+    CHECK_FUNCTION(ovstorage_secret_bundle_add, ovstorage_add_secret_to_secret_bundle);
+    CHECK_FUNCTION(ovstorage_plugin_destroy, ovstorage_destroy_plugin);
+    CHECK_FUNCTION(ovstorage_registry_create, ovstorage_create_registry);
+    CHECK_FUNCTION(ovstorage_registry_destroy, ovstorage_destroy_registry);
+    CHECK_FUNCTION(ovstorage_registry_add_plugin, ovstorage_add_plugin_to_registry);
+    CHECK_FUNCTION(ovstorage_kind_descriptor_list_destroy, ovstorage_destroy_kind_descriptor_list);
+    CHECK_FUNCTION(ovstorage_kind_descriptor_list_len, ovstorage_get_kind_descriptor_list_len);
+    CHECK_FUNCTION(ovstorage_kind_descriptor_list_item_layer_type, ovstorage_get_kind_descriptor_list_item_layer_type);
+    CHECK_FUNCTION(ovstorage_kind_descriptor_list_item_kind, ovstorage_get_kind_descriptor_list_item_kind);
+    CHECK_FUNCTION(ovstorage_kind_descriptor_list_item_display_name, ovstorage_get_kind_descriptor_list_item_display_name);
+    CHECK_FUNCTION(ovstorage_stack_config_from_toml_str, ovstorage_create_stack_config_from_toml_string);
+    CHECK_FUNCTION(ovstorage_stack_config_from_toml_path, ovstorage_create_stack_config_from_toml_path);
+    CHECK_FUNCTION(ovstorage_stack_config_from_default_path, ovstorage_create_stack_config_from_default_path);
+    CHECK_FUNCTION(ovstorage_stack_config_destroy, ovstorage_destroy_stack_config);
+    CHECK_FUNCTION(ovstorage_stack_build_from_config, ovstorage_build_stack_from_config_sync);
+    CHECK_FUNCTION(ovstorage_stack_build_from_config_async, ovstorage_build_stack_from_config);
+    CHECK_FUNCTION(ovstorage_stack_create, ovstorage_create_stack);
+    CHECK_FUNCTION(ovstorage_stack_destroy, ovstorage_destroy_stack);
+    CHECK_FUNCTION(ovstorage_stack_add_layer, ovstorage_add_layer_to_stack);
+    CHECK_FUNCTION(ovstorage_stack_set_product_info, ovstorage_set_stack_product_info);
+    CHECK_FUNCTION(ovstorage_stack_set_persistence_id, ovstorage_set_stack_persistence_id);
+    CHECK_FUNCTION(ovstorage_stack_add_layer_config, ovstorage_add_layer_config_to_stack);
+    CHECK_FUNCTION(ovstorage_stack_set_root, ovstorage_set_stack_root);
+    CHECK_FUNCTION(ovstorage_stack_set_inner, ovstorage_set_stack_inner);
+    CHECK_FUNCTION(ovstorage_stack_set_children, ovstorage_set_stack_children);
+    CHECK_FUNCTION(ovstorage_stack_add_connection, ovstorage_add_connection_to_stack);
+    CHECK_FUNCTION(ovstorage_stack_build, ovstorage_build_stack_sync);
+    CHECK_FUNCTION(ovstorage_stack_build_async, ovstorage_build_stack);
+    CHECK_FUNCTION(ovstorage_layer_handle_destroy, ovstorage_destroy_layer_handle);
+    CHECK_FUNCTION(ovstorage_connection_destroy, ovstorage_destroy_connection);
+    CHECK_FUNCTION(ovstorage_connection_list_destroy, ovstorage_destroy_connection_list);
+    CHECK_FUNCTION(ovstorage_token_for, ovstorage_get_access_token);
+    CHECK_FUNCTION(ovstorage_auth_event_destroy, ovstorage_destroy_auth_event);
+    CHECK_FUNCTION(ovstorage_auth_event_take_succeeded_credentials, ovstorage_take_succeeded_credentials);
+    CHECK_FUNCTION(ovstorage_root_info_destroy, ovstorage_destroy_root_info);
+    CHECK_FUNCTION(ovstorage_root_info_list_destroy, ovstorage_destroy_root_info_list);
+    CHECK_FUNCTION(ovstorage_root_info_for, ovstorage_get_root_info);
+    CHECK_FUNCTION(ovstorage_init_auth_substrate, ovstorage_initialize_auth_substrate);
+    CHECK_FUNCTION(ovstorage_init_auth_substrate_with_authority, ovstorage_initialize_auth_substrate_with_authority);
+
+    return matches;
+}
+
+#undef CHECK_TYPE
+#undef CHECK_CONSTANT
+#undef CHECK_FUNCTION

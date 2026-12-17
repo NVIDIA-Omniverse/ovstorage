@@ -1,3 +1,9 @@
+---
+description: >-
+  Install the ovstorage Python package from PyPI, and build the ovstorage USD
+  resolver from source against a compatible OpenUSD SDK.
+---
+
 # Getting started
 
 This page covers the two ways to start: installing the standalone storage package, and building the USD resolver from this repository's sources.
@@ -18,7 +24,8 @@ Continue with the guide for your language: [Python](../ovstorage/docs/public/lib
 
 ## Build the USD resolver
 
-No resolver wheels are published to PyPI or elsewhere for this release. Build
+No native resolver wheels are published; the release publishes only the
+pure-Python resolver front wheel to PyPI. Build the native resolver
 from source for the consuming host. A USD version number alone does not identify
 a compatible binary SDK; match the host headers, libraries and runtime. The
 supported 0.1 plugin baseline is the NVIDIA Kit OpenUSD 25.11 monolithic ABI.
@@ -34,7 +41,7 @@ describes SDK layouts, provider-backed tests and optional live checks. To embed 
 
 ## Using prebuilt storage providers
 
-You can compile the resolver against the bundled C source and supply compatible prebuilt storage providers. Select the exact storage package version validated for this snapshot rather than the latest wheel; the provider plugin ABI must match the bundled source.
+You can compile the resolver against the bundled C source and supply compatible prebuilt storage providers. Use providers built from the storage commit that `SOURCE_PROVENANCE.json` records as `components.ovstorage.source_sha`, not the latest wheel; the provider plugin ABI must match the bundled source, and a version number alone can match more than one candidate build.
 
 The Python storage package exposes `ovstorage.bundled_plugins_dir()` for its
 provider directory. Select the exact version matching the bundled sources;
@@ -46,13 +53,11 @@ See the resolver [SDK layout guide](../ovstorage-usd-resolver/docs/local-verific
 
 ## Component boundaries
 
-- `ovstorage/ovstorage-services/` contains vendored Storage, Notifications and
-  Permissions API contracts, generated/reference material and conformance
-  examples. Production service implementations, Helm charts and deployment
-  assets are not included. Imported draft or external deployment guidance is
-  not a runnable library setup path.
-- `ovstorage/ovstorage-services-client/` implements a client plugin for those
-  APIs; its name and generated bindings are legitimate component paths.
+- `ovstorage/ovstorage-services-client/` implements a client plugin for the
+  Omniverse Storage Service. It compiles the vendored Storage and Notifications
+  API contracts under `ovstorage-services-protos/proto/`, which are separately
+  licensed; see the license files beside them. Service implementations and
+  deployment assets are not included.
 - `ovstorage/ovstorage-remote/` implements the separate broker/REST surfaces.
   Existing public guidance does not recommend these for new deployments;
   normal library and resolver use embeds storage in-process.

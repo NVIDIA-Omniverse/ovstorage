@@ -26,24 +26,25 @@ pub unsafe fn connection_id_from_ffi(value: ffi::ConnectionId) -> Result<Connect
     }
 }
 
-pub fn config_layer_to_ffi(value: ConfigLayer) -> ffi::ConfigLayer {
-    match value {
+pub fn config_layer_to_ffi(value: ConfigLayer) -> u32 {
+    let value = match value {
         ConfigLayer::Programmatic => ffi::ConfigLayer::Programmatic,
         ConfigLayer::Env => ffi::ConfigLayer::Env,
         ConfigLayer::Project => ffi::ConfigLayer::Project,
         ConfigLayer::User => ffi::ConfigLayer::User,
         ConfigLayer::Machine => ffi::ConfigLayer::Machine,
-    }
+    };
+    value.to_raw()
 }
 
-pub fn config_layer_from_ffi(value: ffi::ConfigLayer) -> ConfigLayer {
-    match value {
+pub fn config_layer_from_ffi(value: u32) -> Result<ConfigLayer, Error> {
+    Ok(match discriminant::<ffi::ConfigLayer>(value)? {
         ffi::ConfigLayer::Programmatic => ConfigLayer::Programmatic,
         ffi::ConfigLayer::Env => ConfigLayer::Env,
         ffi::ConfigLayer::Project => ConfigLayer::Project,
         ffi::ConfigLayer::User => ConfigLayer::User,
         ffi::ConfigLayer::Machine => ConfigLayer::Machine,
-    }
+    })
 }
 
 pub fn connection_source_to_ffi(value: ConnectionSource) -> ffi::ConnectionSource {
@@ -70,12 +71,12 @@ pub unsafe fn connection_source_from_ffi(
     value: ffi::ConnectionSource,
 ) -> Result<ConnectionSource, Error> {
     unsafe {
-        let result = match value.tag {
+        let result = match discriminant::<ffi::ConnectionSourceTag>(value.tag)? {
             ffi::ConnectionSourceTag::Static => {
                 let payload = std::ptr::read(value.static_.as_ptr());
                 std::mem::forget(value);
                 ConnectionSource::Static {
-                    layer: config_layer_from_ffi(payload.layer),
+                    layer: config_layer_from_ffi(payload.layer)?,
                 }
             }
             ffi::ConnectionSourceTag::Runtime => {

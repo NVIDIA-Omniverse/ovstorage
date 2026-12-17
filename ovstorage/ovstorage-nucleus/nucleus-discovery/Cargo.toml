@@ -21,6 +21,9 @@ tracing = "0.1.44"
 # only walks `src/` and so flags them as unused. Keep them.
 ignored = ["anyhow", "serde"]
 
+[dev-dependencies]
+ovstorage-test-log = { workspace = true }
+
 [build-dependencies]
 nucleus-codegen = { workspace = true }
 

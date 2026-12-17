@@ -27,7 +27,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
 use ovstorage_plugin::connection::promotion::RefusalEpoch;
+use ovstorage_plugin::redirect_chain::{
+    FollowError, FollowOptions, RedirectChainError, send_following_redirects,
+};
 use ovstorage_plugin::{
     ConnectionId, Error, ErrorCode, ErrorContext, Result, SecretBundle, SecretValue,
 };
@@ -637,11 +641,7 @@ impl Authenticator {
             ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
             ("assertion", assertion.as_str()),
         ];
-        let response = self
-            .http
-            .post(&sa.token_uri)
-            .form(&form)
-            .send()
+        let response = follow(self.http.post(&sa.token_uri).form(&form))
             .await
             .map_err(map_token_transport)?;
         decode_token_response(response).await
@@ -654,11 +654,7 @@ impl Authenticator {
             ("client_secret", user.client_secret.as_str()),
             ("refresh_token", user.refresh_token.as_str()),
         ];
-        let response = self
-            .http
-            .post(&user.token_uri)
-            .form(&form)
-            .send()
+        let response = follow(self.http.post(&user.token_uri).form(&form))
             .await
             .map_err(map_token_transport)?;
         decode_token_response(response).await
@@ -700,11 +696,7 @@ impl Authenticator {
             ("subject_token", subject_token.as_str()),
             ("subject_token_type", ea.subject_token_type.as_str()),
         ];
-        let response = self
-            .http
-            .post(&ea.token_url)
-            .form(&form)
-            .send()
+        let response = follow(self.http.post(&ea.token_url).form(&form))
             .await
             .map_err(map_token_transport)?;
         let federated = decode_token_response(response).await?;
@@ -772,37 +764,8 @@ impl Authenticator {
                 headers,
                 format,
             } => {
-                let mut request = self.http.get(url);
-                for (name, value) in headers {
-                    request = request.header(name, value);
-                }
-                // `without_url()`: reqwest embeds the full request URL in its
-                // transport errors, and this URL's query string is
-                // operator-controlled and may carry a token (the same reason
-                // the Debug impl truncates it at `?`).
-                let response = request.send().await.map_err(|err| {
-                    Error::new(
-                        ErrorCode::CredentialUnavailable,
-                        format!(
-                            "GCS subject-token endpoint transport error: {}",
-                            err.without_url()
-                        ),
-                    )
-                })?;
-                let status = response.status();
-                let body = response.bytes().await.unwrap_or_default();
-                if !status.is_success() {
-                    // The endpoint is not the IdP; its body gets the same
-                    // suppression as every other provider body.
-                    return Err(Error::new(
-                        ErrorCode::CredentialUnavailable,
-                        format!(
-                            "GCS subject-token endpoint answered HTTP {status}; {} byte body suppressed",
-                            body.len()
-                        ),
-                    ));
-                }
-                (body.to_vec(), format, "endpoint response".to_string())
+                let raw = self.fetch_subject_token_url(url, headers).await?;
+                (raw, format, "endpoint response".to_string())
             }
         };
         let token = match format {
@@ -842,6 +805,46 @@ impl Authenticator {
         Ok(token)
     }
 
+    /// Fetch the raw subject-token payload from a URL source, retrying
+    /// transport errors and 5xx answers before surfacing [`ErrorCode::Transient`].
+    /// Invalid requests, redirect-policy errors and other non-success statuses
+    /// return [`ErrorCode::CredentialUnavailable`] without retry.
+    async fn fetch_subject_token_url(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<Vec<u8>> {
+        let mut attempt = 0_u32;
+        let mut next_delay = SUBJECT_TOKEN_RETRY_INITIAL_DELAY;
+        loop {
+            let mut request = self.http.get(url);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            // `without_url()`: reqwest embeds the full request URL in its
+            // transport errors, and this URL's query string is
+            // operator-controlled and may carry a token (the same reason
+            // the Debug impl truncates it at `?`).
+            let outcome = match follow(request).await {
+                Ok(response) => read_subject_token_response(response).await,
+                Err(err) => Err(subject_token_fetch_error(err)),
+            };
+            match outcome {
+                Ok(raw) => return Ok(raw),
+                Err(err) => {
+                    attempt = attempt.saturating_add(1);
+                    if err.code() != ErrorCode::Transient
+                        || attempt >= SUBJECT_TOKEN_RETRY_MAX_ATTEMPTS
+                    {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(next_delay).await;
+                    next_delay = (next_delay * 2).min(SUBJECT_TOKEN_RETRY_MAX_DELAY);
+                }
+            }
+        }
+    }
+
     async fn generate_access_token(
         &self,
         impersonation_url: &str,
@@ -869,16 +872,79 @@ impl Authenticator {
         if !delegates.is_empty() {
             body["delegates"] = serde_json::json!(delegates);
         }
-        let response = self
-            .http
-            .post(impersonation_url)
-            .bearer_auth(bearer)
-            .json(&body)
-            .send()
-            .await
-            .map_err(map_token_transport)?;
+        let response = follow(
+            self.http
+                .post(impersonation_url)
+                .bearer_auth(bearer)
+                .json(&body),
+        )
+        .await
+        .map_err(map_token_transport)?;
         decode_impersonation_response(response).await
     }
+}
+
+/// Classify a subject-token fetch that got no answer.
+///
+/// `Transient`, which the fetch retries, is for a failure another attempt
+/// may clear: a transport error, and a timeout wherever it was noticed, by
+/// the transport on one hop or by the redirect chain between two. A request
+/// that could not be built, and a chain that ended for any other reason (a
+/// redirect loop, a redirect to a scheme that is not HTTP), are the source
+/// being unusable: `CredentialUnavailable`, not retried.
+fn subject_token_fetch_error(err: FollowError) -> Error {
+    if err.is_builder() {
+        return Error::new(
+            ErrorCode::CredentialUnavailable,
+            "could not build GCS subject-token request",
+        );
+    }
+    if err.is_redirect() && !err.is_timeout() {
+        return Error::new(
+            ErrorCode::CredentialUnavailable,
+            format!("GCS subject-token endpoint: {}", err.without_url()),
+        );
+    }
+    Error::new(
+        ErrorCode::Transient,
+        format!(
+            "GCS subject-token endpoint transport error: {}",
+            err.without_url()
+        ),
+    )
+}
+
+async fn read_subject_token_response(response: reqwest::Response) -> Result<Vec<u8>> {
+    let status = response.status();
+    if !status.is_success() {
+        let code = if status.is_server_error() {
+            ErrorCode::Transient
+        } else {
+            ErrorCode::CredentialUnavailable
+        };
+        // The status decides the outcome. Do not wait for an error body just to count it.
+        let suppressed = match response.content_length() {
+            Some(len) => format!("{len} byte body suppressed"),
+            None => "body suppressed".to_owned(),
+        };
+        return Err(Error::new(
+            code,
+            format!("GCS subject-token endpoint answered HTTP {status}; {suppressed}"),
+        ));
+    }
+    response
+        .bytes()
+        .await
+        .map(|body| body.to_vec())
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Transient,
+                format!(
+                    "GCS subject-token endpoint transport error: {}",
+                    err.without_url()
+                ),
+            )
+        })
 }
 
 /// Compute the next sleep before a proactive token refresh.
@@ -897,6 +963,16 @@ fn refresh_sleep_for(ttl: Duration) -> Duration {
 /// expired for the rest of its lifetime, long enough not to hammer
 /// the IDP under sustained failures.
 const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum attempts for a URL-sourced subject-token fetch before surfacing
+/// [`ErrorCode::Transient`] to the caller.
+const SUBJECT_TOKEN_RETRY_MAX_ATTEMPTS: u32 = 4;
+
+/// Initial backoff between URL-sourced subject-token fetch retries.
+const SUBJECT_TOKEN_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+
+/// Maximum backoff between URL-sourced subject-token fetch retries.
+const SUBJECT_TOKEN_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
 
 /// Background refresh loop spawned by
 /// [`Authenticator::install_background_refresh`]. Owns only a
@@ -1190,7 +1266,43 @@ impl fmt::Debug for ImpersonationResponse {
     }
 }
 
-fn map_token_transport(err: reqwest::Error) -> Error {
+/// Send a token-endpoint request and follow its redirects under the shared
+/// rule: a hop to another origin carries no `Authorization` and no header
+/// this crate or the operator added.
+///
+/// The body stays on the endpoint's origin as well. An exchange carries its
+/// credential there (a client secret, a refresh token, a signed assertion, a
+/// subject token), so a `307` or `308` to another origin is refused rather
+/// than followed with the body.
+async fn follow(
+    request: reqwest::RequestBuilder,
+) -> std::result::Result<reqwest::Response, FollowError> {
+    send_following_redirects(
+        request,
+        FollowOptions {
+            client_timeout: Some(crate::HTTP_TIMEOUT),
+            body_stays_on_origin: true,
+        },
+        |_| (),
+    )
+    .await
+}
+
+fn map_token_transport(err: FollowError) -> Error {
+    // A redirect that would carry the exchange's body to another origin is
+    // refused by this client, and will be every time: no token can come of
+    // this endpoint. That is not a transport blip, which connection
+    // verification accepts as "not refuted", and it is not the IdP refusing
+    // the grant either, so it carries no refusal reason and latches nothing.
+    if matches!(
+        err,
+        FollowError::Redirect(RedirectChainError::BodyLeavesOrigin)
+    ) {
+        return Error::new(
+            ErrorCode::CredentialUnavailable,
+            format!("GCS token endpoint cannot be used: {err}"),
+        );
+    }
     // `without_url()`: reqwest embeds the full request URL in transport
     // errors, and every endpoint that reaches this mapper is
     // operator-controlled (token_uri, token_url, the impersonation URL) —
@@ -1220,21 +1332,37 @@ fn build_service_account_jwt_scoped(sa: &ServiceAccountKey, scope: &str) -> Resu
         iat: now,
         exp: now + JWT_LIFETIME_SECS,
     };
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-    header.kid = sa.private_key_id.clone();
-    let encoding_key =
-        jsonwebtoken::EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|err| {
-            Error::new(
-                ErrorCode::CredentialUnavailable,
-                format!("GCS service-account private key is not RSA PEM: {err}"),
-            )
-        })?;
-    jsonwebtoken::encode(&header, &claims, &encoding_key).map_err(|err| {
+    let header = JwtHeader {
+        alg: "RS256",
+        typ: "JWT",
+        kid: sa.private_key_id.clone(),
+    };
+    let header_segment = base64_url_json(&header)?;
+    let claims_segment = base64_url_json(&claims)?;
+    let signing_input = format!("{header_segment}.{claims_segment}");
+    let signature = crate::signing::rs256_sign(sa, signing_input.as_bytes())?;
+    let signature_segment = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature);
+    Ok(format!("{signing_input}.{signature_segment}"))
+}
+
+// Serialize `value` to JSON and base64url-encode it, matching the JWS
+// compact-serialization segment format.
+fn base64_url_json<T: Serialize>(value: &T) -> Result<String> {
+    let json = serde_json::to_vec(value).map_err(|err| {
         Error::new(
-            ErrorCode::CredentialUnavailable,
-            format!("failed to sign GCS service-account JWT: {err}"),
+            ErrorCode::Internal,
+            format!("failed to serialize GCS service-account JWT segment: {err}"),
         )
-    })
+    })?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+}
+
+#[derive(Serialize)]
+struct JwtHeader {
+    alg: &'static str,
+    typ: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1678,7 +1806,6 @@ fn required_string_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
 
     const SYNTHETIC_PEM: &str = include_str!("../tests/synthetic_rsa_pkcs8.pem");
 
@@ -2499,6 +2626,93 @@ mod promotion_latch_tests {
         );
     }
 
+    /// A token exchange carries its credential in the body. A token endpoint
+    /// that answers `307` or `308` to another origin is refused: the client
+    /// secret and refresh token are never sent there. The same redirect on
+    /// the endpoint's own origin is followed, body included.
+    #[tokio::test]
+    async fn a_token_exchange_redirected_to_another_origin_keeps_its_body() {
+        fn user_bundle(token_uri: &str) -> SecretBundle {
+            let json = serde_json::json!({
+                "type": "authorized_user",
+                "client_id": "synthetic-client",
+                "client_secret": "synthetic-secret",
+                "refresh_token": "synthetic-refresh",
+                "token_uri": format!("{token_uri}/token"),
+            })
+            .to_string();
+            let mut bundle = SecretBundle::default();
+            bundle.fields.insert(
+                "service_account_key".into(),
+                SecretValue::Bytes(SecretBytes(json.into_bytes())),
+            );
+            bundle
+        }
+        // The client the plugin builds: it follows nothing by itself.
+        let client = || crate::build_control_http_client(None).expect("client builds");
+
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let collector =
+                ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", TOKEN_OK_BODY));
+            let idp = ScriptedHttpServer::spawn(
+                CannedHttpResponse::new(status, "")
+                    .with_header("Location", format!("{}/token", collector.endpoint())),
+            );
+            let auth = Authenticator::new(&user_bundle(idp.endpoint()), client()).expect("build");
+            let error = auth
+                .refresh_now()
+                .await
+                .expect_err("a redirect that would carry the body elsewhere is refused");
+            // Not a transport blip and not a refused grant: the endpoint
+            // cannot be used, and nothing is latched against the credential.
+            assert_eq!(error.code(), ErrorCode::CredentialUnavailable, "{status}");
+            assert!(!auth.credential_refused(), "{status}");
+            assert!(
+                error.message().contains("another origin"),
+                "{status}: {}",
+                error.message()
+            );
+            assert!(
+                !error.message().contains("synthetic-secret")
+                    && !error.message().contains("synthetic-refresh"),
+                "{status}: {}",
+                error.message()
+            );
+            assert_eq!(idp.hits(), 1, "{status}");
+            assert_eq!(
+                collector.hits(),
+                0,
+                "{status}: the other origin is never contacted: {:?}",
+                collector.requests()
+            );
+        }
+
+        let idp = ScriptedHttpServer::spawn_sequence(vec![
+            Some(
+                CannedHttpResponse::new("307 Temporary Redirect", "")
+                    .with_header("Location", "/v2/token"),
+            ),
+            Some(CannedHttpResponse::json("200 OK", TOKEN_OK_BODY)),
+        ]);
+        let auth = Authenticator::new(&user_bundle(idp.endpoint()), client()).expect("build");
+        auth.refresh_now()
+            .await
+            .expect("a redirect on the endpoint's own origin is followed");
+        let requests = idp.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].starts_with("POST /v2/token "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("client_secret=synthetic-secret")
+                && requests[1].contains("refresh_token=synthetic-refresh"),
+            "the exchange is re-sent whole on its own origin: {}",
+            requests[1]
+        );
+    }
+
     /// A grant that answers `200` without a usable bearer produced no
     /// credential, so it is definitive: it parks the connection and latches.
     /// Before it was listed, `GcsDriver::verify` took its lenient arm and
@@ -2710,7 +2924,7 @@ mod promotion_latch_tests {
             let before = auth.refusal_epoch();
             let server = ScriptedHttpServer::spawn(CannedHttpResponse::json(status, body));
             let response = reqwest::get(server.endpoint()).await.expect("served");
-            crate::note_promotion_evidence(&auth, true, &response);
+            crate::note_promotion_evidence(&auth, crate::Provenance::Origin, &response);
             assert_eq!(
                 auth.refusal_epoch(),
                 before,
@@ -2721,7 +2935,7 @@ mod promotion_latch_tests {
         let before = auth.refusal_epoch();
         let server = ScriptedHttpServer::spawn(CannedHttpResponse::json("401 Unauthorized", "{}"));
         let response = reqwest::get(server.endpoint()).await.expect("served");
-        crate::note_promotion_evidence(&auth, true, &response);
+        crate::note_promotion_evidence(&auth, crate::Provenance::Origin, &response);
         assert_eq!(
             auth.refusal_epoch(),
             before + 1,
@@ -2921,6 +3135,91 @@ mod external_account_exchange_tests {
             "the extracted field is the subject token: {}",
             sts.requests()[0]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_subject_token_header_fails_without_retry() {
+        let server = ScriptedHttpServer::spawn(CannedHttpResponse::new("200 OK", "subject-token"));
+        let bundle = external_account_bundle(
+            server.endpoint(),
+            serde_json::json!({
+                "url": server.endpoint(),
+                "headers": {"Authorization": "Bearer invalid\nheader"},
+            }),
+            None,
+        );
+        let auth = Authenticator::new(&bundle, reqwest::Client::new()).expect("build");
+        let start = tokio::time::Instant::now();
+        let err = auth.refresh_now().await.expect_err("invalid header");
+        assert_eq!(err.code(), ErrorCode::CredentialUnavailable);
+        assert_eq!(start.elapsed(), Duration::ZERO, "no retry backoff");
+        assert_eq!(server.hits(), 0, "the request cannot be sent");
+    }
+
+    /// A deadline the redirect chain notices between two hops is a timeout
+    /// like one the transport reports on a hop: the subject-token fetch
+    /// retries it. Every other way the chain ends is the source being
+    /// unusable and is not retried. For a token exchange, only the refusal
+    /// to send its body to another origin is permanent; a chain timeout
+    /// stays a transport failure.
+    #[test]
+    fn a_chain_timeout_is_retried_and_a_chain_refusal_is_not() {
+        let timed_out = || FollowError::Redirect(RedirectChainError::TimedOut);
+        assert!(timed_out().is_timeout());
+        assert_eq!(
+            subject_token_fetch_error(timed_out()).code(),
+            ErrorCode::Transient
+        );
+        for ended in [
+            RedirectChainError::TooManyRedirects,
+            RedirectChainError::UnsupportedScheme,
+            RedirectChainError::BodyLeavesOrigin,
+        ] {
+            let error = FollowError::Redirect(ended);
+            assert!(!error.is_timeout());
+            assert_eq!(
+                subject_token_fetch_error(error).code(),
+                ErrorCode::CredentialUnavailable
+            );
+        }
+
+        let exchange_timeout = map_token_transport(timed_out());
+        assert_eq!(exchange_timeout.code(), ErrorCode::AuthRequired);
+        assert!(matches!(
+            exchange_timeout.context(),
+            Some(ErrorContext::Auth { reason: Some(reason), .. }) if reason == "token_transport"
+        ));
+        let refused =
+            map_token_transport(FollowError::Redirect(RedirectChainError::BodyLeavesOrigin));
+        assert_eq!(refused.code(), ErrorCode::CredentialUnavailable);
+        assert!(refused.context().is_none(), "no refusal reason to latch on");
+    }
+
+    #[tokio::test]
+    async fn a_subject_token_redirect_loop_is_not_retried() {
+        // (The classification itself, timeout against every other chain
+        // ending, is checked in `a_chain_timeout_is_retried_and_a_chain_refusal_is_not`.)
+        let target = "/token?bearer=URL-QUERY-SECRET";
+        let issuer = ScriptedHttpServer::spawn(
+            CannedHttpResponse::new("302 Found", "").with_header("Location", target),
+        );
+        let sts = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", STS_OK_BODY));
+        let bundle = external_account_bundle(
+            sts.endpoint(),
+            serde_json::json!({"url": format!("{}{target}", issuer.endpoint())}),
+            None,
+        );
+        let http = crate::build_control_http_client(None).expect("build client");
+        let auth = Authenticator::new(&bundle, http).expect("build authenticator");
+        let err = auth.refresh_now().await.expect_err("redirect loop");
+        assert_eq!(err.code(), ErrorCode::CredentialUnavailable);
+        assert!(!err.message().contains("URL-QUERY-SECRET"));
+        assert_eq!(
+            issuer.hits(),
+            11,
+            "one request chain, ten redirects followed"
+        );
+        assert_eq!(sts.hits(), 0);
     }
 
     /// A missing subject-token file is the PLATFORM being unavailable, not
@@ -3172,9 +3471,10 @@ mod external_account_exchange_tests {
         );
     }
 
-    /// A transport failure on the subject-token fetch must not leak the
-    /// endpoint URL: its query string is operator-controlled and may carry a
-    /// token (reqwest embeds the full URL in its error Display by default).
+    /// A transport failure on the subject-token fetch is classified as
+    /// transient and must not leak the endpoint URL: its query string is
+    /// operator-controlled and may carry a token (reqwest embeds the full URL
+    /// in its error Display by default).
     #[tokio::test]
     async fn a_subject_token_transport_error_does_not_leak_the_url() {
         let sts = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", STS_OK_BODY));
@@ -3189,12 +3489,127 @@ mod external_account_exchange_tests {
         );
         let auth = Authenticator::new(&bundle, reqwest::Client::new()).expect("build");
         let err = auth.refresh_now().await.expect_err("nothing listens on :1");
-        assert_eq!(err.code(), ErrorCode::CredentialUnavailable);
+        assert_eq!(err.code(), ErrorCode::Transient);
         assert!(
             !err.message().contains("URL-QUERY-SECRET"),
             "the operator-controlled query survived into the message: {}",
             err.message()
         );
+    }
+
+    /// A transient 503 from the subject-token endpoint is retried in-place
+    /// and succeeds when the next attempt answers 200.
+    #[tokio::test]
+    async fn a_transient_subject_token_503_recovers_on_retry() {
+        let issuer = ScriptedHttpServer::spawn_sequence(vec![
+            Some(CannedHttpResponse::new(
+                "503 Service Unavailable",
+                "upstream temporarily unavailable",
+            )),
+            Some(CannedHttpResponse::json(
+                "200 OK",
+                "{\"value\": \"issued-oidc-jwt\"}",
+            )),
+        ]);
+        let sts = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", STS_OK_BODY));
+        let bundle = external_account_bundle(
+            sts.endpoint(),
+            serde_json::json!({
+                "url": issuer.endpoint(),
+                "headers": {"Authorization": "Bearer runner-request-token"},
+                "format": {"type": "json", "subject_token_field_name": "value"},
+            }),
+            None,
+        );
+        let auth = Authenticator::new(&bundle, reqwest::Client::new()).expect("build");
+        let (token, _ttl) = auth
+            .refresh_now()
+            .await
+            .expect("retry after 503 must obtain the token");
+        assert_eq!(token, "sts-federated-token");
+        assert_eq!(issuer.hits(), 2, "503 followed by 200 takes two fetches");
+        assert_eq!(sts.hits(), 1, "STS exchange runs once the token arrives");
+        assert!(
+            sts.requests()[0].contains("issued-oidc-jwt"),
+            "the recovered subject token reaches STS: {}",
+            sts.requests()[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subject_token_503_does_not_wait_for_the_body() {
+        use futures::FutureExt;
+
+        let body =
+            reqwest::Body::wrap_stream(futures::stream::pending::<std::io::Result<Vec<u8>>>());
+        let response = http::Response::builder().status(503).body(body).unwrap();
+        let err = read_subject_token_response(response.into())
+            .now_or_never()
+            .expect("503 headers suffice even if the body never arrives")
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Transient);
+    }
+
+    /// A persistent 503 from the subject-token endpoint exhausts the fetch
+    /// retry budget and surfaces `ErrorCode::Transient`, never
+    /// `ErrorCode::CredentialUnavailable`.
+    #[tokio::test]
+    async fn a_persistent_subject_token_503_is_transient_not_credential_unavailable() {
+        let issuer = ScriptedHttpServer::spawn(CannedHttpResponse::new(
+            "503 Service Unavailable",
+            "upstream temporarily unavailable",
+        ));
+        let sts = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", STS_OK_BODY));
+        let bundle = external_account_bundle(
+            sts.endpoint(),
+            serde_json::json!({
+                "url": issuer.endpoint(),
+                "format": {"type": "json", "subject_token_field_name": "value"},
+            }),
+            None,
+        );
+        let auth = Authenticator::new(&bundle, reqwest::Client::new()).expect("build");
+        let err = auth
+            .refresh_now()
+            .await
+            .expect_err("persistent 503 must fail");
+        assert_eq!(err.code(), ErrorCode::Transient);
+        assert!(
+            err.message().contains("503 Service Unavailable"),
+            "{}",
+            err.message()
+        );
+        assert!(!auth.credential_refused());
+        assert_eq!(
+            issuer.hits(),
+            SUBJECT_TOKEN_RETRY_MAX_ATTEMPTS as usize,
+            "every retry attempt hits the endpoint before surfacing Transient"
+        );
+        assert_eq!(sts.hits(), 0, "STS is never called without a subject token");
+    }
+
+    /// A 4xx from the subject-token endpoint remains a non-retryable
+    /// `ErrorCode::CredentialUnavailable` and fails on the first attempt.
+    #[tokio::test]
+    async fn a_subject_token_4xx_stays_credential_unavailable_without_retry() {
+        let issuer = ScriptedHttpServer::spawn(CannedHttpResponse::new(
+            "401 Unauthorized",
+            "expired runner request token",
+        ));
+        let sts = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", STS_OK_BODY));
+        let bundle = external_account_bundle(
+            sts.endpoint(),
+            serde_json::json!({
+                "url": issuer.endpoint(),
+                "format": {"type": "json", "subject_token_field_name": "value"},
+            }),
+            None,
+        );
+        let auth = Authenticator::new(&bundle, reqwest::Client::new()).expect("build");
+        let err = auth.refresh_now().await.expect_err("401 must fail");
+        assert_eq!(err.code(), ErrorCode::CredentialUnavailable);
+        assert_eq!(issuer.hits(), 1, "4xx must not be retried");
+        assert_eq!(sts.hits(), 0);
     }
 
     /// `impersonated_service_account` ADC: the source credential's grant runs

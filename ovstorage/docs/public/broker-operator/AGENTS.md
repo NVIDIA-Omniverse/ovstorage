@@ -30,6 +30,18 @@ prose, see [README.md](README.md).
   require `trusted_proxy = true` plus an enforced `trusted_peers` CIDR
   list; mTLS requires `[listener.tls].client_ca_path`. Plugin auth kinds
   own their credential decoding and configuration schema.
+- `trusted_peers` is an access list in every authn mode, not only the trusted
+  ones: empty means unrestricted, non-empty admits only those TCP peers. It is
+  enforced by the gRPC listener (so plugin auth is covered too) and again by the
+  built-in auth layer, ahead of any credential. `grpc.health.v1` is not gated.
+  The setting is startup-only; SIGHUP rejects a changed list. It is refused on
+  UDS / npipe, which carry no peer IP.
+- A plaintext TCP bind beyond loopback needs `allow_plaintext = true`, which
+  names what it gives up (no transport security; rely on network policy), or
+  `[listener.tls]`, or the `trusted_proxy` + `trusted_peers` claim of a real
+  TLS-terminating proxy. Never set `trusted_proxy` to satisfy the refusal when
+  no proxy exists. `allow_plaintext` is refused with `[listener.tls]` and on
+  UDS / npipe.
 - The broker never mints redirects. The configured backend plugins hold
   the credentials in the broker process and do the presigning; the
   broker forwards what comes back through the Stack, and the redirect's
@@ -109,7 +121,8 @@ prose, see [README.md](README.md).
 ## Caching
 
 - Caching is layers in the `[ovstorage]` graph, not per-route config:
-  `[ovstorage.layers.byte_cache]` with `cache_root`, `state_root` and
+  `[ovstorage.layers.byte_cache]` with `cache_root` (the index lives in
+  `<cache_root>/ovcache-1/state`; a `state_root` key is refused) and
   `max_object_bytes` (default `0` — off), and
   `[ovstorage.layers.metadata_cache]` with `max_entries` and
   `ttl_seconds`. Under-threshold objects: broker
@@ -125,8 +138,12 @@ prose, see [README.md](README.md).
 
 ## Streaming
 
-- Inline upload size is bounded by `WRITE_BODY_BYTE_CAP` (64 MiB)
-  after authz. Larger writes use the redirect branch.
+- Inline uploads have no broker cumulative size cap (backend limits and
+  write outcomes still apply). After authz, a body up to
+  `WRITE_STREAM_THRESHOLD` (1 MiB) is buffered as replayable bytes; a larger
+  one streams to the plugin through a `WRITE_STREAM_WINDOW_BYTES` (8 MiB)
+  window that back-pressures the client and is not replayable
+  (`ovstorage-broker/src/write_body.rs`, `grpc.rs`).
 - `watch_directory` admission: the broker-native `watch_limit` Layer enforces positive
   `max_watches_per_principal` (default 256) and `max_watches_total` (default
   4096) limits globally across backends and connections; exhaustion maps to

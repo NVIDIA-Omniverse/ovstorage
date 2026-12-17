@@ -3,6 +3,10 @@
 
 use super::*;
 
+use std::time::Duration;
+
+use opentelemetry_otlp::WithHttpConfig;
+
 impl Default for TracingConfig {
     fn default() -> Self {
         Self {
@@ -136,6 +140,11 @@ pub fn init_tracing(config: TracingConfig) -> Result<TracingGuard> {
             .try_init(),
     }
     .map_err(|_| Error::new(ErrorCode::AlreadyExists, "tracing is already initialized"))?;
+    // Publish the provider only after the subscriber accepts it, so a failed
+    // initialization preserves the pipeline used by the plugin tracer sink.
+    if let Some(provider) = &tracer_provider {
+        opentelemetry::global::set_tracer_provider(provider.clone());
+    }
     Ok(TracingGuard { tracer_provider })
 }
 
@@ -250,9 +259,15 @@ fn resolve_log_format() -> LogFormat {
 pub(crate) fn build_tracer_provider(
     config: &TracingConfig,
 ) -> Result<opentelemetry_sdk::trace::SdkTracerProvider> {
+    // The batch exporter starts its thread from this one, which may be the
+    // host's; blocking the host signals here leaves that thread blocking them
+    // too, as every thread ovstorage starts does.
+    let _host_signals = ovstorage_layer::host_signals::block_host_signals_for_scope();
     install_default_tls_provider();
+    let http_client = build_otlp_http_client("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
+        .with_http_client(http_client)
         .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
         .build()
         .map_err(|error| Error::new(ErrorCode::Transient, error.to_string()))?;
@@ -269,11 +284,88 @@ pub(crate) fn build_tracer_provider(
         .build())
 }
 
-/// The OTLP exporter's HTTP client is a reqwest copy linked without a rustls
-/// crypto provider (see `reqwest-otlp` in `Cargo.toml`); it resolves the
-/// process-wide default at connect time. Install `ring`, the provider behind
-/// every other TLS client in this binary, unless the host process installed
-/// one first — in which case the exporter follows the host's choice.
+/// Build the blocking HTTP client for the OTLP exporter.
+///
+/// The OTLP exporter ships over `reqwest-otlp` (reqwest 0.13), a separate
+/// package from the workspace's reqwest 0.12. By default reqwest 0.13 uses
+/// `rustls-platform-verifier`, which loads native roots (honouring
+/// `SSL_CERT_FILE`) but does **not** add bundled WebPKI roots on Linux and
+/// returns an error when the native store is empty. To match the combined-root
+/// policy used by every other outbound TLS path, build a `rustls::ClientConfig`
+/// from bundled WebPKI roots plus native roots and install it via
+/// `tls_backend_preconfigured`, using this explicit verifier.
+/// `signal_timeout_var` selects the signal-specific OTLP timeout, falling
+/// back to `OTEL_EXPORTER_OTLP_TIMEOUT` and then the exporter's default.
+/// Construction runs on a plain thread because blocking reqwest cannot build
+/// its runtime inside an async runtime.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::Transient`] if the HTTP client cannot be constructed.
+#[doc(hidden)]
+pub fn build_otlp_http_client(signal_timeout_var: &str) -> Result<reqwest_otlp::blocking::Client> {
+    let timeout = std::env::var(signal_timeout_var)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("OTEL_EXPORTER_OTLP_TIMEOUT")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .map(Duration::from_millis)
+        .unwrap_or(opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
+    let tls_config = otlp_tls_config();
+    std::thread::spawn(move || {
+        // The client's runtime thread starts from this one and inherits it.
+        ovstorage_layer::host_signals::block_host_signals_on_this_thread();
+        reqwest_otlp::blocking::Client::builder()
+            .timeout(timeout)
+            .tls_backend_preconfigured(tls_config)
+            .build()
+    })
+    .join()
+    .map_err(|_| Error::new(ErrorCode::Transient, "OTLP HTTP client builder panicked"))?
+    .map_err(|error| Error::new(ErrorCode::Transient, error.to_string()))
+}
+
+/// Construct a `rustls::ClientConfig` for the OTLP exporter from bundled
+/// WebPKI roots plus whatever native certificates are available (honouring
+/// `SSL_CERT_FILE` / `SSL_CERT_DIR` via `rustls-native-certs`). Native loading
+/// is best-effort, so an empty or partially broken platform store does not
+/// prevent client construction — the bundled roots remain.
+fn otlp_tls_config() -> rustls::ClientConfig {
+    let loaded = rustls_native_certs::load_native_certs();
+    if !loaded.errors.is_empty() {
+        tracing::warn!(errors = ?loaded.errors, "native root CA certificate loading errors for OTLP client");
+    }
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports rustls default protocol versions")
+        .with_root_certificates(otlp_root_store_with_native(loaded.certs))
+        .with_no_client_auth()
+}
+
+fn otlp_root_store_with_native(
+    native: impl IntoIterator<Item = rustls::pki_types::CertificateDer<'static>>,
+) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let (valid, invalid) = roots.add_parsable_certificates(native);
+    if valid == 0 {
+        tracing::warn!("no native root CA certificates were added to the OTLP trust store");
+    }
+    if invalid > 0 {
+        tracing::warn!(
+            invalid,
+            "invalid native root CA certificates were skipped for OTLP"
+        );
+    }
+    roots
+}
+
+/// Install ring as the process-wide rustls default unless the host has
+/// already selected a provider. The OTLP client uses an explicit ring-backed
+/// TLS config, independently of the process-wide default.
 fn install_default_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -389,17 +481,87 @@ pub(crate) fn env_is_false(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn repeated_otlp_init_preserves_global_provider() {
+        use opentelemetry::trace::{Span, Tracer};
+        use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+
+        const CHILD_ENV: &str = "OVSTORAGE_TRACING_REINIT_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Subscriber installation is process-wide and cannot be undone.
+            let test_name = format!(
+                "{}::repeated_otlp_init_preserves_global_provider",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&test_name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .env("OVSTORAGE_LOG", "off")
+                .env("OTEL_SDK_DISABLED", "false")
+                .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:1/")
+                .output()
+                .expect("run tracing initialization test in an isolated process");
+            assert!(
+                output.status.success(),
+                "tracing initialization child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOff)
+            .build();
+        opentelemetry::global::set_tracer_provider(provider.clone());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(
+                tracing_opentelemetry::layer().with_tracer(provider.tracer("embedding-host")),
+            ),
+        )
+        .expect("install embedding application's subscriber");
+        let mut before = opentelemetry::global::tracer_provider()
+            .tracer("before-reinit")
+            .start("before-reinit");
+        assert!(before.span_context().is_valid());
+        // Unsampled probes exercise provider identity without exporting to a collector.
+        assert!(!before.is_recording());
+        before.end();
+
+        for _ in 0..2 {
+            let error = init_tracing(TracingConfig {
+                otlp_traces: true,
+                ..TracingConfig::default()
+            })
+            .err()
+            .expect("initialization must fail with an existing subscriber");
+            assert_eq!(error.code(), ErrorCode::AlreadyExists);
+        }
+        provider.shutdown().expect("shut down embedding provider");
+
+        // The global provider must still be the embedding application's:
+        // shutting it down also disables spans from the global tracer.
+        let mut after = opentelemetry::global::tracer_provider()
+            .tracer("after-reinit")
+            .start("after-reinit");
+        assert!(
+            !after.span_context().is_valid(),
+            "failed initialization replaced the embedding application's global provider"
+        );
+        after.end();
+    }
+
     /// The reqwest copy behind the OTLP exporter must speak TLS: an `https://`
     /// URL to a closed local port has to fail at connect, not at scheme
     /// validation (what reqwest reports when built without a TLS backend) and
-    /// not by panicking over a missing crypto provider.
+    /// not by panicking over a missing crypto provider. This is the only
+    /// assertion that the `reqwest-otlp` feature-unification edge actually
+    /// links rustls into the reqwest 0.13 copy; the integration tests cover the
+    /// orthogonal property that the production builders install the provider.
     #[test]
     fn otlp_http_client_speaks_tls() {
         install_default_tls_provider();
-        let client = reqwest_otlp::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .expect("reqwest 0.13 client builds");
+        let client = build_otlp_http_client("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT").unwrap();
         let error = client
             .get("https://127.0.0.1:1/")
             .send()
@@ -408,6 +570,98 @@ mod tests {
             error.is_connect(),
             "expected a connect error, got {error:?}"
         );
+    }
+
+    /// The exporter's threads (the batch processor and the blocking client's
+    /// runtime) block the host signals even when the thread that builds the
+    /// provider does not. Read from procfs, which sees the libraries' own
+    /// threads, where no ovstorage hook runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn otlp_exporter_threads_block_host_signals() {
+        const CHILD_ENV: &str = "OVSTORAGE_OTLP_THREAD_SIGNALS_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Isolate procfs from clients built by concurrent tests.
+            let test_name = format!(
+                "{}::otlp_exporter_threads_block_host_signals",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&test_name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .env("OTEL_SDK_DISABLED", "false")
+                .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:1/")
+                .output()
+                .expect("run exporter signal test in an isolated process");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed;"),
+                "exporter signal child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        fn exporter_threads_blocking_sigint() -> Vec<(String, bool)> {
+            let mut found = Vec::new();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let path = task.path();
+                let (Ok(comm), Ok(status)) = (
+                    std::fs::read_to_string(path.join("comm")),
+                    std::fs::read_to_string(path.join("status")),
+                ) else {
+                    continue;
+                };
+                let comm = comm.trim().to_owned();
+                if !(comm.starts_with("reqwest-interna") || comm.starts_with("OpenTelemetry")) {
+                    continue;
+                }
+                let blocked = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("SigBlk:"))
+                    .map(|mask| u64::from_str_radix(mask.trim(), 16).unwrap())
+                    .unwrap();
+                found.push((comm, blocked & (1 << (libc::SIGINT - 1)) != 0));
+            }
+            found
+        }
+
+        let provider = std::thread::spawn(|| {
+            assert!(!ovstorage_layer::host_signals::blocks_host_signals());
+            let provider = build_tracer_provider(&TracingConfig::default()).unwrap();
+            assert!(!ovstorage_layer::host_signals::blocks_host_signals());
+            provider
+        })
+        .join()
+        .unwrap();
+        // The worker answers the flush after setting its thread name.
+        provider
+            .force_flush()
+            .expect("batch exporter worker is ready");
+        let threads = exporter_threads_blocking_sigint();
+        let _ = provider.shutdown();
+        assert!(
+            threads
+                .iter()
+                .any(|(comm, _)| comm.starts_with("OpenTelemetry")),
+            "no batch exporter thread found: {threads:?}"
+        );
+        assert!(
+            threads
+                .iter()
+                .any(|(comm, _)| comm.starts_with("reqwest-interna")),
+            "no exporter client thread found: {threads:?}"
+        );
+        assert!(threads.iter().all(|(_, blocked)| *blocked), "{threads:?}");
+    }
+
+    #[test]
+    fn otlp_root_store_retains_webpki_roots_without_native_certificates() {
+        let roots = otlp_root_store_with_native([]);
+        assert!(!roots.is_empty(), "bundled WebPKI roots must be present");
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
     }
 
     fn enabled_with(directives: &str, probe: impl FnOnce() -> bool) -> bool {

@@ -29,33 +29,74 @@ use ovstorage_plugin::{Error, ErrorCode};
 
 /// Create `dir` if absent and make it reachable only by its owner.
 ///
+/// On unix, a directory already at `dir` — there before the call, or created
+/// by a sibling process while this call was creating it — is used only once it
+/// is established to be a real directory, not a symbolic link or a file, that
+/// this user owns; its mode is then narrowed to `0700`. Those are the C host's
+/// `ovc_private_dir_ensure` rules, so whichever host creates the shared auth
+/// directory, the other accepts it on the same terms.
+///
 /// # Errors
 ///
 /// - [`ovstorage_plugin::ErrorCode::StateRootUnavailable`] — the directory
-///   cannot be created, or its permissions cannot be read or set.
+///   cannot be created, or its permissions cannot be read or set; or, on unix,
+///   what is at `dir` is a symbolic link, is not a directory, or is owned by
+///   another user.
 pub(super) fn create_private_dir(dir: &Path) -> Result<()> {
+    create_private_dir_with(dir, || {})
+}
+
+/// [`create_private_dir`], running `before_leaf_create` immediately before the
+/// leaf directory is created, so a test can have another process create it
+/// first.
+fn create_private_dir_with(dir: &Path, before_leaf_create: impl FnOnce()) -> Result<()> {
     #[cfg(unix)]
     {
+        use std::io::ErrorKind;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        if !dir.exists() {
-            // The parents first, at the umask's mode. `DirBuilder::mode`
-            // carries to every component `recursive(true)` creates, so
-            // building the whole path in one call would also tighten
-            // `/var/lib/ovstorage` or a fresh `~/.local` to 0700 — ordinary
-            // data directories this change has no mandate to narrow.
-            if let Some(parent) = dir.parent() {
-                std::fs::create_dir_all(parent).map_err(super::map_io)?;
+        // The absence check is an `lstat`, not `Path::exists`. `exists`
+        // follows links, so a dangling link would read as nothing there, the
+        // `mkdir` below would then fail on the link with "File exists", and
+        // the caller would be told setup failed rather than that a link is in
+        // the way.
+        let metadata = match std::fs::symlink_metadata(dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // The parents first, at the umask's mode. `DirBuilder::mode`
+                // carries to every component `recursive(true)` creates, so
+                // building the whole path in one call would also tighten
+                // `/var/lib/ovstorage` or a fresh `~/.local` to 0700 — ordinary
+                // data directories this change has no mandate to narrow.
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent).map_err(super::map_io)?;
+                }
+                // The leaf is created 0700 rather than created-then-chmod'd:
+                // between the two there is a window in which it is
+                // traversable, and a process that wins it can open a handle
+                // that survives the chmod.
+                before_leaf_create();
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => return Ok(()),
+                    // Something appeared between the `lstat` and the `mkdir`.
+                    // Every process running as this user shares one auth
+                    // directory, so on a fresh account a CLI, a broker and
+                    // Kit started together all race to create it, and all but
+                    // one of them land here. Failing them would turn an
+                    // ordinary start-up into `StateRootUnavailable` while the
+                    // directory they wanted sits there. So whatever won is
+                    // judged exactly as a directory found before the call
+                    // would be, by the checks below: a sibling's directory
+                    // passes them (narrowed to 0700 if its creator's mode was
+                    // looser), and a link or file raced in is refused just as
+                    // it would have been had it been planted earlier.
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        std::fs::symlink_metadata(dir).map_err(super::map_io)?
+                    }
+                    Err(error) => return Err(super::map_io(error)),
+                }
             }
-            // The leaf is created 0700 rather than created-then-chmod'd:
-            // between the two there is a window in which it is traversable,
-            // and a process that wins it can open a handle that survives the
-            // chmod.
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir)
-                .map_err(super::map_io)?;
-            return Ok(());
-        }
+            Err(error) => return Err(super::map_io(error)),
+        };
         // Pre-existing. Before touching its mode, establish that it is ours
         // and is a directory rather than a link to one.
         //
@@ -71,7 +112,6 @@ pub(super) fn create_private_dir(dir: &Path) -> Result<()> {
         // The home-directory paths cannot be attacked this way — their parent
         // is already the user's own — but the check is cheap and refusing a
         // directory owned by someone else is right on every path.
-        let metadata = std::fs::symlink_metadata(dir).map_err(super::map_io)?;
         if metadata.file_type().is_symlink() {
             return Err(Error::new(
                 ErrorCode::StateRootUnavailable,
@@ -79,6 +119,20 @@ pub(super) fn create_private_dir(dir: &Path) -> Result<()> {
                     "the auth directory {} is a symbolic link; refusing to follow it, \
                      because doing so would apply owner-only permissions to, and write \
                      credentials into, whatever it points at",
+                    dir.display()
+                ),
+            ));
+        }
+        // A file is refused here rather than left for the database open to
+        // trip over. That would surface as an sqlite error about a path under
+        // it, after the `set_permissions` below had already narrowed the mode
+        // of a file this call never meant to touch.
+        if !metadata.is_dir() {
+            return Err(Error::new(
+                ErrorCode::StateRootUnavailable,
+                format!(
+                    "the auth directory {} exists but is not a directory; refusing to \
+                     use it or change its permissions",
                     dir.display()
                 ),
             ));
@@ -104,12 +158,14 @@ pub(super) fn create_private_dir(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         if !dir.exists() {
+            before_leaf_create();
             std::fs::create_dir_all(dir).map_err(super::map_io)?;
         }
         windows_impl::restrict_to_owner(dir)
     }
     #[cfg(not(any(unix, windows)))]
     {
+        before_leaf_create();
         std::fs::create_dir_all(dir).map_err(super::map_io)?;
         Ok(())
     }
@@ -260,5 +316,231 @@ mod windows_impl {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! Two processes starting together on a fresh account race to create the
+    //! auth directory, and the loser must not fail.
+    //!
+    //! `create_private_dir` decides "absent" with a check that follows links,
+    //! then makes the leaf with a plain `mkdir`. When a sibling process (a CLI,
+    //! a broker and Kit launched at once, or two test binaries sharing one
+    //! fresh `HOME`) creates the directory between the check and the `mkdir`,
+    //! the `mkdir` reports "File exists" and setup fails with
+    //! `StateRootUnavailable`, although the directory the caller wanted is
+    //! now there.
+    //!
+    //! The fix treats "already exists" as "verify it like any directory that
+    //! was there before the call": refuse a symbolic link, refuse a directory
+    //! another uid owns, refuse something that is not a directory, and narrow
+    //! the mode to 0700. The absence check uses `lstat`, so a dangling link
+    //! is seen as a link rather than as nothing.
+    //!
+    //! The seam `create_private_dir_with` runs a closure immediately before the
+    //! leaf `mkdir`, so each test plays the sibling there, deterministically.
+    //! Every path is nested two levels under a fresh tempdir, so the call also
+    //! has to create the parents before it reaches the leaf.
+    //!
+    //! A directory owned by another uid is not covered here: planting one
+    //! needs `chown`, which only root can do, and a test that skips itself
+    //! when not root proves nothing on the machines that run it.
+
+    use std::cell::Cell;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `<tempdir>/state/ovstorage/auth`, with nothing below the tempdir yet.
+    fn nested_auth_dir(parent: &tempfile::TempDir) -> PathBuf {
+        parent.path().join("state").join("ovstorage").join("auth")
+    }
+
+    /// Run `create_private_dir_with` with `racer` playing the sibling process
+    /// in the window before the leaf `mkdir`, and insist the window was
+    /// reached, so a test cannot pass without having raced anything.
+    fn create_with_racer(dir: &Path, racer: impl FnOnce(&Path)) -> Result<()> {
+        let ran = Cell::new(false);
+        let result = create_private_dir_with(dir, || {
+            ran.set(true);
+            racer(dir);
+        });
+        assert!(
+            ran.get(),
+            "the seam never ran before the leaf mkdir, so this test raced nothing"
+        );
+        result
+    }
+
+    #[test]
+    fn a_sibling_that_creates_the_directory_first_does_not_fail_setup() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = nested_auth_dir(&parent);
+
+        let result = create_with_racer(&dir, |dir| {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        });
+
+        if let Err(error) = &result {
+            panic!(
+                "a directory a sibling created between the absence check and the mkdir \
+                 is the directory this call wanted, and must be accepted (#757), but \
+                 setup failed: {error}"
+            );
+        }
+        assert!(dir.is_dir(), "the auth directory must exist afterwards");
+        assert_eq!(
+            mode_of(&dir),
+            0o700,
+            "the auth directory a sibling created 0700 must still be owner-only"
+        );
+    }
+
+    #[test]
+    fn a_sibling_directory_created_with_a_loose_mode_is_narrowed_to_owner_only() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = nested_auth_dir(&parent);
+
+        let result = create_with_racer(&dir, |dir| {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+
+        if let Err(error) = &result {
+            panic!(
+                "a directory a sibling created (and left 0755) between the absence check \
+                 and the mkdir must be verified like any existing one and accepted (#757), \
+                 but setup failed: {error}"
+            );
+        }
+        assert_eq!(
+            mode_of(&dir),
+            0o700,
+            "a raced-in auth directory left 0755 must be corrected to 0700 before \
+             credentials are written into it"
+        );
+    }
+
+    #[test]
+    fn a_symlink_planted_in_the_window_is_refused_and_its_target_is_untouched() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = nested_auth_dir(&parent);
+        let target = parent.path().join("someone-elses-dir");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = create_with_racer(&dir, |dir| {
+            std::os::unix::fs::symlink(&target, dir).unwrap();
+        });
+
+        let error = match result {
+            Ok(()) => panic!(
+                "a symbolic link planted between the absence check and the mkdir must be \
+                 refused, not accepted as the auth directory"
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.code(),
+            ErrorCode::StateRootUnavailable,
+            "a planted symlink must be refused as an unusable state root, got: {error}"
+        );
+        assert!(
+            error.message().contains("symbolic link"),
+            "a symlink raced in before the mkdir must be refused as a symbolic link, the \
+             same as one that was there before the call, not reported as a failed mkdir \
+             (#757); got: {error}"
+        );
+        assert!(
+            fs::symlink_metadata(&dir).unwrap().file_type().is_symlink(),
+            "the planted link must be left in place, not replaced"
+        );
+        assert_eq!(
+            mode_of(&target),
+            0o755,
+            "the link target's mode must not be narrowed through the link"
+        );
+        assert_eq!(
+            fs::read_dir(&target).unwrap().count(),
+            0,
+            "nothing may be created inside the link target"
+        );
+    }
+
+    #[test]
+    fn a_regular_file_planted_in_the_window_is_refused_as_not_a_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = nested_auth_dir(&parent);
+
+        let result = create_with_racer(&dir, |dir| {
+            fs::write(dir, b"not a directory").unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o644)).unwrap();
+        });
+
+        let error = match result {
+            Ok(()) => panic!(
+                "a regular file planted between the absence check and the mkdir must be \
+                 refused, not accepted as the auth directory"
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.code(),
+            ErrorCode::StateRootUnavailable,
+            "a planted regular file must be refused as an unusable state root, got: {error}"
+        );
+        assert!(
+            error
+                .message()
+                .to_ascii_lowercase()
+                .contains("not a directory"),
+            "a regular file raced in before the mkdir must be refused because it is not a \
+             directory, not reported as a failed mkdir (#757); got: {error}"
+        );
+        assert!(
+            fs::symlink_metadata(&dir).unwrap().file_type().is_file(),
+            "the planted file must be left in place"
+        );
+        assert_eq!(
+            mode_of(&dir),
+            0o644,
+            "the planted file's mode must not be changed"
+        );
+    }
+
+    #[test]
+    fn a_dangling_symlink_already_at_the_path_is_refused_as_a_symbolic_link() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = nested_auth_dir(&parent);
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        let missing_target = parent.path().join("not-created-yet");
+        std::os::unix::fs::symlink(&missing_target, &dir).unwrap();
+
+        let error = match create_private_dir(&dir) {
+            Ok(()) => panic!("a dangling symbolic link at the auth directory must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.code(),
+            ErrorCode::StateRootUnavailable,
+            "a dangling symlink must be refused as an unusable state root, got: {error}"
+        );
+        assert!(
+            error.message().contains("symbolic link"),
+            "the absence check must not follow links: a dangling link is a link, so it \
+             must be refused as a symbolic link rather than reported as a failed mkdir \
+             (#757); got: {error}"
+        );
+        assert!(
+            !missing_target.exists(),
+            "the dangling link's target must not be created by following the link"
+        );
     }
 }

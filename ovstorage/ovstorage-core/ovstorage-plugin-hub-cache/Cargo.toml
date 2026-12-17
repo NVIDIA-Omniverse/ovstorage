@@ -22,12 +22,17 @@ async-trait = "0.1.89"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tracing = "0.1.44"
 
+[target.'cfg(windows)'.dependencies]
+# The file index a held delegate's lease is re-acquired against (src/lease.rs).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 ovstorage-hub-client = { workspace = true, features = ["fake-hub"] }
 # The one composition where omni.client's digest-tier key is reachable end
 # to end; see tests/http_composition.rs.
 ovstorage-plugin-http = { workspace = true }
 ovstorage-plugin-test = { workspace = true }
+ovstorage-test-log = { workspace = true }
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "test-util"] }
 

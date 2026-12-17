@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ovstorage_error.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -32,38 +32,41 @@ private:
 
 int main()
 {
-    struct Case { OvStorage_Status status; const char* name; StorageErrorCode expected; };
+    struct Case { ovstorage_status_t status; const char* name; StorageErrorCode expected; };
     const Case cases[] = {
-        {OvStorage_Status_NotFound, "NotFound", StorageErrorCode::NotFound},
-        {OvStorage_Status_NotFound, "NotConfigured", StorageErrorCode::Unsupported},
-        {OvStorage_Status_NotFound, "NoRoute", StorageErrorCode::Unsupported},
-        {OvStorage_Status_NotFound, nullptr, StorageErrorCode::BackendError},
-        {OvStorage_Status_NotFound, "", StorageErrorCode::BackendError},
-        {OvStorage_Status_NotFound, "FutureMissingThing", StorageErrorCode::BackendError},
-        {OvStorage_Status_NoRoute, "NoRoute", StorageErrorCode::Unsupported},
-        {OvStorage_Status_PermissionDenied, "AuthRequired", StorageErrorCode::PermissionDenied},
-        {OvStorage_Status_PermissionDenied, "CredentialExpired", StorageErrorCode::PermissionDenied},
-        {OvStorage_Status_Transient, "DeadlineExceeded", StorageErrorCode::Timeout},
-        {OvStorage_Status_ResourceExhausted, "ResourceExhausted", StorageErrorCode::Timeout},
-        {OvStorage_Status_PluginRejected, "PluginRejected", StorageErrorCode::Unsupported},
-        {OvStorage_Status_IncompatibleType, "IncompatibleType", StorageErrorCode::AbiMismatch},
-        {OvStorage_Status_PartialCompletion, "PartialCompletion", StorageErrorCode::BackendError},
-        {OvStorage_Status_PreconditionFailed, "PreconditionFailed", StorageErrorCode::Conflict},
-        {OvStorage_Status_ObjectModified, "ObjectModified", StorageErrorCode::Conflict},
-        {OvStorage_Status_InvalidArgument, "InvalidArgument", StorageErrorCode::InvalidArgument},
-        {OvStorage_Status_Cancelled, "Cancelled", StorageErrorCode::BackendError},
-        {OvStorage_Status_Ok, "NotFound", StorageErrorCode::BackendError},
-        {static_cast<OvStorage_Status>(9999), "NotFound", StorageErrorCode::BackendError},
+        {OVSTORAGE_STATUS_NOT_FOUND, "NotFound", StorageErrorCode::NotFound},
+        {OVSTORAGE_STATUS_NOT_FOUND, "NotConfigured", StorageErrorCode::Unsupported},
+        {OVSTORAGE_STATUS_NOT_FOUND, "NoRoute", StorageErrorCode::Unsupported},
+        {OVSTORAGE_STATUS_NOT_FOUND, nullptr, StorageErrorCode::BackendError},
+        {OVSTORAGE_STATUS_NOT_FOUND, "", StorageErrorCode::BackendError},
+        {OVSTORAGE_STATUS_NOT_FOUND, "FutureMissingThing", StorageErrorCode::BackendError},
+        {OVSTORAGE_STATUS_NO_ROUTE, "NoRoute", StorageErrorCode::Unsupported},
+        {OVSTORAGE_STATUS_PERMISSION_DENIED, "AuthRequired", StorageErrorCode::PermissionDenied},
+        {OVSTORAGE_STATUS_PERMISSION_DENIED, "CredentialExpired", StorageErrorCode::PermissionDenied},
+        {OVSTORAGE_STATUS_TRANSIENT, "DeadlineExceeded", StorageErrorCode::Timeout},
+        {OVSTORAGE_STATUS_RESOURCE_EXHAUSTED, "ResourceExhausted", StorageErrorCode::Timeout},
+        {OVSTORAGE_STATUS_PLUGIN_REJECTED, "PluginRejected", StorageErrorCode::Unsupported},
+        {OVSTORAGE_STATUS_INCOMPATIBLE_TYPE, "IncompatibleType", StorageErrorCode::AbiMismatch},
+        {OVSTORAGE_STATUS_PARTIAL_COMPLETION, "PartialCompletion", StorageErrorCode::BackendError},
+        {OVSTORAGE_STATUS_PRECONDITION_FAILED, "PreconditionFailed", StorageErrorCode::Conflict},
+        {OVSTORAGE_STATUS_OBJECT_MODIFIED, "ObjectModified", StorageErrorCode::Conflict},
+        {OVSTORAGE_STATUS_INVALID_ARGUMENT, "InvalidArgument", StorageErrorCode::InvalidArgument},
+        {OVSTORAGE_STATUS_CANCELLED, "Cancelled", StorageErrorCode::Cancelled},
+        {OVSTORAGE_STATUS_CANCELLED, nullptr, StorageErrorCode::Cancelled},
+        {OVSTORAGE_STATUS_CANCELLED, "", StorageErrorCode::Cancelled},
+        {OVSTORAGE_STATUS_CANCELLED, "NotFound", StorageErrorCode::Cancelled},
+        {OVSTORAGE_STATUS_OK, "NotFound", StorageErrorCode::BackendError},
+        {static_cast<ovstorage_status_t>(9999), "NotFound", StorageErrorCode::BackendError},
     };
     int failures = 0;
     for (const auto& test : cases)
     {
-        OvStorage_Error raw{};
+        ovstorage_error_t raw{};
         raw.code = test.status;
         char message[] = "same opaque message";
         raw.message = message;
         raw.code_name = test.name;
-        const auto mapped = detail::mapOvstorageError(::ovstorage::Error(raw));
+        const auto mapped = detail::mapOvstorageError(ovstorage_cxx17::Status::from_c(raw.code, &raw, ""));
         ErrorBridge* bridge = nullptr;
         auto options = defaultResolverOptions();
         options.resolveVerifiesExistence = true;
@@ -74,10 +77,10 @@ int main()
             bridge = result.get();
             return result;
         };
-        auto runtime = createResolverRuntime(std::move(options));
-        if (!runtime.ok()) return EXIT_FAILURE;
-        const auto first = runtime.runtime->resolveExistence(identifier);
-        const auto second = runtime.runtime->resolveExistence(identifier);
+        auto storage = createResolverStorage(std::move(options));
+        if (!storage.ok()) return EXIT_FAILURE;
+        const auto first = storage.storage->resolveExistence(identifier);
+        const auto second = storage.storage->resolveExistence(identifier);
         const auto expectedCalls = test.expected == StorageErrorCode::NotFound ? 1 : 2;
         if (mapped != test.expected || first.status.code != test.expected ||
             second.status.code != test.expected || bridge->calls != expectedCalls)
@@ -86,8 +89,8 @@ int main()
             ++failures;
         }
     }
-    if (detail::mapOvstorageError(::ovstorage::Error(
-            OvStorage_Status_NotFound, "NotFound")) != StorageErrorCode::BackendError)
+    if (detail::mapOvstorageError(ovstorage_cxx17::Status::error(
+            OVSTORAGE_STATUS_NOT_FOUND, "NotFound")) != StorageErrorCode::BackendError)
         ++failures;
     std::cout << "Error identity and negative-cache checks: " << failures << " failures\n";
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

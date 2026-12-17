@@ -1,14 +1,89 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Well-known request-extension keys (RFC-0066 well-known registry). Keys live
-//! in this module and drop the `_EXTENSION` suffix, so use-sites read
-//! `ext::PRINCIPAL_ID`; the string values are the registry's stable ids.
+//! Shared request-extension keys, including well-known registry keys and
+//! host-internal riders.
 //!
 //! These keys are defined canonically here in `ovstorage-layer` so both the
 //! host and the plugin SDK (which depends on this crate) can share them.
 
 use crate::{Error, ErrorCode, Extensions, Result, Url};
+
+/// Host-internal in-band rider with an empty value. On a stat request,
+/// `metadata_cache` asks the backend and drops its rows for the address.
+/// The dotted namespace is reserved for host-internal extensions outside
+/// the well-known registry.
+pub const FRESH_STAT: &str = "ovstorage.cache.fresh_stat";
+
+/// Host-internal in-band rider with an empty value. A `retry` layer sets it
+/// on each request it runs under its retry loop. A backend that retries its
+/// own idempotent reads makes one attempt when the rider is present.
+pub const RETRY_OWNED: &str = "ovstorage.retry.owned";
+
+/// Host-internal in-band rider with an empty value. A host that stamps the
+/// services of the roots it receives from the connections it lists itself,
+/// as the C runtime does, sets it on its root lookups and root listings. The
+/// `auth_*` fields of a service do not cross the plugin ABI, so a
+/// [`Stack`](crate::Stack) that sees the rider returns its roots unstamped:
+/// the connections are then listed once, and an entry is kept or dropped by
+/// one listing, not by two that a connection change could separate. Without
+/// the rider a `Stack` stamps, whoever asks.
+pub const HOST_STAMPS_ROOT_SERVICES: &str = "ovstorage.root_info.host_stamps_services";
+
+/// Request-extension key carrying the W3C `traceparent` header value as UTF-8.
+/// Absence means no parent, so a new span is a root span. Malformed context
+/// is ignored by tracing consumers and never fails a request.
+pub const TRACE_PARENT: &str = "org.omniverse.ovstorage/traceparent@1";
+
+/// Request-extension key carrying the optional W3C `tracestate` header value
+/// as UTF-8. Absence carries no vendor state; without [`TRACE_PARENT`] there
+/// is no parent and a new span is a root span. Malformed context is ignored
+/// by tracing consumers and never fails a request.
+pub const TRACE_STATE: &str = "org.omniverse.ovstorage/tracestate@1";
+
+/// W3C trace-context header values decoded from request extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceContextHeaders {
+    /// W3C `traceparent` header value.
+    pub traceparent: String,
+    /// Optional W3C `tracestate` header value.
+    pub tracestate: Option<String>,
+}
+
+/// Store trace-context header values as UTF-8 without validating W3C syntax.
+/// A missing or empty `tracestate` removes any previously stored state.
+pub fn insert_trace_context(
+    extensions: &mut Extensions,
+    traceparent: &str,
+    tracestate: Option<&str>,
+) {
+    extensions.insert(TRACE_PARENT, traceparent.as_bytes().to_vec());
+    if let Some(state) = tracestate.filter(|state| !state.is_empty()) {
+        extensions.insert(TRACE_STATE, state.as_bytes().to_vec());
+    } else {
+        extensions.remove(TRACE_STATE);
+    }
+}
+
+/// Decode trace-context headers without failing the request.
+/// Missing, empty, or non-UTF-8 `traceparent` yields `None`; empty or non-UTF-8
+/// `tracestate` is ignored. Tracing consumers validate W3C syntax and ignore
+/// malformed context.
+pub fn trace_context(extensions: &Extensions) -> Option<TraceContextHeaders> {
+    let traceparent = std::str::from_utf8(extensions.get(TRACE_PARENT)?).ok()?;
+    if traceparent.is_empty() {
+        return None;
+    }
+    let tracestate = extensions
+        .get(TRACE_STATE)
+        .and_then(|state| std::str::from_utf8(state).ok())
+        .filter(|state| !state.is_empty())
+        .map(str::to_owned);
+    Some(TraceContextHeaders {
+        traceparent: traceparent.to_owned(),
+        tracestate,
+    })
+}
 
 /// Request-extension key carrying the authenticated request principal — the
 /// RFC-0066 well-known registry's `PrincipalExt` key. The value is the
@@ -216,6 +291,70 @@ fn invalid_resolved_oauth_credential() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    #[test]
+    fn trace_context_round_trips_with_and_without_state() {
+        for state in [Some("vendor=value"), None] {
+            let mut extensions = Extensions::new();
+            insert_trace_context(&mut extensions, PARENT, state);
+            assert_eq!(extensions.get(TRACE_PARENT), Some(PARENT.as_bytes()));
+            assert_eq!(extensions.get(TRACE_STATE), state.map(str::as_bytes));
+            assert_eq!(
+                trace_context(&extensions),
+                Some(TraceContextHeaders {
+                    traceparent: PARENT.into(),
+                    tracestate: state.map(str::to_owned),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn trace_context_overwrite_replaces_parent_and_state() {
+        let next_parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01";
+        for state in [Some("vendor=new"), None, Some("")] {
+            let mut extensions = Extensions::new();
+            insert_trace_context(&mut extensions, PARENT, Some("vendor=old"));
+            insert_trace_context(&mut extensions, next_parent, state);
+            let expected_state = state.filter(|value| !value.is_empty());
+            assert_eq!(
+                extensions.get(TRACE_STATE),
+                expected_state.map(str::as_bytes)
+            );
+            assert_eq!(
+                trace_context(&extensions),
+                Some(TraceContextHeaders {
+                    traceparent: next_parent.into(),
+                    tracestate: expected_state.map(str::to_owned),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn trace_context_ignores_missing_empty_and_non_utf8_values() {
+        let mut extensions = Extensions::new();
+        assert_eq!(trace_context(&extensions), None);
+        extensions.insert(TRACE_STATE, b"vendor=value".to_vec());
+        assert_eq!(trace_context(&extensions), None);
+        for parent in [Vec::new(), vec![0xff]] {
+            extensions.insert(TRACE_PARENT, parent);
+            assert_eq!(trace_context(&extensions), None);
+        }
+        extensions.insert(TRACE_PARENT, PARENT.as_bytes().to_vec());
+        for state in [Vec::new(), vec![0xff]] {
+            extensions.insert(TRACE_STATE, state);
+            assert_eq!(
+                trace_context(&extensions),
+                Some(TraceContextHeaders {
+                    traceparent: PARENT.into(),
+                    tracestate: None,
+                })
+            );
+        }
+    }
 
     #[test]
     fn upstream_auth_address_round_trips_and_rejects_invalid_values() {

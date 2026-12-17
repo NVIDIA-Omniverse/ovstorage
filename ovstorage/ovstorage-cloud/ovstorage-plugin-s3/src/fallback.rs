@@ -152,6 +152,8 @@ struct ResolvedRegion {
 
 /// The per-layer state of the anonymous `s3://` fallback. See the module docs.
 pub(crate) struct S3SchemeFallback {
+    product_token: Option<String>,
+    content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
     root: RootInfo,
     policy: FallbackPolicy,
     cache: FallbackCache<String, S3Backend>,
@@ -174,15 +176,15 @@ impl S3SchemeFallback {
     /// - [`ErrorCode::InvalidArgument`] — the scheme root cannot be built.
     pub(crate) fn new(
         policy: FallbackPolicy,
+        product_token: Option<String>,
         layer_kind: &str,
         icon: Option<Vec<u8>>,
+        content_cache: Option<ovstorage_plugin::content_cache::ContentCache>,
     ) -> Result<Self> {
         refuse_instance_metadata_endpoint(&policy)?;
         // The root advertises what a connection's anonymous shape advertises,
-        // lowered to its read side; `supports_list_stream` is raised exactly
-        // as `S3Layer::root_info` raises it for every connection root.
-        let mut capabilities = read_only_capabilities(anonymous_capabilities());
-        capabilities.supports_list_stream = true;
+        // lowered to its read side.
+        let capabilities = read_only_capabilities(anonymous_capabilities());
         let mut root = scheme_fallback_root(SCHEME, layer_kind, capabilities, icon)?;
         // The same client with the same ranged reads as a connection root,
         // which `S3Layer::root_info` advertises as `Native`; the shared
@@ -192,9 +194,11 @@ impl S3SchemeFallback {
         // configured one on the same store.
         root.range_read_strategy = RangeReadStrategy::Native;
         Ok(Self {
+            product_token,
             root,
             cache: FallbackCache::new(policy.max_backends, policy.mints_per_minute),
             regions: Mutex::new(RegionCache::default()),
+            content_cache,
             policy,
             #[cfg(test)]
             probe_despite_endpoint: false,
@@ -501,13 +505,16 @@ impl S3SchemeFallback {
     }
 
     fn config_for(&self, bucket: &str, region: &str) -> Result<S3Config> {
-        fallback_config(
+        let mut config = fallback_config(
             bucket,
             region,
             self.policy.endpoint_str(),
             self.policy.compatibility,
             self.policy.force_path_style,
-        )
+        )?;
+        config.product_token = self.product_token.clone();
+        config.content_cache = self.content_cache.clone();
+        Ok(config)
     }
 }
 
@@ -779,7 +786,7 @@ mod tests {
             max_backends: 64,
             mints_per_minute,
         };
-        S3SchemeFallback::new(policy, "s3", None).expect("fallback builds")
+        S3SchemeFallback::new(policy, None, "s3", None, None).expect("fallback builds")
     }
 
     fn object(bucket: &str) -> Url {
@@ -1405,7 +1412,7 @@ mod tests {
             max_backends: 64,
             mints_per_minute: 120,
         };
-        let fallback = S3SchemeFallback::new(policy, "s3", None).unwrap();
+        let fallback = S3SchemeFallback::new(policy, None, "s3", None, None).unwrap();
         let plain = fallback.config_for("plain", "us-east-1").unwrap();
         assert!(!plain.use_path_style());
         assert_eq!(
@@ -1435,7 +1442,7 @@ mod tests {
         let err = refuse_instance_metadata_endpoint(&policy).expect_err("refused");
         assert_eq!(err.code(), ErrorCode::PermissionDenied);
         assert!(err.message().contains("instance-metadata"), "{err}");
-        let err = S3SchemeFallback::new(policy, "s3", None)
+        let err = S3SchemeFallback::new(policy, None, "s3", None, None)
             .err()
             .expect("the constructor refuses it too");
         assert_eq!(err.code(), ErrorCode::PermissionDenied);

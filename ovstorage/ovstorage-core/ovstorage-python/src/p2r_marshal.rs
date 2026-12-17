@@ -26,7 +26,10 @@ use crate::ConnectionRequest;
 /// extensions do not flow back through the base methods). Host-internal
 /// riders (`ovs::wrappers::is_internal_extension`, e.g. the buffered-read
 /// hint) are wrapper-chain signaling, not user payload,
-/// and are not projected. When nothing remains, no keyword is added, so
+/// and are not projected. Retry ownership travels separately in the override's
+/// task context so a base-method forward keeps the host budget. Trace-context
+/// entries stay on the native request.
+/// When nothing remains, no keyword is added, so
 /// overrides without an `extensions` parameter keep working until a
 /// registry extension actually reaches them. Native wrapper delegation
 /// bypasses this type and retains the original request unchanged.
@@ -34,6 +37,7 @@ pub(super) struct MarshalledCall {
     pub(super) args: Py<PyTuple>,
     pub(super) kwargs: Py<PyDict>,
     pub(super) cancel: CancellationToken,
+    pub(super) retry_owner: Option<crate::p2r_retry::RetryOwner>,
 }
 
 impl MarshalledCall {
@@ -44,10 +48,14 @@ impl MarshalledCall {
         cancel: CancellationToken,
         extensions: ovs::Extensions,
     ) -> Result<Self, OvError> {
+        let retry_owner = crate::p2r_retry::RetryOwner::from_request(&extensions, &cancel);
         if !extensions.is_empty() {
             let bag = PyDict::new_bound(py);
             for (key, value) in extensions {
-                if ovs::wrappers::is_internal_extension(&key) {
+                if ovs::wrappers::is_internal_extension(&key)
+                    || key == ovs::wrappers::ext::TRACE_PARENT
+                    || key == ovs::wrappers::ext::TRACE_STATE
+                {
                     continue;
                 }
                 bag.set_item(key, PyBytes::new_bound(py, &value))
@@ -62,6 +70,7 @@ impl MarshalledCall {
             args,
             kwargs: kwargs.unbind(),
             cancel,
+            retry_owner,
         })
     }
 }
@@ -118,6 +127,7 @@ fn binding_exception_code(value: &Bound<'_, PyAny>) -> Option<ErrorCode> {
         crate::RouteConflictError => RouteConflict,
         crate::NotConfiguredError => NotConfigured,
         crate::AliasChainTooLongError => AliasChainTooLong,
+        crate::ReadCapExceededError => ReadCapExceeded,
         crate::CredentialExpiredError => CredentialExpired,
         crate::CredentialUnavailableError => CredentialUnavailable,
         crate::AuthRequiredError => AuthRequired,
@@ -574,63 +584,108 @@ pub(super) fn result_check_access(
     })
 }
 
-fn page(
+/// Where a Python listing override delivers its entries.
+pub(super) enum ListSource {
+    /// The override returned an async iterator; entries are pulled lazily
+    /// through the stream bridge.
+    Stream(Py<PyAny>),
+    /// The override returned a complete in-memory listing: a sequence of
+    /// `Info`, or an object with an `items` sequence.
+    Buffered(Vec<ovs::ObjectInfo>),
+}
+
+/// Validate one listing entry against the request scope.
+///
+/// `list` entries may be any descendant of the requested prefix;
+/// `list_versions` entries are versions of the ONE object requested, so they
+/// get the same rule the other object-bearing slots get. `same_node` alone
+/// would let a version of the slash sibling through, which on a flat store is
+/// a different object with different bytes.
+pub(super) fn checked_list_item(
     value: &Bound<'_, PyAny>,
     slot: &str,
     request_scope: &ovs::Url,
     allow_descendants: bool,
-) -> Result<(Vec<ovs::ObjectInfo>, Option<String>), OvError> {
-    let items: Vec<Py<PyAny>> = extract_attr(value, "items", slot)?;
+) -> Result<ovs::ObjectInfo, OvError> {
+    let info = checked_info(value, slot, None, AddressRule::ByKind)?;
+    let in_scope = if allow_descendants {
+        ovs::address::is_ancestor_or_self(request_scope, &info.address)
+    } else {
+        answers_for(&info, request_scope)
+    };
+    if !in_scope {
+        return Err(incompatible(
+            slot,
+            if allow_descendants {
+                "listed Info.address is outside the request prefix"
+            } else {
+                "listed Info.address differs from the request address"
+            },
+        ));
+    }
+    Ok(info)
+}
+
+fn list_source(
+    value: &Bound<'_, PyAny>,
+    slot: &str,
+    request_scope: &ovs::Url,
+    allow_descendants: bool,
+) -> Result<ListSource, OvError> {
+    // Merely exposing `__aiter__` selects the streamed shape, as it does for
+    // `read`: a stream is the canonical listing and a sequence is the
+    // convenience.
+    if value.hasattr("__aiter__").map_err(py_failure)? {
+        return Ok(ListSource::Stream(crate::p2r_stream::list_async_iterator(
+            value, slot,
+        )?));
+    }
+    let items: Vec<Py<PyAny>> = if value.hasattr("items").map_err(py_failure)? {
+        if value.hasattr("truncated").map_err(py_failure)?
+            && extract_attr::<bool>(value, "truncated", slot)?
+        {
+            return Err(incompatible(
+                slot,
+                "`truncated=True` is not a complete listing; return an async iterator instead",
+            ));
+        }
+        extract_attr(value, "items", slot)?
+    } else {
+        value.extract().map_err(|error| {
+            incompatible(
+                slot,
+                format!(
+                    "result must be an async iterator of Info, a sequence of Info, or carry an `items` sequence: {error}"
+                ),
+            )
+        })?
+    };
     let items = items
         .iter()
         .map(|item| {
-            let info = checked_info(item.bind(value.py()), slot, None, AddressRule::ByKind)?;
-            let in_scope = if allow_descendants {
-                ovs::address::is_ancestor_or_self(request_scope, &info.address)
-            } else {
-                // `list_versions` is object-facing: every item is a version of
-                // the ONE object requested, so it gets the same rule the other
-                // object-bearing slots get. `same_node` alone would let a
-                // version of the slash sibling through, which on a flat store
-                // is a different object with different bytes.
-                answers_for(&info, request_scope)
-            };
-            if !in_scope {
-                return Err(incompatible(
-                    slot,
-                    if allow_descendants {
-                        "page item Info.address is outside the request prefix"
-                    } else {
-                        "page item Info.address differs from the request address"
-                    },
-                ));
-            }
-            Ok(info)
+            checked_list_item(
+                item.bind(value.py()),
+                slot,
+                request_scope,
+                allow_descendants,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((items, extract_attr(value, "next_page_token", slot)?))
+    Ok(ListSource::Buffered(items))
 }
 
 pub(super) fn result_list(
     value: &Bound<'_, PyAny>,
     request_prefix: &ovs::Url,
-) -> Result<ovs::ListPage, OvError> {
-    let (items, next_page_token) = page(value, "list", request_prefix, true)?;
-    Ok(ovs::ListPage {
-        items,
-        next_page_token,
-    })
+) -> Result<ListSource, OvError> {
+    list_source(value, "list", request_prefix, true)
 }
 
 pub(super) fn result_list_versions(
     value: &Bound<'_, PyAny>,
     request_address: &ovs::Url,
-) -> Result<ovs::VersionPage, OvError> {
-    let (items, next_page_token) = page(value, "list_versions", request_address, false)?;
-    Ok(ovs::VersionPage {
-        items,
-        next_page_token,
-    })
+) -> Result<ListSource, OvError> {
+    list_source(value, "list_versions", request_address, false)
 }
 
 pub(super) fn result_materialize(
@@ -712,7 +767,7 @@ fn stream_body_input(
     crate::p2r_body::body_to_python(py, body, cancel)
 }
 
-/// Marshal `stat(address, *, full_metadata=False, versioned_address=False)`.
+/// Marshal `stat(address, *, fields=0, versioned_address=False)`.
 pub(super) fn stat(
     py: Python<'_>,
     request: Request<ovs::StatRequest>,
@@ -720,7 +775,7 @@ pub(super) fn stat(
 ) -> Result<MarshalledCall, OvError> {
     let Request { extensions, input } = request;
     let kw = kwargs(py);
-    kw.set_item("full_metadata", input.options.full_metadata)
+    kw.set_item("fields", input.options.fields.bits())
         .map_err(py_failure)?;
     // Supplied only when it carries a request, the same rule
     // `MarshalledCall::new` applies to `extensions`: an override declared
@@ -944,11 +999,7 @@ pub(super) fn list(
     let kw = kwargs(py);
     kw.set_item("recursive", options.recursive)
         .map_err(py_failure)?;
-    kw.set_item("max_results", options.max_results)
-        .map_err(py_failure)?;
-    kw.set_item("page_token", options.page_token)
-        .map_err(py_failure)?;
-    kw.set_item("full_metadata", options.full_metadata)
+    kw.set_item("fields", options.fields.bits())
         .map_err(py_failure)?;
     // Supplied only when it carries a request, for the reason `stat` gives.
     if options.versioned_address {
@@ -963,11 +1014,8 @@ pub(super) fn list_versions(
     cancel: CancellationToken,
 ) -> Result<MarshalledCall, OvError> {
     let Request { extensions, input } = request;
+    let ovs::ListVersionsOptions {} = input.options;
     let kw = kwargs(py);
-    kw.set_item("max_results", input.options.max_results)
-        .map_err(py_failure)?;
-    kw.set_item("page_token", input.options.page_token)
-        .map_err(py_failure)?;
     MarshalledCall::new(py, (input.address.to_string(),), kw, cancel, extensions)
 }
 
@@ -1038,13 +1086,6 @@ pub(super) fn watch_directory(
         .map_err(py_failure)?;
     kw.set_item("include_metadata_changes", options.include_metadata_changes)
         .map_err(py_failure)?;
-    kw.set_item(
-        "since",
-        options
-            .since
-            .map(|cursor| PyBytes::new_bound(py, &cursor.0).unbind()),
-    )
-    .map_err(py_failure)?;
     kw.set_item("poll_interval_seconds", options.poll_interval.as_secs_f64())
         .map_err(py_failure)?;
     MarshalledCall::new(py, (input.prefix.to_string(),), kw, cancel, extensions)
@@ -1061,6 +1102,9 @@ mod tests {
 
     #[test]
     fn read_uses_the_signature_table_keywords_and_retains_the_shared_token() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let cancel = token();
@@ -1145,6 +1189,9 @@ mod tests {
 
     #[test]
     fn non_empty_extensions_marshal_as_a_bytes_valued_dict_keyword() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let mut extensions = ovs::Extensions::new();
@@ -1160,7 +1207,8 @@ mod tests {
                     input: ovs::StatRequest {
                         address: address::parse("file:///tmp/object").unwrap(),
                         options: ovs::StatOptions {
-                            full_metadata: false,
+                            fields: ovs::InfoFields::empty(),
+                            ..ovs::StatOptions::default()
                         },
                     },
                 },
@@ -1198,6 +1246,9 @@ mod tests {
 
     #[test]
     fn write_rejects_non_buffered_bodies_with_a_typed_error() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let result = write(
@@ -1218,6 +1269,9 @@ mod tests {
 
     #[test]
     fn body_input_teardown_does_not_cancel_the_operation_token() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let operation_cancel = token();
@@ -1236,6 +1290,9 @@ mod tests {
 
     #[test]
     fn probe_projects_a_write_only_connection_request() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let mut credentials = ovs::SecretBundle::default();
@@ -1277,6 +1334,9 @@ mod tests {
 
     #[test]
     fn result_converters_decode_real_layer_types_and_reject_bad_shapes() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             py.run_bound(
@@ -1286,7 +1346,9 @@ mod tests {
                  system_metadata={'system': 'value'}, user_metadata={'user': 'value'})\n\
                  access = NS(allowed=False, denied_read=True, denied_write=False, \
                  denied_delete=True, denied_update_metadata=False, reason='policy')\n\
-                 page = NS(items=[info], next_page_token='next')",
+                 page = NS(items=[info], truncated=False)\n\
+                 truncated_page = NS(items=[info], truncated=True)\n\
+                 stream = NS(__aiter__=lambda: stream, __anext__=lambda: None)",
                 None,
                 None,
             )
@@ -1315,25 +1377,40 @@ mod tests {
             let access = result_check_access(&result_value(py, "access")).unwrap();
             assert!(!access.allowed);
             assert!(access.denied_ops.read && access.denied_ops.delete);
-            let list = result_list(&result_value(py, "page"), &expected).unwrap();
-            assert_eq!(list.items.len(), 1);
-            assert_eq!(list.next_page_token.as_deref(), Some("next"));
+            let ListSource::Buffered(list) =
+                result_list(&result_value(py, "page"), &expected).unwrap()
+            else {
+                panic!("an `items` sequence decodes as a buffered listing");
+            };
+            assert_eq!(list.len(), 1);
+            let error = match result_list(&result_value(py, "truncated_page"), &expected) {
+                Ok(_) => panic!("a truncated listing must not decode as complete"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), ErrorCode::IncompatibleType);
+            assert!(error.message().contains("`truncated=True`"));
+            assert!(matches!(
+                result_list(&result_value(py, "stream"), &expected).unwrap(),
+                ListSource::Stream(_)
+            ));
             let outside = address::parse("file:///elsewhere").unwrap();
             assert_eq!(
                 result_list(&result_value(py, "page"), &outside)
-                    .unwrap_err()
+                    .err()
+                    .expect("out-of-prefix listing must fail")
                     .code(),
                 ErrorCode::IncompatibleType
             );
             assert_eq!(
                 result_list_versions(&result_value(py, "page"), &outside)
-                    .unwrap_err()
+                    .err()
+                    .expect("out-of-prefix versions must fail")
                     .code(),
                 ErrorCode::IncompatibleType
             );
             let none_object = py.None();
             let none = none_object.bind(py);
-            assert!(result_delete(&none).is_ok());
+            assert!(result_delete(none).is_ok());
             assert_eq!(
                 result_read(&result_value(py, "object()"), &expected)
                     .unwrap_err()
@@ -1357,6 +1434,9 @@ mod tests {
 
     #[test]
     fn override_errors_use_binding_classes_and_reject_duck_typed_codes() {
+        let _serial = crate::tests::PY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let direct = crate::NotFoundError::new_err("missing");

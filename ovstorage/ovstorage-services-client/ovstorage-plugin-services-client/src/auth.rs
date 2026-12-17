@@ -4,7 +4,8 @@
 //! OIDC discovery state + bearer interceptor for the Omniverse Storage Service gRPC client.
 //!
 //! Adapted from `ovstorage-plugin-broker/src/auth.rs`. The Omniverse Storage Service
-//! discovery surface is the HTTP root that serves `/api/v1/services` and
+//! discovery surface is the HTTP root that serves services discovery
+//! (`/api/v2/services`, falling back to `/api/v1/services`) and
 //! `/api/v1/auth-config`; the rest of the OIDC dance is identical to the
 //! broker pattern.
 
@@ -23,6 +24,8 @@ use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
 use tracing::Instrument;
+
+use crate::setup::CallDeadline;
 
 /// Refresh proactively when less than this much lifetime remains; absorbs
 /// client/IDP clock skew.
@@ -54,15 +57,59 @@ pub struct OidcConfig {
     pub end_session_endpoint: Option<String>,
 }
 
-/// A test seam marking the generation-compare point inside
-/// [`DiscoveryState::observe_binding_unless_superseded`].
-///
-/// It must stay immediately before that compare: the test asserts the binding
-/// lock is held when it runs, which is how "the compare and the check share one
-/// lock" is checked. Moving the compare without moving this would leave the
-/// test asserting nothing.
-#[cfg(test)]
-pub type BindingObservationGate = std::sync::Arc<dyn Fn(&DiscoveryState) + Send + Sync>;
+impl OidcConfig {
+    /// The OAuth endpoints for `client`, each copied from its own field of
+    /// this document. Which one a flow starts at is the flow's choice
+    /// ([`ovstorage::OAuthFlow::validate`]), not this plugin's.
+    pub fn oauth_endpoints(&self, client: AuthClientConfig) -> Result<ovstorage::OAuthEndpoints> {
+        ovstorage::OAuthEndpoints::from_urls(
+            "omniverse-storage-service",
+            &self.token_endpoint,
+            self.authorization_endpoint.as_deref(),
+            self.device_authorization_endpoint.as_deref(),
+            client.client_id,
+            client.scope,
+        )
+    }
+}
+
+/// What a bearer is known to have been issued to, for sharing what it
+/// authorized: two bearers with equal identities were installed for one
+/// principal, from credentials of one origin, as far as [`DiscoveryState`] can
+/// prove. Only equality is meaningful: a bearer minted from an earlier
+/// credential can carry an earlier origin than the bearer it replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BearerIdentity {
+    /// The principal epoch (see [`DiscoveryState::bearer_with_principal`]).
+    pub principal: u64,
+    /// The origin of the bearer: a bearer that arrived in a credential bundle
+    /// takes a fresh origin, and a bearer a grant minted takes the origin of
+    /// the refresh token or client pair it was minted from.
+    pub supplied: u64,
+}
+
+/// Where a bearer being installed came from, which decides its
+/// [`BearerIdentity::supplied`] origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BearerSource {
+    /// It arrived in a credential bundle, from whoever it was issued to. A
+    /// bearer that differs from the live one takes a fresh origin, its
+    /// refresh token takes the same origin, and a client pair that differs
+    /// from the cached one takes an origin of its own.
+    Supplied,
+    /// A grant minted it from a credential with this origin
+    /// ([`DiscoveryState::grant_origin_for_refresh`],
+    /// [`DiscoveryState::grant_origin_for_pair`]). The bearer and anything the
+    /// grant returned with it take that origin.
+    Minted(u64),
+    /// A grant minted it from the client pair installed with it, which arrived
+    /// in a credential bundle. The bearer and the pair share one origin: the
+    /// cached pair's when the pair is exactly the cached one, else a fresh
+    /// origin. Without a pair it is installed as [`Self::Supplied`].
+    PairGrant,
+    /// Nothing is known of its source; the live bearer's origin is kept.
+    Unattributed,
+}
 
 #[derive(Clone)]
 pub struct DiscoveryState {
@@ -72,13 +119,37 @@ pub struct DiscoveryState {
 struct DiscoveryStateInner {
     generation: AtomicU64,
     /// Bumped ONLY by identity-changing writes — [`DiscoveryState::replace_tokens`]
-    /// (interactive sign-in), the restore paths (candidate rollback), and
-    /// [`DiscoveryState::set_client_credentials`] (explicit credential update) —
+    /// (interactive sign-in), explicit credential replacements, the restore
+    /// paths (candidate rollback), and [`DiscoveryState::set_client_credentials`] —
     /// NOT by same-identity `install_tokens` merges (routine refresh grants).
     /// The interactive flow's supersession guard keys on this, so a background
     /// refresh of the SAME identity completing during a minutes-long sign-in
     /// does not make the guard misfire and drop the sign-in tokens.
     identity_gen: AtomicU64,
+    /// Moves whenever the principal behind the next bearer may differ from the
+    /// last one's: on every identity-changing write, and on an install that
+    /// caches a different `client_id`. Unlike `identity_gen` it fences nothing;
+    /// it only labels bearers (see `bearer_principal`).
+    principal_epoch: AtomicU64,
+    /// The `principal_epoch` the bearer in `access_token` was installed under.
+    /// Written only while the `access_token` write guard is held, so a reader
+    /// holding its read guard sees the pair one install left behind.
+    bearer_principal: AtomicU64,
+    /// The source of fresh credential origins. A credential that arrives in a
+    /// bundle names whatever principal it was issued to, which this state
+    /// cannot read, so each one takes an origin no earlier credential has:
+    /// nothing authorized for a bearer of one origin is shared with a bearer
+    /// of another.
+    supplied_epoch: AtomicU64,
+    /// The origin of the bearer in `access_token`, written with
+    /// `bearer_principal`.
+    bearer_supplied: AtomicU64,
+    /// The origin of the refresh token in `refresh_token`. A grant redeeming
+    /// it mints a bearer of this origin.
+    refresh_supplied: AtomicU64,
+    /// The origin of the pair in `client_credentials`. A grant from it mints a
+    /// bearer of this origin.
+    pair_supplied: AtomicU64,
     /// The credential cells are `parking_lot::RwLock`, not `tokio::sync::RwLock`:
     /// the publication lock is a `std::sync::Mutex` and is acquired BEFORE them
     /// (see the crate's credential lock order), which an async guard would make
@@ -90,19 +161,8 @@ struct DiscoveryStateInner {
     expires_at: SyncRwLock<Option<SystemTime>>,
     auth_config: RwLock<Option<AuthConfig>>,
     oidc_config: RwLock<Option<OidcConfig>>,
-    /// The identity the LIVE credential belongs to.
-    ///
-    /// It lives here, beside the tokens, rather than on the driver: every
-    /// identity-changing write holds this lock across its `identity_gen` bump,
-    /// so anything that takes the lock sees the binding and the generation
-    /// agree. Kept on the driver they were two independent loads, and a warm
-    /// continuation that had read the previous account's record could restore
-    /// it over a sign-in that had already won — writing the wrong identity into
-    /// durable state and locking the winner out on its next grant.
-    ///
-    /// A `std::sync::Mutex`, not an async one, because the interactive flow's
-    /// persistence callback is synchronous and must be able to take it.
-    binding: std::sync::Mutex<Option<ovstorage_plugin::oauth_secret_store::IdentityBinding>>,
+    /// Serializes identity generation observations with identity-changing writes.
+    identity_fence: std::sync::Mutex<()>,
     /// A [`fingerprint`](ovstorage_plugin::oauth_binding::fingerprint) of the
     /// refresh token the connection is serving on,
     /// reassigned by every write that leaves the refresh slot assigned — a
@@ -113,8 +173,6 @@ struct DiscoveryStateInner {
     /// Serializes a durable credential write against an identity-changing
     /// install. See the crate's credential lock order.
     publication: std::sync::Mutex<()>,
-    #[cfg(test)]
-    binding_observation_gate: std::sync::Mutex<Option<BindingObservationGate>>,
     client_name: String,
     /// Cached `(client_id, client_secret)` for the `client_credentials`
     /// grant. Populated by the factory when a connection is instantiated
@@ -123,13 +181,14 @@ struct DiscoveryStateInner {
     /// `None` when the connection is using the interactive refresh-token
     /// grant or is anonymous.
     client_credentials: SyncRwLock<Option<(String, String)>>,
-    /// Woken when `install_tokens` lands a fresh access token. Lets
+    /// Woken after every write that bumps `generation`. Lets
     /// `wait_for_token` block the dynamic-roots watcher until the OIDC flow
-    /// completes — without busy-polling.
+    /// completes, and `generation_changed` wake an open watch to move to the
+    /// new bearer — without busy-polling.
     token_arrived: Notify,
 }
 
-/// The identity fence is the binding mutex, which every identity-changing
+/// The identity fence is a mutex that every identity-changing
 /// write holds across its generation bump. See the crate's credential lock
 /// order for what may run inside it.
 impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for DiscoveryState {
@@ -139,7 +198,7 @@ impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for DiscoveryState {
             ovstorage_plugin::oauth_secret_store::EpochView<'_>,
         ) -> ovstorage_plugin::oauth_secret_store::LeaseVerdict,
     ) -> ovstorage_plugin::oauth_secret_store::LeaseVerdict {
-        let fence = self.binding_slot();
+        let _fence = self.identity_fence();
         let published = self
             .inner
             .published_credential
@@ -147,7 +206,6 @@ impl ovstorage_plugin::oauth_secret_store::IdentityEpoch for DiscoveryState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(ovstorage_plugin::oauth_secret_store::EpochView {
             generation: self.inner.identity_gen.load(Ordering::SeqCst),
-            binding: fence.as_ref(),
             published_credential: published.as_deref(),
         })
     }
@@ -163,16 +221,20 @@ impl DiscoveryState {
             inner: Arc::new(DiscoveryStateInner {
                 generation: AtomicU64::new(0),
                 identity_gen: AtomicU64::new(0),
+                principal_epoch: AtomicU64::new(0),
+                bearer_principal: AtomicU64::new(0),
+                supplied_epoch: AtomicU64::new(0),
+                bearer_supplied: AtomicU64::new(0),
+                refresh_supplied: AtomicU64::new(0),
+                pair_supplied: AtomicU64::new(0),
                 access_token: SyncRwLock::new(None),
                 refresh_token: SyncRwLock::new(None),
                 expires_at: SyncRwLock::new(None),
                 auth_config: RwLock::new(None),
                 oidc_config: RwLock::new(None),
-                binding: std::sync::Mutex::new(None),
+                identity_fence: std::sync::Mutex::new(()),
                 published_credential: std::sync::Mutex::new(None),
                 publication: std::sync::Mutex::new(()),
-                #[cfg(test)]
-                binding_observation_gate: std::sync::Mutex::new(None),
                 client_name: client_name.into(),
                 client_credentials: SyncRwLock::new(None),
                 token_arrived: Notify::new(),
@@ -184,9 +246,116 @@ impl DiscoveryState {
         self.inner.generation.load(Ordering::SeqCst)
     }
 
+    /// Resolve with the current generation once it differs from `seen`.
+    ///
+    /// Every install of a bearer bumps the generation, so a caller holding the
+    /// generation it last acted on learns of each install, including one that
+    /// landed before this call. Cancel-safe: dropping the future loses nothing,
+    /// because the comparison is made against the generation itself.
+    pub async fn generation_changed(&self, seen: u64) -> u64 {
+        loop {
+            let notified = self.inner.token_arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.generation();
+            if current != seen {
+                return current;
+            }
+            notified.await;
+        }
+    }
+
     /// Generation of identity-changing writes only (see `identity_gen`).
     pub fn identity_generation(&self) -> u64 {
         self.inner.identity_gen.load(Ordering::SeqCst)
+    }
+
+    /// The live bearer and the principal epoch it was installed under, as one
+    /// pair. Two bearers with the same epoch were installed for the same
+    /// principal as far as this state can tell: no identity-changing write and
+    /// no change of cached `client_id` came between them. A bearer the host
+    /// supplies directly carries no principal this state can read, so two such
+    /// bearers share an epoch whoever they were issued to;
+    /// [`Self::bearer_with_identity`] tells them apart.
+    pub fn bearer_with_principal(&self) -> (Option<String>, u64) {
+        let access = self.inner.access_token.read();
+        (
+            access.clone(),
+            self.inner.bearer_principal.load(Ordering::SeqCst),
+        )
+    }
+
+    /// An HMAC-SHA256 under `key` of the live bearer, or `None` when there is
+    /// none. The token is read in place under the cell's read guard and never
+    /// cloned, so this leaves no uncleared copy of it in freed heap (unlike
+    /// [`Self::bearer_with_principal`], whose owned `String` is freed as is).
+    pub(crate) fn bearer_digest(&self, key: &ring::hmac::Key) -> Option<[u8; 32]> {
+        let access = self.inner.access_token.read();
+        access.as_deref().map(|token| {
+            let tag = ring::hmac::sign(key, token.as_bytes());
+            let mut digest = [0; 32];
+            digest.copy_from_slice(tag.as_ref());
+            digest
+        })
+    }
+
+    /// The live bearer and the [`BearerIdentity`] it was installed under, as
+    /// one pair.
+    pub fn bearer_with_identity(&self) -> (Option<String>, BearerIdentity) {
+        let access = self.inner.access_token.read();
+        (
+            access.clone(),
+            BearerIdentity {
+                principal: self.inner.bearer_principal.load(Ordering::SeqCst),
+                supplied: self.inner.bearer_supplied.load(Ordering::SeqCst),
+            },
+        )
+    }
+
+    /// Label the bearer just written with the current principal epoch. Its
+    /// origin is the caller's to set. The caller holds the `access_token`
+    /// write guard.
+    fn label_bearer(&self) {
+        self.inner.bearer_principal.store(
+            self.inner.principal_epoch.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// An origin no credential has had.
+    fn fresh_origin(&self) -> u64 {
+        self.inner
+            .supplied_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    /// The origin a grant redeeming `refresh_token` mints its bearer under:
+    /// the live refresh token's when it is that token, and a fresh one for any
+    /// other, whose source this state did not see.
+    pub(crate) fn grant_origin_for_refresh(&self, refresh_token: &str) -> u64 {
+        let live = self.inner.refresh_token.read();
+        if live.as_deref() == Some(refresh_token) {
+            self.inner.refresh_supplied.load(Ordering::SeqCst)
+        } else {
+            self.fresh_origin()
+        }
+    }
+
+    /// The origin a client-credentials grant from the pair `client_id`,
+    /// `client_secret` mints its bearer under: the cached pair's when it is
+    /// exactly that pair, and a fresh one for any other, a rotated secret
+    /// included, as the install of that pair would give it.
+    pub(crate) fn grant_origin_for_pair(&self, client_id: &str, client_secret: &str) -> u64 {
+        let cached = self.inner.client_credentials.read();
+        if cached
+            .as_ref()
+            .is_some_and(|(id, secret)| id == client_id && secret == client_secret)
+        {
+            self.inner.pair_supplied.load(Ordering::SeqCst)
+        } else {
+            self.fresh_origin()
+        }
     }
 
     pub async fn access_token(&self) -> Option<String> {
@@ -229,7 +398,7 @@ impl DiscoveryState {
     /// publication lock and the `client_credentials` write guard. Both are
     /// synchronous and non-reentrant, so the callback may not take either:
     /// calling [`Self::publication_lock`] from it — directly, or through a
-    /// durable write such as `oauth_secret_store::persist_current_lineage` — is a
+    /// durable write such as `ConnectionAuthDriver::persist_stored_credentials` — is a
     /// self-deadlock on this very thread. Keep it to a bounded, lock-free
     /// observation.
     async fn set_client_credentials_inner(
@@ -250,14 +419,16 @@ impl DiscoveryState {
         // interleaving fenced interactive commit can observe the old generation,
         // clear the newly written pair, and silently win with stale credentials.
         let mut client_credentials = self.inner.client_credentials.write();
-        let mut binding = self.binding_slot();
+        let fence = self.identity_fence();
         *client_credentials = Some((client_id, client_secret));
+        let origin = self.fresh_origin();
+        self.inner.pair_supplied.store(origin, Ordering::SeqCst);
         // An explicit credential update is an identity change: a slow
         // interactive flow dispatched before it must not clobber it.
-        *binding = None;
         self.publish_live_credential(None);
         self.inner.identity_gen.fetch_add(1, Ordering::SeqCst);
-        drop(binding);
+        self.inner.principal_epoch.fetch_add(1, Ordering::SeqCst);
+        drop(fence);
         // The production observer is a no-op; the regression test uses this
         // point to pin that the pair is still locked after the bump.
         after_identity_bump();
@@ -293,6 +464,18 @@ impl DiscoveryState {
             .map(|g| g.is_some())
             .unwrap_or(false);
         has_refresh || has_client_credentials
+    }
+
+    /// Whether a replayable `client_credentials` pair is cached right now. Like
+    /// [`Self::has_silent_grant`], this uses non-blocking `try_read`; contention
+    /// reports `false`.
+    #[cfg(test)]
+    pub(crate) fn has_cached_client_credentials(&self) -> bool {
+        self.inner
+            .client_credentials
+            .try_read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     /// Seed only the refresh token slot — used by the warm-continue path
@@ -331,8 +514,13 @@ impl DiscoveryState {
         let mut expires = self.inner.expires_at.write();
         let _client_credentials = self.inner.client_credentials.write();
         *access = Some(access_token);
+        self.label_bearer();
         if let Some(rt) = refresh_token {
             *refresh = Some(rt);
+            self.inner.refresh_supplied.store(
+                self.inner.bearer_supplied.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
         }
         *expires = expires_at;
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
@@ -360,36 +548,14 @@ impl DiscoveryState {
         expires_in: Option<Duration>,
         expected_identity_gen: u64,
     ) -> bool {
-        let expires_at = expires_in.map(|d| SystemTime::now() + d);
-        // Publication lock FIRST, before every credential guard, per the crate's
-        // credential lock order — see [`Self::publishing`]. This is the driver's
-        // `activate` primitive, so it runs on every bring-up and every
-        // background refresh: a durable write must not be able to interleave
-        // between the fence read and the secret store write it guards.
-        let _publishing = self.publishing();
-        // Acquire ALL four write guards (same access→refresh→expires→
-        // client_credentials order as the other writers) so the identity-gen
-        // compare and the merge install are atomic against concurrent writers.
-        let mut access = self.inner.access_token.write();
-        let mut refresh = self.inner.refresh_token.write();
-        let mut expires = self.inner.expires_at.write();
-        let _client_credentials = self.inner.client_credentials.write();
-        if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
-            return false;
-        }
-        *access = Some(access_token);
-        if let Some(rt) = refresh_token {
-            *refresh = Some(rt);
-        }
-        *expires = expires_at;
-        self.publish_live_credential(refresh.as_deref());
-        // Same-identity merge: bump only the plain `generation`, NOT `identity_gen`
-        // (this is a routine bring-up/refresh, not an identity change), and leave
-        // `client_credentials` untouched so a later M2M refresh still works.
-        self.inner.generation.fetch_add(1, Ordering::SeqCst);
-        drop((_client_credentials, expires, refresh, access));
-        self.inner.token_arrived.notify_waiters();
-        true
+        self.install_tokens_with_commit_if_identity_unchanged(
+            access_token,
+            refresh_token,
+            expires_in,
+            None,
+            expected_identity_gen,
+            || {},
+        )
     }
 
     /// [`Self::install_tokens_if_identity_unchanged`], but ALSO caches the
@@ -413,37 +579,190 @@ impl DiscoveryState {
         client_secret: String,
         expected_identity_gen: u64,
     ) -> bool {
+        self.install_tokens_with_commit_if_identity_unchanged(
+            access_token,
+            refresh_token,
+            expires_in,
+            Some((client_id, client_secret)),
+            expected_identity_gen,
+            || {},
+        )
+    }
+
+    /// Merge tokens and an optional M2M pair, then commit ownership before
+    /// releasing the publication and credential locks. The callback runs only
+    /// when the identity fence accepts the install; it must not access the
+    /// secret store or token cells.
+    pub(crate) fn install_tokens_with_commit_if_identity_unchanged(
+        &self,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<Duration>,
+        m2m: Option<(String, String)>,
+        expected_identity_gen: u64,
+        commit_ownership: impl FnOnce(),
+    ) -> bool {
+        self.install_tokens_with_guarded_commit_if_identity_unchanged(
+            access_token,
+            refresh_token,
+            expires_in,
+            m2m,
+            expected_identity_gen,
+            None,
+            false,
+            BearerSource::Unattributed,
+            commit_ownership,
+            |publish| publish(),
+        )
+        .expect("an uncancelled token merge has no fallible step")
+        .is_some()
+    }
+
+    /// [`Self::install_tokens_with_commit_if_identity_unchanged`] for a bearer
+    /// a grant minted from a credential of origin `origin`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_minted_tokens_with_commit_if_identity_unchanged(
+        &self,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<Duration>,
+        m2m: Option<(String, String)>,
+        expected_identity_gen: u64,
+        origin: u64,
+        commit_ownership: impl FnOnce(),
+    ) -> bool {
+        self.install_tokens_with_guarded_commit_if_identity_unchanged(
+            access_token,
+            refresh_token,
+            expires_in,
+            m2m,
+            expected_identity_gen,
+            None,
+            false,
+            BearerSource::Minted(origin),
+            commit_ownership,
+            |publish| publish(),
+        )
+        .expect("an uncancelled token merge has no fallible step")
+        .is_some()
+    }
+
+    /// Acquire publication, then let the set fence membership and credential
+    /// generation before installing the bearer and ownership. Replacements
+    /// advance the identity epoch and clear omitted grant slots; routine merges
+    /// preserve them. `source` decides the origin the bearer, its refresh token
+    /// and its client pair are installed under (see [`BearerSource`]). Token cells are
+    /// acquired only inside the set's callback, in access, refresh, expiry and
+    /// client-credentials order. Neither ownership nor token-cell code may
+    /// re-enter the set. Cancellation or a refused fence changes nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_tokens_with_guarded_commit_if_identity_unchanged(
+        &self,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<Duration>,
+        m2m: Option<(String, String)>,
+        expected_identity_gen: u64,
+        cancel: Option<&CancellationToken>,
+        replacing: bool,
+        source: BearerSource,
+        commit_ownership: impl FnOnce(),
+        commit: impl FnOnce(&mut dyn FnMut() -> Result<Option<u64>>) -> Result<Option<u64>>,
+    ) -> Result<Option<u64>> {
         let expires_at = expires_in.map(|d| SystemTime::now() + d);
-        // Publication lock FIRST, before every credential guard, per the crate's
-        // credential lock order — see [`Self::publishing`]. This is the driver's
-        // `activate` primitive, so it runs on every bring-up and every
-        // background refresh: a durable write must not be able to interleave
-        // between the fence read and the secret store write it guards.
         let _publishing = self.publishing();
-        // Acquire ALL four write guards (same access→refresh→expires→
-        // client_credentials order as the other writers) so the identity-gen
-        // compare and the merge install are atomic against concurrent writers.
-        let mut access = self.inner.access_token.write();
-        let mut refresh = self.inner.refresh_token.write();
-        let mut expires = self.inner.expires_at.write();
-        let mut client_credentials = self.inner.client_credentials.write();
-        if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
-            return false;
-        }
-        *access = Some(access_token);
-        if let Some(rt) = refresh_token {
-            *refresh = Some(rt);
-        }
-        *expires = expires_at;
-        *client_credentials = Some((client_id, client_secret));
-        self.publish_live_credential(refresh.as_deref());
-        // Same-identity merge (M2M bring-up): bump only the plain `generation`,
-        // NOT `identity_gen` — caching the replayable pair is not an identity
-        // change and must not trip the interactive supersession guard.
-        self.inner.generation.fetch_add(1, Ordering::SeqCst);
-        drop((client_credentials, expires, refresh, access));
-        self.inner.token_arrived.notify_waiters();
-        true
+        let mut candidate = Some((access_token, refresh_token, m2m, commit_ownership));
+        commit(&mut || {
+            let mut access = self.inner.access_token.write();
+            let mut refresh = self.inner.refresh_token.write();
+            let mut expires = self.inner.expires_at.write();
+            let mut client_credentials = self.inner.client_credentials.write();
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Error::new(ErrorCode::Cancelled, "bearer update cancelled"));
+            }
+            let fence = self.identity_fence();
+            if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
+                return Ok(None);
+            }
+            let (access_token, refresh_token, m2m, commit_ownership) = candidate
+                .take()
+                .expect("a supplied credential mutation runs only once");
+            // Origins, decided against the cells as they stand before the write.
+            let new_pair = m2m.as_ref().is_some_and(|(client_id, client_secret)| {
+                replacing
+                    || client_credentials
+                        .as_ref()
+                        .is_none_or(|(id, secret)| id != client_id || secret != client_secret)
+            });
+            let source = match source {
+                BearerSource::PairGrant if m2m.is_none() => BearerSource::Supplied,
+                source => source,
+            };
+            let bearer_origin = match source {
+                BearerSource::Supplied if access.as_deref() != Some(access_token.as_str()) => {
+                    self.fresh_origin()
+                }
+                BearerSource::Minted(origin) => origin,
+                BearerSource::PairGrant if !new_pair => {
+                    self.inner.pair_supplied.load(Ordering::SeqCst)
+                }
+                BearerSource::PairGrant => self.fresh_origin(),
+                BearerSource::Supplied | BearerSource::Unattributed => {
+                    self.inner.bearer_supplied.load(Ordering::SeqCst)
+                }
+            };
+            if refresh_token.is_some() || replacing {
+                self.inner
+                    .refresh_supplied
+                    .store(bearer_origin, Ordering::SeqCst);
+            }
+            if new_pair {
+                let pair_origin = match source {
+                    BearerSource::Minted(origin) => origin,
+                    BearerSource::PairGrant => bearer_origin,
+                    BearerSource::Supplied | BearerSource::Unattributed => self.fresh_origin(),
+                };
+                self.inner
+                    .pair_supplied
+                    .store(pair_origin, Ordering::SeqCst);
+            }
+            if replacing {
+                // A supplied discovery bearer may name another account. Replace
+                // every grant slot and retire snapshots and reconnect tokens
+                // from the old identity under the same publication fence.
+                *client_credentials = m2m;
+                *refresh = refresh_token;
+                self.inner.identity_gen.fetch_add(1, Ordering::SeqCst);
+                self.inner.principal_epoch.fetch_add(1, Ordering::SeqCst);
+            } else {
+                if let Some((client_id, client_secret)) = m2m {
+                    if client_credentials
+                        .as_ref()
+                        .is_none_or(|(cached_id, _)| *cached_id != client_id)
+                    {
+                        self.inner.principal_epoch.fetch_add(1, Ordering::SeqCst);
+                    }
+                    *client_credentials = Some((client_id, client_secret));
+                }
+                if let Some(rt) = refresh_token {
+                    *refresh = Some(rt);
+                }
+            }
+            *access = Some(access_token);
+            self.label_bearer();
+            self.inner
+                .bearer_supplied
+                .store(bearer_origin, Ordering::SeqCst);
+            *expires = expires_at;
+            self.publish_live_credential(refresh.as_deref());
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+            let generation = self.inner.identity_gen.load(Ordering::SeqCst);
+            commit_ownership();
+            drop(fence);
+            drop((client_credentials, expires, refresh, access));
+            self.inner.token_arrived.notify_waiters();
+            Ok(Some(generation))
+        })
     }
 
     /// **Replace** the credential state for an interactively-authenticated
@@ -463,7 +782,7 @@ impl DiscoveryState {
         expires_in: Option<Duration>,
     ) {
         let _ = self
-            .replace_tokens_inner(access_token, refresh_token, expires_in, None)
+            .replace_tokens_inner(access_token, refresh_token, expires_in, None, || true)
             .await;
     }
 
@@ -471,8 +790,7 @@ impl DiscoveryState {
     /// write landed since `expected_identity_gen` was observed — the compare
     /// happens while holding every credential write lock, so the
     /// check-then-install is atomic with respect to concurrent writers (no
-    /// TOCTOU window). Returns whether the install was committed. The
-    /// interactive flow thread uses this as its supersession guard.
+    /// TOCTOU window). Returns the installed identity generation, if committed.
     pub async fn replace_tokens_if_identity_unchanged(
         &self,
         access_token: String,
@@ -485,6 +803,7 @@ impl DiscoveryState {
             refresh_token,
             expires_in,
             Some(expected_identity_gen),
+            || true,
         )
         .await
     }
@@ -495,74 +814,111 @@ impl DiscoveryState {
         refresh_token: Option<String>,
         expires_in: Option<Duration>,
         expected_identity_gen: Option<u64>,
+        publication_fence: impl FnOnce() -> bool,
     ) -> Option<u64> {
         let expires_at = expires_in.map(|d| SystemTime::now() + d);
         // Publication lock FIRST, before every credential guard and before the
-        // binding mutex, per the crate's credential lock order: a durable write
+        // identity fence, per the crate's credential lock order: a durable write
         // and an identity-changing install must not interleave, the durable
         // write must not run under the identity fence itself, and a reader of
         // the credential cells must never end up queued behind an secret store
         // round trip.
         let _publishing = self.publishing();
+        if !publication_fence() {
+            return None;
+        }
         // Hold ALL credential write locks for the compare + install (writers
         // acquire in this same order, so no deadlock and no interleaving).
         let mut access = self.inner.access_token.write();
         let mut refresh = self.inner.refresh_token.write();
         let mut expires = self.inner.expires_at.write();
         let mut client_credentials = self.inner.client_credentials.write();
-        // Hold the binding lock across the fence compare and the identity
-        // bump. An identity-changing write clears the binding it supersedes, so
-        // an observer taking this lock sees the binding and the generation
-        // agree — never a previous account's record beside a generation that
-        // has already moved on, which is what let a stale warm continuation
-        // restore the wrong identity over a sign-in that had won.
-        let mut binding = self.binding_slot();
+        // Hold the identity fence across the generation compare and bump.
+        let fence = self.identity_fence();
         if let Some(expected) = expected_identity_gen
             && self.inner.identity_gen.load(Ordering::SeqCst) != expected
         {
             return None;
         }
-        let published_identity_source = access_token.clone();
         let published_refresh = refresh_token.clone();
         *access = Some(access_token);
         *refresh = refresh_token;
         *expires = expires_at;
-        // Interactive auth supersedes any machine-to-machine grant: drop it so a
-        // later refresh drives the refresh-token grant, not the stale M2M one.
+        // A replacement retains only the new identity's replayable credentials.
         *client_credentials = None;
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
-        // The identity is changing, so publish the one this very write is
-        // installing — derived from the access token being stored, under
-        // the same lock and in the same transaction as the generation bump.
-        //
-        // Leaving publication to the caller was a fenced transaction
-        // followed by an unfenced publish: a superseded flow could still
-        // install ITS binding afterwards, leaving the live token from one
-        // account beside a binding (and then a stored secret) describing
-        // another. Nothing outside this critical section can name the
-        // identity of the credential inside it.
-        *binding = Some(
-            ovstorage_plugin::oauth_secret_store::identity_from_access_token(
-                &published_identity_source,
-                &self.inner.client_name,
-            ),
-        );
         self.publish_live_credential(published_refresh.as_deref());
         self.inner.identity_gen.fetch_add(1, Ordering::SeqCst);
         // The generation this write leaves behind, so the caller can hold a
         // lease on the identity it just established rather than on the one it
         // started at — which its own bump has already moved past.
         let generation = self.inner.identity_gen.load(Ordering::SeqCst);
-        drop(binding);
+        self.inner.principal_epoch.fetch_add(1, Ordering::SeqCst);
+        self.label_bearer();
+        self.inner.refresh_supplied.store(
+            self.inner.bearer_supplied.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        drop(fence);
         self.inner.token_arrived.notify_waiters();
         Some(generation)
+    }
+
+    /// Clear every live credential when a supplied update commits as anonymous.
+    /// After acquiring publication, the set's commit callback checks liveness
+    /// and credential generation, then holds its state lock through the clear
+    /// and its matching state change. No token or identity lock precedes it.
+    /// The ownership callback runs under the same publication and identity
+    /// fences as the clear; it must not access the secret store or token cells.
+    pub(crate) fn clear_tokens_if_identity_unchanged(
+        &self,
+        expected_identity_gen: u64,
+        cancel: Option<&CancellationToken>,
+        mut commit_ownership: impl FnMut(),
+        commit: impl FnOnce(&mut dyn FnMut() -> Result<Option<u64>>) -> Result<Option<u64>>,
+    ) -> Result<Option<u64>> {
+        let _publishing = self.publishing();
+        commit(&mut || {
+            let mut access = self.inner.access_token.write();
+            let mut refresh = self.inner.refresh_token.write();
+            let mut expires = self.inner.expires_at.write();
+            let mut client_credentials = self.inner.client_credentials.write();
+            let fence = self.identity_fence();
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Error::new(
+                    ErrorCode::Cancelled,
+                    "anonymous update cancelled",
+                ));
+            }
+            if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
+                return Ok(None);
+            }
+            *access = None;
+            *refresh = None;
+            *expires = None;
+            *client_credentials = None;
+            self.publish_live_credential(None);
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+            let generation = self
+                .inner
+                .identity_gen
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.inner.principal_epoch.fetch_add(1, Ordering::SeqCst);
+            self.label_bearer();
+            commit_ownership();
+            drop(fence);
+            drop((client_credentials, expires, refresh, access));
+            self.inner.token_arrived.notify_waiters();
+            Ok(Some(generation))
+        })
     }
 
     /// Block until an access token is present, for a cold-start path that must
     /// defer its first auth-required call until interactive sign-in completes.
     ///
     /// The dynamic-roots watcher is the only such caller. Services discovery is
-    /// NOT one: `fetch_service_endpoints` reads the token optionally and sends
+    /// NOT one: `fetch_services_document` reads the token optionally and sends
     /// the request either way, so it never waits here.
     ///
     /// Nothing wakes this on a connection that will never hold a token, so a
@@ -601,23 +957,6 @@ impl DiscoveryState {
         &self.inner.publication
     }
 
-    /// The identity the live credential belongs to.
-    pub fn current_binding(&self) -> Option<ovstorage_plugin::oauth_secret_store::IdentityBinding> {
-        self.binding_slot().clone()
-    }
-
-    /// Record the identity an interactive sign-in established, discarding
-    /// whatever the connection was bound to before. A sign-in establishes an
-    /// identity rather than continuing one.
-    pub fn set_binding(&self, binding: ovstorage_plugin::oauth_secret_store::IdentityBinding) {
-        *self.binding_slot() = Some(binding);
-    }
-
-    /// Forget the binding, for credential removal and purge.
-    pub fn clear_binding(&self) {
-        *self.binding_slot() = None;
-    }
-
     /// Record the refresh token the live cell now holds, so a later durable
     /// write can prove it carries THIS credential rather than a stale flow's.
     ///
@@ -638,16 +977,13 @@ impl DiscoveryState {
 
     /// Enter the publication critical section — the FIRST lock every write to
     /// the live credential cell takes, ahead of every credential guard and the
-    /// binding mutex, per the crate's credential lock order.
+    /// identity fence, per the crate's credential lock order.
     ///
-    /// Every install site calls this, not only the identity-changing ones. A
-    /// same-identity merge moves `published_credential` and the refresh slot,
-    /// which is exactly what `oauth_secret_store::persist_current_lineage` reads
-    /// between its fence read and its keyring write; leaving the merge
-    /// unserialized lets a rotation land in that gap and strand the secret store on
-    /// a token the grant has already consumed. Routing every site through one
-    /// method is also what keeps the order itself from being retyped
-    /// differently at a sixth site.
+    /// Every install site calls this, including same-identity merges. Durable
+    /// persistence holds the same lock while checking the captured identity
+    /// generation and writing, so an identity replacement cannot land between
+    /// that check and the store write. Routing every install through this method
+    /// keeps the lock order consistent.
     ///
     /// The guard must be taken BEFORE any credential guard, never after: these
     /// are synchronous, non-reentrant locks, so a single site taking a
@@ -661,93 +997,11 @@ impl DiscoveryState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn binding_slot(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<ovstorage_plugin::oauth_secret_store::IdentityBinding>>
-    {
+    fn identity_fence(&self) -> std::sync::MutexGuard<'_, ()> {
         self.inner
-            .binding
+            .identity_fence
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Seed the expectation from a durable record, unless an identity-changing
-    /// write landed since `expected_identity_gen` was read.
-    ///
-    /// Returns whether the record was adopted. The compare happens under the
-    /// binding lock, which every identity-changing write holds across its
-    /// generation bump, so a sign-in is either wholly visible here or not at
-    /// all — a load that raced one is refused rather than half-applied.
-    pub fn adopt_binding_if_identity_unchanged(
-        &self,
-        binding: ovstorage_plugin::oauth_secret_store::IdentityBinding,
-        expected_identity_gen: u64,
-    ) -> bool {
-        let mut slot = self.binding_slot();
-        if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
-            return false;
-        }
-        *slot = Some(binding);
-        true
-    }
-
-    /// Check a freshly authenticated identity against the binding, unless an
-    /// identity-changing write landed since `expected_identity_gen` was read.
-    ///
-    /// `Ok(false)` means superseded: the caller skips rather than failing, so a
-    /// grant that lost the race is not reported as an impostor against the
-    /// connection that won. `Err` means the session really did authenticate as
-    /// somebody else. Both the generation compare and the check run under the
-    /// binding lock, so an install cannot be observed half-applied — the window
-    /// in which a winner has recorded its identity but not yet bumped the
-    /// generation is not observable from here.
-    pub fn observe_binding_unless_superseded(
-        &self,
-        observed: ovstorage_plugin::oauth_secret_store::IdentityBinding,
-        expected_identity_gen: u64,
-    ) -> Result<bool> {
-        let mut slot = self.binding_slot();
-        #[cfg(test)]
-        {
-            let gate = self
-                .inner
-                .binding_observation_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(gate) = gate {
-                gate(self);
-            }
-        }
-        if self.inner.identity_gen.load(Ordering::SeqCst) != expected_identity_gen {
-            return Ok(false);
-        }
-        match slot.as_ref() {
-            Some(stored) => {
-                stored.verify(&observed)?;
-                *slot = Some(stored.merged(&observed));
-            }
-            None => *slot = Some(observed),
-        }
-        Ok(true)
-    }
-
-    /// Test seam invoked inside the binding-locked section of
-    /// [`Self::observe_binding_unless_superseded`], so a test can assert the
-    /// generation compare really is guarded.
-    #[cfg(test)]
-    pub fn set_binding_observation_gate(&self, gate: Option<BindingObservationGate>) {
-        *self
-            .inner
-            .binding_observation_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
-    }
-
-    /// Whether the binding lock is currently held.
-    #[cfg(test)]
-    pub fn binding_lock_is_held(&self) -> bool {
-        self.inner.binding.try_lock().is_err()
     }
 
     pub async fn install_auth_config(&self, config: AuthConfig) {
@@ -916,6 +1170,7 @@ pub struct TokenResponse {
 pub async fn fetch_auth_config(
     client: &reqwest::Client,
     discovery_url: &str,
+    deadline: CallDeadline,
 ) -> Result<AuthConfig> {
     let trimmed = discovery_url.trim_end_matches('/');
     let url = format!("{trimmed}/api/v1/auth-config");
@@ -924,13 +1179,15 @@ pub async fn fetch_auth_config(
         plugin = "omniverse-storage-service",
         "omniverse-storage-service: fetching auth-config",
     );
-    let response = client.get(&url).send().await.map_err(|err| {
-        Error::new(
-            ErrorCode::Transient,
-            format!("omniverse-storage-service: auth-config fetch failed for {url}: {err}"),
-        )
-    })?;
-    if response.status().as_u16() == 404 {
+    let response = crate::setup::send_idempotent("auth-config", deadline, || client.get(&url))
+        .await?
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Transient,
+                format!("omniverse-storage-service: auth-config fetch failed for {url}: {err}"),
+            )
+        })?;
+    if response.status.as_u16() == 404 {
         return Err(Error::new(
             ErrorCode::NotConfigured,
             format!(
@@ -938,16 +1195,16 @@ pub async fn fetch_auth_config(
             ),
         ));
     }
-    if !response.status().is_success() {
+    if !response.status.is_success() {
         return Err(Error::new(
             ErrorCode::Transient,
             format!(
                 "omniverse-storage-service: auth-config returned HTTP {} from {url}",
-                response.status().as_u16()
+                response.status.as_u16()
             ),
         ));
     }
-    let body = response.bytes().await.map_err(|err| {
+    let body = response.body.map_err(|err| {
         Error::new(
             ErrorCode::Transient,
             format!("omniverse-storage-service: auth-config body read failed: {err}"),
@@ -972,6 +1229,7 @@ pub async fn fetch_auth_config(
 pub async fn fetch_oidc_config(
     client: &reqwest::Client,
     auth_config: &AuthConfig,
+    deadline: CallDeadline,
 ) -> Result<OidcConfig> {
     let url = auth_config
         .openid_configuration
@@ -982,33 +1240,39 @@ pub async fn fetch_oidc_config(
         plugin = "omniverse-storage-service",
         "omniverse-storage-service: fetching OIDC discovery",
     );
-    let response = client.get(&url).send().await.map_err(|err| {
-        Error::new(
-            ErrorCode::Transient,
-            format!("omniverse-storage-service: OIDC discovery fetch failed for {url}: {err}"),
-        )
-    })?;
-    let response = if response.status().is_success() {
+    let response = crate::setup::send_idempotent("OIDC discovery", deadline, || client.get(&url))
+        .await?
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Transient,
+                format!("omniverse-storage-service: OIDC discovery fetch failed for {url}: {err}"),
+            )
+        })?;
+    let response = if response.status.is_success() {
         response
     } else {
         let alt = format!("{url}/.well-known/openid-configuration");
-        client.get(&alt).send().await.map_err(|err| {
-            Error::new(
-                ErrorCode::Transient,
-                format!("omniverse-storage-service: OIDC discovery fetch failed for {alt}: {err}"),
-            )
-        })?
+        crate::setup::send_idempotent("OIDC discovery", deadline, || client.get(&alt))
+            .await?
+            .map_err(|err| {
+                Error::new(
+                    ErrorCode::Transient,
+                    format!(
+                        "omniverse-storage-service: OIDC discovery fetch failed for {alt}: {err}"
+                    ),
+                )
+            })?
     };
-    if !response.status().is_success() {
+    if !response.status.is_success() {
         return Err(Error::new(
             ErrorCode::NotConfigured,
             format!(
                 "omniverse-storage-service: OIDC discovery returned HTTP {} from {url}",
-                response.status().as_u16()
+                response.status.as_u16()
             ),
         ));
     }
-    let body = response.bytes().await.map_err(|err| {
+    let body = response.body.map_err(|err| {
         Error::new(
             ErrorCode::Transient,
             format!("omniverse-storage-service: OIDC discovery body read failed: {err}"),
@@ -1299,59 +1563,19 @@ async fn drive_client_credentials_grant_inner(
 }
 
 /// Drive an interactive OIDC login (PKCE on `Browser`, RFC 8628 device flow
-/// Pick the OIDC URL that maps to `OAuthEndpoints.authorization_endpoint`
-/// for the given capability. PKCE wants the IDP's
-/// `authorization_endpoint`; the device-code flow wants
-/// `device_authorization_endpoint` — the host's field is overloaded
-/// (see `ovstorage::auth::flow::run_device_flow`). Wiring PKCE's URL
-/// to the device flow makes the client POST the device-code request
-/// to `/authorize`, which the IDP rejects.
-fn endpoint_for_capability(
-    oidc: &OidcConfig,
-    capability: InteractiveAuthCapability,
-) -> Result<&str> {
-    match capability {
-        InteractiveAuthCapability::Browser => {
-            oidc.authorization_endpoint.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotConfigured,
-                    "omniverse-storage-service: IDP discovery missing authorization_endpoint \
-                 (required for PKCE / browser flow)",
-                )
-            })
-        }
-        InteractiveAuthCapability::Headless => oidc
-            .device_authorization_endpoint
-            .as_deref()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotConfigured,
-                    "omniverse-storage-service: IDP discovery missing \
-                     device_authorization_endpoint (required for headless / device-code flow)",
-                )
-            }),
-        InteractiveAuthCapability::None => Err(Error::new(
-            ErrorCode::AuthRequired,
-            "omniverse-storage-service: host declared no interactive auth capability",
-        )),
-    }
-}
-
 /// on `Headless`) using the shared `ovstorage::OAuthFlow` infra. The
 /// `AuthEvent` stream is bridged from async (BoxStream) to the sync iterator
 /// the SPI expects via a dedicated thread + per-bridge tokio runtime — both
 /// flows park waiting on a user action, so collecting first would deadlock
 /// the prompt.
-/// Persist the interactively-minted refresh token durably (keyring), invoked in
-/// the flow thread BEFORE the terminal `Succeeded` is forwarded (3537945622).
-/// `None` clears the stored token.
-///
-/// The access token carries the identity claims the persisted lineage is bound
-/// to, so the sink records the account alongside the secret. A failure is
-/// reported rather than swallowed; the caller logs it and still forwards
-/// success, since the in-memory tokens are authoritative for this process and
-/// the set-side persist retries.
-pub type PersistRefresh = Arc<dyn Fn(&str, Option<String>, u64) -> Result<()> + Send + Sync>;
+/// Persist the interactively-minted pair before forwarding terminal success.
+/// An absent or empty refresh token clears the stored pair. The callback receives
+/// the access expiry and the identity generation established by this flow's
+/// commit, so the writer can fence persistence with a current lease.
+/// A persistence failure is reported; the in-memory tokens remain usable and
+/// the connection lifecycle retries persistence.
+pub type PersistRefresh =
+    Arc<dyn Fn(&str, Option<String>, Option<SystemTime>, u64) -> Result<()> + Send + Sync>;
 
 pub async fn drive_interactive_login(
     state: &DiscoveryState,
@@ -1359,6 +1583,27 @@ pub async fn drive_interactive_login(
     capability: InteractiveAuthCapability,
     persist: PersistRefresh,
     liveness: Option<CancellationToken>,
+) -> Result<AuthEventStream> {
+    drive_interactive_login_with_fence(
+        state,
+        connection,
+        capability,
+        persist,
+        liveness,
+        Arc::new(|| true),
+    )
+    .await
+}
+
+/// The supplied fence runs under publication before any interactive token is
+/// installed. It must not acquire token cells or re-enter publication.
+pub(crate) async fn drive_interactive_login_with_fence(
+    state: &DiscoveryState,
+    connection: Connection,
+    capability: InteractiveAuthCapability,
+    persist: PersistRefresh,
+    liveness: Option<CancellationToken>,
+    publication_fence: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<AuthEventStream> {
     let span = tracing::info_span!(
         "omniverse_storage_service.auth",
@@ -1398,28 +1643,7 @@ pub async fn drive_interactive_login(
                 ),
             )
         })?;
-    // The host's `OAuthEndpoints.authorization_endpoint` is overloaded:
-    // for PKCE flow it is the OIDC `authorization_endpoint`; for the
-    // device-code flow it is the OIDC `device_authorization_endpoint`.
-    // Choose by capability so headless auth POSTs the device-code
-    // request to the right URL (was using `/authorize` for both).
-    let endpoint_str = endpoint_for_capability(&oidc, capability)?;
-    let endpoints = ovstorage::OAuthEndpoints {
-        authorization_endpoint: url::Url::parse(endpoint_str).map_err(|err| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                format!("omniverse-storage-service: malformed authorization_endpoint: {err}"),
-            )
-        })?,
-        token_endpoint: url::Url::parse(&oidc.token_endpoint).map_err(|err| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                format!("omniverse-storage-service: malformed token_endpoint: {err}"),
-            )
-        })?,
-        client_id: client.client_id,
-        scope: client.scope,
-    };
+    let endpoints = oidc.oauth_endpoints(client)?;
     tracing::info!(
         target: "ovstorage.omniverse_storage_service.auth",
         plugin = "omniverse-storage-service",
@@ -1443,7 +1667,11 @@ pub async fn drive_interactive_login(
         }
         InteractiveAuthCapability::None => unreachable!("checked above"),
     };
+    // The flow reads the endpoint it starts at from its own field; checking
+    // here reports a document without that endpoint before the flow thread
+    // starts.
     let flow = flow.with_endpoints(endpoints);
+    flow.validate()?;
     tracing::info!(
         target: "ovstorage.omniverse_storage_service.auth",
         plugin = "omniverse-storage-service",
@@ -1462,15 +1690,17 @@ pub async fn drive_interactive_login(
     // signing in (3537944750) — but a routine same-identity refresh grant
     // (`install_tokens` merge) completing mid-sign-in must NOT trip the guard
     // (3539557310): the freshly-minted sign-in tokens still win. The compare
-    // itself happens inside `replace_tokens_if_identity_unchanged`, under the
-    // credential write locks, so there is no check-then-act window.
+    // itself happens inside `replace_tokens_inner`, under the credential write
+    // locks. Its publication fence also rejects host replacements, which can
+    // supersede the flow without changing the identity generation.
     let identity_gen_at_start = state.identity_generation();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("ovs-oms-auth".into())
         .spawn(move || {
+            ovstorage_plugin::runtime_thread::mark_runtime_thread();
             use futures::StreamExt;
-            let runtime = match tokio::runtime::Runtime::new() {
+            let runtime = match ovstorage_plugin::runtime_thread::marked_multi_thread_runtime() {
                 Ok(rt) => rt,
                 Err(err) => {
                     let _ = sender.send(Err(Error::new(
@@ -1513,6 +1743,7 @@ pub async fn drive_interactive_login(
                                     // another identity landed before its credential
                                     // could be published.
                                     let mut superseded_before_publish = false;
+                                    let mut publication_refused = false;
                                     // Liveness fence (3539558624): the token is a
                                     // child of the ConnectionSet entry's lifecycle
                                     // token, cancelled by `remove_connection` — a
@@ -1545,11 +1776,18 @@ pub async fn drive_interactive_login(
                                         // newer IDENTITY-changing update landed,
                                         // compared under the write locks.
                                         let outcome = install_state
-                                            .replace_tokens_if_identity_unchanged(
+                                            .replace_tokens_inner(
                                                 access.to_owned(),
                                                 refresh.clone(),
                                                 expires_in,
-                                                identity_gen_at_start,
+                                                Some(identity_gen_at_start),
+                                                || {
+                                                    publication_refused = !publication_fence();
+                                                    !publication_refused
+                                                        && liveness.as_ref().is_none_or(|token| {
+                                                            !token.is_cancelled()
+                                                        })
+                                                },
                                             )
                                             .await;
                                         committed = outcome.is_some();
@@ -1575,6 +1813,7 @@ pub async fn drive_interactive_login(
                                             match persist(
                                                 access,
                                                 refresh.clone(),
+                                                *expires_at,
                                                 committed_generation,
                                             ) {
                                                 Ok(()) => {}
@@ -1596,7 +1835,12 @@ pub async fn drive_interactive_login(
                                             }
                                         }
                                     }
-                                    if committed && !superseded_before_publish {
+                                    if publication_refused {
+                                        Err(Error::new(
+                                            ErrorCode::AuthCancelled,
+                                            "interactive authentication was superseded by a host credential update",
+                                        ))
+                                    } else if committed && !superseded_before_publish {
                                         Ok(AuthEvent::Succeeded {
                                             connection,
                                             credentials: Some(bundle),
@@ -1661,6 +1905,500 @@ mod tests {
             .await;
         assert_eq!(state.generation(), 2);
         assert_eq!(state.refresh_token().await.as_deref(), Some("rt1"));
+    }
+
+    #[tokio::test]
+    async fn interactive_install_checks_its_fence_before_mutating_tokens() {
+        let state = DiscoveryState::new("default");
+        state
+            .set_client_credentials("client".into(), "secret".into())
+            .await;
+        state
+            .install_tokens("host-access".into(), Some("refresh".into()), None)
+            .await;
+        let generation = state.generation();
+        let identity = state.identity_generation();
+        let result = state
+            .replace_tokens_inner(
+                "interactive-access".into(),
+                None,
+                Some(Duration::from_secs(3600)),
+                Some(identity),
+                || {
+                    assert!(state.publication_lock().try_lock().is_err());
+                    assert!(state.inner.access_token.try_write().is_some());
+                    assert!(state.inner.refresh_token.try_write().is_some());
+                    assert!(state.inner.expires_at.try_write().is_some());
+                    assert!(state.inner.client_credentials.try_write().is_some());
+                    false
+                },
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(state.generation(), generation);
+        assert_eq!(state.identity_generation(), identity);
+        assert_eq!(state.access_token().await.as_deref(), Some("host-access"));
+        assert_eq!(state.refresh_token().await.as_deref(), Some("refresh"));
+        assert_eq!(state.access_token_expires_at().await, None);
+        assert_eq!(
+            state.client_credentials().await,
+            Some(("client".into(), "secret".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_commit_clears_all_credentials_under_the_identity_fence() {
+        let state = DiscoveryState::new("default");
+        let stale_identity = state.identity_generation();
+        state
+            .set_client_credentials("client".into(), "secret".into())
+            .await;
+        state
+            .install_tokens(
+                "access".into(),
+                Some("refresh".into()),
+                Some(Duration::from_secs(3600)),
+            )
+            .await;
+        let mut committed = false;
+        assert_eq!(
+            state
+                .clear_tokens_if_identity_unchanged(
+                    stale_identity,
+                    None,
+                    || committed = true,
+                    |clear| clear(),
+                )
+                .unwrap(),
+            None
+        );
+        assert!(!committed);
+        assert_eq!(state.access_token().await.as_deref(), Some("access"));
+        assert!(state.has_silent_grant());
+
+        let identity = state.identity_generation();
+        let generation = state.generation();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            state
+                .clear_tokens_if_identity_unchanged(
+                    identity,
+                    Some(&cancel),
+                    || committed = true,
+                    |clear| clear(),
+                )
+                .unwrap_err()
+                .code(),
+            ErrorCode::Cancelled
+        );
+        assert!(!committed);
+        assert_eq!(state.access_token().await.as_deref(), Some("access"));
+        assert_eq!(state.identity_generation(), identity);
+        assert_eq!(
+            state
+                .clear_tokens_if_identity_unchanged(
+                    identity,
+                    None,
+                    || committed = true,
+                    |clear| clear(),
+                )
+                .unwrap(),
+            Some(identity + 1)
+        );
+        assert!(committed);
+        assert_eq!(state.generation(), generation + 1);
+        assert_eq!(state.access_token().await, None);
+        assert_eq!(state.refresh_token().await, None);
+        assert_eq!(state.access_token_expires_at().await, None);
+        assert_eq!(state.client_credentials().await, None);
+        assert!(!state.has_silent_grant());
+    }
+
+    #[tokio::test]
+    async fn anonymous_commit_nests_token_locks_inside_the_set_callback() {
+        let state = DiscoveryState::new("default");
+        state
+            .install_tokens("access".into(), Some("refresh".into()), None)
+            .await;
+        let identity = state.identity_generation();
+        let check_set_callback_locks = || {
+            assert!(
+                state.publication_lock().try_lock().is_err(),
+                "publication precedes the set callback and spans its commit"
+            );
+            assert!(state.inner.access_token.try_write().is_some());
+            assert!(state.inner.refresh_token.try_write().is_some());
+            assert!(state.inner.expires_at.try_write().is_some());
+            assert!(state.inner.client_credentials.try_write().is_some());
+            assert!(
+                state.inner.identity_fence.try_lock().is_ok(),
+                "the set callback must not run under the driver's identity fence"
+            );
+        };
+        let mut owned = false;
+        assert_eq!(
+            state
+                .clear_tokens_if_identity_unchanged(
+                    identity,
+                    None,
+                    || {
+                        assert!(state.publication_lock().try_lock().is_err());
+                        assert!(state.inner.access_token.try_read().is_none());
+                        assert!(state.inner.refresh_token.try_read().is_none());
+                        assert!(state.inner.expires_at.try_read().is_none());
+                        assert!(state.inner.client_credentials.try_read().is_none());
+                        assert!(state.inner.identity_fence.try_lock().is_err());
+                        owned = true;
+                    },
+                    |clear| {
+                        // These probes fail immediately if any driver token or
+                        // identity lock moves outside the set's guarded publish.
+                        check_set_callback_locks();
+                        let committed = clear()?;
+                        check_set_callback_locks();
+                        Ok(committed)
+                    },
+                )
+                .unwrap(),
+            Some(identity + 1)
+        );
+        assert!(owned);
+        assert!(state.publication_lock().try_lock().is_ok());
+        assert_eq!(state.access_token().await, None);
+        assert_eq!(state.refresh_token().await, None);
+    }
+
+    #[tokio::test]
+    async fn anonymous_commit_keeps_credentials_when_the_set_fence_refuses() {
+        let state = DiscoveryState::new("default");
+        state
+            .set_client_credentials("client".into(), "secret".into())
+            .await;
+        state
+            .install_tokens(
+                "access".into(),
+                Some("refresh".into()),
+                Some(Duration::from_secs(3600)),
+            )
+            .await;
+        let identity = state.identity_generation();
+        let generation = state.generation();
+        let expires = state.access_token_expires_at().await;
+        let mut committed = false;
+        assert_eq!(
+            state
+                .clear_tokens_if_identity_unchanged(
+                    identity,
+                    None,
+                    || committed = true,
+                    |_| {
+                        assert!(state.publication_lock().try_lock().is_err());
+                        assert!(state.inner.identity_fence.try_lock().is_ok());
+                        assert!(state.inner.access_token.try_write().is_some());
+                        Ok(None)
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        assert!(!committed);
+        assert_eq!(state.identity_generation(), identity);
+        assert_eq!(state.generation(), generation);
+        assert_eq!(state.access_token().await.as_deref(), Some("access"));
+        assert_eq!(state.refresh_token().await.as_deref(), Some("refresh"));
+        assert_eq!(state.access_token_expires_at().await, expires);
+        assert_eq!(
+            state.client_credentials().await,
+            Some(("client".into(), "secret".into()))
+        );
+    }
+
+    /// The identity a supplied bearer is installed under moves unless the
+    /// bundle carries the live bearer itself; a bearer this state minted from
+    /// its own grant keeps the identity.
+    #[tokio::test]
+    async fn a_supplied_bearer_moves_the_identity_and_a_granted_one_does_not() {
+        let state = DiscoveryState::new("test");
+        let supply = |bearer: &str| {
+            state
+                .install_tokens_with_guarded_commit_if_identity_unchanged(
+                    bearer.into(),
+                    None,
+                    None,
+                    None,
+                    state.identity_generation(),
+                    None,
+                    false,
+                    BearerSource::Supplied,
+                    || {},
+                    |publish| publish(),
+                )
+                .unwrap()
+                .expect("the merge commits");
+        };
+        supply("host-a");
+        let (_, a) = state.bearer_with_identity();
+        supply("host-a");
+        assert_eq!(state.bearer_with_identity().1, a, "the same bearer again");
+        supply("host-b");
+        let (bearer, b) = state.bearer_with_identity();
+        assert_eq!(bearer.as_deref(), Some("host-b"));
+        assert_ne!(b, a);
+        assert_eq!(b.principal, a.principal);
+        assert!(
+            state
+                .install_tokens_if_identity_unchanged(
+                    "refreshed".into(),
+                    None,
+                    None,
+                    state.identity_generation()
+                )
+                .await
+        );
+        assert_eq!(state.bearer_with_identity().1, b, "a granted bearer");
+        state.replace_tokens("signed-in".into(), None, None).await;
+        assert_ne!(state.bearer_with_identity().1, b);
+    }
+
+    /// A grant mints its bearer under the origin of the credential it ran
+    /// from. A bundle's client pair is a credential of its own, so the first
+    /// bearer minted from it is not the bundle's bearer's identity; later
+    /// bearers from the same pair share one identity. A refresh token kept
+    /// from an earlier bundle mints under that bundle's origin, not the newer
+    /// bearer's.
+    #[tokio::test]
+    async fn a_grant_mints_under_the_origin_of_the_credential_it_ran_from() {
+        let state = DiscoveryState::new("test");
+        let supply = |bearer: &str, refresh: Option<&str>, pair: Option<(&str, &str)>| {
+            state
+                .install_tokens_with_guarded_commit_if_identity_unchanged(
+                    bearer.into(),
+                    refresh.map(str::to_owned),
+                    None,
+                    pair.map(|(id, secret)| (id.to_owned(), secret.to_owned())),
+                    state.identity_generation(),
+                    None,
+                    false,
+                    BearerSource::Supplied,
+                    || {},
+                    |publish| publish(),
+                )
+                .unwrap()
+                .expect("the merge commits");
+        };
+        let mint = |bearer: &str, origin: u64| {
+            assert!(
+                state.install_minted_tokens_with_commit_if_identity_unchanged(
+                    bearer.into(),
+                    None,
+                    None,
+                    None,
+                    state.identity_generation(),
+                    origin,
+                    || {},
+                )
+            );
+        };
+
+        // A user's bearer and a service account's pair in one bundle.
+        supply("user", None, Some(("svc", "secret")));
+        let (_, user) = state.bearer_with_identity();
+        let origin = state.grant_origin_for_pair("svc", "secret");
+        mint("svc-1", origin);
+        let (_, svc) = state.bearer_with_identity();
+        assert_ne!(svc, user, "the pair's bearer is not the user's identity");
+        mint("svc-2", state.grant_origin_for_pair("svc", "secret"));
+        assert_eq!(state.bearer_with_identity().1, svc, "the same pair again");
+        assert_ne!(
+            state.grant_origin_for_pair("svc", "rotated-secret"),
+            svc.supplied,
+            "a rotated secret is a credential of its own"
+        );
+
+        // A refresh token from one bundle, then a newer bearer without one.
+        let state = DiscoveryState::new("test");
+        let supply = |bearer: &str, refresh: Option<&str>| {
+            state
+                .install_tokens_with_guarded_commit_if_identity_unchanged(
+                    bearer.into(),
+                    refresh.map(str::to_owned),
+                    None,
+                    None,
+                    state.identity_generation(),
+                    None,
+                    false,
+                    BearerSource::Supplied,
+                    || {},
+                    |publish| publish(),
+                )
+                .unwrap()
+                .expect("the merge commits");
+        };
+        supply("first", Some("first-refresh"));
+        let (_, first) = state.bearer_with_identity();
+        supply("second", None);
+        let (_, second) = state.bearer_with_identity();
+        assert_ne!(second, first);
+        let origin = state.grant_origin_for_refresh("first-refresh");
+        assert_eq!(
+            origin, first.supplied,
+            "the refresh token is the first bundle's"
+        );
+        assert_ne!(origin, second.supplied);
+        assert_ne!(
+            state.grant_origin_for_refresh("unseen-refresh"),
+            second.supplied,
+            "a refresh token this state never held has an origin of its own"
+        );
+    }
+
+    /// A bearer minted from the client pair it arrives with shares that
+    /// pair's origin, so the pair's later grants keep its identity. A rotated
+    /// secret is a new origin for the pair and its bearer alike.
+    #[tokio::test]
+    async fn a_bearer_minted_from_its_bundles_pair_shares_the_pairs_identity() {
+        let state = DiscoveryState::new("test");
+        let install = |bearer: &str, secret: &str| {
+            state
+                .install_tokens_with_guarded_commit_if_identity_unchanged(
+                    bearer.into(),
+                    None,
+                    None,
+                    Some(("svc".to_owned(), secret.to_owned())),
+                    state.identity_generation(),
+                    None,
+                    false,
+                    BearerSource::PairGrant,
+                    || {},
+                    |publish| publish(),
+                )
+                .unwrap()
+                .expect("the merge commits");
+        };
+        install("machine-1", "secret");
+        let (_, first) = state.bearer_with_identity();
+        assert_eq!(
+            state.grant_origin_for_pair("svc", "secret"),
+            first.supplied,
+            "the pair took its bearer's origin"
+        );
+        install("machine-2", "secret");
+        assert_eq!(state.bearer_with_identity().1, first, "the same pair again");
+        install("machine-3", "rotated-secret");
+        let (_, rotated) = state.bearer_with_identity();
+        assert_ne!(rotated, first, "a rotated secret is a new credential");
+        assert_eq!(
+            state.grant_origin_for_pair("svc", "rotated-secret"),
+            rotated.supplied
+        );
+    }
+
+    #[tokio::test]
+    async fn bearer_with_principal_moves_only_when_the_principal_may_change() {
+        let state = DiscoveryState::new("default");
+        let m2m = |access: &str, client_id: &str| {
+            let state = state.clone();
+            let (access, client_id) = (access.to_owned(), client_id.to_owned());
+            async move {
+                let identity = state.identity_generation();
+                assert!(
+                    state
+                        .install_tokens_and_client_credentials_if_identity_unchanged(
+                            access,
+                            None,
+                            None,
+                            client_id,
+                            "secret".into(),
+                            identity,
+                        )
+                        .await
+                );
+            }
+        };
+        assert_eq!(state.bearer_with_principal(), (None, 0));
+        state.install_tokens("at1".into(), None, None).await;
+        assert_eq!(state.bearer_with_principal(), (Some("at1".into()), 0));
+        // A credential change moves the principal but leaves the old bearer,
+        // which keeps the label of the principal it was issued to.
+        state
+            .set_client_credentials("svc-id".into(), "svc-secret".into())
+            .await;
+        assert_eq!(state.bearer_with_principal(), (Some("at1".into()), 0));
+        assert!(
+            state
+                .install_tokens_if_identity_unchanged("at2".into(), None, None, 1)
+                .await
+        );
+        assert_eq!(state.bearer_with_principal(), (Some("at2".into()), 1));
+        state.replace_tokens("at3".into(), None, None).await;
+        assert_eq!(state.bearer_with_principal(), (Some("at3".into()), 2));
+        m2m("at4", "client-a").await;
+        assert_eq!(state.bearer_with_principal(), (Some("at4".into()), 3));
+        // The same client refreshing keeps its principal; another client does not.
+        m2m("at5", "client-a").await;
+        assert_eq!(state.bearer_with_principal(), (Some("at5".into()), 3));
+        m2m("at6", "client-b").await;
+        assert_eq!(state.bearer_with_principal(), (Some("at6".into()), 4));
+        assert!(
+            !state
+                .install_tokens_if_identity_unchanged("stale".into(), None, None, 0)
+                .await
+        );
+        assert_eq!(state.bearer_with_principal(), (Some("at6".into()), 4));
+    }
+
+    #[tokio::test]
+    async fn generation_changed_wakes_on_every_bearer_install() {
+        let state = DiscoveryState::new("default");
+        let within = |seen| {
+            let state = state.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), state.generation_changed(seen))
+                    .await
+                    .expect("an install wakes the waiter")
+            }
+        };
+        // An install that lands before the wait starts is still seen.
+        state.install_tokens("at1".into(), None, None).await;
+        assert_eq!(within(0).await, 1);
+
+        let waiter = tokio::spawn(within(1));
+        tokio::task::yield_now().await;
+        assert!(
+            state
+                .install_tokens_if_identity_unchanged("at2".into(), None, None, 0)
+                .await
+        );
+        assert_eq!(waiter.await.unwrap(), 2);
+
+        let waiter = tokio::spawn(within(2));
+        tokio::task::yield_now().await;
+        assert!(
+            state
+                .install_tokens_and_client_credentials_if_identity_unchanged(
+                    "at3".into(),
+                    None,
+                    None,
+                    "id".into(),
+                    "secret".into(),
+                    0,
+                )
+                .await
+        );
+        assert_eq!(waiter.await.unwrap(), 3);
+
+        let waiter = tokio::spawn(within(3));
+        tokio::task::yield_now().await;
+        state.replace_tokens("at4".into(), None, None).await;
+        assert_eq!(waiter.await.unwrap(), 4);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), state.generation_changed(4))
+                .await
+                .is_err(),
+            "no install, no wake"
+        );
     }
 
     #[tokio::test]
@@ -1993,48 +2731,266 @@ mod tests {
         }
     }
 
-    /// Browser/PKCE flow uses the OIDC `authorization_endpoint`.
-    #[test]
-    fn endpoint_for_capability_browser_picks_authorization_endpoint() {
-        let oidc = oidc_with(
-            Some("https://idp.example/authorize"),
-            Some("https://idp.example/device"),
-        );
-        let url = endpoint_for_capability(&oidc, InteractiveAuthCapability::Browser).unwrap();
-        assert_eq!(url, "https://idp.example/authorize");
+    fn client() -> AuthClientConfig {
+        AuthClientConfig {
+            client_id: "client-1".into(),
+            scope: Some("openid".into()),
+        }
     }
 
-    /// Headless/device flow uses the OIDC `device_authorization_endpoint`
-    /// — NOT `authorization_endpoint`. The host's OAuthEndpoints field
-    /// is overloaded for device flow.
+    /// Each OpenID endpoint lands in its own `OAuthEndpoints` field, and an
+    /// endpoint the document does not name stays absent.
     #[test]
-    fn endpoint_for_capability_headless_picks_device_endpoint() {
-        let oidc = oidc_with(
+    fn oauth_endpoints_copies_each_endpoint_from_its_own_field() {
+        let both = oidc_with(
             Some("https://idp.example/authorize"),
             Some("https://idp.example/device"),
-        );
-        let url = endpoint_for_capability(&oidc, InteractiveAuthCapability::Headless).unwrap();
+        )
+        .oauth_endpoints(client())
+        .unwrap();
         assert_eq!(
-            url, "https://idp.example/device",
-            "device flow must POST to the device_authorization_endpoint, \
-             not the authorization_endpoint",
+            both.authorization_endpoint.unwrap().as_str(),
+            "https://idp.example/authorize"
+        );
+        assert_eq!(
+            both.device_authorization_endpoint.unwrap().as_str(),
+            "https://idp.example/device"
+        );
+        assert_eq!(both.token_endpoint.as_str(), "https://idp.example/token");
+        assert_eq!(both.client_id, "client-1");
+
+        let browser_only = oidc_with(Some("https://idp.example/authorize"), None)
+            .oauth_endpoints(client())
+            .unwrap();
+        assert!(browser_only.authorization_endpoint.is_some());
+        assert!(browser_only.device_authorization_endpoint.is_none());
+
+        let device_only = oidc_with(None, Some("https://idp.example/device"))
+            .oauth_endpoints(client())
+            .unwrap();
+        assert!(device_only.authorization_endpoint.is_none());
+        assert!(device_only.device_authorization_endpoint.is_some());
+    }
+
+    #[test]
+    fn oauth_endpoints_names_a_malformed_endpoint() {
+        let error = oidc_with(Some("https://idp.example/authorize"), Some("not a url"))
+            .oauth_endpoints(client())
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("malformed device_authorization_endpoint"),
+            "{}",
+            error.message()
         );
     }
 
-    #[test]
-    fn endpoint_for_capability_browser_missing_endpoint_errors() {
-        let oidc = oidc_with(None, Some("https://idp.example/device"));
-        let err = endpoint_for_capability(&oidc, InteractiveAuthCapability::Browser).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::NotConfigured);
-        assert!(err.message().contains("authorization_endpoint"));
+    async fn login_state(base: &str, auth: Option<&str>, device: Option<&str>) -> DiscoveryState {
+        let state = DiscoveryState::new("default");
+        state
+            .install_auth_config(AuthConfig {
+                openid_configuration: format!("{base}/oidc"),
+                clients: std::collections::BTreeMap::from([("default".to_string(), client())]),
+            })
+            .await;
+        let mut oidc = oidc_with(auth, device);
+        oidc.token_endpoint = format!("{base}/token");
+        state.install_oidc_config(oidc).await;
+        state
     }
 
-    #[test]
-    fn endpoint_for_capability_headless_missing_endpoint_errors() {
-        let oidc = oidc_with(Some("https://idp.example/authorize"), None);
-        let err = endpoint_for_capability(&oidc, InteractiveAuthCapability::Headless).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::NotConfigured);
-        assert!(err.message().contains("device_authorization_endpoint"));
+    fn login_connection() -> Connection {
+        Connection {
+            id: ConnectionId("c1".into()),
+            backend_kind: crate::config::KIND.into(),
+            display_name: "oms".into(),
+            source: ovstorage_plugin::ConnectionSource::Runtime { persisted: false },
+            capabilities: ovstorage_plugin::Capabilities::empty(),
+            current_addresses: Vec::new(),
+            auth_state: ovstorage_plugin::ConnectionAuthState::AwaitingAuth {
+                reason: ovstorage_plugin::AuthReason::NeverAuthenticated,
+                last_attempt: None,
+            },
+            last_probed: None,
+            user_metadata: ovstorage_plugin::UserMetadata::new(),
+            owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
+        }
+    }
+
+    fn discard_persist() -> PersistRefresh {
+        Arc::new(|_: &str, _: Option<String>, _: Option<SystemTime>, _: u64| Ok(()))
+    }
+
+    /// The device flow posts its device-authorization request to the
+    /// document's `device_authorization_endpoint`; the `authorization_endpoint`
+    /// rejects device requests, as an IdP's browser endpoint does, and is
+    /// never contacted.
+    #[tokio::test]
+    async fn device_login_posts_to_the_device_authorization_endpoint() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(path("/authorize"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"error": "invalid_request"})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/device_authorization"))
+            .and(body_string_contains("client_id=client-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "dc",
+                "user_code": "UC",
+                "verification_uri": format!("{base}/verify"),
+                "expires_in": 60,
+                "interval": 1,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("device_code=dc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fresh-access",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })))
+            .mount(&server)
+            .await;
+        let state = login_state(
+            &base,
+            Some(&format!("{base}/authorize")),
+            Some(&format!("{base}/device_authorization")),
+        )
+        .await;
+        let stream = drive_interactive_login(
+            &state,
+            login_connection(),
+            InteractiveAuthCapability::Headless,
+            discard_persist(),
+            None,
+        )
+        .await
+        .expect("the device flow starts");
+        let events = tokio::task::spawn_blocking(move || stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(AuthEvent::DeviceCode { .. }))),
+            "{events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(Ok(AuthEvent::Succeeded { .. }))),
+            "{events:?}"
+        );
+    }
+
+    /// The browser flow opens the document's `authorization_endpoint`, not its
+    /// `device_authorization_endpoint`.
+    #[tokio::test]
+    async fn browser_login_opens_the_authorization_endpoint() {
+        let state = login_state(
+            "https://idp.invalid",
+            Some("https://idp.invalid/authorize"),
+            Some("https://idp.invalid/device_authorization"),
+        )
+        .await;
+        let mut stream = drive_interactive_login(
+            &state,
+            login_connection(),
+            InteractiveAuthCapability::Browser,
+            discard_persist(),
+            None,
+        )
+        .await
+        .expect("the PKCE flow starts");
+        let (first, stream) = tokio::task::spawn_blocking(move || (stream.next(), stream))
+            .await
+            .unwrap();
+        let url = match first {
+            Some(Ok(AuthEvent::OpenBrowser { url, .. })) => url,
+            other => panic!("the first event is the browser prompt: {other:?}"),
+        };
+        assert!(
+            url.starts_with("https://idp.invalid/authorize?"),
+            "the browser opens the authorization endpoint: {url}"
+        );
+        // Deny the authorisation so the flow thread ends without contacting
+        // the unroutable token endpoint.
+        let redirect = url::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let redirect = url::Url::parse(&redirect).unwrap();
+        let _ = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{redirect}?error=access_denied"))
+            .send()
+            .await;
+        let rest = tokio::task::spawn_blocking(move || stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(
+            matches!(rest.last(), Some(Ok(AuthEvent::Failed { .. }))),
+            "{rest:?}"
+        );
+    }
+
+    /// A flow whose endpoint the document does not name fails before it
+    /// starts, naming the field, and never substitutes the other endpoint.
+    #[tokio::test]
+    async fn login_without_the_flow_endpoint_is_not_configured() {
+        for (capability, auth, device, field) in [
+            (
+                InteractiveAuthCapability::Headless,
+                Some("https://idp.invalid/authorize"),
+                None,
+                "device_authorization_endpoint",
+            ),
+            (
+                InteractiveAuthCapability::Browser,
+                None,
+                Some("https://idp.invalid/device_authorization"),
+                "authorization_endpoint",
+            ),
+        ] {
+            let state = login_state("https://idp.invalid", auth, device).await;
+            let Err(error) = drive_interactive_login(
+                &state,
+                login_connection(),
+                capability,
+                discard_persist(),
+                None,
+            )
+            .await
+            else {
+                panic!("a flow without its {field} must not start");
+            };
+            assert_eq!(error.code(), ErrorCode::NotConfigured);
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("no {field} is configured")),
+                "{}",
+                error.message()
+            );
+        }
     }
 
     /// This crate's `DiscoveryState` is one of the two shapes the shared

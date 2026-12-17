@@ -14,6 +14,8 @@ pub enum BackendChangeEventTag {
     Lapsed = 1,
 }
 
+abi_discriminant!(BackendChangeEventTag: u32 { Object, Lapsed });
+
 /// `BackendChangeEvent::Object` payload.
 ///
 /// `mtime_unix_ms` is Unix milliseconds; ms precision is the
@@ -22,7 +24,8 @@ pub enum BackendChangeEventTag {
 #[derive(Debug)]
 pub struct BackendChangeEventObject {
     pub address: Str,
-    pub kind: ChangeKind,
+    /// A [`ChangeKind`] discriminant.
+    pub kind: u32,
     /// Etag of the object after the change. Opaque precondition token.
     pub etag: Optional<Str>,
     /// Backend-specific version identifier when the notification
@@ -34,17 +37,17 @@ pub struct BackendChangeEventObject {
     /// milliseconds, when the notification carries it.
     pub mtime_unix_ms: Optional<i64>,
     pub at_unix_ms: i64,
-    pub cursor: WatchDirectoryCursor,
 }
 
 unsafe impl Send for BackendChangeEventObject {}
 
-/// `BackendChangeEvent::Lapsed` payload.
+/// `BackendChangeEvent::Lapsed` payload: continuity was lost and changes
+/// may have gone unobserved since `since_unix_ms` (absent when the gap
+/// started at subscription open). The host relists to rebuild state.
 #[repr(C)]
 #[derive(Debug)]
 pub struct BackendChangeEventLapsed {
     pub since_unix_ms: Optional<i64>,
-    pub cursor: WatchDirectoryCursor,
 }
 
 unsafe impl Send for BackendChangeEventLapsed {}
@@ -53,7 +56,8 @@ unsafe impl Send for BackendChangeEventLapsed {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct BackendChangeEvent {
-    pub tag: BackendChangeEventTag,
+    /// A [`BackendChangeEventTag`] discriminant.
+    pub tag: u32,
     pub object: core::mem::MaybeUninit<BackendChangeEventObject>,
     pub lapsed: core::mem::MaybeUninit<BackendChangeEventLapsed>,
 }
@@ -63,14 +67,14 @@ unsafe impl Send for BackendChangeEvent {}
 impl BackendChangeEvent {
     pub fn from_object(value: BackendChangeEventObject) -> Self {
         Self {
-            tag: BackendChangeEventTag::Object,
+            tag: BackendChangeEventTag::Object.to_raw(),
             object: core::mem::MaybeUninit::new(value),
             lapsed: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn from_lapsed(value: BackendChangeEventLapsed) -> Self {
         Self {
-            tag: BackendChangeEventTag::Lapsed,
+            tag: BackendChangeEventTag::Lapsed.to_raw(),
             object: core::mem::MaybeUninit::uninit(),
             lapsed: core::mem::MaybeUninit::new(value),
         }
@@ -80,9 +84,11 @@ impl BackendChangeEvent {
 impl Drop for BackendChangeEvent {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                BackendChangeEventTag::Object => self.object.assume_init_drop(),
-                BackendChangeEventTag::Lapsed => self.lapsed.assume_init_drop(),
+            match BackendChangeEventTag::from_raw(self.tag) {
+                Some(BackendChangeEventTag::Object) => self.object.assume_init_drop(),
+                Some(BackendChangeEventTag::Lapsed) => self.lapsed.assume_init_drop(),
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
@@ -118,7 +124,8 @@ pub unsafe extern "C" fn ovstorage_plugin_backend_change_event_free(
 // retain `state` after `drop_fn` returns.
 // ---------------------------------------------------------------------
 
-/// Status returned by a stream's `next_fn`.
+/// Status returned by a stream's `next_fn`, as a `u32` discriminant (see
+/// [`AbiDiscriminant`]).
 ///
 /// Two error variants distinguish stream lifetime: [`Failed`](Self::Failed)
 /// is terminal (the stream is exhausted, like a panic or unrecoverable
@@ -144,12 +151,56 @@ pub enum StreamStep {
     TransientError = 3,
 }
 
+abi_discriminant!(StreamStep: u32 { Yielded, Ended, Failed, TransientError });
+
+/// Receive a change event by value, transferring ownership to the sink.
+/// The consumer must return promptly and never call back into the producer.
+pub type ChangeSinkOnEventFn =
+    unsafe extern "C" fn(context: *mut core::ffi::c_void, event: BackendChangeEvent);
+
+/// Finish a push watch: `Ended` carries a NULL error; `Failed` carries an
+/// owned heap [`Error`] that the sink reclaims via `abi_unbox`.
+/// No other [`StreamStep`] value is valid here.
+pub type ChangeSinkOnTerminalFn =
+    unsafe extern "C" fn(context: *mut core::ffi::c_void, step: u32, error: *mut Error);
+
+/// Consumer callbacks for an owner-driven directory watch.
+///
+/// The producer copies this value during the open's synchronous prologue,
+/// before `on_complete` returns. No `on_event` may run before the open's
+/// `on_complete` returns. Events are serialized and ordered per sink, and
+/// each event is transferred by value to `on_event`, which owns it.
+/// Exactly one `on_terminal` follows the last event of a successful open:
+/// `Ended` with a NULL error, or `Failed` with an owned heap [`Error`] that
+/// the sink reclaims via `abi_unbox`. Cancellation triggers `on_terminal`
+/// promptly. The consumer's `on_event` returns promptly and never calls
+/// back into the producer.
+///
+/// The consumer keeps `context` and both callbacks valid until
+/// `on_terminal` returns. Callbacks may run on producer threads, subject
+/// to the per-sink serialization above. Set `struct_size` to
+/// `sizeof(ChangeSink)` and initialize every reserved pointer to NULL.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ChangeSink {
+    pub struct_size: usize,
+    pub context: *mut core::ffi::c_void,
+    pub on_event: ChangeSinkOnEventFn,
+    pub on_terminal: ChangeSinkOnTerminalFn,
+    pub _reserved: [*mut core::ffi::c_void; 4],
+}
+
+// SAFETY: the consumer guarantees callback/context validity across producer
+// threads; the producer guarantees serialized delivery for each sink.
+unsafe impl Send for ChangeSink {}
+unsafe impl Sync for ChangeSink {}
+
 /// `next_fn` signature for [`AuthEventStream`].
 pub type AuthEventNextFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
     out_item: *mut AuthEvent,
     out_error: *mut Error,
-) -> StreamStep;
+) -> u32;
 
 /// `drop_fn` signature shared by every stream type.
 pub type StreamDropFn = unsafe extern "C" fn(state: *mut core::ffi::c_void);
@@ -177,7 +228,7 @@ pub type BackendChangeNextFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
     out_item: *mut BackendChangeEvent,
     out_error: *mut Error,
-) -> StreamStep;
+) -> u32;
 
 /// Plugin-emitted iterator over `Result<BackendChangeEvent>`.
 ///
@@ -258,12 +309,15 @@ pub enum BackendAddressRootsChangeTag {
     Removed = 2,
 }
 
+abi_discriminant!(BackendAddressRootsChangeTag: u32 { Snapshot, Added, Removed });
+
 /// One frame in a [`BackendAddressRootsStream`]. All three variants
 /// carry the same payload shape — a list of address-root entries —
 /// so a single discriminated struct (no MaybeUninit union) suffices.
 #[repr(C)]
 pub struct BackendAddressRootsChange {
-    pub tag: BackendAddressRootsChangeTag,
+    /// A [`BackendAddressRootsChangeTag`] discriminant.
+    pub tag: u32,
     pub roots: List<AddressRootEntry>,
 }
 
@@ -294,7 +348,7 @@ pub type BackendAddressRootsNextFn = unsafe extern "C" fn(
     state: *mut core::ffi::c_void,
     out_item: *mut BackendAddressRootsChange,
     out_error: *mut Error,
-) -> StreamStep;
+) -> u32;
 
 /// Plugin-emitted iterator over `Result<BackendAddressRootsChange>`.
 /// Address-root deltas are coarse-grained and infrequent; the host
@@ -336,3 +390,23 @@ pub unsafe extern "C" fn ovstorage_plugin_backend_address_roots_stream_free(
 }
 
 // ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod sink_layout {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn change_sink_is_copyable_across_threads_with_c_layout() {
+        fn assert_copy_send_sync<T: Copy + Send + Sync>() {}
+        assert_copy_send_sync::<ChangeSink>();
+
+        let word = size_of::<usize>();
+        assert_eq!(offset_of!(ChangeSink, struct_size), 0);
+        assert_eq!(offset_of!(ChangeSink, context), word);
+        assert_eq!(offset_of!(ChangeSink, on_event), 2 * word);
+        assert_eq!(offset_of!(ChangeSink, on_terminal), 3 * word);
+        assert_eq!(offset_of!(ChangeSink, _reserved), 4 * word);
+        assert_eq!(size_of::<ChangeSink>(), 8 * word);
+    }
+}

@@ -35,12 +35,7 @@ void requireEq(const std::string& actual, const std::string& expected, const std
     }
 }
 
-// `OVS_USD_RESOLVER_URI_SCHEMES` fully replaces the advertised scheme
-// list. The identifier core's resolver algorithms (normalization,
-// package parsing, relative joins, extension extraction, conservative
-// URI handling) are scheme-generic — the URLs are illustrative inputs.
-// Tests construct fixtures from the first advertised scheme so any
-// valid configuration exercises the same coverage.
+// Use the first scheme in the fixed core list for the remote URL fixtures.
 const std::string kScheme{ovstorage::usd_resolver::kBuildTimeRemoteUriSchemes.front()};
 
 std::string toUpper(std::string s)
@@ -66,9 +61,7 @@ std::string remoteUrlUpper(std::string_view suffix)
 void testUriSchemes()
 {
     using namespace ovstorage::usd_resolver;
-    // `hasUriScheme` and `uriScheme` parse URI structure; they don't care
-    // about the resolver's advertised schemes. These stay as literal
-    // examples of URI shape.
+    // These literal examples exercise URI syntax independently of the core schemes.
     require(hasUriScheme("https://example.com/a.usd"), "https-shaped input has URI scheme");
     require(hasUriScheme("s3://bucket/a.usd"), "s3-shaped input has URI scheme");
     require(!hasUriScheme("C:/assets/a.usd"), "Windows drive with forward slash is not treated as URI scheme");
@@ -77,14 +70,13 @@ void testUriSchemes()
     requireEq(uriScheme("HTTPS://example.com/a.usd"), "https", "scheme is lower-cased");
     require(!isRemoteIdentifier("file:///tmp/a.usd"), "file is local behavior, not remote");
 
-    // `isRemoteIdentifier` claims exactly the build-advertised schemes.
-    // Assert each advertised scheme is claimed.
+    // `isRemoteIdentifier` recognizes the fixed core remote schemes.
     for (const auto scheme : kBuildTimeRemoteUriSchemes)
     {
         const std::string url = std::string(scheme) + "://example.com/a.usd";
         require(
             isRemoteIdentifier(url),
-            "configured scheme '" + std::string(scheme) + "' is claimed as remote");
+            "core scheme '" + std::string(scheme) + "' is recognized as remote");
     }
 }
 
@@ -246,13 +238,288 @@ void testRelativeJoin()
         joinIdentifier(remoteUrl("example.com/assets/root.usd"), ""),
         remoteUrl("example.com/assets/root.usd"),
         "empty relative reference returns normalized base identifier");
-    // Absolute reference must not be joined. Use the same configured scheme
-    // with a different authority so this coverage runs under any valid
-    // OVS_USD_RESOLVER_URI_SCHEMES.
+    // An absolute reference keeps its own authority even under the same scheme.
     requireEq(
         joinIdentifier(remoteUrl("example.com/assets/root.usd"), remoteUrl("bucket/other.usd")),
         remoteUrl("bucket/other.usd"),
         "absolute remote asset path is not joined");
+}
+
+void testHierarchicalReferenceAnchoring()
+{
+    using namespace ovstorage::usd_resolver;
+    const std::string base = remoteUrl("example.com/assets/root.usd?old=a/b#old");
+    struct ReferenceCase
+    {
+        const char* reference;
+        const char* expected;
+    };
+    const ReferenceCase cases[] = {
+        {"/shared/child.usd", "example.com/shared/child.usd"},
+        {"/shared/./props/../child.usd", "example.com/shared/child.usd"},
+        {"/../../shared/child.usd", "example.com/shared/child.usd"},
+        {"//other.example/child.usd", "other.example/child.usd"},
+        {"//OTHER.EXAMPLE/child.usd", "other.example/child.usd"},
+        {"//[2001:db8::1]:8080/a.usd", "[2001:db8::1]:8080/a.usd"},
+        {"?rev=7", "example.com/assets/root.usd?rev=7"},
+        {"#part", "example.com/assets/root.usd?old=a/b#part"},
+        {"?rev=7#part", "example.com/assets/root.usd?rev=7#part"},
+        {"child.usd", "example.com/assets/child.usd"},
+        {"?", "example.com/assets/root.usd?"},
+        {"#", "example.com/assets/root.usd?old=a/b#"},
+        {"?#", "example.com/assets/root.usd?#"},
+        {"#part?x/y", "example.com/assets/root.usd?old=a/b#part?x/y"},
+        {"child.usd?q=../x#./y", "example.com/assets/child.usd?q=../x#./y"},
+        {"../../../child.usd", "example.com/child.usd"},
+        {"/../child.usd", "example.com/child.usd"},
+        {"./", "example.com/assets/"},
+        {".", "example.com/assets/"},
+        {"..", "example.com/"},
+        {"dir/..", "example.com/assets/"},
+        {"%2e%2e/child%2Fname.usd", "example.com/assets/%2e%2e/child%2Fname.usd"},
+        {"child%2Fname.usd?value=%2f%3F%23", "example.com/assets/child%2Fname.usd?value=%2f%3F%23"},
+        {"//other.example?rev=7#part", "other.example?rev=7#part"},
+        {"///child.usd", "/child.usd"},
+    };
+    const std::string args = ":SDF_FORMAT_ARGS:target=reference/value";
+    for (const auto& entry : cases)
+    {
+        requireEq(joinIdentifier(base, entry.reference), remoteUrl(entry.expected),
+            std::string("hierarchical reference: ") + entry.reference);
+        requireEq(joinIdentifier(base + ":SDF_FORMAT_ARGS:target=anchor", entry.reference + args),
+            remoteUrl(entry.expected) + args,
+            std::string("hierarchical reference preserves only reference SDF args: ") + entry.reference);
+    }
+    requireEq(joinIdentifier(remoteUrl("example.com?old=a/b#old"), "child.usd"),
+        remoteUrl("example.com/child.usd"), "empty anchor path merges at authority root");
+    requireEq(joinIdentifier(remoteUrl("example.com"), "child.usd"),
+        remoteUrl("example.com/child.usd"), "authority-only anchor merges at authority root");
+    requireEq(joinIdentifier(remoteUrl("[2001:db8::1]:8080/dir/root.usd?old=1#old"), "../child.usd"),
+        remoteUrl("[2001:db8::1]:8080/child.usd"), "IPv6 anchor retains its address brackets and port");
+    requireEq(joinIdentifier(remoteUrlUpper("EXAMPLE.COM/dir/root.usd"), "child.usd"),
+        remoteUrl("example.com/dir/child.usd"), "core anchor scheme and host normalize to lowercase");
+    requireEq(joinIdentifier(remoteUrlUpper("EXAMPLE.COM/dir/../root.usd?old=1#old"), ""),
+        remoteUrl("example.com/root.usd?old=1#old"), "empty reference normalizes the anchor and keeps its fragment");
+    requireEq(joinIdentifier(remoteUrl("example.com/a%2Fb/root.usd?value=%2f%3F%23#old"), "#new"),
+        remoteUrl("example.com/a%2Fb/root.usd?value=%2f%3F%23#new"),
+        "inherited anchor path and query preserve percent escapes");
+    requireEq(joinIdentifier("example-custom://host/dir/root.usd?old=a/b", "../child.usd?rev=7"),
+        "example-custom://host/child.usd?rev=7", "URL shape enables joining a non-core scheme");
+    requireEq(joinIdentifier("example-custom://host/dir/root.usd", "/shared/child.usd"),
+        "example-custom://host/shared/child.usd", "non-core URL anchor supports root-relative references");
+    requireEq(joinIdentifier("example-custom://host/dir/root.usd", "?v=1#f"),
+        "example-custom://host/dir/root.usd?v=1#f", "non-core URL anchor supports query and fragment references");
+    requireEq(joinIdentifier("file:///assets/root.usd", "child.usd"),
+        "file:///assets/child.usd", "file URL anchor preserves empty authority and triple-slash form");
+    // A path-absolute anchor with no authority joins by the same rule and
+    // keeps its single-slash form.
+    requireEq(joinIdentifier("file:/assets/scene/root.usd", "child.usd"),
+        "file:/assets/scene/child.usd", "path-absolute file anchor joins a sibling in its own form");
+    requireEq(joinIdentifier("file:/assets/scene/root.usd", "../tex/a.png"),
+        "file:/assets/tex/a.png", "path-absolute anchor resolves parent segments");
+    requireEq(joinIdentifier("file:/assets/scene/root.usd", "/other/b.usd"),
+        "file:/other/b.usd", "path-absolute anchor supports root-relative references");
+    requireEq(joinIdentifier("file:/assets/scene/root.usd", "/.//x/b.usd"),
+        "file:/x/b.usd", "a joined path-absolute identifier never gains an authority");
+    requireEq(joinIdentifier("file:/assets/root.usd" + std::string(":SDF_FORMAT_ARGS:target=anchor"),
+                  "child.usd:SDF_FORMAT_ARGS:target=default"),
+        "file:/assets/child.usd:SDF_FORMAT_ARGS:target=default",
+        "path-absolute anchor keeps only the reference SDF args");
+    requireEq(joinIdentifier("example-custom:/dir/root.usd", "pkg.usdz[a/../b.usd]"),
+        "example-custom:/dir/pkg.usdz[a/../b.usd]", "path-absolute anchor joins only a package's outer asset");
+    requireEq(joinIdentifier("file:/assets/root.usd", "//server/share/x.usd"),
+        "//server/share/x.usd", "a network-path reference against a path-absolute anchor is only normalized");
+    requireEq(joinIdentifier(base, "anon:layer.usd" + args), "anon:layer.usd" + args,
+        "own-scheme reference retains its own SDF args");
+    requireEq(joinIdentifier(base, "example-opaque:value"), "example-opaque:value",
+        "opaque own-scheme reference is not anchored");
+    requireEq(joinIdentifier(base, remoteUrlUpper("OTHER.EXAMPLE/dir/../child.usd?rev=7#part")),
+        remoteUrl("other.example/child.usd?rev=7#part"), "own-scheme URL is normalized without inheriting the anchor");
+    requireEq(joinIdentifier(base + args, ""), base + args,
+        "empty reference retains anchor query, fragment and SDF args");
+    const std::string anchorArgs = ":SDF_FORMAT_ARGS:target=anchor";
+    const std::string referenceArgs = ":SDF_FORMAT_ARGS:target=default";
+    requireEq(joinIdentifier(base + anchorArgs, "/child.usd"), remoteUrl("example.com/child.usd"),
+        "root-relative reference does not inherit anchor SDF args");
+    requireEq(joinIdentifier(base + anchorArgs, "?v=1"), remoteUrl("example.com/assets/root.usd?v=1"),
+        "query-only reference drops anchor fragment and SDF args");
+    requireEq(joinIdentifier(base + anchorArgs, referenceArgs),
+        remoteUrl("example.com/assets/root.usd?old=a/b") + referenceArgs,
+        "args-only URL reference inherits path and query, drops anchor fragment and uses only reference SDF args");
+    requireEq(joinIdentifier(base + anchorArgs, "child.usd" + referenceArgs),
+        remoteUrl("example.com/assets/child.usd") + referenceArgs,
+        "SDF suffix on a relative filename is not mistaken for a URI scheme");
+
+    for (const auto anchor : {"anon:dir/root.usd", "example-opaque:value", "/local/root.usd",
+             "local/root.usd", "C:/local/root.usd", "C:\\local\\root.usd"})
+    {
+        for (const auto& entry : cases)
+        {
+            const std::string reference = entry.reference;
+            const std::string message = std::string("conservative anchor ") + anchor + " with reference " + reference;
+            requireEq(joinIdentifier(anchor, reference), reference, message);
+            requireEq(joinIdentifier(anchor, reference + args), reference + args, message + " with SDF args");
+        }
+        // Empty references retain the normalized base for every anchor kind.
+        requireEq(joinIdentifier(anchor, ""), anchor,
+            std::string("empty reference retains local or opaque anchor: ") + anchor);
+    }
+    for (const auto outer : {"./pkg.usdz", "example-opaque:pkg.usdz"})
+    {
+        const std::string package(outer);
+        requireEq(joinIdentifier(package + "[scene.usd]", "child.usd"),
+            package + "[child.usd]",
+            "local or opaque package anchor joins a sibling member: " + package);
+        requireEq(joinIdentifier(package + "[dir/scene.usd]", "child.usd"),
+            package + "[dir/child.usd]",
+            "local or opaque package anchor joins relative to its member directory: " + package);
+        requireEq(joinIdentifier(package + "[dir/scene.usd]", "/child.usd"),
+            package + "[child.usd]",
+            "local or opaque package anchor joins from its root: " + package);
+    }
+    for (const auto inner : {"dir/root.usd", "nested.usdz[dir/root.usd]"})
+    {
+        const std::string package = remoteUrl("example.com/pkg.usdz[") + inner + "]";
+        const std::string expectedInner = std::string_view(inner).find('[') == std::string_view::npos
+            ? "child.usd" : "nested.usdz[child.usd]";
+        requireEq(joinIdentifier(package + ":SDF_FORMAT_ARGS:target=anchor", "/../child.usd" + args),
+            remoteUrl("example.com/pkg.usdz[") + expectedInner + "]" + args,
+            "root-relative reference stays at the innermost package root");
+        requireEq(joinIdentifier(package, "../child.usd" + args),
+            remoteUrl("example.com/pkg.usdz[") + expectedInner + "]" + args,
+            "package path joining preserves reference SDF args outside brackets");
+        requireEq(joinIdentifier(package + anchorArgs, "/child.usd"),
+            remoteUrl("example.com/pkg.usdz[") + expectedInner + "]",
+            "root-relative package reference stays at the innermost root without anchor SDF args");
+        const std::string expectedRelativeInner = std::string_view(inner).find('[') == std::string_view::npos
+            ? "dir/child.usd" : "nested.usdz[dir/child.usd]";
+        requireEq(joinIdentifier(package + anchorArgs, "child.usd" + referenceArgs),
+            remoteUrl("example.com/pkg.usdz[") + expectedRelativeInner + "]" + referenceArgs,
+            "relative package reference appends its SDF suffix after all package brackets");
+        for (const auto reference : {"/", "/..", "/a/..", "/./", "/a/../.."})
+        {
+            requireEq(joinIdentifier(package + anchorArgs, reference), reference,
+                std::string("package root without a member stays unanchored: ") + reference);
+            requireEq(joinIdentifier(package + anchorArgs, reference + referenceArgs),
+                reference + referenceArgs,
+                std::string("unanchored package root preserves only reference SDF args: ") + reference);
+        }
+        for (const auto reference : {"//host/a.usd", "?v=1", "#f", "?v=1#f"})
+        {
+            requireEq(joinIdentifier(package + anchorArgs, reference), reference,
+                std::string("package boundary drops anchor SDF args and leaves reference unchanged: ") + reference);
+            requireEq(joinIdentifier(package, reference + args), reference + args,
+                "package boundary leaves non-path references unanchored");
+        }
+    }
+}
+
+void testPackageAnchorPathSuffixes()
+{
+    using namespace ovstorage::usd_resolver;
+    const std::string base = remoteUrl("example.com/pkg.usdz[dir/root.usd]");
+    const std::string anchorArgs = ":SDF_FORMAT_ARGS:target=anchor";
+    const std::string referenceArgs = ":SDF_FORMAT_ARGS:value=a/../b";
+    struct ReferenceCase
+    {
+        const char* reference;
+        const char* expectedInner;
+    };
+    const ReferenceCase cases[] = {
+        {"child.usd?rev=7", "dir/child.usd?rev=7"},
+        {"child.usd#part", "dir/child.usd#part"},
+        {"child.usd?value=a/../b", "dir/b"},
+        {"child.usd#value=a/../b", "dir/b"},
+        {"/child.usd?value=a/../b", "b"},
+        {"/child.usd#value=a/../b", "b"},
+    };
+    for (const auto& entry : cases)
+    {
+        const std::string expected = remoteUrl("example.com/pkg.usdz[") + entry.expectedInner + "]";
+        requireEq(joinIdentifier(base, entry.reference), expected,
+            std::string("package path suffix is normalized as member bytes: ") + entry.reference);
+        requireEq(joinIdentifier(base + anchorArgs, entry.reference + referenceArgs),
+            expected + referenceArgs,
+            "package member normalization excludes SDF format arguments");
+    }
+}
+
+void testHierarchicalPackageReferences()
+{
+    using namespace ovstorage::usd_resolver;
+    const std::string base = remoteUrl("example.com/assets/root.usd?old=a/b#old");
+    const std::string anchorArgs = ":SDF_FORMAT_ARGS:target=anchor";
+    const std::string referenceArgs = ":SDF_FORMAT_ARGS:target=reference/value";
+    struct PackageReferenceCase
+    {
+        const char* outerReference;
+        const char* expectedOuter;
+    };
+    const PackageReferenceCase cases[] = {
+        {"pkg.usdz", "example.com/assets/pkg.usdz"},
+        {"../packs/./other/../pkg.usdz", "example.com/packs/pkg.usdz"},
+        {"/shared/./other/../pkg.usdz", "example.com/shared/pkg.usdz"},
+        {"//other.example/./packs/../pkg.usdz", "other.example/pkg.usdz"},
+        {"//[2001:db8::1]:8080/./packs/../pkg.usdz", "[2001:db8::1]:8080/pkg.usdz"},
+    };
+    for (const auto& entry : cases)
+    {
+        for (const auto inner : {"dir/../x.usd", "a//b.usd",
+                 "nested.usdz[dir/../a//b.usd]", "dir/../x.usd?value=a/../b#part"})
+        {
+            const std::string packageSuffix = std::string("[") + inner + "]";
+            const std::string reference = entry.outerReference + packageSuffix;
+            const std::string expected = remoteUrl(entry.expectedOuter) + packageSuffix;
+            requireEq(joinIdentifier(base, reference), expected,
+                "hierarchical package reference preserves inner bytes: " + reference);
+            requireEq(joinIdentifier(base + anchorArgs, reference), expected,
+                "hierarchical package reference does not inherit anchor SDF args: " + reference);
+            requireEq(joinIdentifier(base + anchorArgs, reference + referenceArgs),
+                expected + referenceArgs,
+                "hierarchical package reference preserves its SDF args outside brackets: " + reference);
+        }
+    }
+    requireEq(
+        joinIdentifier("example-custom://host/dir/root.usd", "../packs/./pkg.usdz[dir/../a//b.usd]"),
+        "example-custom://host/packs/pkg.usdz[dir/../a//b.usd]",
+        "non-core URL anchor normalizes the package outer path and preserves inner bytes");
+}
+
+void testPackageReferencesWithoutMembers()
+{
+    using namespace ovstorage::usd_resolver;
+    const std::string anchorArgs = ":SDF_FORMAT_ARGS:target=anchor";
+    const std::string referenceArgs = ":SDF_FORMAT_ARGS:k=v";
+    struct ReferenceCase
+    {
+        const char* anchorInner;
+        const char* reference;
+    };
+    const ReferenceCase cases[] = {
+        {"root.usd", "."},
+        {"root.usd", "a/.."},
+        {"dir/root.usd", ".."},
+        {"dir/root.usd", "../."},
+        {"dir/root.usd", "a/../.."},
+        {"nested.usdz[root.usd]", "."},
+        {"nested.usdz[dir/root.usd]", ".."},
+        {"nested.usdz[deeper.usdz[dir/root.usd]]", ".."},
+    };
+    for (const auto& entry : cases)
+    {
+        const std::string package = remoteUrl("example.com/pkg.usdz[") + entry.anchorInner + "]";
+        const std::string reference = entry.reference;
+        const std::string context = package + " with reference " + reference;
+        requireEq(joinIdentifier(package + anchorArgs, reference), reference,
+            "relative package root without a member stays unanchored: " + context);
+        requireEq(joinIdentifier(package + anchorArgs, reference + referenceArgs),
+            reference + referenceArgs,
+            "unanchored relative package root preserves only reference SDF args: " + context);
+        requireEq(joinIdentifier(package + anchorArgs, referenceArgs), referenceArgs,
+            "args-only reference does not name or inherit a package member: " + package);
+        requireEq(joinIdentifier(package + anchorArgs, ""), package + anchorArgs,
+            "genuinely empty reference retains the package anchor and its SDF args: " + package);
+    }
 }
 
 void testMdlIdentifiers()
@@ -545,6 +812,92 @@ void testDiagnosticRedaction()
         "backend failed without an address",
         "diagnostic messages preserve non-URI text");
     requireEq(
+        redactDiagnosticMessage("GET '/scene.usda?X-Amz-Signature=test-signature' returned 404; retry?"),
+        "GET '/scene.usda?<redacted>' returned 404; retry?",
+        "diagnostic messages mask a signed request target and preserve the surrounding prose");
+    requireEq(
+        redactDiagnosticMessage("request=/scene.usda?X-Amz-Signature=test-signature returned 404"),
+        "request=/scene.usda?<redacted> returned 404",
+        "a request target in a log field retains its field name and path");
+    requireEq(
+        redactDiagnosticMessage("GET /O'Brien.usda?X-Amz-Signature=test'signature HTTP/1.1"),
+        "GET /O'Brien.usda?<redacted> HTTP/1.1",
+        "an apostrophe in an unquoted path or signature does not end the target");
+    requireEq(
+        redactDiagnosticMessage("request='/O'Brien.usda#private' returned 404"),
+        "request='/O'Brien.usda#<redacted>' returned 404",
+        "a quoted field preserves the apostrophe in its path and its closing quote");
+    for (const std::string separator : { ";", ",", "|", "&", "||" })
+    {
+        const std::string request = "request='/foo:bar'" + separator;
+        for (const auto& prefix : { request + "url=", request + "status=404" + separator + "url=" })
+        {
+            for (const std::string quote : { "", "'" })
+            {
+                requireEq(
+                    redactDiagnosticMessage(prefix + quote + "https://alice:pw@example.com/scene.usda" + quote),
+                    prefix + quote + "https://example.com/scene.usda" + quote,
+                    "an adjacent URL field loses its userinfo in " + prefix + quote);
+            }
+        }
+    }
+    requireEq(
+        redactDiagnosticMessage("https://o'brien:pw@host/x"),
+        "https://host/x",
+        "userinfo redaction includes an apostrophe in the username");
+    requireEq(
+        redactDiagnosticMessage("https://alice:pass#word@host/x"),
+        "https://<redacted>",
+        "a '#' in the password does not hide the userinfo from redaction");
+    requireEq(
+        redactDiagnosticMessage("could not open 'https://host?user=a@b.com&sig=SECRET': not_found"),
+        "could not open 'https://<redacted> not_found",
+        "an '@' in the query of a pathless URL does not remove the '?' and expose the query");
+    requireEq(
+        redactDiagnosticMessage("https://host?user=a@b.com&path=/x&sig=SECRET"),
+        "https://<redacted>",
+        "an ambiguous query stays redacted past a later slash");
+    requireEq(
+        redactDiagnosticMessage("https://host?next=a@b&to=s3://u:p@bucket/x?sig=SECRET tail"),
+        "https://<redacted> tail",
+        "a URL inside a redacted query is not scanned again");
+    requireEq(
+        redactDiagnosticMessage("https://host#frag=a@b&sig=SECRET"),
+        "https://<redacted>",
+        "an '@' in the fragment of a pathless URL does not expose the fragment");
+    requireEq(
+        redactDiagnosticMessage("https://alice:pw@host?sig=SECRET"),
+        "https://host?<redacted>",
+        "a query after the userinfo of a pathless URL keeps the host and redacts the query");
+    requireEq(
+        redactDiagnosticMessage("url='https://host';request='/O'Brien.usda?sig=secret'"),
+        "url='https://host';request='/O'Brien.usda?<redacted>'",
+        "a host-only URL leaves the next field's signed request target to the token scan");
+    requireEq(
+        redactDiagnosticMessage("url='https://host';cause='NoSuchBucket';principal=reader@example.org"),
+        "url='https://example.org",
+        "userinfo redaction runs through the last '@' before a slash or whitespace and over-redacts by design");
+    requireEq(
+        redactDiagnosticMessage("@omniverse://host/dir/a.usd@"),
+        "@omniverse://host/dir/a.usd@",
+        "USD asset delimiters preserve the host and path");
+    requireEq(
+        redactDiagnosticMessage("url='https://host';time=12:34:56"),
+        "url='https://host';time=12:34:56",
+        "a host-only URL preserves the adjacent time field");
+    requireEq(
+        redactDiagnosticMessage("url='https://host';cause='NoSuchBucket': HTTP 404"),
+        "url='https://host';cause='NoSuchBucket': HTTP 404",
+        "a provider cause with no later '@' survives userinfo redaction");
+    requireEq(
+        redactDiagnosticMessage("request='/part';version=2?sig=secret'"),
+        "request='/part';version=2?<redacted>'",
+        "an apostrophe and semicolon within the path preserve request-target redaction");
+    requireEq(
+        redactDiagnosticMessage("request='/part';version='2'?sig=secret#private' returned 404"),
+        "request='/part';version='2'?<redacted>#<redacted>' returned 404",
+        "a quoted matrix value preserves redaction of the following query and fragment");
+    requireEq(
         redactDiagnosticMessage(
             "address:https://bob:password@example.com/a.usd?token=secret"),
         "address:https://example.com/a.usd?<redacted>",
@@ -566,6 +919,10 @@ int main()
     testStorageWriteTargetIdentifier();
     testRemoteNormalization();
     testRelativeJoin();
+    testHierarchicalReferenceAnchoring();
+    testPackageAnchorPathSuffixes();
+    testHierarchicalPackageReferences();
+    testPackageReferencesWithoutMembers();
     testMdlIdentifiers();
     testLegacyPortableIdentifierCases();
     testConservativeNormalizer();

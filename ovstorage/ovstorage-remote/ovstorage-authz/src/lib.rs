@@ -21,26 +21,27 @@ use ovstorage::{
 pub mod attribution;
 
 pub use attribution::{
-    ATTRIBUTION_KEY_MODIFIED_BY, ATTRIBUTION_KIND, AttributionLayer, AttributionStrategy,
-    AttributionWrapper, AttributionWrapperFactory, RESERVED_METADATA_PREFIX,
+    ATTRIBUTION_KEY_MODIFIED_BY, ATTRIBUTION_KIND, ATTRIBUTION_MODE_KEY, AttributionLayer,
+    AttributionMode, AttributionStrategy, AttributionWrapper, AttributionWrapperFactory,
+    RESERVED_METADATA_PREFIX,
 };
 
 /// Which backend kinds declare that a write's `WriteOptions::user_metadata`
-/// survives them, and therefore take an attribution wrapper on their router
-/// branch.
+/// survives them, and therefore take a stamp-mode attribution wrapper on their
+/// branch. Other backend kinds take a sanitize-mode wrapper.
 ///
 /// The declaration is the plugin's own, read off
 /// [`StorageBackendKindDescriptor::supports_user_metadata`] at discovery time.
 /// A host cannot answer this question for a backend it has never heard of, so
-/// it does not try: a kind that declares nothing carries no wrapper, and the
+/// it does not try: a kind that declares nothing takes sanitize mode, and the
 /// host manufactures no reserved key a backend never said it could keep. That
 /// is what makes the attribution module's own invariant hold for a third-party
 /// plugin as well as an in-tree one — see [`attribution`].
 ///
 /// **The declaration is per kind, not per root**, so a kind fronting roots that
 /// disagree picks one answer for all of them. Declaring support gets the
-/// wrapper, and what happens at a root that cannot store the stamp is then that
-/// backend's own behaviour: the conformance rule asks it to refuse the write
+/// stamp-mode wrapper. A root that cannot store the stamp follows the backend's
+/// own behaviour: the conformance rule asks it to refuse the write
 /// rather than drop the key silently, but this declaration does not enforce
 /// that. `omniverse-storage-service` declares support and deviates — it logs
 /// and discards a metadata-service failure **when every key that failed is a
@@ -53,12 +54,14 @@ pub use attribution::{
 /// stack-build or config-validation time, before any root is resolved, so a
 /// per-root answer is not one they could read.
 ///
-/// Placement is the only per-branch control available: one
-/// [`AttributionWrapperFactory`] serves a whole process and every wrapper it
-/// creates shares the host's single strategy, so a branch that must not stamp
-/// omits the layer rather than configuring it differently. The process-wide
-/// `passthrough` strategy is the blunter lever — it disables the inbound
-/// sanitizer as well as the stamp, on every branch in the process.
+/// One [`AttributionWrapperFactory`] serves a whole process and every wrapper
+/// shares the host's strategy. Placement is per branch: exactly one instance
+/// directly above each backend, with an [`AttributionMode`] matching its kind's
+/// declaration. `true` selects `Stamp`; `false` or an unset field selects
+/// `Sanitize`. The process-wide `passthrough` strategy disables stamping,
+/// harvesting, assertions and hiding on carrying branches.
+/// Declining branches sanitize inbound reserved keys regardless of strategy,
+/// without stamping, asserting, harvesting or hiding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserMetadataKinds(HashMap<String, bool>);
 
@@ -110,13 +113,14 @@ impl UserMetadataKinds {
         self
     }
 
-    /// Whether a router branch fronting `backend_kind` carries an attribution
-    /// wrapper.
+    /// Whether `backend_kind` declares support for the host's attribution stamp.
+    /// This selects stamp mode, whose behavior follows the host's strategy.
     ///
     /// False for a kind that declares no support, and false for a kind that
-    /// declares nothing at all.
+    /// declares nothing at all. Both take sanitize mode in
+    /// [`ensure_branch_attribution`], so `false` does not omit the layer.
     ///
-    /// The three validation callers reach this only through `Graph::is_backend`,
+    /// Placement and validation reach this only through `Graph::is_backend`,
     /// which requires a registered factory, so a kind they ask about has always
     /// declared something. [`attributed_router_layers`] is the exception and it
     /// is deliberate: it emits a graph before any plugin is loaded, so it asks
@@ -126,6 +130,16 @@ impl UserMetadataKinds {
     #[must_use]
     pub fn carries_attribution(&self, backend_kind: &str) -> bool {
         self.0.get(backend_kind).copied().unwrap_or(false)
+    }
+
+    /// The instance mode required by a backend kind's user-metadata declaration.
+    #[must_use]
+    pub fn mode_for(&self, backend_kind: &str) -> AttributionMode {
+        if self.carries_attribution(backend_kind) {
+            AttributionMode::Stamp
+        } else {
+            AttributionMode::Sanitize
+        }
     }
 }
 
@@ -146,7 +160,8 @@ pub fn attribution_branch_name(backend_kind: &str) -> String {
 /// whatever declarations it holds — often only core's built-ins — and this must
 /// agree with what [`ensure_branch_attribution`] will accept from the loaded
 /// set. Under-declaring is safe and is the common case; see the note on the
-/// hosts' graph builders.
+/// hosts' graph builders. This helper emits stamp instances only; the later
+/// placement pass also adds sanitize instances over declining or unset kinds.
 ///
 /// The router resolves a child by the targets that child owns, and
 /// `Layer::owned_targets` delegates through `Layer::inner_layer`, so a wrapped
@@ -250,6 +265,7 @@ pub fn is_reserved_host_layer_name(name: &str) -> bool {
 
 const HOST_GRAPH_LAYER_NAMES: &[&str] = &[
     "alias",
+    "hide",
     "copy_rename_fallback",
     "byte_cache",
     "metadata_cache",
@@ -413,8 +429,27 @@ fn interposed_name(config: &StackConfig, backend: &str) -> String {
     name
 }
 
+/// Parse an instance's mode, with stamp as the default.
+fn declared_mode(table: &LayerTable) -> Result<AttributionMode> {
+    let Some(value) = table.config.get(ATTRIBUTION_MODE_KEY) else {
+        return Ok(AttributionMode::Stamp);
+    };
+    if let toml::Value::String(value) = value
+        && let Some(mode) = AttributionMode::from_config_str(value)
+    {
+        return Ok(mode);
+    }
+    let value = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string);
+    Err(Error::new(
+        ErrorCode::InvalidArgument,
+        format!("declares mode = '{value}', which is not one of \"stamp\" or \"sanitize\""),
+    ))
+}
+
 /// Whether the attribution layer `name` is where an attribution layer belongs:
-/// directly above a backend that can carry the reserved key. An attribution layer
+/// directly above a backend, in the mode its kind requires. An attribution layer
 /// is never that backend, so a stack of two does not count as one covering the
 /// other.
 fn is_well_placed_instance(graph: &Graph<'_>, name: &str) -> bool {
@@ -426,7 +461,8 @@ fn is_well_placed_instance(graph: &Graph<'_>, name: &str) -> bool {
             end.terminal == inner
                 && graph.is_backend(inner)
                 && end.kind != ATTRIBUTION_KIND
-                && graph.declared.carries_attribution(end.kind)
+                && declared_mode(&graph.config.layers[name])
+                    .is_ok_and(|mode| mode == graph.declared.mode_for(end.kind))
         }
         None => false,
     }
@@ -472,28 +508,23 @@ fn reachable_layers(config: &StackConfig) -> BTreeSet<&str> {
 }
 
 /// Refuse a graph that declares a *reachable* attribution layer anywhere but
-/// directly above a backend that can carry the reserved key.
+/// directly above a backend in the mode its kind requires.
 ///
-/// **The host does not move it.** An earlier draft did, and rewriting an
-/// operator's declared graph turned out to be a defect generator rather than a
-/// convenience: three review rounds each found a fresh way for the rewrite to
-/// answer a configuration the Stack builder would have rejected with a working
-/// host instead — an undeclared `inner` that emptied the graph, a malformed table
-/// whose extra fields vanished, a chain of instances that collapsed onto a
-/// connection target and made an unbindable connection bind. Each was fixed by
-/// narrowing the rewrite, and none of those was the last one, because the hazard
-/// is the rewriting. A pass that only reads cannot cure anything.
+/// Kinds declaring `supports_user_metadata = true` require stamp mode (the
+/// default); kinds declaring `false` or leaving the field unset require
+/// `mode = "sanitize"`. A contradictory mode stops startup even if the instance
+/// sits directly above its backend. An invalid mode value is also refused.
 ///
-/// So nothing an operator declared is rewritten or removed, and a misplaced
-/// instance stops startup with its own name in the message. The remedy is two
-/// edits either way: move the layer, or delete it — and in both cases re-point
+/// **The host does not move or rewrite declared instances.** A refusal names
+/// the instance and the required placement or mode. For a mode contradiction,
+/// correct the `mode` key. For a misplaced instance, move or delete it and re-point
 /// whatever named it, since deleting a table alone leaves a dangling `root`,
 /// `inner` or `children` entry and a second startup failure that says nothing
 /// about attribution.
 ///
-/// **Only a reachable instance refuses.** One the graph root cannot reach stamps
-/// nothing, and the Stack builder's graph validation walks from the root and will
-/// not mention it either, so refusing would take a host down over a table with no
+/// **Only a reachable instance refuses.** One the graph root cannot reach handles
+/// no requests, and the Stack builder's graph validation walks from the root and
+/// will not mention it either, so refusing would take a host down over a table with no
 /// effect, during a restart as readily as an upgrade. That one warns. (The builder
 /// does still resolve every declared table's *kind*, so an unreachable layer of an
 /// unregistered kind is rejected there — it is the shape that goes unchecked, not
@@ -502,7 +533,8 @@ fn reachable_layers(config: &StackConfig) -> BTreeSet<&str> {
 /// # Errors
 ///
 /// - [`ErrorCode::InvalidArgument`] — one or more attribution layers are declared
-///   somewhere other than directly above a capable backend.
+///   in an invalid or contradictory mode, or somewhere other than directly above
+///   a backend.
 fn refuse_misplaced_instances(graph: &Graph<'_>) -> Result<()> {
     // Without a root there is no reachability to reason about, and the Stack
     // builder refuses a graph with layers and no root. Nothing useful to add.
@@ -529,17 +561,20 @@ fn refuse_misplaced_instances(graph: &Graph<'_>) -> Result<()> {
                 layer = %name,
                 "an attribution layer is declared but unreachable from the graph \
                  root, so it attributes nothing; delete it, or wire it in directly \
-                 above a backend whose kind declares user-metadata support",
+                 above a backend in the mode its kind requires",
             );
             continue;
         }
         if is_well_placed_instance(graph, name) {
             continue;
         }
-        let remedy = table
-            .inner
-            .as_deref()
-            .and_then(|inner| remedy(graph, inner));
+        let remedy = match declared_mode(table) {
+            Err(error) => Some(error.message().to_string()),
+            Ok(_) => table
+                .inner
+                .as_deref()
+                .and_then(|inner| remedy(graph, name, inner)),
+        };
         // Reachable, and where it belongs cannot be worked out: no `inner`, an
         // `inner` naming nothing, a cycle, a kind with no registered factory. The
         // Stack builder rejects the graph and describes the real problem far better
@@ -563,17 +598,16 @@ fn refuse_misplaced_instances(graph: &Graph<'_>) -> Result<()> {
         ErrorCode::InvalidArgument,
         format!(
             "misplaced attribution layer: {detail}. An attribution layer belongs \
-             directly above each backend whose kind declares user-metadata support \
-             — so that a copy the backend declines, which the copy/rename fallback \
-             emulates by fabricating a write below itself, is still attributed, and \
-             so that a kind that declined the host's stamp is not handed one.\n\nThe \
-             fix is two edits, not one: delete the layer's table AND re-point \
-             whatever named it — `root`, another layer's `inner`, or a router's \
-             `children` entry — at the layer it wrapped. Deleting the table alone \
-             leaves a dangling reference and a second startup failure that does not \
-             mention attribution. An instance is then placed on every branch whose \
-             backend kind declares support; declaring them yourself works too, one \
-             directly above each such backend."
+             directly above each backend: stamp mode for kinds that declare \
+             user-metadata support, sanitize mode for kinds that decline it. This \
+             covers writes fabricated by the copy/rename fallback without stamping \
+             a backend that declines the host's stamp.\n\nThe fix is two edits, not \
+             one: delete the layer's table AND re-point whatever named it — `root`, \
+             another layer's `inner`, or a router's `children` entry — at the layer \
+             it wrapped. Deleting the table alone leaves a dangling reference and a \
+             second startup failure that does not mention attribution. An instance \
+             in the required mode is then placed on every backend branch; declaring \
+             them yourself works too, one directly above each backend."
         ),
     ))
 }
@@ -601,7 +635,7 @@ fn chain_reaches_fork<'a>(graph: &Graph<'a>, start: &'a str) -> Option<&'a str> 
 /// `None` when the branch below does not resolve — a `inner` naming nothing, a
 /// cycle. That is a different error, and the Stack builder describes it far better
 /// than a placement message about its symptom would.
-fn remedy(graph: &Graph<'_>, inner: &str) -> Option<String> {
+fn remedy(graph: &Graph<'_>, name: &str, inner: &str) -> Option<String> {
     // Above a fork — directly, or through wrappers of its own, which is the shape a
     // graph written for the previous layout has. It covers the whole subtree,
     // including branches that must not be stamped, and where it belongs depends on
@@ -620,59 +654,55 @@ fn remedy(graph: &Graph<'_>, inner: &str) -> Option<String> {
     // preempt it and be wrong besides: an unregistered kind may well be a backend
     // whose plugin is simply not installed.
     graph.is_backend(end.terminal).then_some(())?;
-    Some(if graph.declared.carries_attribution(end.kind) {
-        format!("belongs directly above '{}'", end.terminal)
-    } else {
-        format!(
-            "sits over '{}', whose kind declares no user-metadata support \
-             (supports_user_metadata = false); that branch takes no attribution \
-             layer at all",
-            end.terminal
-        )
-    })
+    let expected = graph.declared.mode_for(end.kind);
+    if end.terminal == inner && declared_mode(&graph.config.layers[name]).ok() != Some(expected) {
+        return Some(match expected {
+            AttributionMode::Sanitize => format!(
+                "sits over '{}', whose kind declares no user-metadata support \
+                 (supports_user_metadata = false); an attribution layer there must \
+                 declare mode = \"sanitize\"",
+                end.terminal
+            ),
+            AttributionMode::Stamp => format!(
+                "sits over '{}', whose kind declares user-metadata support; an \
+                 attribution layer there must be in stamp mode (omit mode, or set \
+                 mode = \"stamp\")",
+                end.terminal
+            ),
+        });
+    }
+    Some(format!(
+        "belongs directly above '{}', in {} mode",
+        end.terminal,
+        expected.as_config_str()
+    ))
 }
 
-/// Guarantee that every branch which *can* carry attribution has an instance
-/// **directly above its backend**, splicing one in where the declared graph does
-/// not.
+/// Guarantee that every backend branch has exactly one attribution instance
+/// **directly above its backend**, splicing one in where the declared graph does not.
 ///
 /// A branch is a fork's child, or — for a graph whose root chain reaches no fork —
-/// the root chain itself. A branch's backend is the layer its chain of `inner`
-/// links terminates at. A branch whose backend kind declares no user-metadata
-/// support is left alone: the omission there is the design, not an oversight, and
-/// an instance would, under the default `user_metadata` strategy, stamp the
-/// host's reserved key into writes whose caller asked for none, against a kind
-/// that declined to receive it.
+/// the root chain itself. Its backend is the layer its chain of `inner` links
+/// terminates at. Kinds declaring `supports_user_metadata = true` take stamp mode;
+/// kinds declaring `false` or leaving support unset take `mode = "sanitize"`.
+/// Sanitize mode strips inbound reserved keys under both supported strategies
+/// without stamping, asserting, harvesting or hiding; removals, extensions and
+/// results pass through unchanged.
 ///
-/// The emitted graph does not depend on layer iteration order: branches are
-/// visited in a deterministic order, and each interposed layer is named for the
-/// backend it wraps.
+/// Position matters: an instance above a branch's `copy_rename_fallback` cannot
+/// intercept writes that wrapper fabricates below itself. Each instance belongs
+/// directly above the backend, below all other wrappers on the branch.
 ///
-/// **The test is position, not presence, and that is the whole point.** A
-/// presence-anywhere check fails twice over. A graph whose every branch
-/// legitimately omits attribution declares none at all, so a root-injecting guard
-/// would put one back over the router and restore — for exactly the deployments
-/// this layout exists to serve — the stamping the layout removed. And a graph
-/// declaring an instance high in a branch, above that branch's own
-/// `copy_rename_fallback`, would count as covered while its emulated copies went
-/// unattributed.
-///
-/// The guarantee is two-sided, but only one side writes. An instance declared
-/// anywhere other than directly above a capable backend makes this **refuse the
-/// graph**, naming the layer. It is not moved: rewriting an operator's declared
-/// graph turned out to be a defect generator, because a pass that writes can
-/// answer a configuration the Stack builder would have rejected with a working
-/// host instead, and a pass that only reads cannot. Otherwise the guarantee would be one-way, and a graph
-/// written for the previous layout, one wrapper at the root over the router, would
-/// keep it and go on stamping the very branches this exempts.
-///
-/// An already-correct branch is left untouched, so the result is canonical and
-/// running the pass over its own output changes nothing.
+/// A misplaced instance or one whose mode contradicts its backend's declaration
+/// refuses the graph, naming the layer. Declared layers are never moved or
+/// rewritten. An already-correct branch is left untouched, and running the pass
+/// over its own output changes nothing. Branches are visited in deterministic
+/// order, and each interposed layer is named for the backend it wraps.
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::InvalidArgument`] — the graph declares a reachable attribution
-///   layer somewhere other than directly above a capable backend.
+/// - [`ErrorCode::InvalidArgument`] — a reachable attribution layer has an invalid
+///   or contradictory mode, or is somewhere other than directly above a backend.
 pub fn ensure_branch_attribution(
     mut config: StackConfig,
     types: &HashMap<String, LayerType>,
@@ -711,7 +741,7 @@ pub fn ensure_branch_attribution(
     forks.sort();
 
     for branch in branches {
-        let Some((terminal, parent)) = placement(
+        let Some((terminal, parent, mode)) = placement(
             &Graph {
                 config: &config,
                 types,
@@ -724,10 +754,10 @@ pub fn ensure_branch_attribution(
         match parent {
             // A root that is itself the backend: the wrapper becomes the new root.
             None => {
-                let name = interpose_at_head(&mut config, &terminal);
+                let name = interpose_at_head(&mut config, &terminal, mode);
                 config.root = Some(name);
             }
-            Some(parent) => interpose_above(&mut config, &parent, &terminal),
+            Some(parent) => interpose_above(&mut config, &parent, &terminal, mode),
         }
     }
 
@@ -735,7 +765,7 @@ pub fn ensure_branch_attribution(
         let children = config.layers[&fork].children.clone();
         let mut rewritten = Vec::with_capacity(children.len());
         for child in children {
-            let Some((terminal, parent)) = placement(
+            let Some((terminal, parent, mode)) = placement(
                 &Graph {
                     config: &config,
                     types,
@@ -748,11 +778,11 @@ pub fn ensure_branch_attribution(
             };
             match parent {
                 // The child IS the backend, so the wrapper becomes the child.
-                None => rewritten.push(interpose_at_head(&mut config, &terminal)),
+                None => rewritten.push(interpose_at_head(&mut config, &terminal, mode)),
                 // The branch has wrappers of its own; the instance goes under
                 // them, directly over the backend.
                 Some(parent) => {
-                    interpose_above(&mut config, &parent, &terminal);
+                    interpose_above(&mut config, &parent, &terminal, mode);
                     rewritten.push(child);
                 }
             }
@@ -766,17 +796,14 @@ pub fn ensure_branch_attribution(
     Ok(config)
 }
 
-/// Where a wrapper is needed on the branch at `start`, as `(backend, parent)`.
-/// `None` when the branch is not a backend branch, when its backend cannot carry
-/// attribution, or when the layer directly above that backend already is one.
-fn placement(graph: &Graph<'_>, start: &str) -> Option<(String, Option<String>)> {
+/// Where a wrapper is needed on the branch at `start`, as `(backend, parent, mode)`.
+/// `None` when the branch is not a backend branch or the layer directly above
+/// that backend already is an attribution instance.
+fn placement(graph: &Graph<'_>, start: &str) -> Option<(String, Option<String>, AttributionMode)> {
     let end = branch_end(graph, start)?;
     // A terminal that is itself an attribution layer is not a backend; wrapping it
     // would stack one instance on another over nothing.
-    if !graph.is_backend(end.terminal)
-        || end.kind == ATTRIBUTION_KIND
-        || !graph.declared.carries_attribution(end.kind)
-    {
+    if !graph.is_backend(end.terminal) || end.kind == ATTRIBUTION_KIND {
         return None;
     }
     let covered = end
@@ -786,29 +813,45 @@ fn placement(graph: &Graph<'_>, start: &str) -> Option<(String, Option<String>)>
     if covered {
         return None;
     }
-    Some((end.terminal.to_string(), end.parent.map(str::to_string)))
+    Some((
+        end.terminal.to_string(),
+        end.parent.map(str::to_string),
+        graph.declared.mode_for(end.kind),
+    ))
 }
 
 /// Insert a wrapper over `backend` and return its name, for a caller that will
 /// re-point a fork's child at it.
-fn interpose_at_head(config: &mut StackConfig, backend: &str) -> String {
+fn interpose_at_head(config: &mut StackConfig, backend: &str, mode: AttributionMode) -> String {
     let name = interposed_name(config, backend);
-    tracing::info!(
-        target: "ovstorage::attribution",
-        layer = %name,
-        backend = %backend,
-        "placed an attribution layer over a backend that declared none",
-    );
-    config.layers.insert(
-        name.clone(),
-        ovstorage::host::wrapper_layer(ATTRIBUTION_KIND, backend),
-    );
+    let mut table = ovstorage::host::wrapper_layer(ATTRIBUTION_KIND, backend);
+    match mode {
+        AttributionMode::Stamp => tracing::info!(
+            target: "ovstorage::attribution",
+            layer = %name,
+            backend = %backend,
+            "placed an attribution layer over a backend that declared none",
+        ),
+        AttributionMode::Sanitize => {
+            table.config.insert(
+                ATTRIBUTION_MODE_KEY.to_string(),
+                toml::Value::String("sanitize".to_string()),
+            );
+            tracing::info!(
+                target: "ovstorage::attribution",
+                layer = %name,
+                backend = %backend,
+                "placed a sanitize-mode attribution layer over a backend that declines the stamp",
+            );
+        }
+    }
+    config.layers.insert(name.clone(), table);
     name
 }
 
 /// Splice a wrapper between `parent` and its `inner`, `backend`.
-fn interpose_above(config: &mut StackConfig, parent: &str, backend: &str) {
-    let name = interpose_at_head(config, backend);
+fn interpose_above(config: &mut StackConfig, parent: &str, backend: &str, mode: AttributionMode) {
+    let name = interpose_at_head(config, backend, mode);
     config
         .layers
         .get_mut(parent)
@@ -817,17 +860,15 @@ fn interpose_above(config: &mut StackConfig, parent: &str, backend: &str) {
 }
 
 /// Add the shared remote-host wrapper factories and guarantee the listener's
-/// auth-free inner stack carries attribution on every branch that can hold it
+/// auth-free inner stack has attribution in the required mode on every backend branch
 /// ([`ensure_branch_attribution`]). Broker and REST supply only their attribution
 /// strategy and host-specific override factories.
 /// # Errors
 ///
-/// - [`ErrorCode::NotConfigured`] — `strategy` is not implemented. Checked here
-///   rather than left to wrapper construction, which a graph with no
-///   attribution-carrying branch never reaches.
+/// - [`ErrorCode::NotConfigured`] — `strategy` is not implemented.
 /// - [`ErrorCode::InvalidArgument`] — the graph declares a reachable attribution
-///   layer somewhere other than directly above a backend that can carry the
-///   reserved key ([`ensure_branch_attribution`]).
+///   layer in an invalid mode or somewhere other than directly above a backend
+///   ([`ensure_branch_attribution`]).
 pub fn prepare_listener_inner_stack(
     stack_config: StackConfig,
     mut factories: Vec<LoadedLayerFactory>,
@@ -851,12 +892,8 @@ pub fn prepare_listener_inner_stack(
     factories.push(LoadedLayerFactory::Wrapper(Arc::new(
         AttributionWrapperFactory::new(strategy),
     )));
-    // Validate the process-wide strategy once, independent of the graph. The
-    // strategy's only other check is inside `AttributionWrapperFactory`, which runs
-    // when a graph instantiates a wrapper — and a host whose every branch declares
-    // no user-metadata support instantiates none. Without this, `external_db` would
-    // boot such a host silently on a strategy documented as unimplemented, which is
-    // exactly the deployment that composes no wrapper at all.
+    // Validate the process-wide strategy before constructing any wrapper,
+    // including for graphs with no backend branches.
     AttributionLayer::new(strategy)?;
     let types = layer_types(&factories);
     let declared = UserMetadataKinds::from_factories(&factories);
@@ -1188,14 +1225,9 @@ target = "high"
 "#,
     ];
 
-    /// The whole point of the per-branch layout: a graph whose every branch
-    /// legitimately omits attribution declares none at all, and the guarantee
-    /// must NOT answer that by putting one back over the router. A presence-
-    /// anywhere, inject-at-root guard does exactly that, which would restore
-    /// stamping — and with it the `Unsupported` on every Nucleus write — for the
-    /// deployment this layout exists to serve.
+    /// Declining branches sanitize inbound keys without receiving a stamp.
     #[test]
-    fn a_graph_whose_every_branch_declines_attribution_gains_none() {
+    fn a_graph_whose_every_branch_declines_attribution_gains_sanitize_instances() {
         let config = accepted(
             r#"
 [ovstorage]
@@ -1211,24 +1243,34 @@ kind = "nucleus"
         );
 
         assert_eq!(config.root.as_deref(), Some("router"));
-        assert!(
-            !config
-                .layers
-                .values()
-                .any(|table| table.kind.as_deref() == Some(ATTRIBUTION_KIND)),
-            "no attribution layer may be injected when every branch declines it"
-        );
         assert_eq!(
             config.layers["router"].children,
-            vec!["nucleus".to_string()]
+            vec!["attribution_nucleus".to_string()]
+        );
+        assert_eq!(
+            config.layers["attribution_nucleus"].inner.as_deref(),
+            Some("nucleus")
+        );
+        let instances: Vec<_> = config
+            .layers
+            .values()
+            .filter(|table| table.kind.as_deref() == Some(ATTRIBUTION_KIND))
+            .collect();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(
+            instances[0].config[ATTRIBUTION_MODE_KEY],
+            toml::Value::String("sanitize".into())
+        );
+        assert!(
+            instances
+                .iter()
+                .all(|table| declared_mode(table).unwrap() == AttributionMode::Sanitize)
         );
     }
 
-    /// A branch that can carry attribution and does not declare it gets a
-    /// wrapper interposed between the router and the backend — and its sibling
-    /// that cannot carry it is left alone in the same pass.
+    /// Sibling branches each get the mode their backend kind declares.
     #[test]
-    fn a_capable_branch_gains_a_wrapper_and_its_sibling_does_not() {
+    fn a_capable_branch_gains_stamp_and_its_declining_sibling_gains_sanitize() {
         let config = accepted(
             r#"
 [ovstorage]
@@ -1250,7 +1292,23 @@ kind = "opendal"
         children.sort();
         assert_eq!(
             children,
-            vec!["attribution_s3".to_string(), "opendal".to_string()]
+            vec![
+                "attribution_opendal".to_string(),
+                "attribution_s3".to_string()
+            ]
+        );
+        assert_eq!(
+            config.layers["attribution_opendal"].inner.as_deref(),
+            Some("opendal")
+        );
+        assert_eq!(
+            config.layers["attribution_opendal"].config[ATTRIBUTION_MODE_KEY],
+            toml::Value::String("sanitize".into())
+        );
+        assert!(
+            !config.layers["attribution_s3"]
+                .config
+                .contains_key(ATTRIBUTION_MODE_KEY)
         );
         assert_eq!(config.layers["attribution_s3"].inner.as_deref(), Some("s3"));
         assert_eq!(
@@ -1328,10 +1386,9 @@ kind = "s3"
         assert_eq!(config.layers["attribution_s3"].inner.as_deref(), Some("s3"));
     }
 
-    /// ... and a forkless graph terminating at a backend that cannot carry the
-    /// key gains nothing, for the same reason the router case does not.
+    /// A forkless declining branch takes a sanitize instance under its wrappers.
     #[test]
-    fn a_forkless_incapable_graph_gains_nothing() {
+    fn a_forkless_incapable_graph_gains_a_sanitize_instance() {
         let config = accepted(
             r#"
 [ovstorage]
@@ -1347,17 +1404,21 @@ kind = "nucleus"
         );
 
         assert_eq!(config.root.as_deref(), Some("retry"));
-        assert!(
-            !config
-                .layers
-                .values()
-                .any(|table| table.kind.as_deref() == Some(ATTRIBUTION_KIND))
+        assert_eq!(
+            config.layers["retry"].inner.as_deref(),
+            Some("attribution_nucleus")
+        );
+        assert_eq!(
+            config.layers["attribution_nucleus"].inner.as_deref(),
+            Some("nucleus")
+        );
+        assert_eq!(
+            config.layers["attribution_nucleus"].config[ATTRIBUTION_MODE_KEY],
+            toml::Value::String("sanitize".into())
         );
     }
 
-    /// A branch reaching a nested router is not a backend branch: one wrapper
-    /// there would front a whole subtree, including subtree branches that must
-    /// not be stamped. The nested router's own children take wrappers instead.
+    /// A nested router's children each receive their own attribution instance.
     #[test]
     fn a_branch_reaching_a_nested_router_takes_no_wrapper_but_its_children_do() {
         let config = accepted(
@@ -1386,11 +1447,15 @@ kind = "nucleus"
         );
 
         assert_eq!(config.layers["outer"].children, vec!["hop".to_string()]);
+        assert_eq!(config.layers["hop"].inner.as_deref(), Some("inner_router"));
         let mut inner = config.layers["inner_router"].children.clone();
         inner.sort();
         assert_eq!(
             inner,
-            vec!["attribution_s3".to_string(), "nucleus".to_string()]
+            vec![
+                "attribution_nucleus".to_string(),
+                "attribution_s3".to_string()
+            ]
         );
         assert_eq!(
             config
@@ -1398,8 +1463,8 @@ kind = "nucleus"
                 .values()
                 .filter(|table| table.kind.as_deref() == Some(ATTRIBUTION_KIND))
                 .count(),
-            1,
-            "exactly one wrapper, on the one branch that can carry it"
+            2,
+            "exactly one wrapper per backend branch"
         );
     }
 
@@ -1656,13 +1721,9 @@ kind = "s3"
         );
     }
 
-    /// Declaring an instance directly above a `nucleus`/`opendal`/`http` branch is
-    /// the most likely hand-edit after reading "declaring them yourself works too,
-    /// one directly above each capable backend" — the operator applies it to every
-    /// branch. The message must say that branch takes no layer at all, rather than
-    /// pointing them somewhere else to put it.
+    /// A default stamp instance over a declining kind requires sanitize mode.
     #[test]
-    fn an_instance_over_an_incapable_backend_is_told_it_belongs_nowhere() {
+    fn an_instance_over_an_incapable_backend_is_told_to_declare_sanitize_mode() {
         let message = refused(
             r#"
 [ovstorage]
@@ -1691,13 +1752,112 @@ kind = "s3"
             message.contains(
                 "'attribution_nucleus' sits over 'nucleus', whose kind declares no \
                               user-metadata support (supports_user_metadata = false); \
-                              that branch takes no attribution layer at all"
+                              an attribution layer there must declare mode = \"sanitize\""
             ),
-            "the operator must be told the branch takes none, not moved: {message}"
+            "the operator must be told which mode the branch requires: {message}"
         );
         assert!(
             !message.contains("'attribution_s3'"),
             "the correctly-placed sibling must not be named: {message}"
+        );
+    }
+
+    #[test]
+    fn a_sanitize_instance_over_a_carrying_backend_is_refused_and_told_stamp_mode() {
+        let message = refused(
+            r#"
+[ovstorage]
+root = "mine"
+[ovstorage.layers.mine]
+kind = "attribution"
+inner = "s3"
+mode = "sanitize"
+[ovstorage.layers.s3]
+kind = "s3"
+"#,
+        );
+        assert!(message.contains("'mine' sits over 's3'"), "{message}");
+        assert!(
+            message.contains("must be in stamp mode (omit mode, or set mode = \"stamp\")"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_declared_sanitize_instance_over_a_declining_backend_is_accepted_untouched() {
+        let before = parse(
+            r#"
+[ovstorage]
+root = "mine"
+[ovstorage.layers.mine]
+kind = "attribution"
+inner = "nucleus"
+mode = "sanitize"
+[ovstorage.layers.nucleus]
+kind = "nucleus"
+"#,
+        );
+        let after = ensure_branch_attribution(before.clone(), &types(), &declared()).unwrap();
+        assert_eq!(after.root.as_deref(), Some("mine"));
+        assert_eq!(
+            after
+                .layers
+                .values()
+                .filter(|table| table.kind.as_deref() == Some(ATTRIBUTION_KIND))
+                .count(),
+            1
+        );
+        assert_eq!(before.root, after.root);
+        assert_eq!(before.layers, after.layers);
+        assert_eq!(before.connections, after.connections);
+    }
+
+    #[test]
+    fn an_unknown_attribution_mode_is_refused() {
+        for value in ["\"unknown\"", "true", "42", "[\"sanitize\"]"] {
+            let message = refused(&format!(
+                r#"
+[ovstorage]
+root = "mine"
+[ovstorage.layers.mine]
+kind = "attribution"
+inner = "nucleus"
+mode = {value}
+[ovstorage.layers.nucleus]
+kind = "nucleus"
+"#
+            ));
+            assert!(message.contains("'mine' declares mode = '"), "{message}");
+            assert!(
+                message.contains("which is not one of \"stamp\" or \"sanitize\""),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backend_with_no_metadata_declaration_gets_sanitize_mode() {
+        let config = ensure_branch_attribution(
+            parse(
+                r#"
+[ovstorage]
+root = "http"
+[ovstorage.layers.http]
+kind = "http"
+"#,
+            ),
+            &types(),
+            &UserMetadataKinds::default(),
+        )
+        .unwrap();
+        assert_eq!(config.root.as_deref(), Some("attribution_http"));
+        assert_eq!(
+            config.layers["attribution_http"].inner.as_deref(),
+            Some("http")
+        );
+        assert_eq!(
+            config.layers["attribution_http"].config[ATTRIBUTION_MODE_KEY],
+            toml::Value::String("sanitize".into())
         );
     }
 
@@ -1841,14 +2001,11 @@ kind = "nucleus"
             config.layers["attribution_file"].inner.as_deref(),
             Some("file")
         );
-        // The orphan keeps its child here only because `nucleus` declines — not
-        // because orphans are skipped. Branch collection is not reachability-
-        // filtered, so an orphan fronting a CAPABLE backend does get a wrapper.
-        // Recorded rather than asserted away: it affects nothing, since nothing
-        // routes through it, and the pass warns about the result on a later run.
+        // Branch collection includes orphan routers, so their children also get
+        // instances. Nothing routes through them; a later pass warns about them.
         assert_eq!(
             config.layers["orphan_router"].children,
-            vec!["nucleus".to_string()]
+            vec!["attribution_nucleus".to_string()]
         );
 
         let capable_orphan = accepted(
@@ -2297,7 +2454,7 @@ kind = "router"
     /// The same property spelled out on one concrete graph, for a reader who wants
     /// to see the shape rather than the corpus.
     #[test]
-    fn the_pass_is_idempotent_over_its_own_output() {
+    fn the_pass_is_idempotent_over_a_graph_with_both_modes() {
         let graph = r#"
 [ovstorage]
 root = "router"
@@ -2313,6 +2470,15 @@ kind = "s3"
 kind = "nucleus"
 "#;
         let once = accepted(graph);
+        assert_eq!(
+            once.layers["attribution_nucleus"].config[ATTRIBUTION_MODE_KEY],
+            toml::Value::String("sanitize".into())
+        );
+        assert!(
+            !once.layers["attribution_s3"]
+                .config
+                .contains_key(ATTRIBUTION_MODE_KEY)
+        );
         let twice =
             ensure_branch_attribution(once.clone(), &types(), &declared()).expect("accepted");
         assert_eq!(once.root, twice.root);
@@ -2448,30 +2614,25 @@ kind = "s3"
             top,
             vec![
                 "a".to_string(),
+                "attribution_nucleus".to_string(),
                 "b".to_string(),
-                "deep".to_string(),
-                "nucleus".to_string()
+                "deep".to_string()
             ],
-            "the nested router and the nucleus branch keep their own names"
+            "the nested router keeps its name and the declining branch gains sanitize"
         );
         let mut deep = config.layers["deep"].children.clone();
         deep.sort();
         assert_eq!(
             deep,
-            vec!["attribution_azure".to_string(), "opendal".to_string()]
+            vec![
+                "attribution_azure".to_string(),
+                "attribution_opendal".to_string()
+            ]
         );
     }
 
-    /// `external_db` is documented as unimplemented and as refusing startup. Its
-    /// other check runs when a graph instantiates an attribution wrapper — and a
-    /// host whose every branch declares no user-metadata support instantiates none,
-    /// which is exactly the deployment that composes no wrapper at all. Without the
-    /// eager check such a host boots silently on a strategy that attributes
-    /// nothing.
-    ///
-    /// The graph below carries a `nucleus` branch and nothing else, so it is the
-    /// shape that used to slip through; the mixed graph is the shape that always
-    /// refused, kept so a regression cannot pass by disabling the check entirely.
+    /// Unsupported strategies refuse before placement for both declining and
+    /// carrying branches.
     #[test]
     fn external_db_refuses_whether_or_not_a_branch_carries_attribution() {
         let deny_listed_only = parse(
@@ -2592,11 +2753,22 @@ kind = "nucleus"
             "nucleus is routed to directly"
         );
 
-        // And the whole thing is a graph the guarantee accepts unchanged.
+        assert!(
+            layers
+                .iter()
+                .filter(|(_, table)| table.kind.as_deref() == Some(ATTRIBUTION_KIND))
+                .all(|(_, table)| !table.config.contains_key(ATTRIBUTION_MODE_KEY)),
+            "the router emitter produces only default stamp instances"
+        );
+
+        // Placement accepts the emitted graph and adds the declining instance.
         let mut config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("router".into()),
             layers: layers.into_iter().collect(),
             connections: Vec::new(),
+            ..Default::default()
         };
         config.layers.insert(
             "attribution_s3".into(),
@@ -2612,7 +2784,20 @@ kind = "nucleus"
             &declared().with("attribution_s3", true),
         )
         .expect("the emitted graph is accepted");
-        assert_eq!(after.layers.len(), config.layers.len());
+        assert_eq!(after.layers.len(), config.layers.len() + 1);
+        assert_eq!(
+            after.layers["attribution_nucleus"].inner.as_deref(),
+            Some("nucleus")
+        );
+        assert_eq!(
+            after.layers["attribution_nucleus"].config[ATTRIBUTION_MODE_KEY],
+            toml::Value::String("sanitize".into())
+        );
+        for (name, table) in &config.layers {
+            if name != "router" {
+                assert_eq!(&after.layers[name], table);
+            }
+        }
     }
 
     /// The graph the operator guide prints as its worked example must be one the
@@ -2661,21 +2846,23 @@ kind = "s3"
         );
     }
 
-    /// A kind carries the wrapper when — and only when — something declared that
-    /// it can. A kind nobody declared for gets no wrapper, which is the whole
-    /// difference between asking the plugin and consulting a list the host wrote:
-    /// a list has to guess for a kind it has never seen, and the guess that used
-    /// to be made here put a stamp on backends that would refuse it.
+    /// Only kinds explicitly declaring user-metadata support take stamp mode.
     #[test]
     fn only_a_declared_kind_carries_a_wrapper() {
         let declared = declared();
+        assert_eq!(
+            declared.mode_for("some-third-party-kind"),
+            AttributionMode::Sanitize
+        );
         for kind in ["nucleus", "opendal", "http"] {
+            assert_eq!(declared.mode_for(kind), AttributionMode::Sanitize);
             assert!(
                 !declared.carries_attribution(kind),
                 "{kind} declares no user-metadata support and must decline"
             );
         }
         for kind in ["file", "s3", "gcs", "azure"] {
+            assert_eq!(declared.mode_for(kind), AttributionMode::Stamp);
             assert!(
                 declared.carries_attribution(kind),
                 "the fixture declares user-metadata support for {kind}, so it must carry"

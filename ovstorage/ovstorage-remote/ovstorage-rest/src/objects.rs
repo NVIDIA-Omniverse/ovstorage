@@ -23,6 +23,8 @@ use super::*;
 /// Read an object's bytes; the gateway may respond `307` with an
 /// upstream `Location` and `X-OV-Audit-Id` when the backend prefers
 /// the client fetch directly.
+/// GCS redirects carrying a generation precondition are followed server-side
+/// because a `Location` alone cannot preserve their required request header.
 ///
 /// An optional `If-Match: "<etag>"` header (RFC 7232) refuses the
 /// read unless the target's current etag matches. The etag MAY be
@@ -45,6 +47,7 @@ use super::*;
         (status = 403, body = schema::ErrorEnvelope, description = "The backend's redirect carries a credential broader than this request and `redirect_credential_disclosure` is `refuse`, with no follower in the graph to fetch the bytes instead"),
         (status = 404, body = schema::ErrorEnvelope, description = "Object not found at the given address"),
         (status = 412, body = schema::ErrorEnvelope, description = "If-Match precondition failed"),
+        (status = 501, body = schema::ErrorEnvelope, description = "A GCS generation precondition requires a redirect follower in the gateway graph"),
     ),
 )]
 pub(crate) async fn read_object(
@@ -69,6 +72,8 @@ pub(crate) async fn read_object(
     // below as HTTP 307) instead of being proxied — unless the operator's
     // `redirect_credential_disclosure` refuses that redirect's credential, in
     // which case the follower fetches the object and this handler streams it.
+    // GCS generation preconditions also require server-side following because
+    // the Location-only response cannot preserve their request header.
     let request = cx.request(ReadRequest {
         address,
         options: opts,
@@ -85,6 +90,17 @@ pub(crate) async fn read_object(
             axum::body::Body::from_stream(body_stream).into_response()
         }
         Ok(ReadResult::Redirect(redirect)) => {
+            // The configured follower preserves this header by fetching the
+            // bytes. A graph without that follower must refuse the read rather
+            // than hand out a URL that loses the precondition or its signature.
+            if redirect.request.headers.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case(ovstorage::GCS_IF_GENERATION_MATCH_HEADER)
+            }) {
+                return error_response(Error::new(
+                    ErrorCode::Unsupported,
+                    "GCS pinned reads require a redirect follower to preserve the generation header",
+                ));
+            }
             // Out-edge guard. The in-graph follower applies the same policy
             // first and can degrade gracefully, fetching the bytes itself; this
             // fires only where the operator's graph has no follower, or one that
@@ -294,7 +310,7 @@ pub(crate) async fn delete_object(
     tag = "objects",
     params(
         ("address" = String, Query, description = "Object to stat"),
-        ("full_metadata" = Option<bool>, Query, description = "Include user metadata (may require an extra backend call on listing-backed stat implementations)"),
+        ("full_metadata" = Option<bool>, Query, description = "Request size, modification time, etag, permissions and last writer."),
         ("versioned_address" = Option<bool>, Query, description = "Populate `versioned_address`, paying for the version lookup where it is not free"),
     ),
     responses(
@@ -311,7 +327,7 @@ pub(crate) async fn stat_object(
         Ok(address) => address,
         Err(error) => return error_response(error),
     };
-    let full_metadata = match bool_param(&params, "full_metadata") {
+    let fields = match requested_info_fields(&params) {
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
@@ -324,7 +340,7 @@ pub(crate) async fn stat_object(
         &cx,
         address,
         StatOptions {
-            full_metadata,
+            fields,
             versioned_address,
         },
     )
@@ -381,8 +397,9 @@ async fn stat_object_or_directory(
     params(
         ("prefix" = String, Query, description = "Address prefix to list under"),
         ("recursive" = Option<bool>, Query, description = "Walk all descendants, not just immediate children"),
-        ("full_metadata" = Option<bool>, Query, description = "Populate per-item user metadata"),
+        ("full_metadata" = Option<bool>, Query, description = "Request size, modification time, etag, permissions and last writer."),
         ("versioned_address" = Option<bool>, Query, description = "Populate `versioned_address`, paying for the version lookup where it is not free"),
+        ("max_results" = Option<u32>, Query, description = "Upper bound on returned entries (default 10000); `truncated` reports when the listing continued past it"),
     ),
     responses((status = 200, body = schema::ObjectInfoList)),
 )]
@@ -399,12 +416,16 @@ pub(crate) async fn list_objects(
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
-    let full_metadata = match bool_param(&params, "full_metadata") {
+    let fields = match requested_info_fields(&params) {
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
     let versioned_address = match bool_param(&params, "versioned_address") {
         Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    let max_results = match u32_param(&params, "max_results") {
+        Ok(value) => value.map_or(DEFAULT_LIST_MAX_RESULTS, |n| n as usize),
         Err(error) => return error_response(error),
     };
     // Pass the prefix into the Stack as the caller wrote it. The trailing
@@ -417,18 +438,30 @@ pub(crate) async fn list_objects(
         prefix,
         options: ListOptions {
             recursive,
-            full_metadata,
+            fields,
             versioned_address,
-            ..ListOptions::default()
         },
     });
-    let items = match stack.list(request, None).await {
-        Ok(page) => page.items,
+    let stream = match stack.list_stream(request, None).await {
+        Ok(stream) => stream,
         Err(error) => return error_response(error),
     };
-    let visible: Vec<schema::ObjectInfoResponse> = items.iter().map(to_object_info).collect();
-    Json(schema::ObjectInfoList { items: visible }).into_response()
+    let listing = match ovstorage::collect_list_stream(stream, max_results).await {
+        Ok(listing) => listing,
+        Err(error) => return error_response(error),
+    };
+    let visible: Vec<schema::ObjectInfoResponse> =
+        listing.items.iter().map(to_object_info).collect();
+    Json(schema::ObjectInfoList {
+        items: visible,
+        truncated: listing.truncated,
+    })
+    .into_response()
 }
+
+/// Entries a bounded listing response carries when the caller names no
+/// `max_results`. Larger listings report `truncated: true`.
+const DEFAULT_LIST_MAX_RESULTS: usize = 10_000;
 
 /// List an object's version history; empty on backends without
 /// `capabilities.supports_version_listing`.
@@ -438,8 +471,7 @@ pub(crate) async fn list_objects(
     tag = "objects",
     params(
         ("address" = String, Query, description = "Object whose versions to list"),
-        ("max_results" = Option<u32>, Query, description = "Page size cap"),
-        ("page_token" = Option<String>, Query, description = "Continuation token from a prior page"),
+        ("max_results" = Option<u32>, Query, description = "Upper bound on returned versions (default 10000); `truncated` reports when the history continued past it"),
     ),
     responses((status = 200, body = schema::VersionList)),
 )]
@@ -453,20 +485,21 @@ pub(crate) async fn list_versions(
         Err(error) => return error_response(error),
     };
     let max_results = match u32_param(&params, "max_results") {
-        Ok(value) => value,
+        Ok(value) => value.map_or(DEFAULT_LIST_MAX_RESULTS, |n| n as usize),
         Err(error) => return error_response(error),
-    };
-    let opts = ListVersionsOptions {
-        max_results,
-        page_token: params.get("page_token").cloned(),
     };
     let request = cx.request(ListVersionsRequest {
         address,
-        options: opts,
+        options: ListVersionsOptions::default(),
     });
-    match stack.list_versions(request, None).await {
-        Ok(page) => Json(schema::VersionList {
-            items: page.items.iter().map(to_version_info).collect(),
+    let stream = match stack.list_versions(request, None).await {
+        Ok(stream) => stream,
+        Err(error) => return error_response(error),
+    };
+    match ovstorage::collect_list_stream(stream, max_results).await {
+        Ok(listing) => Json(schema::VersionList {
+            items: listing.items.iter().map(to_version_info).collect(),
+            truncated: listing.truncated,
         })
         .into_response(),
         Err(error) => error_response(error),
@@ -870,9 +903,11 @@ pub(crate) async fn get_capabilities(
 pub(crate) async fn list_address_roots(State(stack): State<Arc<Stack>>, cx: CallCx) -> Response {
     // The auth layer gates this slot (ListAddressRoots pre-check + per-root
     // Read/List filter) off the principal it resolves from the gathered
-    // credential; the alias wrapper below it projects the
-    // snapshot (visibility filtering, alias-root synthesis). The handler only
-    // gathers the credential and reshapes each surviving root.
+    // credential; the alias wrapper below it projects the snapshot
+    // (alias-root synthesis) and the hide layer marks roots as Hidden.
+    // Suppressed roots are carried through as a visibility marker; omission
+    // is the authorization layer's responsibility. The handler only gathers
+    // the credential and reshapes each surviving root.
     let roots = match stack.list_address_roots(&cx.extensions(), None).await {
         Ok((snapshot, _updates)) => snapshot
             .roots
@@ -904,7 +939,7 @@ pub(crate) async fn list_backend_kinds(
     // `ListBackendKinds` off listener auth. Plugin auth routes the gate through
     // its retained Layer's `list_kinds` slot for its authorization side effect.
     let extensions = cx.extensions();
-    let authorized = auth_layer.authorize_list_backend_kinds(&extensions);
+    let authorized = auth_layer.authorize_list_backend_kinds(&extensions).await;
     if let Err(error) = authorized {
         return error_response(error);
     }
@@ -914,9 +949,9 @@ pub(crate) async fn list_backend_kinds(
     .into_response()
 }
 
-/// Stream directory change events as SSE; pass the latest `cursor`
-/// as `since` to resume. A `lapsed` event signals the client should
-/// re-list before resuming.
+/// Stream directory change events as SSE. A `lapsed` event signals that
+/// continuity was lost and the client should re-list before trusting the
+/// stream again; the backend owns any reconnection.
 #[utoipa::path(
     get,
     path = "/v1/objects:watch-directory",
@@ -925,7 +960,6 @@ pub(crate) async fn list_backend_kinds(
         ("prefix" = String, Query, description = "Directory prefix to watch"),
         ("recursive" = Option<bool>, Query, description = "Include changes in subdirectories"),
         ("include_metadata_changes" = Option<bool>, Query, description = "Emit events for metadata-only changes (default: bytes-changing events only)"),
-        ("since" = Option<String>, Query, description = "Resume cursor from a previous watch session"),
         ("poll_interval_ms" = Option<u64>, Query, description = "Polling cadence for backends without push notifications (default 1000ms)"),
     ),
     responses((status = 200, description = "SSE stream of ChangeEventResponse JSON frames", body = schema::ChangeEventResponse, content_type = "text/event-stream")),
@@ -954,9 +988,6 @@ pub(crate) async fn watch_directory_sse(
     let opts = WatchDirectoryOptions {
         recursive,
         include_metadata_changes,
-        since: params
-            .get("since")
-            .map(|v| WatchDirectoryCursor(v.as_bytes().to_vec())),
         poll_interval: Duration::from_millis(poll_interval_ms),
     };
     // Pass the prefix into the Stack as the caller wrote it: the authz Layer

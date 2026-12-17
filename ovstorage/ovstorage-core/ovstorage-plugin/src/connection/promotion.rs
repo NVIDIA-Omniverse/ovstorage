@@ -186,6 +186,7 @@ impl OperationEvidence {
     /// promotes — and the other arm is the one release builds take.
     fn installed_or_declined(&self, plugin: &'static str) -> bool {
         if !self.was_installed() {
+            // Error: a wiring bug no operation returns; the connection just stays unpromoted.
             tracing::error!(
                 plugin,
                 "promotion evidence was never installed around the operation; \

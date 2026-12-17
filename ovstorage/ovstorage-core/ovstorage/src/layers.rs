@@ -25,7 +25,6 @@ pub const REDIRECT_FOLLOWER_KIND: &str = "redirect_follower";
 pub const HUB_CACHE_KIND: &str = "hub_cache";
 
 pub const ALIAS_TO_METADATA_KEY: &str = "org.omniverse.ovstorage/alias-to";
-pub const ALIAS_VISIBILITY_METADATA_KEY: &str = "org.omniverse.ovstorage/alias-visibility";
 
 /// The factories available without loading a plugin.
 pub fn default_layer_factories() -> Vec<LoadedLayerFactory> {
@@ -74,17 +73,18 @@ mod tests {
         assert_eq!(descriptors[0].layer_type, LayerType::Backend);
     }
 
-    /// The built-in backend's `supports_user_metadata` declaration. A host reads
-    /// it to decide whether to compose an attribution layer over the `file`
-    /// branch, and this is the only backend in the plugin-free registry, so
-    /// nothing else pins it.
+    /// The built-in backend's `supports_user_metadata` declaration. Broker and
+    /// REST hosts read it to select sanitize-only attribution for the `file`
+    /// branch. This is the only backend in the plugin-free registry, so nothing
+    /// else pins it.
     #[test]
     fn the_file_backend_declares_no_user_metadata_support() {
         let descriptor = default_layer_factories()[0].descriptor();
         assert!(
             !descriptor.supports_user_metadata,
             "the file backend stores no user metadata and refuses a write that \
-             carries any, so a host must compose no attribution layer over that branch"
+             carries any, so broker and REST hosts must compose a sanitize-only \
+             attribution layer over that branch"
         );
     }
 }

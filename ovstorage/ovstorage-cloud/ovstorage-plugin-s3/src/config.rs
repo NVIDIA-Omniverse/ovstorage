@@ -9,6 +9,7 @@ use ovstorage_plugin::fallback::{ANONYMOUS_FALLBACK_KEY, is_anonymous_fallback_k
 use ovstorage_plugin::{
     ConfigField, ConfigFieldKind, ConfigValue, CredentialField, CredentialMethod, EnumSource,
     Error, ErrorCode, LayerConfig, Result, Url, address,
+    content_cache::{self, ContentCache},
 };
 
 /// SQS long-poll defaults shared by a parsed connection and a synthesized
@@ -24,6 +25,24 @@ pub enum CompatibilityProfile {
     R2,
     B2,
     Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyDestinationConditionals {
+    Honoured,
+    Dropped,
+    Unverified,
+}
+
+#[cfg(test)]
+impl CopyDestinationConditionals {
+    fn documentation_label(self) -> &'static str {
+        match self {
+            Self::Honoured => "Honoured natively",
+            Self::Dropped => "Dropped",
+            Self::Unverified => "Unverified",
+        }
+    }
 }
 
 impl CompatibilityProfile {
@@ -61,6 +80,30 @@ impl CompatibilityProfile {
         matches!(self, Self::Minio | Self::Custom)
     }
 
+    /// True when CopyObject is known to honour destination conditionals.
+    ///
+    /// AWS documents enforcement in aws-sdk-s3's `CopyObjectInput::if_none_match`:
+    /// 412 when the destination exists, or 409 for a concurrent write.
+    /// MinIO: `If-None-Match: *` overwrite is observed in a live prototype.
+    /// Dropped destination `If-Match` is inferred from `CopyObjectHandler` in
+    /// RELEASE.2025-10-15T17-29-55Z, which evaluates copy-source conditionals
+    /// without a destination precondition check; it is not live-verified.
+    /// R2, B2, and Custom are unverified and conservative.
+    /// A conservative `false` adds a destination HEAD; a wrong `true` can skip
+    /// a required refusal. Stores that drop the retained conditional headers
+    /// still have a race between the HEAD and CopyObject.
+    pub fn copy_honours_destination_conditionals(self) -> bool {
+        self.copy_destination_conditionals() == CopyDestinationConditionals::Honoured
+    }
+
+    fn copy_destination_conditionals(self) -> CopyDestinationConditionals {
+        match self {
+            Self::Aws => CopyDestinationConditionals::Honoured,
+            Self::Minio => CopyDestinationConditionals::Dropped,
+            Self::R2 | Self::B2 | Self::Custom => CopyDestinationConditionals::Unverified,
+        }
+    }
+
     /// SigV4 credential-scope region; R2/B2 require the literal `auto`.
     pub fn signing_region(self, configured: &str) -> &str {
         match self {
@@ -72,6 +115,7 @@ impl CompatibilityProfile {
 
 #[derive(Clone, Debug)]
 pub struct S3Config {
+    pub product_token: Option<String>,
     pub bucket: String,
     pub region: String,
     pub endpoint: Option<String>,
@@ -83,6 +127,7 @@ pub struct S3Config {
     pub sqs_max_messages: u32,
     pub sqs_wait_seconds: u32,
     pub sqs_visibility_timeout: u32,
+    pub content_cache: Option<ContentCache>,
     pub address_root: Url,
 }
 
@@ -485,7 +530,7 @@ pub(crate) fn encode_query_token(value: &str) -> String {
 }
 
 pub fn config_schema() -> Vec<ConfigField> {
-    vec![
+    let mut fields = vec![
         text_field(
             "bucket",
             "Bucket",
@@ -537,7 +582,9 @@ pub fn config_schema() -> Vec<ConfigField> {
             "AWS profile",
             false,
             None,
-            Some("Optional named profile in the AWS credential chain"),
+            Some(
+                "Optional profile label; part of the connection identity only. The credential `profile` field selects the shared-credentials section",
+            ),
             Some("prod"),
             true,
         ),
@@ -571,7 +618,9 @@ pub fn config_schema() -> Vec<ConfigField> {
             Some("Visibility timeout applied to received notification messages"),
             Some("30"),
         ),
-    ]
+    ];
+    fields.extend(content_cache::config_fields());
+    fields
 }
 
 pub fn credential_methods() -> Vec<CredentialMethod> {
@@ -610,21 +659,21 @@ pub fn credential_schema() -> Vec<CredentialField> {
             key: "aws_access_key_id".into(),
             display_name: "AWS access key ID".into(),
             default: Some("${AWS_ACCESS_KEY_ID}".into()),
-            help: Some("AWS access key id (defaults to $AWS_ACCESS_KEY_ID env var)".into()),
+            help: Some("AWS access key id; the plugin never reads $AWS_ACCESS_KEY_ID itself, so reference it as ${AWS_ACCESS_KEY_ID} to use it".into()),
             advanced: false,
         },
         CredentialField {
             key: "aws_secret_access_key".into(),
             display_name: "AWS secret access key".into(),
             default: Some("${AWS_SECRET_ACCESS_KEY}".into()),
-            help: Some("AWS secret access key (defaults to $AWS_SECRET_ACCESS_KEY env var)".into()),
+            help: Some("AWS secret access key; the plugin never reads $AWS_SECRET_ACCESS_KEY itself, so reference it as ${AWS_SECRET_ACCESS_KEY} to use it".into()),
             advanced: false,
         },
         CredentialField {
             key: "aws_session_token".into(),
             display_name: "AWS session token".into(),
             default: Some("${AWS_SESSION_TOKEN}".into()),
-            help: Some("STS session token (defaults to $AWS_SESSION_TOKEN env var)".into()),
+            help: Some("STS session token; the plugin never reads $AWS_SESSION_TOKEN itself, so reference it as ${AWS_SESSION_TOKEN} to use it".into()),
             advanced: false,
         },
         CredentialField {
@@ -750,8 +799,10 @@ pub fn parse_config(config: &HashMap<String, ConfigValue>) -> Result<S3Config> {
         1,
         43_200,
     )?;
+    let content_cache = ContentCache::from_config(config)?;
     let address_root = address::parse(&format!("s3://{bucket}/"))?;
     Ok(S3Config {
+        product_token: ovstorage_plugin::product_identity::product_token(config),
         bucket,
         region,
         endpoint,
@@ -763,6 +814,7 @@ pub fn parse_config(config: &HashMap<String, ConfigValue>) -> Result<S3Config> {
         sqs_max_messages,
         sqs_wait_seconds,
         sqs_visibility_timeout,
+        content_cache,
         address_root,
     })
 }
@@ -798,6 +850,7 @@ pub(crate) fn fallback_config(
     let address_root = address::parse(&format!("s3://{bucket}/"))?;
     let force_path_style = force_path_style || bucket.contains('.');
     Ok(S3Config {
+        product_token: None,
         region: region.to_string(),
         endpoint: endpoint.map(str::to_string),
         profile_name: None,
@@ -808,6 +861,7 @@ pub(crate) fn fallback_config(
         sqs_max_messages: DEFAULT_SQS_MAX_MESSAGES,
         sqs_wait_seconds: DEFAULT_SQS_WAIT_SECONDS,
         sqs_visibility_timeout: DEFAULT_SQS_VISIBILITY_TIMEOUT,
+        content_cache: None,
         address_root,
         bucket,
     })
@@ -1033,6 +1087,10 @@ fn fallback_endpoint(policy: &LayerConfig, layer_name: &str) -> Result<Option<Ur
             "must not carry a path; the bucket and key are addressed under the origin",
         ));
     }
+    // Validate the written origin before publishing it; the role's path check
+    // above runs before canonicalization can erase an encoded separator.
+    address::ConfigAddress::scope(&raw)
+        .map_err(|err| fallback_endpoint_refused(layer_name, err.message()))?;
     // `port()` is already `None` for the scheme default, and an IPv6 host
     // comes back bracketed, so the parts concatenate straight into a URL.
     let port = parsed
@@ -1264,8 +1322,139 @@ pub fn parse_s3_address(addr: &Url, configured_bucket: &str) -> Result<S3Address
 mod tests {
     use super::*;
 
+    #[test]
+    fn copy_destination_conditionals_are_trusted_only_for_aws() {
+        for (profile, expected) in [
+            (CompatibilityProfile::Aws, true),
+            (CompatibilityProfile::Minio, false),
+            (CompatibilityProfile::R2, false),
+            (CompatibilityProfile::B2, false),
+            (CompatibilityProfile::Custom, false),
+        ] {
+            assert_eq!(
+                profile.copy_honours_destination_conditionals(),
+                expected,
+                "{profile:?}"
+            );
+        }
+    }
+
+    fn check_documented_copy_destination_conditionals(
+        doc: &str,
+    ) -> std::result::Result<(), String> {
+        const START: &str = "<!-- s3-copy-conditionals:";
+        const END: &str = "<!-- /s3-copy-conditionals -->";
+        let mut documented = HashMap::new();
+        let mut remaining = doc;
+        while let Some((_, record)) = remaining.split_once(START) {
+            let (name, record) = record
+                .split_once(" -->")
+                .ok_or("unterminated profile marker")?;
+            let (label, rest) = record.split_once(END).ok_or("missing profile end marker")?;
+            let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            if documented.insert(name, label).is_some() {
+                return Err(format!("duplicate compatibility profile: {name}"));
+            }
+            remaining = rest;
+        }
+        for profile in [
+            CompatibilityProfile::Aws,
+            CompatibilityProfile::Minio,
+            CompatibilityProfile::R2,
+            CompatibilityProfile::B2,
+            CompatibilityProfile::Custom,
+        ] {
+            let expected = profile
+                .copy_destination_conditionals()
+                .documentation_label();
+            if documented.remove(profile.as_str()).as_deref() != Some(expected) {
+                return Err(format!(
+                    "public compatibility record differs from enforcement for {profile:?}: \
+                     expected {expected}"
+                ));
+            }
+        }
+        if !documented.is_empty() {
+            return Err(format!("unknown documented profiles: {documented:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn documented_copy_destination_conditionals_match_profile_enforcement() {
+        check_documented_copy_destination_conditionals(include_str!(
+            "../../../docs/public/plugin-storage/plugin-s3.md"
+        ))
+        .expect("public compatibility labels match the typed support record");
+    }
+
+    #[test]
+    fn copy_destination_documentation_check_ignores_presentation() {
+        // Reordered records and wrapped labels work in prose or in a table with
+        // different headings and columns. These fixtures do not constrain the
+        // public document's layout.
+        let records = [
+            ("custom", "Unverified"),
+            ("b2", "Unverified"),
+            ("r2", "Unverified"),
+            ("minio", "Dropped"),
+            ("aws", "Honoured\n  natively"),
+        ]
+        .map(|(name, label)| {
+            (
+                name,
+                format!(
+                    "<!-- s3-copy-conditionals:{name} -->{label}<!-- /s3-copy-conditionals -->"
+                ),
+            )
+        });
+        let paragraphs = records
+            .iter()
+            .map(|(name, label)| format!("{name}: {label}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        check_documented_copy_destination_conditionals(&paragraphs).unwrap();
+        let rows = records
+            .iter()
+            .map(|(name, label)| format!("| {} | `{name}` |", label.replace('\n', " ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let table = format!(
+            "## S3 service families\n\n| Destination checks | Family |\n| --- | --- |\n{rows}"
+        );
+        check_documented_copy_destination_conditionals(&table).unwrap();
+    }
+
+    #[test]
+    fn copy_destination_documentation_check_rejects_record_drift() {
+        let doc = concat!(
+            "<!-- s3-copy-conditionals:aws -->Honoured natively<!-- /s3-copy-conditionals -->\n",
+            "<!-- s3-copy-conditionals:minio -->Dropped<!-- /s3-copy-conditionals -->\n",
+            "<!-- s3-copy-conditionals:r2 -->Unverified<!-- /s3-copy-conditionals -->\n",
+            "<!-- s3-copy-conditionals:b2 -->Unverified<!-- /s3-copy-conditionals -->\n",
+            "<!-- s3-copy-conditionals:custom -->Unverified<!-- /s3-copy-conditionals -->\n",
+        );
+        check_documented_copy_destination_conditionals(doc).unwrap();
+        let aws =
+            "<!-- s3-copy-conditionals:aws -->Honoured natively<!-- /s3-copy-conditionals -->";
+        for invalid in [
+            doc.replace(aws, &aws.replace("Honoured natively", "Dropped")),
+            doc.replace(aws, ""),
+            format!("{doc}\n{aws}"),
+            format!("{doc}\n{}", aws.replace(":aws", ":unknown")),
+            doc.replace("<!-- /s3-copy-conditionals -->", ""),
+        ] {
+            assert!(check_documented_copy_destination_conditionals(&invalid).is_err());
+        }
+        assert!(
+            check_documented_copy_destination_conditionals("<!-- s3-copy-conditionals:aws")
+                .is_err()
+        );
+    }
+
     fn config_for(profile: CompatibilityProfile, endpoint: Option<&str>) -> S3Config {
         S3Config {
+            product_token: None,
             bucket: "example-bucket".into(),
             region: "us-west-2".into(),
             endpoint: endpoint.map(str::to_string),
@@ -1277,8 +1466,65 @@ mod tests {
             sqs_max_messages: 10,
             sqs_wait_seconds: 20,
             sqs_visibility_timeout: 30,
+            content_cache: None,
             address_root: address::parse("s3://example-bucket/").unwrap(),
         }
+    }
+
+    fn base_connection_config() -> HashMap<String, ConfigValue> {
+        HashMap::from([
+            (
+                "bucket".into(),
+                ConfigValue::String("example-bucket".into()),
+            ),
+            ("region".into(), ConfigValue::String("us-west-2".into())),
+        ])
+    }
+
+    #[test]
+    fn content_cache_keys_are_parsed_and_published() {
+        let mut raw = base_connection_config();
+        raw.insert(
+            content_cache::URL_KEY.into(),
+            ConfigValue::String("http://cache.example:8080".into()),
+        );
+        raw.insert(
+            content_cache::TLS_VERIFY_KEY.into(),
+            ConfigValue::Bool(false),
+        );
+
+        let parsed = parse_config(&raw).unwrap();
+        let cache = parsed.content_cache.expect("content cache is configured");
+        assert_eq!(cache.proxy.as_str(), "http://cache.example:8080/");
+        assert!(!cache.tls_verify);
+
+        let keys = config_schema()
+            .into_iter()
+            .map(|field| field.key)
+            .collect::<Vec<_>>();
+        assert!(keys.contains(&content_cache::URL_KEY.to_string()));
+        assert!(keys.contains(&content_cache::TLS_VERIFY_KEY.to_string()));
+    }
+
+    /// storage-core's proxy job shape (`https://nginx:8443`, verification
+    /// off) must parse: the client builder selects a dedicated proxy-hop
+    /// connector for it rather than refusing the connection.
+    #[test]
+    fn unverifiable_https_content_cache_is_accepted() {
+        let mut raw = base_connection_config();
+        raw.insert(
+            content_cache::URL_KEY.into(),
+            ConfigValue::String("https://cache.example:8443".into()),
+        );
+        raw.insert(
+            content_cache::TLS_VERIFY_KEY.into(),
+            ConfigValue::Bool(false),
+        );
+
+        let parsed = parse_config(&raw).expect("an unverified HTTPS cache hop is supported");
+        let cache = parsed.content_cache.expect("content cache is configured");
+        assert_eq!(cache.proxy.scheme(), "https");
+        assert!(!cache.tls_verify);
     }
 
     #[test]
@@ -1771,6 +2017,12 @@ mod tests {
                 error.message()
             );
         }
+    }
+
+    #[test]
+    fn fallback_endpoint_does_not_erase_an_encoded_path() {
+        let error = fallback_endpoint_error("https://example.com/%2F");
+        assert!(error.message().contains("must not carry a path"));
     }
 
     /// What passes is kept as scheme, host and port only, as `derive_host`

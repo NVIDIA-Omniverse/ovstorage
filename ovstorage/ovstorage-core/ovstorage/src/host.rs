@@ -16,9 +16,11 @@ use crate::fallback::{
     ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES, ANONYMOUS_FALLBACK_KEY, ANONYMOUS_FALLBACK_KINDS,
     ANONYMOUS_FALLBACK_SCHEMES, schemes_for_kind,
 };
+use ovstorage_plugin::content_cache::{self, ContentCache};
+
 use crate::{
-    CancellationToken, EMPTY_LAYER_KIND, EmptyLayerFactory, Error, ErrorCode,
-    LayerConnectionRequest, LayerKindDescriptor, LayerSpec, LayerTable, LayerType,
+    CancellationToken, ConfigValue, ConnectionConfig, EMPTY_LAYER_KIND, EmptyLayerFactory, Error,
+    ErrorCode, LayerConnectionRequest, LayerKindDescriptor, LayerSpec, LayerTable, LayerType,
     LoadedLayerFactory, Result, Stack, StackConfig, StorageBackendKindDescriptor,
     layers::default_layer_factories, stack_config_to_spec,
 };
@@ -50,6 +52,28 @@ pub fn require_configured_stack(config: &StackConfig) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The layer kinds `config` declares that neither the built-in factories nor
+/// `factories` provide, sorted.
+///
+/// [`build_stack`] refuses such a config with `unknown layer kind`. This checks
+/// a plugin set against a config without building the Stack.
+pub fn unprovided_layer_kinds(
+    config: &StackConfig,
+    factories: &[LoadedLayerFactory],
+) -> Vec<String> {
+    let provided: std::collections::HashSet<String> = default_layer_factories()
+        .iter()
+        .chain(factories)
+        .map(|factory| factory.descriptor().kind)
+        .collect();
+    config
+        .layer_kinds()
+        .into_iter()
+        .filter(|kind| !provided.contains(*kind))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Build an `Arc<Stack>` from a declared [`StackConfig`] plus any loaded plugin
@@ -94,12 +118,25 @@ pub async fn build_stack(
 /// its process lifetime hands its shutdown token here and exits the wait the
 /// moment it is cancelled.
 ///
+/// The build applies `[ovstorage.content_cache]` itself. Bespoke hosts stamp
+/// the operator table during their own graph normalization (alongside their
+/// other host-owned keys) and then build here; [`stamp_content_cache`] is
+/// idempotent, so a config stamped once passes through unchanged, while a raw
+/// config that skipped the host's pass — or one a host normalized without
+/// stamping — is stamped here rather than building followers that silently go
+/// direct. The backend connections' defaults
+/// ([`content_cache_connection_defaults`]) are derived from the same validated
+/// table, not taken from the caller, so followers and connections cannot be
+/// given two different cache routes.
+///
 /// # Errors
 ///
 /// The same contract as [`build_stack`], plus [`ErrorCode::Cancelled`] when
 /// `cancel` fires during layer instantiation. A connection whose mutation has
 /// already committed reports [`ErrorCode::CommitAmbiguous`] instead, because
-/// cancelling the wait says nothing about whether the mutation landed.
+/// cancelling the wait says nothing about whether the mutation landed. The
+/// [`stamp_content_cache`] refusals apply too; a config already stamped from
+/// the same table never triggers them.
 pub async fn build_stack_with_cancel(
     config: &StackConfig,
     factories: Vec<LoadedLayerFactory>,
@@ -109,6 +146,10 @@ pub async fn build_stack_with_cancel(
     // source of truth for both the kind→type map and builder registration.
     let mut all = default_layer_factories();
     all.extend(factories);
+    let descriptors: Vec<_> = all.iter().map(LoadedLayerFactory::descriptor).collect();
+    let stamped = stamp_content_cache_for_descriptors(config.clone(), &descriptors)?;
+    let config = &stamped;
+    let connection_defaults = content_cache_connection_defaults(config);
 
     let factory_types: HashMap<String, LayerType> = all
         .iter()
@@ -133,6 +174,7 @@ pub async fn build_stack_with_cancel(
         // at EmptyLayer, so a host with no configured stack answers every
         // operation with Unsupported uniformly.
         let stack = Stack::builder(EMPTY_LAYER_KIND)
+            .product_identity(config.product_name.clone(), config.product_version.clone())
             .backend_factory(Arc::new(EmptyLayerFactory))
             .layer(LayerSpec::backend(EMPTY_LAYER_KIND, EMPTY_LAYER_KIND))
             .build_with_cancel(cancel)
@@ -140,7 +182,9 @@ pub async fn build_stack_with_cancel(
         return Ok(Arc::new(stack));
     };
 
-    let mut builder = Stack::builder(spec.root);
+    let mut builder = Stack::builder(spec.root)
+        .product_identity(config.product_name.clone(), config.product_version.clone())
+        .connection_config_defaults(connection_defaults);
     for factory in all {
         builder = match factory {
             LoadedLayerFactory::Backend(f) => builder.backend_factory(f),
@@ -153,7 +197,9 @@ pub async fn build_stack_with_cancel(
     }
     // Resolve each declared connection to a concrete target (default: the
     // backend kind) and materialize its `ConnectionRequest`.
+    let mut has_connection_credentials = false;
     for connection in &config.connections {
+        has_connection_credentials |= !connection.credentials.is_empty();
         builder = builder.connection(LayerConnectionRequest {
             target: connection
                 .target
@@ -162,7 +208,187 @@ pub async fn build_stack_with_cancel(
             connection: connection.to_connection_request()?,
         });
     }
+    if has_connection_credentials {
+        crate::loader::ensure_registered_substrate_open()?;
+    }
     Ok(Arc::new(builder.build_with_cancel(cancel).await?))
+}
+
+/// Validate `[ovstorage.content_cache]` and stamp it onto the layers that read
+/// it: proxy keys onto redirect followers, copy/rename fallback layers, and
+/// cloud layers with anonymous backends.
+///
+/// The top-level table is the operator-facing source of truth. Layers read
+/// the shared flat keys, while configured storage connections receive the same
+/// values as descriptor-gated connection defaults
+/// ([`content_cache_connection_defaults`]). Neither a layer table nor a
+/// `[[ovstorage.connections]]` entry may spell the keys itself: two spellings
+/// of one policy that disagree is a state an operator cannot debug from the
+/// outside, so the hand-set spelling is refused rather than one silently
+/// winning. Runtime `add_connection` requests get the same refusal from the
+/// built [`Stack`].
+///
+/// Stamping is idempotent. A follower already carrying exactly the table's
+/// values — a host's earlier pass over the same config — is left as is, so a
+/// host that stamps during its own graph normalization and then builds through
+/// [`build_stack`] stamps the same config twice harmlessly; only a
+/// *conflicting* follower value is refused.
+///
+/// `retry` layers are never touched: the table changes no layer's retry
+/// budget. The cache-specific budget
+/// ([`content_cache::RETRY_MAX_ATTEMPTS`] / [`content_cache::RETRY_MAX_DELAY_MS`])
+/// is the redirect follower's own, for the reads it routes through the cache.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] — the proxy URL is invalid; a follower
+///   layer sets either host-owned flat key to a value other than the table's;
+///   or a declared connection sets either key at all.
+pub fn stamp_content_cache(mut config: StackConfig) -> Result<StackConfig> {
+    for (index, connection) in config.connections.iter().enumerate() {
+        for key in [content_cache::URL_KEY, content_cache::TLS_VERIFY_KEY] {
+            if connection.config.contains_key(key) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "[[ovstorage.connections]] entry {} sets `{key}` directly; set \
+                         `[ovstorage.content_cache]` instead, which every eligible connection \
+                         inherits",
+                        describe_connection(index, connection)
+                    ),
+                ));
+            }
+        }
+    }
+
+    let Some(cache) = config.content_cache.as_ref() else {
+        for (name, layer) in &config.layers {
+            if let Some(key) = layer
+                .config
+                .keys()
+                .find(|key| content_cache::is_host_owned_key(key))
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "layer `{name}` sets `{key}` directly; set `[ovstorage.content_cache]` instead"
+                    ),
+                ));
+            }
+        }
+        return Ok(config);
+    };
+    ContentCache::parse(&cache.url, cache.tls_verify)?;
+    let follower_keys = [
+        (
+            content_cache::URL_KEY,
+            toml::Value::String(cache.url.clone()),
+        ),
+        (
+            content_cache::TLS_VERIFY_KEY,
+            toml::Value::Boolean(cache.tls_verify),
+        ),
+    ];
+
+    for (name, table) in config.layers.iter_mut() {
+        if matches!(
+            table.kind.as_deref().unwrap_or(name.as_str()),
+            REDIRECT_FOLLOWER_LAYER_KIND | "copy_rename_fallback"
+        ) {
+            stamp_follower_keys(name, table, &follower_keys)?;
+        }
+    }
+    Ok(config)
+}
+
+/// Apply the host cache policy to every loaded descriptor that declares it.
+/// This final pass covers plugin-defined kinds as well as built-in readers.
+///
+/// # Errors
+/// Returns the validation and conflicting-key errors from [`stamp_content_cache`].
+pub fn stamp_content_cache_for_descriptors(
+    config: StackConfig,
+    descriptors: &[LayerKindDescriptor],
+) -> Result<StackConfig> {
+    let mut config = stamp_content_cache(config)?;
+    if let Some(cache) = &config.content_cache {
+        let keys = [
+            (
+                content_cache::URL_KEY,
+                toml::Value::String(cache.url.clone()),
+            ),
+            (
+                content_cache::TLS_VERIFY_KEY,
+                toml::Value::Boolean(cache.tls_verify),
+            ),
+        ];
+        for (name, table) in &mut config.layers {
+            let kind = table.kind.as_deref().unwrap_or(name);
+            if descriptors.iter().any(|descriptor| {
+                descriptor.kind == kind && content_cache::declares_fields(&descriptor.config_schema)
+            }) {
+                stamp_follower_keys(name, table, &keys)?;
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// How a refusal names a `[[ovstorage.connections]]` entry: its `display_name`
+/// when the operator gave one, else its position, and always its kind.
+fn describe_connection(index: usize, connection: &ConnectionConfig) -> String {
+    match connection.display_name.as_deref() {
+        Some(display_name) => {
+            format!(
+                "`{display_name}` (backend_kind `{}`)",
+                connection.backend_kind
+            )
+        }
+        None => format!("#{index} (backend_kind `{}`)", connection.backend_kind),
+    }
+}
+
+/// Stamp the follower's proxy keys, recognizing an earlier pass by equality.
+fn stamp_follower_keys(
+    name: &str,
+    table: &mut LayerTable,
+    keys: &[(&str, toml::Value)],
+) -> Result<()> {
+    for (key, value) in keys {
+        match table.config.get(*key) {
+            None => {
+                table.config.insert((*key).to_string(), value.clone());
+            }
+            Some(existing) if existing == value => {}
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "layer `{name}` sets `{key}` directly; set `[ovstorage.content_cache]` \
+                         instead"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return descriptor-gated connection defaults for the configured cache.
+pub fn content_cache_connection_defaults(config: &StackConfig) -> HashMap<String, ConfigValue> {
+    let Some(cache) = config.content_cache.as_ref() else {
+        return HashMap::new();
+    };
+    HashMap::from([
+        (
+            content_cache::URL_KEY.to_string(),
+            ConfigValue::String(cache.url.clone()),
+        ),
+        (
+            content_cache::TLS_VERIFY_KEY.to_string(),
+            ConfigValue::Bool(cache.tls_verify),
+        ),
+    ])
 }
 
 /// A `wrapper`-class [`LayerTable`] of `kind` whose sole `inner` is `inner`.
@@ -356,10 +582,13 @@ mod redirect_disclosure_key_tests {
 /// - [`ErrorCode::InvalidArgument`] — a tier-owning layer sets the layer key by
 ///   hand. Refusing beats silently overriding: two spellings of one policy that
 ///   disagree is a state an operator cannot debug from the outside. Checked
-///   even when nothing is granted.
+///   even when nothing is granted. On an `http` layer the refusal says the tier
+///   is not offered on this host, since the top-level switch is refused too.
 /// - [`ErrorCode::InvalidArgument`] — a granted scheme is not a fallback scheme,
-///   or is `http`/`https`, whose fallback is not available in this release. The
-///   refusal is loud so an operator who wrote `allow` learns it did nothing.
+///   or is `http`/`https`. The `http` layer serves that tier for a direct
+///   library host that sets the layer key itself, but a deputy host may not
+///   grant it in this release. The refusal is loud so an operator who wrote
+///   `allow` learns it did nothing.
 /// - [`ErrorCode::InvalidArgument`] — the graph declares no layer of the kind
 ///   that owns a granted scheme, so nothing could carry the grant: a silently
 ///   inert grant is the failure an operator would never notice. Or it declares
@@ -378,10 +607,34 @@ pub fn stamp_anonymous_fallback(
     // else, and regardless of the grant: with an empty grant the two spellings
     // would otherwise disagree in the quietest possible way.
     for (name, table) in &config.layers {
-        if schemes_for_kind(&resolved_kind(name, table)).is_empty() {
+        let served = schemes_for_kind(&resolved_kind(name, table));
+        if served.is_empty() {
             continue;
         }
         if table.config.contains_key(ANONYMOUS_FALLBACK_KEY) {
+            // A kind that serves a scheme a deputy host may not grant — today
+            // `http`, whose layer honours the key on a direct library host —
+            // is named as not offered, rather than pointed at a top-level
+            // switch that would only be refused next. Derived from the two
+            // scheme tables, so a future kind serving such a scheme is
+            // covered without being named here.
+            let not_offered: Vec<&str> = served
+                .iter()
+                .copied()
+                .filter(|scheme| !ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES.contains(scheme))
+                .collect();
+            if !not_offered.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "layer `{name}` sets `{ANONYMOUS_FALLBACK_KEY}` directly; the {} \
+                         anonymous fallback is not offered on the broker or the REST gateway \
+                         in this release, so remove the key and keep \
+                         `anonymous_http_fallback = \"refuse\"`",
+                        not_offered.join(" and ")
+                    ),
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!(
@@ -407,8 +660,8 @@ pub fn stamp_anonymous_fallback(
         if !ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES.contains(&scheme.as_str()) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                "http anonymous fallback is not available in this release; keep \
-                 `anonymous_http_fallback = \"refuse\"`",
+                "the http anonymous fallback is not available on the broker or the REST \
+                 gateway in this release; keep `anonymous_http_fallback = \"refuse\"`",
             ));
         }
     }
@@ -579,9 +832,12 @@ mod anonymous_fallback_stamp_tests {
             );
         }
         StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("router".into()),
             layers,
             connections: Vec::new(),
+            content_cache: None,
         }
     }
 
@@ -648,6 +904,43 @@ mod anonymous_fallback_stamp_tests {
                 "layer `{name}` must carry no stamped key, got {:?}",
                 stamped.layers[name].config
             );
+        }
+    }
+
+    #[test]
+    fn a_hand_set_http_grant_on_an_http_layer_is_refused_as_not_offered() {
+        // The `http` layer honours the key itself, so this loop is all that
+        // keeps a deputy host from becoming an anonymous proxy to any origin.
+        // Checked for every spelling, with and without a cloud grant beside it,
+        // and on a kind-less table whose kind resolves from its name.
+        for (backends, schemes) in [
+            (vec![("http", Some("http"))], vec![]),
+            (vec![("http", None)], vec![]),
+            (vec![("web", Some("http")), ("s3", Some("s3"))], vec!["s3"]),
+        ] {
+            for hand_set in [&["http"][..], &["https"], &["http", "https"]] {
+                let mut config = declared_graph(&backends);
+                let name = backends[0].0;
+                config
+                    .layers
+                    .get_mut(name)
+                    .unwrap()
+                    .config
+                    .insert(ANONYMOUS_FALLBACK_KEY.into(), scheme_array(hand_set));
+                let error = stamp_anonymous_fallback(config, &grant(&schemes))
+                    .expect_err("a deputy host never lets the http layer carry a grant");
+                assert_eq!(error.code(), ErrorCode::InvalidArgument);
+                assert_eq!(
+                    error.message(),
+                    format!(
+                        "layer `{name}` sets `anonymous_fallback` directly; the http and https \
+                         anonymous fallback is not offered on the broker or the REST gateway in \
+                         this release, so remove the key and keep \
+                         `anonymous_http_fallback = \"refuse\"`"
+                    ),
+                    "{name} with {hand_set:?}"
+                );
+            }
         }
     }
 
@@ -813,9 +1106,12 @@ mod anonymous_fallback_stamp_tests {
             },
         );
         let config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("router".into()),
             layers,
             connections: Vec::new(),
+            content_cache: None,
         };
 
         let stamped = stamp_anonymous_fallback(config, &grant(&["s3"]))
@@ -846,9 +1142,12 @@ mod anonymous_fallback_stamp_tests {
             },
         );
         let config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("s3".into()),
             layers,
             connections: Vec::new(),
+            content_cache: None,
         };
 
         let stamped = stamp_anonymous_fallback(config, &grant(&["s3"]))
@@ -918,11 +1217,11 @@ mod anonymous_fallback_stamp_tests {
     fn http_and_https_are_refused_in_this_release() {
         for scheme in ["http", "https"] {
             let error = stamp_anonymous_fallback(graph(&[("http", "http")]), &grant(&[scheme]))
-                .expect_err("the http tier is not available in this release");
+                .expect_err("a deputy host may not grant the http tier in this release");
             assert_eq!(error.code(), ErrorCode::InvalidArgument, "scheme {scheme}");
             let message = error.to_string();
             assert!(
-                message.contains("not available in this release")
+                message.contains("not available on the broker or the REST gateway in this release")
                     && message.contains("anonymous_http_fallback = \"refuse\""),
                 "scheme {scheme}: {message}"
             );
@@ -934,7 +1233,11 @@ mod anonymous_fallback_stamp_tests {
             &grant(&["s3", "https"]),
         )
         .expect_err("https is refused even beside a valid grant");
-        assert!(error.to_string().contains("not available in this release"));
+        assert!(
+            error
+                .to_string()
+                .contains("not available on the broker or the REST gateway in this release")
+        );
     }
 
     #[test]
@@ -1043,7 +1346,12 @@ fn backend_kind_from_layer(
         kind: descriptor.kind.clone(),
         display_name: descriptor.display_name.clone(),
         description: descriptor.description.clone(),
-        config_schema: descriptor.config_schema.clone(),
+        config_schema: descriptor
+            .config_schema
+            .iter()
+            .filter(|field| !content_cache::is_host_owned_key(&field.key))
+            .cloned()
+            .collect(),
         credential_schema: descriptor.credential_schema.clone(),
         credential_methods: descriptor.credential_methods.clone(),
         icon: descriptor.icon.clone(),
@@ -1085,7 +1393,10 @@ mod tests {
         );
         layers.insert("file".into(), backend_layer("file"));
         let config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("router".into()),
+            content_cache: None,
             layers,
             connections: Vec::new(),
         };
@@ -1116,7 +1427,10 @@ mod tests {
             },
         );
         let config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some(ATTRIBUTION_KIND.into()),
+            content_cache: None,
             layers,
             connections: Vec::new(),
         };
@@ -1144,7 +1458,10 @@ mod tests {
         );
         layers.insert("file".into(), backend_layer("file"));
         let config = StackConfig {
+            product_name: None,
+            product_version: None,
             root: Some("router".into()),
+            content_cache: None,
             layers,
             connections: Vec::new(), // no connection for `file`
         };
@@ -1181,5 +1498,424 @@ mod tests {
             !file.supports_runtime_add,
             "an unrouted backend must NOT be runtime-addable"
         );
+    }
+
+    fn content_cache_config() -> StackConfig {
+        StackConfig {
+            content_cache: Some(crate::ContentCacheTable {
+                url: "https://cache.example:8443".into(),
+                tls_verify: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn content_cache_is_stamped_onto_every_reader() {
+        let mut config = content_cache_config();
+        config.layers.insert(
+            "downloads".into(),
+            LayerTable {
+                kind: Some(REDIRECT_FOLLOWER_LAYER_KIND.into()),
+                ..Default::default()
+            },
+        );
+        config
+            .layers
+            .insert("redirect_follower".into(), LayerTable::default());
+
+        for kind in [
+            "copy_rename_fallback",
+            "s3",
+            "gcs",
+            "azure",
+            "huggingface",
+            "http",
+            "third-party-cached-store",
+        ] {
+            config.layers.insert(kind.into(), LayerTable::default());
+        }
+        let descriptors: Vec<_> = config
+            .layers
+            .iter()
+            .map(|(name, table)| {
+                let mut descriptor = default_layer_factories().remove(0).descriptor();
+                descriptor.kind = table.kind.clone().unwrap_or_else(|| name.clone());
+                descriptor.config_schema = content_cache::config_fields();
+                descriptor
+            })
+            .collect();
+        let stamped = stamp_content_cache_for_descriptors(config, &descriptors).unwrap();
+        for name in [
+            "downloads",
+            "redirect_follower",
+            "copy_rename_fallback",
+            "s3",
+            "gcs",
+            "azure",
+            "huggingface",
+            "http",
+            "third-party-cached-store",
+        ] {
+            let layer = &stamped.layers[name];
+            assert_eq!(
+                layer.config.get(content_cache::URL_KEY),
+                Some(&toml::Value::String("https://cache.example:8443".into()))
+            );
+            assert_eq!(
+                layer.config.get(content_cache::TLS_VERIFY_KEY),
+                Some(&toml::Value::Boolean(false))
+            );
+        }
+    }
+
+    #[test]
+    fn content_cache_rejects_conflicting_follower_owned_flat_keys() {
+        // Each value disagrees with the table (`https://cache.example:8443`,
+        // `tls_verify = false`): the case that must be refused.
+        for (key, conflicting) in [
+            (
+                content_cache::URL_KEY,
+                toml::Value::String("https://other.example".into()),
+            ),
+            (content_cache::TLS_VERIFY_KEY, toml::Value::Boolean(true)),
+        ] {
+            let mut config = content_cache_config();
+            config.layers.insert(
+                "follower".into(),
+                LayerTable {
+                    kind: Some(REDIRECT_FOLLOWER_LAYER_KIND.into()),
+                    config: HashMap::from([(key.into(), conflicting)]),
+                    ..Default::default()
+                },
+            );
+
+            let error = stamp_content_cache(config).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+            assert!(error.message().contains("[ovstorage.content_cache]"));
+            assert!(error.message().contains(key));
+        }
+    }
+
+    /// A host stamps during its own graph normalization and the build stamps
+    /// again: the second pass must find its own values and leave them, so the
+    /// two paths cannot drift. The same equality rule also admits a follower an
+    /// operator spelled identically to the table — the two spellings agree, so
+    /// there is nothing to refuse.
+    #[test]
+    fn content_cache_stamping_is_idempotent() {
+        let mut config = content_cache_config();
+        config.layers.insert(
+            "follower".into(),
+            LayerTable {
+                kind: Some(REDIRECT_FOLLOWER_LAYER_KIND.into()),
+                inner: Some("file".into()),
+                ..Default::default()
+            },
+        );
+        config.layers.insert("file".into(), backend_layer("file"));
+
+        let once = stamp_content_cache(config).unwrap();
+        let twice = stamp_content_cache(once.clone()).unwrap();
+        assert_eq!(
+            once, twice,
+            "a second pass over stamped config must change nothing"
+        );
+
+        // The follower's stamped keys are what an operator spelling the same
+        // values by hand would write: accepted, not refused.
+        let follower = &once.layers["follower"].config;
+        assert_eq!(
+            follower.get(content_cache::URL_KEY),
+            Some(&toml::Value::String("https://cache.example:8443".into()))
+        );
+        assert_eq!(
+            follower.get(content_cache::TLS_VERIFY_KEY),
+            Some(&toml::Value::Boolean(false))
+        );
+    }
+
+    /// The declared-connection twin of the follower refusal: a
+    /// `[[ovstorage.connections]]` entry spelling a host-owned key is refused
+    /// with the entry and the table named, instead of the entry's value
+    /// silently winning over `[ovstorage.content_cache]`.
+    #[test]
+    fn content_cache_rejects_hand_set_keys_on_declared_connections() {
+        for (key, value) in [
+            (
+                content_cache::URL_KEY,
+                toml::Value::String("https://cache.example:8443".into()),
+            ),
+            (content_cache::TLS_VERIFY_KEY, toml::Value::Boolean(false)),
+        ] {
+            // Even a value equal to the table's is refused: the host never
+            // writes into connection config, so any spelling there is the
+            // operator's second one.
+            let mut config = content_cache_config();
+            config.layers.insert("file".into(), backend_layer("file"));
+            config.connections.push(ConnectionConfig {
+                backend_kind: "file".into(),
+                target: None,
+                display_name: Some("workspace".into()),
+                config: HashMap::from([(key.to_string(), value)]),
+                credentials: HashMap::new(),
+            });
+
+            let error = stamp_content_cache(config).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{key}");
+            let message = error.message();
+            assert!(message.contains("[ovstorage.content_cache]"), "{message}");
+            assert!(message.contains(key), "{message}");
+            assert!(message.contains("`workspace`"), "{message}");
+            assert!(message.contains("[[ovstorage.connections]]"), "{message}");
+        }
+
+        // Without a display name the entry is named by position.
+        let mut config = content_cache_config();
+        config.connections.push(ConnectionConfig {
+            backend_kind: "s3".into(),
+            target: None,
+            display_name: None,
+            config: HashMap::from([(
+                content_cache::URL_KEY.to_string(),
+                toml::Value::String("https://other.example".into()),
+            )]),
+            credentials: HashMap::new(),
+        });
+        let error = stamp_content_cache(config).unwrap_err();
+        assert!(error.message().contains("#0"), "{}", error.message());
+        assert!(error.message().contains("`s3`"), "{}", error.message());
+    }
+
+    /// The runtime twin: a Stack built with the table refuses an
+    /// `add_connection` request that spells either key, before the backend
+    /// sees it. Here through the built-in `file` backend, a kind that does not
+    /// even declare the keys — the refusal is about two spellings of one
+    /// policy, not about who would have read the value.
+    #[tokio::test]
+    async fn content_cache_refuses_runtime_connections_with_hand_set_keys() {
+        use crate::{ConnectionRequest, Layer as _, Request, SecretBundle, Url};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let mut config = content_cache_config();
+        config.root = Some("file".into());
+        config.layers.insert("file".into(), backend_layer("file"));
+        let stack = build_stack(&config, Vec::new()).await.unwrap();
+
+        for (key, value) in [
+            (
+                content_cache::URL_KEY,
+                ConfigValue::String("https://cache.example:8443".into()),
+            ),
+            (content_cache::TLS_VERIFY_KEY, ConfigValue::Bool(false)),
+        ] {
+            let error = stack
+                .add_connection(
+                    Request::new(LayerConnectionRequest {
+                        target: "file".into(),
+                        connection: ConnectionRequest {
+                            backend_kind: "file".into(),
+                            config: HashMap::from([
+                                ("root".to_string(), ConfigValue::String(root.to_string())),
+                                (key.to_string(), value),
+                            ]),
+                            credentials: SecretBundle::default(),
+                            persist: false,
+                            display_name: None,
+                        },
+                    }),
+                    None,
+                )
+                .await
+                .expect_err("a runtime connection spelling a host-owned key must be refused");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{key}");
+            assert!(error.message().contains(key), "{}", error.message());
+        }
+
+        // The same request without the key is the ordinary, accepted shape.
+        stack
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "file".into(),
+                    connection: ConnectionRequest {
+                        backend_kind: "file".into(),
+                        config: HashMap::from([(
+                            "root".to_string(),
+                            ConfigValue::String(root.to_string()),
+                        )]),
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: None,
+                    },
+                }),
+                None,
+            )
+            .await
+            .expect("a connection that leaves the host-owned keys to the host is accepted");
+    }
+
+    fn retry_layer(config: HashMap<String, toml::Value>) -> LayerTable {
+        LayerTable {
+            kind: Some(crate::layers::RETRY_KIND.into()),
+            inner: Some("file".into()),
+            config,
+            ..Default::default()
+        }
+    }
+
+    /// The table changes no `retry` layer's budget. Bounds a layer leaves
+    /// unset stay unset, so the wrapper's own defaults apply, and hand-set
+    /// bounds pass through unchanged, including an `initial_delay_ms` above
+    /// the follower's cache cap. Only the readers are stamped.
+    #[test]
+    fn content_cache_leaves_retry_layers_untouched() {
+        let operator = HashMap::from([
+            ("initial_delay_ms".to_string(), toml::Value::Integer(10_000)),
+            ("max_delay_ms".to_string(), toml::Value::Integer(60_000)),
+            ("max_attempts".to_string(), toml::Value::Integer(3)),
+        ]);
+        let mut config = content_cache_config();
+        config.layers.insert(
+            "follower".into(),
+            LayerTable {
+                kind: Some(REDIRECT_FOLLOWER_LAYER_KIND.into()),
+                inner: Some("backoff".into()),
+                ..Default::default()
+            },
+        );
+        config
+            .layers
+            .insert("backoff".into(), retry_layer(operator.clone()));
+        // Kind resolved from the layer name.
+        config.layers.insert(
+            "retry".into(),
+            LayerTable {
+                inner: Some("file".into()),
+                ..Default::default()
+            },
+        );
+        config.layers.insert("file".into(), backend_layer("file"));
+
+        let stamped = stamp_content_cache(config.clone()).unwrap();
+        assert!(
+            stamped.layers["follower"]
+                .config
+                .contains_key(content_cache::URL_KEY),
+            "the premise: the table was applied"
+        );
+        assert!(
+            stamped.layers["retry"].config.is_empty(),
+            "absent bounds stay absent: {:?}",
+            stamped.layers["retry"].config
+        );
+        assert_eq!(
+            stamped.layers["backoff"].config, operator,
+            "hand-set bounds are unchanged"
+        );
+        for name in ["backoff", "retry"] {
+            assert_eq!(stamped.layers[name], config.layers[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn absent_content_cache_leaves_retry_layers_alone() {
+        let mut config = StackConfig::default();
+        config
+            .layers
+            .insert("retry".into(), retry_layer(HashMap::new()));
+        config.layers.insert(
+            "follower".into(),
+            LayerTable {
+                kind: Some(REDIRECT_FOLLOWER_LAYER_KIND.into()),
+                ..Default::default()
+            },
+        );
+
+        let stamped = stamp_content_cache(config.clone()).unwrap();
+        assert_eq!(stamped, config, "no table, no stamping of any kind");
+    }
+
+    #[test]
+    fn content_cache_connection_defaults_use_typed_flat_keys() {
+        let defaults = content_cache_connection_defaults(&content_cache_config());
+        assert_eq!(
+            defaults.get(content_cache::URL_KEY),
+            Some(&ConfigValue::String("https://cache.example:8443".into()))
+        );
+        assert_eq!(
+            defaults.get(content_cache::TLS_VERIFY_KEY),
+            Some(&ConfigValue::Bool(false))
+        );
+        assert!(content_cache_connection_defaults(&StackConfig::default()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_content_cache_url_fails_build_stack() {
+        let config =
+            StackConfig::from_toml_str("[ovstorage.content_cache]\nurl = \"file:///tmp/cache\"\n")
+                .unwrap();
+
+        let error = match build_stack(&config, Vec::new()).await {
+            Ok(_) => panic!("invalid content-cache URL built a Stack"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(error.message().contains("content-cache URL"));
+    }
+
+    #[tokio::test]
+    async fn empty_stack_path_is_unchanged() {
+        for config in [StackConfig::default(), content_cache_config()] {
+            let stack = build_stack(&config, Vec::new()).await.unwrap();
+            assert_eq!(stack.spec().root, EMPTY_LAYER_KIND);
+            assert!(stack.spec().connections.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod unprovided_layer_kinds_tests {
+    use super::*;
+
+    fn config(toml_str: &str) -> StackConfig {
+        StackConfig::from_toml_str(toml_str).unwrap()
+    }
+
+    #[test]
+    fn names_each_declared_kind_no_factory_provides() {
+        let cfg = config(
+            r#"
+            [ovstorage]
+            root = "alias"
+
+            [ovstorage.layers.alias]
+            inner = "router"
+
+            [ovstorage.layers.router]
+            children = ["file", "http"]
+
+            [ovstorage.layers.file]
+
+            [ovstorage.layers.http]
+            "#,
+        );
+        assert_eq!(
+            unprovided_layer_kinds(&cfg, &[]),
+            ["alias", "http", "router"]
+        );
+    }
+
+    #[test]
+    fn the_built_in_file_kind_is_always_provided() {
+        let cfg = config(
+            r#"
+            [ovstorage]
+            root = "file"
+
+            [ovstorage.layers.file]
+            "#,
+        );
+        assert!(unprovided_layer_kinds(&cfg, &[]).is_empty());
     }
 }

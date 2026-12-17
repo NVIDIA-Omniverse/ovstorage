@@ -2,9 +2,9 @@
 
 ovstorage gives an application one API for reading and writing content across local, HTTP, cloud, and service-backed storage without binding its code to a specific storage SDK. This source repository also ships an OpenUSD `ArResolver` plugin built on that library, so a host can open and save remote USD stages through ordinary OpenUSD calls.
 
-> **`pip install "ovstorage==0.3.0"`** · Read, write, list, and materialize objects through one address-routed API, then compose remote USD stages with normal `Usd` and `Sdf` calls. Built on the Rust `ovstorage::Library` dispatcher, a stable C ABI plugin contract, and OpenUSD's `ArResolver` abstraction.
+> **`pip install "ovstorage==0.5.0"`** · Read, write, list, and materialize objects through one address-routed API, then compose remote USD stages with normal `Usd` and `Sdf` calls. Built on the Rust `ovstorage::Library` dispatcher, a stable C ABI plugin contract, and OpenUSD's `ArResolver` abstraction.
 >
-> *Preview. The ovstorage 0.4.0 repository release bundles the ovstorage 0.3.0 library and ovstorage USD resolver 0.1.0; see [VERSION.md](VERSION.md) for the component versions and exact source provenance in this snapshot, and [MIGRATION.md](MIGRATION.md) for checkout, script, and documentation paths. Public C++ headers may change before 1.0. The resolver here is separate from the legacy NVIDIA USD resolver.*
+> *Preview. The ovstorage 0.5.0 repository release bundles the ovstorage 0.5.0 library and ovstorage USD resolver 0.2.0; see [VERSION.md](VERSION.md) for the component versions and exact source provenance in this snapshot, and [MIGRATION.md](MIGRATION.md) for checkout, script, and documentation paths. Public C++ headers may change before 1.0. The resolver here is separate from the legacy NVIDIA USD resolver.*
 
 ---
 
@@ -26,7 +26,7 @@ skills/                    task guides for AI coding agents
 
 Each component keeps its own README, agent entry, and version. The ovstorage
 library publishes wheels and native archives. The resolver is
-consumed from source; **no resolver wheels are published for this release**.
+consumed from source; **only its pure-Python front wheel is published to PyPI, and no native resolver wheels are published**.
 Installing `ovstorage` does not install the USD resolver.
 
 ---
@@ -38,7 +38,7 @@ Installing `ovstorage` does not install the USD resolver.
 - **Use one object API across any backend** — `stat`, `read_bytes`, `read_stream`, `materialize`, `write`, `delete`, `list`, `copy`, and `rename`, where the selected backend supports them.
 - **Open remote USD stages** — resolve and compose USD over provider-backed URI schemes, with range reads, materialization to an on-disk lease, USDZ outer-package handling, and SDF format-args round-trip.
 - **Save USD back to remote storage** — `UsdStage::Save` and `ArResolver::OpenAssetForWrite` write whole objects through the bridge on write-capable routes; the shipped HTTP provider is read-only.
-- **Choose the advertised URI schemes at build time** — the 0.1 default is `s3`, `http`, `https`, and `hf`, set through the `OVS_USD_RESOLVER_URI_SCHEMES` CMake variable rather than hard-coded in source. In the future, we hope the resolver can be completely scheme-less, allowing developers to expand their infrastructure dynamically as their workflow needs change.
+- **Open stages through provider routes** — the plugin registers one chained primary resolver, `OvStorageUsdPrimaryResolver`. Select it in the host to serve URI schemes routed by the configured ovstorage stack.
 - **Pick the host surface that fits** — the Rust library, the stable C ABI, a header-only C++ wrapper, the Python wheel, the CLI, or MCP.
 - **Embed the full consumer path** — the runnable [`examples/embed_resolver/`](ovstorage-usd-resolver/examples/embed_resolver/) program shows provider loading, stack construction, resolver discovery, context binding, and `UsdStage::Open`.
 
@@ -67,13 +67,13 @@ Installing `ovstorage` does not install the USD resolver.
 
 ## 4. System requirements
 
-`pip install "ovstorage==0.3.0"` installs the standalone storage package selected for this snapshot. A USD version number alone does not identify a compatible binary SDK.
+`pip install "ovstorage==0.5.0"` installs the standalone storage package selected for this snapshot. A USD version number alone does not identify a compatible binary SDK.
 
 - **Python library:** Python 3.10 or newer on a [supported platform](ovstorage/docs/public/platform-support.md).
 - **Storage source builds:** Rust 1.96.0 or newer.
 - **Resolver builds:** compilers, CMake, and Linux link dependencies are listed in the [combined build prerequisites](docs/building.md#prerequisites).
-- **OpenUSD:** the supported 0.1 plugin baseline is the NVIDIA Kit OpenUSD 25.11 monolithic ABI. Current CMake requires that layout and version; other USD versions or split-library SDKs need build-system changes and validation.
-- **Storage library:** the resolver requires ovstorage `>=0.3.0,<0.4.0`. Prebuilt providers must match the bundled source plugin ABI; pin the exact version validated for this snapshot, not the latest wheel.
+- **OpenUSD:** the supported 0.1 plugin baseline is the NVIDIA Kit OpenUSD 25.11 monolithic ABI. CMake derives the SDK's layout, library names, namespace and version from the SDK's own files and accepts the monolithic and split layouts at `PXR_VERSION 2511`; other USD versions build only as an explicit unqualified source port and need validation against the host.
+- **Storage library:** the resolver requires ovstorage `>=0.5.0,<0.6.0`. Prebuilt providers must match the bundled source plugin ABI. Use providers built from the storage commit that `SOURCE_PROVENANCE.json` records as `components.ovstorage.source_sha`, as the [combined build guide](docs/building.md#using-prebuilt-storage-providers) describes. A version number alone can match more than one candidate build, and the latest wheel is not necessarily compatible.
 
 ---
 

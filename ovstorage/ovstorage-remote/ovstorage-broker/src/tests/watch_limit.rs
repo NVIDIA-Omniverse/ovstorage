@@ -93,7 +93,6 @@ fn watch_request(subject: Option<&str>, prefix: &str) -> tonic::Request<pb::Watc
         prefix: prefix.into(),
         recursive: true,
         include_metadata_changes: true,
-        since: Vec::new(),
         poll_interval_millis: 10,
     });
     if let Some(subject) = subject {

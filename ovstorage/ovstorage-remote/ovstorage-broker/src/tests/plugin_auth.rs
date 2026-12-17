@@ -455,6 +455,7 @@ async fn configured_tcp_listener_supplies_trusted_forwarded_headers_to_plugin_au
         bind: "127.0.0.1:0".into(),
         tls: None,
         trusted_proxy: true,
+        allow_plaintext: false,
         trusted_peers: vec!["127.0.0.0/8".into()],
         auth: Some(forwarded_auth_config(
             MINI_AUTH_KIND,
@@ -523,6 +524,7 @@ async fn configured_tcp_listener_rejects_untrusted_peer_before_plugin_auth() {
         bind: "127.0.0.1:0".into(),
         tls: None,
         trusted_proxy: true,
+        allow_plaintext: false,
         trusted_peers: vec!["10.0.0.0/8".into()],
         auth: Some(forwarded_auth_config(
             MINI_AUTH_KIND,
@@ -554,6 +556,62 @@ async fn configured_tcp_listener_rejects_untrusted_peer_before_plugin_auth() {
     assert_eq!(error.code(), tonic::Code::Unauthenticated);
 
     shutdown_test_server(server).await;
+}
+
+/// `trusted_peers` is an access list for every auth kind, not only the built-in
+/// one. A plugin-auth listener never reaches the built-in layer's peer check, so
+/// the gRPC front end refuses an unlisted peer itself, before plugin auth runs —
+/// even when the listener makes no `trusted_proxy` claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_auth_listener_without_a_proxy_claim_still_enforces_trusted_peers() {
+    for (trusted_peers, expected) in [
+        (vec!["10.0.0.0/8"], Some(tonic::Code::Unauthenticated)),
+        (vec!["127.0.0.0/8"], None),
+        (Vec::new(), None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let broker = Arc::new(Broker::from_composed(
+            compose(root.path(), MINI_AUTH_KIND).await.unwrap(),
+        ));
+        let listener = BrokerListenerConfig {
+            bind: "127.0.0.1:0".into(),
+            tls: None,
+            trusted_proxy: false,
+            allow_plaintext: false,
+            trusted_peers: trusted_peers.iter().map(|peer| peer.to_string()).collect(),
+            auth: Some(auth_config(MINI_AUTH_KIND)),
+        };
+        let server = spawn_broker_grpc_tcp_listener_with_config(
+            broker,
+            "127.0.0.1:0".parse().unwrap(),
+            &listener,
+        )
+        .unwrap();
+        let channel =
+            tonic::transport::Endpoint::from_shared(format!("http://{}", server.local_addr()))
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+        let mut client = pb::broker_service_client::BrokerServiceClient::new(channel);
+        let mut request = tonic::Request::new(pb::ListAddressRootsRequest {});
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer alice".parse().unwrap());
+
+        let outcome = client
+            .list_address_roots(request)
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code());
+        assert_eq!(
+            outcome,
+            expected.map_or(Ok(()), Err),
+            "trusted_peers = {trusted_peers:?}"
+        );
+
+        shutdown_test_server(server).await;
+    }
 }
 
 #[tokio::test]

@@ -6,36 +6,44 @@
 //! (BTreeMap, name-ordered) and, per scenario, either DRIVES it against the
 //! ABI-v2 `OpenDalLayer` on the fs profile (a real `TempDir` round trip — no
 //! network at all) asserting the outcome matches the registry's
-//! `failure_contract`, or SKIPS it with a concrete reason. Recorder-based
-//! `expected_calls` verification is test-backend-only; a provider run
-//! verifies outcomes and failure contracts.
+//! `failure_contract`, or SKIPS it with a concrete reason. A separate
+//! state-backed loopback S3 pass drives the shared etag identity scenarios
+//! against OpenDAL's remote S3 path. Recorder-based `expected_calls`
+//! verification is test-backend-only; a provider run verifies outcomes and
+//! failure contracts.
 //!
-//! The driven-set is pinned at the bottom so a silently-un-driven scenario
-//! fails the test rather than rotting as a skip.
+//! The sweep's whole outcome map is pinned at the bottom, so a scenario
+//! silently downgraded to a skip — or a skip reason rewritten — fails the
+//! test rather than rotting as coverage.
 //!
 //! For the four `*-type-mismatch` scenarios (`delete`, `delete_directory`,
 //! `list`, `read`) the backend mirrors `FileBackend`'s leaf probe, so a
 //! mismatched-kind leaf surfaces `InvalidArgument` with guidance (and
 //! `delete` refuses *before* removing a directory), and all four drive.
 
+#[path = "../../../ovstorage-core/ovstorage/tests/support/identity_stack.rs"]
+mod identity_stack;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::StreamExt as _;
 use ovstorage_plugin::{
-    AccessOps, BackendFactory, Body, CheckAccessRequest, ConfigValue, ConnectionRequest,
-    CopyOptions, CopyRequest, CreateDirectoryOptions, CreateDirectoryRequest,
+    AccessOps, BackendFactory, Body, CheckAccessRequest, ConfigValue, ConnectionAuthState,
+    ConnectionRequest, CopyOptions, CopyRequest, CreateDirectoryOptions, CreateDirectoryRequest,
     DeleteDirectoryOptions, DeleteDirectoryRequest, DeleteOptions, DeleteRequest, ErrorCode,
-    LayerConfig, LayerConnectionRequest, LayerHandle, ListOptions, ListRequest,
+    Extensions, LayerConfig, LayerConnectionRequest, LayerHandle, ListOptions, ListRequest,
     ListVersionsOptions, ListVersionsRequest, ObjectKind, ReadOptions, ReadRequest, ReadResult,
-    Request, SecretBundle, StatOptions, StatRequest, UpdateMetadataOptions, UpdateMetadataRequest,
-    WatchDirectoryOptions, WatchDirectoryRequest, WriteOptions, WriteRequest, WriteResult, address,
+    Request, SecretBundle, SecretBytes, SecretValue, StatOptions, StatRequest,
+    UpdateMetadataOptions, UpdateMetadataRequest, WatchDirectoryOptions, WatchDirectoryRequest,
+    WriteOptions, WriteRequest, WriteResult, address,
 };
 use ovstorage_plugin_opendal::OpenDalLayerFactory;
 use ovstorage_plugin_test::streaming::{StreamingRecorder, assert_streaming_invariants};
 use ovstorage_plugin_test::{
-    ConformanceReport, FailureContract, Scenario, ScenarioOutcome, ScenarioRegistry,
-    ScenarioReport, ScenarioRunner,
+    CannedHttpResponse, ConformanceReport, FailureContract, OutcomePin, Scenario,
+    ScenarioOutcomeMap, ScenarioRegistry, ScenarioReport, ScenarioRunner, ScriptedHttpServer,
+    request_target,
 };
 use tempfile::TempDir;
 
@@ -73,6 +81,293 @@ async fn fs_layer(root: &TempDir) -> LayerHandle {
         .await
         .expect("fs connection adds against a real TempDir");
     layer
+}
+
+// === state-backed S3-compatible fixture for OpenDAL's remote path ===
+//
+// The scripted endpoint follows the S3 REST object APIs: HeadObject returns the
+// object's Content-Length and ETag (AWS API reference:
+// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html>),
+// GetObject returns the object/selected range with ETag and evaluates
+// If-Match (API reference:
+// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html>),
+// PutObject replaces the object and returns a new ETag while honoring
+// If-None-Match / If-Match (API reference:
+// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>),
+// CopyObject reads x-amz-copy-source and its source validator and returns a
+// CopyObjectResult (API reference:
+// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html>), and
+// DeleteObject removes the key and answers 204 for a missing key (API
+// reference: <https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html>).
+// The bucket-level ListObjectsV2 response is only for OpenDAL's connection
+// check; unsupported methods and paths receive an explicit 501 response.
+
+const EMPTY_S3_LIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+    <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+    <Name>bkt</Name><Prefix></Prefix><KeyCount>0</KeyCount>\
+    <MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>";
+
+#[derive(Default)]
+struct S3Objects {
+    objects: std::collections::BTreeMap<String, (String, String)>,
+    generation: u64,
+}
+
+fn header_value<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let head = raw.split("\r\n\r\n").next().unwrap_or(raw);
+    head.lines().skip(1).find_map(|line| {
+        line.split_once(':')
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    })
+}
+
+fn s3_error_body(code: &str, message: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>{code}</Code><Message>{message}</Message>
+<RequestId>opendal-conformance</RequestId></Error>"#
+    )
+}
+
+fn request_payload(raw: &str) -> String {
+    raw.split_once("\r\n\r\n")
+        .map_or_else(String::new, |(_, body)| body.to_owned())
+}
+
+impl S3Objects {
+    fn next_etag(&mut self) -> String {
+        self.generation += 1;
+        format!("\"{:032x}\"", self.generation)
+    }
+
+    fn precondition_failed(current: Option<&str>) -> CannedHttpResponse {
+        let response = CannedHttpResponse::xml(
+            "412 Precondition Failed",
+            s3_error_body("PreconditionFailed", "object validator did not match"),
+        );
+        match current {
+            Some(etag) => response.with_header("ETag", etag),
+            None => response,
+        }
+    }
+
+    fn unsupported(method: &str, target: &str) -> CannedHttpResponse {
+        CannedHttpResponse::xml(
+            "501 Not Implemented",
+            s3_error_body(
+                "NotImplemented",
+                &format!("unsupported fixture request: {method} {target}"),
+            ),
+        )
+    }
+
+    fn answer(&mut self, raw: &str) -> CannedHttpResponse {
+        let method = raw.split_whitespace().next().unwrap_or_default();
+        let target = request_target(raw).unwrap_or("/");
+        let path = target.split('?').next().unwrap_or(target);
+        if matches!(path.trim_end_matches('/'), "/bkt") && method == "GET" {
+            return CannedHttpResponse::xml("200 OK", EMPTY_S3_LIST);
+        }
+        let Some(key) = path.strip_prefix("/bkt/") else {
+            return Self::unsupported(method, target);
+        };
+        match method {
+            // The fixture sends the object's bytes on HEAD only to let the
+            // canned responder set Content-Length; HTTP clients discard them.
+            "HEAD" => match self.objects.get(key) {
+                Some((body, etag)) => CannedHttpResponse::new("200 OK", body.clone())
+                    .with_header("ETag", etag.clone()),
+                None => CannedHttpResponse::xml(
+                    "404 Not Found",
+                    s3_error_body("NoSuchKey", "object does not exist"),
+                ),
+            },
+            "GET" => match self.objects.get(key) {
+                None => CannedHttpResponse::xml(
+                    "404 Not Found",
+                    s3_error_body("NoSuchKey", "object does not exist"),
+                ),
+                Some((body, etag)) => {
+                    if let Some(if_match) = header_value(raw, "if-match")
+                        && if_match != "*"
+                        && if_match != etag
+                    {
+                        return Self::precondition_failed(Some(etag));
+                    }
+                    Self::get_object(raw, body, etag)
+                }
+            },
+            "PUT" => match header_value(raw, "x-amz-copy-source") {
+                Some(source) => self.copy(key, source, raw),
+                None => self.put(key, raw),
+            },
+            "DELETE" => {
+                let current = self.objects.get(key).map(|(_, etag)| etag.clone());
+                if let (Some(if_match), Some(etag)) = (header_value(raw, "if-match"), &current)
+                    && if_match != "*"
+                    && if_match != etag
+                {
+                    return Self::precondition_failed(Some(etag));
+                }
+                self.objects.remove(key);
+                CannedHttpResponse::new("204 No Content", "")
+            }
+            _ => Self::unsupported(method, target),
+        }
+    }
+
+    fn get_object(raw: &str, body: &str, etag: &str) -> CannedHttpResponse {
+        let Some(range) = header_value(raw, "range") else {
+            return CannedHttpResponse::new("200 OK", body.to_owned()).with_header("ETag", etag);
+        };
+        let parsed = range
+            .strip_prefix("bytes=")
+            .and_then(|range| range.split_once('-'))
+            .and_then(|(start, end)| {
+                Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+            });
+        let Some((start, end)) = parsed else {
+            return CannedHttpResponse::xml(
+                "416 Range Not Satisfiable",
+                s3_error_body("InvalidRange", "unsupported byte range"),
+            )
+            .with_header("Content-Range", format!("bytes */{}", body.len()));
+        };
+        if start >= body.len() || start > end {
+            return CannedHttpResponse::xml(
+                "416 Range Not Satisfiable",
+                s3_error_body("InvalidRange", "byte range is outside the object"),
+            )
+            .with_header("Content-Range", format!("bytes */{}", body.len()));
+        }
+        let end = end.min(body.len() - 1);
+        CannedHttpResponse::new("206 Partial Content", &body[start..=end])
+            .with_header(
+                "Content-Range",
+                format!("bytes {start}-{end}/{}", body.len()),
+            )
+            .with_header("ETag", etag)
+    }
+
+    fn put(&mut self, key: &str, raw: &str) -> CannedHttpResponse {
+        let current = self.objects.get(key).map(|(_, etag)| etag.clone());
+        if header_value(raw, "if-none-match") == Some("*") && current.is_some() {
+            return Self::precondition_failed(current.as_deref());
+        }
+        if let Some(if_match) = header_value(raw, "if-match")
+            && (current.is_none() || (if_match != "*" && Some(if_match) != current.as_deref()))
+        {
+            return Self::precondition_failed(current.as_deref());
+        }
+        let etag = self.next_etag();
+        self.objects
+            .insert(key.to_owned(), (request_payload(raw), etag.clone()));
+        CannedHttpResponse::new("200 OK", "").with_header("ETag", etag)
+    }
+
+    fn copy(&mut self, dest: &str, source: &str, raw: &str) -> CannedHttpResponse {
+        let source = source.trim_start_matches('/');
+        let source = source.strip_prefix("bkt/").unwrap_or(source);
+        let source = source.split('?').next().unwrap_or(source);
+        let Some((body, source_etag)) = self.objects.get(source).cloned() else {
+            return CannedHttpResponse::xml(
+                "404 Not Found",
+                s3_error_body("NoSuchKey", "copy source does not exist"),
+            );
+        };
+        if let Some(if_source) = header_value(raw, "x-amz-copy-source-if-match")
+            && if_source != "*"
+            && if_source != source_etag
+        {
+            return Self::precondition_failed(Some(&source_etag));
+        }
+        let current = self.objects.get(dest).map(|(_, etag)| etag.clone());
+        if header_value(raw, "if-none-match") == Some("*") && current.is_some() {
+            return Self::precondition_failed(current.as_deref());
+        }
+        if let Some(if_match) = header_value(raw, "if-match")
+            && (current.is_none() || (if_match != "*" && Some(if_match) != current.as_deref()))
+        {
+            return Self::precondition_failed(current.as_deref());
+        }
+        let etag = self.next_etag();
+        self.objects.insert(dest.to_owned(), (body, etag.clone()));
+        CannedHttpResponse::xml(
+            "200 OK",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified>
+<ETag>{etag}</ETag></CopyObjectResult>"#
+            ),
+        )
+        .with_header("ETag", etag)
+    }
+}
+
+fn s3_identity_request(endpoint: &str) -> ConnectionRequest {
+    let mut config = HashMap::new();
+    config.insert("service".into(), ConfigValue::String("s3".into()));
+    config.insert("endpoint".into(), ConfigValue::String(endpoint.into()));
+    config.insert("bucket".into(), ConfigValue::String("bkt".into()));
+    config.insert("region".into(), ConfigValue::String("us-east-1".into()));
+    let mut credentials = SecretBundle::default();
+    credentials.fields.insert(
+        "access_key_id".into(),
+        SecretValue::Bytes(SecretBytes(b"AKIAOPENDALCONFORMANCE".to_vec())),
+    );
+    credentials.fields.insert(
+        "secret_access_key".into(),
+        SecretValue::Bytes(SecretBytes(
+            b"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_vec(),
+        )),
+    );
+    ConnectionRequest {
+        backend_kind: "opendal".into(),
+        config,
+        credentials,
+        persist: false,
+        display_name: None,
+    }
+}
+
+async fn opendal_s3_layer(endpoint: &str) -> LayerHandle {
+    let layer = OpenDalLayerFactory::default()
+        .create_backend("opendal", &LayerConfig::new(), None)
+        .await
+        .expect("empty opendal layer builds for S3");
+    let connection = layer
+        .add_connection(
+            Request::new(LayerConnectionRequest {
+                target: "opendal".into(),
+                connection: s3_identity_request(endpoint),
+            }),
+            None,
+        )
+        .await
+        .expect("credentialed OpenDAL S3 connection adds against state-backed fixture");
+    assert!(
+        matches!(
+            connection.auth_state,
+            ConnectionAuthState::Authenticated { .. }
+        ),
+        "OpenDAL S3 verification must complete against the fixture; got {:?}",
+        connection.auth_state
+    );
+    layer
+}
+
+async fn drive_s3_identity(scenario: &Scenario) -> ScenarioReport {
+    let mut objects = S3Objects::default();
+    let server = ScriptedHttpServer::spawn_handler(move |raw| objects.answer(raw));
+    let layer = opendal_s3_layer(server.endpoint()).await;
+    identity_stack::drive_with_ranges(
+        scenario,
+        layer,
+        address::parse("opendal://s3/identity.bin").expect("S3 object address parses"),
+        &(),
+    )
+    .await
 }
 
 async fn write_object(
@@ -113,8 +408,8 @@ async fn list_prefix(
     prefix: &str,
     recursive: bool,
 ) -> ovstorage_plugin::Result<Vec<String>> {
-    let page = layer
-        .list(
+    let stream = layer
+        .list_stream(
             Request::new(ListRequest {
                 prefix: address::parse(prefix).expect("prefix parses"),
                 options: ListOptions {
@@ -125,8 +420,8 @@ async fn list_prefix(
             None,
         )
         .await?;
-    Ok(page
-        .items
+    let items = ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await?;
+    Ok(items
         .iter()
         .map(|item| item.address.as_str().to_string())
         .collect())
@@ -301,6 +596,64 @@ async fn drive_delete_existing(scenario: &Scenario) -> ScenarioReport {
         Ok(info) => failed(
             scenario,
             format!("object survived its delete: {:?}", info.address),
+        ),
+    }
+}
+
+/// Deleting an address nothing was written at answers `Ok(())` against the
+/// real `TempDir`, and the address is absent afterwards. Only the unguarded
+/// leg runs: the fs root does not advertise `supports_if_match_delete`,
+/// since OpenDAL's delete has no atomic conditional and a populated
+/// `if_match` is refused with a typed `Unsupported`. The driver reads that
+/// bit from the root and fails if it is advertised, so a root that can
+/// evaluate `if_match` does not leave the guarded leg undriven.
+async fn drive_delete_missing(scenario: &Scenario) -> ScenarioReport {
+    let root = TempDir::new().expect("tempdir");
+    let layer = fs_layer(&root).await;
+    let addr = "opendal://fs/never-written.txt";
+    let target = address::parse(addr).expect("address parses");
+    let advertised = match layer.root_info_for(&target, &Extensions::new(), None).await {
+        Ok(root_info) => root_info.capabilities,
+        Err(err) => return failed(scenario, format!("root info lookup failed: {err}")),
+    };
+    if advertised.supports_if_match_delete {
+        return failed(
+            scenario,
+            "the fs root advertises supports_if_match_delete, so the guarded leg of the \
+             scenario must be driven"
+                .into(),
+        );
+    }
+    if let Err(err) = layer
+        .delete(
+            Request::new(DeleteRequest {
+                address: target,
+                options: DeleteOptions::default(),
+            }),
+            None,
+        )
+        .await
+    {
+        return failed(
+            scenario,
+            format!(
+                "delete of a missing target must succeed, got {:?}: {err}",
+                err.code()
+            ),
+        );
+    }
+    match stat_object(&layer, addr).await {
+        Err(err) if err.code() == ErrorCode::NotFound => passed(scenario),
+        Err(err) => failed(
+            scenario,
+            format!("post-delete stat: expected NotFound, got {:?}", err.code()),
+        ),
+        Ok(info) => failed(
+            scenario,
+            format!(
+                "a delete of a missing target left an object behind: {:?}",
+                info.address
+            ),
         ),
     }
 }
@@ -701,17 +1054,89 @@ async fn drive_copy_to_self(scenario: &Scenario) -> ScenarioReport {
 #[tokio::test]
 async fn conformance_scenarios_fs_profile() {
     let registry = ScenarioRegistry::with_defaults();
-    let runner = ScenarioRunner::new(&registry);
+    // Every service's root, not only the fs one this sweep drives: a service
+    // that opts into a capability-obliged scenario fails here until it is
+    // driven.
+    let runner = ScenarioRunner::for_roots(
+        &registry,
+        &ovstorage_plugin_opendal::__test_only_service_capabilities(),
+    );
     let mut report = ConformanceReport::new();
-    let mut driven: Vec<&'static str> = Vec::new();
 
     for scenario in registry.iter() {
         let entry = match scenario.name {
+            "pinned-read" | "strong-etag-content" => {
+                let root = TempDir::new().unwrap();
+                identity_stack::drive(
+                    scenario,
+                    fs_layer(&root).await,
+                    address::parse("opendal://fs/identity.bin").unwrap(),
+                    &(),
+                )
+                .await
+            }
+            "byte-cache-outcome" => {
+                struct BackdatedFsSeed<'a>(&'a TempDir);
+
+                #[async_trait::async_trait]
+                impl ovstorage_plugin_test::identity::IdentitySeed for BackdatedFsSeed<'_> {
+                    async fn put(
+                        &self,
+                        layer: &dyn ovstorage_plugin::Layer,
+                        address: &ovstorage_plugin::Url,
+                        bytes: &[u8],
+                    ) -> ovstorage_plugin::Result<Option<ovstorage_plugin::ObjectInfo>>
+                    {
+                        let result = layer
+                            .write(
+                                Request::new(WriteRequest {
+                                    address: address.clone(),
+                                    body: Body::Bytes(bytes.to_vec()),
+                                    options: Default::default(),
+                                }),
+                                None,
+                            )
+                            .await?;
+                        // Backdate the seeded file past byte_cache's 2 s read-start
+                        // wall-clock age guard so the first whole-object read fills
+                        // under the implicit `size+mtime` validator.
+                        let file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(self.0.path().join("identity.bin"))
+                            .expect("open seeded fs object");
+                        file.set_modified(
+                            std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                        )
+                        .expect("backdate seeded fs object");
+                        Ok(Some(result.info))
+                    }
+                }
+
+                let root = TempDir::new().unwrap();
+                identity_stack::drive(
+                    scenario,
+                    fs_layer(&root).await,
+                    address::parse("opendal://fs/identity.bin").unwrap(),
+                    &BackdatedFsSeed(&root),
+                )
+                .await
+            }
             "stat-basic-objectinfo" => drive_stat_basic(scenario).await,
             "stat-not-found" => drive_stat_not_found(scenario).await,
+            "read-if-match-stale" => {
+                let root = TempDir::new().unwrap();
+                identity_stack::drive(
+                    scenario,
+                    fs_layer(&root).await,
+                    address::parse("opendal://fs/identity.bin").unwrap(),
+                    &(),
+                )
+                .await
+            }
             "read-streamed-empty" => drive_read_streamed_empty(scenario).await,
             "write-done-inline" => drive_write_done_inline(scenario).await,
             "delete-existing-object" => drive_delete_existing(scenario).await,
+            "delete-missing-is-ok" => drive_delete_missing(scenario).await,
             "list-one-level-vs-recursive" => drive_list_levels(scenario).await,
             "list-stream-parity-and-cancel" => drive_list_stream_parity_and_cancel(scenario).await,
             // Ops the fs profile genuinely does not advertise: the layer
@@ -743,6 +1168,13 @@ async fn conformance_scenarios_fs_profile() {
                 "fs profile does not advertise the required supports_no_overwrite_write \
                  (only the s3 profile does, and driving the second-write AlreadyExists \
                  refusal there needs a stateful conditional-write S3 mock)",
+            ),
+            "write-if-match-stale" => runner.skip(
+                scenario.name,
+                "fs profile does not advertise the required supports_if_match_write: \
+                 OpenDAL cannot enforce a destination etag atomically, so write with \
+                 if_dest = MatchEtag refuses upfront with a typed Unsupported (no wire \
+                 attempt) and the PreconditionFailed refusal is never observable",
             ),
             "metadata-unsupported-not-called" => runner.skip(
                 scenario.name,
@@ -780,38 +1212,54 @@ async fn conformance_scenarios_fs_profile() {
                 "no provider driver wired; extend tests/conformance_scenarios.rs",
             ),
         };
-        if !matches!(entry.outcome, ScenarioOutcome::Skipped { .. }) {
-            driven.push(scenario.name);
-        }
         report.push(entry);
     }
 
-    // Pin the exact driven set (registry iteration is name-ordered) so a
-    // scenario silently downgraded to a skip fails loudly.
-    let expected_driven = vec![
-        "capability-gate-check-access-unsupported",
-        "capability-gate-list-versions-unsupported",
-        "capability-gate-update-metadata-unsupported",
-        "capability-gate-watch-directory-unsupported",
-        "capability-gate-write-redirect-unsupported",
-        "copy-to-self-preserves-content",
-        "delete-directory-on-file-type-mismatch",
-        "delete-existing-object",
-        "delete-on-directory-type-mismatch",
-        "list-on-file-type-mismatch",
-        "list-one-level-vs-recursive",
-        "list-stream-parity-and-cancel",
-        "read-on-directory-type-mismatch",
-        "read-streamed-empty",
-        "stat-basic-objectinfo",
-        "stat-not-found",
-        "write-done-inline",
-    ];
-    assert_eq!(
-        driven,
-        expected_driven,
-        "driven scenario set drifted:\n{}",
-        report.render_human()
+    ScenarioOutcomeMap::from_report(&report).assert_pinned(
+        &registry,
+        &[
+            ("capability-gate-check-access-unsupported", OutcomePin::Pass),
+            ("capability-gate-create-directory-unsupported", OutcomePin::Skip("capability `supports_create_directory` advertised by the fs profile; not gateable per-connection")),
+            ("capability-gate-delete-directory-unsupported", OutcomePin::Skip("capability `supports_delete_directory` advertised by the fs profile; not gateable per-connection")),
+            ("capability-gate-delete-unsupported", OutcomePin::Skip("capability `supports_delete` advertised by the fs profile; not gateable per-connection")),
+            ("capability-gate-list-versions-unsupported", OutcomePin::Pass),
+            ("capability-gate-update-metadata-unsupported", OutcomePin::Pass),
+            ("capability-gate-watch-directory-unsupported", OutcomePin::Pass),
+            ("capability-gate-write-redirect-unsupported", OutcomePin::Pass),
+            ("compat-gates-v1-capability", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("copy-to-self-preserves-content", OutcomePin::Pass),
+            ("delete-directory-on-file-type-mismatch", OutcomePin::Pass),
+            ("delete-existing-object", OutcomePin::Pass),
+            ("delete-missing-is-ok", OutcomePin::Pass),
+            ("delete-on-directory-type-mismatch", OutcomePin::Pass),
+            ("list-entry-fields-match-listing", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("list-on-file-type-mismatch", OutcomePin::Pass),
+            ("list-one-level-vs-recursive", OutcomePin::Pass),
+            ("list-stream-parity-and-cancel", OutcomePin::Pass),
+            ("materialize-unsupported-without-cache", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("metadata-unsupported-not-called", OutcomePin::Skip("recorder-based negative assertion (expected_calls) is test-backend-only")),
+            ("protocol-slots-pass-through", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("read-if-match-stale", OutcomePin::Skip("stat reports no etag to pin")),
+            ("read-on-directory-type-mismatch", OutcomePin::Pass),
+            ("read-streamed-empty", OutcomePin::Pass),
+            ("readonly-connection-rejects-mutations", OutcomePin::Skip("provider has no read-only connection mode")),
+            ("rename-no-overwrite-existing", OutcomePin::Skip("OpenDAL cannot enforce destination preconditions atomically: rename with if_dest != Overwrite refuses upfront with a typed Unsupported (no wire attempt), so the AlreadyExists refusal is never observable")),
+            ("retry-never-replays-continue-write", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("pinned-read", OutcomePin::Skip("stat reports no etag to pin")),
+            ("byte-cache-outcome", OutcomePin::Pass),
+            ("strong-etag-content", OutcomePin::Skip("no Strong etag reported")),
+            ("stat-basic-objectinfo", OutcomePin::Pass),
+            ("stat-not-found", OutcomePin::Pass),
+            ("watch-concurrent-cross-prefix-no-split", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("watch-directory-option-superset", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("write-creates-missing-ancestors", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+            ("write-done-inline", OutcomePin::Pass),
+            ("write-if-match-stale", OutcomePin::Skip("fs profile does not advertise the required supports_if_match_write: OpenDAL cannot enforce a destination etag atomically, so write with if_dest = MatchEtag refuses upfront with a typed Unsupported (no wire attempt) and the PreconditionFailed refusal is never observable")),
+            ("write-no-overwrite-existing", OutcomePin::Skip("fs profile does not advertise the required supports_no_overwrite_write (only the s3 profile does, and driving the second-write AlreadyExists refusal there needs a stateful conditional-write S3 mock)")),
+            ("write-redirect-commits-on-done", OutcomePin::Skip("host/wrapper-side contract; driven in ovstorage's tests/conformance_protocol_slots.rs")),
+            ("write-redirect-nothing-observable-mid-flight", OutcomePin::Skip("no provider driver wired; extend tests/conformance_scenarios.rs")),
+
+        ],
     );
     assert_eq!(
         report.entries.len(),
@@ -820,6 +1268,40 @@ async fn conformance_scenarios_fs_profile() {
     );
     assert_eq!(report.failed(), 0, "{}", report.render_human());
     assert!(report.ok(), "{}", report.render_human());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conformance_scenarios_remote_s3_identity() {
+    let registry = ScenarioRegistry::with_defaults();
+    let mut selected_registry = ScenarioRegistry::new();
+    let mut report = ConformanceReport::new();
+    for name in [
+        "pinned-read",
+        "byte-cache-outcome",
+        "strong-etag-content",
+        "read-if-match-stale",
+    ] {
+        let scenario = registry
+            .get(name)
+            .expect("shared identity scenario registered");
+        selected_registry.insert(scenario.clone());
+        let entry = drive_s3_identity(scenario).await;
+        assert!(
+            entry.is_pass(),
+            "remote OpenDAL S3 identity scenario {name} must pass: {:?}",
+            entry.outcome
+        );
+        report.push(entry);
+    }
+    ScenarioOutcomeMap::from_report(&report).assert_pinned(
+        &selected_registry,
+        &[
+            ("byte-cache-outcome", OutcomePin::Pass),
+            ("pinned-read", OutcomePin::Pass),
+            ("read-if-match-stale", OutcomePin::Pass),
+            ("strong-etag-content", OutcomePin::Pass),
+        ],
+    );
 }
 
 // === streaming invariants on the fs read seam (RFC-0066) ===

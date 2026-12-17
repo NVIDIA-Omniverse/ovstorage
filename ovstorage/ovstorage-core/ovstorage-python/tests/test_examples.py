@@ -180,12 +180,13 @@ async def test_native_github_backend_and_logger_compose(
         .build()
     )
 
-    page = await storage.list(example.ROOT)
-    assert [(item.address, item.kind) for item in page.items] == [
+    stream = await storage.list_stream(example.ROOT)
+    entries = [item async for item in stream]
+    assert [(item.address, item.kind) for item in entries] == [
         (example.ROOT + "docs/read%20me%25%23.txt", "file"),
         (example.ROOT + "guide/", "directory"),
     ]
-    address = page.items[0].address
+    address = entries[0].address
     data, _info = await storage.read(
         address,
         if_match="abc123",
@@ -239,9 +240,9 @@ async def test_native_github_backend_enforces_bounds_and_maps_errors(
         "urlopen",
         lambda _request, *, timeout: _LargeResponse(),
     )
-    with pytest.raises(example.ovstorage.ResourceExhaustedError):
+    with pytest.raises(example.ovstorage.ReadCapExceededError):
         await backend.read(example.ROOT + "README.md", max_bytes=4)
-    with pytest.raises(example.ovstorage.ObjectModifiedError):
+    with pytest.raises(example.ovstorage.PreconditionFailedError):
         await backend.read(example.ROOT + "README.md", if_match="stale")
 
     missing = HTTPError(

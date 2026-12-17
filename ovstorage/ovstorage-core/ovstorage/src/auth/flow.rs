@@ -104,18 +104,68 @@ impl std::fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-/// Per-flow IDP coordinates. The flow does not bake in any specific
-/// IDP discovery step — callers compose this from their own
-/// `OidcConfig` source.
+/// The IdP endpoints an OAuth flow reaches and the client it signs in as.
+///
+/// Each OpenID endpoint has its own field, filled from the IdP's discovery
+/// document or from static configuration (see [`OAuthEndpoints::from_urls`]),
+/// and each flow reads only the field it needs: [`OAuthFlow::pkce`] sends the
+/// browser to `authorization_endpoint`, [`OAuthFlow::device`] posts its
+/// device-authorization request to `device_authorization_endpoint`, and both
+/// flows and refresh post grants to `token_endpoint`. A flow whose endpoint is
+/// absent fails with [`ErrorCode::NotConfigured`] naming the field; it never
+/// substitutes another endpoint, which the IdP serves for a different request.
 #[derive(Clone, Debug)]
 pub struct OAuthEndpoints {
-    /// PKCE authorise endpoint OR device-authorisation endpoint —
-    /// overloaded so callers build one struct from `OidcConfig`.
-    pub authorization_endpoint: Url,
+    /// OpenID `authorization_endpoint`: where the PKCE flow sends the browser.
+    pub authorization_endpoint: Option<Url>,
+    /// OpenID `device_authorization_endpoint` (RFC 8628 section 3.1): where
+    /// the device flow posts its device-authorization request.
+    pub device_authorization_endpoint: Option<Url>,
+    /// OpenID `token_endpoint`: code exchange, device polling and refresh.
     pub token_endpoint: Url,
     pub client_id: String,
     /// Space-separated; defaults to `"openid"`.
     pub scope: Option<String>,
+}
+
+impl OAuthEndpoints {
+    /// Build the endpoints from the URLs an OpenID discovery document (or
+    /// equivalent static configuration) names, one field per endpoint. An
+    /// endpoint the source does not name stays `None`, which leaves the flow
+    /// that starts there unavailable.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] naming the field, prefixed with
+    /// `source`, when a named endpoint is not a URL.
+    pub fn from_urls(
+        source: &str,
+        token_endpoint: &str,
+        authorization_endpoint: Option<&str>,
+        device_authorization_endpoint: Option<&str>,
+        client_id: String,
+        scope: Option<String>,
+    ) -> Result<Self, Error> {
+        let parse = |field: &str, value: &str| {
+            Url::parse(value).map_err(|err| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{source}: malformed {field}: {err}"),
+                )
+            })
+        };
+        Ok(Self {
+            authorization_endpoint: authorization_endpoint
+                .map(|url| parse("authorization_endpoint", url))
+                .transpose()?,
+            device_authorization_endpoint: device_authorization_endpoint
+                .map(|url| parse("device_authorization_endpoint", url))
+                .transpose()?,
+            token_endpoint: parse("token_endpoint", token_endpoint)?,
+            client_id,
+            scope,
+        })
+    }
 }
 
 /// One-shot OAuth flow attempt; `run` consumes `self`.
@@ -130,6 +180,32 @@ pub struct OAuthFlow {
 enum FlowKind {
     Pkce { redirect_base: Url },
     Device,
+}
+
+impl FlowKind {
+    /// The endpoint this flow starts at: the PKCE flow's browser redirect
+    /// target or the device flow's device-authorization endpoint. Each kind
+    /// reads only its own field.
+    fn start_endpoint<'a>(&self, endpoints: &'a OAuthEndpoints) -> Result<&'a Url, Error> {
+        let (flow, field, url) = match self {
+            FlowKind::Pkce { .. } => (
+                "OAuthFlow::pkce",
+                "authorization_endpoint",
+                endpoints.authorization_endpoint.as_ref(),
+            ),
+            FlowKind::Device => (
+                "OAuthFlow::device",
+                "device_authorization_endpoint",
+                endpoints.device_authorization_endpoint.as_ref(),
+            ),
+        };
+        url.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotConfigured,
+                format!("{flow}: no {field} is configured, and this flow starts only there"),
+            )
+        })
+    }
 }
 
 impl OAuthFlow {
@@ -175,6 +251,21 @@ impl OAuthFlow {
         self
     }
 
+    /// Check that this flow can start without contacting the IdP: endpoints
+    /// are supplied and include the one this flow starts at. [`Self::run`]
+    /// performs the same check; a host that hands the flow to another thread
+    /// calls this first to report a misconfiguration synchronously.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotConfigured`] when [`OAuthFlow::with_endpoints`] was
+    /// never called, or when the PKCE flow has no `authorization_endpoint` or
+    /// the device flow has no `device_authorization_endpoint`.
+    pub fn validate(&self) -> Result<(), Error> {
+        let endpoints = self.endpoints.as_ref().ok_or_else(missing_endpoints)?;
+        self.kind.start_endpoint(endpoints).map(|_| ())
+    }
+
     /// Defaults to a fresh [`reqwest::Client`].
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http = Some(client);
@@ -187,29 +278,51 @@ impl OAuthFlow {
     /// # Errors
     ///
     /// [`AuthError::Setup`], before any event is emitted:
-    /// [`ErrorCode::NotConfigured`] when [`OAuthFlow::with_endpoints`]
-    /// was never called, or [`ErrorCode::Internal`] when the PKCE
+    /// [`ErrorCode::NotConfigured`] when [`OAuthFlow::validate`] fails,
+    /// or [`ErrorCode::Internal`] when the PKCE
     /// loopback listener cannot bind or `redirect_base` cannot carry a
     /// port. Terminal flow failures (token exchange refused,
     /// device-code expired) surface as `AuthEvent::Failed` inside the
     /// stream instead.
     pub async fn run(self) -> Result<BoxStream<'static, Result<AuthEvent, Error>>, AuthError> {
-        let endpoints = self.endpoints.ok_or_else(|| {
-            AuthError::Setup(Error::new(
-                ErrorCode::NotConfigured,
-                "OAuthFlow: endpoints not supplied (call OAuthFlow::with_endpoints)",
-            ))
-        })?;
-        let http = self.http.unwrap_or_default();
+        let endpoints = self
+            .endpoints
+            .ok_or_else(|| AuthError::Setup(missing_endpoints()))?;
+        let start = self
+            .kind
+            .start_endpoint(&endpoints)
+            .map_err(AuthError::Setup)?
+            .clone();
+        let http = self.http.unwrap_or_else(|| {
+            ovstorage_http::client_builder()
+                .http1_only()
+                .build()
+                .expect("OAuth HTTP client init")
+        });
         let backend = self.backend;
         let connection_id = self.connection_id;
         match self.kind {
             FlowKind::Pkce { redirect_base } => {
-                run_pkce(backend, connection_id, endpoints, http, redirect_base).await
+                run_pkce(
+                    backend,
+                    connection_id,
+                    endpoints,
+                    start,
+                    http,
+                    redirect_base,
+                )
+                .await
             }
-            FlowKind::Device => run_device(backend, connection_id, endpoints, http).await,
+            FlowKind::Device => run_device(backend, connection_id, endpoints, start, http).await,
         }
     }
+}
+
+fn missing_endpoints() -> Error {
+    Error::new(
+        ErrorCode::NotConfigured,
+        "OAuthFlow: endpoints not supplied (call OAuthFlow::with_endpoints)",
+    )
 }
 
 /// Token-endpoint response common to both flows. `access_token` and
@@ -253,6 +366,7 @@ async fn run_pkce(
     backend: BackendId,
     connection_id: Option<ConnectionId>,
     endpoints: OAuthEndpoints,
+    authorization_endpoint: Url,
     http: reqwest::Client,
     redirect_base: Url,
 ) -> Result<BoxStream<'static, Result<AuthEvent, Error>>, AuthError> {
@@ -288,7 +402,7 @@ async fn run_pkce(
     let redirect_uri = redirect_url.to_string();
     let pkce_material = pkce::generate();
     let state_token = random_state();
-    let mut authorize_url = endpoints.authorization_endpoint.clone();
+    let mut authorize_url = authorization_endpoint.clone();
     {
         let mut q = authorize_url.query_pairs_mut();
         q.append_pair("response_type", "code");
@@ -311,7 +425,7 @@ async fn run_pkce(
         let captured = match accept_redirect(
             listener,
             &state_token,
-            endpoints.authorization_endpoint.host_str(),
+            authorization_endpoint.host_str(),
         ).await {
             Ok(code) => code,
             Err(err) => {
@@ -362,12 +476,15 @@ async fn run_device(
     backend: BackendId,
     connection_id: Option<ConnectionId>,
     endpoints: OAuthEndpoints,
+    device_authorization_endpoint: Url,
     http: reqwest::Client,
 ) -> Result<BoxStream<'static, Result<AuthEvent, Error>>, AuthError> {
     let stream = async_stream::try_stream! {
-        // `authorization_endpoint` is overloaded — for device flow it
-        // points at the IDP's `device_authorization_endpoint`.
-        let device = match request_device_code(&http, &endpoints).await {
+        let device = match request_device_code(
+            &http,
+            &device_authorization_endpoint,
+            &endpoints,
+        ).await {
             Ok(d) => d,
             Err(err) => {
                 yield AuthEvent::Failed { error: err };
@@ -635,6 +752,7 @@ async fn exchange_code(
 
 async fn request_device_code(
     http: &reqwest::Client,
+    device_authorization_endpoint: &Url,
     endpoints: &OAuthEndpoints,
 ) -> Result<DeviceAuthorizationResponse, Error> {
     let form = [
@@ -642,7 +760,7 @@ async fn request_device_code(
         ("scope", endpoints.scope.as_deref().unwrap_or("openid")),
     ];
     let response = http
-        .post(endpoints.authorization_endpoint.as_str())
+        .post(device_authorization_endpoint.as_str())
         .form(&form)
         .send()
         .await
@@ -825,6 +943,9 @@ fn build_succeeded_connection(
         // shape that reaches a caller unattributed, and it can stamp its own
         // name on the row before yielding it.
         owning_target: None,
+        access_mode: None,
+        visible: None,
+        realm: None,
     }
 }
 
@@ -856,7 +977,9 @@ pub mod test_support {
 
     /// In-process fake IDP serving `/.well-known/openid-configuration`,
     /// `/authorize`, `/token`, `/device_authorization` on a random
-    /// loopback port.
+    /// loopback port. Like a real IdP, `/authorize` serves only the browser:
+    /// a device-authorization POST there is rejected with `invalid_request`,
+    /// so a flow that starts at the wrong endpoint fails.
     pub struct FakeIdp {
         pub base_url: String,
         pub client_id: String,
@@ -940,18 +1063,17 @@ pub mod test_support {
             }
         }
 
-        pub fn endpoints(&self, device: bool) -> OAuthEndpoints {
-            let auth_endpoint = if device {
-                format!("{}/device_authorization", self.base_url)
-            } else {
-                format!("{}/authorize", self.base_url)
-            };
-            OAuthEndpoints {
-                authorization_endpoint: Url::parse(&auth_endpoint).unwrap(),
-                token_endpoint: Url::parse(&format!("{}/token", self.base_url)).unwrap(),
-                client_id: self.client_id.clone(),
-                scope: Some("openid".into()),
-            }
+        /// Every endpoint this IdP serves, each at its own URL.
+        pub fn endpoints(&self) -> OAuthEndpoints {
+            OAuthEndpoints::from_urls(
+                "FakeIdp",
+                &format!("{}/token", self.base_url),
+                Some(&format!("{}/authorize", self.base_url)),
+                Some(&format!("{}/device_authorization", self.base_url)),
+                self.client_id.clone(),
+                Some("openid".into()),
+            )
+            .unwrap()
         }
     }
 
@@ -988,6 +1110,12 @@ pub mod test_support {
         let (status, body): (u16, String) = if path.starts_with("/.well-known/openid-configuration")
         {
             (200, "{\"issuer\":\"http://fake\"}".into())
+        } else if path.starts_with("/authorize") && method == "POST" {
+            // The browser endpoint never accepts a device-authorization POST.
+            (
+                400,
+                serde_json::json!({"error":"invalid_request"}).to_string(),
+            )
         } else if path.starts_with("/authorize") {
             // PKCE test drives the redirect directly; stub here.
             (200, "stub".into())
@@ -1109,16 +1237,17 @@ mod tests {
 
     #[tokio::test]
     async fn device_authorization_rejects_an_oversized_streamed_response() {
-        let authorization_endpoint = oversized_chunked_endpoint().await;
+        let device_authorization_endpoint = oversized_chunked_endpoint().await;
         let endpoints = OAuthEndpoints {
-            authorization_endpoint,
+            authorization_endpoint: None,
+            device_authorization_endpoint: Some(device_authorization_endpoint.clone()),
             token_endpoint: Url::parse("https://idp.example/token").unwrap(),
             client_id: "test-client".into(),
             scope: Some("openid".into()),
         };
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let error = request_device_code(&http, &endpoints)
+        let error = request_device_code(&http, &device_authorization_endpoint, &endpoints)
             .await
             .expect_err("an OAuth response beyond the body cap must be rejected");
 
@@ -1161,7 +1290,7 @@ mod tests {
     #[tokio::test]
     async fn device_flow_polls_until_token() {
         let idp = FakeIdp::start().await;
-        let flow = OAuthFlow::device(BackendId("test".into())).with_endpoints(idp.endpoints(true));
+        let flow = OAuthFlow::device(BackendId("test".into())).with_endpoints(idp.endpoints());
         let mut stream = flow.run().await.unwrap();
         let mut saw_device_code = false;
         let mut saw_progress = false;
@@ -1193,13 +1322,17 @@ mod tests {
             BackendId("test".into()),
             Url::parse("http://127.0.0.1").unwrap(),
         )
-        .with_endpoints(idp.endpoints(false));
+        .with_endpoints(idp.endpoints());
         let mut stream = flow.run().await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         let (browser_url, _expires) = match first {
             AuthEvent::OpenBrowser { url, expires_at } => (url, expires_at),
             other => panic!("expected OpenBrowser, got {other:?}"),
         };
+        assert!(
+            browser_url.starts_with(&format!("{}/authorize?", idp.base_url)),
+            "the browser opens the authorization endpoint: {browser_url}"
+        );
         let parsed = Url::parse(&browser_url).unwrap();
         let mut redirect_uri = String::new();
         let mut state = String::new();
@@ -1236,5 +1369,189 @@ mod tests {
         );
         let err = flow.run().await.err().expect("missing endpoints must fail");
         assert!(matches!(err, AuthError::Setup(_)));
+    }
+
+    fn assert_not_configured_naming(error: &Error, field: &str) {
+        assert_eq!(
+            error.code(),
+            ErrorCode::NotConfigured,
+            "{}",
+            error.message()
+        );
+        assert!(
+            error
+                .message()
+                .contains(&format!("no {field} is configured")),
+            "the error names {field}: {}",
+            error.message()
+        );
+    }
+
+    /// The fake IdP's browser endpoint rejects a device-authorization POST,
+    /// as a real IdP does, so a device flow that started there would fail.
+    #[tokio::test]
+    async fn fake_idp_authorization_endpoint_rejects_a_device_request() {
+        let idp = FakeIdp::start().await;
+        let endpoints = idp.endpoints();
+        let authorize = endpoints.authorization_endpoint.clone().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = request_device_code(&http, &authorize, &endpoints)
+            .await
+            .expect_err("the authorization endpoint refuses device requests");
+        assert_eq!(error.code(), ErrorCode::AuthRequired);
+        assert!(error.message().contains("400"), "{}", error.message());
+    }
+
+    /// The device flow starts at `device_authorization_endpoint` only: with
+    /// the browser endpoint present and the device endpoint absent, it fails
+    /// before contacting the IdP instead of posting to the browser endpoint.
+    #[tokio::test]
+    async fn device_flow_without_a_device_authorization_endpoint_is_not_configured() {
+        let idp = FakeIdp::start().await;
+        let mut endpoints = idp.endpoints();
+        endpoints.device_authorization_endpoint = None;
+        let flow = OAuthFlow::device(BackendId("test".into())).with_endpoints(endpoints);
+        assert_not_configured_naming(
+            &flow.validate().unwrap_err(),
+            "device_authorization_endpoint",
+        );
+        let Err(AuthError::Setup(error)) = flow.run().await else {
+            panic!("a device flow without its endpoint must not start");
+        };
+        assert_not_configured_naming(&error, "device_authorization_endpoint");
+    }
+
+    /// The PKCE flow starts at `authorization_endpoint` only: with the device
+    /// endpoint present and the browser endpoint absent, it fails before
+    /// binding its listener.
+    #[tokio::test]
+    async fn pkce_flow_without_an_authorization_endpoint_is_not_configured() {
+        let idp = FakeIdp::start().await;
+        let mut endpoints = idp.endpoints();
+        endpoints.authorization_endpoint = None;
+        let flow = OAuthFlow::pkce(
+            BackendId("test".into()),
+            Url::parse("http://127.0.0.1").unwrap(),
+        )
+        .with_endpoints(endpoints);
+        assert_not_configured_naming(&flow.validate().unwrap_err(), "authorization_endpoint");
+        let Err(AuthError::Setup(error)) = flow.run().await else {
+            panic!("a PKCE flow without its endpoint must not start");
+        };
+        assert_not_configured_naming(&error, "authorization_endpoint");
+    }
+
+    #[test]
+    fn validate_accepts_a_flow_whose_start_endpoint_is_present() {
+        let endpoints = OAuthEndpoints::from_urls(
+            "test",
+            "https://idp.example/token",
+            Some("https://idp.example/authorize"),
+            Some("https://idp.example/device"),
+            "c".into(),
+            None,
+        )
+        .unwrap();
+        OAuthFlow::device(BackendId("t".into()))
+            .with_endpoints(endpoints.clone())
+            .validate()
+            .unwrap();
+        OAuthFlow::pkce(
+            BackendId("t".into()),
+            Url::parse("http://127.0.0.1").unwrap(),
+        )
+        .with_endpoints(endpoints)
+        .validate()
+        .unwrap();
+        let unconfigured = OAuthFlow::device(BackendId("t".into()));
+        assert_eq!(
+            unconfigured.validate().unwrap_err().code(),
+            ErrorCode::NotConfigured
+        );
+    }
+
+    #[test]
+    fn from_urls_fills_each_endpoint_from_its_own_field() {
+        let endpoints = OAuthEndpoints::from_urls(
+            "test",
+            "https://idp.example/token",
+            Some("https://idp.example/authorize"),
+            Some("https://idp.example/device"),
+            "client".into(),
+            Some("openid profile".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            endpoints.authorization_endpoint.unwrap().as_str(),
+            "https://idp.example/authorize"
+        );
+        assert_eq!(
+            endpoints.device_authorization_endpoint.unwrap().as_str(),
+            "https://idp.example/device"
+        );
+        assert_eq!(
+            endpoints.token_endpoint.as_str(),
+            "https://idp.example/token"
+        );
+        assert_eq!(endpoints.client_id, "client");
+        assert_eq!(endpoints.scope.as_deref(), Some("openid profile"));
+    }
+
+    #[test]
+    fn from_urls_leaves_an_unnamed_endpoint_absent() {
+        let browser_only = OAuthEndpoints::from_urls(
+            "test",
+            "https://idp.example/token",
+            Some("https://idp.example/authorize"),
+            None,
+            "client".into(),
+            None,
+        )
+        .unwrap();
+        assert!(browser_only.authorization_endpoint.is_some());
+        assert!(browser_only.device_authorization_endpoint.is_none());
+
+        let device_only = OAuthEndpoints::from_urls(
+            "test",
+            "https://idp.example/token",
+            None,
+            Some("https://idp.example/device"),
+            "client".into(),
+            None,
+        )
+        .unwrap();
+        assert!(device_only.authorization_endpoint.is_none());
+        assert!(device_only.device_authorization_endpoint.is_some());
+    }
+
+    #[test]
+    fn from_urls_names_the_malformed_field() {
+        for (token, authorize, device, field) in [
+            ("not a url", None, None, "token_endpoint"),
+            (
+                "https://idp.example/token",
+                Some("not a url"),
+                None,
+                "authorization_endpoint",
+            ),
+            (
+                "https://idp.example/token",
+                None,
+                Some("not a url"),
+                "device_authorization_endpoint",
+            ),
+        ] {
+            let error =
+                OAuthEndpoints::from_urls("idp", token, authorize, device, "c".into(), None)
+                    .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+            assert!(
+                error
+                    .message()
+                    .starts_with(&format!("idp: malformed {field}:")),
+                "{}",
+                error.message()
+            );
+        }
     }
 }

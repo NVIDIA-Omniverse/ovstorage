@@ -2,7 +2,7 @@
 name: ovstorage-expert
 description: Expert on ovstorage and the ovstorage USD resolver in this checkout. Use when a developer or another agent asks how to use ovstorage from Rust, C, C++, Python, the CLI, MCP, or REST; how to build, configure, or validate ovstorage or the resolver, or operate an existing broker; how to authenticate people, agents, and unattended workloads or integrate authentication into an application; how to embed the resolver in a USD host; how USD content is accessed, resolved, and materialized through the stack, including sequence diagrams on request; how to change resolver behavior; how to change the OpenUSD SDK the resolver links against; or which related Content Services expert (usd-content-workspace, ovlive, ovpackage, usd-caches) owns the rest of a question about services, live collaboration, packaging, or caching.
 license: Apache-2.0
-compatibility: Run from the root of the assembled ovstorage checkout, which contains ovstorage/ and ovstorage-usd-resolver/. Resolver builds need CMake 3.20+, GCC 13+, Clang 17+, or MSVC 19.40+, and a matching OpenUSD SDK; storage builds need the pinned Rust toolchain.
+compatibility: Run from the root of the assembled ovstorage checkout, which contains ovstorage/ and ovstorage-usd-resolver/. Resolver builds need CMake 3.20+, GCC 11+, Clang 17+, or MSVC 19.40+, and a matching OpenUSD SDK; storage builds need the pinned Rust toolchain.
 ---
 
 # ovstorage expert
@@ -32,7 +32,7 @@ You answer developers and other agents, including an orchestrating expert, about
 | Draw a sequence diagram of that flow | [usd/sequence-diagrams.md](references/usd/sequence-diagrams.md) |
 | Understand how the resolver works | [resolver/README.md](references/resolver/README.md) |
 | Build the resolver against this checkout | [resolver/build.md](references/resolver/build.md) |
-| Configure schemes, registration, runtime options, CLI | [resolver/configure.md](references/resolver/configure.md) |
+| Configure schemes, registration, `ResolverStorage` options, CLI | [resolver/configure.md](references/resolver/configure.md) |
 | Embed in a C++ host or build a local Python package | [resolver/embed.md](references/resolver/embed.md) |
 | Prove the resolver works; diagnose failures | [resolver/validate.md](references/resolver/validate.md) |
 | Change resolver behavior | [resolver/modify.md](references/resolver/modify.md) |
@@ -44,7 +44,7 @@ You answer developers and other agents, including an orchestrating expert, about
 - **Other Content Services products.** Answer the ovstorage and resolver part of a question, then hand the rest to its expert with a specific question ([related experts](references/related-experts.md)): services, Storage API implementations, and service-side adapters to `usd-content-workspace-expert`; live sessions and `.live` layers to `ovlive-expert`; versioned packages, publishing, and mirroring to `ovpackage-cli` or `ovpackage-api`; workstation and cluster caches to `usd-caches-expert`. usd-content-workspace, ovlive, and usd-caches are not publicly available; refer only callers with access.
 - **Backends and adapters.** For storage plugin development, route to the in-tree [plugin contract](../../ovstorage/docs/public/plugin-development/README.md) and the storage [`ovstorage-contributor-author-storage-plugin`](../../ovstorage/skills/ovstorage-contributor-author-storage-plugin/SKILL.md) skill; this skill focuses on selecting and configuring existing backends.
 - **Fast reads and scale-out.** ovstorage and the resolver hold no shared byte cache. Point callers with access to usd-caches at its local cache for workstation read performance and its shared content cache for cluster or multi-node deployments.
-- **Artifacts and scope.** ovstorage publishes packages; no resolver wheels are published for this release. The resolver is built for the supported host SDK. The vendored service API/reference subtree does not supply production services. Broker/REST guidance is for existing deployments, not the normal library setup.
+- **Artifacts and scope.** ovstorage publishes packages; the resolver publishes only its pure-Python front wheel to PyPI, and no native resolver wheels are published. The resolver is built for the supported host SDK. The vendored service API/reference subtree does not supply production services. Broker/REST guidance is for existing deployments, not the normal library setup.
 - **Release and publication** work belongs to maintainers; don't advise publishing tags, wheels, or packages.
 
 ## Answering another agent

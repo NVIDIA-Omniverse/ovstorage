@@ -49,7 +49,7 @@ in `ovstorage_doctor`.
    `gcs`, `azure`, `huggingface`, `opendal`; broker connections on a direct endpoint (any
    address that is not `http(s)://`); and `file` and `http`, which have no
    connection-auth driver at all. `Unsupported` can also come from a layer
-   that does not implement the call — a credentialless visibility-override row,
+   that does not implement the call — a credentialless local connection,
    or a remote service that has not implemented the RPC — so read it as "no flow
    was offered here", not as a statement about the backend kind. Where a
    credential is what is missing, supply one the origin accepts; re-running
@@ -103,16 +103,20 @@ The descriptor exposes three credential methods:
   `aws_access_key_id` + `aws_secret_access_key` +
   `aws_session_token`.
 - `aws_credentials_file` — read from an INI section. Populate
-  `file_path` (defaults to `~/.aws/credentials`) and `profile`
-  (defaults to `default`); the per-connection `profile` config key
-  picks the section.
+  `file_path` (for example `~/.aws/credentials`) and `profile`
+  (default `default`); the `profile` credential field picks the
+  section, not the `profile` config key.
 
-Each credential field's descriptor default is the matching `${AWS_*}`
-env-var placeholder (e.g. `${AWS_ACCESS_KEY_ID}`); the host's
-bundle-resolution layer expands these before the bundle reaches the
-plugin. From the plugin's point of view the resolution chain is
-bundle fields → env vars (via placeholder expansion) → shared
-credentials file. IMDS, AWS SSO, web-identity tokens, and STS role
+The plugin reads only the bundle: a `file_path` (with its `profile`),
+otherwise the explicit key fields, otherwise the connection is
+anonymous. It never reads `AWS_*` environment variables or
+`~/.aws/credentials` on its own, so exported AWS variables leave a
+connection without credentials anonymous. To use them, write
+`${AWS_ACCESS_KEY_ID}`-style references in a declared connection's
+`credentials` table (substituted when the connection is built), or
+map them into the bundle in host code. The descriptor's `${AWS_*}`
+field defaults are suggestions for a form; no host applies them
+automatically. IMDS, AWS SSO, web-identity tokens, and STS role
 assumption are not implemented in-process; operators that need them
 run their session helper (`aws sso login`, etc.) to materialise a
 static-key profile.
@@ -200,8 +204,10 @@ must remain fixed. Remove and re-add the connection to change that shape.
 into a signed query without that key (or supplying the key with no token) is
 `InvalidArgument`. A replacement is probed before the atomic swap; reads keep
 using the old snapshot while the probe runs. Credentials over a plaintext
-`http://` route are refused except on loopback, and any secret-bearing
-connection refuses an `https://` to `http://` redirect downgrade.
+`http://` `root_url` are refused except on loopback. A redirect is followed
+to any origin by default, and the connection's credentials are sent only to
+the origin of `root_url`: a hop to another scheme, host or port carries none
+of them, whatever the redirect policy.
 
 ### `azure`
 
@@ -228,16 +234,44 @@ itself never reads `AZURE_*` env vars at runtime. Managed Identity
 
 ### `huggingface`
 
-A single static access token in the `token` field (`hf_…`; a
-read-scoped token is sufficient). The descriptor default is
-`${HF_TOKEN}`, resolved by the host at TOML load — the plugin never
-reads the environment itself. An empty bundle connects anonymously,
-which serves public repositories; private and gated repositories
-answer 404/403 without a token. The token is verified once at add
-time with a lenient `whoami` check (only a definitive 401 parks the
-connection); rotation goes through `update_connection_credentials`,
-and `reauth` answers `Unsupported` because no interactive flow
-exists.
+A single static access token in the `token` field (`hf_…`). Read
+scope serves every read; a commit needs write scope on the
+repository, and a Storage Bucket write or delete needs write scope on
+the bucket. The plugin does not probe the scope: a tokened repository
+connection on a branch, and a tokened bucket connection, advertise
+`write` and `delete` whatever the token can do; a read-scoped token is
+refused by the Hub at commit time on a repository, and at the
+write-token or batch request on a bucket, with the refusal mapped by
+its status (a `403` is `PermissionDenied`). Set `read_only = true` in
+the connection config to keep a tokened connection on the read set. A
+bucket write, and a repository write of a streamed body longer than 10
+MiB, also use a short-lived token the Hub mints for its Xet content
+store; the plugin fetches it with the access token, caches it
+on the connection until shortly before it expires, discards it when
+the access token is rotated or an upload under it fails in a way that
+can mean the store refused it, and never sends the access token to the
+store. The access keys Hugging Face documents for its S3-compatible
+gateway (`s3.hf.co`) are a different credential the plugin does not
+accept. Watching a Storage Bucket is a read that needs a token: a
+tokened bucket connection watches whether or not it is `read_only`, and
+a connection without a token does not watch. When the token is rotated
+the plugin reopens the watch's stream under the new token and the
+watches stay open; a watch may report `Lapsed` once, and a watch
+opened after the rotation receives nothing read under the old token.
+The descriptor's suggested default is `${HF_TOKEN}`; the Rust host does
+not inject it. Explicitly configure `credentials = { token = "${HF_TOKEN}" }`
+to expand it when constructing the connection request, not during TOML
+loading. The plugin never reads the environment itself, and programmatic
+bundles carry already-resolved values; see
+[environment references](../../docs/public/plugin-storage/README.md#environment-references-and-descriptor-defaults).
+An empty bundle connects anonymously, which serves reads of public
+repositories and public buckets; private and gated repositories answer
+404/403 without a token. The
+token is verified once at add time with a lenient `whoami` check (only
+a definitive 401 parks the connection); rotation goes through
+`update_connection_credentials`, which leaves the capabilities a root
+advertises unchanged, and `reauth` answers `Unsupported` because no
+interactive flow exists.
 
 ### `opendal`
 
@@ -260,7 +294,14 @@ for per-driver detail.
 
 Omniverse Nucleus's auth shape predates the unified OAuth pattern
 used by the Omniverse Storage Service and the cloud backends.
-The descriptor exposes three user-selectable credential methods:
+The descriptor exposes four user-selectable credential methods:
+
+- **`access_token`** — an already-issued Nucleus access token. The plugin
+  discovers only the storage `Connection` interface and passes the token
+  directly to `Connection::authorize_token`; it does not perform a SOWS
+  `Tokens` exchange. When the token expires, the connection reports
+  `AuthExpired` and the caller supplies a replacement through credential
+  update.
 
 - **`sso`** — single sign-on (browser). Recommended. Binds no
   credential fields. The plugin (`establish_interactive_auth`)

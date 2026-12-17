@@ -94,6 +94,29 @@ def _diagnostic_mismatch(
     return actual - expected, expected - actual
 
 
+def _tag_layer_handle(header: bytes) -> bytes:
+    """Tag the generated owner handle without changing other C typedefs.
+
+    Keep this transformation aligned with ovstorage-plugin/build.rs. cbindgen
+    has only a global struct style, while the push slot needs a forward
+    declaration for this one handle. Its fields remain generated from Rust.
+    """
+    ending = b"\n} OvStoragePlugin_LayerHandle;"
+    if header.count(ending) != 1:
+        raise TaskError("expected exactly one generated LayerHandle definition")
+    end = header.index(ending)
+    start = header.rfind(b"\ntypedef struct ", 0, end)
+    opening = b"\ntypedef struct {\n"
+    if start < 0 or not header.startswith(opening, start):
+        raise TaskError("expected an anonymous generated LayerHandle typedef")
+    header = header[:end] + b"\n};" + header[end + len(ending) :]
+    return (
+        header[:start]
+        + b"\nstruct OvStoragePlugin_LayerHandle {\n"
+        + header[start + len(opening) :]
+    )
+
+
 def _regenerate_one(crate_dir: Path, crate_path: str, header: str) -> None:
     config = crate_dir / "cbindgen.toml"
     header_path = crate_dir / header
@@ -103,10 +126,9 @@ def _regenerate_one(crate_dir: Path, crate_path: str, header: str) -> None:
             "cbindgen",
             "--config",
             str(config),
-            "--output",
-            str(header_path),
             str(crate_dir),
         ],
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     stderr_lines = [
@@ -132,6 +154,11 @@ def _regenerate_one(crate_dir: Path, crate_path: str, header: str) -> None:
             "site and is unavoidable, add a documented entry to "
             "_EXPECTED_CBINDGEN_DIAGNOSTICS in _headers.py."
         )
+
+    generated = completed.stdout
+    if crate_path == "ovstorage-core/ovstorage-plugin":
+        generated = _tag_layer_handle(generated)
+    header_path.write_bytes(generated)
 
 
 def _refresh_copies(root: Path) -> None:

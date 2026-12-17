@@ -27,6 +27,10 @@
 //! releases its claim on the way out, so waiters are never parked behind a key
 //! nobody is minting: the next one through mints itself.
 //!
+//! An optional eviction hook receives each LRU victim after the state lock is
+//! released and waiters are woken. It runs on the minting caller's task and
+//! must not block. It may spawn async work to retire the victim.
+//!
 //! The cache knows nothing about routes. When an explicit connection installs
 //! for a node this cache serves, the route table's first tier answers that
 //! node from then on and the cached fallback entry is only an occupied slot;
@@ -50,16 +54,23 @@ use crate::{Error, ErrorCode, Result};
 /// cbindgen:ignore
 const MINT_WINDOW: Duration = Duration::from_secs(60);
 
+type EvictHook<K, V> = Arc<dyn Fn(K, Arc<V>) + Send + Sync>;
+
 /// A bounded LRU of `Arc<V>` keyed by `K`, with single-flight minting and a
 /// sliding-window mint budget. See the module docs for what it bounds and why.
 ///
-/// Every method takes `&self`; the cache is meant to live in an `Arc` shared
-/// by every task of a layer. No lock is held across an await, so the futures
+/// Configure an optional LRU hook with [`Self::with_evict_hook`] before sharing
+/// the cache in an `Arc`. The hook runs on the minting caller's task after
+/// the cache unlocks. It must not block and may spawn async work.
+///
+/// No lock is held across an await, so the futures
 /// it returns are `Send` whenever the caller's mint future is.
 pub struct FallbackCache<K, V> {
     max_entries: usize,
     mints_per_minute: u32,
-    state: Mutex<State<K, V>>,
+    budget_message: &'static str,
+    on_evict: Option<EvictHook<K, V>>,
+    state: Arc<Mutex<State<K, V>>>,
 }
 
 struct Entry<V> {
@@ -73,9 +84,8 @@ struct State<K, V> {
     entries: HashMap<K, Entry<V>>,
     /// Monotonic counter behind `Entry::last_used`.
     clock: u64,
-    /// One claim per key with a mint in flight. Waiters hold a receiver on the
-    /// claim's channel; dropping the sender is what wakes them, and it happens
-    /// on every exit from the mint, including unwinding.
+    /// One claim per key while its mint or LRU retirement is in flight.
+    /// Dropping the sender wakes waiters, including on unwind.
     inflight: HashMap<K, watch::Sender<()>>,
     /// Start times of the mints charged inside the current window, oldest
     /// first. Unused when the budget is unlimited, so it cannot grow.
@@ -103,23 +113,23 @@ where
         Some(Arc::clone(&entry.value))
     }
 
-    /// Insert as most recently used, then drop least-recently-used entries
-    /// until the bound holds.
-    fn insert(&mut self, key: K, value: Arc<V>, max_entries: usize) {
+    /// Inserting one entry can displace at most one LRU victim.
+    fn insert(&mut self, key: K, value: Arc<V>, max_entries: usize) -> Option<(K, Arc<V>)> {
         self.clock += 1;
         let last_used = self.clock;
         self.entries.insert(key, Entry { value, last_used });
-        while self.entries.len() > max_entries {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&victim);
+        if self.entries.len() <= max_entries {
+            return None;
         }
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)?
+            .0
+            .clone();
+        self.entries
+            .remove_entry(&victim)
+            .map(|(key, entry)| (key, entry.value))
     }
 
     /// Charge one mint to the sliding window, or refuse when the window is
@@ -154,44 +164,92 @@ enum Miss {
 /// The in-flight claim on one key. Dropping it, on any path out of the mint,
 /// removes the marker and closes the channel the waiters hold, so a failed,
 /// cancelled or panicking mint never leaves them parked.
-struct Claim<'a, K, V>
+struct Claim<K, V>
 where
     K: Hash + Eq + Clone,
 {
-    cache: &'a FallbackCache<K, V>,
-    key: Option<K>,
+    state: Arc<Mutex<State<K, V>>>,
+    key: Mutex<Option<K>>,
 }
 
-impl<K, V> Claim<'_, K, V>
+impl<K, V> Claim<K, V>
 where
     K: Hash + Eq + Clone,
 {
     /// Publish the minted value and release the claim in one lock acquisition,
     /// so a waiter woken by the channel closing always finds the value.
-    fn complete(mut self, value: Arc<V>) {
-        let Some(key) = self.key.take() else {
+    fn complete(&self, cache: &FallbackCache<K, V>, value: Arc<V>) {
+        let Some(key) = self.key.lock().take() else {
             return;
         };
-        let sender = {
-            let mut state = self.cache.state.lock();
+        let (sender, victim, _retirement) = {
+            let mut state = self.state.lock();
             let sender = state.inflight.remove(&key);
-            state.insert(key, value, self.cache.max_entries);
-            sender
+            let victim = state.insert(key, value, cache.max_entries);
+            // A new mint for the victim must see the admission policy the
+            // retirement hook leaves behind. Other keys can proceed normally.
+            let retirement =
+                victim
+                    .as_ref()
+                    .filter(|_| cache.on_evict.is_some())
+                    .map(|(key, _)| {
+                        let (sender, _) = watch::channel(());
+                        state.inflight.insert(key.clone(), sender);
+                        Self {
+                            state: Arc::clone(&self.state),
+                            key: Mutex::new(Some(key.clone())),
+                        }
+                    });
+            (sender, victim, retirement)
         };
         // Wake waiters after the lock is released so they can take it.
         drop(sender);
+        if let (Some(hook), Some((key, value))) = (&cache.on_evict, victim) {
+            hook(key, value);
+        }
     }
 }
 
-impl<K, V> Drop for Claim<'_, K, V>
+impl<K, V> Drop for Claim<K, V>
 where
     K: Hash + Eq + Clone,
 {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            let sender = self.cache.state.lock().inflight.remove(&key);
+        if let Some(key) = self.key.get_mut().take() {
+            let sender = self.state.lock().inflight.remove(&key);
             drop(sender);
         }
+    }
+}
+
+/// Keeps a single-flight claim until a consuming credential transaction settles.
+pub struct FallbackMint {
+    _claim: Arc<dyn Send + Sync>,
+}
+
+impl FallbackMint {
+    /// Run a transaction on the plugin runtime. Dropping the wait signals
+    /// cancellation, but a grant that has consumed a credential can still
+    /// persist its successor. Other builders for this key wait until then.
+    /// An abandoned result must roll back its unpublished resources on drop.
+    pub async fn run_transaction<T, F, Fut>(self, run: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let cancel = CancellationToken::new();
+        let cancel_on_drop = cancel.clone().drop_guard();
+        let transaction = run(cancel);
+        let task = crate::ffi_runtime::runtime().spawn(async move { (transaction.await, self) });
+        let (result, _claim) = task.await.map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("fallback mint task failed: {error}"),
+            )
+        })?;
+        cancel_on_drop.disarm();
+        result
     }
 }
 
@@ -207,8 +265,24 @@ where
         Self {
             max_entries: max_entries.max(1),
             mints_per_minute,
-            state: Mutex::new(State::new()),
+            budget_message: "anonymous fallback mint budget exhausted",
+            on_evict: None,
+            state: Arc::new(Mutex::new(State::new())),
         }
+    }
+
+    /// Install a hook that receives the key and value of each LRU eviction.
+    /// A miss for the evicted key waits for the hook before mint admission.
+    /// Explicit removal with [`Self::evict`] returns the value without calling the hook.
+    pub fn with_evict_hook(mut self, hook: impl Fn(K, Arc<V>) + Send + Sync + 'static) -> Self {
+        self.on_evict = Some(Arc::new(hook));
+        self
+    }
+
+    /// Name the fallback whose per-minute mint budget was exhausted.
+    pub fn with_budget_message(mut self, message: &'static str) -> Self {
+        self.budget_message = message;
+        self
     }
 
     /// The resident bound the cache was built with.
@@ -253,6 +327,39 @@ where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V>>,
     {
+        self.get_or_mint_with_claim(key, cancel, |_| mint()).await
+    }
+
+    /// Like [`Self::get_or_mint`], with a claim the builder can retain across
+    /// caller cancellation using [`FallbackMint::run_transaction`].
+    pub async fn get_or_mint_with_claim<F, Fut>(
+        &self,
+        key: K,
+        cancel: Option<&CancellationToken>,
+        mint: F,
+    ) -> Result<Arc<V>>
+    where
+        F: FnOnce(FallbackMint) -> Fut,
+        Fut: Future<Output = Result<V>>,
+    {
+        self.get_or_mint_with_claim_if(key, cancel, |_| Ok(()), mint)
+            .await
+    }
+
+    /// Check whether a miss may mint before claiming the key and charging its
+    /// budget. The check runs under the cache lock, including when a waiter
+    /// retries a miss, so it must be synchronous and must not reenter the cache.
+    pub async fn get_or_mint_with_claim_if<F, Fut>(
+        &self,
+        key: K,
+        cancel: Option<&CancellationToken>,
+        may_mint: impl Fn(&K) -> Result<()>,
+        mint: F,
+    ) -> Result<Arc<V>>
+    where
+        F: FnOnce(FallbackMint) -> Fut,
+        Fut: Future<Output = Result<V>>,
+    {
         loop {
             let miss = {
                 let mut state = self.state.lock();
@@ -262,13 +369,15 @@ where
                 match state.inflight.get(&key) {
                     Some(sender) => Miss::Wait(sender.subscribe()),
                     None => {
+                        may_mint(&key)?;
                         if !state.charge_mint(Instant::now(), self.mints_per_minute) {
                             drop(state);
                             tracing::debug!(
                                 mints_per_minute = self.mints_per_minute,
-                                "anonymous fallback mint budget exhausted"
+                                "{}",
+                                self.budget_message
                             );
-                            return Err(budget_exhausted());
+                            return Err(budget_exhausted(self.budget_message));
                         }
                         let (sender, _initial) = watch::channel(());
                         state.inflight.insert(key.clone(), sender);
@@ -288,15 +397,33 @@ where
                     .await?;
                 }
                 Miss::Mint => {
-                    let claim = Claim {
-                        cache: self,
-                        key: Some(key),
+                    let claim = Arc::new(Claim {
+                        state: Arc::clone(&self.state),
+                        key: Mutex::new(Some(key)),
+                    });
+                    let transaction = FallbackMint {
+                        _claim: claim.clone(),
                     };
-                    let value = Arc::new(race_cancel(cancel, mint()).await?);
-                    claim.complete(Arc::clone(&value));
+                    let value = Arc::new(race_cancel(cancel, mint(transaction)).await?);
+                    claim.complete(self, Arc::clone(&value));
                     return Ok(value);
                 }
             }
+        }
+    }
+
+    /// Wait for the current mint or LRU retirement of `key` to release its claim,
+    /// including any credential transaction still running after caller cancellation.
+    /// Callers that need the key to stay idle must also prevent new admissions.
+    pub async fn wait_for_mint(&self, key: &K) {
+        let settled = self
+            .state
+            .lock()
+            .inflight
+            .get(key)
+            .map(watch::Sender::subscribe);
+        if let Some(mut settled) = settled {
+            let _ = settled.changed().await;
         }
     }
 
@@ -349,10 +476,10 @@ where
     }
 }
 
-fn budget_exhausted() -> Error {
+fn budget_exhausted(message: &str) -> Error {
     Error::new(
         ErrorCode::ResourceExhausted,
-        "anonymous fallback mint budget exhausted; retry later",
+        format!("{message}; retry later"),
     )
     .with_next_action(
         "retry after the one-minute window slides, or add an explicit connection for the address",
@@ -561,6 +688,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lru_victims_are_reported_to_the_evict_hook() {
+        let (report, victims) = std::sync::mpsc::channel();
+        let cache = Arc::new_cyclic(|weak: &std::sync::Weak<FallbackCache<&'static str, u32>>| {
+            let weak = weak.clone();
+            FallbackCache::new(2, 0).with_evict_hook(move |key, value| {
+                let cache = weak.upgrade().unwrap();
+                assert!(
+                    cache.state.try_lock().is_some(),
+                    "hook ran under cache lock"
+                );
+                report.send((key, value)).unwrap();
+            })
+        });
+        let mint = |key, value| cache.get_or_mint(key, None, move || async move { Ok(value) });
+
+        let a = mint("a", 1).await.unwrap();
+        let b = mint("b", 2).await.unwrap();
+        assert!(victims.try_recv().is_err());
+
+        assert!(cache.get(&"a").is_some());
+        mint("c", 3).await.unwrap();
+        let (key, value) = victims.try_recv().unwrap();
+        assert_eq!(key, "b");
+        assert!(Arc::ptr_eq(&value, &b));
+
+        assert!(cache.get(&"c").is_some());
+        mint("d", 4).await.unwrap();
+        let (key, value) = victims.try_recv().unwrap();
+        assert_eq!(key, "a");
+        assert!(Arc::ptr_eq(&value, &a));
+        assert!(victims.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn a_zero_bound_is_clamped_to_one() {
         let cache = FallbackCache::<&str, u32>::new(0, 0);
         assert_eq!(cache.max_entries(), 1);
@@ -577,6 +738,47 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert!(!cache.contains(&"a"));
         assert!(cache.contains(&"b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evicted_key_waits_for_retirement_before_mint_admission() {
+        let (started, hook_started) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let cache = Arc::new(FallbackCache::new(1, 0).with_evict_hook(move |key, _| {
+            assert_eq!(key, "a");
+            started.lock().take().unwrap().send(()).unwrap();
+            wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        cache
+            .get_or_mint("a", None, || async { Ok(1) })
+            .await
+            .unwrap();
+        let other = Arc::clone(&cache);
+        let eviction =
+            tokio::spawn(async move { other.get_or_mint("b", None, || async { Ok(2) }).await });
+        hook_started.await.unwrap();
+
+        let retry = cache.get_or_mint_with_claim_if(
+            "a",
+            None,
+            |_| {
+                Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "retired host is backing off",
+                ))
+            },
+            |_| async { panic!("a refused key must not mint") },
+        );
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        resume.send(()).unwrap();
+        assert_eq!(
+            retry.await.unwrap_err().code(),
+            ErrorCode::ResourceExhausted
+        );
+        eviction.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -758,12 +960,24 @@ mod tests {
         assert_eq!(mints.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn explicit_evict_does_not_call_the_hook() {
+        let cache = FallbackCache::new(1, 0).with_evict_hook(|_, _| panic!("unexpected eviction"));
+        let minted = cache
+            .get_or_mint("a", None, || async { Ok(1) })
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&cache.evict(&"a").unwrap(), &minted));
+        assert!(cache.evict(&"a").is_none());
+    }
+
     #[test]
     fn the_cache_and_its_mint_future_are_send() {
         fn assert_send<T: Send>(_: &T) {}
         fn assert_sync<T: Sync>(_: &T) {}
 
-        let cache = FallbackCache::<String, Vec<u8>>::new(1, 0);
+        let cache = FallbackCache::<String, Vec<u8>>::new(1, 0).with_evict_hook(|_, _| {});
         assert_send(&cache);
         assert_sync(&cache);
 

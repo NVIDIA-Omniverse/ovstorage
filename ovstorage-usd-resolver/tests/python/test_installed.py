@@ -9,12 +9,22 @@ import http.server
 import json
 import os
 import sys
+import sysconfig
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 
-import ovstorage_usd_resolver as resolver
+import ovstorage_usd_resolver_kit_25_11 as resolver
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from dependencies import build_info
+
+
+def check_receipt(package_dir, bootstrap_abi, platform):
+    receipt = json.loads((package_dir / "build-info.json").read_text(encoding="utf-8"))
+    assert receipt["python_native_abi"] == bootstrap_abi, receipt
+    build_info.check(package_dir, wheel=True, platform=platform)
 
 
 def main():
@@ -35,11 +45,11 @@ def main():
         wrong_sdk.mkdir(parents=True)
         (wrong_sdk / ("ov_25.11usd_ms.dll" if os.name == "nt" else "libov_25.11usd_ms.so")).write_bytes(b"different SDK")
         mismatch = subprocess.run([sys.executable, "-c",
-            "import sys; import ovstorage_usd_resolver as r; r.register_plugin(usd_sdk_root=sys.argv[1])",
+            "import sys; import ovstorage_usd_resolver_kit_25_11 as r; r.register_plugin(usd_sdk_root=sys.argv[1])",
             str(wrong_sdk.parent)], text=True, capture_output=True)
         assert mismatch.returncode != 0 and "does not match this wheel" in mismatch.stderr, mismatch.stderr
         mismatch = subprocess.run([sys.executable, "-c",
-            "import sys; import ovstorage_usd_resolver as r; r.Runtime('missing.toml', usd_sdk_root=sys.argv[1])",
+            "import sys; import ovstorage_usd_resolver_kit_25_11 as r; r.Storage('missing.toml', usd_sdk_root=sys.argv[1])",
             str(wrong_sdk.parent)], text=True, capture_output=True)
         assert mismatch.returncode != 0 and "does not match this wheel" in mismatch.stderr, mismatch.stderr
         requests = []
@@ -74,8 +84,11 @@ def main():
         try:
             # The constructor must validate/register before the independent host
             # is loaded, with no prior register_plugin() call from the caller.
-            runtime = resolver.Runtime(config, plugin_directory=args.provider_dir, usd_sdk_root=args.usd_sdk)
+            storage = resolver.Storage(config, plugin_directory=args.provider_dir, usd_sdk_root=args.usd_sdk)
             resolver.register_plugin(usd_sdk_root=args.usd_sdk)  # same SDK is idempotent
+            # The wheel receipt must name the bootstrap ABI this package loaded.
+            check_receipt(Path(resolver.__file__).parent, resolver._native().ovs_python_abi_version(),
+                          sysconfig.get_platform())
             probe = ctypes.CDLL(str(args.probe.resolve()))
             probe.ovs_test_open_stage.argtypes = [ctypes.c_char_p]
             probe.ovs_test_open_stage.restype = ctypes.c_int
@@ -85,30 +98,36 @@ def main():
             except RuntimeError as error:
                 assert "restart the process" in str(error), str(error)
             try:
-                resolver.Runtime(root / "missing.toml")
+                resolver.Storage(root / "missing.toml")
                 raise AssertionError("missing configuration was accepted")
             except RuntimeError:
                 pass
-            with runtime.bind():
+            with storage.bind():
                 assert probe.ovs_test_open_stage(uri) == 2, "bound remote composition failed"
-            with resolver.Runtime(alternate_config, plugin_directory=args.provider_dir, usd_sdk_root=args.usd_sdk) as alternate:
-                with runtime.bind():
+            events = []
+            with resolver.Storage(alternate_config, plugin_directory=args.provider_dir,
+                                  usd_sdk_root=args.usd_sdk, trace_sink=events.append) as alternate:
+                with storage.bind():
                     with alternate.bind():
-                        assert probe.ovs_test_open_stage(uri) == 3, "nested runtime did not isolate routing"
-                    assert probe.ovs_test_open_stage(uri) == 2, "outer runtime was not restored"
+                        assert probe.ovs_test_open_stage(uri) == 3, "nested storage did not isolate routing"
+                        missing = "http://wheel.example/missing.usda"
+                        assert probe.ovs_test_open_stage(missing.encode("utf-8")) == -1, "missing stage opened"
+                        assert any(event.operation == "open_asset.end" and event.identifier == missing
+                                   and event.code == "not_found" for event in events), events
+                    assert probe.ovs_test_open_stage(uri) == 2, "outer storage was not restored"
             assert any("child.usda" in path for path in requests), "composition did not fetch its dependency"
-            assert probe.ovs_test_open_stage(uri + b"?unbound") == -1, "unbound host reused the Python runtime"
+            assert probe.ovs_test_open_stage(uri + b"?unbound") == -1, "unbound host reused the Python storage"
 
             barrier = threading.Barrier(2)
 
             def worker():
-                with runtime.bind():
+                with storage.bind():
                     barrier.wait(timeout=15)
                     return probe.ovs_test_open_stage(uri)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 assert list(pool.map(lambda _: worker(), range(2))) == [2, 2]
-                outer = runtime.bind()
+                outer = storage.bind()
                 outer.__enter__()
                 def wrong_thread_exit():
                     try:
@@ -117,7 +136,7 @@ def main():
                     except RuntimeError:
                         return True
                 assert pool.submit(wrong_thread_exit).result(), "cross-thread unbind was accepted"
-                inner = runtime.bind()
+                inner = storage.bind()
                 inner.__enter__()
                 try:
                     outer.__exit__(None, None, None)
@@ -127,12 +146,12 @@ def main():
                 inner.__exit__(None, None, None)
                 outer.__exit__(None, None, None)
 
-            with runtime.bind():
-                runtime.close()
-                assert probe.ovs_test_open_stage(uri) == 2, "closing the owner invalidated its binding"
+            with storage.bind():
+                storage.close()
+                assert probe.ovs_test_open_stage(uri + b"?after-close") == -1, "closed binding still served a stage"
             try:
-                with runtime.bind():
-                    raise AssertionError("closed runtime could bind")
+                with storage.bind():
+                    raise AssertionError("closed storage could bind")
             except RuntimeError:
                 pass
             completed = subprocess.run([str(resolver.cli_path()), "doctor", "--json"],
@@ -141,7 +160,7 @@ def main():
             report = json.loads(completed.stdout)
             checks = {item["name"]: item for item in report["checks"]}
             assert checks["openusd_plugin_discovery"]["status"] == "ok", report
-            assert "OvStorageUsdResolver" in checks["openusd_plugin_discovery"]["detail"], report
+            assert "OvStorageUsdPrimaryResolver" in checks["openusd_plugin_discovery"]["detail"], report
         finally:
             alternate_server.shutdown()
             alternate_server.server_close()

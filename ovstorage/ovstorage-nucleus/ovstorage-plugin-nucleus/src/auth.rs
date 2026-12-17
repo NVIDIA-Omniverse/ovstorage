@@ -8,6 +8,9 @@ use tracing::debug;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialShape {
+    /// An already-issued Nucleus access token, passed directly to
+    /// `Connection.authorize_token`.
+    AccessToken,
     /// API token, single-shot exchange against `Tokens.auth_with_api_token`.
     ApiToken,
     /// Username + password via `Credentials.auth` over OmniAuth.
@@ -28,6 +31,14 @@ pub(crate) enum CredentialShape {
 }
 
 pub(crate) fn classify_credentials(bundle: &SecretBundle) -> CredentialShape {
+    if has_secret_field(bundle, "access_token") {
+        debug!(
+            plugin = "nucleus",
+            shape = "access_token",
+            "credential shape classified"
+        );
+        return CredentialShape::AccessToken;
+    }
     if has_secret_field(bundle, "api_token") {
         debug!(
             plugin = "nucleus",
@@ -57,7 +68,7 @@ pub(crate) fn classify_credentials(bundle: &SecretBundle) -> CredentialShape {
     // malformed half-pair or empty-valued field — `Partial`, never `Missing`.
     // `contains_key` (not `has_secret_field`) is deliberate: an empty value
     // still reveals intended-identity shape that must not warm-continue.
-    if ["api_token", "username", "password"]
+    if ["access_token", "api_token", "username", "password"]
         .iter()
         .any(|key| bundle.fields.contains_key(*key))
     {
@@ -98,7 +109,9 @@ pub(crate) fn synthesize_auth_events(
         .map(classify_credentials)
         .unwrap_or(CredentialShape::Missing);
     match shape {
-        CredentialShape::ApiToken | CredentialShape::UsernameAndPassword => {
+        CredentialShape::AccessToken
+        | CredentialShape::ApiToken
+        | CredentialShape::UsernameAndPassword => {
             // Unreachable in normal operation; factory dispatches these to `establish_*` first.
             let connection_id = connection.id;
             vec![Ok(AuthEvent::Failed {
@@ -134,7 +147,7 @@ pub(crate) fn synthesize_auth_events(
             vec![Ok(AuthEvent::Failed {
                 error: Error::new(
                     ErrorCode::AuthRequired,
-                    "Nucleus authentication requires `api_token` or `username`+`password`",
+                    "Nucleus authentication requires `access_token`, `api_token`, or `username`+`password`",
                 )
                 .with_context(ErrorContext::Auth {
                     connection_id,
@@ -168,6 +181,10 @@ mod tests {
     #[test]
     fn classify_valid_shapes() {
         assert_eq!(
+            classify_credentials(&bundle(&[("access_token", "access")])),
+            CredentialShape::AccessToken
+        );
+        assert_eq!(
             classify_credentials(&bundle(&[("api_token", "tok")])),
             CredentialShape::ApiToken
         );
@@ -196,6 +213,10 @@ mod tests {
         // Present-but-empty explicit fields (an empty value is "absent" for
         // the non-empty presence checks, but the KEY still names an identity).
         assert_eq!(
+            classify_credentials(&bundle(&[("access_token", "")])),
+            CredentialShape::Partial
+        );
+        assert_eq!(
             classify_credentials(&bundle(&[("api_token", "")])),
             CredentialShape::Partial
         );
@@ -217,6 +238,9 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 

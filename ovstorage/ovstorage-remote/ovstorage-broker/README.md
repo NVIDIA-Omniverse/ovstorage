@@ -47,7 +47,7 @@ Internal architecture and dev notes follow.
   the transport-branched credential-gathering seam
   (`gather_credential` → `AuthCredential`); error-context helpers;
   HTTP/2 keepalive policy.
-- `src/discovery.rs` — `/api/v1/services` and `/api/v1/auth-config`
+- `src/discovery.rs` — `/api/v2/services` (schema-version 2) and `/api/v1/auth-config`
   HTTP discovery axum app.
 - `src/lifecycle.rs` — `LifecycleController`: SIGHUP-driven
   atomic reload, drain-first shutdown, `ArcSwap<Broker>` swap.

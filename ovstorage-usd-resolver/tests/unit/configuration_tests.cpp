@@ -229,18 +229,11 @@ void testOneCharacterSchemeFails()
     requireEq(status.code, StorageErrorCode::InvalidArgument, "one-character scheme error code");
 }
 
-void testRuntimeSchemeMustBeAdvertisedByBuild()
+void testStorageSchemeMustBeAdvertisedByBuild()
 {
     using namespace ovstorage::usd_resolver;
-    // Synthesize a scheme guaranteed to be outside whatever
-    // OVS_USD_RESOLVER_URI_SCHEMES this build was configured with.
-    // Start from a two-letter base (one-character schemes are reserved
-    // for Windows drive-letter semantics; a one-letter sentinel would
-    // fail on the length check instead of the not-advertised check)
-    // and append while the candidate is advertised;
-    // `kBuildTimeRemoteUriSchemes` is finite so this terminates in at
-    // most `size()+1` iterations. No hardcoded allowlist means no
-    // valid configuration can shadow the sentinel.
+    // Choose a scheme outside the fixed core list. Use at least two letters
+    // so the candidate passes the Windows drive-letter check.
     std::string sentinel = "zz";
     while (std::any_of(
         kBuildTimeRemoteUriSchemes.begin(),
@@ -254,18 +247,18 @@ void testRuntimeSchemeMustBeAdvertisedByBuild()
     options.remoteUriSchemes = { sentinel };
 
     const auto status = validateResolverOptions(options);
-    require(!status.ok(), "runtime scheme outside build advertisement fails validation");
+    require(!status.ok(), "storage scheme outside build advertisement fails validation");
     requireEq(
         status.code,
         StorageErrorCode::InvalidArgument,
-        "runtime widening rejected as InvalidArgument");
+        "storage widening rejected as InvalidArgument");
 }
 
-void testRuntimeSchemeSubsetOfBuildIsAccepted()
+void testStorageSchemeSubsetOfBuildIsAccepted()
 {
     using namespace ovstorage::usd_resolver;
     // Narrowing to any single build-time scheme must remain valid —
-    // runtime is a ceiling narrowing, not a full replacement.
+    // storage is a ceiling narrowing, not a full replacement.
     require(!kBuildTimeRemoteUriSchemes.empty(), "build advertises at least one scheme");
     auto options = defaultResolverOptions();
     options.remoteUriSchemes = { std::string(kBuildTimeRemoteUriSchemes.front()) };
@@ -314,8 +307,8 @@ int main()
     testFileSchemeIsRejected();
     testInvalidSchemeNameFails();
     testOneCharacterSchemeFails();
-    testRuntimeSchemeMustBeAdvertisedByBuild();
-    testRuntimeSchemeSubsetOfBuildIsAccepted();
+    testStorageSchemeMustBeAdvertisedByBuild();
+    testStorageSchemeSubsetOfBuildIsAccepted();
     testResolveExistenceCacheConfigurationValidation();
 
     if (g_failures != 0)

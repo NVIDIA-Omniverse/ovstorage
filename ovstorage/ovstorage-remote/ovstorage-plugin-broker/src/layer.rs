@@ -13,7 +13,7 @@
 //! transport's `list_address_roots` / `watch_address_roots` RPCs); credential /
 //! auth ownership lives in the `ConnectionSet` via the [`BrokerDriver`].
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -28,18 +28,13 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::auth::DiscoveryState;
+use crate::bring_up;
 use crate::driver::BrokerDriver;
+use crate::plaintext::{Carries, PlaintextPolicy};
+use crate::services::BrokerServices;
 use crate::{BrokerClientBackend, ConnectionAuthBlock, KIND, discovery_url};
 
 const MIN_BROKER_WATCH_CADENCE: Duration = Duration::from_millis(1);
-
-/// Maximum number of entries retained from one broker `List` response while
-/// adapting the unary cursor protocol to [`Layer::list_stream`].
-const BROKER_LIST_STREAM_PAGE_SIZE: u32 = 1_000;
-
-/// Number of recently followed broker cursors retained to catch pagination
-/// cycles without growing stream residency with the number of pages consumed.
-const BROKER_LIST_STREAM_TOKEN_WINDOW: usize = 32;
 
 /// Normalize a logical subscriber's cadence before the coalescer negotiates
 /// the opening cohort. Values below one millisecond, including zero, are
@@ -145,6 +140,30 @@ pub(crate) fn broker_descriptor() -> StorageBackendKindDescriptor {
                 group: Some("auth".into()),
                 advanced: true,
             },
+            ConfigField {
+                key: crate::plaintext::ALLOW_PLAINTEXT_CREDENTIALS_KEY.into(),
+                display_name: "Allow credentials over plaintext".into(),
+                kind: ConfigFieldKind::Bool,
+                required: false,
+                default: Some(ConfigValue::Bool(false)),
+                help: Some(
+                    "Permit http:// and grpc+tcp:// beyond the hosts exempt by default. \
+                 Anything that carries a credential or chooses where one goes (the \
+                 auth-config and OpenID documents, the IdP's token endpoint, and a \
+                 broker channel carrying a bearer) is exempt only for loopback; the \
+                 credential-free discovery document and the broker address it yields \
+                 are exempt for any local host (loopback, private and link-local \
+                 addresses, localhost, .local). Off by default: a secret on a private \
+                 network can still be replayed anywhere its audience is accepted. Set \
+                 this only where the link is trusted end to end (a service mesh with \
+                 mTLS, or an encrypted underlay); https:// and grpc+tls:// are \
+                 unaffected."
+                        .into(),
+                ),
+                example: None,
+                group: Some("auth".into()),
+                advanced: true,
+            },
         ],
         credential_schema: vec![
             CredentialField {
@@ -221,28 +240,30 @@ impl BackendFactory for BrokerClientLayerFactory {
         }
         let anonymous_fallback = fallback::decode_anonymous_fallback(&policy)?;
         // The grant decodes against the closed scheme set, which includes the
-        // http tier so its switch parses. Every host refuses to grant that
-        // tier this release; the client refuses the same grant with the same
-        // words, so it cannot honour a wire-advertised http root that no host
-        // is permitted to publish.
+        // http tier so its switch parses. The broker refuses to grant that
+        // tier this release, so the client refuses the same grant: it cannot
+        // honour a wire-advertised http root no broker is permitted to
+        // publish.
         if let Some(scheme) = anonymous_fallback.iter().find(|scheme| {
             !fallback::ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES.contains(&scheme.as_str())
         }) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!(
-                    "`{}` on layer `{name}` grants `{scheme}`: http anonymous fallback is not \
-                     available in this release; grant only {}",
+                    "`{}` on layer `{name}` grants `{scheme}`: the broker does not grant the \
+                     http anonymous fallback in this release; grant only {}",
                     fallback::ANONYMOUS_FALLBACK_KEY,
                     fallback::ANONYMOUS_FALLBACK_AVAILABLE_SCHEMES.join(", ")
                 ),
             ));
         }
         let (root_change_tx, _) = broadcast::channel(16);
+        let connection_set = Arc::new(ConnectionSet::with_defaults());
+        connection_set.bind_token_target(name);
         let layer = Arc::new_cyclic(|weak| BrokerClientLayer {
             name: name.to_string(),
             descriptor: self.descriptor.clone(),
-            connection_set: Arc::new(ConnectionSet::with_defaults()),
+            connection_set,
             instances: RwLock::new(Vec::new()),
             route_table: RwLock::new(RouteTable::empty()),
             route_gen: AtomicU64::new(0),
@@ -251,6 +272,10 @@ impl BackendFactory for BrokerClientLayerFactory {
             weak_self: weak.clone(),
             anonymous_fallback,
         });
+        // The host's product identity is stack metadata, not a connection to
+        // seed; it comes off the table before the seed check reads it.
+        let mut connection = connection;
+        ovstorage_plugin::product_identity::ProductIdentity::take(&mut connection)?;
         if !connection.is_empty() {
             let request = ConnectionRequest {
                 backend_kind: self.descriptor.kind.clone(),
@@ -312,9 +337,23 @@ impl Drop for BrokerClientLayer {
         // `weak_self` upgrade), so this `Drop` cannot run until it releases — the
         // join here only ever waits on a watcher parked in its select, never one
         // contending for the `instances` lock held across this loop.
+        //
+        // That reasoning has one exception: the watcher's upgraded `Arc` can be
+        // the last strong reference, so this `Drop` may run ON the watcher
+        // thread (the host dropped its handle during a root-change callback).
+        // Joining our own handle would fail with EDEADLK and panic at teardown.
+        // In that case the handle is detached instead: the watcher is already
+        // cancelled and exits after this `Drop` returns. It still runs plugin
+        // code after the host's last reference is gone (the rest of this `Drop`,
+        // instance cleanup, and its runtime teardown), which is safe only because
+        // plugin cdylibs are never unloaded: `HostPluginV2` keeps the library
+        // mapped for the process lifetime. All other watcher handles are joined.
+        let on_watcher = std::thread::current();
         for instance in self.instances.write().drain(..) {
             instance.cancel.cancel();
-            if let Some((_, join)) = instance.root_watcher.lock().take() {
+            if let Some((_, join)) = instance.root_watcher.lock().take()
+                && join.thread().id() != on_watcher.id()
+            {
                 let _ = join.join();
             }
         }
@@ -348,6 +387,8 @@ struct BrokerClientInstance {
     /// the thread leaves plugin code before the cdylib can be unloaded; the
     /// instance `Drop` join is a self-join-safe backstop, not the guarantee.
     root_watcher: Mutex<Option<(CancellationToken, std::thread::JoinHandle<()>)>>,
+    /// The bring-up failures the connection's driver reports.
+    failures: Arc<bring_up::FailureReport>,
 }
 
 struct IdentityWatchCoalescer {
@@ -452,10 +493,12 @@ impl BrokerClientLayer {
         token_file: Option<String>,
     ) -> Result<LayerHandle> {
         let (root_change_tx, _) = broadcast::channel(16);
+        let connection_set = Arc::new(ConnectionSet::with_defaults());
+        connection_set.bind_token_target("broker");
         let layer = Arc::new_cyclic(|weak| BrokerClientLayer {
             name: "broker".to_string(),
             descriptor: broker_descriptor(),
-            connection_set: Arc::new(ConnectionSet::with_defaults()),
+            connection_set,
             instances: RwLock::new(Vec::new()),
             route_table: RwLock::new(RouteTable::empty()),
             route_gen: AtomicU64::new(0),
@@ -472,7 +515,9 @@ impl BrokerClientLayer {
         };
         let root_infos: Vec<_> = roots
             .into_iter()
-            .filter_map(|root| layer.ingest_root(root, &connection_id, &source))
+            .filter_map(|root| {
+                layer.ingest_root(root, &connection_id, &source, &BrokerServices::default())
+            })
             .collect();
         // Keep the synthetic routed instance in the real lifecycle registry so
         // integration tests can exercise remove/credential-update through the
@@ -511,7 +556,11 @@ impl BrokerClientLayer {
             // Same rule as the production path: this layer answers connection
             // ops keyed on its own name, so that name is what reaches this row.
             owning_target: Some(layer.name.clone()),
+            access_mode: None,
+            visible: None,
+            realm: None,
         };
+        let failures = driver.failure_report();
         layer
             .connection_set
             .add_connection(connection, driver, SecretBundle::default(), None)
@@ -531,6 +580,7 @@ impl BrokerClientLayer {
             roots: RwLock::new(root_infos),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures,
         }));
         layer.rebuild_routes();
         Ok(layer)
@@ -574,6 +624,10 @@ impl BrokerClientLayer {
         }
         self.refuse_fallback_keys(&request.config)?;
         let broker_url = discovery_url(&request.config)?;
+        // Refuse a plaintext address to a non-local host here, at configuration,
+        // rather than on first use; every later dial checks again.
+        let policy = PlaintextPolicy::from_config(&request.config);
+        policy.check_str(&broker_url, Carries::Discovery, "broker address")?;
         let is_direct = is_direct_endpoint(&broker_url);
         let auth_block = ConnectionAuthBlock::parse(&request.config)?;
         if let Some(block) = auth_block.as_ref() {
@@ -594,8 +648,7 @@ impl BrokerClientLayer {
             .to_string();
         // Durable account discriminator: immutable operator-chosen config that
         // keeps two same-address, same-client connections on separate stored
-        // credentials. Absent, the connection relies on the stored identity
-        // binding and persistence-key exclusivity.
+        // credentials. Absent, connections share the same stored pair.
         let persistence_id = match request.config.get("persistence_id") {
             Some(ConfigValue::String(value)) => {
                 ovstorage_plugin::oauth_secret_store::validate_persistence_id(value)?.to_string()
@@ -608,9 +661,12 @@ impl BrokerClientLayer {
             .unwrap_or_else(|| "broker".to_string());
 
         // The shared token cell the transport interceptor reads and the driver's
-        // grants install into; one http client shared for OIDC grants.
-        let http = reqwest::Client::new();
-        let state = DiscoveryState::new(client_name);
+        // grants install into; one http client shared for OIDC grants. Both
+        // carry the connection's plaintext policy: the state answers it for
+        // every endpoint a grant or the transport dials, the client for every
+        // redirect hop.
+        let http = crate::plaintext::http_client(policy)?;
+        let state = DiscoveryState::with_plaintext_policy(client_name, policy);
         let backend = Arc::new(BrokerClientBackend::new(broker_url.clone(), state.clone()));
         let driver = Arc::new(
             BrokerDriver::new(
@@ -630,6 +686,11 @@ impl BrokerClientLayer {
             .with_persistence_id(&persistence_id),
         );
 
+        // A broker reached through discovery signs in to the realm of its
+        // configured origin; a direct endpoint names none.
+        let realm = (!is_direct)
+            .then(|| ovstorage_plugin::normalize_realm(&format!("discovery:{broker_url}")).ok())
+            .flatten();
         let connection_id = ConnectionId(fresh_id(&self.descriptor.kind));
         let backend_id = BackendId(format!("broker:{broker_url}"));
         let connection = Connection {
@@ -654,6 +715,9 @@ impl BrokerClientLayer {
             // not route is a diagnosable condition, not a reason to report no
             // owner at all.
             owning_target: Some(self.name.clone()),
+            access_mode: None,
+            visible: None,
+            realm,
         };
         Ok(ConnectionScaffold {
             connection_id,
@@ -677,6 +741,7 @@ impl BrokerClientLayer {
             driver,
             backend,
         } = self.build_scaffold(&request, &source)?;
+        let failures = driver.failure_report();
         let auth_state = self
             .connection_set
             .add_connection(connection, driver, request.credentials, cancel.clone())
@@ -713,9 +778,10 @@ impl BrokerClientLayer {
                     return Err(error);
                 }
             };
+            let services = backend.services();
             root_infos = roots
                 .into_iter()
-                .filter_map(|root| self.ingest_root(root, &connection_id, &source))
+                .filter_map(|root| self.ingest_root(root, &connection_id, &source, &services))
                 .collect();
             let caps = root_infos
                 .first()
@@ -736,6 +802,7 @@ impl BrokerClientLayer {
             roots: RwLock::new(root_infos),
             cancel: self.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures,
         }))
     }
 
@@ -775,12 +842,16 @@ impl BrokerClientLayer {
         root: AddressRoot,
         connection_id: &ConnectionId,
         source: &ConnectionSource,
+        services: &BrokerServices,
     ) -> Option<RootInfo> {
-        let info = self.root_info(root, connection_id, source);
+        let info = self.root_info(root, connection_id, source, services);
         self.should_ingest_root(&info).then_some(info)
     }
 
-    /// Project a broker-published [`AddressRoot`] onto a routing [`RootInfo`].
+    /// Project a broker-published [`AddressRoot`] onto a routing [`RootInfo`]
+    /// carrying the connection's `services`. A broker publishes its services
+    /// through its discovery document, so every root of one connection carries
+    /// the same list.
     ///
     /// A scheme fallback root leaves here read-only whatever the wire
     /// asserted. The broker publishes the root with the capabilities its own
@@ -793,9 +864,10 @@ impl BrokerClientLayer {
     /// `scheme_fallback_root`: a fallback root never advertises a mutation.
     fn root_info(
         &self,
-        mut root: AddressRoot,
+        root: AddressRoot,
         connection_id: &ConnectionId,
         source: &ConnectionSource,
+        services: &BrokerServices,
     ) -> RootInfo {
         let route_source = match source {
             ConnectionSource::Static { layer } => RouteSource::Static { layer: *layer },
@@ -803,15 +875,11 @@ impl BrokerClientLayer {
                 connection_id: connection_id.clone(),
             },
         };
-        // The broker wire exposes only unary List. This adapter bounds client
-        // residency by walking its cursor, but every page still enters the
-        // daemon's buffered Layer::list. An upstream layer whose cursor is an
-        // offset over a whole-prefix materialization can therefore repeat
-        // enumeration and folding once per client page. Advertise the bit
-        // because the adapter supplies bounded client residency and
-        // cancellation; it does not promise bounded server work.
-        root.capabilities.supports_list_stream = root.capabilities.supports_list;
         let mut info = RootInfo {
+            services: services.entries.clone(),
+            services_refreshed_at_unix_nanos: services.refreshed_at_unix_nanos,
+            reads_in_place: false,
+            case_insensitive: root.case_insensitive,
             root: root.address,
             display_name: root.display_name,
             layer_kind: self.descriptor.kind.clone(),
@@ -910,18 +978,22 @@ impl BrokerClientLayer {
         change: AddressRootsChange,
     ) {
         let source = instance.source.clone();
+        let services = instance.backend.services();
         let (new_addresses, caps) = {
             let mut roots = instance.roots.write();
             match change {
                 AddressRootsChange::Snapshot(snapshot) => {
                     *roots = snapshot
                         .into_iter()
-                        .filter_map(|root| self.ingest_root(root, connection_id, &source))
+                        .filter_map(|root| {
+                            self.ingest_root(root, connection_id, &source, &services)
+                        })
                         .collect();
                 }
                 AddressRootsChange::Added(added) => {
                     for root in added {
-                        let Some(root) = self.ingest_root(root, connection_id, &source) else {
+                        let Some(root) = self.ingest_root(root, connection_id, &source, &services)
+                        else {
                             continue;
                         };
                         // Node-aware, not `==`. Two spellings of one root are
@@ -943,6 +1015,11 @@ impl BrokerClientLayer {
                             .any(|root| address::same_node(&root.address, &existing.root))
                     });
                 }
+            }
+            // A root kept across a delta takes the connection's current
+            // services too, so every root carries the same list.
+            for root in roots.iter_mut() {
+                services.apply_to(root);
             }
             let caps = roots
                 .first()
@@ -1000,19 +1077,57 @@ impl BrokerClientLayer {
     }
 
     fn route(&self, url: &Url) -> Result<(RootInfo, Arc<BrokerClientInstance>)> {
-        self.route_table
+        // The route-table guard is released before a miss reads the
+        // instances and the connection set.
+        let hit = self
+            .route_table
             .read()
             .lookup(url)
-            .map(|(root, instance)| (root.clone(), instance.clone()))
-            .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
+            .map(|(root, instance)| (root.clone(), instance.clone()));
+        hit.ok_or_else(|| self.no_route_error())
     }
 
+    /// The `NoRoute` for an address no root matches. Each connection that
+    /// publishes no roots because it is parked adds the fixed clause for the
+    /// reason its last bring-up attempt recorded (see [`bring_up`]); the
+    /// clauses name no connection and carry no error message, since before
+    /// root discovery an address cannot identify the connection that owns it.
+    fn no_route_error(&self) -> Error {
+        let rootless: Vec<(ConnectionId, Arc<bring_up::FailureReport>)> = self
+            .instances
+            .read()
+            .iter()
+            .filter(|instance| instance.roots.read().is_empty())
+            .map(|instance| (instance.connection_id.clone(), instance.failures.clone()))
+            .collect();
+        let mut clauses = Vec::new();
+        for (id, failures) in &rootless {
+            let Some(connection) = self.connection_set.connection(id) else {
+                continue;
+            };
+            if let Some(clause) = bring_up::parked_clause(&connection.auth_state, failures)
+                && !clauses.contains(&clause)
+            {
+                clauses.push(clause);
+            }
+        }
+        if clauses.is_empty() {
+            Error::new(ErrorCode::NoRoute, "no route matches address")
+        } else {
+            Error::new(
+                ErrorCode::NoRoute,
+                format!("no route matches address; {}", clauses.join("; ")),
+            )
+        }
+    }
+
+    #[cfg(test)]
     fn target(&self, url: &Url) -> Result<(Arc<BrokerClientInstance>, ResolvedTarget)> {
         let (_, instance, target) = self.route_target(url)?;
         Ok((instance, target))
     }
 
-    /// [`Self::target`] for a slot that mutates or watches; see
+    /// Route resolution for a slot that mutates or watches; see
     /// [`Self::mutation_route_target`] for the refusal it adds.
     fn mutation_target(&self, url: &Url) -> Result<(Arc<BrokerClientInstance>, ResolvedTarget)> {
         let (_, instance, target) = self.mutation_route_target(url)?;
@@ -1045,6 +1160,8 @@ impl BrokerClientLayer {
         url: &Url,
     ) -> Result<(RootInfo, Arc<BrokerClientInstance>, ResolvedTarget)> {
         let (root, instance) = self.route(url)?;
+        self.connection_set
+            .ensure_credential_dispatch_allowed(&instance.connection_id)?;
         let target = ResolvedTarget {
             backend_id: instance.backend_id.clone(),
             // `resolved_address` is serialized into every RPC this backend
@@ -1171,9 +1288,10 @@ impl BrokerClientLayer {
             Ok(roots) if !roots.is_empty() => roots,
             _ => return,
         };
+        let services = instance.backend.services();
         let root_infos: Vec<RootInfo> = roots
             .into_iter()
-            .filter_map(|root| self.ingest_root(root, id, &instance.source))
+            .filter_map(|root| self.ingest_root(root, id, &instance.source, &services))
             .collect();
         let caps = root_infos
             .first()
@@ -1216,7 +1334,8 @@ fn spawn_root_watcher(
     std::thread::Builder::new()
         .name("ovs-bc-roots".into())
         .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Runtime::new() else {
+            ovstorage_plugin::runtime_thread::mark_runtime_thread();
+            let Ok(runtime) = ovstorage_plugin::runtime_thread::marked_multi_thread_runtime() else {
                 return;
             };
             runtime.block_on(async move {
@@ -1226,8 +1345,14 @@ fn spawn_root_watcher(
                     biased;
                     _ = cancel.cancelled() => return,
                     opened = async {
-                        let transport =
-                            crate::transport_for_with_auth(&discovery_url, Some(auth_state)).await?;
+                        let (transport, services) =
+                            crate::open_transport(&discovery_url, Some(auth_state)).await?;
+                        // The document fetched for this stream is the
+                        // freshest; the snapshot that opens the stream
+                        // republishes every root with its services.
+                        if let (Some(services), Some(instance)) = (services, instance.upgrade()) {
+                            instance.backend.set_services(services);
+                        }
                         transport.watch_address_roots().await
                     } => opened,
                 };
@@ -1290,17 +1415,28 @@ impl Layer for BrokerClientLayer {
         }
     }
 
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let table = self.route_table.try_read()?;
+        let (root, _) = table.lookup_quiet(url)?;
+        Some(Ok(attributed_root(
+            root,
+            &self.owned_targets(),
+            self.name(),
+        )))
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
         _cx: &Extensions,
         _cancel: Option<CancellationToken>,
     ) -> Result<RootInfo> {
-        self.route_table
+        let hit = self
+            .route_table
             .read()
             .lookup(url)
-            .map(|(root, _)| root.clone())
-            .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
+            .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()));
+        hit.ok_or_else(|| self.no_route_error())
     }
 
     fn list_kinds(&self, _cx: &Extensions) -> Result<Vec<LayerKindDescriptor>> {
@@ -1438,145 +1574,40 @@ impl Layer for BrokerClientLayer {
         .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        // The caller's `max_results`/`page_token` ride down inside `options` to
-        // the broker, which returns an already server-paginated `ListPage`; pass
-        // it straight through. Re-paginating locally (as the fully-materializing
-        // backends do) would truncate the page and hide the broker's real
-        // `next_page_token`, making pages 2+ unreachable.
-        let options = request.input.options;
-        self.recover(&request.input.prefix, move |instance, target| {
-            let options = options.clone();
-            let cancel = cancel.clone();
-            async move { instance.backend.list(target, options, cancel).await }
-        })
-        .await
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
-        if request.input.options.max_results.is_some() || request.input.options.page_token.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        // Make a token cancelled before open observable before routing or an
-        // RPC is attempted. The same token remains captured by the stream and
-        // is checked between entries and between pages below.
-        race_cancel(cancel.as_ref(), async { Ok(()) }).await?;
-        let (instance, target) = self.target(&request.input.prefix)?;
-        let mut options = request.input.options;
-        options.max_results = Some(BROKER_LIST_STREAM_PAGE_SIZE);
-
-        Ok(Box::pin(async_stream::stream! {
-            // A cursor is retained before it becomes the next request's input,
-            // so the window always includes the cursor used for the current
-            // request. The fixed bound keeps arbitrarily long walks bounded.
-            let mut recent_tokens = VecDeque::with_capacity(BROKER_LIST_STREAM_TOKEN_WINDOW);
-            loop {
-                if cancel
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-                {
-                    yield Err(Error::new(ErrorCode::Cancelled, "cancelled by host"));
-                    break;
-                }
-
-                let page = match instance
-                    .backend
-                    .list(target.clone(), options.clone(), cancel.clone())
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(error) => {
-                        // `BrokerClientBackend::list` already preserves the
-                        // transport error mapping; stream it unchanged.
-                        yield Err(error);
-                        break;
-                    }
-                };
-
-                let ListPage {
-                    items,
-                    next_page_token,
-                } = page;
-                for item in items {
-                    if cancel
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        yield Err(Error::new(ErrorCode::Cancelled, "cancelled by host"));
-                        return;
-                    }
-                    yield Ok(item);
-                }
-                if cancel
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-                {
-                    yield Err(Error::new(ErrorCode::Cancelled, "cancelled by host"));
-                    break;
-                }
-
-                match next_page_token {
-                    Some(next_page_token) => {
-                        let no_progress = options.page_token.as_deref()
-                            == Some(next_page_token.as_str());
-                        let recent_cycle = recent_tokens
-                            .iter()
-                            .any(|token| token == &next_page_token);
-                        if no_progress || recent_cycle {
-                            yield Err(Error::new(
-                                ErrorCode::Transient,
-                                "the broker reissued a continuation token it had already handed \
-                                 back, so the listing cannot be advanced",
-                            ));
-                            break;
-                        }
-                        if recent_tokens.len() == BROKER_LIST_STREAM_TOKEN_WINDOW {
-                            recent_tokens.pop_front();
-                        }
-                        recent_tokens.push_back(next_page_token.clone());
-                        options.page_token = Some(next_page_token);
-                    }
-                    None => break,
-                }
-            }
-        }))
+        // The daemon streams the listing over one server-streaming RPC and
+        // follows any upstream continuation on its own stack, so nothing is
+        // re-paginated or re-requested here.
+        let options = request.input.options;
+        self.recover(&request.input.prefix, move |instance, target| {
+            let options = options.clone();
+            let cancel = cancel.clone();
+            async move { instance.backend.list_stream(target, options, cancel).await }
+        })
+        .await
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let options = request.input.options;
-        let items = self
-            .recover(&request.input.address, move |instance, target| {
-                let options = options.clone();
-                let cancel = cancel.clone();
-                async move {
-                    instance
-                        .backend
-                        .list_versions(target, options, cancel)
-                        .await
-                }
-            })
-            .await?;
-        Ok(VersionPage {
-            items,
-            next_page_token: None,
+        self.recover(&request.input.address, move |instance, target| {
+            let options = options.clone();
+            let cancel = cancel.clone();
+            async move {
+                instance
+                    .backend
+                    .list_versions(target, options, cancel)
+                    .await
+            }
         })
+        .await
     }
 
     async fn get_latest_version(
@@ -1602,14 +1633,14 @@ impl Layer for BrokerClientLayer {
                 let options = options.clone();
                 let cancel = cancel.clone();
                 async move {
+                    if !root.capabilities.supports_watch_directory {
+                        return Err(Error::new(
+                            ErrorCode::Unsupported,
+                            "broker: watch_directory is not supported by this root",
+                        ));
+                    }
                     let (identity_generation, coalescer) =
                         instance.coalescer_for_current_identity();
-                    if root.capabilities.watch_directory_resumable {
-                        return instance
-                            .backend
-                            .watch_directory(target, options, cancel)
-                            .await;
-                    }
 
                     let prefix = target.resolved_address.clone();
                     let key = format!("{identity_generation}\0{}", prefix.as_str());
@@ -1625,7 +1656,6 @@ impl Layer for BrokerClientLayer {
                                     WatchDirectoryOptions {
                                         recursive: true,
                                         include_metadata_changes: true,
-                                        since: None,
                                         poll_interval: cadence,
                                     },
                                     Some(cancel),
@@ -1659,7 +1689,7 @@ impl Layer for BrokerClientLayer {
                 }
             })
             .await?;
-        Ok(Box::new(
+        Ok(ChangeStream::from_iter(
             stream.map(|event| event.and_then(backend_change_to_change)),
         ))
     }
@@ -1998,6 +2028,15 @@ impl Layer for BrokerClientLayer {
         Ok(())
     }
 
+    async fn current_access_token(
+        &self,
+        key: Request<ConnectionKey>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<AccessToken> {
+        let id = self.checked_key_id(&key.input)?;
+        self.connection_set.current_access_token(&id).await
+    }
+
     async fn update_connection_credentials(
         &self,
         request: Request<UpdateConnectionCredentialsRequest>,
@@ -2073,6 +2112,19 @@ impl Layer for BrokerClientLayer {
     ) -> Result<Connection> {
         let id = self.checked_key_id(&request.input.key)?;
         let patch = request.input.patch;
+        // Reject unsupported restrictions before applying any part of a mixed patch.
+        if patch.access_mode.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("the {KIND} backend does not support updating 'access_mode'"),
+            ));
+        }
+        if patch.visible.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("the {KIND} backend does not support updating 'visible'"),
+            ));
+        }
         self.connection_set.update_attributes(
             &id,
             patch.display_name,
@@ -2165,6 +2217,9 @@ mod tests {
 
     fn wire_root(address: &str, visibility: AddressVisibility) -> AddressRoot {
         AddressRoot {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            case_insensitive: false,
             address: Url::parse(address).unwrap(),
             display_name: None,
             backend_kind: KIND.into(),
@@ -2220,26 +2275,11 @@ mod tests {
             roots: RwLock::new(Vec::new()),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures: Arc::default(),
         });
         layer.instances.write().push(instance.clone());
         layer.apply_backend_roots_change(&instance, &id, AddressRootsChange::Snapshot(roots));
         instance
-    }
-
-    #[test]
-    fn broker_roots_advertise_list_stream_where_unary_list_is_available() {
-        let layer = test_layer();
-        let connection_id = ConnectionId("broker-caps".into());
-        let source = ConnectionSource::Static {
-            layer: ConfigLayer::Programmatic,
-        };
-        let mut root = wire_root("broker://host/dir/", AddressVisibility::Visible);
-        root.capabilities.supports_list = true;
-
-        let info = layer.root_info(root, &connection_id, &source);
-
-        assert!(info.capabilities.supports_list);
-        assert!(info.capabilities.supports_list_stream);
     }
 
     /// A backend whose transport points at an unconnectable endpoint. The
@@ -2265,6 +2305,9 @@ mod tests {
         let connection_id = ConnectionId(backend_id.into());
         let info = layer.root_info(
             AddressRoot {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                case_insensitive: false,
                 address: root_url,
                 display_name: None,
                 backend_kind: KIND.into(),
@@ -2280,6 +2323,7 @@ mod tests {
             &ConnectionSource::Static {
                 layer: ConfigLayer::Programmatic,
             },
+            &BrokerServices::default(),
         );
         let instance = Arc::new(BrokerClientInstance {
             connection_id,
@@ -2292,9 +2336,47 @@ mod tests {
             roots: RwLock::new(vec![info]),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures: Arc::default(),
         });
         layer.instances.write().push(instance);
         layer.rebuild_routes();
+    }
+
+    /// A root's services come from the connection's discovery document, never
+    /// from the incoming `AddressRoot`: whatever its `services` holds is
+    /// replaced by the discovered list and refresh time.
+    #[test]
+    fn root_info_projection_takes_services_from_discovery_not_the_wire() {
+        let layer = test_layer();
+        let mut root = wire_root("s3://bucket/", AddressVisibility::Visible);
+        root.services = vec![ovstorage_plugin::ServiceEntry {
+            kind: "acme.wire.v1.Wire".into(),
+            endpoint: "grpcs://wire.example:443".into(),
+            transport: "grpc".into(),
+            ..Default::default()
+        }];
+        root.services_refreshed_at_unix_nanos = 42;
+        let discovered = BrokerServices {
+            entries: vec![ovstorage_plugin::ServiceEntry {
+                kind: "nvidia.omniverse.live.v1alpha.LiveService".into(),
+                endpoint: "grpcs://live.example:443".into(),
+                transport: "grpc".into(),
+                source: ovstorage_plugin::ServiceSource::Discovered,
+                ..Default::default()
+            }],
+            refreshed_at_unix_nanos: 7,
+        };
+        let connection_id = ConnectionId("c1".into());
+        let info = layer.root_info(
+            root,
+            &connection_id,
+            &ConnectionSource::Static {
+                layer: ConfigLayer::Programmatic,
+            },
+            &discovered,
+        );
+        assert_eq!(info.services, discovered.entries);
+        assert_eq!(info.services_refreshed_at_unix_nanos, 7);
     }
 
     #[test]
@@ -2321,9 +2403,53 @@ mod tests {
                 wire_root("broker://host/team/", visibility),
                 &connection_id,
                 &source,
+                &BrokerServices::default(),
             );
             assert_eq!(info.visibility, visibility);
             assert_eq!(info.visible, visibility == AddressVisibility::Visible);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_round_trip_routes_with_the_upstream_case_rule() {
+        for (prefix, recased) in [
+            ("file:///C:/Data/", "file:///c:/Data/x"),
+            ("smb://nas/Share/", "smb://nas/share/x"),
+        ] {
+            for case_insensitive in [false, true] {
+                let layer = test_layer();
+                let mut root = wire_root(prefix, AddressVisibility::Visible);
+                root.case_insensitive = case_insensitive;
+                let encoded = ovstorage_broker_protocol::address_roots_change_to_proto(
+                    &ovstorage_broker_protocol::AddressRootsChange::Snapshot(vec![root]),
+                );
+                let ovstorage_broker_protocol::AddressRootsChange::Snapshot(roots) =
+                    ovstorage_broker_protocol::address_roots_change_from_proto(encoded).unwrap()
+                else {
+                    panic!("discovery must remain a snapshot");
+                };
+                ingest_snapshot(&layer, "upstream", roots);
+                let (snapshot, _) = layer
+                    .list_address_roots(&Extensions::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(snapshot.roots.len(), 1);
+                assert_eq!(snapshot.roots[0].case_insensitive, case_insensitive);
+                let original = Url::parse(prefix).unwrap().join("x").unwrap();
+                let info = layer
+                    .root_info_for(&original, &Extensions::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(info.case_insensitive, case_insensitive);
+                let recased = layer
+                    .root_info_for(&Url::parse(recased).unwrap(), &Extensions::new(), None)
+                    .await;
+                if case_insensitive {
+                    assert_eq!(recased.unwrap(), info);
+                } else {
+                    assert_eq!(recased.unwrap_err().code(), ErrorCode::NoRoute);
+                }
+            }
         }
     }
 
@@ -2357,6 +2483,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attribute_patch_restriction_fields_fail_closed() {
+        let layer = test_layer_with_grant(&[]);
+        let connection = detached_connection();
+        let id = connection.id.clone();
+        let original_display_name = connection.display_name.clone();
+        let driver = Arc::new(BrokerDriver::new(
+            "unix:/run/ovstorage/broker.sock".into(),
+            true,
+            None,
+            None,
+            DiscoveryState::new("default"),
+            reqwest::Client::new(),
+            Arc::downgrade(&layer),
+        ));
+        layer
+            .connection_set
+            .add_connection(connection, driver, SecretBundle::default(), None)
+            .await
+            .expect("test connection registers");
+        let key = || ConnectionKey {
+            target: layer.name.clone(),
+            id: id.clone(),
+        };
+
+        for (field, patch) in [
+            (
+                "access_mode",
+                AttributePatch {
+                    display_name: Some("renamed".into()),
+                    access_mode: Some("read-only".into()),
+                    ..AttributePatch::default()
+                },
+            ),
+            (
+                "visible",
+                AttributePatch {
+                    display_name: Some("renamed".into()),
+                    visible: Some(false),
+                    ..AttributePatch::default()
+                },
+            ),
+        ] {
+            let err = Layer::update_connection_attributes(
+                layer.as_ref(),
+                Request::new(UpdateConnectionAttributesRequest { key: key(), patch }),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Unsupported);
+            assert_eq!(
+                err.message(),
+                format!("the {KIND} backend does not support updating '{field}'")
+            );
+            assert_eq!(
+                layer.connection_set.connection(&id).unwrap().display_name,
+                original_display_name,
+                "a rejected mixed patch must not be partially applied"
+            );
+        }
+
+        let updated = Layer::update_connection_attributes(
+            layer.as_ref(),
+            Request::new(UpdateConnectionAttributesRequest {
+                key: key(),
+                patch: AttributePatch {
+                    display_name: Some("renamed".into()),
+                    ..AttributePatch::default()
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.display_name, "renamed");
+        assert_eq!(
+            layer.connection_set.connection(&id).unwrap().display_name,
+            "renamed"
+        );
+    }
+
+    #[tokio::test]
     async fn snapshots_and_additions_route_hidden_but_drop_suppressed_roots() {
         let layer = test_layer();
         let connection_id = ConnectionId("visibility-deltas".into());
@@ -2369,6 +2577,7 @@ mod tests {
             roots: RwLock::new(Vec::new()),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures: Arc::default(),
         });
         layer.instances.write().push(instance.clone());
 
@@ -2484,6 +2693,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_info_for_cached_answers_a_served_address_and_declines_a_miss() {
+        let layer = test_layer();
+        seed(&layer, "s3://host/team/", "upstream");
+        let cx = Extensions::new();
+        let url = Url::parse("s3://host/team/file.usd").unwrap();
+        let root = layer.root_info_for_cached(&url, &cx).unwrap().unwrap();
+        assert_eq!(root, layer.root_info_for(&url, &cx, None).await.unwrap());
+        assert_eq!(root.connection_id, Some(ConnectionId("upstream".into())));
+        assert_eq!(root.owning_target.as_deref(), Some("broker"));
+
+        let miss = Url::parse("s3://host/outside/file.usd").unwrap();
+        assert!(layer.root_info_for_cached(&miss, &cx).is_none());
+
+        let _writer = layer.route_table.write();
+        assert!(layer.root_info_for_cached(&url, &cx).is_none());
+    }
+
+    #[tokio::test]
     async fn empty_layer_routes_nothing() {
         let layer = test_layer();
         let url = Url::parse("broker://host/a").unwrap();
@@ -2548,6 +2775,285 @@ mod tests {
         assert_eq!(
             honest.resolved_address.as_str(),
             "broker://host/team/file.usd?versionId=7"
+        );
+    }
+
+    struct RecordingStatTransport {
+        seen_addresses: Arc<Mutex<Vec<Url>>>,
+    }
+
+    #[async_trait]
+    impl BrokerClientTransport for RecordingStatTransport {
+        async fn list_address_roots(&self) -> Result<Vec<AddressRoot>> {
+            Ok(vec![wire_root(
+                "https://host/team/",
+                AddressVisibility::Visible,
+            )])
+        }
+        async fn stat(&self, address: Url, _options: StatOptions) -> Result<ObjectInfo> {
+            self.seen_addresses.lock().push(address.clone());
+            Ok(ObjectInfo {
+                etag_strength: Default::default(),
+                address,
+                kind: ObjectKind::File,
+                etag: None,
+                version: None,
+                size: Some(0),
+                mtime: None,
+                checksums: ChecksumSet::default(),
+                effective_permissions: None,
+                system_metadata: None,
+                user_metadata: None,
+                modified_by: None,
+                versioned_address: None,
+            })
+        }
+        async fn list(&self, _prefix: Url, _options: ListOptions) -> Result<ListStream> {
+            unreachable!()
+        }
+        async fn read(&self, _address: Url, _options: ReadOptions) -> Result<ReadResult> {
+            unreachable!()
+        }
+        async fn write(
+            &self,
+            _address: Url,
+            _body: Body,
+            _options: WriteOptions,
+        ) -> Result<WriteStep> {
+            unreachable!()
+        }
+        async fn write_redirect(
+            &self,
+            _address: Url,
+            _options: WriteOptions,
+        ) -> Result<WriteRedirectBatch> {
+            unreachable!()
+        }
+        async fn continue_write(
+            &self,
+            _address: Url,
+            _redirects: WriteRedirectBatch,
+            _results: RedirectResultBatch,
+        ) -> Result<WriteStep> {
+            unreachable!()
+        }
+        async fn delete(&self, _address: Url, _options: DeleteOptions) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_versions(
+            &self,
+            _address: Url,
+            _options: ListVersionsOptions,
+        ) -> Result<ListStream> {
+            unreachable!()
+        }
+        async fn get_latest_version(&self, _address: Url) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn watch_directory_with_cancel(
+            &self,
+            _prefix: Url,
+            _opts: WatchDirectoryOptions,
+            _cancel: Option<CancellationToken>,
+        ) -> Result<BrokerClientWatchDirectoryStream> {
+            unreachable!()
+        }
+        async fn create_directory(
+            &self,
+            _address: Url,
+            _options: CreateDirectoryOptions,
+        ) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn delete_directory(
+            &self,
+            _address: Url,
+            _options: DeleteDirectoryOptions,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        async fn copy(
+            &self,
+            _source: Url,
+            _destination: Url,
+            _options: CopyOptions,
+        ) -> Result<WriteResult> {
+            unreachable!()
+        }
+        async fn rename(
+            &self,
+            _source: Url,
+            _destination: Url,
+            _options: RenameOptions,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        async fn update_metadata(
+            &self,
+            _address: Url,
+            _options: UpdateMetadataOptions,
+        ) -> Result<ObjectInfo> {
+            unreachable!()
+        }
+        async fn check_access(
+            &self,
+            _address: Url,
+            _operations: AccessOps,
+        ) -> Result<AccessDecision> {
+            unreachable!()
+        }
+    }
+
+    /// A broker publishes its roots under the `https://host/prefix/` spelling
+    /// the content was authored with, and this client routes by them verbatim.
+    /// In a stack composed with the `http` layer and its anonymous fallback grant,
+    /// the broker's prefix must outrank the fallback tier for every address under it:
+    /// the fallback tier answers only a miss.
+    /// A versioned address under the root reaches the broker unchanged.
+    #[tokio::test]
+    async fn an_https_broker_root_outranks_the_https_fallback_and_keeps_versions() {
+        let http_config = LayerConfig::from([(
+            fallback::ANONYMOUS_FALLBACK_KEY.to_string(),
+            ConfigValue::Toml("anonymous_fallback = [\"https\"]\n".to_string()),
+        )]);
+        let http_layer = ovstorage_plugin_http::HttpBackendLayerFactory::default()
+            .create_backend("http", &http_config, None)
+            .await
+            .expect("http layer");
+
+        // A less-specific configured HTTP root competes with the broker root,
+        // independently of the anonymous fallback tier.
+        http_layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "http".into(),
+                    connection: ConnectionRequest {
+                        backend_kind: "http".into(),
+                        config: LayerConfig::from([(
+                            "root_url".into(),
+                            ConfigValue::String("https://host/".into()),
+                        )]),
+                        credentials: SecretBundle::default(),
+                        persist: false,
+                        display_name: None,
+                    },
+                }),
+                None,
+            )
+            .await
+            .expect("configured HTTP root");
+
+        let seen_addresses = Arc::new(Mutex::new(Vec::new()));
+        let transport: Arc<dyn BrokerClientTransport> = Arc::new(RecordingStatTransport {
+            seen_addresses: seen_addresses.clone(),
+        });
+        // Exercise advertised-root admission, not just routing-table insertion.
+        let broker_layer =
+            BrokerClientLayer::new_for_tests(transport, DiscoveryState::new("default"), None)
+                .await
+                .expect("broker's advertised HTTPS root is ingested");
+        let (snapshot, _) = broker_layer
+            .list_address_roots(&Extensions::new(), None)
+            .await
+            .expect("broker roots");
+        assert_eq!(snapshot.roots.len(), 1);
+        assert_eq!(snapshot.roots[0].root.as_str(), "https://host/team/");
+        let connection_id = ConnectionId("broker-test-connection".into());
+        assert_eq!(snapshot.roots[0].connection_id, Some(connection_id.clone()));
+
+        let stack = Stack::builder("router")
+            .router_factory(Arc::new(ovstorage_plugin_core::RouterFactoryImpl))
+            .layer(LayerSpec::router(
+                "router",
+                "router",
+                vec!["broker".into(), "http".into()],
+            ))
+            .attach("broker", broker_layer.clone() as LayerHandle)
+            .attach("http", http_layer.clone() as LayerHandle)
+            .build()
+            .await
+            .expect("stack builds");
+
+        // The broker prefix outranks the fallback tier.
+        let file_addr = Url::parse("https://host/team/file.usd").unwrap();
+        let root = stack
+            .root_info_for(&file_addr, &Extensions::new(), None)
+            .await
+            .expect("prefixed address routes to broker");
+        assert_eq!(root.root.as_str(), "https://host/team/");
+        assert_eq!(root.layer_kind, KIND);
+        assert_eq!(root.connection_id, Some(connection_id.clone()));
+        assert!(!fallback::is_scheme_fallback_root(&root));
+
+        stack
+            .stat(
+                Request::new(StatRequest {
+                    address: file_addr,
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .expect("stat dispatches to broker");
+
+        // A versioned address under the broker root routes to the broker and preserves the version selector verbatim.
+        let versioned_addr = Url::parse("https://host/team/file.usd?versionId=7").unwrap();
+        let root = stack
+            .root_info_for(&versioned_addr, &Extensions::new(), None)
+            .await
+            .expect("versioned address routes to broker");
+        assert_eq!(root.root.as_str(), "https://host/team/");
+        assert_eq!(root.layer_kind, KIND);
+        assert_eq!(root.connection_id, Some(connection_id.clone()));
+
+        stack
+            .stat(
+                Request::new(StatRequest {
+                    address: versioned_addr,
+                    options: StatOptions::default(),
+                }),
+                None,
+            )
+            .await
+            .expect("stat dispatches to broker");
+
+        assert_eq!(
+            seen_addresses.lock().as_slice(),
+            [
+                Url::parse("https://host/team/file.usd").unwrap(),
+                Url::parse("https://host/team/file.usd?versionId=7").unwrap(),
+            ],
+            "the version selector must reach the broker unchanged"
+        );
+
+        let http_root = stack
+            .root_info_for(
+                &Url::parse("https://host/outside/file.usd").unwrap(),
+                &Extensions::new(),
+                None,
+            )
+            .await
+            .expect("the less-specific HTTP root remains routable");
+        assert_eq!(http_root.root.as_str(), "https://host/");
+        assert_eq!(http_root.layer_kind, "http");
+        assert!(!fallback::is_scheme_fallback_root(&http_root));
+
+        // An unrouted HTTPS address falls through to the http layer's anonymous fallback.
+        let unrouted_addr = Url::parse("https://other-host/unrouted/file.usd").unwrap();
+        let fallback_root = stack
+            .root_info_for(&unrouted_addr, &Extensions::new(), None)
+            .await
+            .expect("unrouted address takes the fallback");
+        assert_eq!(
+            fallback_root.root.as_str(),
+            "https://anonymous-fallback.invalid/"
+        );
+        assert_eq!(fallback_root.layer_kind, "http");
+        assert!(fallback::is_scheme_fallback_root(&fallback_root));
+        assert_eq!(
+            seen_addresses.lock().len(),
+            2,
+            "the broker layer was not consulted for the unrouted address"
         );
     }
 
@@ -2762,7 +3268,6 @@ mod tests {
             supports_rename: true,
             supports_native_metadata_patch: true,
             supports_watch_directory: true,
-            watch_directory_resumable: true,
             supports_list: true,
             supports_recursive_list: true,
             supports_version_listing: true,
@@ -2793,8 +3298,7 @@ mod tests {
                 && !caps.supports_copy
                 && !caps.supports_rename
                 && !caps.supports_native_metadata_patch
-                && !caps.supports_watch_directory
-                && !caps.watch_directory_resumable,
+                && !caps.supports_watch_directory,
             "no mutation or watch bit survives ingestion: {caps:?}"
         );
         assert_eq!(
@@ -2804,12 +3308,11 @@ mod tests {
         );
         assert!(
             caps.supports_list
-                && caps.supports_list_stream
                 && caps.supports_recursive_list
                 && caps.supports_version_listing
                 && caps.supports_access_check
                 && caps.has_real_directories,
-            "the read side is kept, list-stream included: {caps:?}"
+            "the read side is kept: {caps:?}"
         );
 
         let (routed, _, _) = layer
@@ -2822,11 +3325,6 @@ mod tests {
                 && routed.capabilities.supports_watch_directory,
             "a prefix root keeps the bits the wire asserted"
         );
-        assert!(
-            routed.capabilities.supports_list_stream,
-            "the list-stream rule applies to every root the broker publishes"
-        );
-
         // The listing a host reads before it acts advertises the same.
         let listed = layer
             .list_address_roots(&ovstorage_plugin::Extensions::new(), None)
@@ -2858,7 +3356,6 @@ mod tests {
             total: 0,
             auth_requests: Arc::new(Mutex::new(Vec::new())),
             list_requests: Arc::new(Mutex::new(Vec::new())),
-            scripted_next_tokens: None,
         });
         let backend = Arc::new(BrokerClientBackend::new_for_tests(
             "https://broker.example.com",
@@ -3004,8 +3501,7 @@ mod tests {
                     None,
                 )
                 .await
-                .err()
-                .expect("watch_directory is refused"),
+                .expect_err("watch_directory is refused"),
         );
         for (source, destination) in [
             (unrouted.clone(), configured.clone()),
@@ -3146,10 +3642,77 @@ mod tests {
                 .expect("an http grant is refused at startup");
             assert_eq!(error.code(), ErrorCode::InvalidArgument, "{grant}");
             assert!(
-                error.message().contains("not available in this release"),
+                error
+                    .message()
+                    .contains("the broker does not grant the http anonymous fallback"),
                 "{}",
                 error.message()
             );
+        }
+    }
+
+    /// The configured address is judged by the connection's plaintext policy
+    /// before anything is built: a plaintext address to a non-local host needs
+    /// `allow_plaintext_credentials`, whether it names a discovery root or a
+    /// direct gRPC endpoint; a local one and a TLS one need nothing.
+    #[test]
+    fn a_plaintext_address_to_a_non_local_host_needs_the_opt_in() {
+        let layer = test_layer();
+        let scaffold = |address: &str, opt_in: Option<bool>| {
+            let mut request = ConnectionRequest {
+                backend_kind: KIND.into(),
+                config: LayerConfig::new(),
+                credentials: SecretBundle::default(),
+                persist: false,
+                display_name: None,
+            };
+            request.config.insert(
+                "address".to_string(),
+                ConfigValue::String(address.to_string()),
+            );
+            if let Some(opt_in) = opt_in {
+                request.config.insert(
+                    crate::plaintext::ALLOW_PLAINTEXT_CREDENTIALS_KEY.to_string(),
+                    ConfigValue::Bool(opt_in),
+                );
+            }
+            layer
+                .build_scaffold(&request, &ConnectionSource::Runtime { persisted: false })
+                .map(|_| ())
+        };
+        for address in [
+            "http://broker.example.com",
+            "http://broker.example.com:8080/discovery",
+            "grpc+tcp://broker.example.com:50051",
+        ] {
+            for opt_in in [None, Some(false)] {
+                let error = scaffold(address, opt_in).expect_err(address);
+                assert_eq!(error.code(), ErrorCode::InvalidArgument, "{address}");
+                assert!(
+                    error
+                        .message()
+                        .contains(crate::plaintext::ALLOW_PLAINTEXT_CREDENTIALS_KEY),
+                    "{address}: {}",
+                    error.message()
+                );
+            }
+            scaffold(address, Some(true)).unwrap_or_else(|e| panic!("{address}: {e}"));
+        }
+        for address in [
+            "http://localhost:8787",
+            "http://127.0.0.1:8787",
+            "http://broker.local",
+            "localhost:8787",
+            "broker.example.com:8443",
+            "https://broker.example.com",
+            "grpc+tcp://127.0.0.1:50051",
+            // Private hosts: the address is accepted; a bearer on the channel
+            // and the auth requests still need the opt-in.
+            "http://10.0.0.5:8080",
+            "grpc+tcp://192.168.1.10:50051",
+            "10.0.0.5:8080",
+        ] {
+            scaffold(address, None).unwrap_or_else(|e| panic!("{address}: {e}"));
         }
     }
 
@@ -3225,53 +3788,13 @@ mod tests {
         total: usize,
         auth_requests: Arc<Mutex<Vec<(Url, InteractiveAuthCapability)>>>,
         list_requests: Arc<Mutex<Vec<ListOptions>>>,
-        scripted_next_tokens: Option<Arc<Mutex<VecDeque<Option<String>>>>>,
     }
 
     #[async_trait]
     impl BrokerClientTransport for RecordingTransport {
-        async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListPage> {
-            let request_index = {
-                let mut requests = self.list_requests.lock();
-                let request_index = requests.len();
-                requests.push(options.clone());
-                request_index
-            };
-            if let Some(scripted_next_tokens) = &self.scripted_next_tokens {
-                let next_page_token = scripted_next_tokens
-                    .lock()
-                    .pop_front()
-                    .expect("scripted list transport has a response for every request");
-                return Ok(ListPage {
-                    items: vec![ObjectInfo {
-                        etag_strength: Default::default(),
-                        address: prefix.join(&format!("obj-{request_index}")).unwrap(),
-                        kind: ObjectKind::File,
-                        etag: None,
-                        version: None,
-                        size: None,
-                        mtime: None,
-                        checksums: ChecksumSet::default(),
-                        effective_permissions: None,
-                        system_metadata: None,
-                        user_metadata: None,
-                        modified_by: None,
-                        versioned_address: None,
-                    }],
-                    next_page_token,
-                });
-            }
-            let start: usize = options
-                .page_token
-                .as_deref()
-                .map(|t| t.parse().expect("test cursor is a valid index"))
-                .unwrap_or(0);
-            let max = options
-                .max_results
-                .map(|n| n as usize)
-                .unwrap_or(self.total);
-            let end = (start + max).min(self.total);
-            let items = (start..end)
+        async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListStream> {
+            self.list_requests.lock().push(options);
+            let items: Vec<Result<ObjectInfo>> = (0..self.total)
                 .map(|i| ObjectInfo {
                     etag_strength: Default::default(),
                     address: prefix.join(&format!("obj-{i}")).unwrap(),
@@ -3287,12 +3810,9 @@ mod tests {
                     modified_by: None,
                     versioned_address: None,
                 })
+                .map(Ok)
                 .collect();
-            let next_page_token = (end < self.total).then(|| end.to_string());
-            Ok(ListPage {
-                items,
-                next_page_token,
-            })
+            Ok(Box::pin(futures::stream::iter(items)))
         }
 
         // These tests dispatch only `list` and `auth_stream`; the rest are unreachable.
@@ -3335,7 +3855,7 @@ mod tests {
             &self,
             _address: Url,
             _options: ListVersionsOptions,
-        ) -> Result<Vec<ObjectInfo>> {
+        ) -> Result<ListStream> {
             unreachable!()
         }
         async fn get_latest_version(&self, _address: Url) -> Result<ObjectInfo> {
@@ -3408,69 +3928,15 @@ mod tests {
         }
     }
 
-    /// Pagination regression: the broker paginates on its own stack, so the layer must
-    /// surface the daemon's real `next_page_token` and make pages 2+ reachable.
-    /// The pre-fix layer re-ran `paginate_list_items` on the already-server-paged
-    /// vector, which — for a first page of exactly `max_results` entries —
-    /// reported `next_page_token: None` and stranded the remaining entries.
     #[tokio::test]
-    async fn list_surfaces_broker_next_page_token_and_reaches_page_two() {
+    async fn list_stream_forwards_the_broker_stream_in_order_over_one_rpc() {
         let layer = test_layer();
-        let transport: Arc<dyn BrokerClientTransport> = Arc::new(RecordingTransport {
-            total: 5,
-            auth_requests: Arc::new(Mutex::new(Vec::new())),
-            list_requests: Arc::new(Mutex::new(Vec::new())),
-            scripted_next_tokens: None,
-        });
-        let backend = Arc::new(BrokerClientBackend::new_for_tests(
-            "https://broker.example.com",
-            transport,
-        ));
-        seed_with_backend(&layer, "broker://host/dir/", "b-page", backend);
-
-        let prefix = Url::parse("broker://host/dir/").unwrap();
-        let page_of = |token: Option<String>| ListRequest {
-            prefix: prefix.clone(),
-            options: ListOptions {
-                max_results: Some(2),
-                page_token: token,
-                ..Default::default()
-            },
-        };
-
-        // Page 1: 2 of 5 entries. The broker reports more, so the layer must
-        // surface its continuation token instead of swallowing it.
-        let page1 = layer
-            .list(Request::new(page_of(None)), None)
-            .await
-            .expect("page 1 lists");
-        assert_eq!(page1.items.len(), 2);
-        let token = page1
-            .next_page_token
-            .expect("broker has 5 > 2 entries, so page 1 carries a continuation token");
-
-        // Page 2 is reachable via that token, and still reports more.
-        let page2 = layer
-            .list(Request::new(page_of(Some(token))), None)
-            .await
-            .expect("page 2 lists");
-        assert_eq!(page2.items.len(), 2);
-        assert!(
-            page2.next_page_token.is_some(),
-            "entries 4-5 remain, so page 2 must also carry a continuation token"
-        );
-    }
-
-    #[tokio::test]
-    async fn list_stream_walks_broker_pages_in_order() {
-        let layer = test_layer();
-        let total = BROKER_LIST_STREAM_PAGE_SIZE as usize * 2 + 1;
+        let total = 2_001;
         let list_requests = Arc::new(Mutex::new(Vec::new()));
         let transport: Arc<dyn BrokerClientTransport> = Arc::new(RecordingTransport {
             total,
             auth_requests: Arc::new(Mutex::new(Vec::new())),
             list_requests: list_requests.clone(),
-            scripted_next_tokens: None,
         });
         let backend = Arc::new(BrokerClientBackend::new_for_tests(
             "https://broker.example.com",
@@ -3501,135 +3967,23 @@ mod tests {
         assert_eq!(addresses, expected);
 
         let requests = list_requests.lock();
-        assert_eq!(requests.len(), 3);
-        assert!(
-            requests
-                .iter()
-                .all(|request| request.max_results == Some(BROKER_LIST_STREAM_PAGE_SIZE))
-        );
-        assert_eq!(requests[0].page_token, None);
-        let second_page_token = BROKER_LIST_STREAM_PAGE_SIZE.to_string();
         assert_eq!(
-            requests[1].page_token.as_deref(),
-            Some(second_page_token.as_str())
+            requests.len(),
+            1,
+            "one streamed RPC carries the whole listing; the layer issues no follow-up pages"
         );
-        let third_page_token = (BROKER_LIST_STREAM_PAGE_SIZE * 2).to_string();
-        assert_eq!(
-            requests[2].page_token.as_deref(),
-            Some(third_page_token.as_str())
-        );
+        assert!(!requests[0].recursive);
     }
 
     #[tokio::test]
-    async fn list_stream_rejects_caller_paging_before_dispatch() {
+    async fn list_stream_cancellation_between_entries_is_terminal() {
         let layer = test_layer();
-        for options in [
-            ListOptions {
-                max_results: Some(1),
-                ..Default::default()
-            },
-            ListOptions {
-                page_token: Some("opaque".into()),
-                ..Default::default()
-            },
-        ] {
-            let error = match layer
-                .list_stream(
-                    Request::new(ListRequest {
-                        prefix: Url::parse("broker://host/dir/").unwrap(),
-                        options,
-                    }),
-                    None,
-                )
-                .await
-            {
-                Ok(_) => panic!("paged list_stream request must be rejected"),
-                Err(error) => error,
-            };
-            assert_eq!(error.code(), ErrorCode::InvalidArgument);
-        }
-    }
-
-    async fn drive_scripted_list_stream(
-        next_tokens: impl IntoIterator<Item = Option<&'static str>>,
-    ) -> (usize, Error, Vec<ListOptions>) {
-        let layer = test_layer();
-        let list_requests = Arc::new(Mutex::new(Vec::new()));
-        let scripted_next_tokens = next_tokens
-            .into_iter()
-            .map(|token| token.map(str::to_owned))
-            .collect();
-        let transport: Arc<dyn BrokerClientTransport> = Arc::new(RecordingTransport {
-            total: 0,
-            auth_requests: Arc::new(Mutex::new(Vec::new())),
-            list_requests: list_requests.clone(),
-            scripted_next_tokens: Some(Arc::new(Mutex::new(scripted_next_tokens))),
-        });
-        let backend = Arc::new(BrokerClientBackend::new_for_tests(
-            "https://broker.example.com",
-            transport,
-        ));
-        seed_with_backend(&layer, "broker://host/dir/", "b-cycle", backend);
-
-        let mut stream = layer
-            .list_stream(
-                Request::new(ListRequest {
-                    prefix: Url::parse("broker://host/dir/").unwrap(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .expect("stream opens");
-        let mut item_count = 0;
-        let error = loop {
-            match stream.next().await {
-                Some(Ok(_)) => item_count += 1,
-                Some(Err(error)) => break error,
-                None => panic!("cyclic broker cursor must terminate with an error"),
-            }
-        };
-        assert!(stream.next().await.is_none());
-        let requests = list_requests.lock().clone();
-        (item_count, error, requests)
-    }
-
-    #[tokio::test]
-    async fn list_stream_rejects_a_cursor_reissued_without_progress() {
-        let (item_count, error, requests) =
-            drive_scripted_list_stream([Some("cursor-a"), Some("cursor-a")]).await;
-
-        assert_eq!(item_count, 2);
-        assert_eq!(error.code(), ErrorCode::Transient);
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].page_token, None);
-        assert_eq!(requests[1].page_token.as_deref(), Some("cursor-a"));
-    }
-
-    #[tokio::test]
-    async fn list_stream_rejects_a_recent_cursor_cycle() {
-        let (item_count, error, requests) =
-            drive_scripted_list_stream([Some("cursor-a"), Some("cursor-b"), Some("cursor-a")])
-                .await;
-
-        assert_eq!(item_count, 3);
-        assert_eq!(error.code(), ErrorCode::Transient);
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].page_token, None);
-        assert_eq!(requests[1].page_token.as_deref(), Some("cursor-a"));
-        assert_eq!(requests[2].page_token.as_deref(), Some("cursor-b"));
-    }
-
-    #[tokio::test]
-    async fn list_stream_cancellation_between_pages_stops_before_another_rpc() {
-        let layer = test_layer();
-        let total = BROKER_LIST_STREAM_PAGE_SIZE as usize + 1;
+        let total = 1_001;
         let list_requests = Arc::new(Mutex::new(Vec::new()));
         let transport: Arc<dyn BrokerClientTransport> = Arc::new(RecordingTransport {
             total,
             auth_requests: Arc::new(Mutex::new(Vec::new())),
             list_requests: list_requests.clone(),
-            scripted_next_tokens: None,
         });
         let backend = Arc::new(BrokerClientBackend::new_for_tests(
             "https://broker.example.com",
@@ -3649,12 +4003,12 @@ mod tests {
             .await
             .expect("stream opens");
 
-        for _ in 0..BROKER_LIST_STREAM_PAGE_SIZE {
+        for _ in 0..1_000 {
             stream
                 .next()
                 .await
-                .expect("first page has every requested entry")
-                .expect("first-page entry succeeds");
+                .expect("the stream has every requested entry")
+                .expect("entry succeeds");
         }
         assert_eq!(list_requests.lock().len(), 1);
 
@@ -3665,11 +4019,6 @@ mod tests {
             .expect("cancellation is surfaced")
             .expect_err("cancellation terminates the stream");
         assert_eq!(error.code(), ErrorCode::Cancelled);
-        assert_eq!(
-            list_requests.lock().len(),
-            1,
-            "cancellation between pages must prevent the next unary List RPC"
-        );
         assert!(stream.next().await.is_none());
     }
 
@@ -3681,7 +4030,6 @@ mod tests {
             total: 1,
             auth_requests: Arc::new(Mutex::new(Vec::new())),
             list_requests: list_requests.clone(),
-            scripted_next_tokens: None,
         });
         let backend = Arc::new(BrokerClientBackend::new_for_tests(
             "https://broker.example.com",
@@ -3725,7 +4073,6 @@ mod tests {
             total: 0,
             auth_requests: auth_requests.clone(),
             list_requests: Arc::new(Mutex::new(Vec::new())),
-            scripted_next_tokens: None,
         });
         let backend = Arc::new(BrokerClientBackend::new_for_tests(
             "https://broker.example.com",
@@ -3876,6 +4223,9 @@ mod tests {
                 ));
             }
             Ok(vec![AddressRoot {
+                services: Vec::new(),
+                services_refreshed_at_unix_nanos: 0,
+                case_insensitive: false,
                 address: self.root.clone(),
                 display_name: None,
                 backend_kind: KIND.into(),
@@ -3909,7 +4259,7 @@ mod tests {
 
         // The parked-connection test only dispatches `list_address_roots` + `stat`; the rest
         // are unreachable.
-        async fn list(&self, _prefix: Url, _options: ListOptions) -> Result<ListPage> {
+        async fn list(&self, _prefix: Url, _options: ListOptions) -> Result<ListStream> {
             unreachable!()
         }
         async fn read(&self, _address: Url, _options: ReadOptions) -> Result<ReadResult> {
@@ -3945,7 +4295,7 @@ mod tests {
             &self,
             _address: Url,
             _options: ListVersionsOptions,
-        ) -> Result<Vec<ObjectInfo>> {
+        ) -> Result<ListStream> {
             unreachable!()
         }
         async fn get_latest_version(&self, _address: Url) -> Result<ObjectInfo> {
@@ -4042,6 +4392,7 @@ mod tests {
             roots: RwLock::new(Vec::new()),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures: Arc::default(),
         });
         layer.instances.write().push(instance);
         layer.rebuild_routes();
@@ -4158,6 +4509,7 @@ mod tests {
             roots: RwLock::new(Vec::new()),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures: Arc::default(),
         });
         layer.instances.write().push(instance.clone());
         layer.rebuild_routes();
@@ -4370,6 +4722,57 @@ mod tests {
         );
     }
 
+    /// Teardown regression: the root watcher holds the layer's upgraded `Arc`
+    /// across `apply_backend_roots_change`. If the host dropped its own last
+    /// `Arc` meanwhile, the layer's `Drop` runs ON the watcher thread, and joining
+    /// the watcher's own handle would fail with EDEADLK. The drop must complete
+    /// without a panic: the watcher thread returns cleanly and its handle is
+    /// detached rather than self-joined.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_last_layer_arc_inside_a_root_change_does_not_self_join() {
+        let layer = test_layer();
+        let root = Url::parse("broker://host/team/").unwrap();
+        let instance = seed_watchable_instance(&layer, "self-drop-conn", &root);
+        let id = instance.connection_id.clone();
+
+        // Stand-in watcher: it owns the only strong layer reference, runs one
+        // root-change callback, then drops that reference. It is parked on `go`
+        // until this test has stored its handle in the instance slot, so the
+        // slot holds the handle when the layer's `Drop` runs. `done` is sent
+        // only after the drop returns; a self-join panic unwinds before it.
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let watcher_layer = layer.clone();
+        let watcher_instance = instance.clone();
+        let watcher_id = id;
+        let join = std::thread::Builder::new()
+            .name("ovs-bc-roots".into())
+            .spawn(move || {
+                go_rx.recv().expect("host signals the callback");
+                watcher_layer.apply_backend_roots_change(
+                    &watcher_instance,
+                    &watcher_id,
+                    AddressRootsChange::Snapshot(Vec::new()),
+                );
+                drop(watcher_instance);
+                // The watcher now holds the last strong layer reference, so this
+                // drop runs `BrokerClientLayer::drop` on the watcher thread.
+                drop(watcher_layer);
+                let _ = done_tx.send(());
+            })
+            .expect("spawn watcher stand-in");
+        *instance.root_watcher.lock() = Some((instance.cancel.child_token(), join));
+
+        // The host drops its handles, leaving the watcher with the last reference.
+        drop(instance);
+        drop(layer);
+        go_tx.send(()).expect("watcher is waiting");
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("layer drop on the watcher thread completes without a self-join panic");
+    }
+
     /// Parked-connection regression, `Anonymous` branch: a connection parked `AwaitingAuth` at
     /// bring-up (empty routes, its bearer-less watcher already dead) has creds
     /// pushed via `update_connection_credentials`; the broker resolves them
@@ -4410,6 +4813,7 @@ mod tests {
             roots: RwLock::new(Vec::new()),
             cancel: layer.cancel.child_token(),
             root_watcher: Mutex::new(None),
+            failures: Arc::default(),
         });
         layer.instances.write().push(instance.clone());
         layer.rebuild_routes();
@@ -4530,6 +4934,9 @@ mod tests {
             last_probed: None,
             user_metadata: UserMetadata::new(),
             owning_target: Some("broker".into()),
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 }
@@ -4559,3 +4966,6 @@ mod user_metadata_declaration_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod parked_reason_tests;

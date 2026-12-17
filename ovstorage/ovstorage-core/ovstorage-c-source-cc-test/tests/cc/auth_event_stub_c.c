@@ -32,11 +32,11 @@
  * genuine wedge is reported rather than waited out. */
 #define OVC_AUTH_STUB_TIMEOUT_NS UINT64_C(30000000000) /* 30s */
 
-#include "ovstorage_plugin.h"
-
+/* internal.h must precede every libc header in this translation unit. */
 #include "../../../../ovstorage-c-source/src/internal.h"
 
 #include "ovstorage_defaults.h"
+#include "ovstorage_plugin.h"
 
 #include <assert.h>
 #include <string.h>
@@ -54,6 +54,7 @@ typedef struct {
 static AuthStubGate g_gate;
 static OvStoragePlugin_LayerVTableV1 g_vtable;
 static int g_initialized;
+static int g_fail_after_device_code;
 
 static void gate_reset(void)
 {
@@ -101,7 +102,7 @@ static void abi_str(OvStoragePlugin_Str *out, const char *text)
     out->len = length;
 }
 
-static OvStoragePlugin_StreamStep auth_stub_next(
+static uint32_t auth_stub_next(
     void *opaque,
     OvStoragePlugin_AuthEvent *out_event,
     OvStoragePlugin_Error *out_error)
@@ -113,6 +114,14 @@ static OvStoragePlugin_StreamStep auth_stub_next(
         /* Park until the test releases us, so the observer's sighting of the
          * event above is provably mid-flight rather than after the fact. */
         gate_wait_released();
+        if (*yielded == 1 && g_fail_after_device_code) {
+            *yielded = 2;
+            memset(out_event, 0, sizeof(*out_event));
+            out_event->tag = OvStoragePlugin_AuthEventTag_Failed;
+            out_event->failed.error_code = OvStoragePlugin_ErrorCode_AuthRequired;
+            abi_str(&out_event->failed.error_message, "stub sign-in denied");
+            return OvStoragePlugin_StreamStep_Yielded;
+        }
         return OvStoragePlugin_StreamStep_Ended;
     }
     *yielded = 1;
@@ -187,9 +196,18 @@ OvStoragePlugin_LayerHandle ovstorage_c_source_auth_stub_root(void)
         g_initialized = 1;
     }
     gate_reset();
+    g_fail_after_device_code = 0;
     root.state = &g_vtable; /* stateless: any non-NULL owned pointer */
     root.vtable = &g_vtable;
     return root;
+}
+
+/* Configure the exported root before starting its single auth flow. */
+void ovstorage_c_source_auth_stub_set_failed(int enabled);
+
+void ovstorage_c_source_auth_stub_set_failed(int enabled)
+{
+    g_fail_after_device_code = enabled;
 }
 
 /* Block until the stub has yielded its DeviceCode event. Returns 1 when it

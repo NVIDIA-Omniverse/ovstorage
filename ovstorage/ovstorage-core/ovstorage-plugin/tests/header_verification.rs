@@ -44,6 +44,14 @@ fn auth_credential_macros_are_visible_in_generated_header() {
     let header = read_header();
     for (name, expected) in [
         (
+            "OVSTORAGE_EXT_TRACE_PARENT",
+            "\"org.omniverse.ovstorage/traceparent@1\"",
+        ),
+        (
+            "OVSTORAGE_EXT_TRACE_STATE",
+            "\"org.omniverse.ovstorage/tracestate@1\"",
+        ),
+        (
             "OVSTORAGE_EXT_AUTH_CREDENTIAL",
             "\"org.omniverse.ovstorage/auth-credential@1\"",
         ),
@@ -64,6 +72,82 @@ fn auth_credential_macros_are_visible_in_generated_header() {
             macro_value(&header, name),
             Some(expected),
             "generated C header has the wrong `{name}` contract",
+        );
+    }
+}
+
+/// Drop `/* … */` comments from a slice of the generated header, so
+/// a member-declaration assertion is not answered by the prose above it.
+fn strip_header_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find("*/")
+            .map(|offset| start + offset + 2)
+            .unwrap_or(rest.len());
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The root-property flag word is the last reserved tail slot of
+/// `OvStoragePlugin_RootInfo`: a C plugin writes the bit by its macro name, and
+/// the word sits where `_reserved[1]` did, so a plugin built before it still
+/// compiles and still zeroes the bytes the host then reads as "no property".
+#[test]
+fn root_info_flags_word_is_in_the_generated_header() {
+    let header = read_header();
+    assert_eq!(
+        macro_value(&header, "OvStoragePlugin_RootInfo_READS_IN_PLACE"),
+        Some("(1 << 0)"),
+        "generated C header has the wrong `OvStoragePlugin_RootInfo_READS_IN_PLACE` value",
+    );
+    // cbindgen emits an anonymous `typedef struct { ... } OvStoragePlugin_RootInfo;`,
+    // so the definition is read back from its closing name.
+    let close = header
+        .find("} OvStoragePlugin_RootInfo;")
+        .expect("RootInfo is declared in the generated header");
+    let open = header[..close]
+        .rfind("typedef struct {")
+        .expect("RootInfo's typedef opens its anonymous struct");
+    let body = strip_header_comments(&header[open..close]);
+    assert!(
+        body.contains("uint64_t flags;"),
+        "RootInfo lost its `flags` word: {body}",
+    );
+    assert!(
+        !body.contains("_reserved"),
+        "RootInfo kept a `_reserved` member beside `flags`, which would grow the struct: {body}",
+    );
+}
+
+#[test]
+fn info_fields_macros_match_rust_bits_in_generated_header() {
+    use ovstorage_layer::InfoFields;
+
+    let header = read_header();
+    for (name, fields) in [
+        ("SIZE", InfoFields::SIZE),
+        ("MTIME", InfoFields::MTIME),
+        ("ETAG", InfoFields::ETAG),
+        ("VERSION", InfoFields::VERSION),
+        ("CONTENT_TYPE", InfoFields::CONTENT_TYPE),
+        ("PERMISSIONS", InfoFields::PERMISSIONS),
+        ("USER_METADATA", InfoFields::USER_METADATA),
+        ("SYSTEM_METADATA", InfoFields::SYSTEM_METADATA),
+        ("CHECKSUMS", InfoFields::CHECKSUMS),
+        ("MODIFIED_BY", InfoFields::MODIFIED_BY),
+        ("ALL", InfoFields::all()),
+    ] {
+        let name = format!("OvStoragePlugin_InfoFields_{name}_BITS");
+        let expected = format!("{:#x}u", fields.bits());
+        assert_eq!(
+            macro_value(&header, &name),
+            Some(expected.as_str()),
+            "{name}"
         );
     }
 }
@@ -319,6 +403,32 @@ fn c_header_compiles() {
          _Static_assert(OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_TCP == 0u, \"TCP tag\");\n\
          _Static_assert(OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_UDS == 1u, \"UDS tag\");\n\
          _Static_assert(OVSTORAGE_AUTH_CREDENTIAL_TRANSPORT_NAMED_PIPE == 2u, \"named-pipe tag\");\n\
+         _Static_assert(OvStoragePlugin_SpanKindV1_Internal == 0, \"internal span\");\n\
+         _Static_assert(OvStoragePlugin_SpanKindV1_Server == 1, \"server span\");\n\
+         _Static_assert(OvStoragePlugin_SpanKindV1_Client == 2, \"client span\");\n\
+         _Static_assert(OvStoragePlugin_SpanKindV1_Producer == 3, \"producer span\");\n\
+         _Static_assert(OvStoragePlugin_SpanKindV1_Consumer == 4, \"consumer span\");\n\
+         _Static_assert(OvStoragePlugin_SpanStatusV1_Unset == 0, \"unset status\");\n\
+         _Static_assert(OvStoragePlugin_SpanStatusV1_Ok == 1, \"ok status\");\n\
+         _Static_assert(OvStoragePlugin_SpanStatusV1_Error == 2, \"error status\");\n\
+         _Static_assert(OvStoragePlugin_SpanAttributeKindV1_Str == 0, \"string attribute\");\n\
+         _Static_assert(OvStoragePlugin_SpanAttributeKindV1_Int == 1, \"integer attribute\");\n\
+         _Static_assert(OvStoragePlugin_SpanAttributeKindV1_Bool == 2, \"boolean attribute\");\n\
+         _Static_assert(OvStoragePlugin_SpanAttributeKindV1_Float == 3, \"float attribute\");\n\
+         _Static_assert(OvStoragePlugin_InstrumentKindV1_Counter == 0, \"counter instrument\");\n\
+         _Static_assert(OvStoragePlugin_InstrumentKindV1_UpDownCounter == 1, \"up-down counter instrument\");\n\
+         _Static_assert(OvStoragePlugin_InstrumentKindV1_Histogram == 2, \"histogram instrument\");\n\
+         _Static_assert(OvStoragePlugin_InstrumentKindV1_Gauge == 3, \"gauge instrument\");\n\
+         _Static_assert(sizeof(((OvStoragePlugin_InstrumentDescriptorV1 *)0)->kind) == sizeof(uint32_t), \"kind wire width\");\n\
+         _Static_assert(OvStoragePlugin_RootInfo_READS_IN_PLACE == (1 << 0), \"reads-in-place bit\");\n\
+         _Static_assert(offsetof(OvStoragePlugin_RootInfo, flags) == \
+                            offsetof(OvStoragePlugin_RootInfo, services_refreshed_at_unix_nanos) + 8, \
+                        \"flags takes the last reserved tail slot\");\n\
+         _Static_assert(offsetof(OvStoragePlugin_RootInfo, flags) + sizeof(uint64_t) == \
+                            sizeof(OvStoragePlugin_RootInfo), \
+                        \"flags ends where the reserved tail used to end\");\n\
+         _Static_assert(sizeof(((OvStoragePlugin_RootInfo *)0)->flags) == sizeof(uint64_t), \
+                        \"flag word width\");\n\
          static const char *auth_credential_key = OVSTORAGE_EXT_AUTH_CREDENTIAL;\n\
          static const char *principal_id_key = OVSTORAGE_EXT_PRINCIPAL_ID;\n\
          static const char *principal_display_name_key = OVSTORAGE_EXT_PRINCIPAL_DISPLAY_NAME;\n\

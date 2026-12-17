@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ovstorage-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared outbound HTTP trust policy for ovstorage clients."
+
+[dependencies]
+reqwest = { workspace = true }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
+tracing = "0.1.44"
+
+[lints]
+workspace = true

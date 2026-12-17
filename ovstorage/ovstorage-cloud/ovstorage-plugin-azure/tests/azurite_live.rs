@@ -36,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ovstorage_plugin::{
     ConfigValue, DeleteOptions, ErrorCode, ListOptions, ObjectKind, ReadOptions, ReadResult,
-    StatOptions, WriteOptions,
+    RenameOptions, StatOptions, WriteOptions,
 };
 
 /// Azurite's published development account. Created by
@@ -175,6 +175,59 @@ async fn shared_key_round_trip_against_live_azurite() {
     );
 }
 
+/// Azurite is a flat namespace, so rename is copy-then-delete, and Copy Blob
+/// onto the same blob succeeds there. A rename naming one blob at both ends is
+/// refused, and the blob is still there afterwards.
+#[tokio::test]
+async fn self_rename_against_live_azurite_keeps_the_blob() {
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let backend = build_backend(&endpoint);
+    let key = format!("{}/self-rename.txt", run_prefix());
+    let expected = b"hello".to_vec();
+
+    backend
+        .write(
+            support::target(ACCOUNT, CONTAINER, &key),
+            expected.clone(),
+            WriteOptions::default(),
+            None,
+        )
+        .await
+        .expect("stage the blob the rename will name twice");
+
+    let err = backend
+        .rename(
+            support::target(ACCOUNT, CONTAINER, &key),
+            support::target(ACCOUNT, CONTAINER, &key),
+            RenameOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("a self-rename must not report success");
+    assert_eq!(err.code(), ErrorCode::InvalidArgument, "got {err:?}");
+
+    let info = backend
+        .stat(
+            support::target(ACCOUNT, CONTAINER, &key),
+            StatOptions::default(),
+            None,
+        )
+        .await
+        .expect("the blob must survive a refused self-rename");
+    assert_eq!(info.size, Some(expected.len() as u64));
+
+    backend
+        .delete(
+            support::target(ACCOUNT, CONTAINER, &key),
+            DeleteOptions::default(),
+            None,
+        )
+        .await
+        .expect("clean up the staged blob");
+}
+
 #[tokio::test]
 async fn a_minted_service_sas_is_honoured_by_live_azurite() {
     let Some(endpoint) = endpoint() else {
@@ -242,4 +295,105 @@ async fn a_minted_service_sas_is_honoured_by_live_azurite() {
         )
         .await
         .expect("clean up the staged blob");
+}
+
+/// Stage a one-byte marker per real redirect so two plans cross the 256 MiB
+/// threshold without sending that much data to the emulator. Azure takes the
+/// block length from each PUT, independently of the follower's byte ranges.
+#[tokio::test]
+async fn interleaved_redirects_commit_only_their_own_blocks() {
+    use ovstorage_plugin::{RedirectResult, RedirectResultBatch, WriteRedirect};
+
+    async fn stage(client: &reqwest::Client, part: &WriteRedirect, byte: u8) -> RedirectResult {
+        let mut request = client.put(&part.request.url);
+        for (name, value) in &part.request.headers {
+            request = request.header(name, value);
+        }
+        let response = request.body(vec![byte]).send().await.unwrap();
+        assert_eq!(response.status(), 201);
+        RedirectResult {
+            status_code: response.status().as_u16(),
+            captured_headers: Vec::new(),
+            captured_body: Vec::new(),
+        }
+    }
+
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let backend = build_backend(&endpoint);
+    let key = format!("{}/interleaved.bin", run_prefix());
+    let target = || support::target(ACCOUNT, CONTAINER, &key);
+    let plan = || {
+        backend.write_redirect(
+            target(),
+            WriteOptions {
+                size_hint: Some(256 * 1024 * 1024 + 1),
+                ..WriteOptions::default()
+            },
+            None,
+        )
+    };
+    let a = plan().await.unwrap();
+    let b = plan().await.unwrap();
+    assert_eq!(a.redirects.len(), 65);
+    let client = reqwest::Client::new();
+    let mut results_a = vec![stage(&client, &a.redirects[0], 0).await];
+    let mut results_b = Vec::new();
+    for part in &b.redirects {
+        results_b.push(stage(&client, part, 0xff).await);
+    }
+    for (index, part) in a.redirects.iter().enumerate().skip(1) {
+        results_a.push(stage(&client, part, index as u8).await);
+    }
+    // Retry one block using the same URL and bytes.
+    results_a[1] = stage(&client, &a.redirects[1], 1).await;
+    let results = RedirectResultBatch { results: results_a };
+    backend
+        .continue_write(target(), a.clone(), results.clone(), None, None)
+        .await
+        .unwrap();
+    let read_back = || async {
+        let ReadResult::Redirect(read) = backend
+            .read(target(), ReadOptions::default(), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a read redirect");
+        };
+        let mut request = client.get(read.request.url);
+        for (name, value) in &read.request.headers {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.bytes().await.unwrap(),
+            (0..65u8).collect::<Vec<_>>()
+        );
+    };
+    read_back().await;
+
+    // A's commit discards B's blocks, while Latest lets A retry after a lost response.
+    let error = backend
+        .continue_write(
+            target(),
+            b,
+            RedirectResultBatch { results: results_b },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("InvalidBlockList"));
+    backend
+        .continue_write(target(), a, results, None, None)
+        .await
+        .unwrap();
+    read_back().await;
+    backend
+        .delete(target(), DeleteOptions::default(), None)
+        .await
+        .unwrap();
 }

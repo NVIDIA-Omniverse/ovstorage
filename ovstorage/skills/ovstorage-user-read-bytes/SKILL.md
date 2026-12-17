@@ -62,7 +62,7 @@ language you're using.
 
 ## Optional parameters
 
-- **`if_match`** — precondition. Pass the bare etag string (e.g. `"abc123"`) from a prior `stat` to atomically verify the object hasn't changed. Mismatch surfaces as `ObjectModified`.
+- **`if_match`** — precondition. Pass the bare etag string (e.g. `"abc123"`) from a prior `stat` to atomically verify the object hasn't changed. Mismatch surfaces as `PreconditionFailed`.
 - **`range_start` + `range_end`** — byte-range read (both inclusive). Useful when you only need a slice (e.g., the header of a large file).
 
 ## When things go wrong
@@ -70,10 +70,10 @@ language you're using.
 | `error.code` | Likely cause | What to do |
 |---|---|---|
 | `NotFound` | Address doesn't exist | Confirm spelling; check `ovstorage_list` of the parent prefix |
-| `ResourceExhausted` | Object is larger than `max_bytes` | Either raise `max_bytes`, narrow with `range_start`/`range_end`, or switch to [ovstorage-user-materialize](../ovstorage-user-materialize/SKILL.md) |
+| `ReadCapExceeded` | The read exceeds `max_bytes` | Either raise `max_bytes`, narrow with `range_start`/`range_end`, or switch to [ovstorage-user-materialize](../ovstorage-user-materialize/SKILL.md) |
 | `PermissionDenied` | Credentials can't read this object | Check `ovstorage_doctor` — connection's `auth_state_kind` |
 | `NoRoute` | No backend serves this address and no anonymous fallback is granted for its scheme | See [ovstorage-user-getting-started](../ovstorage-user-getting-started/SKILL.md) |
-| `ObjectModified` | `if_match` didn't match | Re-stat to get current identity, then decide whether to retry |
+| `PreconditionFailed` | `if_match` does not match | Re-stat to get current identity, then decide whether to retry |
 | `Transient` | Backend hiccup | `retryable: true` — retry once or twice with backoff |
 
 ## See also

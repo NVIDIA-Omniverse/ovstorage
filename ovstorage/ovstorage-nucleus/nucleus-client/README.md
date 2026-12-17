@@ -37,8 +37,11 @@ The return types (`UploadResult`, `ReadResult`, `DeletedPath`, …) are still pr
 - `pub fn new(lft_address, threshold, connection_id, connection_id_signature, connlib_token, access_token, username) -> Self` — constructor; all optional fields are `Option<String>` and the auth-header set adapts to whichever ones are populated. Builds an internal `reqwest::Client` with a 10s connect timeout and a 30s request timeout. Panics with a clear message if the TLS-rooted `reqwest::Client::builder().build()` fails (per `reqwest`'s "effectively infallible" contract on platforms with a usable rustls root store).
 - `pub fn with_client(lft_address, threshold, connection_id, connection_id_signature, connlib_token, access_token, username, http: reqwest::Client) -> Self` — alternate constructor that injects a caller-provided `reqwest::Client`. Used by tests and by callers wanting custom deadlines.
 - `pub fn should_use_lft(&self, size: u64) -> bool` — returns `true` only when `self.threshold > 0 && size > self.threshold`. The inequality is **strict**: a write whose `size_hint` equals the threshold goes through the in-band omni1 path, not LFT. A zero `threshold` disables LFT entirely (returns `false` for any size).
+- `with_cleartext_session(cleartext: bool)` records whether the Nucleus session uses `ws`. The `cleartext_session()` getter defaults to `false`.
+- `user_agent_headers()` returns only the configured `User-Agent` header, or an empty vector when unset. Use it for read redirects outside the session's LFT origin. Use `auth_headers()` only when the redirect matches the LFT scheme, host, and effective port. For an HTTP LFT origin, require a cleartext Nucleus session before attaching credentials.
 - `pub fn auth_headers(&self) -> Vec<(String, String)>` — emits the canonical LFT redirect header set:
   - `X-OV-Connection-ID` — always present.
+  - `User-Agent` — when configured.
   - `Authorization-Token: {connlib_token}` — when the ConnLib session token is present.
   - `Authorization: Bearer {access_token}` — when the JWT access token is present.
   - `Connection-Token: {connection_id}` and `Connection-Signature: {sig}` — both, when `connection_id_signature` is `Some`.

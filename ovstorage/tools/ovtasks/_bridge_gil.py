@@ -104,10 +104,9 @@ _TEST_MODULE = re.compile(r"^mod tests\b", re.MULTILINE)
 def _production_prefix(code: str) -> str:
     """`code` up to where its test module starts, line numbers preserved.
 
-    The crate's Rust unit tests cannot run in CI at all -- pyo3's
-    ``extension-module`` feature cannot link a ``cargo test`` binary -- and they
-    drive the bridge deliberately from threads that already hold the GIL.
-    Gating them would be noise, so the scan stops where they start.
+    The crate's Rust unit tests drive the bridge deliberately from threads that
+    already hold the GIL. Gating them would be noise, so the scan stops where
+    they start.
     """
     matches = list(_TEST_MODULE.finditer(code))
     if not matches:

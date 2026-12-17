@@ -53,6 +53,23 @@ pub const REDACTED_QUERY_KEYS: &[&str] = &[
     "access_token",
     "id_token",
     "refresh_token",
+    // OAuth, API-key, and basic-auth spellings.
+    "api_key",
+    "api_token",
+    "apikey",
+    "auth",
+    "auth_token",
+    "authorization",
+    "client_secret",
+    "code",
+    "credential",
+    "passwd",
+    "password",
+    "pw",
+    "sas",
+    "sas_token",
+    "secret",
+    "session_token",
 ];
 
 /// Name an address in an operator-facing message by its ORIGIN alone —
@@ -362,6 +379,18 @@ mod tests {
         let scrubbed = redact_url(&url);
         assert!(!scrubbed.contains("abc"), "{scrubbed}");
         assert!(!scrubbed.contains("def"), "{scrubbed}");
+    }
+
+    #[test]
+    fn redact_url_scrubs_oauth_and_basic_auth_keys() {
+        let url = parse(
+            "https://example.com/p?client_secret=secret&password=pw&code=code&api_key=key&authorization=auth&session_token=session&keep=value",
+        );
+        let scrubbed = redact_url(&url);
+        for value in ["secret", "pw", "code", "key", "auth", "session"] {
+            assert!(!scrubbed.contains(&format!("={value}")), "{scrubbed}");
+        }
+        assert!(scrubbed.contains("keep=value"), "{scrubbed}");
     }
 
     #[test]

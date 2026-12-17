@@ -18,17 +18,21 @@ storage task.
 ## Server configuration
 
 Register `ovstorage-mcp` as an MCP stdio server. Pass the same config
-and plugin environment you would use with the CLI:
+environment you would use with the CLI:
 
 ```json
 {
-  "command": "ovstorage-mcp",
+  "command": "/path/to/ovstorage-mcp",
   "env": {
-    "OVSTORAGE_CONFIG": "/path/to/ovstorage.toml",
-    "OVSTORAGE_PLUGIN_DIR": "/path/to/plugins"
+    "OVSTORAGE_CONFIG": "/path/to/ovstorage.toml"
   }
 }
 ```
+
+The `ovstorage-mcp` in a platform release archive sits beside the archive's
+`plugins/` directory and loads it without `OVSTORAGE_PLUGIN_DIR`. For an
+executable built from source, or plugins kept anywhere else, add
+`"OVSTORAGE_PLUGIN_DIR": "/path/to/plugins"` to `env`.
 
 `OVSTORAGE_CONFIG` follows CLI precedence. If you intentionally want a
 programmatic/no-config session, set `OVSTORAGE_MCP_NO_CONFIG=1`.
@@ -56,7 +60,7 @@ stack's config never declared a layer for.
 | `ovstorage_doctor` | `ovstorage doctor --json` | Health/config summary for agents. |
 | `ovstorage_capabilities` | `ovstorage list-backends` plus `ovstorage list-routes` | MCP reports one prefix. |
 | `ovstorage_stat` | `ovstorage stat ADDRESS` | Object info. |
-| `ovstorage_list` | `ovstorage list PREFIX` | Use `next_page_token` for pagination. |
+| `ovstorage_list` | `ovstorage list PREFIX` | Bounded by `max_results`; `truncated` says when the prefix holds more. |
 | `ovstorage_read` | `ovstorage read ADDRESS` | Requires `max_bytes`; bytes are base64. |
 | `ovstorage_materialize` | `ovstorage read ADDRESS -o FILE` | MCP returns a leased path, not a durable caller-owned copy. |
 | `ovstorage_release` | none | Releases a materialize lease. |
@@ -73,9 +77,7 @@ stack's config never declared a layer for.
 ## Unsupported gaps
 
 MCP v0 does not expose diff, sync, `list-versions`,
-`get-latest-version`, `check-access`, `watch-directory`, or cache/state
-diagnostic commands such as `cache-status`, `cache-doctor`, and
-`state-status`. Use the CLI for those workflows.
+`get-latest-version`, `check-access`, or `watch-directory`. Use the CLI for those workflows.
 
 ## See also
 

@@ -83,17 +83,23 @@ fn core_root_scopes_plugin_test_exemption_to_the_abi_shell() {
     );
     assert_eq!(
         core.exceptions.get("ovstorage-plugin-test-abi"),
-        Some(&vec!["ovstorage-plugin-test".to_string()]),
+        Some(&vec![
+            "ovstorage-plugin-cache".to_string(),
+            "ovstorage-plugin-http".to_string(),
+            "ovstorage-plugin-test".to_string(),
+        ]),
         "roots.toml must scope the ovstorage-plugin-test exemption to ovstorage-plugin-test-abi",
     );
     assert_eq!(
         core.exceptions.get("ovstorage-plugin-http"),
         Some(&vec![
+            "ovstorage-http".to_string(),
             "ovstorage-layer".to_string(),
+            "ovstorage-plugin-cache".to_string(),
             "ovstorage-plugin-test".to_string(),
             "ovstorage-retry".to_string(),
         ]),
-        "roots.toml grants ovstorage-plugin-http the Layer and shared retry dependencies plus a \
-         dev-only ovstorage-plugin-test exemption for its conformance scenario suite",
+        "roots.toml grants ovstorage-plugin-http the shared HTTP trust policy, Layer and retry \
+         dependencies plus dev-only cache and test harness exemptions for its conformance suite",
     );
 }

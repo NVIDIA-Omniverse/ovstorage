@@ -427,10 +427,11 @@ const CORPUS: &[Published] = &[
         Role::Request,
     ),
     // ---- huggingface: the canonical root and its generated spellings ------
-    // One connection serves one repository; the Hub's own URL for it is a
-    // generated alias spelling of the `hf://` root, so the doc publishes the
-    // pair on both sides of the rewrite — models at the site root, datasets
-    // and spaces under their plural — on every origin the plugin accepts.
+    // One connection serves one repository or one Storage Bucket; the Hub's
+    // own URL for it is a generated alias spelling of the `hf://` root, so the
+    // doc publishes the pair on both sides of the rewrite — models at the site
+    // root, datasets, spaces and buckets under their plural — on every origin
+    // the plugin accepts.
     ok(
         "hf://models/acme/demo/",
         Source::Doc(HUGGINGFACE_MD),
@@ -473,6 +474,49 @@ const CORPUS: &[Published] = &[
     ),
     ok(
         "https://huggingface.co/spaces/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    // A Storage Bucket connection roots on the `buckets` host and spells its
+    // Hub URL under `buckets/` on the same six origins. A bucket carries no
+    // revision pin, so every bucket row is unqueried.
+    ok(
+        "hf://buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Config,
+    ),
+    ok(
+        "https://huggingface.co/buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    ok(
+        "http://huggingface.co/buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    ok(
+        "https://www.huggingface.co/buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    ok(
+        "http://www.huggingface.co/buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    ok(
+        "https://hf.co/buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    ok(
+        "http://hf.co/buckets/acme/demo/",
+        Source::Doc(HUGGINGFACE_MD),
+        Role::Request,
+    ),
+    ok(
+        "http://127.0.0.1:8080/buckets/acme/demo/",
         Source::Doc(HUGGINGFACE_MD),
         Role::Request,
     ),
@@ -1020,9 +1064,9 @@ root = "file"
 [[ovstorage.connections]]
 name = "local"
 backend_kind = "file"
-config = {{ root = "{}" }}
+config = {{ root = {} }}
 "#,
-            root_value.replace('\\', "\\\\")
+            ovstorage::toml_string_literal(root_value)
         );
         let config = StackConfig::from_toml_str(&toml)
             .unwrap_or_else(|error| panic!("`{root_value}` did not parse as config: {error:?}"));

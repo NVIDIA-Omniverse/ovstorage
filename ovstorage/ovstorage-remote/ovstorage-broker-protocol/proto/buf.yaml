@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# buf module for the broker protocol; this directory is the module root. Only
+# the breaking-change rules are configured: `make lint-broker-proto-breaking`
+# and the verify workflow's broker-proto-breaking job use them. FILE is buf's
+# strictest category: besides wire (binary and JSON) breaks it refuses changes
+# that break code generated from these files, such as renames and moves.
+version: v2
+breaking:
+  use:
+    - FILE

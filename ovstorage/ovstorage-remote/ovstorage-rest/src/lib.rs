@@ -30,8 +30,8 @@ use ovstorage::{
     IfDestExists, Layer, ListOptions, ListRequest, ListVersionsOptions, ListVersionsRequest,
     ObjectInfo, ReadOptions, ReadRequest, ReadResult, RenameOptions, RenameRequest, Request,
     RootInfo, Stack, StatOptions, StatRequest, StorageBackendKindDescriptor, UpdateMetadataOptions,
-    UpdateMetadataRequest, Url, WatchDirectoryCursor, WatchDirectoryOptions, WatchDirectoryRequest,
-    WriteOptions, WriteRequest, WriteStep, address,
+    UpdateMetadataRequest, Url, WatchDirectoryOptions, WatchDirectoryRequest, WriteOptions,
+    WriteRequest, WriteStep, address,
 };
 use ovstorage_authz_context::{AuthCredential, Transport, bearer_from_authorization_value};
 use ovstorage_authz_layer::{ListenerAuth, stamp_credential};
@@ -279,6 +279,14 @@ async fn openapi_yaml(State(spec): State<RenderedSpec>) -> Response {
         .into_response()
 }
 
+/// Liveness probe. Unauthenticated and outside `/v1/` (so it is not in the
+/// OpenAPI contract); it touches no backend. The gateway builds its Stack and
+/// auth layer before binding the listener, so answering here also means
+/// startup finished, which makes it usable as the readiness probe too.
+async fn healthz() -> &'static str {
+    "ok"
+}
+
 /// Build the REST router fronting the gateway's per-listener auth [`Stack`].
 ///
 /// Authentication, authorization, and principal resolution all live in the
@@ -303,6 +311,7 @@ pub fn router(gateway: GatewayStack) -> Router {
     // Tracing is the outermost layer so every request is logged under the
     // request span; metrics layer is next in so it times the full handler.
     router
+        .route("/healthz", axum::routing::get(healthz))
         .layer(axum::middleware::from_fn(
             metrics_layer::record_request_metrics,
         ))

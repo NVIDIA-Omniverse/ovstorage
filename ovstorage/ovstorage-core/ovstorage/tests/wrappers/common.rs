@@ -17,11 +17,11 @@ use ovstorage::{
     Capabilities, ChangeEvent, ChangeKind, ChangeStream, ChecksumSet, ConfigLayer, ConfigValue,
     ContinueWriteRequest, CopyRequest, CreateDirectoryRequest, DeleteDirectoryRequest,
     DeleteRequest, Error, ErrorCode, EtagStrength, Layer, LayerConfig, LayerHandle,
-    LayerKindDescriptor, LayerSpec, LayerType, ListPage, ListRequest, LocalDelegate, ObjectInfo,
-    ObjectKind, RangeReadStrategy, ReadOptions, ReadRedirect, ReadRequest, ReadResult,
+    LayerKindDescriptor, LayerSpec, LayerType, ListOptions, ListRequest, ListStream, LocalDelegate,
+    ObjectInfo, ObjectKind, RangeReadStrategy, ReadOptions, ReadRedirect, ReadRequest, ReadResult,
     RedirectResultBatch, RenameRequest, Request, Result, RootInfo, RouteSource, Stack, StatRequest,
-    UpdateMetadataRequest, Url, UserMetadata, WatchDirectoryCursor, WatchDirectoryRequest,
-    WrapperFactory, WriteRedirectBatch, WriteRequest, WriteResult, WriteStep,
+    UpdateMetadataRequest, Url, UserMetadata, WatchDirectoryRequest, WrapperFactory,
+    WriteRedirectBatch, WriteRequest, WriteResult, WriteStep,
 };
 
 pub(crate) const PROBE_KIND: &str = "probe";
@@ -352,7 +352,7 @@ pub(crate) async fn collect(result: ReadResult) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// A backend Layer for the cache wrappers: `read`/`stat` return fixed content,
-/// `list` returns fixed items, mutating ops succeed; every slot counts calls so
+/// `list` returns fixed items, mutating ops succeed by default; slots count calls so
 /// tests can assert a cache hit avoided a backend round-trip.
 pub(crate) struct CacheProbe {
     pub(crate) content: Vec<u8>,
@@ -378,9 +378,14 @@ pub(crate) struct CacheProbe {
     /// definitive answer vs propagation).
     pub(crate) stat_error: std::sync::Mutex<Option<ovstorage::ErrorCode>>,
     /// When set, `delete` errs with this code without bumping the version —
-    /// a mutation the backend refused, or one whose outcome the caller cannot
-    /// determine.
+    /// a mutation the backend refuses without committing.
     pub(crate) delete_error: std::sync::Mutex<Option<ovstorage::ErrorCode>>,
+    /// Commit, then fail: mutations bump the version before returning this
+    /// error, unlike `delete_error`, which refuses without committing.
+    pub(crate) post_commit_error: std::sync::Mutex<Option<ovstorage::ErrorCode>>,
+    /// After committing, `write`, `write_stream`, `copy`, `rename`, and
+    /// `delete_directory` stay pending until dropped.
+    pub(crate) hang_mutations: AtomicBool,
     /// When set, `read` errs with this code. Paired with `stat_error` it gives
     /// a request the backend refuses OUTRIGHT, which is the only way to observe
     /// what a refused read leaves behind: with `stat_error` alone the read still
@@ -393,6 +398,7 @@ pub(crate) struct CacheProbe {
     /// the byte cache fills through its streaming tee instead of
     /// `fill_and_publish`.
     pub(crate) read_streams: AtomicBool,
+    pub(crate) stat_user_metadata: std::sync::Mutex<Option<UserMetadata>>,
 }
 
 impl CacheProbe {
@@ -415,8 +421,11 @@ impl CacheProbe {
             stat_error: std::sync::Mutex::new(None),
             read_error: std::sync::Mutex::new(None),
             delete_error: std::sync::Mutex::new(None),
+            post_commit_error: std::sync::Mutex::new(None),
+            hang_mutations: AtomicBool::new(false),
             stat_omits_validator: AtomicBool::new(false),
             read_streams: AtomicBool::new(false),
+            stat_user_metadata: std::sync::Mutex::new(None),
         })
     }
 
@@ -478,9 +487,33 @@ impl CacheProbe {
         *self.read_error.lock().unwrap() = code;
     }
 
-    /// Make `delete` err with `code` (or succeed again with `None`).
+    /// Make `delete` refuse without committing (or succeed again with `None`).
     pub(crate) fn set_delete_error(&self, code: Option<ovstorage::ErrorCode>) {
         *self.delete_error.lock().unwrap() = code;
+    }
+
+    /// Make mutations commit, then fail with `code`; `None` restores success.
+    pub(crate) fn set_post_commit_error(&self, code: Option<ErrorCode>) {
+        *self.post_commit_error.lock().unwrap() = code;
+    }
+
+    /// Make `write`, `write_stream`, `copy`, `rename`, and `delete_directory`
+    /// commit, then stay pending until their futures are dropped.
+    /// Hanging takes precedence over the post-commit error for these operations.
+    pub(crate) fn hang_mutations(&self) {
+        self.hang_mutations.store(true, Ordering::SeqCst);
+    }
+
+    fn check_post_commit_error(&self) -> Result<()> {
+        if let Some(code) = *self.post_commit_error.lock().unwrap() {
+            return Err(Error::new(code, "injected post-commit failure"));
+        }
+        Ok(())
+    }
+
+    /// Make `stat` report the supplied user metadata.
+    pub(crate) fn set_stat_user_metadata(&self, metadata: Option<UserMetadata>) {
+        *self.stat_user_metadata.lock().unwrap() = metadata;
     }
 
     fn versioned_info(&self, address: Url, size: u64) -> ObjectInfo {
@@ -501,6 +534,19 @@ impl Layer for CacheProbe {
         wrapper_descriptor(PROBE_KIND)
     }
 
+    async fn root_info_for(
+        &self,
+        url: &Url,
+        _cx: &ovstorage::Extensions,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<RootInfo> {
+        let mut root = url.clone();
+        root.set_path("/");
+        root.set_query(None);
+        root.set_fragment(None);
+        Ok(test_root(root.as_str()))
+    }
+
     async fn read(
         &self,
         request: Request<ReadRequest>,
@@ -510,14 +556,43 @@ impl Layer for CacheProbe {
         if let Some(code) = *self.read_error.lock().unwrap() {
             return Err(Error::new(code, "injected read failure"));
         }
+        if let Some(pin) = request.input.options.if_match.as_deref()
+            && pin != self.etag()
+        {
+            return Err(Error::new(
+                ErrorCode::PreconditionFailed,
+                "if_match does not name the current version",
+            ));
+        }
         let info = self.versioned_info(request.input.address, self.content.len() as u64);
+        let content = if let Some(range) = request.input.options.range {
+            let len = self.content.len() as u64;
+            if range.start >= len {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "byte range is outside the object",
+                ));
+            }
+            if let Some(end) = range.end_inclusive
+                && end < range.start
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "byte range end precedes start",
+                ));
+            }
+            let end = range.end_inclusive.unwrap_or(len - 1).min(len - 1);
+            &self.content[range.start as usize..=end as usize]
+        } else {
+            &self.content[..]
+        };
         if self.read_streams.load(Ordering::SeqCst) {
-            let body = bytes::Bytes::from(self.content.clone());
+            let body = bytes::Bytes::copy_from_slice(content);
             let stream: ovstorage::ReadStream = Box::pin(futures::stream::iter([Ok(body)]));
             return Ok(ReadResult::Stream { stream, info });
         }
         Ok(ReadResult::Bytes {
-            bytes: self.content.clone(),
+            bytes: content.to_vec(),
             info,
         })
     }
@@ -536,19 +611,19 @@ impl Layer for CacheProbe {
             info.etag = None;
             info.etag_strength = EtagStrength::Unspecified;
         }
+        info.user_metadata = self.stat_user_metadata.lock().unwrap().clone();
         Ok(info)
     }
 
-    async fn list(
+    async fn list_stream(
         &self,
         _request: Request<ListRequest>,
         _cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
+    ) -> Result<ListStream> {
         self.lists.fetch_add(1, Ordering::SeqCst);
-        Ok(ListPage {
-            items: self.list_items.clone(),
-            next_page_token: None,
-        })
+        Ok(Box::pin(futures::stream::iter(
+            self.list_items.clone().into_iter().map(Ok),
+        )))
     }
 
     async fn write(
@@ -557,6 +632,10 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
         self.bump_version();
+        if self.hang_mutations.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check_post_commit_error()?;
         Ok(WriteResult {
             info: self.versioned_info(request.input.address, 0),
         })
@@ -571,6 +650,7 @@ impl Layer for CacheProbe {
             return Err(ovstorage::Error::new(code, "delete refused by the probe"));
         }
         self.bump_version();
+        self.check_post_commit_error()?;
         Ok(())
     }
 
@@ -580,6 +660,10 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<WriteResult> {
         self.bump_version();
+        if self.hang_mutations.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check_post_commit_error()?;
         Ok(WriteResult {
             info: self.versioned_info(request.input.address, 0),
         })
@@ -599,6 +683,7 @@ impl Layer for CacheProbe {
         }
         // Terminal completion of the direct write_redirect→continue_write API.
         self.bump_version();
+        self.check_post_commit_error()?;
         Ok(WriteStep::Done(WriteResult {
             info: self.versioned_info(request.input.address, 0),
         }))
@@ -610,6 +695,14 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<LocalDelegate> {
         self.materializes.fetch_add(1, Ordering::SeqCst);
+        if let Some(pin) = request.input.options.if_match.as_deref()
+            && pin != self.etag()
+        {
+            return Err(Error::new(
+                ErrorCode::PreconditionFailed,
+                "if_match does not name the current version",
+            ));
+        }
         let path = self
             .materialize_source
             .clone()
@@ -627,6 +720,10 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<WriteStep> {
         self.bump_version();
+        if self.hang_mutations.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check_post_commit_error()?;
         Ok(WriteStep::Done(WriteResult {
             info: self.versioned_info(request.input.destination, 0),
         }))
@@ -638,6 +735,10 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<()> {
         self.bump_version();
+        if self.hang_mutations.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check_post_commit_error()?;
         Ok(())
     }
 
@@ -647,6 +748,7 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
         self.bump_version();
+        self.check_post_commit_error()?;
         Ok(backend_item_info())
     }
 
@@ -655,6 +757,8 @@ impl Layer for CacheProbe {
         _request: Request<CreateDirectoryRequest>,
         _cancel: Option<CancellationToken>,
     ) -> Result<BackendItemInfo> {
+        self.bump_version();
+        self.check_post_commit_error()?;
         Ok(backend_item_info())
     }
 
@@ -667,7 +771,7 @@ impl Layer for CacheProbe {
         // observe the `MetadataCacheWrapper` invalidating cached entries as
         // watch events flow through.
         let items = self.list_items.clone();
-        Ok(Box::new(items.into_iter().map(|item| {
+        Ok(ChangeStream::from_iter(items.into_iter().map(|item| {
             Ok(ChangeEvent::Object {
                 address: item.address,
                 kind: ChangeKind::Created,
@@ -676,7 +780,6 @@ impl Layer for CacheProbe {
                 size: item.size,
                 mtime: None,
                 at: SystemTime::now(),
-                cursor: WatchDirectoryCursor::default(),
             })
         })))
     }
@@ -687,6 +790,10 @@ impl Layer for CacheProbe {
         _cancel: Option<CancellationToken>,
     ) -> Result<()> {
         self.bump_version();
+        if self.hang_mutations.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.check_post_commit_error()?;
         Ok(())
     }
 }
@@ -866,6 +973,10 @@ pub(crate) fn empty_continue_write(address: &str) -> Request<ContinueWriteReques
 /// A minimal `RootInfo` for a physical root `prefix`, `Visible`/`Static`.
 pub(crate) fn test_root(prefix: &str) -> RootInfo {
     RootInfo {
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
+        reads_in_place: false,
+        case_insensitive: false,
         root: Url::parse(prefix).unwrap(),
         display_name: None,
         layer_kind: PROBE_KIND.to_string(),
@@ -881,5 +992,232 @@ pub(crate) fn test_root(prefix: &str) -> RootInfo {
         alias_state: None,
         icon: None,
         user_metadata: UserMetadata::default(),
+    }
+}
+
+/// Drain the streamed listing under `prefix` through `layer`, failing the
+/// test on any mid-stream error.
+#[allow(dead_code)]
+pub async fn list_items(layer: &dyn Layer, prefix: &Url) -> Vec<ObjectInfo> {
+    list_items_with(layer, prefix, ListOptions::default()).await
+}
+
+/// [`list_items`] with explicit options.
+#[allow(dead_code)]
+pub async fn list_items_with(
+    layer: &dyn Layer,
+    prefix: &Url,
+    options: ListOptions,
+) -> Vec<ObjectInfo> {
+    list_request_items(
+        layer,
+        Request::new(ListRequest {
+            prefix: prefix.clone(),
+            options,
+        }),
+    )
+    .await
+}
+
+/// Drain a streamed listing request through `layer`, failing the test on any
+/// mid-stream error.
+#[allow(dead_code)]
+pub async fn list_request_items(
+    layer: &dyn Layer,
+    request: Request<ListRequest>,
+) -> Vec<ObjectInfo> {
+    ovstorage::collect_complete_list_stream(
+        layer
+            .list_stream(request, None)
+            .await
+            .expect("list_stream opens"),
+        usize::MAX,
+    )
+    .await
+    .expect("every listed entry decodes")
+}
+
+/// Rendered `tracing` events recorded through `ovstorage_test_log`, for the
+/// tests whose subject IS the log line — a sweep that deliberately
+/// over-delivers candidates has to prove it stays quiet on the normal path,
+/// and no side effect accompanies that.
+pub(crate) type CapturedLogs = Arc<ovstorage_test_log::Recording>;
+
+#[cfg(test)]
+mod cache_probe_tests {
+    use super::*;
+
+    const ADDRESS: &str = "file:///probe/item";
+
+    async fn mutate(probe: &CacheProbe, operation: &str) -> Result<()> {
+        let address = Url::parse(ADDRESS).unwrap();
+        match operation {
+            "write" => probe
+                .write(
+                    Request::new(WriteRequest {
+                        address,
+                        body: Body::Bytes(b"new".to_vec()),
+                        options: Default::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "write_stream" => probe
+                .write_stream(
+                    Request::new(WriteRequest {
+                        address,
+                        body: stream_body(b"new"),
+                        options: Default::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "delete" => probe
+                .delete(
+                    Request::new(DeleteRequest {
+                        address,
+                        options: Default::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "copy" => probe
+                .copy(
+                    Request::new(CopyRequest {
+                        source: address,
+                        destination: Url::parse("file:///probe/dest").unwrap(),
+                        options: Default::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "rename" => probe
+                .rename(
+                    Request::new(RenameRequest {
+                        source: address,
+                        destination: Url::parse("file:///probe/dest").unwrap(),
+                        options: Default::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "update_metadata" => probe
+                .update_metadata(
+                    Request::new(UpdateMetadataRequest {
+                        address,
+                        options: Default::default(),
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "create_directory" => probe
+                .create_directory(
+                    Request::new(CreateDirectoryRequest {
+                        address,
+                        options: ovstorage::CreateDirectoryOptions {},
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "delete_directory" => probe
+                .delete_directory(
+                    Request::new(DeleteDirectoryRequest {
+                        address,
+                        options: ovstorage::DeleteDirectoryOptions,
+                    }),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            "continue_write" => probe
+                .continue_write(empty_continue_write(ADDRESS), None)
+                .await
+                .map(|_| ()),
+            _ => panic!("unknown mutation: {operation}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutations_commit_before_error_and_succeed_with_knobs_off() {
+        for operation in [
+            "write",
+            "write_stream",
+            "delete",
+            "copy",
+            "rename",
+            "update_metadata",
+            "create_directory",
+            "delete_directory",
+            "continue_write",
+        ] {
+            let probe = CacheProbe::new(b"old", Vec::new());
+            mutate(&probe, operation).await.unwrap();
+            assert_eq!(probe.etag(), "v2", "{operation}");
+            for code in [
+                ErrorCode::PartialCompletion,
+                ErrorCode::CommitAmbiguous,
+                ErrorCode::Transient,
+            ] {
+                let before = probe.version.load(Ordering::SeqCst);
+                probe.set_post_commit_error(Some(code));
+                let error = mutate(&probe, operation).await.unwrap_err();
+                assert_eq!(error.code(), code, "{operation}");
+                assert_eq!(error.message(), "injected post-commit failure");
+                assert_eq!(
+                    probe.version.load(Ordering::SeqCst),
+                    before + 1,
+                    "{operation}"
+                );
+            }
+            probe.set_post_commit_error(None);
+            mutate(&probe, operation).await.unwrap();
+            assert_eq!(probe.etag(), "v6", "{operation}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_delete_and_redirects_do_not_commit() {
+        let probe = CacheProbe::redirecting_continue(b"old", Vec::new());
+        probe.set_post_commit_error(Some(ErrorCode::PartialCompletion));
+        probe.set_delete_error(Some(ErrorCode::PermissionDenied));
+        let error = mutate(&probe, "delete").await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        assert_eq!(probe.etag(), "v1");
+        assert!(matches!(
+            probe
+                .continue_write(empty_continue_write(ADDRESS), None)
+                .await
+                .unwrap(),
+            WriteStep::Redirects(_)
+        ));
+        assert_eq!(probe.etag(), "v1");
+    }
+
+    #[tokio::test]
+    async fn writes_commit_then_remain_pending_until_dropped() {
+        for operation in [
+            "write",
+            "write_stream",
+            "copy",
+            "rename",
+            "delete_directory",
+        ] {
+            let probe = CacheProbe::new(b"old", Vec::new());
+            probe.hang_mutations();
+            probe.set_post_commit_error(Some(ErrorCode::PartialCompletion));
+            let mut future = Box::pin(mutate(&probe, operation));
+            assert!(futures::poll!(future.as_mut()).is_pending());
+            assert_eq!(probe.etag(), "v2", "{operation}");
+            assert!(futures::poll!(future.as_mut()).is_pending());
+            drop(future);
+            assert_eq!(probe.etag(), "v2", "{operation}");
+        }
     }
 }

@@ -73,18 +73,18 @@ async def _list_address(
     address: str,
     max_results: int,
 ) -> None:
-    page = await storage.list(address, max_results=max_results)
+    listing = await storage.list(address, max_results=max_results)
     print(f"list: {address}")
-    if not page.items:
+    if not listing.items:
         print("  empty")
         return
-    for index, item in enumerate(page.items, start=1):
+    for index, item in enumerate(listing.items, start=1):
         item_address = getattr(item, "address")
         name = display_name(address if address.endswith("/") else address + "/", item_address)
         size = format_size(getattr(item, "size", None))
         print(f"  {index:2}. {getattr(item, 'kind'):18} {size:>10}  {name}")
-    if page.next_page_token:
-        print("  next page available")
+    if listing.truncated:
+        print(f"  more than {max_results} entries; listing truncated")
 
 
 async def _read_address(

@@ -8,22 +8,43 @@
 //! acquired. A path may take a suffix or a prefix of this order, never a
 //! permutation.
 //!
-//! 1. **Publication lock.** Held across a durable write and across an
+//! 1. **Cross-process auth-refresh lock** (host
+//!    `auth_refresh_lock_try_with_refresh` / `AuthRefreshLock`; an OS advisory
+//!    file lock under the host state root keyed on `(backend_kind, stable id)`).
+//!    `ConnectionSet` holds it around the whole reload -> grant -> persist
+//!    transaction, so it is acquired BEFORE the publication lock, which the
+//!    persist inside that transaction takes. Nothing running under the
+//!    in-process tiers may call into it. Acquisition through the try slot is
+//!    time-bounded. On contention, refresh can retain its existing local
+//!    credential only while it remains valid, without reloading the stored
+//!    head, granting, or persisting. Expired access uses at most two bounded
+//!    acquisition attempts, including freshness skips and their zero-window
+//!    re-entry; exhausting this budget returns
+//!    a retriable refresh-lock contention error. Initial validation parks for
+//!    retry; explicit credential updates return a retriable error.
+//!    Hosts without the try slot use the serialized legacy
+//!    `auth_refresh_lock_with_refresh` callback, whose wait may be unbounded.
+//!    The in-tree C host provides the bounded slot. Connections without a
+//!    stable id keep their in-process fallback. On current-thread runtimes,
+//!    a separate worker holds the host lock while the async credential
+//!    transaction runs on the caller runtime. The lock's position in this
+//!    order is fixed across runtime flavors and callback versions.
+//! 2. **Publication lock.** Held across a durable write and across an
 //!    identity-changing install, so a keyring write and an install cannot
 //!    interleave. It exists as a lock of its own — rather than reusing the
 //!    identity fence — because an OS secret-store round trip (DBus, Keychain, the
 //!    Windows credential manager) can take seconds, and the identity fence is
-//!    on the read path. It is acquired FIRST for the same reason: a lock taken
-//!    ahead of it is held for that entire round trip, and the credential cells
-//!    are read by the transport interceptor on every RPC.
-//! 2. **Credential state locks** (access token → refresh token → expiry →
+//!    on the read path. It is acquired FIRST among the in-process tiers for the
+//!    same reason: a lock taken ahead of it is held for that entire round trip,
+//!    and the credential cells are read by the transport interceptor on every RPC.
+//! 3. **Credential state locks** (access token → refresh token → expiry →
 //!    cached client credentials). Held by an install so the bundle it writes is
 //!    never observed half-applied. They are synchronous locks, not async ones,
 //!    precisely so an install can hold the publication lock — a
 //!    `std::sync::MutexGuard` — while acquiring them.
-//! 3. **Binding mutex / identity fence.** Held across the identity generation
-//!    bump and the binding write, so the two are one step to any observer. Work
-//!    under it must be bounded and non-blocking: no I/O, no further locks.
+//! 4. **Identity fence.** Held across the identity generation bump and the
+//!    published-credential update, so lease checks see one coherent snapshot.
+//!    Work under it must be bounded: no I/O or credential state locks.
 //!
 //! **Every** install site takes the publication lock before any credential
 //! guard — the `client_credentials` update included, not just the token
@@ -34,14 +55,22 @@
 //! does not catch this: holding a `parking_lot` guard across a
 //! `std::sync::Mutex::lock()` is legal Rust. Enumerate the sites by reading.
 //!
-//! None of these is held across an `.await`. The durable writes they guard are
-//! synchronous host callbacks, which is what makes that possible.
+//! The in-process tiers are never held across an `.await`. The durable writes
+//! they guard are synchronous host callbacks, which is what makes that possible.
+//! The cross-process lock is held across the async grant on a `block_in_place`
+//! thread or a separate worker for a current-thread runtime; no in-process tier
+//! is held across that grant.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use ovstorage_broker_protocol::{
-    self as protocol, BrokerClientTransport, BrokerClientWatchDirectoryStream, pb,
+    self as protocol, BROKER_SERVICE_NAME, BrokerClientTransport, BrokerClientWatchDirectoryStream,
+    pb,
+};
+use ovstorage_plugin::service_discovery::{
+    DiscoveryFailure, ServiceEndpoint, ServicesResponse, V1ServiceNames, discover_services,
+    find_service,
 };
 use ovstorage_plugin::*;
 use ovstorage_plugin::{
@@ -59,8 +88,20 @@ const BROKER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const BROKER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod auth;
+mod bring_up;
 mod driver;
 mod layer;
+mod plaintext;
+mod services;
+mod tls;
+
+/// Test-only re-export of the TLS trust-root configuration for the outbound
+/// TLS integration test under `tests/`.
+#[cfg(feature = "_test_support")]
+#[doc(hidden)]
+pub mod tls_test {
+    pub use crate::tls::combined_tls_config;
+}
 pub use auth::{
     AuthClientConfig, AuthConfig, AuthorizationInterceptor, DiscoveryState, OidcConfig,
     REFRESH_SKEW, capability_from_metadata, drive_client_credentials_grant,
@@ -68,6 +109,7 @@ pub use auth::{
     fetch_oidc_config,
 };
 pub use ovstorage_broker_protocol::X_OV_IAUTH;
+pub use plaintext::{ALLOW_PLAINTEXT_CREDENTIALS_KEY, PlaintextPolicy};
 
 /// Backend-kind string this plugin advertises (also the secret store backend kind).
 const KIND: &str = "broker";
@@ -83,6 +125,10 @@ pub struct BrokerClientBackend {
     /// current tokens, generation counter. The interceptor reads it per
     /// RPC; refreshes write back.
     auth_state: DiscoveryState,
+    /// The services the broker's discovery document lists, published on
+    /// every root of this connection. Replaced each time the document is
+    /// fetched; empty for a direct endpoint, which has no document.
+    services: parking_lot::RwLock<services::BrokerServices>,
 }
 
 impl BrokerClientBackend {
@@ -95,6 +141,7 @@ impl BrokerClientBackend {
             discovery_url,
             transport: tokio::sync::OnceCell::new(),
             auth_state,
+            services: parking_lot::RwLock::default(),
         }
     }
 
@@ -104,6 +151,17 @@ impl BrokerClientBackend {
 
     pub fn auth_state(&self) -> &DiscoveryState {
         &self.auth_state
+    }
+
+    /// The services this connection publishes on each of its roots, from the
+    /// most recently fetched discovery document.
+    pub(crate) fn services(&self) -> services::BrokerServices {
+        self.services.read().clone()
+    }
+
+    /// Record the services of a freshly fetched discovery document.
+    pub(crate) fn set_services(&self, services: services::BrokerServices) {
+        *self.services.write() = services;
     }
 
     /// Discover the broker's published address roots (the cheap read-only RPC
@@ -144,6 +202,7 @@ impl BrokerClientBackend {
             discovery_url: discovery_url.into(),
             transport: cell,
             auth_state,
+            services: parking_lot::RwLock::default(),
         }
     }
 }
@@ -358,26 +417,29 @@ impl BrokerClientBackend {
         .await
     }
 
-    pub async fn list(
+    /// Open the daemon's streamed listing. The daemon follows any upstream
+    /// continuation on its own stack; the transport yields entries frame by
+    /// frame and the open-time token ends the stream between entries.
+    pub async fn list_stream(
         &self,
         prefix: ResolvedTarget,
         opts: ListOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
+    ) -> Result<ListStream> {
         let span = tracing::debug_span!(
             "broker.list",
             op = "list",
             object.address = %RedactedUrl(&prefix.resolved_address),
         );
         let _guard = span.enter();
-        // The broker daemon paginates on its own stack and returns a fully
-        // server-paged `ListPage`; surface it verbatim (including
-        // `next_page_token`) so the caller can reach pages 2+.
+        let stream_cancel = cancel.clone();
         race_cancel(cancel.as_ref(), async move {
-            self.transport()
+            let stream = self
+                .transport()
                 .await?
                 .list(prefix.resolved_address, opts)
-                .await
+                .await?;
+            Ok(cancel_list_stream(stream, stream_cancel))
         })
         .await
     }
@@ -387,18 +449,21 @@ impl BrokerClientBackend {
         target: ResolvedTarget,
         opts: ListVersionsOptions,
         cancel: Option<CancellationToken>,
-    ) -> Result<Vec<ObjectInfo>> {
+    ) -> Result<ListStream> {
         let span = tracing::debug_span!(
             "broker.list_versions",
             op = "list_versions",
             object.address = %RedactedUrl(&target.resolved_address),
         );
         let _guard = span.enter();
+        let stream_cancel = cancel.clone();
         race_cancel(cancel.as_ref(), async move {
-            self.transport()
+            let stream = self
+                .transport()
                 .await?
                 .list_versions(target.resolved_address, opts)
-                .await
+                .await?;
+            Ok(cancel_list_stream(stream, stream_cancel))
         })
         .await
     }
@@ -442,8 +507,12 @@ impl BrokerClientBackend {
                 .await?
                 .watch_directory_with_cancel(prefix.resolved_address, opts, transport_cancel)
                 .await?;
-            let translated: BackendChangeStream =
-                Box::new(stream.map(|event| event.map(broker_watch_directory_event_to_backend)));
+            let translated: BackendChangeStream = Box::new(stream.filter_map(|event| {
+                event.map_or_else(
+                    |error| Some(Err(error)),
+                    |event| broker_watch_directory_event_to_backend(event).map(Ok),
+                )
+            }));
             Ok(translated)
         })
         .await
@@ -641,8 +710,13 @@ impl BrokerClientBackend {
     /// the cell empty (matches `OnceCell::get_or_try_init`).
     async fn transport(&self) -> Result<Arc<dyn BrokerClientTransport>> {
         self.transport
-            .get_or_try_init(|| {
-                transport_for_with_auth(&self.discovery_url, Some(self.auth_state.clone()))
+            .get_or_try_init(|| async {
+                let (transport, services) =
+                    open_transport(&self.discovery_url, Some(self.auth_state.clone())).await?;
+                if let Some(services) = services {
+                    self.set_services(services);
+                }
+                Ok(transport)
             })
             .await
             .cloned()
@@ -825,18 +899,60 @@ async fn transport_for_with_auth(
     discovery_url: &str,
     auth_state: Option<DiscoveryState>,
 ) -> Result<Arc<dyn BrokerClientTransport>> {
+    open_transport(discovery_url, auth_state)
+        .await
+        .map(|(transport, _)| transport)
+}
+
+/// Open a transport to the broker at `discovery_url`, with the services its
+/// discovery document lists; `None` for a direct endpoint, which has no
+/// document.
+async fn open_transport(
+    discovery_url: &str,
+    auth_state: Option<DiscoveryState>,
+) -> Result<(
+    Arc<dyn BrokerClientTransport>,
+    Option<services::BrokerServices>,
+)> {
+    let (client, services) = open_client(discovery_url, auth_state).await?;
+    Ok((Arc::new(client), services))
+}
+
+/// The broker client behind [`open_transport`], unconnected.
+async fn open_client(
+    discovery_url: &str,
+    auth_state: Option<DiscoveryState>,
+) -> Result<(TonicBrokerClient, Option<services::BrokerServices>)> {
     let discovery_url = normalize_discovery_url(discovery_url)?;
-    let endpoint = if let Some(endpoint) = parse_direct_endpoint(&discovery_url)? {
-        endpoint
-    } else {
-        let endpoint = fetch_discovered_broker_endpoint(&discovery_url).await?;
-        parse_broker_endpoint(&endpoint)?
-    };
+    let policy = auth_state
+        .as_ref()
+        .map(DiscoveryState::plaintext_policy)
+        .unwrap_or_default();
+    let (endpoint, services, named_by) =
+        if let Some(endpoint) = parse_direct_endpoint(&discovery_url, policy)? {
+            (endpoint, None, None)
+        } else {
+            let (endpoint, services) = fetch_discovery(&discovery_url, policy).await?;
+            let origin = url::Url::parse(&discovery_url).map_err(|error| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("broker address must be a URL: {error}"),
+                )
+            })?;
+            (
+                parse_broker_endpoint(&endpoint, policy)?,
+                Some(services),
+                Some(origin),
+            )
+        };
     let mut client = TonicBrokerClient::new(endpoint);
+    if let Some(origin) = named_by {
+        client = client.named_by(origin);
+    }
     if let Some(state) = auth_state {
         client = client.with_auth_state(state);
     }
-    Ok(Arc::new(client))
+    Ok((client, services))
 }
 
 /// gRPC client type cached inside `TonicBrokerClient`; wraps the tonic
@@ -859,6 +975,10 @@ struct TonicBrokerClient {
     /// Always set (empty `DiscoveryState` for no-auth deployments) so the
     /// interceptor can read the current access token on every RPC.
     auth_state: DiscoveryState,
+    /// The discovery origin whose document named this endpoint; `None` for a
+    /// configured (direct) endpoint. A bearer goes only to an endpoint named
+    /// by a document the credential rule trusts.
+    named_by: Option<url::Url>,
 }
 
 struct BrokerWatchDirectoryStream {
@@ -890,7 +1010,44 @@ impl TonicBrokerClient {
             endpoint,
             client: Arc::new(tokio::sync::OnceCell::new()),
             auth_state: DiscoveryState::new("default"),
+            named_by: None,
         }
+    }
+
+    fn named_by(mut self, origin: url::Url) -> Self {
+        self.named_by = Some(origin);
+        self
+    }
+
+    /// A client for the same broker with its own, not-yet-opened channel: the
+    /// same endpoint, auth state and naming origin, so the channel it opens is
+    /// gated exactly like this one's. Every second channel to the broker (a
+    /// watch bridge on its own runtime, for one) is built here, never from
+    /// [`Self::new`], which knows none of the connection's trust.
+    fn fresh_channel(&self) -> Self {
+        Self {
+            endpoint: self.endpoint.clone(),
+            client: Arc::new(tokio::sync::OnceCell::new()),
+            auth_state: self.auth_state.clone(),
+            named_by: self.named_by.clone(),
+        }
+    }
+
+    /// The interceptor for this client's TCP channel to `uri`: it attaches the
+    /// bearer only where the credential rule trusts both the channel and the
+    /// document that named it.
+    fn tcp_interceptor(&self, uri: &str) -> Result<AuthorizationInterceptor> {
+        let channel_url = url::Url::parse(uri).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid broker gRPC endpoint '{uri}': {error}"),
+            )
+        })?;
+        Ok(AuthorizationInterceptor::for_channel(
+            self.auth_state.clone(),
+            &channel_url,
+            self.named_by.as_ref(),
+        ))
     }
 
     fn with_auth_state(mut self, state: DiscoveryState) -> Self {
@@ -967,12 +1124,13 @@ impl TonicBrokerClient {
         // plugin's transport. Unix-socket and named-pipe paths skip this
         // since they don't traverse a network.
         endpoint = endpoint
+            .tcp_nodelay(true)
             .http2_keep_alive_interval(BROKER_KEEPALIVE_INTERVAL)
             .keep_alive_timeout(BROKER_KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
         if !plaintext {
             endpoint = endpoint
-                .tls_config(tonic::transport::ClientTlsConfig::new().with_enabled_roots())
+                .tls_config(tls::combined_tls_config())
                 .map_err(|error| {
                     Error::new(
                         ErrorCode::InvalidArgument,
@@ -980,10 +1138,14 @@ impl TonicBrokerClient {
                     )
                 })?;
         }
+        let interceptor = self.tcp_interceptor(&uri)?;
         let channel = endpoint.connect().await.map_err(|error| {
-            Error::new(
-                ErrorCode::BrokerUnavailable,
-                format!("failed to connect to broker gRPC endpoint '{uri}': {error}"),
+            bring_up::mark_certificate(
+                Error::new(
+                    ErrorCode::BrokerUnavailable,
+                    format!("failed to connect to broker gRPC endpoint '{uri}': {error}"),
+                ),
+                &error,
             )
         })?;
         tracing::info!(
@@ -992,11 +1154,8 @@ impl TonicBrokerClient {
             "broker: gRPC TCP transport established"
         );
         Ok(
-            pb::broker_service_client::BrokerServiceClient::with_interceptor(
-                channel,
-                AuthorizationInterceptor::new(self.auth_state.clone()),
-            )
-            .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE),
+            pb::broker_service_client::BrokerServiceClient::with_interceptor(channel, interceptor)
+                .max_decoding_message_size(protocol::BROKER_GRPC_MAX_DECODING_MESSAGE_SIZE),
         )
     }
 }
@@ -1428,9 +1587,9 @@ impl BrokerClientTransport for TonicBrokerClient {
         Ok(())
     }
 
-    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListPage> {
+    async fn list(&self, prefix: Url, options: ListOptions) -> Result<ListStream> {
         let mut client = self.connect().await?;
-        let response = client
+        let frames = client
             .list(pb::ListRequest {
                 prefix: protocol::object_address_to_proto(&prefix),
                 options: Some(protocol::list_options_to_proto(&options)),
@@ -1438,16 +1597,16 @@ impl BrokerClientTransport for TonicBrokerClient {
             .await
             .map_err(protocol::status_to_error)?
             .into_inner();
-        protocol::list_page_from_proto(response.page)
+        Ok(flatten_grpc_list_frames(frames, |frame| frame.items))
     }
 
     async fn list_versions(
         &self,
         address: Url,
         options: ListVersionsOptions,
-    ) -> Result<Vec<ObjectInfo>> {
+    ) -> Result<ListStream> {
         let mut client = self.connect().await?;
-        let response = client
+        let frames = client
             .list_versions(pb::ListVersionsRequest {
                 address: protocol::object_address_to_proto(&address),
                 options: Some(protocol::list_versions_options_to_proto(&options)),
@@ -1455,11 +1614,7 @@ impl BrokerClientTransport for TonicBrokerClient {
             .await
             .map_err(protocol::status_to_error)?
             .into_inner();
-        response
-            .items
-            .into_iter()
-            .map(|info| protocol::object_info_from_proto(Some(info)))
-            .collect()
+        Ok(flatten_grpc_list_frames(frames, |frame| frame.items))
     }
 
     async fn get_latest_version(&self, address: Url) -> Result<ObjectInfo> {
@@ -1494,8 +1649,9 @@ impl BrokerClientTransport for TonicBrokerClient {
         opts: WatchDirectoryOptions,
         cancel: Option<CancellationToken>,
     ) -> Result<BrokerClientWatchDirectoryStream> {
-        let endpoint = self.endpoint.clone();
-        let auth_state = self.auth_state.clone();
+        // The bridge opens its own channel on its own runtime; it is built
+        // from this client so it carries the same bearer gate.
+        let client = self.fresh_channel();
         let (sender, receiver) = mpsc::channel();
         // The coalescer supplies its upstream token here. For a direct,
         // resumable watch there is no coalescer, so the stream owns a fresh
@@ -1513,7 +1669,8 @@ impl BrokerClientTransport for TonicBrokerClient {
         let join = std::thread::Builder::new()
             .name("ovs-bc-watch".into())
             .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Runtime::new() else {
+                ovstorage_plugin::runtime_thread::mark_runtime_thread();
+                let Ok(runtime) = ovstorage_plugin::runtime_thread::marked_multi_thread_runtime() else {
                     let _ = sender.send(Err(Error::new(
                         ErrorCode::BrokerUnavailable,
                         "failed to create broker watch_directory runtime",
@@ -1521,7 +1678,6 @@ impl BrokerClientTransport for TonicBrokerClient {
                     return;
                 };
                 runtime.block_on(async move {
-                    let client = TonicBrokerClient::new(endpoint).with_auth_state(auth_state);
                     let event_sender = sender.clone();
                     let cancel_before_open = bridge_cancel.clone();
                     let result = tokio::select! {
@@ -1718,23 +1874,19 @@ enum BrokerEndpoint {
     NamedPipe(String),
 }
 
-#[derive(Debug, Deserialize)]
-struct ServicesDocument {
-    /// Operator-supplied deployment label; missing or empty is a parse-time
-    /// `NotConfigured` failure.
-    name: String,
-    services: Vec<ServiceEntry>,
+/// The broker client's schema-version 1 token table. It is empty: no
+/// schema-version 1 document advertises the broker service, which is published
+/// only in schema-version 2 by its fully-qualified name.
+struct BrokerV1ServiceNames;
+
+impl V1ServiceNames for BrokerV1ServiceNames {
+    fn for_api_name(&self, _token: &str) -> Option<String> {
+        None
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct ServiceEntry {
-    /// Each entry carries exactly `type` and `endpoint` (no `name`).
-    #[serde(rename = "type")]
-    service_type: String,
-    endpoint: String,
-}
-
-/// Map a non-2xx HTTP response from `/api/v1/services` to a typed `Error`.
+/// Map a non-2xx HTTP response from the services path discovery settled on
+/// (`/api/v1/services`, after the v2 probe fell back) to a typed `Error`.
 ///
 /// | Status class             | Codes          | `ErrorCode`         |
 /// |--------------------------|----------------|---------------------|
@@ -1786,140 +1938,137 @@ fn classify_discovery_status(
     }
 }
 
-/// Parse a services document and return the `ovstorage-broker` endpoint URL.
-/// Schema-class failures all surface as `NotConfigured`.
-fn parse_services_document(body: &[u8], services_url: &str) -> Result<String> {
-    let document: ServicesDocument = serde_json::from_slice(body).map_err(|error| {
-        Error::new(
-            ErrorCode::NotConfigured,
-            format!("broker services document from '{services_url}' is invalid: {error}"),
-        )
-    })?;
+/// The gRPC URL of the first discovered service advertising the broker
+/// service. Schema-class failures all surface as `NotConfigured`.
+fn broker_endpoint_from_services(
+    services: &[ServiceEndpoint],
+    services_url: &str,
+) -> Result<String> {
     tracing::trace!(
         target: "ovstorage.broker.discovery",
         url = %services_url,
-        services = ?document,
-        "broker: /api/v1/services response body",
+        services = ?services,
+        "broker: discovered services",
     );
-    if document.name.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::NotConfigured,
-            format!("broker services document from '{services_url}' has empty `name` field"),
-        ));
-    }
-    if document.services.is_empty() {
-        return Err(Error::new(
-            ErrorCode::NotConfigured,
-            format!("broker services document from '{services_url}' has empty `services[]`"),
-        ));
-    }
-    document
-        .services
-        .into_iter()
-        .find(|service| service.service_type == "ovstorage-broker")
-        .map(|service| service.endpoint)
+    find_service(services, BROKER_SERVICE_NAME)
+        .map(|service| service.grpc.clone())
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::NotConfigured,
                 format!(
-                    "broker services document from '{services_url}' does not include \
-                     an ovstorage-broker entry"
+                    "broker services document from '{services_url}' does not advertise \
+                     {BROKER_SERVICE_NAME}"
                 ),
             )
         })
 }
 
-/// Discovery redirect rule: HTTPS-initial chains MUST stay on `https://`;
-/// loopback HTTP chains MUST stay on loopback HTTP; cross-scheme downgrades
-/// fail.
-fn discovery_redirect_allowed(initial: &url::Url, next: &url::Url) -> bool {
-    let initial_scheme = initial.scheme();
-    let next_scheme = next.scheme();
-    match (initial_scheme, next_scheme) {
-        ("https", "https") => true,
-        ("http", "http") => is_loopback_authority(initial) && is_loopback_authority(next),
-        _ => false,
-    }
+/// The broker's gRPC URL from its discovery document.
+#[cfg(test)]
+async fn fetch_discovered_broker_endpoint(discovery_url: &str) -> Result<String> {
+    fetch_discovery(discovery_url, PlaintextPolicy::default())
+        .await
+        .map(|(endpoint, _)| endpoint)
 }
 
-/// Loopback host detection for the redirect guard: `localhost`, IPv4/IPv6
-/// loopback literals, and `.local` mDNS hosts.
-fn is_loopback_authority(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(name)) => {
-            let host = name.to_ascii_lowercase();
-            host == "localhost" || host.ends_with(".local")
-        }
-        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
-        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
-        None => false,
-    }
+/// Discover the broker's gRPC URL and the services it publishes:
+/// `/api/v2/services` first, falling back to `/api/v1/services` exactly as
+/// Client Library 2 does (see [`ovstorage_plugin::service_discovery`]). The
+/// document is fetched without a credential, so the services it lists are
+/// bound to the broker's realm only through the configured broker origin.
+/// That origin and every redirect hop must pass `policy`.
+async fn fetch_discovery(
+    discovery_url: &str,
+    policy: PlaintextPolicy,
+) -> Result<(String, services::BrokerServices)> {
+    let client = plaintext::http_client(policy)?;
+    fetch_discovery_with(&client, discovery_url, policy).await
 }
 
-/// Build a `reqwest::Client` whose redirect policy enforces the discovery
-/// scheme guard, capping the chain at 5 hops and rejecting cross-scheme
-/// downgrades.
-fn discovery_client(initial_url: &str) -> Result<reqwest::Client> {
-    let initial = url::Url::parse(initial_url).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidArgument,
-            format!("broker discovery initial URL is not a URL: {error}"),
-        )
-    })?;
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("broker discovery exceeded redirect chain limit (5 hops)");
+/// [`fetch_discovery`] over `client`, whose redirect policy is the caller's.
+async fn fetch_discovery_with(
+    client: &reqwest::Client,
+    discovery_url: &str,
+    policy: PlaintextPolicy,
+) -> Result<(String, services::BrokerServices)> {
+    policy.check_str(
+        discovery_url,
+        plaintext::Carries::Discovery,
+        "broker discovery address",
+    )?;
+    // The discovery helper carries a transport failure as text, so a
+    // certificate rejection is noted here while the error is still typed.
+    let untrusted_certificate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome = discover_services(&BrokerV1ServiceNames, |path| {
+        let client = client.clone();
+        let services_url = format!("{discovery_url}{path}");
+        let untrusted_certificate = untrusted_certificate.clone();
+        async move {
+            let response = client.get(&services_url).send().await.map_err(|error| {
+                if bring_up::is_untrusted_certificate(&error) {
+                    untrusted_certificate.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                format!(
+                    "failed to fetch broker services: {}",
+                    crate::plaintext::error_chain(&error)
+                )
+            })?;
+            let status = response.status().as_u16();
+            let body = async move {
+                response
+                    .bytes()
+                    .await
+                    .map(|body| body.to_vec())
+                    .map_err(|error| format!("failed to read broker services body: {error}"))
+            };
+            Ok::<_, String>(ServicesResponse { status, body })
         }
-        if discovery_redirect_allowed(&initial, attempt.url()) {
-            attempt.follow()
-        } else {
-            let next = attempt.url().clone();
-            attempt.error(format!(
-                "broker discovery refused cross-scheme redirect from '{initial}' to '{next}'",
+    })
+    .await;
+    match outcome {
+        Ok(found) => {
+            let fetched_at = std::time::SystemTime::now();
+            let endpoint = broker_endpoint_from_services(
+                &found.services,
+                &format!("{discovery_url}{}", found.path),
+            )?;
+            Ok((
+                endpoint,
+                services::BrokerServices::from_discovery(&found.services, fetched_at),
             ))
         }
-    });
-    reqwest::Client::builder()
-        .redirect(policy)
-        .build()
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("failed to construct broker discovery HTTP client: {error}"),
-            )
-        })
-}
-
-async fn fetch_discovered_broker_endpoint(discovery_url: &str) -> Result<String> {
-    let services_url = format!("{discovery_url}/api/v1/services");
-    let response = discovery_client(&services_url)?
-        .get(&services_url)
-        .send()
-        .await
-        .map_err(|error| {
-            Error::new(
+        Err(DiscoveryFailure::Transport { path, error }) => {
+            let error = Error::new(
                 ErrorCode::BrokerUnavailable,
-                format!("failed to fetch broker services from '{services_url}': {error}"),
+                format!("{error} (from '{discovery_url}{path}')"),
+            );
+            Err(
+                if untrusted_certificate.load(std::sync::atomic::Ordering::Relaxed) {
+                    error.with_next_action(bring_up::NEXT_ACTION_TRUST_CERTIFICATE)
+                } else {
+                    error
+                },
             )
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(classify_discovery_status(
-            status,
-            &services_url,
+        }
+        Err(
+            DiscoveryFailure::TokenRejected { path, status }
+            | DiscoveryFailure::Status { path, status },
+        ) => Err(classify_discovery_status(
+            reqwest::StatusCode::from_u16(status).unwrap_or(reqwest::StatusCode::BAD_GATEWAY),
+            &format!("{discovery_url}{path}"),
             discovery_url,
-        ));
+        )),
+        Err(DiscoveryFailure::Unusable { path, status, .. }) => Err(Error::new(
+            ErrorCode::NotConfigured,
+            format!(
+                "broker services document from '{discovery_url}{path}' is unusable: {}",
+                status.describe()
+            ),
+        )),
     }
-    let body = response.bytes().await.map_err(|error| {
-        Error::new(
-            ErrorCode::BrokerUnavailable,
-            format!("failed to read broker services body from '{services_url}': {error}"),
-        )
-    })?;
-    parse_services_document(&body, &services_url)
 }
 
-fn parse_direct_endpoint(value: &str) -> Result<Option<BrokerEndpoint>> {
+fn parse_direct_endpoint(value: &str, policy: PlaintextPolicy) -> Result<Option<BrokerEndpoint>> {
     let parsed = url::Url::parse(value).map_err(|error| {
         Error::new(
             ErrorCode::InvalidArgument,
@@ -1928,13 +2077,13 @@ fn parse_direct_endpoint(value: &str) -> Result<Option<BrokerEndpoint>> {
     })?;
     match parsed.scheme() {
         "grpc" | "grpc+tcp" | "grpc+tls" | "unix" | "npipe" => {
-            parse_broker_endpoint(value).map(Some)
+            parse_broker_endpoint(value, policy).map(Some)
         }
         _ => Ok(None),
     }
 }
 
-fn parse_broker_endpoint(value: &str) -> Result<BrokerEndpoint> {
+fn parse_broker_endpoint(value: &str, policy: PlaintextPolicy) -> Result<BrokerEndpoint> {
     let parsed = url::Url::parse(value).map_err(|error| {
         Error::new(
             ErrorCode::InvalidArgument,
@@ -1942,12 +2091,12 @@ fn parse_broker_endpoint(value: &str) -> Result<BrokerEndpoint> {
         )
     })?;
     match parsed.scheme() {
-        "grpc+tcp" | "http" => tcp_endpoint(&parsed, false),
-        "grpc+tls" | "https" => tcp_endpoint(&parsed, true),
+        "grpc+tcp" | "http" => tcp_endpoint(&parsed, false, policy),
+        "grpc+tls" | "https" => tcp_endpoint(&parsed, true, policy),
         "grpc" => {
             let host = parsed.host_str().unwrap_or("");
             let tls = !ovstorage::is_local_cleartext_host(host);
-            tcp_endpoint(&parsed, tls)
+            tcp_endpoint(&parsed, tls, policy)
         }
         "unix" => {
             let path = parsed.path();
@@ -1986,15 +2135,12 @@ fn has_local_direct_endpoint_scheme(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn tcp_endpoint(parsed: &url::Url, tls: bool) -> Result<BrokerEndpoint> {
+fn tcp_endpoint(parsed: &url::Url, tls: bool, policy: PlaintextPolicy) -> Result<BrokerEndpoint> {
     let host = parsed
         .host_str()
         .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "broker endpoint has no host"))?;
-    if !tls && !ovstorage::is_local_cleartext_host(host) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "plaintext broker endpoints are accepted only for loopback/local use; use grpc+tls/https for remote endpoints",
-        ));
+    if !tls {
+        policy.check(parsed, plaintext::Carries::Discovery, "broker endpoint")?;
     }
     let port = parsed.port_or_known_default().ok_or_else(|| {
         Error::new(
@@ -2101,8 +2247,45 @@ fn backend_item_info(info: ObjectInfo) -> BackendItemInfo {
     }
 }
 
-fn broker_watch_directory_event_to_backend(event: ChangeEvent) -> BackendChangeEvent {
+/// Flatten a server-streamed `List` / `ListVersions` RPC into entries.
+///
+/// One frame is decoded at a time; the next frame is requested only when the
+/// consumer has pulled every entry of the current one, so the client holds at
+/// most one frame of entries.
+fn flatten_grpc_list_frames<F, R>(frames: tonic::Streaming<R>, items_of: F) -> ListStream
+where
+    R: Send + 'static,
+    F: Fn(R) -> Vec<pb::ObjectInfo> + Send + 'static,
+{
+    Box::pin(async_stream::stream! {
+        let mut frames = frames;
+        loop {
+            match frames.message().await {
+                Ok(Some(frame)) => {
+                    let decoded = match protocol::list_frame_items_from_proto(items_of(frame)) {
+                        Ok(items) => items,
+                        Err(error) => {
+                            yield Err(error);
+                            break;
+                        }
+                    };
+                    for item in decoded {
+                        yield Ok(item);
+                    }
+                }
+                Ok(None) => break,
+                Err(status) => {
+                    yield Err(protocol::status_to_error(status));
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn broker_watch_directory_event_to_backend(event: ChangeEvent) -> Option<BackendChangeEvent> {
     match event {
+        ChangeEvent::Opened => None,
         ChangeEvent::Object {
             address,
             kind,
@@ -2115,8 +2298,7 @@ fn broker_watch_directory_event_to_backend(event: ChangeEvent) -> BackendChangeE
             size,
             mtime,
             at,
-            cursor,
-        } => BackendChangeEvent::Object {
+        } => Some(BackendChangeEvent::Object {
             address,
             kind,
             etag,
@@ -2124,9 +2306,8 @@ fn broker_watch_directory_event_to_backend(event: ChangeEvent) -> BackendChangeE
             size,
             mtime,
             at,
-            cursor,
-        },
-        ChangeEvent::Lapsed { since, cursor } => BackendChangeEvent::Lapsed { since, cursor },
+        }),
+        ChangeEvent::Lapsed { since } => Some(BackendChangeEvent::Lapsed { since }),
     }
 }
 
@@ -2356,7 +2537,8 @@ mod tests {
     #[test]
     fn grpc_scheme_auto_selects_tls_by_host() {
         // grpc:// resolves to plaintext for local hosts, TLS for remote.
-        let local = parse_broker_endpoint("grpc://127.0.0.1:8787").unwrap();
+        let local =
+            parse_broker_endpoint("grpc://127.0.0.1:8787", PlaintextPolicy::default()).unwrap();
         assert!(matches!(
             local,
             BrokerEndpoint::Tcp {
@@ -2364,7 +2546,9 @@ mod tests {
                 ..
             }
         ));
-        let remote = parse_broker_endpoint("grpc://broker.example.com:8443").unwrap();
+        let remote =
+            parse_broker_endpoint("grpc://broker.example.com:8443", PlaintextPolicy::default())
+                .unwrap();
         assert!(matches!(
             remote,
             BrokerEndpoint::Tcp {
@@ -2396,29 +2580,47 @@ mod tests {
 
     #[test]
     fn broker_endpoint_parsing_accepts_grpc_aliases_and_rejects_remote_plaintext() {
-        assert!(parse_broker_endpoint("grpc+tcp://127.0.0.1:4321").is_ok());
-        assert!(parse_broker_endpoint("http://localhost:4321").is_ok());
-        assert!(parse_broker_endpoint("grpc+tls://broker.example.com:443").is_ok());
-        assert!(parse_broker_endpoint("https://broker.example.com:443").is_ok());
-        assert!(parse_broker_endpoint("grpc+tcp://broker.example.com:4321").is_err());
+        assert!(
+            parse_broker_endpoint("grpc+tcp://127.0.0.1:4321", PlaintextPolicy::default()).is_ok()
+        );
+        assert!(parse_broker_endpoint("http://localhost:4321", PlaintextPolicy::default()).is_ok());
+        assert!(
+            parse_broker_endpoint(
+                "grpc+tls://broker.example.com:443",
+                PlaintextPolicy::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_broker_endpoint("https://broker.example.com:443", PlaintextPolicy::default())
+                .is_ok()
+        );
+        assert!(
+            parse_broker_endpoint(
+                "grpc+tcp://broker.example.com:4321",
+                PlaintextPolicy::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn broker_endpoint_parsing_accepts_single_and_triple_slash_local_schemes() {
         assert_eq!(
-            parse_broker_endpoint("unix:/tmp/ovstorage.sock").unwrap(),
+            parse_broker_endpoint("unix:/tmp/ovstorage.sock", PlaintextPolicy::default()).unwrap(),
             BrokerEndpoint::UnixSocket("/tmp/ovstorage.sock".into())
         );
         assert_eq!(
-            parse_broker_endpoint("unix:///tmp/ovstorage.sock").unwrap(),
+            parse_broker_endpoint("unix:///tmp/ovstorage.sock", PlaintextPolicy::default())
+                .unwrap(),
             BrokerEndpoint::UnixSocket("/tmp/ovstorage.sock".into())
         );
         assert_eq!(
-            parse_broker_endpoint("npipe:/ovstorage-test").unwrap(),
+            parse_broker_endpoint("npipe:/ovstorage-test", PlaintextPolicy::default()).unwrap(),
             BrokerEndpoint::NamedPipe("ovstorage-test".into())
         );
         assert_eq!(
-            parse_broker_endpoint("npipe:///ovstorage-test").unwrap(),
+            parse_broker_endpoint("npipe:///ovstorage-test", PlaintextPolicy::default()).unwrap(),
             BrokerEndpoint::NamedPipe("ovstorage-test".into())
         );
     }
@@ -2426,42 +2628,45 @@ mod tests {
     #[test]
     fn direct_endpoint_detection_keeps_http_urls_as_discovery_bases() {
         assert!(
-            parse_direct_endpoint("grpc+tcp://127.0.0.1:4321")
+            parse_direct_endpoint("grpc+tcp://127.0.0.1:4321", PlaintextPolicy::default())
                 .unwrap()
                 .is_some()
         );
         assert!(
-            parse_direct_endpoint("grpc+tls://broker.example.com:443")
-                .unwrap()
-                .is_some()
+            parse_direct_endpoint(
+                "grpc+tls://broker.example.com:443",
+                PlaintextPolicy::default()
+            )
+            .unwrap()
+            .is_some()
         );
         assert!(
-            parse_direct_endpoint("http://localhost:4321")
+            parse_direct_endpoint("http://localhost:4321", PlaintextPolicy::default())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            parse_direct_endpoint("https://broker.example.com:443")
+            parse_direct_endpoint("https://broker.example.com:443", PlaintextPolicy::default())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            parse_direct_endpoint("unix:/tmp/ovstorage.sock")
+            parse_direct_endpoint("unix:/tmp/ovstorage.sock", PlaintextPolicy::default())
                 .unwrap()
                 .is_some()
         );
         assert!(
-            parse_direct_endpoint("unix:///tmp/ovstorage.sock")
+            parse_direct_endpoint("unix:///tmp/ovstorage.sock", PlaintextPolicy::default())
                 .unwrap()
                 .is_some()
         );
         assert!(
-            parse_direct_endpoint("npipe:/ovstorage-test")
+            parse_direct_endpoint("npipe:/ovstorage-test", PlaintextPolicy::default())
                 .unwrap()
                 .is_some()
         );
         assert!(
-            parse_direct_endpoint("npipe:///ovstorage-test")
+            parse_direct_endpoint("npipe:///ovstorage-test", PlaintextPolicy::default())
                 .unwrap()
                 .is_some()
         );
@@ -2553,149 +2758,282 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_services_document_accepts_well_formed() {
-        let body = br#"{
-            "name": "Acme Production",
-            "services": [
-                {"type": "ovstorage-broker", "endpoint": "grpc+tls://broker.example.com:443"},
-                {"type": "ovstorage-rest", "endpoint": "https://rest.example.com/v1"}
-            ]
-        }"#;
-        let endpoint =
-            parse_services_document(body, "https://broker.example.com/api/v1/services").unwrap();
+    const BROKER_V2_DOCUMENT: &str = r#"{ "schema-version": 2, "services": [
+        { "name": "rest", "rest": { "url": "https://rest.example.com", "endpoints": [] } },
+        { "name": "broker", "grpc": { "url": "grpc+tls://broker.example.com:443",
+          "endpoints": [ { "service": "ovstorage.v2.BrokerService" } ] } } ] }"#;
+
+    async fn discovery_server() -> wiremock::MockServer {
+        wiremock::MockServer::start().await
+    }
+
+    async fn serve(
+        server: &wiremock::MockServer,
+        path: &str,
+        response: wiremock::ResponseTemplate,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_the_broker_from_a_v2_document() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(BROKER_V2_DOCUMENT),
+        )
+        .await;
+        let endpoint = fetch_discovered_broker_endpoint(&server.uri())
+            .await
+            .unwrap();
         assert_eq!(endpoint, "grpc+tls://broker.example.com:443");
+        let requested: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        assert_eq!(requested, vec!["/api/v2/services".to_string()]);
     }
 
-    #[test]
-    fn parse_services_document_rejects_missing_name() {
-        let body = br#"{
-            "services": [{"type": "ovstorage-broker", "endpoint": "grpc+tls://b.example.com"}]
-        }"#;
-        let err = parse_services_document(body, "https://broker.example.com/api/v1/services")
+    /// The services the document lists, other than the broker service, are
+    /// the connection's services, stamped with the fetch time.
+    #[tokio::test]
+    async fn discovery_yields_the_listed_services_without_the_broker_service() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(
+                r#"{ "schema-version": 2, "services": [
+                { "name": "broker", "grpc": { "url": "grpc+tls://broker.example.com:443",
+                  "endpoints": [ { "service": "ovstorage.v2.BrokerService" } ] } },
+                { "name": "live", "grpc": { "url": "https://live.example.com:443",
+                  "endpoints": [ { "service": "nvidia.omniverse.live.v1alpha.LiveService" } ] } },
+                { "name": "search", "rest": { "url": "https://search.example.com/api", "endpoints": [] } } ] }"#,
+            ),
+        )
+        .await;
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let (endpoint, services) = fetch_discovery(&server.uri(), PlaintextPolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(endpoint, "grpc+tls://broker.example.com:443");
+        assert!(services.refreshed_at_unix_nanos >= before);
+        let kinds: Vec<(&str, &str, &str)> = services
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.transport.as_str(),
+                    entry.kind.as_str(),
+                    entry.endpoint.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (
+                    "grpc",
+                    "nvidia.omniverse.live.v1alpha.LiveService",
+                    "https://live.example.com:443"
+                ),
+                ("http", "search", "https://search.example.com/api"),
+            ]
+        );
+    }
+
+    /// A direct endpoint has no discovery document and so no services.
+    #[tokio::test]
+    async fn a_direct_endpoint_publishes_no_services() {
+        let (_, services) = open_transport("grpc+tcp://127.0.0.1:1", None)
+            .await
+            .unwrap();
+        assert_eq!(services, None);
+    }
+
+    /// The broker service matches whatever version a deployment advertises.
+    #[tokio::test]
+    async fn discovery_matches_the_broker_service_across_versions() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(
+                r#"{ "schema-version": 2, "services": [ { "name": "b", "grpc": {
+                    "url": "grpc://127.0.0.1:1", "endpoints": [ { "service": "ovstorage.v3.BrokerService" } ] } } ] }"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            fetch_discovered_broker_endpoint(&server.uri())
+                .await
+                .unwrap(),
+            "grpc://127.0.0.1:1"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_without_a_broker_service_is_not_configured() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(
+                r#"{ "schema-version": 2, "services": [ { "name": "s", "grpc": {
+                    "url": "https://g", "endpoints": [ { "service": "nvidia.omniverse.storage.fileobject.v1beta.FileObjectService" } ] } } ] }"#,
+            ),
+        )
+        .await;
+        let err = fetch_discovered_broker_endpoint(&server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotConfigured);
+        assert!(
+            err.message().contains("ovstorage.v2.BrokerService"),
+            "{}",
+            err.message()
+        );
+    }
+
+    /// A v2 401 is not a verdict on the token: discovery retries v1, and the
+    /// v1 answer decides.
+    #[tokio::test]
+    async fn discovery_falls_back_to_v1_and_reports_its_status() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(401),
+        )
+        .await;
+        serve(
+            &server,
+            "/api/v1/services",
+            wiremock::ResponseTemplate::new(404),
+        )
+        .await;
+        let err = fetch_discovered_broker_endpoint(&server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotConfigured);
+        assert!(
+            err.message().contains("/api/v1/services"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_a_v1_401_as_auth_required() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(401),
+        )
+        .await;
+        serve(
+            &server,
+            "/api/v1/services",
+            wiremock::ResponseTemplate::new(401),
+        )
+        .await;
+        let err = fetch_discovered_broker_endpoint(&server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AuthRequired);
+    }
+
+    /// A rejection is classified by its status even when its body cannot be
+    /// read: the server promises a longer body than it sends, then closes.
+    #[tokio::test]
+    async fn discovery_reports_a_401_with_a_truncated_body_as_auth_required() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\nshort")
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let err = fetch_discovered_broker_endpoint(&format!("http://{addr}"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AuthRequired, "{}", err.message());
+    }
+
+    /// A v1 document cannot name the broker service: the client consumes no
+    /// schema-version 1 token.
+    #[tokio::test]
+    async fn a_v1_document_never_yields_a_broker() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(404),
+        )
+        .await;
+        serve(
+            &server,
+            "/api/v1/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(
+                r#"{ "schema-version": 1, "services": [ { "type": "ovstorage-broker", "grpc": "grpc://127.0.0.1:1" } ] }"#,
+            ),
+        )
+        .await;
+        let err = fetch_discovered_broker_endpoint(&server.uri())
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotConfigured);
     }
 
-    #[test]
-    fn parse_services_document_rejects_empty_name() {
-        let body = br#"{
-            "name": "  ",
-            "services": [{"type": "ovstorage-broker", "endpoint": "grpc+tls://b.example.com"}]
-        }"#;
-        let err = parse_services_document(body, "https://broker.example.com/api/v1/services")
+    #[tokio::test]
+    async fn an_unusable_v1_body_is_not_configured() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(404),
+        )
+        .await;
+        serve(
+            &server,
+            "/api/v1/services",
+            wiremock::ResponseTemplate::new(200).set_body_string("not json at all"),
+        )
+        .await;
+        let err = fetch_discovered_broker_endpoint(&server.uri())
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotConfigured);
-        assert!(err.message().contains("name"));
-    }
-
-    #[test]
-    fn parse_services_document_rejects_empty_services_array() {
-        let body = br#"{"name": "Acme Prod", "services": []}"#;
-        let err = parse_services_document(body, "https://broker.example.com/api/v1/services")
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::NotConfigured);
-        assert!(err.message().contains("services"));
-    }
-
-    #[test]
-    fn parse_services_document_rejects_missing_broker_entry() {
-        let body = br#"{
-            "name": "Acme Prod",
-            "services": [{"type": "ovstorage-rest", "endpoint": "https://rest.example.com"}]
-        }"#;
-        let err = parse_services_document(body, "https://broker.example.com/api/v1/services")
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::NotConfigured);
-        assert!(err.message().contains("ovstorage-broker"));
-    }
-
-    #[test]
-    fn parse_services_document_rejects_malformed_json() {
-        let body = b"not json at all";
-        let err = parse_services_document(body, "https://broker.example.com/api/v1/services")
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::NotConfigured);
-    }
-
-    fn parse(s: &str) -> url::Url {
-        url::Url::parse(s).unwrap()
-    }
-
-    #[test]
-    fn redirect_https_to_https_is_allowed() {
-        assert!(discovery_redirect_allowed(
-            &parse("https://broker.example.com/api/v1/services"),
-            &parse("https://canonical.example.com/api/v1/services"),
-        ));
-    }
-
-    #[test]
-    fn redirect_https_to_http_is_blocked() {
-        assert!(!discovery_redirect_allowed(
-            &parse("https://broker.example.com/api/v1/services"),
-            &parse("http://broker.example.com/api/v1/services"),
-        ));
-        assert!(!discovery_redirect_allowed(
-            &parse("https://broker.example.com"),
-            &parse("http://localhost:8787"),
-        ));
-    }
-
-    #[test]
-    fn redirect_loopback_http_to_loopback_http_is_allowed() {
-        assert!(discovery_redirect_allowed(
-            &parse("http://localhost:8787/api/v1/services"),
-            &parse("http://127.0.0.1:9090/api/v1/services"),
-        ));
-        assert!(discovery_redirect_allowed(
-            &parse("http://localhost"),
-            &parse("http://[::1]:8787"),
-        ));
-    }
-
-    #[test]
-    fn redirect_loopback_http_to_remote_http_is_blocked() {
-        assert!(!discovery_redirect_allowed(
-            &parse("http://localhost:8787"),
-            &parse("http://broker.example.com:8787"),
-        ));
-    }
-
-    #[test]
-    fn redirect_remote_http_initial_blocks_everything() {
-        // Non-loopback http:// initial must not silently follow anything.
-        assert!(!discovery_redirect_allowed(
-            &parse("http://broker.example.com"),
-            &parse("http://other.example.com"),
-        ));
-        assert!(!discovery_redirect_allowed(
-            &parse("http://broker.example.com"),
-            &parse("https://other.example.com"),
-        ));
-    }
-
-    #[test]
-    fn redirect_loopback_recognises_localhost_loopback_literals_and_mdns() {
-        assert!(is_loopback_authority(&parse("http://localhost")));
-        assert!(is_loopback_authority(&parse("http://localhost:8787")));
-        assert!(is_loopback_authority(&parse("http://127.0.0.1")));
-        assert!(is_loopback_authority(&parse("http://[::1]")));
-        assert!(is_loopback_authority(&parse("http://broker.local")));
-        assert!(!is_loopback_authority(&parse("http://broker.example.com")));
-        assert!(!is_loopback_authority(&parse("http://10.0.0.1")));
-    }
-
-    #[test]
-    fn discovery_client_builds_with_https_initial() {
-        assert!(discovery_client("https://broker.example.com/api/v1/services").is_ok());
-        assert!(discovery_client("http://localhost:8787/api/v1/services").is_ok());
-    }
-
-    #[test]
-    fn discovery_client_rejects_non_url_initial() {
-        let err = discovery_client("not a url").unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(
+            err.message().contains("invalid response"),
+            "{}",
+            err.message()
+        );
     }
 
     #[tokio::test]
@@ -2716,11 +3054,10 @@ mod tests {
 
     #[tokio::test]
     async fn backend_transport_cell_starts_empty() {
-        let backend = BrokerClientBackend {
-            discovery_url: "https://broker.example.com".into(),
-            transport: tokio::sync::OnceCell::new(),
-            auth_state: DiscoveryState::new("default"),
-        };
+        let backend = BrokerClientBackend::new(
+            "https://broker.example.com".into(),
+            DiscoveryState::new("default"),
+        );
         assert!(
             backend.transport.get().is_none(),
             "backend transport cell must start empty"
@@ -2729,11 +3066,10 @@ mod tests {
 
     #[tokio::test]
     async fn backend_transport_cache_reuses_set_value() {
-        let backend = BrokerClientBackend {
-            discovery_url: "https://broker.example.com".into(),
-            transport: tokio::sync::OnceCell::new(),
-            auth_state: DiscoveryState::new("default"),
-        };
+        let backend = BrokerClientBackend::new(
+            "https://broker.example.com".into(),
+            DiscoveryState::new("default"),
+        );
         let initial: Arc<dyn BrokerClientTransport> =
             Arc::new(TonicBrokerClient::new(BrokerEndpoint::Tcp {
                 channel_uri: "http://127.0.0.1:1".into(),
@@ -2770,5 +3106,424 @@ mod tests {
             a.0,
             ovstorage_plugin::oauth_secret_store::conn_id_from_url_and_client(url, "client-a").0,
         );
+    }
+
+    fn plaintext_state(opt_in: bool) -> DiscoveryState {
+        DiscoveryState::with_plaintext_policy(
+            "default",
+            if opt_in {
+                PlaintextPolicy::allowing_plaintext_credentials()
+            } else {
+                PlaintextPolicy::default()
+            },
+        )
+    }
+
+    fn assert_plaintext_refused(error: &Error) {
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{error}");
+        assert!(
+            error.message().contains(ALLOW_PLAINTEXT_CREDENTIALS_KEY),
+            "{error}"
+        );
+    }
+
+    /// The discovery fetch judges its origin by the connection's policy: a
+    /// plaintext origin on a non-local host is refused before any request
+    /// unless the connection opted in. The public name resolves to the mock
+    /// through the client's resolver override only, never system DNS.
+    #[tokio::test]
+    async fn discovery_refuses_a_non_local_plaintext_origin_without_the_opt_in() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(BROKER_V2_DOCUMENT),
+        )
+        .await;
+        let address = *server.address();
+        let client = reqwest::Client::builder()
+            .resolve("broker.example.com", address)
+            .build()
+            .unwrap();
+        let origin = format!("http://broker.example.com:{}", address.port());
+
+        let refused = fetch_discovery_with(&client, &origin, PlaintextPolicy::default())
+            .await
+            .unwrap_err();
+        assert_plaintext_refused(&refused);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // The configured-address path refuses the same origin before dialling.
+        let Err(refused) = open_transport(&origin, Some(plaintext_state(false))).await else {
+            panic!("a non-local plaintext origin was dialled without the opt-in");
+        };
+        assert_plaintext_refused(&refused);
+
+        let (endpoint, _) = fetch_discovery_with(
+            &client,
+            &origin,
+            PlaintextPolicy::allowing_plaintext_credentials(),
+        )
+        .await
+        .expect("the opt-in permits the fetch");
+        assert_eq!(endpoint, "grpc+tls://broker.example.com:443");
+
+        // A bare non-local host infers https, so it never meets the refusal.
+        assert_eq!(
+            normalize_discovery_url("broker.example.com:8080").unwrap(),
+            "https://broker.example.com:8080"
+        );
+    }
+
+    /// The broker endpoint a discovery document names is judged by the same
+    /// policy as a configured one: a plaintext endpoint on a non-local host
+    /// needs the opt-in, a loopback one does not.
+    #[tokio::test]
+    async fn a_discovered_non_local_plaintext_broker_endpoint_needs_the_opt_in() {
+        let document = |url: &str| {
+            format!(
+                r#"{{ "schema-version": 2, "services": [
+                    {{ "name": "broker", "grpc": {{ "url": "{url}",
+                      "endpoints": [ {{ "service": "ovstorage.v2.BrokerService" }} ] }} }} ] }}"#
+            )
+        };
+        for endpoint in [
+            "grpc+tcp://broker.example.com:50051",
+            "http://broker.example.com:50051",
+        ] {
+            let server = discovery_server().await;
+            serve(
+                &server,
+                "/api/v2/services",
+                wiremock::ResponseTemplate::new(200).set_body_string(document(endpoint)),
+            )
+            .await;
+            let Err(refused) = open_transport(&server.uri(), Some(plaintext_state(false))).await
+            else {
+                panic!("{endpoint} accepted without the opt-in");
+            };
+            assert_plaintext_refused(&refused);
+            assert!(
+                open_transport(&server.uri(), Some(plaintext_state(true)))
+                    .await
+                    .is_ok(),
+                "{endpoint} refused with the opt-in"
+            );
+        }
+
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string(document("grpc+tcp://127.0.0.1:50051")),
+        )
+        .await;
+        assert!(
+            open_transport(&server.uri(), Some(plaintext_state(false)))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A discovery redirect from a loopback origin to a non-local plaintext
+    /// host is refused without the opt-in.
+    #[tokio::test]
+    async fn a_discovery_redirect_to_a_non_local_plaintext_host_is_refused() {
+        let server = discovery_server().await;
+        for path in ["/api/v2/services", "/api/v1/services"] {
+            serve(
+                &server,
+                path,
+                wiremock::ResponseTemplate::new(307)
+                    .insert_header("location", format!("http://broker.example.com{path}")),
+            )
+            .await;
+        }
+        let error = fetch_discovered_broker_endpoint(&server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::BrokerUnavailable, "{error}");
+        assert!(error.message().contains("refused redirect"), "{error}");
+    }
+
+    /// The services document carries no credential, so a private or `.local`
+    /// origin needs no opt-in for it, though the credential paths that follow
+    /// do. `broker.local` resolves to the mock, so the fetch really runs.
+    #[tokio::test]
+    async fn discovery_on_a_private_host_needs_no_opt_in() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(BROKER_V2_DOCUMENT),
+        )
+        .await;
+        let address = *server.address();
+        let client = reqwest::Client::builder()
+            .resolve("broker.local", address)
+            .build()
+            .unwrap();
+        let origin = format!("http://broker.local:{}", address.port());
+        let (endpoint, _) = fetch_discovery_with(&client, &origin, PlaintextPolicy::default())
+            .await
+            .expect("a private discovery origin needs no opt-in");
+        assert_eq!(endpoint, "grpc+tls://broker.example.com:443");
+
+        let refused = auth::fetch_auth_config(&client, &origin, PlaintextPolicy::default())
+            .await
+            .unwrap_err();
+        assert_plaintext_refused(&refused);
+    }
+
+    async fn signed_in(opt_in: bool) -> DiscoveryState {
+        let state = plaintext_state(opt_in);
+        state.install_tokens("bearer".into(), None, None).await;
+        state
+    }
+
+    /// Run the interceptor `establish` builds for `client`'s TCP endpoint once.
+    fn call_establish_interceptor(
+        client: &TonicBrokerClient,
+    ) -> std::result::Result<tonic::Request<()>, Box<tonic::Status>> {
+        let BrokerEndpoint::Tcp { channel_uri, .. } = &client.endpoint else {
+            panic!("a TCP endpoint");
+        };
+        use tonic::service::Interceptor as _;
+        client
+            .tcp_interceptor(channel_uri)
+            .unwrap()
+            .call(tonic::Request::new(()))
+            .map_err(Box::new)
+    }
+
+    /// The interceptor `establish` builds refuses a bearer on a plaintext
+    /// channel that is not loopback, unless the connection opted in.
+    #[tokio::test]
+    async fn establish_gates_the_bearer_on_a_plaintext_private_channel() {
+        let endpoint = || {
+            parse_broker_endpoint("grpc+tcp://10.0.0.5:50051", PlaintextPolicy::default()).unwrap()
+        };
+        let client = TonicBrokerClient::new(endpoint()).with_auth_state(signed_in(false).await);
+        let status = call_establish_interceptor(&client).expect_err("bearer refused");
+        let error = protocol::status_to_error(*status);
+        assert_eq!(error.code(), ErrorCode::Unsupported, "{error}");
+        assert!(
+            error.message().contains(ALLOW_PLAINTEXT_CREDENTIALS_KEY),
+            "{error}"
+        );
+
+        let client = TonicBrokerClient::new(endpoint()).with_auth_state(signed_in(true).await);
+        let request = call_establish_interceptor(&client).expect("opt-in");
+        assert!(request.metadata().get("authorization").is_some());
+
+        let client = TonicBrokerClient::new(endpoint()).with_auth_state(plaintext_state(false));
+        let request = call_establish_interceptor(&client).expect("no bearer, no refusal");
+        assert!(request.metadata().get("authorization").is_none());
+    }
+
+    /// A document fetched over plaintext from a host that is not loopback
+    /// chooses who receives the bearer, so the endpoint it names gets none —
+    /// even a TLS one — unless the connection opted in. `0.0.0.0` is a local
+    /// (unspecified) address, so the discovery fetch itself is allowed and
+    /// reaches the mock, but it is not loopback.
+    #[tokio::test]
+    async fn a_bearer_goes_only_to_an_endpoint_named_by_a_trusted_document() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(BROKER_V2_DOCUMENT),
+        )
+        .await;
+        let port = server.address().port();
+
+        let untrusted = format!("http://0.0.0.0:{port}");
+        let (client, _) = open_client(&untrusted, Some(signed_in(false).await))
+            .await
+            .expect("a local discovery origin needs no opt-in");
+        let status = call_establish_interceptor(&client).expect_err("bearer refused");
+        let error = protocol::status_to_error(*status);
+        assert_eq!(error.code(), ErrorCode::Unsupported, "{error}");
+        assert!(error.message().contains("discovery document"), "{error}");
+
+        let (client, _) = open_client(&untrusted, Some(signed_in(true).await))
+            .await
+            .unwrap();
+        call_establish_interceptor(&client).expect("the opt-in trusts the document");
+
+        let (client, _) = open_client(&server.uri(), Some(signed_in(false).await))
+            .await
+            .unwrap();
+        call_establish_interceptor(&client).expect("a loopback document is trusted");
+    }
+
+    /// A loopback discovery origin may not redirect the services request to a
+    /// plaintext host that is not loopback; the redirect target is never
+    /// asked. `0.0.0.0` reaches the mock if followed, so a follow is visible.
+    #[tokio::test]
+    async fn a_discovery_redirect_to_a_private_plaintext_host_needs_the_opt_in() {
+        let server = discovery_server().await;
+        let port = server.address().port();
+        for path in ["/api/v2/services", "/api/v1/services"] {
+            serve(
+                &server,
+                path,
+                wiremock::ResponseTemplate::new(307)
+                    .insert_header("location", format!("http://0.0.0.0:{port}/moved{path}")),
+            )
+            .await;
+        }
+        serve(
+            &server,
+            "/moved/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(BROKER_V2_DOCUMENT),
+        )
+        .await;
+        let moved = || async {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path().starts_with("/moved"))
+                .count()
+        };
+
+        let error = fetch_discovery(&server.uri(), PlaintextPolicy::default())
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("refused redirect"), "{error}");
+        assert_eq!(moved().await, 0);
+
+        fetch_discovery(
+            &server.uri(),
+            PlaintextPolicy::allowing_plaintext_credentials(),
+        )
+        .await
+        .expect("the opt-in permits the hop");
+        assert_eq!(moved().await, 1);
+    }
+
+    /// A discovery address carrying userinfo sends it as Basic auth, so it
+    /// is refused without the opt-in on a private host and never sent.
+    #[tokio::test]
+    async fn a_discovery_address_with_userinfo_is_judged_as_a_credential() {
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(BROKER_V2_DOCUMENT),
+        )
+        .await;
+        let origin = format!("http://alice:secret@0.0.0.0:{}", server.address().port());
+        let Err(refused) = open_client(&origin, Some(plaintext_state(false))).await else {
+            panic!("userinfo sent over a plaintext private link without the opt-in");
+        };
+        assert_plaintext_refused(&refused);
+        assert!(!refused.message().contains("secret"), "{refused}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A loopback stand-in for a broker that answers the HTTP/2 handshake and
+    /// records whether any request HEADERS frame arrives; it never responds.
+    async fn headers_recorder() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    // An empty server SETTINGS frame completes the handshake.
+                    let _ = socket.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(read) = socket.read(&mut chunk).await {
+                        if read == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..read]);
+                        // Skip the 24-byte client preface, then walk frames.
+                        let mut at = 24;
+                        while bytes.len() >= at + 9 {
+                            let length = (usize::from(bytes[at]) << 16)
+                                | (usize::from(bytes[at + 1]) << 8)
+                                | usize::from(bytes[at + 2]);
+                            if bytes[at + 3] == 0x1 {
+                                recorded.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            at += 9 + length;
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// The watch bridge opens its own channel, and that channel carries the
+    /// same gate: a watch on an endpoint named by an untrusted document sends
+    /// no request (so no bearer) without the opt-in, and does with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_sends_no_bearer_to_an_endpoint_named_by_an_untrusted_document() {
+        let (broker_port, headers_seen) = headers_recorder().await;
+        let server = discovery_server().await;
+        serve(
+            &server,
+            "/api/v2/services",
+            wiremock::ResponseTemplate::new(200).set_body_string(format!(
+                r#"{{ "schema-version": 2, "services": [
+                    {{ "name": "broker", "grpc": {{ "url": "grpc+tcp://127.0.0.1:{broker_port}",
+                      "endpoints": [ {{ "service": "ovstorage.v2.BrokerService" }} ] }} }} ] }}"#
+            )),
+        )
+        .await;
+        let untrusted = format!("http://0.0.0.0:{}", server.address().port());
+        let prefix = Url::parse("omniverse://broker/watched/").unwrap();
+
+        let (client, _) = open_client(&untrusted, Some(signed_in(false).await))
+            .await
+            .unwrap();
+        let mut stream = client
+            .watch_directory(prefix.clone(), WatchDirectoryOptions::default())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || stream.next()),
+        )
+        .await
+        .expect("the refused watch ends promptly")
+        .unwrap();
+        let Some(Err(error)) = first else {
+            panic!("the watch was not refused: {first:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::Unsupported, "{error}");
+        assert!(error.message().contains("discovery document"), "{error}");
+        assert!(
+            !headers_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "a request reached the broker without the opt-in"
+        );
+
+        // Control: with the opt-in the same watch sends its request.
+        let (client, _) = open_client(&untrusted, Some(signed_in(true).await))
+            .await
+            .unwrap();
+        let stream = client
+            .watch_directory(prefix, WatchDirectoryOptions::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !headers_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the opted-in watch reaches the broker");
+        tokio::task::spawn_blocking(move || drop(stream))
+            .await
+            .unwrap();
     }
 }

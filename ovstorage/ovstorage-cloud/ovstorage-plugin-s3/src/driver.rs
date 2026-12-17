@@ -392,8 +392,11 @@ mod tests {
             current_addresses: Vec::new(),
             auth_state: ConnectionAuthState::Anonymous,
             last_probed: None,
+            access_mode: None,
+            visible: None,
             user_metadata: UserMetadata::new(),
             owning_target: None,
+            realm: None,
         };
         // Every capability, because the claim is that there is no flow under
         // any of them — not that the default happens to be refused.

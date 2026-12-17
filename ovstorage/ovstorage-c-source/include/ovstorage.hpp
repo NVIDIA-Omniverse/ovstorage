@@ -44,7 +44,7 @@
  *
  * Callback threading: the C ABI does NOT promise that `on_complete`
  * fires off the calling thread. The object/data verbs queue onto a
- * runtime worker, but `ovstorage_stack_build_async` fires every
+ * runtime worker, but `ovstorage_build_stack` fires every
  * prologue rejection inline on the caller (documented in
  * `ovstorage.h`), the connection/auth verbs invoke the root Layer's
  * slot on the calling thread — so a Layer that answers synchronously
@@ -65,7 +65,7 @@
  * place the rule lives.
  *
  * Null-handle guard: each method short-circuits to a failed Result if
- * the underlying `OvStorage_LayerHandle*` is null (moved-from
+ * the underlying `ovstorage_layer_handle_t*` is null (moved-from
  * LayerHandle). The C ABI itself fires a supplied callback inline with
  * `InvalidArgument` for null handles, but the wrapper intercepts before
  * entering the C ABI so coroutine callers get the normal failed-Result
@@ -108,13 +108,13 @@ class Error {
 public:
     Error() = default;
 
-    Error(OvStorage_Status code, std::string message)
+    Error(ovstorage_status_t code, std::string message)
         : code_(code)
         , message_(std::move(message))
     {
     }
 
-    explicit Error(const OvStorage_Error& error)
+    explicit Error(const ovstorage_error_t& error)
         : code_(error.code)
         , message_(error.message == nullptr ? "" : error.message)
     {
@@ -123,7 +123,7 @@ public:
         }
     }
 
-    OvStorage_Status code() const noexcept { return code_; }
+    ovstorage_status_t code() const noexcept { return code_; }
     const std::string& message() const noexcept { return message_; }
 
     /// The code name supplied by the C API, unchanged: a finer plugin name
@@ -141,7 +141,7 @@ public:
     }
 
 private:
-    OvStorage_Status code_ = OvStorage_Status_Ok;
+    ovstorage_status_t code_ = OVSTORAGE_STATUS_OK;
     std::string message_;
     std::optional<std::string> code_name_;
 };
@@ -198,10 +198,10 @@ private:
     Error error_{};
 };
 
-inline Error take_error(OvStorage_Error& error)
+inline Error take_error(ovstorage_error_t& error)
 {
     Error out(error);
-    ovstorage_error_clear(&error);
+    ovstorage_clear_error(&error);
     return out;
 }
 
@@ -210,18 +210,18 @@ inline Error take_error(OvStorage_Error& error)
 // ---------------------------------------------------------------------------
 
 struct PluginLogOptions {
-    OvStorage_PluginLogLevel level = OvStorage_PluginLogLevel_Warn;
-    OvStorage_PluginLogSink sink = nullptr;
+    ovstorage_plugin_log_level_t level = OVSTORAGE_PLUGIN_LOG_LEVEL_WARN;
+    ovstorage_plugin_log_sink_t sink = nullptr;
     void* sink_state = nullptr;
 };
 
 inline Result<void> set_plugin_log_options(const PluginLogOptions& options)
 {
-    OvStorage_PluginLogOptions raw{
+    ovstorage_plugin_log_options_t raw{
         options.level, options.sink, options.sink_state};
-    OvStorage_Error error{};
+    ovstorage_error_t error{};
     auto status = ovstorage_set_plugin_log_options(&raw, &error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         return Result<void>::failure(take_error(error));
     }
     return Result<void>::success();
@@ -230,9 +230,44 @@ inline Result<void> set_plugin_log_options(const PluginLogOptions& options)
 /// Restore and sample the OVSTORAGE_LOG, then RUST_LOG, then Warn fallback policy.
 inline Result<void> reset_plugin_log_options()
 {
-    OvStorage_Error error{};
+    ovstorage_error_t error{};
     auto status = ovstorage_set_plugin_log_options(nullptr, &error);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
+        return Result<void>::failure(take_error(error));
+    }
+    return Result<void>::success();
+}
+
+// ---------------------------------------------------------------------------
+// Plugin metrics
+// ---------------------------------------------------------------------------
+
+/// The runtime copies the sink table; sink_state is borrowed until replaced or
+/// reset. Callbacks run concurrently and must not call back into ovstorage.
+/// See ovstorage.h for the full plugin metrics contract.
+struct PluginMetricsOptions {
+    const ovstorage_plugin_metrics_sink_t* sink = nullptr;
+    void* sink_state = nullptr;
+};
+
+inline Result<void> set_plugin_metrics_options(const PluginMetricsOptions& options)
+{
+    ovstorage_plugin_metrics_options_t raw{options.sink, options.sink_state};
+    ovstorage_error_t error{};
+    auto status = ovstorage_set_plugin_metrics_options(&raw, &error);
+    if (status != OVSTORAGE_STATUS_OK) {
+        return Result<void>::failure(take_error(error));
+    }
+    return Result<void>::success();
+}
+
+/// Drop plugin metrics until a sink is installed again.
+/// Waits for in-flight sink callbacks before returning.
+inline Result<void> reset_plugin_metrics_options()
+{
+    ovstorage_error_t error{};
+    auto status = ovstorage_set_plugin_metrics_options(nullptr, &error);
+    if (status != OVSTORAGE_STATUS_OK) {
         return Result<void>::failure(take_error(error));
     }
     return Result<void>::success();
@@ -341,7 +376,7 @@ inline input_defect invalid_c_input(
 inline Error invalid_c_input_error(input_defect defect)
 {
     return Error(
-        OvStorage_Status_InvalidArgument,
+        OVSTORAGE_STATUS_INVALID_ARGUMENT,
         std::string(defect.name)
             + (defect.not_utf8
                    ? " is not valid UTF-8, which the C ABI requires"
@@ -366,13 +401,13 @@ class Info;
 class InfoView {
 public:
     InfoView() = default;
-    explicit InfoView(const OvStorage_Info* handle) : handle_(handle) {}
+    explicit InfoView(const ovstorage_info_t* handle) : handle_(handle) {}
 
-    const OvStorage_Info* get() const noexcept { return handle_; }
+    const ovstorage_info_t* get() const noexcept { return handle_; }
     std::string address() const { return string_or_empty(handle_ == nullptr ? nullptr : handle_->address); }
-    OvStorage_ObjectKind kind() const noexcept
+    ovstorage_object_kind_t kind() const noexcept
     {
-        return handle_ == nullptr ? OvStorage_ObjectKind_File : handle_->kind;
+        return handle_ == nullptr ? OVSTORAGE_OBJECT_KIND_FILE : handle_->kind;
     }
     bool has_size() const noexcept { return handle_ != nullptr && handle_->has_size; }
     std::uint64_t size() const noexcept
@@ -383,7 +418,7 @@ public:
     {
         return string_or_empty(handle_ == nullptr ? nullptr : handle_->etag);
     }
-    OvStorage_EtagStrength etag_strength() const noexcept
+    ovstorage_etag_strength_t etag_strength() const noexcept
     {
         return handle_ == nullptr
             ? OVSTORAGE_ETAG_STRENGTH_UNSPECIFIED
@@ -430,11 +465,21 @@ public:
         return std::string(handle_->modified_by);
     }
 
-    /// The address that names this version of the object; `std::nullopt`
-    /// when the backend does not version it or was not asked
-    /// (`OvStorage_StatOptions::versioned_address`). A pin, not an identity:
-    /// reads through it serve this version while the backend retains it,
-    /// and mutations through it are refused.
+    /// The address that names this version of the object, or
+    /// `std::nullopt`. A pin, not an identity: reads through it serve this
+    /// version while the backend retains it, and mutations through it are
+    /// refused.
+    ///
+    /// On a `stat` or `list` answer, `std::nullopt` means the backend does
+    /// not version the object, or the caller did not ask
+    /// (`versioned_address` on `ovstorage_stat_options_t` and
+    /// `ovstorage_list_options_t`) and the answer was not free.
+    ///
+    /// A `write` or `copy` result may carry the pin of the version that
+    /// operation created. `std::nullopt` there means only that the result
+    /// supplies no known pin. It does not establish that the object is
+    /// unversioned, and a later `stat` reports the version current at that
+    /// time, which another writer may have created.
     bool has_versioned_address() const noexcept
     {
         return handle_ != nullptr && handle_->versioned_address != nullptr;
@@ -450,7 +495,7 @@ public:
     /// The caller's permissions on this object, reported only by backends
     /// whose `populates_effective_permissions_on_stat` capability is true.
     /// `std::nullopt` is "not reported", which is not "nothing permitted".
-    std::optional<OvStorage_AccessOps> effective_permissions() const noexcept
+    std::optional<ovstorage_access_ops_t> effective_permissions() const noexcept
     {
         if (handle_ == nullptr || !handle_->has_effective_permissions) {
             return std::nullopt;
@@ -489,7 +534,7 @@ private:
     }
 
     static std::vector<std::pair<std::string, std::string>> metadata(
-        const OvStorage_MetadataEntry* entries,
+        const ovstorage_metadata_entry_t* entries,
         std::size_t len)
     {
         std::vector<std::pair<std::string, std::string>> out;
@@ -505,13 +550,13 @@ private:
         return out;
     }
 
-    const OvStorage_Info* handle_ = nullptr;
+    const ovstorage_info_t* handle_ = nullptr;
 };
 
 class Info {
 public:
     Info() = default;
-    explicit Info(OvStorage_Info* handle) : handle_(handle) {}
+    explicit Info(ovstorage_info_t* handle) : handle_(handle) {}
 
     ~Info() { reset(); }
     Info(const Info&) = delete;
@@ -527,15 +572,15 @@ public:
         return *this;
     }
 
-    const OvStorage_Info* get() const noexcept { return handle_; }
+    const ovstorage_info_t* get() const noexcept { return handle_; }
 
     InfoView view() const noexcept { return InfoView(handle_); }
     std::string address() const { return view().address(); }
-    OvStorage_ObjectKind kind() const noexcept { return view().kind(); }
+    ovstorage_object_kind_t kind() const noexcept { return view().kind(); }
     bool has_size() const noexcept { return view().has_size(); }
     std::uint64_t size() const noexcept { return view().size(); }
     std::string etag() const { return view().etag(); }
-    OvStorage_EtagStrength etag_strength() const noexcept
+    ovstorage_etag_strength_t etag_strength() const noexcept
     {
         return view().etag_strength();
     }
@@ -559,7 +604,7 @@ public:
     {
         return view().versioned_address();
     }
-    std::optional<OvStorage_AccessOps> effective_permissions() const noexcept
+    std::optional<ovstorage_access_ops_t> effective_permissions() const noexcept
     {
         return view().effective_permissions();
     }
@@ -573,34 +618,34 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_info_destroy(handle_);
+            ovstorage_destroy_info(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_Info* handle_ = nullptr;
+    ovstorage_info_t* handle_ = nullptr;
 };
 
 inline Info InfoView::clone() const
 {
-    return Info(ovstorage_info_clone(handle_));
+    return Info(ovstorage_clone_info(handle_));
 }
 
 class Bytes {
 public:
     Bytes() = default;
-    explicit Bytes(OvStorage_Bytes bytes) : bytes_(bytes) {}
+    explicit Bytes(ovstorage_bytes_t bytes) : bytes_(bytes) {}
 
-    ~Bytes() { ovstorage_bytes_destroy(&bytes_); }
+    ~Bytes() { ovstorage_destroy_bytes(&bytes_); }
     Bytes(const Bytes&) = delete;
     Bytes& operator=(const Bytes&) = delete;
 
-    Bytes(Bytes&& other) noexcept : bytes_(std::exchange(other.bytes_, OvStorage_Bytes{})) {}
+    Bytes(Bytes&& other) noexcept : bytes_(std::exchange(other.bytes_, ovstorage_bytes_t{})) {}
     Bytes& operator=(Bytes&& other) noexcept
     {
         if (this != &other) {
-            ovstorage_bytes_destroy(&bytes_);
-            bytes_ = std::exchange(other.bytes_, OvStorage_Bytes{});
+            ovstorage_destroy_bytes(&bytes_);
+            bytes_ = std::exchange(other.bytes_, ovstorage_bytes_t{});
         }
         return *this;
     }
@@ -616,7 +661,7 @@ public:
     }
 
 private:
-    OvStorage_Bytes bytes_{};
+    ovstorage_bytes_t bytes_{};
 };
 
 /// Move-only owner for a C pull-stream producer. `next` and `drop` are called
@@ -628,8 +673,8 @@ public:
     WriteStream() = default;
     WriteStream(
         void* state,
-        OvStorage_WriteStreamNext next,
-        OvStorage_WriteStreamDrop drop) noexcept
+        ovstorage_write_stream_next_t next,
+        ovstorage_write_stream_drop_t drop) noexcept
         : stream_{state, next, drop}
     {
     }
@@ -638,14 +683,14 @@ public:
     WriteStream(const WriteStream&) = delete;
     WriteStream& operator=(const WriteStream&) = delete;
     WriteStream(WriteStream&& other) noexcept
-        : stream_(std::exchange(other.stream_, OvStorage_WriteStream{}))
+        : stream_(std::exchange(other.stream_, ovstorage_write_stream_t{}))
     {
     }
     WriteStream& operator=(WriteStream&& other) noexcept
     {
         if (this != &other) {
             reset();
-            stream_ = std::exchange(other.stream_, OvStorage_WriteStream{});
+            stream_ = std::exchange(other.stream_, ovstorage_write_stream_t{});
         }
         return *this;
     }
@@ -655,9 +700,9 @@ public:
         return stream_.next != nullptr && stream_.drop != nullptr;
     }
 
-    OvStorage_WriteStream release() noexcept
+    ovstorage_write_stream_t release() noexcept
     {
-        return std::exchange(stream_, OvStorage_WriteStream{});
+        return std::exchange(stream_, ovstorage_write_stream_t{});
     }
 
 private:
@@ -666,20 +711,20 @@ private:
         if (stream_.drop != nullptr) {
             stream_.drop(stream_.state);
         }
-        stream_ = OvStorage_WriteStream{};
+        stream_ = ovstorage_write_stream_t{};
     }
 
-    OvStorage_WriteStream stream_{};
+    ovstorage_write_stream_t stream_{};
 };
 
 /// Move-only direct-upload plan. Every view returned by this object remains
 /// valid only until it is moved or destroyed. Before executing a redirect,
 /// apply the freshness, URL-scope, operation, credential-header, and body-range
-/// checks documented on `OvStorage_WriteRedirect`.
+/// checks documented on `ovstorage_write_redirect_t`.
 class WriteRedirectBatch {
 public:
     WriteRedirectBatch() = default;
-    explicit WriteRedirectBatch(OvStorage_WriteRedirectBatch* handle)
+    explicit WriteRedirectBatch(ovstorage_write_redirect_batch_t* handle)
         : handle_(handle)
     {
     }
@@ -700,7 +745,7 @@ public:
         return *this;
     }
 
-    const OvStorage_WriteRedirectBatch* get() const noexcept { return handle_; }
+    const ovstorage_write_redirect_batch_t* get() const noexcept { return handle_; }
     std::span<const std::byte> continuation() const noexcept
     {
         if (handle_ == nullptr || handle_->continuation == nullptr) {
@@ -714,7 +759,7 @@ public:
     {
         return handle_ == nullptr ? 0 : handle_->redirects_len;
     }
-    const OvStorage_WriteRedirect* at(std::size_t index) const noexcept
+    const ovstorage_write_redirect_t* at(std::size_t index) const noexcept
     {
         return handle_ == nullptr || index >= handle_->redirects_len
             ? nullptr
@@ -725,12 +770,12 @@ private:
     void reset() noexcept
     {
         if (handle_ != nullptr) {
-            ovstorage_write_redirect_batch_destroy(handle_);
+            ovstorage_destroy_write_redirect_batch(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_WriteRedirectBatch* handle_ = nullptr;
+    ovstorage_write_redirect_batch_t* handle_ = nullptr;
 };
 
 /// One captured HTTP response supplied to `LayerHandle::continue_write`.
@@ -740,9 +785,46 @@ struct RedirectResult {
     std::vector<std::uint8_t> captured_body;
 };
 
+/// Fields requested by stat or for each listing entry. The backend may return
+/// additional fields.
+enum class InfoFields : std::uint32_t {
+    none = 0,
+    size = OVSTORAGE_INFO_FIELD_SIZE,
+    mtime = OVSTORAGE_INFO_FIELD_MTIME,
+    etag = OVSTORAGE_INFO_FIELD_ETAG,
+    version = OVSTORAGE_INFO_FIELD_VERSION,
+    content_type = OVSTORAGE_INFO_FIELD_CONTENT_TYPE,
+    permissions = OVSTORAGE_INFO_FIELD_PERMISSIONS,
+    user_metadata = OVSTORAGE_INFO_FIELD_USER_METADATA,
+    system_metadata = OVSTORAGE_INFO_FIELD_SYSTEM_METADATA,
+    checksums = OVSTORAGE_INFO_FIELD_CHECKSUMS,
+    modified_by = OVSTORAGE_INFO_FIELD_MODIFIED_BY,
+    all = OVSTORAGE_INFO_FIELDS_ALL,
+};
+
+constexpr InfoFields operator|(InfoFields lhs, InfoFields rhs) noexcept
+{
+    return static_cast<InfoFields>(static_cast<ovstorage_info_fields_t>(lhs) |
+                                   static_cast<ovstorage_info_fields_t>(rhs));
+}
+
+constexpr InfoFields operator&(InfoFields lhs, InfoFields rhs) noexcept
+{
+    return static_cast<InfoFields>(static_cast<ovstorage_info_fields_t>(lhs) &
+                                   static_cast<ovstorage_info_fields_t>(rhs));
+}
+
 struct ReadOptions {
     std::optional<std::uint64_t> range_start;
     std::optional<std::uint64_t> range_end_inclusive;
+    /// Expected opaque ETag; a mismatch returns PreconditionFailed.
+    std::optional<std::string> if_match_etag;
+    /// Host-side cap measured on the ranged payload. `read_bytes` and the
+    /// aggregating `read_stream` fail with ReadCapExceeded above the cap;
+    /// this error is not retryable. Exactly at the cap succeeds.
+    /// `read_into` applies the smaller of this cap and its buffer's size.
+    /// `read_local_file` and `get_latest_version` forward the cap only.
+    std::optional<std::uint64_t> max_bytes;
 };
 
 /// Options shared by `LayerHandle::copy` and `rename`.
@@ -777,10 +859,16 @@ struct CopyOptions {
 /// `size_hint` is honored by `write_stream` and `write_redirect`. `write`
 /// knows the length of the buffer it was handed and uses that, so a hint
 /// there is ignored.
+///
+/// `checkpoint_message` annotates the version the write creates; see
+/// `ovstorage_write_options_t::checkpoint_message` for where each kind of
+/// backend keeps it. `std::nullopt` sends none, and an empty string is sent
+/// as an empty message.
 struct WriteOptions {
     bool no_overwrite = false;
     std::optional<std::string> if_match_etag;
     std::optional<std::uint64_t> size_hint;
+    std::optional<std::string> checkpoint_message;
 };
 
 /// One continuation turn: either final object metadata (`is_done()`) or a new
@@ -817,25 +905,19 @@ private:
     WriteRedirectBatch redirects_;
 };
 
+/// A subscription always starts from "now"; there is no resume position.
+/// A backend that needs a reconnect token to keep one subscription alive
+/// holds it privately and reports a `Lapsed` event when continuity cannot
+/// be maintained, at which point the caller relists.
 struct WatchDirectoryOptions {
     bool recursive = false;
     bool include_metadata_changes = true;
-    std::vector<std::uint8_t> since;
-    /// Resume from `since` even when it is empty.
-    ///
-    /// A backend may mint a zero-length cursor, and emptiness alone cannot
-    /// tell that apart from having no cursor at all — so without this a
-    /// caller handed one replays the entire change history instead of
-    /// resuming. A non-empty `since` resumes whether or not this is set,
-    /// which is the same rule the C struct's `has_since` follows, so the
-    /// two hosts agree by construction.
-    bool has_since = false;
     std::uint64_t poll_interval_ms = 0;
 };
 
 class BackendChangeEvent {
 public:
-    explicit BackendChangeEvent(const OvStorage_BackendChangeEvent& event)
+    explicit BackendChangeEvent(const ovstorage_backend_change_event_t& event)
         : kind_(event.kind)
         , address_(event.address == nullptr ? "" : event.address)
         , change_kind_(event.change_kind)
@@ -849,14 +931,11 @@ public:
         , has_since_unix_nanos_(event.has_since_unix_nanos)
         , since_unix_nanos_(event.since_unix_nanos)
     {
-        if (event.cursor != nullptr && event.cursor_len != 0) {
-            cursor_.assign(event.cursor, event.cursor + event.cursor_len);
-        }
     }
 
-    OvStorage_BackendChangeEventKind kind() const noexcept { return kind_; }
+    ovstorage_backend_change_event_kind_t kind() const noexcept { return kind_; }
     const std::string& address() const noexcept { return address_; }
-    OvStorage_ChangeKind change_kind() const noexcept { return change_kind_; }
+    ovstorage_change_kind_t change_kind() const noexcept { return change_kind_; }
     const std::string& etag() const noexcept { return etag_; }
     const std::string& version() const noexcept { return version_; }
     bool has_size() const noexcept { return has_size_; }
@@ -878,13 +957,12 @@ public:
     {
         return since_unix_nanos_;
     }
-    std::span<const std::uint8_t> cursor() const noexcept { return cursor_; }
 
 private:
-    OvStorage_BackendChangeEventKind kind_ =
-        OvStorage_BackendChangeEventKind_Lapsed;
+    ovstorage_backend_change_event_kind_t kind_ =
+        OVSTORAGE_BACKEND_CHANGE_EVENT_KIND_LAPSED;
     std::string address_;
-    OvStorage_ChangeKind change_kind_ = OvStorage_ChangeKind_Modified;
+    ovstorage_change_kind_t change_kind_ = OVSTORAGE_CHANGE_KIND_MODIFIED;
     std::string etag_;
     std::string version_;
     bool has_size_ = false;
@@ -894,13 +972,12 @@ private:
     std::uint64_t at_unix_nanos_ = 0;
     bool has_since_unix_nanos_ = false;
     std::uint64_t since_unix_nanos_ = 0;
-    std::vector<std::uint8_t> cursor_;
 };
 
 class LocalDelegate {
 public:
     LocalDelegate() = default;
-    explicit LocalDelegate(OvStorage_LocalDelegate* handle) : handle_(handle) {}
+    explicit LocalDelegate(ovstorage_local_delegate_t* handle) : handle_(handle) {}
 
     ~LocalDelegate() { reset(); }
     LocalDelegate(const LocalDelegate&) = delete;
@@ -921,7 +998,7 @@ public:
 
     std::string path() const
     {
-        const char* p = ovstorage_local_delegate_path(handle_);
+        const char* p = ovstorage_get_local_delegate_path(handle_);
         return p == nullptr ? std::string{} : std::string(p);
     }
 
@@ -933,179 +1010,119 @@ public:
     /// so a view cannot escape an unnamed delegate.
     InfoView info() const & noexcept
     {
-        return InfoView(ovstorage_local_delegate_info(handle_));
+        return InfoView(ovstorage_get_local_delegate_info(handle_));
     }
     InfoView info() const && = delete;
+
+    /// Whether the producer attached a lease: the file at `path()` is then
+    /// left unchanged by ovstorage, and may be mapped read-only, until this
+    /// delegate is destroyed. The one exception is a `hub_cache` lease a hub
+    /// reconnect dropped and that could not be re-acquired (logged at warn
+    /// and counted in `ovstorage_hub_cache_lease_lost_total`): this still
+    /// reports true, but the hub may evict the file. False means the path
+    /// names the live source file (see `ovstorage_local_delegate_t` in
+    /// ovstorage.h).
+    bool is_pinned() const noexcept
+    {
+        return ovstorage_is_local_delegate_pinned(handle_);
+    }
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_local_delegate_destroy(handle_);
+            ovstorage_destroy_local_delegate(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_LocalDelegate* handle_ = nullptr;
+    ovstorage_local_delegate_t* handle_ = nullptr;
 };
 
 class AccessDecision {
 public:
     AccessDecision() = default;
-    explicit AccessDecision(OvStorage_AccessDecision decision) : decision_(decision) {}
+    explicit AccessDecision(ovstorage_access_decision_t decision) : decision_(decision) {}
 
-    ~AccessDecision() { ovstorage_access_decision_clear(&decision_); }
+    ~AccessDecision() { ovstorage_clear_access_decision(&decision_); }
     AccessDecision(const AccessDecision&) = delete;
     AccessDecision& operator=(const AccessDecision&) = delete;
 
     AccessDecision(AccessDecision&& other) noexcept
-        : decision_(std::exchange(other.decision_, OvStorage_AccessDecision{}))
+        : decision_(std::exchange(other.decision_, ovstorage_access_decision_t{}))
     {
     }
     AccessDecision& operator=(AccessDecision&& other) noexcept
     {
         if (this != &other) {
-            ovstorage_access_decision_clear(&decision_);
-            decision_ = std::exchange(other.decision_, OvStorage_AccessDecision{});
+            ovstorage_clear_access_decision(&decision_);
+            decision_ = std::exchange(other.decision_, ovstorage_access_decision_t{});
         }
         return *this;
     }
 
     bool allowed() const noexcept { return decision_.allowed; }
-    OvStorage_AccessOps denied_ops() const noexcept { return decision_.denied_ops; }
+    ovstorage_access_ops_t denied_ops() const noexcept { return decision_.denied_ops; }
     std::string reason() const
     {
         return decision_.reason == nullptr ? std::string{} : std::string(decision_.reason);
     }
 
 private:
-    OvStorage_AccessDecision decision_{};
+    ovstorage_access_decision_t decision_{};
 };
 
+/// A listing collected from the entry stream: the entries buffered so far
+/// and whether the stream still had more when the requested bound was
+/// reached. There is no continuation token; a truncated listing is a prefix
+/// of the directory, never the whole of it, and `list_stream` is the way to
+/// observe every entry without buffering.
 class List {
 public:
     List() = default;
-    explicit List(OvStorage_List* handle) : handle_(handle) {}
-
-    ~List() { reset(); }
     List(const List&) = delete;
     List& operator=(const List&) = delete;
+    List(List&&) noexcept = default;
+    List& operator=(List&&) noexcept = default;
 
-    List(List&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
-    List& operator=(List&& other) noexcept
-    {
-        if (this != &other) {
-            reset();
-            handle_ = std::exchange(other.handle_, nullptr);
-        }
-        return *this;
-    }
+    std::size_t size() const noexcept { return items_.size(); }
 
-    std::size_t size() const noexcept { return handle_ == nullptr ? 0 : handle_->len; }
-
-    std::string next_page_token() const
-    {
-        const char* token = handle_ == nullptr ? nullptr : handle_->next_page_token;
-        return token == nullptr ? std::string{} : std::string(token);
-    }
+    /// `true` when the collection stopped at `max_results` with the stream
+    /// still open. `size()` is then a prefix of the listing.
+    bool truncated() const noexcept { return truncated_; }
 
     std::string address(std::size_t index) const
     {
-        const char* value =
-            handle_ == nullptr || handle_->items == nullptr ||
-                    index >= handle_->len
-            ? nullptr
-            : handle_->items[index].address;
-        return value == nullptr ? std::string{} : std::string(value);
+        return index >= items_.size() ? std::string{} : items_[index].address();
     }
 
     InfoView info(std::size_t index) const noexcept
     {
-        return InfoView(
-            handle_ == nullptr || handle_->items == nullptr ||
-                    index >= handle_->len
-                ? nullptr
-                : &handle_->items[index]);
+        return InfoView(index >= items_.size() ? nullptr : items_[index].get());
     }
+
+    /// Take ownership of the collected entries.
+    std::vector<Info> take() noexcept { return std::move(items_); }
+
+    void push(Info entry) { items_.push_back(std::move(entry)); }
+    void mark_truncated() noexcept { truncated_ = true; }
 
 private:
-    void reset()
-    {
-        if (handle_ != nullptr) {
-            ovstorage_list_destroy(handle_);
-            handle_ = nullptr;
-        }
-    }
-
-    OvStorage_List* handle_ = nullptr;
+    std::vector<Info> items_;
+    bool truncated_ = false;
 };
 
-class VersionList {
-public:
-    VersionList() = default;
-    explicit VersionList(OvStorage_VersionList* handle) : handle_(handle) {}
-
-    ~VersionList() { reset(); }
-    VersionList(const VersionList&) = delete;
-    VersionList& operator=(const VersionList&) = delete;
-
-    VersionList(VersionList&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
-    VersionList& operator=(VersionList&& other) noexcept
-    {
-        if (this != &other) {
-            reset();
-            handle_ = std::exchange(other.handle_, nullptr);
-        }
-        return *this;
-    }
-
-    std::size_t size() const noexcept { return handle_ == nullptr ? 0 : handle_->len; }
-
-    std::string next_page_token() const
-    {
-        const char* token = handle_ == nullptr ? nullptr : handle_->next_page_token;
-        return token == nullptr ? std::string{} : std::string(token);
-    }
-
-    std::string address(std::size_t index) const
-    {
-        const char* value =
-            handle_ == nullptr || handle_->items == nullptr ||
-                    index >= handle_->len
-            ? nullptr
-            : handle_->items[index].address;
-        return value == nullptr ? std::string{} : std::string(value);
-    }
-
-    InfoView info(std::size_t index) const noexcept
-    {
-        return InfoView(
-            handle_ == nullptr || handle_->items == nullptr ||
-                    index >= handle_->len
-                ? nullptr
-                : &handle_->items[index]);
-    }
-
-private:
-    void reset()
-    {
-        if (handle_ != nullptr) {
-            ovstorage_version_list_destroy(handle_);
-            handle_ = nullptr;
-        }
-    }
-
-    OvStorage_VersionList* handle_ = nullptr;
-};
+/// `list_versions` collects into the same shape as `list`.
+using VersionList = List;
 
 class UpdateMetadataOptions {
 public:
-    UpdateMetadataOptions() : handle_(ovstorage_update_metadata_options_create()) {}
+    UpdateMetadataOptions() : handle_(ovstorage_create_update_metadata_options()) {}
 
     ~UpdateMetadataOptions()
     {
         if (handle_ != nullptr) {
-            ovstorage_update_metadata_options_destroy(handle_);
+            ovstorage_destroy_update_metadata_options(handle_);
         }
     }
 
@@ -1124,10 +1141,10 @@ public:
         }
         std::string key_string(key);
         std::string value_string(value);
-        OvStorage_Error error{};
-        auto status = ovstorage_update_metadata_options_set(
+        ovstorage_error_t error{};
+        auto status = ovstorage_set_metadata_option(
             handle_, key_string.c_str(), value_string.c_str(), &error);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(error));
         }
         return Result<void>::success();
@@ -1139,19 +1156,19 @@ public:
             return detail::invalid_c_input_result<void>(bad);
         }
         std::string key_string(key);
-        OvStorage_Error error{};
+        ovstorage_error_t error{};
         auto status =
-            ovstorage_update_metadata_options_remove(handle_, key_string.c_str(), &error);
-        if (status != OvStorage_Status_Ok) {
+            ovstorage_remove_metadata_option(handle_, key_string.c_str(), &error);
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(error));
         }
         return Result<void>::success();
     }
 
-    const OvStorage_UpdateMetadataOptions* get() const noexcept { return handle_; }
+    const ovstorage_update_metadata_options_t* get() const noexcept { return handle_; }
 
 private:
-    OvStorage_UpdateMetadataOptions* handle_ = nullptr;
+    ovstorage_update_metadata_options_t* handle_ = nullptr;
 };
 
 struct ConnectionAttributePatch {
@@ -1168,7 +1185,7 @@ struct ConnectionAttributePatch {
 // Builder types (`ConfigValue`, `SecretValue`, `SecretBundle`,
 // `ConnectionRequest`) wrap the opaque C builder handles. Their
 // `release()` method extracts the raw `*mut` and transfers ownership to
-// the consumer (the C ABI's `_add_connection` /
+// the consumer (the C ABI's `_add_connection` / `_replace_connection` /
 // `_update_connection_credentials` / `stack_add_connection` thunks).
 // After `release()`, the C++ wrapper does not own the handle and its
 // destructor is a no-op.
@@ -1182,7 +1199,7 @@ struct ConnectionAttributePatch {
 // C-side null/0 semantics).
 //
 // `Capabilities` is a thin value wrapper over the flat
-// `OvStorage_Capabilities` struct. Default-constructs with all fields
+// `ovstorage_capabilities_t` struct. Default-constructs with all fields
 // zeroed.
 
 class Capabilities {
@@ -1194,8 +1211,8 @@ public:
     /// claimed, and an accessor cannot tell that apart from a real answer.
     Capabilities() noexcept { std::memset(&caps_, 0, sizeof(caps_)); }
 
-    OvStorage_Capabilities* raw() noexcept { return &caps_; }
-    const OvStorage_Capabilities& raw() const noexcept { return caps_; }
+    ovstorage_capabilities_t* raw() noexcept { return &caps_; }
+    const ovstorage_capabilities_t& raw() const noexcept { return caps_; }
 
     // Write preconditions and mechanics.
     bool supports_if_match_write() const noexcept { return caps_.supports_if_match_write; }
@@ -1208,6 +1225,7 @@ public:
     bool supports_write_stream() const noexcept { return caps_.supports_write_stream; }
     bool supports_write_redirect() const noexcept { return caps_.supports_write_redirect; }
     bool supports_delete() const noexcept { return caps_.supports_delete; }
+    bool supports_if_match_delete() const noexcept { return caps_.supports_if_match_delete; }
     bool supports_copy() const noexcept { return caps_.supports_copy; }
     bool supports_rename() const noexcept { return caps_.supports_rename; }
     bool supports_list() const noexcept { return caps_.supports_list; }
@@ -1235,16 +1253,15 @@ public:
         return caps_.populates_effective_permissions_on_stat;
     }
 
-    bool watch_directory_resumable() const noexcept { return caps_.watch_directory_resumable; }
-    const OvStorage_ChangeKindSet& watch_directory_kinds() const noexcept
+    const ovstorage_change_kind_set_t& watch_directory_kinds() const noexcept
     {
         return caps_.watch_directory_kinds;
     }
 
-    std::optional<OvStorage_VersionListOrder> version_list_order() const noexcept
+    std::optional<ovstorage_version_list_order_t> version_list_order() const noexcept
     {
         return caps_.has_version_list_order
-            ? std::optional<OvStorage_VersionListOrder>(caps_.version_list_order)
+            ? std::optional<ovstorage_version_list_order_t>(caps_.version_list_order)
             : std::nullopt;
     }
 
@@ -1263,7 +1280,7 @@ public:
     }
 
 private:
-    OvStorage_Capabilities caps_{};
+    ovstorage_capabilities_t caps_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1279,23 +1296,23 @@ public:
         if (detail::invalid_c_input({{"value", s}})) {
             return ConfigValue(nullptr);
         }
-        auto* h = ovstorage_config_value_create_string(s.c_str());
+        auto* h = ovstorage_create_config_value_from_string(s.c_str());
         return ConfigValue(h);
     }
     static ConfigValue int_(std::int64_t v)
     {
-        return ConfigValue(ovstorage_config_value_create_int(v));
+        return ConfigValue(ovstorage_create_config_value_from_int(v));
     }
     static ConfigValue bool_(bool v)
     {
-        return ConfigValue(ovstorage_config_value_create_bool(v));
+        return ConfigValue(ovstorage_create_config_value_from_bool(v));
     }
     static ConfigValue toml(std::string toml)
     {
         if (detail::invalid_c_input({{"toml", toml}})) {
             return ConfigValue(nullptr);
         }
-        return ConfigValue(ovstorage_config_value_create_toml(toml.c_str()));
+        return ConfigValue(ovstorage_create_config_value_from_toml(toml.c_str()));
     }
 
     ~ConfigValue() { reset(); }
@@ -1317,36 +1334,36 @@ public:
     /// Transfer ownership to a consumer (e.g.
     /// `connection_request_add_config`). Caller is responsible for the
     /// returned pointer afterward.
-    OvStorage_ConfigValue* release() noexcept
+    ovstorage_config_value_t* release() noexcept
     {
         return std::exchange(handle_, nullptr);
     }
 
-    OvStorage_ConfigValue* raw() const noexcept { return handle_; }
+    ovstorage_config_value_t* raw() const noexcept { return handle_; }
 
     /// Wrap a raw handle. Takes ownership.
-    explicit ConfigValue(OvStorage_ConfigValue* handle) : handle_(handle) {}
+    explicit ConfigValue(ovstorage_config_value_t* handle) : handle_(handle) {}
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_config_value_destroy(handle_);
+            ovstorage_destroy_config_value(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_ConfigValue* handle_ = nullptr;
+    ovstorage_config_value_t* handle_ = nullptr;
 };
 
 class SecretValue {
 public:
     static SecretValue bytes(const std::uint8_t* data, std::size_t len)
     {
-        return SecretValue(ovstorage_secret_value_create_bytes(data, len));
+        return SecretValue(ovstorage_create_secret_value_from_bytes(data, len));
     }
     static SecretValue file(const std::uint8_t* data, std::size_t len)
     {
-        return SecretValue(ovstorage_secret_value_create_file(data, len));
+        return SecretValue(ovstorage_create_secret_value_from_file(data, len));
     }
     static SecretValue oauth_token(
         const std::uint8_t* token, std::size_t token_len,
@@ -1356,7 +1373,7 @@ public:
         bool has_refresh = refresh != nullptr;
         bool has_expires_at = expires_at_unix_nanos.has_value();
         std::uint64_t expires_at = expires_at_unix_nanos.value_or(0);
-        return SecretValue(ovstorage_secret_value_create_oauth_token(
+        return SecretValue(ovstorage_create_secret_value_from_oauth_token(
             token, token_len,
             refresh, refresh_len, has_refresh,
             expires_at, has_expires_at));
@@ -1365,12 +1382,12 @@ public:
         const std::uint8_t* cert_pem, std::size_t cert_len,
         const std::uint8_t* key_pem, std::size_t key_len)
     {
-        return SecretValue(ovstorage_secret_value_create_mtls_cert_pair(
+        return SecretValue(ovstorage_create_secret_value_from_mtls_cert_pair(
             cert_pem, cert_len, key_pem, key_len));
     }
     static SecretValue system_identity()
     {
-        return SecretValue(ovstorage_secret_value_create_system_identity());
+        return SecretValue(ovstorage_create_secret_value_for_system_identity());
     }
 
     ~SecretValue() { reset(); }
@@ -1389,31 +1406,31 @@ public:
         return *this;
     }
 
-    OvStorage_SecretValue* release() noexcept
+    ovstorage_secret_value_t* release() noexcept
     {
         return std::exchange(handle_, nullptr);
     }
-    OvStorage_SecretValue* raw() const noexcept { return handle_; }
+    ovstorage_secret_value_t* raw() const noexcept { return handle_; }
 
     /// Wrap a raw handle. Takes ownership.
-    explicit SecretValue(OvStorage_SecretValue* handle) : handle_(handle) {}
+    explicit SecretValue(ovstorage_secret_value_t* handle) : handle_(handle) {}
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_secret_value_destroy(handle_);
+            ovstorage_destroy_secret_value(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_SecretValue* handle_ = nullptr;
+    ovstorage_secret_value_t* handle_ = nullptr;
 };
 
 class SecretBundle {
 public:
-    SecretBundle() : handle_(ovstorage_secret_bundle_create()) {}
+    SecretBundle() : handle_(ovstorage_create_secret_bundle()) {}
     /// Wrap a raw, non-null handle. Takes ownership.
-    explicit SecretBundle(OvStorage_SecretBundle* handle) : handle_(handle) {}
+    explicit SecretBundle(ovstorage_secret_bundle_t* handle) : handle_(handle) {}
     ~SecretBundle() { reset(); }
     SecretBundle(const SecretBundle&) = delete;
     SecretBundle& operator=(const SecretBundle&) = delete;
@@ -1438,8 +1455,8 @@ public:
             return false;
         }
         std::string key_string(key);
-        OvStorage_SecretValue* raw = value.release();
-        bool ok = ovstorage_secret_bundle_add(handle_, key_string.c_str(), raw);
+        ovstorage_secret_value_t* raw = value.release();
+        bool ok = ovstorage_add_secret_to_secret_bundle(handle_, key_string.c_str(), raw);
         if (!ok && raw != nullptr) {
             // Recover ownership so it gets destroyed normally.
             value = SecretValue(raw);
@@ -1447,22 +1464,22 @@ public:
         return ok;
     }
 
-    OvStorage_SecretBundle* release() noexcept
+    ovstorage_secret_bundle_t* release() noexcept
     {
         return std::exchange(handle_, nullptr);
     }
 
-    OvStorage_SecretBundle* raw() const noexcept { return handle_; }
+    ovstorage_secret_bundle_t* raw() const noexcept { return handle_; }
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_secret_bundle_destroy(handle_);
+            ovstorage_destroy_secret_bundle(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_SecretBundle* handle_ = nullptr;
+    ovstorage_secret_bundle_t* handle_ = nullptr;
 };
 
 class ConnectionRequest {
@@ -1474,7 +1491,7 @@ public:
         : handle_(
               detail::invalid_c_input({{"backend_kind", backend_kind}})
                   ? nullptr
-                  : ovstorage_connection_request_create(backend_kind.c_str()))
+                  : ovstorage_create_connection_request(backend_kind.c_str()))
     {
     }
     ~ConnectionRequest() { reset(); }
@@ -1501,15 +1518,15 @@ public:
         if (detail::invalid_c_input({{"display_name", display_name}})) {
             return;
         }
-        ovstorage_connection_request_set_display_name(handle_, display_name.c_str());
+        ovstorage_set_connection_request_display_name(handle_, display_name.c_str());
     }
     void clear_display_name()
     {
-        ovstorage_connection_request_set_display_name(handle_, nullptr);
+        ovstorage_set_connection_request_display_name(handle_, nullptr);
     }
     void set_persist(bool persist)
     {
-        ovstorage_connection_request_set_persist(handle_, persist);
+        ovstorage_set_connection_request_persist(handle_, persist);
     }
     bool add_config(std::string_view key, ConfigValue&& value)
     {
@@ -1517,8 +1534,8 @@ public:
             return false;
         }
         std::string key_string(key);
-        OvStorage_ConfigValue* raw = value.release();
-        bool ok = ovstorage_connection_request_add_config(handle_, key_string.c_str(), raw);
+        ovstorage_config_value_t* raw = value.release();
+        bool ok = ovstorage_add_config_to_connection_request(handle_, key_string.c_str(), raw);
         if (!ok && raw != nullptr) {
             value = ConfigValue(raw);
         }
@@ -1530,8 +1547,8 @@ public:
             return false;
         }
         std::string key_string(key);
-        OvStorage_SecretValue* raw = value.release();
-        bool ok = ovstorage_connection_request_add_credential(handle_, key_string.c_str(), raw);
+        ovstorage_secret_value_t* raw = value.release();
+        bool ok = ovstorage_add_credential_to_connection_request(handle_, key_string.c_str(), raw);
         if (!ok && raw != nullptr) {
             value = SecretValue(raw);
         }
@@ -1539,20 +1556,21 @@ public:
     }
 
     /// Transfer ownership of the underlying builder to the consuming call
-    /// (`Stack::add_connection` / `LayerHandle::add_connection`). After
+    /// (`Stack::add_connection` / `LayerHandle::add_connection` /
+    /// `LayerHandle::replace_connection`). After
     /// `release()`, this wrapper's destructor is a no-op; the consuming C
     /// function NULLs the slot it is passed through exactly when it takes
     /// the builder, so the raw pointer is only still live if it declined.
-    OvStorage_ConnectionRequest* release() noexcept
+    ovstorage_connection_request_t* release() noexcept
     {
         return std::exchange(handle_, nullptr);
     }
 
-    OvStorage_ConnectionRequest* raw() const noexcept { return handle_; }
+    ovstorage_connection_request_t* raw() const noexcept { return handle_; }
 
     /// Adopt a raw builder. Used to recover ownership from a consuming call
     /// that the C ABI documents as NOT having consumed it.
-    explicit ConnectionRequest(OvStorage_ConnectionRequest* handle) noexcept
+    explicit ConnectionRequest(ovstorage_connection_request_t* handle) noexcept
         : handle_(handle)
     {
     }
@@ -1561,11 +1579,11 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_connection_request_destroy(handle_);
+            ovstorage_destroy_connection_request(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_ConnectionRequest* handle_ = nullptr;
+    ovstorage_connection_request_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -1575,7 +1593,7 @@ private:
 class Connection {
 public:
     Connection() = default;
-    explicit Connection(OvStorage_Connection* handle) : handle_(handle) {}
+    explicit Connection(ovstorage_connection_t* handle) : handle_(handle) {}
     ~Connection() { reset(); }
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -1592,7 +1610,7 @@ public:
         return *this;
     }
 
-    const OvStorage_Connection* get() const noexcept { return handle_; }
+    const ovstorage_connection_t* get() const noexcept { return handle_; }
 
     std::string id() const { return cstring(handle_ == nullptr ? nullptr : handle_->id); }
     std::string backend_kind() const
@@ -1603,16 +1621,16 @@ public:
     {
         return cstring(handle_ == nullptr ? nullptr : handle_->display_name);
     }
-    OvStorage_ConnectionSourceKind source_kind() const noexcept
+    ovstorage_connection_source_kind_t source_kind() const noexcept
     {
         return handle_ == nullptr
-            ? OvStorage_ConnectionSourceKind_Runtime
+            ? OVSTORAGE_CONNECTION_SOURCE_KIND_RUNTIME
             : handle_->source_kind;
     }
-    OvStorage_ConnectionAuthStateKind auth_state_kind() const noexcept
+    ovstorage_connection_auth_state_kind_t auth_state_kind() const noexcept
     {
         return handle_ == nullptr
-            ? OvStorage_ConnectionAuthStateKind_Anonymous
+            ? OVSTORAGE_CONNECTION_AUTH_STATE_KIND_ANONYMOUS
             : handle_->auth_state_kind;
     }
     Capabilities capabilities() const
@@ -1650,6 +1668,24 @@ public:
         return std::string(handle_->owning_target);
     }
 
+    /// Access mode stored by the Layer; `std::nullopt` when it stores none.
+    std::optional<std::string> access_mode() const
+    {
+        if (handle_ == nullptr || handle_->access_mode == nullptr) {
+            return std::nullopt;
+        }
+        return std::string(handle_->access_mode);
+    }
+
+    /// Visibility stored by the Layer; `std::nullopt` when it stores none.
+    std::optional<bool> visible() const
+    {
+        if (handle_ == nullptr || !handle_->has_visible) {
+            return std::nullopt;
+        }
+        return handle_->visible;
+    }
+
     // Auth-state payloads. Each returns a value only for the variant
     // `auth_state_kind()` names; the C snapshot may leave an inactive
     // variant's fields populated, so these gate on the kind rather than on
@@ -1659,7 +1695,7 @@ public:
     /// rejection reads `PermissionDenied` and a broker outage reads
     /// `Transient`, which is the distinction that decides whether retrying
     /// can help.
-    std::optional<OvStorage_Status> auth_failed_code() const noexcept
+    std::optional<ovstorage_status_t> auth_failed_code() const noexcept
     {
         if (!is_auth_failed()) return std::nullopt;
         return handle_->auth_failed_code;
@@ -1667,6 +1703,9 @@ public:
     /// `AuthFailed`: the fine-grained plugin error-code name behind
     /// `auth_failed_code()`, for one `"CredentialExpired"` where the status
     /// only says `PermissionDenied`.
+    /// `"AuthRequired"`, `"AuthExpired"`, and `"AuthCancelled"` are stable C ABI
+    /// identifiers whose exact spellings will not change, as promised by
+    /// `ovstorage_get_error_code_name` in `ovstorage.h`.
     std::optional<std::string> auth_failed_code_name() const
     {
         if (!is_auth_failed() || handle_->auth_failed_code_name == nullptr) {
@@ -1709,13 +1748,13 @@ public:
     /// `AwaitingAuth`: why authentication is pending. The remedies differ
     /// per variant, so a caller that collapses them to "needs auth" prompts
     /// a user who cannot fix anything.
-    std::optional<OvStorage_AuthReason> awaiting_auth_reason() const noexcept
+    std::optional<ovstorage_auth_reason_t> awaiting_auth_reason() const noexcept
     {
         if (!is_awaiting_auth()) return std::nullopt;
         return handle_->awaiting_auth_reason;
     }
     /// `AwaitingAuth`: free-form detail, present only for
-    /// `OvStorage_AuthReason_Unknown`.
+    /// `OVSTORAGE_AUTH_REASON_UNKNOWN`.
     std::optional<std::string> awaiting_auth_unknown_details() const
     {
         if (!is_awaiting_auth() ||
@@ -1730,19 +1769,19 @@ private:
     {
         return handle_ != nullptr &&
             handle_->auth_state_kind ==
-                OvStorage_ConnectionAuthStateKind_AuthFailed;
+                OVSTORAGE_CONNECTION_AUTH_STATE_KIND_AUTH_FAILED;
     }
     bool is_authenticated() const noexcept
     {
         return handle_ != nullptr &&
             handle_->auth_state_kind ==
-                OvStorage_ConnectionAuthStateKind_Authenticated;
+                OVSTORAGE_CONNECTION_AUTH_STATE_KIND_AUTHENTICATED;
     }
     bool is_awaiting_auth() const noexcept
     {
         return handle_ != nullptr &&
             handle_->auth_state_kind ==
-                OvStorage_ConnectionAuthStateKind_AwaitingAuth;
+                OVSTORAGE_CONNECTION_AUTH_STATE_KIND_AWAITING_AUTH;
     }
 
     static std::string cstring(const char* p)
@@ -1752,17 +1791,17 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_connection_destroy(handle_);
+            ovstorage_destroy_connection(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_Connection* handle_ = nullptr;
+    ovstorage_connection_t* handle_ = nullptr;
 };
 
 class ConnectionList {
 public:
     ConnectionList() = default;
-    explicit ConnectionList(OvStorage_ConnectionList* handle) : handle_(handle) {}
+    explicit ConnectionList(ovstorage_connection_list_t* handle) : handle_(handle) {}
     ~ConnectionList() { reset(); }
     ConnectionList(const ConnectionList&) = delete;
     ConnectionList& operator=(const ConnectionList&) = delete;
@@ -1782,7 +1821,7 @@ public:
     std::size_t size() const noexcept { return handle_ == nullptr ? 0 : handle_->len; }
     /// Returns a borrowed pointer to the i-th connection. Lifetime is
     /// tied to the list handle — do NOT delete or destroy it.
-    const OvStorage_Connection* item_at(std::size_t i) const noexcept
+    const ovstorage_connection_t* item_at(std::size_t i) const noexcept
     {
         return handle_ == nullptr || handle_->items == nullptr ||
                 i >= handle_->len
@@ -1794,11 +1833,52 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_connection_list_destroy(handle_);
+            ovstorage_destroy_connection_list(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_ConnectionList* handle_ = nullptr;
+    ovstorage_connection_list_t* handle_ = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// ConnectionChange (owned connection-watch event)
+// ---------------------------------------------------------------------------
+
+/// Adopts the C event's owned payloads and copies its borrowed removal strings.
+/// Move the value or take its payload to retain it beyond the observer call.
+class ConnectionChange {
+public:
+    explicit ConnectionChange(const ovstorage_connection_change_event_t& event)
+        : kind_(event.kind), snapshot_(event.snapshot), connection_(event.connection),
+          removed_id_(event.removed_id != nullptr ? event.removed_id : ""),
+          removed_owning_target_(event.removed_owning_target != nullptr
+              ? std::optional<std::string>(event.removed_owning_target)
+              : std::nullopt)
+    {
+    }
+    ConnectionChange(const ConnectionChange&) = delete;
+    ConnectionChange& operator=(const ConnectionChange&) = delete;
+    ConnectionChange(ConnectionChange&&) noexcept = default;
+    ConnectionChange& operator=(ConnectionChange&&) noexcept = default;
+
+    ovstorage_connection_change_kind_t kind() const noexcept { return kind_; }
+    const ConnectionList& snapshot() const noexcept { return snapshot_; }
+    ConnectionList take_snapshot() noexcept { return std::move(snapshot_); }
+    const Connection& connection() const noexcept { return connection_; }
+    Connection take_connection() noexcept { return std::move(connection_); }
+    const std::string& removed_id() const noexcept { return removed_id_; }
+    const std::optional<std::string>& removed_owning_target() const noexcept
+    {
+        return removed_owning_target_;
+    }
+
+private:
+    ovstorage_connection_change_kind_t kind_;
+    // Adopt both owned pointers before copying any potentially allocating strings.
+    ConnectionList snapshot_;
+    Connection connection_;
+    std::string removed_id_;
+    std::optional<std::string> removed_owning_target_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1808,7 +1888,7 @@ private:
 class AuthEvent {
 public:
     AuthEvent() = default;
-    explicit AuthEvent(OvStorage_AuthEvent* handle) : handle_(handle) {}
+    explicit AuthEvent(ovstorage_auth_event_t* handle) : handle_(handle) {}
     ~AuthEvent() { reset(); }
     AuthEvent(const AuthEvent&) = delete;
     AuthEvent& operator=(const AuthEvent&) = delete;
@@ -1825,17 +1905,17 @@ public:
         return *this;
     }
 
-    OvStorage_AuthEventKind kind() const noexcept
+    ovstorage_auth_event_kind_t kind() const noexcept
     {
         return handle_ == nullptr
-            ? OvStorage_AuthEventKind_Cancelled
+            ? OVSTORAGE_AUTH_EVENT_KIND_CANCELLED
             : handle_->kind;
     }
 
     std::optional<std::string> open_browser_url() const
     {
         const char* p =
-            kind() == OvStorage_AuthEventKind_OpenBrowser
+            kind() == OVSTORAGE_AUTH_EVENT_KIND_OPEN_BROWSER
             ? handle_->as.open_browser.url
             : nullptr;
         return p == nullptr ? std::nullopt : std::optional<std::string>(p);
@@ -1844,7 +1924,7 @@ public:
     /// stops being usable. Zero when the C ABI reports no expiry.
     std::uint64_t open_browser_expires_at_unix_nanos() const noexcept
     {
-        return kind() == OvStorage_AuthEventKind_OpenBrowser
+        return kind() == OVSTORAGE_AUTH_EVENT_KIND_OPEN_BROWSER
             ? handle_->as.open_browser.expires_at_unix_nanos
             : 0;
     }
@@ -1855,7 +1935,7 @@ public:
     std::optional<std::string> device_code_user_code() const
     {
         const char* p =
-            kind() == OvStorage_AuthEventKind_DeviceCode
+            kind() == OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE
             ? handle_->as.device_code.user_code
             : nullptr;
         return p == nullptr ? std::nullopt : std::optional<std::string>(p);
@@ -1863,36 +1943,36 @@ public:
     std::optional<std::string> device_code_verification_url() const
     {
         const char* p =
-            kind() == OvStorage_AuthEventKind_DeviceCode
+            kind() == OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE
             ? handle_->as.device_code.verification_url
             : nullptr;
         return p == nullptr ? std::nullopt : std::optional<std::string>(p);
     }
     std::uint64_t device_code_expires_at_unix_nanos() const noexcept
     {
-        return kind() == OvStorage_AuthEventKind_DeviceCode
+        return kind() == OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE
             ? handle_->as.device_code.expires_at_unix_nanos
             : 0;
     }
     std::uint64_t device_code_interval_nanos() const noexcept
     {
-        return kind() == OvStorage_AuthEventKind_DeviceCode
+        return kind() == OVSTORAGE_AUTH_EVENT_KIND_DEVICE_CODE
             ? handle_->as.device_code.interval_nanos
             : 0;
     }
     std::optional<std::string> progress_message() const
     {
         const char* p =
-            kind() == OvStorage_AuthEventKind_Progress
+            kind() == OVSTORAGE_AUTH_EVENT_KIND_PROGRESS
             ? handle_->as.progress.message
             : nullptr;
         return p == nullptr ? std::nullopt : std::optional<std::string>(p);
     }
     /// Returns a borrowed pointer to the inner Connection for the
     /// Succeeded variant. Null otherwise. Lifetime tied to the event.
-    const OvStorage_Connection* succeeded_connection() const noexcept
+    const ovstorage_connection_t* succeeded_connection() const noexcept
     {
-        return kind() == OvStorage_AuthEventKind_Succeeded
+        return kind() == OVSTORAGE_AUTH_EVENT_KIND_SUCCEEDED
             ? handle_->as.succeeded.connection
             : nullptr;
     }
@@ -1903,8 +1983,8 @@ public:
     /// event -- safe to call at most once per event.
     std::optional<SecretBundle> take_succeeded_credentials() noexcept
     {
-        OvStorage_SecretBundle* taken =
-            ovstorage_auth_event_take_succeeded_credentials(handle_);
+        ovstorage_secret_bundle_t* taken =
+            ovstorage_take_succeeded_credentials(handle_);
         return taken == nullptr ? std::nullopt
                                  : std::optional<SecretBundle>(
                                        std::in_place, taken);
@@ -1912,16 +1992,16 @@ public:
     std::optional<std::string> failed_error_message() const
     {
         const char* p =
-            kind() == OvStorage_AuthEventKind_Failed
+            kind() == OVSTORAGE_AUTH_EVENT_KIND_FAILED
             ? handle_->as.failed.message
             : nullptr;
         return p == nullptr ? std::nullopt : std::optional<std::string>(p);
     }
-    OvStorage_Status failed_error_code() const noexcept
+    ovstorage_status_t failed_error_code() const noexcept
     {
-        return kind() == OvStorage_AuthEventKind_Failed
+        return kind() == OVSTORAGE_AUTH_EVENT_KIND_FAILED
             ? handle_->as.failed.code
-            : OvStorage_Status_Ok;
+            : OVSTORAGE_STATUS_OK;
     }
     /// The fine-grained plugin error-code name behind
     /// `failed_error_code()`. The coarse status folds an expired
@@ -1929,10 +2009,13 @@ public:
     /// identity provider onto neighbouring buckets; this names which it
     /// was, which is the difference between re-prompting a user and
     /// retrying.
+    /// `"AuthRequired"`, `"AuthExpired"`, and `"AuthCancelled"` are stable C ABI
+    /// identifiers whose exact spellings will not change, as promised by
+    /// `ovstorage_get_error_code_name` in `ovstorage.h`.
     std::optional<std::string> failed_error_code_name() const
     {
         const char* p =
-            kind() == OvStorage_AuthEventKind_Failed
+            kind() == OVSTORAGE_AUTH_EVENT_KIND_FAILED
             ? handle_->as.failed.code_name
             : nullptr;
         return p == nullptr ? std::nullopt : std::optional<std::string>(p);
@@ -1942,11 +2025,11 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_auth_event_destroy(handle_);
+            ovstorage_destroy_auth_event(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_AuthEvent* handle_ = nullptr;
+    ovstorage_auth_event_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -1956,7 +2039,7 @@ private:
 class RootInfo {
 public:
     RootInfo() = default;
-    explicit RootInfo(OvStorage_RootInfo* handle) : handle_(handle) {}
+    explicit RootInfo(ovstorage_root_info_t* handle) : handle_(handle) {}
     ~RootInfo() { reset(); }
     RootInfo(const RootInfo&) = delete;
     RootInfo& operator=(const RootInfo&) = delete;
@@ -1970,7 +2053,7 @@ public:
         return *this;
     }
 
-    const OvStorage_RootInfo* get() const noexcept { return handle_; }
+    const ovstorage_root_info_t* get() const noexcept { return handle_; }
 
     std::string root() const { return cstring(handle_ == nullptr ? nullptr : handle_->root); }
     std::string layer_kind() const
@@ -1995,10 +2078,10 @@ public:
     }
 
     bool visible() const noexcept { return handle_ != nullptr && handle_->visible; }
-    OvStorage_AddressVisibility visibility() const noexcept
+    ovstorage_address_visibility_t visibility() const noexcept
     {
         return handle_ == nullptr
-            ? OvStorage_AddressVisibility_Visible
+            ? OVSTORAGE_ADDRESS_VISIBILITY_VISIBLE
             : handle_->visibility;
     }
 
@@ -2029,24 +2112,24 @@ public:
     /// `MaterializeOnly` means a one-kilobyte window pulls the whole
     /// object, so a caller weighing `read_bytes` with a window against
     /// `read_local_file` needs this rather than guessing from the scheme.
-    OvStorage_RangeReadStrategy range_read_strategy() const noexcept
+    ovstorage_range_read_strategy_t range_read_strategy() const noexcept
     {
         return handle_ == nullptr
-            ? OvStorage_RangeReadStrategy_Unsupported
+            ? OVSTORAGE_RANGE_READ_STRATEGY_UNSUPPORTED
             : handle_->range_read_strategy;
     }
 
-    OvStorage_RouteSourceKind source_kind() const noexcept
+    ovstorage_route_source_kind_t source_kind() const noexcept
     {
         return handle_ == nullptr
-            ? OvStorage_RouteSourceKind_Static
+            ? OVSTORAGE_ROUTE_SOURCE_KIND_STATIC
             : handle_->source_kind;
     }
-    OvStorage_ConfigLayer source_static_layer() const noexcept
+    ovstorage_config_layer_t source_static_layer() const noexcept
     {
         return handle_ == nullptr ||
-                handle_->source_kind != OvStorage_RouteSourceKind_Static
-            ? OvStorage_ConfigLayer_Programmatic
+                handle_->source_kind != OVSTORAGE_ROUTE_SOURCE_KIND_STATIC
+            ? OVSTORAGE_CONFIG_LAYER_PROGRAMMATIC
             : handle_->source_static_layer;
     }
     std::string source_connection_id() const
@@ -2054,9 +2137,9 @@ public:
         return cstring(
             handle_ != nullptr &&
                     (handle_->source_kind ==
-                         OvStorage_RouteSourceKind_ConnectionContributed ||
+                         OVSTORAGE_ROUTE_SOURCE_KIND_CONNECTION_CONTRIBUTED ||
                      handle_->source_kind ==
-                         OvStorage_RouteSourceKind_BrokerDelivered)
+                         OVSTORAGE_ROUTE_SOURCE_KIND_BROKER_DELIVERED)
                 ? handle_->source_connection_id
                 : nullptr);
     }
@@ -2065,7 +2148,7 @@ public:
         return cstring(
             handle_ != nullptr &&
                     handle_->source_kind ==
-                        OvStorage_RouteSourceKind_BrokerDelivered
+                        OVSTORAGE_ROUTE_SOURCE_KIND_BROKER_DELIVERED
                 ? handle_->source_broker_principal
                 : nullptr);
     }
@@ -2073,41 +2156,41 @@ public:
     {
         return cstring(
             handle_ != nullptr &&
-                    handle_->source_kind == OvStorage_RouteSourceKind_Alias
+                    handle_->source_kind == OVSTORAGE_ROUTE_SOURCE_KIND_ALIAS
                 ? handle_->source_alias_to
                 : nullptr);
     }
-    OvStorage_AliasSourceKind source_alias_source_kind() const noexcept
+    ovstorage_alias_source_kind_t source_alias_source_kind() const noexcept
     {
         return handle_ != nullptr &&
-                handle_->source_kind == OvStorage_RouteSourceKind_Alias
+                handle_->source_kind == OVSTORAGE_ROUTE_SOURCE_KIND_ALIAS
             ? handle_->source_alias_source_kind
-            : OvStorage_AliasSourceKind_Runtime;
+            : OVSTORAGE_ALIAS_SOURCE_KIND_RUNTIME;
     }
-    OvStorage_ConfigLayer source_alias_source_static_layer() const noexcept
+    ovstorage_config_layer_t source_alias_source_static_layer() const noexcept
     {
         return handle_ != nullptr &&
-                handle_->source_kind == OvStorage_RouteSourceKind_Alias &&
+                handle_->source_kind == OVSTORAGE_ROUTE_SOURCE_KIND_ALIAS &&
                 handle_->source_alias_source_kind ==
-                    OvStorage_AliasSourceKind_Static
+                    OVSTORAGE_ALIAS_SOURCE_KIND_STATIC
             ? handle_->source_alias_source_static_layer
-            : OvStorage_ConfigLayer_Programmatic;
+            : OVSTORAGE_CONFIG_LAYER_PROGRAMMATIC;
     }
     bool source_alias_source_runtime_persisted() const noexcept
     {
         return handle_ != nullptr &&
-            handle_->source_kind == OvStorage_RouteSourceKind_Alias &&
+            handle_->source_kind == OVSTORAGE_ROUTE_SOURCE_KIND_ALIAS &&
             handle_->source_alias_source_kind ==
-                OvStorage_AliasSourceKind_Runtime &&
+                OVSTORAGE_ALIAS_SOURCE_KIND_RUNTIME &&
             handle_->source_alias_source_runtime_persisted;
     }
     std::string source_alias_source_broker_principal() const
     {
         return cstring(
             handle_ != nullptr &&
-                    handle_->source_kind == OvStorage_RouteSourceKind_Alias &&
+                    handle_->source_kind == OVSTORAGE_ROUTE_SOURCE_KIND_ALIAS &&
                     handle_->source_alias_source_kind ==
-                        OvStorage_AliasSourceKind_BrokerDelivered
+                        OVSTORAGE_ALIAS_SOURCE_KIND_BROKER_DELIVERED
                 ? handle_->source_alias_source_broker_principal
                 : nullptr);
     }
@@ -2116,18 +2199,18 @@ public:
     {
         return handle_ != nullptr && handle_->has_alias_state;
     }
-    OvStorage_AliasStateKind alias_state_kind() const noexcept
+    ovstorage_alias_state_kind_t alias_state_kind() const noexcept
     {
         return handle_ != nullptr && handle_->has_alias_state
             ? handle_->alias_state_kind
-            : OvStorage_AliasStateKind_Live;
+            : OVSTORAGE_ALIAS_STATE_KIND_LIVE;
     }
     std::string alias_state_chain_too_long_reason() const
     {
         return cstring(
             handle_ != nullptr && handle_->has_alias_state &&
                     handle_->alias_state_kind ==
-                        OvStorage_AliasStateKind_ChainTooLong
+                        OVSTORAGE_ALIAS_STATE_KIND_CHAIN_TOO_LONG
                 ? handle_->alias_state_chain_too_long_reason
                 : nullptr);
     }
@@ -2162,6 +2245,41 @@ public:
         return {reinterpret_cast<const std::byte*>(data), len};
     }
 
+    /// Borrowed view of the services associated with this root; filter by
+    /// `transport` and `kind`. Empty if it has none. Valid only while this
+    /// RootInfo (or the owning RootInfoList) lives.
+    std::span<const ovstorage_service_entry_t> services() const noexcept
+    {
+        if (handle_ == nullptr || handle_->services == nullptr) {
+            return {};
+        }
+        return {handle_->services, handle_->services_len};
+    }
+
+    /// When the provider last obtained `services()`, in nanoseconds since
+    /// the Unix epoch; 0 when it never did.
+    std::uint64_t services_refreshed_at_unix_nanos() const noexcept
+    {
+        return handle_ == nullptr ? 0 : handle_->services_refreshed_at_unix_nanos;
+    }
+
+    /// True when a whole-object read of this root serves the object's own
+    /// bytes in place, so the delegate a read hands back names the source
+    /// file and a cache in front of the route has nothing to hold. Reported
+    /// by the producer, never inferred, and false for a brokered or remote
+    /// route.
+    bool reads_in_place() const noexcept
+    {
+        return handle_ != nullptr && handle_->reads_in_place;
+    }
+
+    /// True when addresses match this root with ASCII case folding, as its
+    /// provider reports it.
+    bool case_insensitive() const noexcept
+    {
+        return handle_ != nullptr && handle_->case_insensitive;
+    }
+
 private:
     static std::string cstring(const char* p)
     {
@@ -2170,17 +2288,17 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_root_info_destroy(handle_);
+            ovstorage_destroy_root_info(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_RootInfo* handle_ = nullptr;
+    ovstorage_root_info_t* handle_ = nullptr;
 };
 
 class RootInfoList {
 public:
     RootInfoList() = default;
-    explicit RootInfoList(OvStorage_RootInfoList* handle) : handle_(handle) {}
+    explicit RootInfoList(ovstorage_root_info_list_t* handle) : handle_(handle) {}
     ~RootInfoList() { reset(); }
     RootInfoList(const RootInfoList&) = delete;
     RootInfoList& operator=(const RootInfoList&) = delete;
@@ -2200,7 +2318,7 @@ public:
     std::size_t size() const noexcept { return handle_ == nullptr ? 0 : handle_->len; }
     /// Returns a borrowed pointer to the i-th root. Lifetime is tied to
     /// the list handle — do NOT delete or destroy it.
-    const OvStorage_RootInfo* item_at(std::size_t i) const noexcept
+    const ovstorage_root_info_t* item_at(std::size_t i) const noexcept
     {
         return handle_ == nullptr || handle_->items == nullptr ||
                 i >= handle_->len
@@ -2212,11 +2330,11 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_root_info_list_destroy(handle_);
+            ovstorage_destroy_root_info_list(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_RootInfoList* handle_ = nullptr;
+    ovstorage_root_info_list_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -2230,7 +2348,7 @@ private:
 class KindDescriptorList {
 public:
     KindDescriptorList() = default;
-    explicit KindDescriptorList(OvStorage_KindDescriptorList* handle) : handle_(handle) {}
+    explicit KindDescriptorList(ovstorage_kind_descriptor_list_t* handle) : handle_(handle) {}
     ~KindDescriptorList() { reset(); }
     KindDescriptorList(const KindDescriptorList&) = delete;
     KindDescriptorList& operator=(const KindDescriptorList&) = delete;
@@ -2247,29 +2365,29 @@ public:
         return *this;
     }
 
-    std::size_t size() const noexcept { return ovstorage_kind_descriptor_list_len(handle_); }
+    std::size_t size() const noexcept { return ovstorage_get_kind_descriptor_list_len(handle_); }
 
     /// `layer_type` of item `i`: 0=Backend, 1=Wrapper, 2=Router, -1 if
     /// out of range.
     std::int32_t layer_type(std::size_t i) const noexcept
     {
-        return ovstorage_kind_descriptor_list_item_layer_type(handle_, i);
+        return ovstorage_get_kind_descriptor_list_item_layer_type(handle_, i);
     }
 
     /// The (non-NUL-terminated) `kind` slice of item `i`, copied into a
     /// `std::string`. Empty if out of range.
-    std::string kind(std::size_t i) const { return slice(ovstorage_kind_descriptor_list_item_kind, i); }
+    std::string kind(std::size_t i) const { return slice(ovstorage_get_kind_descriptor_list_item_kind, i); }
 
     /// The (non-NUL-terminated) `display_name` slice of item `i`, copied
     /// into a `std::string`. Empty if out of range.
     std::string display_name(std::size_t i) const
     {
-        return slice(ovstorage_kind_descriptor_list_item_display_name, i);
+        return slice(ovstorage_get_kind_descriptor_list_item_display_name, i);
     }
 
 private:
     std::string slice(
-        const char* (*accessor)(const OvStorage_KindDescriptorList*, std::size_t, std::size_t*),
+        const char* (*accessor)(const ovstorage_kind_descriptor_list_t*, std::size_t, std::size_t*),
         std::size_t i) const
     {
         std::size_t len = 0;
@@ -2282,11 +2400,11 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_kind_descriptor_list_destroy(handle_);
+            ovstorage_destroy_kind_descriptor_list(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_KindDescriptorList* handle_ = nullptr;
+    ovstorage_kind_descriptor_list_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -2295,7 +2413,7 @@ private:
 
 class CancelToken {
 public:
-    CancelToken() : handle_(ovstorage_cancel_token_create()) {}
+    CancelToken() : handle_(ovstorage_create_cancel_token()) {}
 
     ~CancelToken() { reset(); }
     CancelToken(const CancelToken&) = delete;
@@ -2317,18 +2435,18 @@ public:
     void cancel() const noexcept
     {
         if (handle_ != nullptr) {
-            ovstorage_cancel_token_cancel(handle_);
+            ovstorage_request_cancellation(handle_);
         }
     }
 
     bool is_canceled() const noexcept
     {
-        return handle_ != nullptr && ovstorage_cancel_token_is_canceled(handle_);
+        return handle_ != nullptr && ovstorage_is_cancellation_requested(handle_);
     }
 
-    const OvStorage_CancelToken* get() const noexcept { return handle_; }
+    const ovstorage_cancel_token_t* get() const noexcept { return handle_; }
 
-    static const OvStorage_CancelToken* as_ptr(const CancelToken* token) noexcept
+    static const ovstorage_cancel_token_t* as_ptr(const CancelToken* token) noexcept
     {
         return token == nullptr ? nullptr : token->handle_;
     }
@@ -2337,12 +2455,12 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_cancel_token_destroy(handle_);
+            ovstorage_destroy_cancel_token(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_CancelToken* handle_ = nullptr;
+    ovstorage_cancel_token_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -2846,7 +2964,7 @@ inline fire_and_forget run_into_slot_void(
 /// Drive `t` to completion on the calling thread and return its result.
 ///
 /// Blocks. Must NOT be called from a runtime worker thread — the same
-/// constraint `ovstorage_stack_build` documents, for the same reason: the
+/// constraint `ovstorage_build_stack_sync` documents, for the same reason: the
 /// process-global runtime has a fixed-size pool whose workers run a task to
 /// completion, so a worker that blocks here waiting on work that needs a
 /// worker takes a thread out of the pool for the duration. Enough nested
@@ -2915,12 +3033,12 @@ struct awaiter_state {
     // What the caller receives when a boundary caught an allocation failure
     // and had nothing it could safely build. The thunks report that case by
     // LEAVING this value in place, so it has to name the failure on its own:
-    // `Error{}` defaults to `OvStorage_Status_Ok` with an empty message, which
+    // `Error{}` defaults to `OVSTORAGE_STATUS_OK` with an empty message, which
     // is a failed `Result` whose status claims success.
     //
     // `Internal` rather than `ResourceExhausted`: this ABI documents the
     // latter as a backend quota or capacity limit and reports it as
-    // blind-retryable (`ovstorage_status_is_retryable`), and a host-side
+    // blind-retryable (`ovstorage_is_status_retryable`), and a host-side
     // allocation failure is neither. It is also what `fail_from_observer`
     // already reports for the other host-side failure in this header.
     //
@@ -2929,7 +3047,7 @@ struct awaiter_state {
     // this is the seed a boundary falls back to precisely when allocation is
     // what failed.
     Result<Out> outcome = Result<Out>::failure(
-        Error(OvStorage_Status_Internal, "out of memory"));
+        Error(OVSTORAGE_STATUS_INTERNAL, "out of memory"));
     std::coroutine_handle<typename task<Out>::promise_type> continuation;
     std::atomic<int> state{0};
 };
@@ -3008,7 +3126,7 @@ struct awaiter_base {
     // `noexcept` because the caller is a C frame — the runtime's dispatch pump
     // — and unwinding an exception through one is undefined and would skip the
     // pump's own cleanup. `populate` is where the throwing statement lives:
-    // `Error(const OvStorage_Error&)` copies the C message into a
+    // `Error(const ovstorage_error_t&)` copies the C message into a
     // `std::string`. Every payload type the success branches build is a
     // pointer/POD adopter, so only the error branch can throw.
     //
@@ -3039,7 +3157,7 @@ struct awaiter_base {
     // to choose between the accumulated payload and the failure, so a failed
     // copy must not be able to leave the operation resolving as a SUCCESS
     // carrying a truncated result.
-    static void record_c_error(State& st, const OvStorage_Error& error) noexcept
+    static void record_c_error(State& st, const ovstorage_error_t& error) noexcept
     {
         st.error_seen = true;
         try {
@@ -3068,8 +3186,8 @@ struct awaiter_base {
 // Status callback shape: status + error.
 struct status_awaiter : awaiter_base<void> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3085,9 +3203,9 @@ struct status_awaiter : awaiter_base<void> {
 // Info callback shape: status + Info* + error.
 struct info_awaiter : awaiter_base<Info> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_Info* info,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_info_t* info,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3102,14 +3220,14 @@ struct info_awaiter : awaiter_base<Info> {
 
 struct write_redirect_awaiter : awaiter_base<WriteRedirectBatch> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_WriteRedirectBatch* redirects,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_write_redirect_batch_t* redirects,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
             if (error != nullptr) {
-                ovstorage_write_redirect_batch_destroy(redirects);
+                ovstorage_destroy_write_redirect_batch(redirects);
                 state.outcome =
                     Result<WriteRedirectBatch>::failure(Error(*error));
             } else {
@@ -3122,22 +3240,22 @@ struct write_redirect_awaiter : awaiter_base<WriteRedirectBatch> {
 
 struct write_step_awaiter : awaiter_base<WriteStep> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_Info* info,
-        OvStorage_WriteRedirectBatch* redirects,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_info_t* info,
+        ovstorage_write_redirect_batch_t* redirects,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
             if (error != nullptr) {
-                ovstorage_info_destroy(info);
-                ovstorage_write_redirect_batch_destroy(redirects);
+                ovstorage_destroy_info(info);
+                ovstorage_destroy_write_redirect_batch(redirects);
                 state.outcome = Result<WriteStep>::failure(Error(*error));
             } else if ((info == nullptr) == (redirects == nullptr)) {
-                ovstorage_info_destroy(info);
-                ovstorage_write_redirect_batch_destroy(redirects);
+                ovstorage_destroy_info(info);
+                ovstorage_destroy_write_redirect_batch(redirects);
                 state.outcome = Result<WriteStep>::failure(Error(
-                    OvStorage_Status_Internal,
+                    OVSTORAGE_STATUS_INTERNAL,
                     "continue_write returned an invalid result shape"));
             } else if (info != nullptr) {
                 state.outcome = Result<WriteStep>::success(
@@ -3152,18 +3270,18 @@ struct write_step_awaiter : awaiter_base<WriteStep> {
 
 struct read_bytes_awaiter : awaiter_base<std::pair<Bytes, Info>> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_Bytes bytes,
-        OvStorage_Info* info,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_bytes_t bytes,
+        ovstorage_info_t* info,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
             if (error != nullptr) {
                 // Free the bytes payload (if any was sent on the error path)
                 // before the statement that can throw.
-                OvStorage_Bytes copy = bytes;
-                ovstorage_bytes_destroy(&copy);
+                ovstorage_bytes_t copy = bytes;
+                ovstorage_destroy_bytes(&copy);
                 state.outcome =
                     Result<std::pair<Bytes, Info>>::failure(Error(*error));
             } else {
@@ -3174,11 +3292,34 @@ struct read_bytes_awaiter : awaiter_base<std::pair<Bytes, Info>> {
     }
 };
 
+// Read-into callback shape: status + bytes written + Info* + error. The bytes
+// themselves are already in the caller's buffer.
+struct read_into_awaiter : awaiter_base<std::pair<std::size_t, Info>> {
+    static void on_complete(
+        ovstorage_status_t /* status */,
+        std::size_t bytes_written,
+        ovstorage_info_t* info,
+        const ovstorage_error_t* error,
+        void* user_data) noexcept
+    {
+        complete(user_data, [&](auto& state) {
+            if (error != nullptr) {
+                ovstorage_destroy_info(info);
+                state.outcome =
+                    Result<std::pair<std::size_t, Info>>::failure(Error(*error));
+            } else {
+                state.outcome = Result<std::pair<std::size_t, Info>>::success(
+                    std::pair<std::size_t, Info>(bytes_written, Info(info)));
+            }
+        });
+    }
+};
+
 struct local_delegate_awaiter : awaiter_base<LocalDelegate> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_LocalDelegate* delegate,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_local_delegate_t* delegate,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3192,52 +3333,152 @@ struct local_delegate_awaiter : awaiter_base<LocalDelegate> {
     }
 };
 
-struct list_awaiter : awaiter_base<List> {
-    static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_List* list,
-        const OvStorage_Error* error,
+struct list_collect_state : awaiter_state<List> {
+    List collected;
+    /// Entries to keep; zero keeps every entry the stream yields.
+    std::size_t max_entries = 0;
+    bool error_seen = false;
+    bool truncated = false;
+    /// Non-null only when the wrapper owns the token and may cancel it.
+    const ovstorage_cancel_token_t* cancel = nullptr;
+};
+
+/// Collects a streamed listing (`ovstorage_list` / `ovstorage_list_versions`)
+/// into a `List`. Reaching `max_entries` marks the result truncated and
+/// cancels the stream when the wrapper owns its token. A caller-owned token is
+/// never cancelled, so that case drains without retaining further entries.
+struct list_collect_awaiter : awaiter_base<List, list_collect_state> {
+    static void on_entry(
+        const ovstorage_info_t* entry,
+        const ovstorage_error_t* error,
+        bool done,
         void* user_data) noexcept
     {
-        complete(user_data, [&](auto& state) {
-            if (error != nullptr) {
-                state.outcome = Result<List>::failure(Error(*error));
-            } else {
-                state.outcome = Result<List>::success(List(list));
+        auto* st = borrow_state(user_data);
+        if (!done) {
+            if (entry == nullptr || st->error_seen || st->truncated) {
+                return;
             }
-        });
+            if (st->max_entries != 0 && st->collected.size() >= st->max_entries) {
+                st->truncated = true;
+                st->collected.mark_truncated();
+                if (st->cancel != nullptr) {
+                    ovstorage_request_cancellation(st->cancel);
+                }
+                return;
+            }
+            ovstorage_info_t* owned = ovstorage_clone_info(entry);
+            if (owned == nullptr) {
+                fail_collection(st);
+                return;
+            }
+            try {
+                st->collected.push(Info(owned));
+            } catch (...) {
+                // `Info` adopted `owned`, so the failed push released it.
+                fail_collection(st);
+            }
+            return;
+        }
+        if (error != nullptr && !st->error_seen &&
+            !(st->truncated && st->cancel != nullptr &&
+              error->code == OVSTORAGE_STATUS_CANCELLED)) {
+            record_c_error(*st, *error);
+        }
+        auto state = reclaim_state(user_data);
+        if (!state->error_seen) {
+            state->outcome = Result<List>::success(std::move(state->collected));
+        }
+        deliver(state);
+    }
+
+    /// The buffer this collection is assembling is now incomplete: keep the
+    /// seeded out-of-memory outcome and stop keeping entries. A stream using a
+    /// wrapper-owned token is also wound down.
+    static void fail_collection(list_collect_state* st) noexcept
+    {
+        st->error_seen = true;
+        if (st->cancel != nullptr) {
+            ovstorage_request_cancellation(st->cancel);
+        }
     }
 };
 
-struct list_versions_awaiter : awaiter_base<VersionList> {
-    static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_VersionList* list,
-        const OvStorage_Error* error,
+struct list_stream_state : awaiter_state<void> {
+    bool error_seen = false;
+    std::function<void(const InfoView&)> observer;
+    bool observer_failed = false;
+    /// Non-null only when the wrapper owns the token and may cancel it.
+    const ovstorage_cancel_token_t* cancel = nullptr;
+};
+
+/// Delivers every streamed entry to an observer as it arrives; nothing is
+/// retained by the wrapper. The observer runs on the C callback thread and
+/// sees a borrowed view valid only for the call (`InfoView::clone` retains).
+struct list_stream_awaiter : awaiter_base<void, list_stream_state> {
+    static void on_entry(
+        const ovstorage_info_t* entry,
+        const ovstorage_error_t* error,
+        bool done,
         void* user_data) noexcept
     {
-        complete(user_data, [&](auto& state) {
-            if (error != nullptr) {
-                state.outcome = Result<VersionList>::failure(Error(*error));
-            } else {
-                state.outcome = Result<VersionList>::success(VersionList(list));
+        auto* st = borrow_state(user_data);
+        if (entry != nullptr && !done) {
+            try {
+                InfoView view(entry);
+                if (st->observer && !st->observer_failed) {
+                    st->observer(view);
+                }
+            } catch (const std::exception& thrown) {
+                fail_from_observer(st, thrown.what());
+            } catch (...) {
+                fail_from_observer(st, "unknown exception");
             }
-        });
+        }
+        if (error != nullptr && !st->observer_failed) {
+            record_c_error(*st, *error);
+        }
+        if (!done) {
+            return;
+        }
+        auto state = reclaim_state(user_data);
+        if (!state->error_seen) {
+            state->outcome = Result<void>::success();
+        }
+        deliver(state);
+    }
+
+    static void fail_from_observer(
+        list_stream_state* st, const char* what) noexcept
+    {
+        st->observer_failed = true;
+        st->error_seen = true;
+        try {
+            st->outcome = Result<void>::failure(Error(
+                    OVSTORAGE_STATUS_INTERNAL,
+                    std::string("the list entry observer threw: ") + what));
+        } catch (...) {
+            st->outcome = Result<void>::failure(
+                Error(OVSTORAGE_STATUS_INTERNAL, std::string{}));
+        }
+        if (st->cancel != nullptr) {
+            ovstorage_request_cancellation(st->cancel);
+        }
     }
 };
 
 struct check_access_awaiter : awaiter_base<AccessDecision> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_AccessDecision decision,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_access_decision_t decision,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
             if (error != nullptr) {
                 // Released before the statement that can throw.
-                OvStorage_AccessDecision copy = decision;
-                ovstorage_access_decision_clear(&copy);
+                ovstorage_access_decision_t copy = decision;
+                ovstorage_clear_access_decision(&copy);
                 state.outcome = Result<AccessDecision>::failure(Error(*error));
             } else {
                 state.outcome =
@@ -3258,11 +3499,11 @@ template <class T>
 inline Result<T> null_handle_result()
 {
     return Result<T>::failure(Error(
-        OvStorage_Status_InvalidArgument,
+        OVSTORAGE_STATUS_INVALID_ARGUMENT,
         "layer handle is null (moved-from or never built)"));
 }
 
-// `OvStorage_ReadOptions` gates both endpoints behind a single `has_range`
+// `ovstorage_read_options_t` gates both endpoints behind a single `has_range`
 // flag, so an end with no start has no faithful C spelling: marshalling it
 // would send `has_range = false`, and the caller who asked for a bounded
 // window would be handed the whole object. The read verbs reject it up front
@@ -3276,10 +3517,10 @@ inline bool read_range_is_expressible(const ReadOptions& options) noexcept
 inline Error unexpressible_read_range_error()
 {
     return Error(
-        OvStorage_Status_InvalidArgument, "a range end requires a range start");
+        OVSTORAGE_STATUS_INVALID_ARGUMENT, "a range end requires a range start");
 }
 
-// The sibling malformed shape. `OvStorage_ReadOptions` *can* carry an
+// The sibling malformed shape. `ovstorage_read_options_t` *can* carry an
 // inverted window, so unlike the case above this is not a marshalling
 // limit — it is a diagnostics one. `ovc_dispatch_read_start` answers every
 // malformed read with one catch-all `"read arguments are invalid"`, the same
@@ -3298,20 +3539,23 @@ inline bool read_range_is_ordered(const ReadOptions& options) noexcept
 inline Error inverted_read_range_error()
 {
     return Error(
-        OvStorage_Status_InvalidArgument, "a range end precedes its start");
+        OVSTORAGE_STATUS_INVALID_ARGUMENT, "a range end precedes its start");
 }
 
 // Marshal to the C struct. Every read verb keeps the result in its awaiter
 // rather than in a local, because the C entry point takes its address and the
 // awaiter is the storage whose lifetime the wrapper controls.
-inline OvStorage_ReadOptions to_raw_read_options(
+inline ovstorage_read_options_t to_raw_read_options(
     const ReadOptions& options) noexcept
 {
-    OvStorage_ReadOptions raw{};
+    ovstorage_read_options_t raw{};
     raw.has_range = options.range_start.has_value();
     raw.range_start = options.range_start.value_or(0);
     raw.has_range_end = options.range_end_inclusive.has_value();
     raw.range_end_inclusive = options.range_end_inclusive.value_or(0);
+    raw.if_match_etag = options.if_match_etag ? options.if_match_etag->c_str() : nullptr;
+    raw.has_max_bytes = options.max_bytes.has_value();
+    raw.max_bytes = options.max_bytes.value_or(0);
     return raw;
 }
 
@@ -3331,8 +3575,8 @@ struct read_stream_awaiter
     /// `awaiter_base::complete`, because an intermediate fire borrows the
     /// state rather than reclaiming it and returns without delivering.
     static void on_chunk(
-        OvStorage_Bytes chunk,
-        const OvStorage_Error* error,
+        ovstorage_bytes_t chunk,
+        const ovstorage_error_t* error,
         bool done,
         void* user_data) noexcept
     {
@@ -3344,9 +3588,9 @@ struct read_stream_awaiter
             // `insert` allocates — so the release is tied to scope exit
             // rather than sequenced after the accumulate, which a throw
             // would skip. It cannot be sequenced BEFORE the accumulate
-            // either: `data` and `free_ctx` are the same allocation
-            // (`ovstorage_bytes_destroy` frees `free_ctx`), so destroying
-            // first would leave `insert` reading freed memory.
+            // either: `ovstorage_destroy_bytes` uses `free_ctx` to release
+            // the allocation `data` borrows from, so destroying first
+            // would leave `insert` reading freed memory.
             Bytes owned(chunk);
             const auto payload = owned.span();
             try {
@@ -3374,9 +3618,9 @@ struct read_stream_awaiter
 
 struct connection_awaiter : awaiter_base<Connection> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_Connection* connection,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_connection_t* connection,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3392,9 +3636,9 @@ struct connection_awaiter : awaiter_base<Connection> {
 
 struct connection_list_awaiter : awaiter_base<ConnectionList> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_ConnectionList* list,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_connection_list_t* list,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3410,9 +3654,9 @@ struct connection_list_awaiter : awaiter_base<ConnectionList> {
 
 struct root_info_list_awaiter : awaiter_base<RootInfoList> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_RootInfoList* list,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_root_info_list_t* list,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3428,9 +3672,9 @@ struct root_info_list_awaiter : awaiter_base<RootInfoList> {
 
 struct root_info_awaiter : awaiter_base<RootInfo> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_RootInfo* root,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_root_info_t* root,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -3468,8 +3712,8 @@ struct auth_event_drain_awaiter
     /// catches what it can and the qualifier makes anything it misses a
     /// diagnosable abort here rather than undefined behaviour there.
     static void on_event(
-        OvStorage_AuthEvent* event,
-        const OvStorage_Error* error,
+        ovstorage_auth_event_t* event,
+        const ovstorage_error_t* error,
         bool done,
         void* user_data) noexcept
     {
@@ -3492,7 +3736,7 @@ struct auth_event_drain_awaiter
                 fail_from_observer(st, "unknown exception");
             }
         }
-        if (error != nullptr) {
+        if (error != nullptr && !st->observer_failed) {
             record_c_error(*st, *error);
         }
         if (!done) {
@@ -3516,13 +3760,13 @@ struct auth_event_drain_awaiter
         st->error_seen = true;
         try {
             st->outcome = Result<std::vector<AuthEvent>>::failure(Error(
-                OvStorage_Status_Internal,
+                OVSTORAGE_STATUS_INTERNAL,
                 std::string("the auth event observer threw: ") + what));
         } catch (...) {
             // Even building the message failed. Report without one rather
             // than let this escape into the C frame.
             st->outcome = Result<std::vector<AuthEvent>>::failure(
-                Error(OvStorage_Status_Internal, std::string{}));
+                Error(OVSTORAGE_STATUS_INTERNAL, std::string{}));
         }
     }
 };
@@ -3532,14 +3776,14 @@ struct watch_event_state : awaiter_state<void> {
     std::function<void(const BackendChangeEvent&)> observer;
     bool observer_failed = false;
     /// Non-null only when the wrapper owns the token and may cancel it.
-    const OvStorage_CancelToken* cancel = nullptr;
+    const ovstorage_cancel_token_t* cancel = nullptr;
 };
 
 struct watch_event_awaiter
     : awaiter_base<void, watch_event_state> {
     static void on_event(
-        const OvStorage_BackendChangeEvent* event,
-        const OvStorage_Error* error,
+        const ovstorage_backend_change_event_t* event,
+        const ovstorage_error_t* error,
         bool done,
         void* user_data) noexcept
     {
@@ -3576,14 +3820,87 @@ struct watch_event_awaiter
         st->error_seen = true;
         try {
             st->outcome = Result<void>::failure(Error(
-                    OvStorage_Status_Internal,
+                    OVSTORAGE_STATUS_INTERNAL,
                     std::string("the watch event observer threw: ") + what));
         } catch (...) {
             st->outcome = Result<void>::failure(
-                Error(OvStorage_Status_Internal, std::string{}));
+                Error(OVSTORAGE_STATUS_INTERNAL, std::string{}));
         }
         if (st->cancel != nullptr) {
-            ovstorage_cancel_token_cancel(st->cancel);
+            ovstorage_request_cancellation(st->cancel);
+        }
+    }
+};
+
+// Private, unstable bridge to the matching C sources. These helpers belong
+// to the connection-watch implementation, not the public C API.
+extern "C" {
+void* ovc_connection_watch_cancel_create(const ovstorage_cancel_token_t* parent);
+const ovstorage_cancel_token_t* ovc_connection_watch_cancel_token(const void* owner);
+void ovc_connection_watch_cancel_destroy(void* owner);
+}
+
+struct connection_watch_state : awaiter_state<void> {
+    bool error_seen = false;
+    std::function<void(ConnectionChange&)> observer;
+    bool observer_failed = false;
+    std::unique_ptr<void, decltype(&ovc_connection_watch_cancel_destroy)>
+        cancel_scope{nullptr, &ovc_connection_watch_cancel_destroy};
+    const ovstorage_cancel_token_t* cancel = nullptr;
+};
+
+struct connection_watch_awaiter
+    : awaiter_base<void, connection_watch_state> {
+    static void on_change(
+        const ovstorage_connection_change_event_t* event,
+        const ovstorage_error_t* error,
+        bool done,
+        void* user_data) noexcept
+    {
+        auto* st = borrow_state(user_data);
+        if (event != nullptr) {
+            try {
+                ConnectionChange value(*event);
+                if (st->observer && !st->observer_failed) {
+                    st->observer(value);
+                }
+            } catch (const std::exception& thrown) {
+                fail_from_observer(st, thrown.what());
+            } catch (...) {
+                fail_from_observer(st, "unknown exception");
+            }
+        }
+        if (error != nullptr && !st->observer_failed) {
+            record_c_error(*st, *error);
+        }
+        if (!done) {
+            return;
+        }
+        auto state = reclaim_state(user_data);
+        if (!state->error_seen) {
+            state->outcome = Result<void>::success();
+        }
+        deliver(state);
+    }
+
+    static void fail_from_observer(
+        connection_watch_state* st, const char* what) noexcept
+    {
+        if (st->observer_failed) {
+            return;
+        }
+        st->observer_failed = true;
+        st->error_seen = true;
+        try {
+            st->outcome = Result<void>::failure(Error(
+                OVSTORAGE_STATUS_INTERNAL,
+                std::string("the connection watch observer threw: ") + what));
+        } catch (...) {
+            st->outcome = Result<void>::failure(
+                Error(OVSTORAGE_STATUS_INTERNAL, std::string{}));
+        }
+        if (st->cancel != nullptr) {
+            ovstorage_request_cancellation(st->cancel);
         }
     }
 };
@@ -3594,45 +3911,48 @@ struct watch_event_awaiter
 // weakening that looks identical in review. `stack_build_awaiter` is asserted
 // beside its own definition, below `LayerHandle`.
 static_assert(noexcept(status_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr)),
               "status_awaiter::on_complete must be noexcept");
 static_assert(noexcept(info_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "info_awaiter::on_complete must be noexcept");
 static_assert(noexcept(write_redirect_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "write_redirect_awaiter::on_complete must be noexcept");
 static_assert(noexcept(write_step_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr, nullptr)),
               "write_step_awaiter::on_complete must be noexcept");
 static_assert(noexcept(read_bytes_awaiter::on_complete(
-                  OvStorage_Status_Ok, OvStorage_Bytes{}, nullptr, nullptr,
+                  OVSTORAGE_STATUS_OK, ovstorage_bytes_t{}, nullptr, nullptr,
                   nullptr)),
               "read_bytes_awaiter::on_complete must be noexcept");
+static_assert(noexcept(read_into_awaiter::on_complete(
+                  OVSTORAGE_STATUS_OK, 0, nullptr, nullptr, nullptr)),
+              "read_into_awaiter::on_complete must be noexcept");
 static_assert(noexcept(local_delegate_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "local_delegate_awaiter::on_complete must be noexcept");
-static_assert(noexcept(list_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
-              "list_awaiter::on_complete must be noexcept");
-static_assert(noexcept(list_versions_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
-              "list_versions_awaiter::on_complete must be noexcept");
+static_assert(noexcept(list_collect_awaiter::on_entry(
+                  nullptr, nullptr, true, nullptr)),
+              "list_collect_awaiter::on_entry must be noexcept");
+static_assert(noexcept(list_stream_awaiter::on_entry(
+                  nullptr, nullptr, true, nullptr)),
+              "list_stream_awaiter::on_entry must be noexcept");
 static_assert(noexcept(check_access_awaiter::on_complete(
-                  OvStorage_Status_Ok, OvStorage_AccessDecision{}, nullptr,
+                  OVSTORAGE_STATUS_OK, ovstorage_access_decision_t{}, nullptr,
                   nullptr)),
               "check_access_awaiter::on_complete must be noexcept");
 static_assert(noexcept(read_stream_awaiter::on_chunk(
-                  OvStorage_Bytes{}, nullptr, true, nullptr)),
+                  ovstorage_bytes_t{}, nullptr, true, nullptr)),
               "read_stream_awaiter::on_chunk must be noexcept");
 static_assert(noexcept(connection_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "connection_awaiter::on_complete must be noexcept");
 static_assert(noexcept(connection_list_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "connection_list_awaiter::on_complete must be noexcept");
 static_assert(noexcept(root_info_list_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "root_info_list_awaiter::on_complete must be noexcept");
 static_assert(noexcept(auth_event_drain_awaiter::on_event(
                   nullptr, nullptr, true, nullptr)),
@@ -3640,6 +3960,9 @@ static_assert(noexcept(auth_event_drain_awaiter::on_event(
 static_assert(noexcept(watch_event_awaiter::on_event(
                   nullptr, nullptr, true, nullptr)),
               "watch_event_awaiter::on_event must be noexcept");
+static_assert(noexcept(connection_watch_awaiter::on_change(
+                  nullptr, nullptr, true, nullptr)),
+              "connection_watch_awaiter::on_change must be noexcept");
 
 } // namespace detail
 
@@ -3651,7 +3974,7 @@ class Plugin; // fwd
 
 class Registry {
 public:
-    Registry() : handle_(ovstorage_registry_create()) {}
+    Registry() : handle_(ovstorage_create_registry()) {}
 
     ~Registry() { reset(); }
     Registry(const Registry&) = delete;
@@ -3673,17 +3996,17 @@ public:
     /// (and any Stack built from it) needs the plugin's kinds.
     Result<void> add_plugin(const Plugin& plugin);
 
-    const OvStorage_Registry* get() const noexcept { return handle_; }
+    const ovstorage_registry_t* get() const noexcept { return handle_; }
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_registry_destroy(handle_);
+            ovstorage_destroy_registry(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_Registry* handle_ = nullptr;
+    ovstorage_registry_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -3693,7 +4016,7 @@ private:
 class Plugin {
 public:
     Plugin() = default;
-    explicit Plugin(OvStorage_Plugin* handle) : handle_(handle) {}
+    explicit Plugin(ovstorage_plugin_t* handle) : handle_(handle) {}
 
     ~Plugin() { reset(); }
     Plugin(const Plugin&) = delete;
@@ -3717,11 +4040,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"path", path}})) {
             return detail::invalid_c_input_result<Plugin>(bad);
         }
-        OvStorage_Plugin* h = nullptr;
-        OvStorage_Error err{};
+        ovstorage_plugin_t* h = nullptr;
+        ovstorage_error_t err{};
         auto status =
             ovstorage_load_plugin(path.c_str(), allow_test_plugins, &h, &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<Plugin>::failure(take_error(err));
         }
         return Result<Plugin>::success(Plugin(h));
@@ -3736,34 +4059,34 @@ public:
         if (auto bad = detail::invalid_c_input({{"path", path}})) {
             return detail::invalid_c_input_result<KindDescriptorList>(bad);
         }
-        OvStorage_KindDescriptorList* h = nullptr;
-        OvStorage_Error err{};
+        ovstorage_kind_descriptor_list_t* h = nullptr;
+        ovstorage_error_t err{};
         auto status =
             ovstorage_inspect_plugin(path.c_str(), allow_test_plugins, &h, &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<KindDescriptorList>::failure(take_error(err));
         }
         return Result<KindDescriptorList>::success(KindDescriptorList(h));
     }
 
-    const OvStorage_Plugin* get() const noexcept { return handle_; }
+    const ovstorage_plugin_t* get() const noexcept { return handle_; }
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_plugin_destroy(handle_);
+            ovstorage_destroy_plugin(handle_);
             handle_ = nullptr;
         }
     }
-    OvStorage_Plugin* handle_ = nullptr;
+    ovstorage_plugin_t* handle_ = nullptr;
 };
 
 inline Result<void> Registry::add_plugin(const Plugin& plugin)
 {
-    OvStorage_Error err{};
-    auto status = ovstorage_registry_add_plugin(handle_, plugin.get(), &err);
-    if (status != OvStorage_Status_Ok) {
+    ovstorage_error_t err{};
+    auto status = ovstorage_add_plugin_to_registry(handle_, plugin.get(), &err);
+    if (status != OVSTORAGE_STATUS_OK) {
         return Result<void>::failure(take_error(err));
     }
     return Result<void>::success();
@@ -3777,7 +4100,7 @@ inline Result<void> Registry::add_plugin(const Plugin& plugin)
 class LayerHandle {
 public:
     LayerHandle() = default;
-    explicit LayerHandle(OvStorage_LayerHandle* handle) : handle_(handle) {}
+    explicit LayerHandle(ovstorage_layer_handle_t* handle) : handle_(handle) {}
 
     ~LayerHandle() { reset(); }
     LayerHandle(const LayerHandle&) = delete;
@@ -3796,7 +4119,7 @@ public:
         return *this;
     }
 
-    OvStorage_LayerHandle* get() const noexcept { return handle_; }
+    ovstorage_layer_handle_t* get() const noexcept { return handle_; }
 
     // -----------------------------------------------------------------
     // Async object-I/O. Each returns task<T>, and the task is EAGER: the
@@ -3807,31 +4130,25 @@ public:
     // has already asked for the delete; `co_await` (or `sync_wait`) only
     // collects the result, and dropping the task without awaiting does not
     // undo it. Do not construct one of these expecting it to be inert.
-    // Object-I/O ops take a `const OvStorage_LayerHandle*`.
+    // Object-I/O ops take a `const ovstorage_layer_handle_t*`.
     // -----------------------------------------------------------------
 
-    // `stat` and `list` each come in two forms rather than one method with
-    // a defaulted options struct. `cancel` is positional, so an options
-    // parameter placed ahead of it would change what
-    // `stat(address, full_metadata, cancel)` and the six-positional `list`
-    // mean at every call site that already spells them that way. The
-    // options form takes the C struct by value, so every field the C header
-    // carries (`versioned_address` among them) is reachable without a
-    // wrapper change.
+    // The positional stat and list overloads take the requested InfoFields.
+    // Pass the C options struct to also request a versioned_address.
 
     task<Info> stat(
         std::string address,
-        bool full_metadata = false,
+        InfoFields fields = InfoFields::none,
         const CancelToken* cancel = nullptr) const
     {
-        OvStorage_StatOptions options{};
-        options.full_metadata = full_metadata;
+        ovstorage_stat_options_t options{};
+        options.fields = static_cast<ovstorage_info_fields_t>(fields);
         return stat(std::move(address), options, cancel);
     }
 
     task<Info> stat(
         std::string address,
-        OvStorage_StatOptions options,
+        ovstorage_stat_options_t options,
         const CancelToken* cancel = nullptr) const
     {
         if (handle_ == nullptr) co_return detail::null_handle_result<Info>();
@@ -3839,10 +4156,10 @@ public:
             co_return detail::invalid_c_input_result<Info>(bad);
         }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_StatOptions opts;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_stat_options_t opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -3868,6 +4185,10 @@ public:
     // A range is honoured by the backend, not by the wrapper: `read_local_file`
     // materializes, and a backend whose materialize refuses a window (the
     // `file://` one does) answers `InvalidArgument`.
+    // `max_bytes` caps the ranged payload for `read_bytes` and the aggregating
+    // `read_stream`: exceeding it returns ReadCapExceeded, which is not
+    // retryable, while exactly at the cap succeeds. `read_local_file` and
+    // `get_latest_version` forward it only.
 
     task<std::pair<Bytes, Info>> read_bytes(
         std::string address,
@@ -3887,6 +4208,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"address", address}})) {
             co_return detail::invalid_c_input_result<std::pair<Bytes, Info>>(bad);
         }
+        if (options.if_match_etag) {
+            if (auto bad = detail::invalid_c_input({{"if_match_etag", *options.if_match_etag}})) {
+                co_return detail::invalid_c_input_result<std::pair<Bytes, Info>>(bad);
+            }
+        }
         if (!detail::read_range_is_expressible(options)) {
             co_return Result<std::pair<Bytes, Info>>::failure(
                 detail::unexpressible_read_range_error());
@@ -3896,10 +4222,10 @@ public:
                 detail::inverted_read_range_error());
         }
         struct op : detail::read_bytes_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_ReadOptions raw_options;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_read_options_t raw_options;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -3934,6 +4260,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"address", address}})) {
             co_return detail::invalid_c_input_result<std::vector<std::byte>>(bad);
         }
+        if (options.if_match_etag) {
+            if (auto bad = detail::invalid_c_input({{"if_match_etag", *options.if_match_etag}})) {
+                co_return detail::invalid_c_input_result<std::vector<std::byte>>(bad);
+            }
+        }
         if (!detail::read_range_is_expressible(options)) {
             co_return Result<std::vector<std::byte>>::failure(
                 detail::unexpressible_read_range_error());
@@ -3943,10 +4274,10 @@ public:
                 detail::inverted_read_range_error());
         }
         struct op : detail::read_stream_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_ReadOptions raw_options;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_read_options_t raw_options;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -3960,6 +4291,71 @@ public:
         a.addr = std::move(address);
         a.raw_options = detail::to_raw_read_options(options);
         a.cancel = CancelToken::as_ptr(cancel);
+        co_return co_await a;
+    }
+
+    // `read_into` writes the payload into `dst`, which the caller owns, and
+    // resolves to the number of bytes written and the read's Info. `dst` must
+    // stay valid, and must not be touched, until the task completes. The cap
+    // is `dst.size()`, or `max_bytes` when smaller: a longer payload fails
+    // with ReadCapExceeded rather than truncating, and a shorter one reports
+    // its length. On failure the contents of `dst` are unspecified.
+
+    task<std::pair<std::size_t, Info>> read_into(
+        std::string address,
+        std::span<std::byte> dst,
+        const CancelToken* cancel = nullptr) const
+    {
+        return read_into(std::move(address), dst, ReadOptions{}, cancel);
+    }
+
+    task<std::pair<std::size_t, Info>> read_into(
+        std::string address,
+        std::span<std::byte> dst,
+        ReadOptions options,
+        const CancelToken* cancel = nullptr) const
+    {
+        using Out = std::pair<std::size_t, Info>;
+        if (handle_ == nullptr) {
+            co_return detail::null_handle_result<Out>();
+        }
+        if (auto bad = detail::invalid_c_input({{"address", address}})) {
+            co_return detail::invalid_c_input_result<Out>(bad);
+        }
+        if (options.if_match_etag) {
+            if (auto bad = detail::invalid_c_input({{"if_match_etag", *options.if_match_etag}})) {
+                co_return detail::invalid_c_input_result<Out>(bad);
+            }
+        }
+        if (!detail::read_range_is_expressible(options)) {
+            co_return Result<Out>::failure(detail::unexpressible_read_range_error());
+        }
+        if (!detail::read_range_is_ordered(options)) {
+            co_return Result<Out>::failure(detail::inverted_read_range_error());
+        }
+        struct op : detail::read_into_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string addr;
+            ovstorage_read_options_t raw_options;
+            const ovstorage_cancel_token_t* cancel;
+            void* dst;
+            std::size_t dst_len;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_read_into(handle, addr.c_str(), &raw_options, cancel,
+                    dst, dst_len, &read_into_awaiter::on_complete,
+                    release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.addr = std::move(address);
+        a.raw_options = detail::to_raw_read_options(options);
+        a.cancel = CancelToken::as_ptr(cancel);
+        a.dst = dst.data();
+        a.dst_len = dst.size();
         co_return co_await a;
     }
 
@@ -3979,6 +4375,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"address", address}})) {
             co_return detail::invalid_c_input_result<LocalDelegate>(bad);
         }
+        if (options.if_match_etag) {
+            if (auto bad = detail::invalid_c_input({{"if_match_etag", *options.if_match_etag}})) {
+                co_return detail::invalid_c_input_result<LocalDelegate>(bad);
+            }
+        }
         if (!detail::read_range_is_expressible(options)) {
             co_return Result<LocalDelegate>::failure(
                 detail::unexpressible_read_range_error());
@@ -3988,10 +4389,10 @@ public:
                 detail::inverted_read_range_error());
         }
         struct op : detail::local_delegate_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_ReadOptions raw_options;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_read_options_t raw_options;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4036,15 +4437,23 @@ public:
                 co_return detail::invalid_c_input_result<Info>(bad);
             }
         }
+        if (options.checkpoint_message.has_value()) {
+            if (auto bad = detail::invalid_c_input(
+                    {{"checkpoint_message", *options.checkpoint_message}})) {
+                co_return detail::invalid_c_input_result<Info>(bad);
+            }
+        }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
             const std::uint8_t* data_ptr;
             std::size_t data_len;
             std::string etag;
             bool has_etag;
-            OvStorage_WriteOptions opts;
-            const OvStorage_CancelToken* cancel;
+            std::string message;
+            bool has_message;
+            ovstorage_write_options_t opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4052,6 +4461,7 @@ public:
                 // alongside `addr.c_str()` for the same reason: the C entry
                 // point borrows both only for the duration of the call.
                 opts.if_match_etag = has_etag ? etag.c_str() : nullptr;
+                opts.checkpoint_message = has_message ? message.c_str() : nullptr;
                 ovstorage_write(handle, addr.c_str(), data_ptr, data_len, &opts, cancel,
                     &info_awaiter::on_complete, release_user_data());
                 return commit_suspend(h);
@@ -4064,7 +4474,9 @@ public:
         a.data_len = data.size();
         a.has_etag = options.if_match_etag.has_value();
         a.etag = options.if_match_etag.value_or(std::string{});
-        a.opts = OvStorage_WriteOptions{};
+        a.has_message = options.checkpoint_message.has_value();
+        a.message = options.checkpoint_message.value_or(std::string{});
+        a.opts = ovstorage_write_options_t{};
         a.opts.no_overwrite = options.no_overwrite;
         a.cancel = CancelToken::as_ptr(cancel);
         co_return co_await a;
@@ -4100,29 +4512,38 @@ public:
                 co_return detail::invalid_c_input_result<Info>(bad);
             }
         }
+        if (options.checkpoint_message.has_value()) {
+            if (auto bad = detail::invalid_c_input(
+                    {{"checkpoint_message", *options.checkpoint_message}})) {
+                co_return detail::invalid_c_input_result<Info>(bad);
+            }
+        }
         if (!stream.valid()) {
             co_return Result<Info>::failure(Error(
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "write stream requires both next and drop callbacks"));
         }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_WriteStream stream;
+            ovstorage_write_stream_t stream;
             std::string etag;
             bool has_etag;
-            OvStorage_WriteOptions opts;
-            const OvStorage_CancelToken* cancel;
+            std::string message;
+            bool has_message;
+            ovstorage_write_options_t opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
                 opts.if_match_etag = has_etag ? etag.c_str() : nullptr;
+                opts.checkpoint_message = has_message ? message.c_str() : nullptr;
                 ovstorage_write_stream(
                     handle, addr.c_str(), &stream, &opts, cancel,
                     &info_awaiter::on_complete, release_user_data());
                 if (stream.drop != nullptr) {
                     stream.drop(stream.state);
-                    stream = OvStorage_WriteStream{};
+                    stream = ovstorage_write_stream_t{};
                 }
                 return commit_suspend(h);
             }
@@ -4133,7 +4554,9 @@ public:
         a.stream = stream.release();
         a.has_etag = options.if_match_etag.has_value();
         a.etag = options.if_match_etag.value_or(std::string{});
-        a.opts = OvStorage_WriteOptions{};
+        a.has_message = options.checkpoint_message.has_value();
+        a.message = options.checkpoint_message.value_or(std::string{});
+        a.opts = ovstorage_write_options_t{};
         a.opts.no_overwrite = options.no_overwrite;
         a.opts.has_size_hint = options.size_hint.has_value();
         a.opts.size_hint = options.size_hint.value_or(0);
@@ -4172,17 +4595,27 @@ public:
                     bad);
             }
         }
+        if (options.checkpoint_message.has_value()) {
+            if (auto bad = detail::invalid_c_input(
+                    {{"checkpoint_message", *options.checkpoint_message}})) {
+                co_return detail::invalid_c_input_result<WriteRedirectBatch>(
+                    bad);
+            }
+        }
         struct op : detail::write_redirect_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
             std::string etag;
             bool has_etag;
-            OvStorage_WriteOptions opts;
-            const OvStorage_CancelToken* cancel;
+            std::string message;
+            bool has_message;
+            ovstorage_write_options_t opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
                 opts.if_match_etag = has_etag ? etag.c_str() : nullptr;
+                opts.checkpoint_message = has_message ? message.c_str() : nullptr;
                 ovstorage_write_redirect(
                     handle, addr.c_str(), &opts, cancel,
                     &write_redirect_awaiter::on_complete,
@@ -4195,7 +4628,9 @@ public:
         a.addr = std::move(address);
         a.has_etag = options.if_match_etag.has_value();
         a.etag = options.if_match_etag.value_or(std::string{});
-        a.opts = OvStorage_WriteOptions{};
+        a.has_message = options.checkpoint_message.has_value();
+        a.message = options.checkpoint_message.value_or(std::string{});
+        a.opts = ovstorage_write_options_t{};
         a.opts.no_overwrite = options.no_overwrite;
         a.opts.has_size_hint = options.size_hint.has_value();
         a.opts.size_hint = options.size_hint.value_or(0);
@@ -4217,12 +4652,12 @@ public:
         }
         if (redirects.get() == nullptr) {
             co_return Result<WriteStep>::failure(Error(
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "redirect batch is null"));
         }
         if (results.size() != redirects.size()) {
             co_return Result<WriteStep>::failure(Error(
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "redirect result count does not match redirect count"));
         }
         for (const auto& result : results) {
@@ -4235,14 +4670,14 @@ public:
             }
         }
         struct op : detail::write_step_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            const OvStorage_WriteRedirectBatch* redirects;
+            const ovstorage_write_redirect_batch_t* redirects;
             std::vector<RedirectResult> results;
-            std::vector<std::vector<OvStorage_Header>> headers;
-            std::vector<OvStorage_RedirectResult> raw_results;
-            OvStorage_RedirectResultBatch batch;
-            const OvStorage_CancelToken* cancel;
+            std::vector<std::vector<ovstorage_header_t>> headers;
+            std::vector<ovstorage_redirect_result_t> raw_results;
+            ovstorage_redirect_result_batch_t batch;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4252,10 +4687,10 @@ public:
                     auto& raw_headers = headers[i];
                     raw_headers.reserve(results[i].captured_headers.size());
                     for (const auto& header : results[i].captured_headers) {
-                        raw_headers.push_back(OvStorage_Header{
+                        raw_headers.push_back(ovstorage_header_t{
                             header.first.c_str(), header.second.c_str()});
                     }
-                    raw_results[i] = OvStorage_RedirectResult{
+                    raw_results[i] = ovstorage_redirect_result_t{
                         results[i].status_code,
                         raw_headers.empty() ? nullptr : raw_headers.data(),
                         raw_headers.size(),
@@ -4264,7 +4699,7 @@ public:
                             : results[i].captured_body.data(),
                         results[i].captured_body.size()};
                 }
-                batch = OvStorage_RedirectResultBatch{
+                batch = ovstorage_redirect_result_batch_t{
                     raw_results.empty() ? nullptr : raw_results.data(),
                     raw_results.size()};
                 ovstorage_continue_write(
@@ -4278,7 +4713,7 @@ public:
         a.addr = std::move(address);
         a.redirects = redirects.get();
         a.results = std::move(results);
-        a.batch = OvStorage_RedirectResultBatch{};
+        a.batch = ovstorage_redirect_result_batch_t{};
         a.cancel = CancelToken::as_ptr(cancel);
         co_return co_await a;
     }
@@ -4292,6 +4727,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"address", address}})) {
             co_return detail::invalid_c_input_result<Info>(bad);
         }
+        if (options.if_match_etag) {
+            if (auto bad = detail::invalid_c_input({{"if_match_etag", *options.if_match_etag}})) {
+                co_return detail::invalid_c_input_result<Info>(bad);
+            }
+        }
         if (!detail::read_range_is_expressible(options)) {
             co_return Result<Info>::failure(
                 detail::unexpressible_read_range_error());
@@ -4301,10 +4741,10 @@ public:
                 detail::inverted_read_range_error());
         }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_ReadOptions raw_options;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_read_options_t raw_options;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4339,24 +4779,19 @@ public:
             co_return detail::invalid_c_input_result<void>(bad);
         }
         struct op : detail::watch_event_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string prefix;
             WatchDirectoryOptions options;
-            OvStorage_WatchDirectoryOptions raw_options;
+            ovstorage_watch_directory_options_t raw_options;
             std::optional<CancelToken> owned_cancel;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
-                raw_options = OvStorage_WatchDirectoryOptions{};
+                raw_options = ovstorage_watch_directory_options_t{};
                 raw_options.recursive = options.recursive;
                 raw_options.include_metadata_changes =
                     options.include_metadata_changes;
-                raw_options.since =
-                    options.since.empty() ? nullptr : options.since.data();
-                raw_options.since_len = options.since.size();
-                raw_options.has_since =
-                    options.has_since || !options.since.empty();
                 raw_options.poll_interval_ms = options.poll_interval_ms;
                 ovstorage_watch_directory(
                     handle, prefix.c_str(), &raw_options, cancel,
@@ -4369,7 +4804,7 @@ public:
         a.handle = handle_;
         a.prefix = std::move(prefix);
         a.options = std::move(options);
-        a.raw_options = OvStorage_WatchDirectoryOptions{};
+        a.raw_options = ovstorage_watch_directory_options_t{};
         a.cancel = CancelToken::as_ptr(cancel);
         if (a.cancel == nullptr) {
             a.owned_cancel.emplace();
@@ -4389,9 +4824,9 @@ public:
             co_return detail::invalid_c_input_result<void>(bad);
         }
         struct op : detail::status_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4407,118 +4842,206 @@ public:
         co_return co_await a;
     }
 
-    task<List> list(
-        std::string prefix,
-        bool recursive = false,
-        std::uint32_t max_results = 0,
-        std::string page_token = {},
-        bool full_metadata = false,
-        const CancelToken* cancel = nullptr) const
-    {
-        if (handle_ == nullptr) co_return detail::null_handle_result<List>();
-        if (auto bad = detail::invalid_c_input({{"prefix", prefix}, {"page_token", page_token}})) {
-            co_return detail::invalid_c_input_result<List>(bad);
-        }
-        struct op : detail::list_awaiter {
-            const OvStorage_LayerHandle* handle;
-            std::string prefix;
-            std::string token;
-            OvStorage_ListOptions opts;
-            const OvStorage_CancelToken* cancel;
-            bool await_suspend(body_handle h)
-            {
-                s->continuation = h;
-                opts.page_token = token.empty() ? nullptr : token.c_str();
-                ovstorage_list(handle, prefix.c_str(), &opts, cancel,
-                    &list_awaiter::on_complete, release_user_data());
-                return commit_suspend(h);
-            }
-        };
-        op a{};
-        a.handle = handle_;
-        a.prefix = std::move(prefix);
-        a.token = std::move(page_token);
-        a.opts = OvStorage_ListOptions{};
-        a.opts.recursive = recursive;
-        a.opts.has_max_results = max_results != 0;
-        a.opts.max_results = max_results;
-        a.opts.full_metadata = full_metadata;
-        a.cancel = CancelToken::as_ptr(cancel);
-        co_return co_await a;
-    }
-
-    task<List> list(
-        std::string prefix,
-        OvStorage_ListOptions options,
-        const CancelToken* cancel = nullptr) const
-    {
-        if (handle_ == nullptr) co_return detail::null_handle_result<List>();
-        // The task starts eagerly, so `options.page_token` is read here,
-        // before the first suspension, into a string the awaiter owns; the
-        // caller's pointer is not retained once this call returns.
-        std::string page_token = options.page_token == nullptr
-            ? std::string()
-            : std::string(options.page_token);
-        if (auto bad = detail::invalid_c_input({{"prefix", prefix}, {"page_token", page_token}})) {
-            co_return detail::invalid_c_input_result<List>(bad);
-        }
-        struct op : detail::list_awaiter {
-            const OvStorage_LayerHandle* handle;
-            std::string prefix;
-            std::string token;
-            OvStorage_ListOptions opts;
-            const OvStorage_CancelToken* cancel;
-            bool await_suspend(body_handle h)
-            {
-                s->continuation = h;
-                opts.page_token = token.empty() ? nullptr : token.c_str();
-                ovstorage_list(handle, prefix.c_str(), &opts, cancel,
-                    &list_awaiter::on_complete, release_user_data());
-                return commit_suspend(h);
-            }
-        };
-        op a{};
-        a.handle = handle_;
-        a.prefix = std::move(prefix);
-        a.token = std::move(page_token);
-        a.opts = options;
-        a.cancel = CancelToken::as_ptr(cancel);
-        co_return co_await a;
-    }
-
-    task<VersionList> list_versions(
+    /// Drop every cached `stat` and `list` row at and below `address` in
+    /// each `metadata_cache` layer the routed backend is reached through.
+    /// Cached object bytes are left in place; a byte cache still serves them
+    /// under a validator this call does not invalidate.
+    task<void> invalidate_cached_metadata_subtree(
         std::string address,
-        std::uint32_t max_results = 0,
-        std::string page_token = {},
         const CancelToken* cancel = nullptr) const
     {
-        if (handle_ == nullptr) co_return detail::null_handle_result<VersionList>();
-        if (auto bad = detail::invalid_c_input({{"address", address}, {"page_token", page_token}})) {
-            co_return detail::invalid_c_input_result<VersionList>(bad);
+        if (handle_ == nullptr) co_return detail::null_handle_result<void>();
+        if (auto bad = detail::invalid_c_input({{"address", address}})) {
+            co_return detail::invalid_c_input_result<void>(bad);
         }
-        struct op : detail::list_versions_awaiter {
-            const OvStorage_LayerHandle* handle;
+        struct op : detail::status_awaiter {
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            std::string token;
-            OvStorage_ListVersionsOptions opts;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
-                opts.page_token = token.empty() ? nullptr : token.c_str();
-                ovstorage_list_versions(handle, addr.c_str(), &opts, cancel,
-                    &list_versions_awaiter::on_complete, release_user_data());
+                ovstorage_invalidate_cached_metadata_subtree(
+                    handle, addr.c_str(), cancel,
+                    &status_awaiter::on_complete, release_user_data());
                 return commit_suspend(h);
             }
         };
         op a{};
         a.handle = handle_;
         a.addr = std::move(address);
-        a.token = std::move(page_token);
-        a.opts = OvStorage_ListVersionsOptions{};
-        a.opts.has_max_results = max_results != 0;
-        a.opts.max_results = max_results;
         a.cancel = CancelToken::as_ptr(cancel);
+        co_return co_await a;
+    }
+
+    /// Collect the entries below `prefix`. `max_results` bounds the
+    /// collection (zero keeps every entry); when the bound stops it early
+    /// the result reports `truncated()` and is a prefix of the listing. A
+    /// backend that pages natively follows its own continuation inside the
+    /// stream, so no token is exposed.
+    task<List> list(
+        std::string prefix,
+        bool recursive = false,
+        InfoFields fields = InfoFields::none,
+        std::size_t max_results = 0,
+        const CancelToken* cancel = nullptr) const
+    {
+        ovstorage_list_options_t opts{};
+        opts.recursive = recursive;
+        opts.fields = static_cast<ovstorage_info_fields_t>(fields);
+        return list(std::move(prefix), opts, max_results, cancel);
+    }
+
+    task<List> list(
+        std::string prefix,
+        ovstorage_list_options_t options,
+        std::size_t max_results = 0,
+        const CancelToken* cancel = nullptr) const
+    {
+        if (handle_ == nullptr) co_return detail::null_handle_result<List>();
+        if (auto bad = detail::invalid_c_input({{"prefix", prefix}})) {
+            co_return detail::invalid_c_input_result<List>(bad);
+        }
+        struct op : detail::list_collect_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string prefix;
+            ovstorage_list_options_t opts;
+            std::optional<CancelToken> owned_cancel;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_list(handle, prefix.c_str(), &opts, cancel,
+                    &list_collect_awaiter::on_entry, release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.prefix = std::move(prefix);
+        a.opts = options;
+        a.cancel = CancelToken::as_ptr(cancel);
+        if (a.cancel == nullptr) {
+            a.owned_cancel.emplace();
+            a.cancel = a.owned_cancel->get();
+            a.s->cancel = a.cancel;
+        }
+        a.s->max_entries = max_results;
+        co_return co_await a;
+    }
+
+    /// Observe every entry below `prefix` as the backend produces it. The
+    /// observer runs on the C callback thread with a borrowed view; an
+    /// exception is contained and returned as an Internal failure.
+    task<void> list_stream(
+        std::string prefix,
+        ovstorage_list_options_t options = {},
+        const CancelToken* cancel = nullptr,
+        std::function<void(const InfoView&)> on_entry = {}) const
+    {
+        if (handle_ == nullptr) co_return detail::null_handle_result<void>();
+        if (auto bad = detail::invalid_c_input({{"prefix", prefix}})) {
+            co_return detail::invalid_c_input_result<void>(bad);
+        }
+        struct op : detail::list_stream_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string prefix;
+            ovstorage_list_options_t opts;
+            std::optional<CancelToken> owned_cancel;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_list(handle, prefix.c_str(), &opts, cancel,
+                    &list_stream_awaiter::on_entry, release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.prefix = std::move(prefix);
+        a.opts = options;
+        a.cancel = CancelToken::as_ptr(cancel);
+        if (a.cancel == nullptr) {
+            a.owned_cancel.emplace();
+            a.cancel = a.owned_cancel->get();
+            a.s->cancel = a.cancel;
+        }
+        a.s->observer = std::move(on_entry);
+        co_return co_await a;
+    }
+
+    /// Collect the retained versions of `address`; `max_results` and
+    /// `truncated()` behave as for `list`.
+    task<VersionList> list_versions(
+        std::string address,
+        std::size_t max_results = 0,
+        const CancelToken* cancel = nullptr) const
+    {
+        if (handle_ == nullptr) co_return detail::null_handle_result<VersionList>();
+        if (auto bad = detail::invalid_c_input({{"address", address}})) {
+            co_return detail::invalid_c_input_result<VersionList>(bad);
+        }
+        struct op : detail::list_collect_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string addr;
+            std::optional<CancelToken> owned_cancel;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_list_versions(handle, addr.c_str(), cancel,
+                    &list_collect_awaiter::on_entry, release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.addr = std::move(address);
+        a.cancel = CancelToken::as_ptr(cancel);
+        if (a.cancel == nullptr) {
+            a.owned_cancel.emplace();
+            a.cancel = a.owned_cancel->get();
+            a.s->cancel = a.cancel;
+        }
+        a.s->max_entries = max_results;
+        co_return co_await a;
+    }
+
+    /// Observe every retained version of `address` as it arrives; the
+    /// observer contract is `list_stream`'s.
+    task<void> list_versions_stream(
+        std::string address,
+        const CancelToken* cancel = nullptr,
+        std::function<void(const InfoView&)> on_entry = {}) const
+    {
+        if (handle_ == nullptr) co_return detail::null_handle_result<void>();
+        if (auto bad = detail::invalid_c_input({{"address", address}})) {
+            co_return detail::invalid_c_input_result<void>(bad);
+        }
+        struct op : detail::list_stream_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string addr;
+            std::optional<CancelToken> owned_cancel;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_list_versions(handle, addr.c_str(), cancel,
+                    &list_stream_awaiter::on_entry, release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.addr = std::move(address);
+        a.cancel = CancelToken::as_ptr(cancel);
+        if (a.cancel == nullptr) {
+            a.owned_cancel.emplace();
+            a.cancel = a.owned_cancel->get();
+            a.s->cancel = a.cancel;
+        }
+        a.s->observer = std::move(on_entry);
         co_return co_await a;
     }
 
@@ -4547,13 +5070,13 @@ public:
             }
         }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string src;
             std::string dest;
             std::string etag;
             bool has_etag;
-            OvStorage_CopyOptions opts;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_copy_options_t opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4573,7 +5096,7 @@ public:
         a.dest = std::move(dest);
         a.has_etag = options.if_match_etag.has_value();
         a.etag = options.if_match_etag.value_or(std::string{});
-        a.opts = OvStorage_CopyOptions{};
+        a.opts = ovstorage_copy_options_t{};
         a.opts.no_overwrite = options.no_overwrite;
         a.cancel = CancelToken::as_ptr(cancel);
         co_return co_await a;
@@ -4598,13 +5121,13 @@ public:
             }
         }
         struct op : detail::status_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string src;
             std::string dest;
             std::string etag;
             bool has_etag;
-            OvStorage_CopyOptions opts;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_copy_options_t opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4620,7 +5143,7 @@ public:
         a.dest = std::move(dest);
         a.has_etag = options.if_match_etag.has_value();
         a.etag = options.if_match_etag.value_or(std::string{});
-        a.opts = OvStorage_CopyOptions{};
+        a.opts = ovstorage_copy_options_t{};
         a.opts.no_overwrite = options.no_overwrite;
         a.cancel = CancelToken::as_ptr(cancel);
         co_return co_await a;
@@ -4635,9 +5158,9 @@ public:
             co_return detail::invalid_c_input_result<Info>(bad);
         }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4662,9 +5185,9 @@ public:
             co_return detail::invalid_c_input_result<void>(bad);
         }
         struct op : detail::status_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4680,6 +5203,43 @@ public:
         co_return co_await a;
     }
 
+    /// Update one runtime setting on a named Layer instance. The ConfigValue
+    /// is borrowed only for the eager C call, which copies it before this
+    /// method returns.
+    task<void> update_layer_config(
+        std::string target,
+        std::string key,
+        const ConfigValue& value,
+        const CancelToken* cancel = nullptr) const
+    {
+        if (handle_ == nullptr) co_return detail::null_handle_result<void>();
+        if (auto bad = detail::invalid_c_input({{"target", target}, {"key", key}})) {
+            co_return detail::invalid_c_input_result<void>(bad);
+        }
+        struct op : detail::status_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string target;
+            std::string key;
+            const ovstorage_config_value_t* value;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_update_layer_config(
+                    handle, target.c_str(), key.c_str(), value, cancel,
+                    &status_awaiter::on_complete, release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.target = std::move(target);
+        a.key = std::move(key);
+        a.value = value.raw();
+        a.cancel = CancelToken::as_ptr(cancel);
+        co_return co_await a;
+    }
+
     task<Info> update_metadata(
         std::string address,
         const UpdateMetadataOptions& options,
@@ -4690,10 +5250,10 @@ public:
             co_return detail::invalid_c_input_result<Info>(bad);
         }
         struct op : detail::info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            const OvStorage_UpdateMetadataOptions* opts;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_update_metadata_options_t* opts;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4723,10 +5283,10 @@ public:
             co_return detail::invalid_c_input_result<AccessDecision>(bad);
         }
         struct op : detail::check_access_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string addr;
-            OvStorage_AccessOps ops;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_access_ops_t ops;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4738,7 +5298,7 @@ public:
         op a{};
         a.handle = handle_;
         a.addr = std::move(address);
-        a.ops = OvStorage_AccessOps{read, write, delete_object, update_metadata};
+        a.ops = ovstorage_access_ops_t{read, write, delete_object, update_metadata};
         a.cancel = CancelToken::as_ptr(cancel);
         co_return co_await a;
     }
@@ -4766,14 +5326,14 @@ public:
         }
         if (request.raw() == nullptr) {
             co_return Result<Connection>::failure(Error(
-                OvStorage_Status_InvalidArgument,
+                OVSTORAGE_STATUS_INVALID_ARGUMENT,
                 "connection request is null"));
         }
         struct op : detail::connection_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string target;
-            const OvStorage_ConnectionRequest* request;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_connection_request_t* request;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4801,10 +5361,10 @@ public:
             co_return detail::invalid_c_input_result<Connection>(bad);
         }
         struct op : detail::connection_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string target;
-            OvStorage_ConnectionRequest* request;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_connection_request_t* request;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4815,7 +5375,7 @@ public:
                 // and the request itself on every path that declined it —
                 // including the allocator and shutdown rejections inside
                 // the C prologue, which no screening out here can see.
-                ovstorage_connection_request_destroy(request);
+                ovstorage_destroy_connection_request(request);
                 request = nullptr;
                 return commit_suspend(h);
             }
@@ -4828,12 +5388,54 @@ public:
         co_return co_await a;
     }
 
+    /// Replace a connection through the C++20 coroutine interface.
+    /// C++17 callers use `ovstorage_replace_connection` from `ovstorage.h`.
+    task<Connection> replace_connection(
+        std::string target,
+        std::string connection_id,
+        ConnectionRequest&& request,
+        const CancelToken* cancel = nullptr) const
+    {
+        if (handle_ == nullptr) co_return detail::null_handle_result<Connection>();
+        if (auto bad = detail::invalid_c_input({{"target", target}, {"connection_id", connection_id}})) {
+            co_return detail::invalid_c_input_result<Connection>(bad);
+        }
+        struct op : detail::connection_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            std::string target;
+            std::string connection_id;
+            ovstorage_connection_request_t* request;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_replace_connection(
+                    handle, target.c_str(), connection_id.c_str(), &request, cancel,
+                    &connection_awaiter::on_complete, release_user_data());
+                // Unconditional: NULL once the C side took the request,
+                // and the request itself on every path that declined it —
+                // including the allocator and shutdown rejections inside
+                // the C prologue, which no screening out here can see.
+                ovstorage_destroy_connection_request(request);
+                request = nullptr;
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.target = std::move(target);
+        a.connection_id = std::move(connection_id);
+        a.request = request.release();
+        a.cancel = CancelToken::as_ptr(cancel);
+        co_return co_await a;
+    }
+
     task<ConnectionList> list_connections(const CancelToken* cancel = nullptr) const
     {
         if (handle_ == nullptr) co_return detail::null_handle_result<ConnectionList>();
         struct op : detail::connection_list_awaiter {
-            const OvStorage_LayerHandle* handle;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_layer_handle_t* handle;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4849,6 +5451,58 @@ public:
         co_return co_await a;
     }
 
+    /// Observe a full Snapshot followed by connection changes until termination.
+    /// The observer runs on the C callback thread. Consume or move the
+    /// ConnectionChange during the observer call, or take its owned payload.
+    /// An observer exception is returned as an Internal failure at termination.
+    /// After an exception, further observer calls are suppressed and the
+    /// wrapper cancels its private subscription. Caller cancellation is
+    /// forwarded to that subscription; observer failures do not cancel the
+    /// caller's token or other operations sharing it.
+    task<void> watch_connections(
+        const CancelToken* cancel = nullptr,
+        std::function<void(ConnectionChange&)> on_change = {}) const
+    {
+        if (handle_ == nullptr) {
+            co_return detail::null_handle_result<void>();
+        }
+        struct op : detail::connection_watch_awaiter {
+            const ovstorage_layer_handle_t* handle;
+            const ovstorage_cancel_token_t* cancel;
+            bool await_suspend(body_handle h)
+            {
+                s->continuation = h;
+                ovstorage_watch_connections(
+                    handle, cancel, &connection_watch_awaiter::on_change,
+                    release_user_data());
+                return commit_suspend(h);
+            }
+        };
+        op a{};
+        a.handle = handle_;
+        a.s->cancel_scope.reset(
+            detail::ovc_connection_watch_cancel_create(CancelToken::as_ptr(cancel)));
+        if (!a.s->cancel_scope) {
+            co_return Result<void>::failure(Error(
+                OVSTORAGE_STATUS_INTERNAL,
+                "could not create connection watch cancellation scope"));
+        }
+        a.cancel = detail::ovc_connection_watch_cancel_token(a.s->cancel_scope.get());
+        a.s->cancel = a.cancel;
+        a.s->observer = std::move(on_change);
+        co_return co_await a;
+    }
+
+    /// Remove a registered connection owned by `target` by its id. The
+    /// durable credential may remain if another live connection shares its
+    /// stable id, or a durable delete failure is recorded without failing
+    /// removal.
+    /// When deletion runs and succeeds, the stored credential is gone from
+    /// this machine. This does not revoke tokens already issued: they remain
+    /// valid at the identity provider until they expire, and other processes
+    /// on this machine may keep serving until their access tokens expire or the
+    /// server rejects them. Use the provider's revocation or account tools to
+    /// invalidate credentials there.
     task<void> remove_connection(
         std::string target,
         std::string connection_id,
@@ -4859,10 +5513,10 @@ public:
             co_return detail::invalid_c_input_result<void>(bad);
         }
         struct op : detail::status_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string target;
             std::string id;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4897,11 +5551,11 @@ public:
             co_return detail::invalid_c_input_result<Connection>(bad);
         }
         struct op : detail::connection_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string target;
             std::string id;
-            OvStorage_SecretBundle* bundle;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_secret_bundle_t* bundle;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -4913,7 +5567,7 @@ public:
                 // including the allocator and shutdown rejections inside
                 // the C prologue, which no screening out here can see.
                 // `_destroy` zeroes the secrets before freeing them.
-                ovstorage_secret_bundle_destroy(bundle);
+                ovstorage_destroy_secret_bundle(bundle);
                 bundle = nullptr;
                 return commit_suspend(h);
             }
@@ -4953,16 +5607,16 @@ public:
             }
         }
         struct op : detail::connection_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string target;
             std::string id;
             ConnectionAttributePatch patch;
-            OvStorage_AttributePatch raw_patch;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_attribute_patch_t raw_patch;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
-                raw_patch = OvStorage_AttributePatch{};
+                raw_patch = ovstorage_attribute_patch_t{};
                 raw_patch.has_display_name = patch.display_name.has_value();
                 raw_patch.display_name = patch.display_name
                     ? patch.display_name->c_str()
@@ -4987,7 +5641,7 @@ public:
         a.target = std::move(target);
         a.id = std::move(connection_id);
         a.patch = std::move(patch);
-        a.raw_patch = OvStorage_AttributePatch{};
+        a.raw_patch = ovstorage_attribute_patch_t{};
         a.cancel = CancelToken::as_ptr(cancel);
         co_return co_await a;
     }
@@ -4996,6 +5650,16 @@ public:
     /// Multi-fire: drains every event the layer produces into a vector,
     /// in order, terminating on the final `done=true` fire. Suitable for
     /// flows that terminate (succeed/fail/cancel).
+    /// If the stream ends normally and its last event was `Failed`, the task
+    /// returns an error with that event's code, code_name and message; if its
+    /// last event was `Cancelled`, it returns a Cancelled error.
+    /// Stream errors, cancellation and event-conversion failures take
+    /// precedence over the last event. A failed final fire makes this task
+    /// return a failed Result instead of an event vector. A successful Result
+    /// alone does not confirm sign-in: empty streams and streams ending with
+    /// `Progress`, `DeviceCode` or `OpenBrowser` also return a successful
+    /// Result, even if an earlier event was `Failed`. Confirm sign-in from a
+    /// successful Result whose last event is `Succeeded`.
     ///
     /// Pass `on_event` to observe each event AS IT ARRIVES. Any interactive
     /// flow needs it: a device-code flow emits `DeviceCode` with the
@@ -5018,8 +5682,8 @@ public:
     task<std::vector<AuthEvent>> authenticate_connection(
         std::string target,
         std::string connection_id,
-        OvStorage_InteractiveAuthCapability capability =
-            OvStorage_InteractiveAuthCapability_None,
+        ovstorage_interactive_auth_capability_t capability =
+            OVSTORAGE_INTERACTIVE_AUTH_CAPABILITY_NONE,
         bool auto_open_browser = false,
         const CancelToken* cancel = nullptr,
         std::function<void(const AuthEvent&)> on_event = {}) const
@@ -5030,12 +5694,12 @@ public:
             co_return detail::invalid_c_input_result<std::vector<AuthEvent>>(bad);
         }
         struct op : detail::auth_event_drain_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string target;
             std::string id;
-            OvStorage_InteractiveAuthCapability capability;
+            ovstorage_interactive_auth_capability_t capability;
             bool auto_open_browser;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -5078,13 +5742,13 @@ public:
             co_return detail::invalid_c_input_result<RootInfo>(bad);
         }
         struct op : detail::root_info_awaiter {
-            const OvStorage_LayerHandle* handle;
+            const ovstorage_layer_handle_t* handle;
             std::string address;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
-                ovstorage_root_info_for(
+                ovstorage_get_root_info(
                     handle, address.c_str(), cancel,
                     &root_info_awaiter::on_complete, release_user_data());
                 return commit_suspend(h);
@@ -5101,8 +5765,8 @@ public:
     {
         if (handle_ == nullptr) co_return detail::null_handle_result<RootInfoList>();
         struct op : detail::root_info_list_awaiter {
-            const OvStorage_LayerHandle* handle;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_layer_handle_t* handle;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
@@ -5139,9 +5803,9 @@ public:
     Result<OvStoragePlugin_LayerHandle> export_handle() const
     {
         OvStoragePlugin_LayerHandle out{};
-        OvStorage_Error err{};
+        ovstorage_error_t err{};
         auto status = ovstorage_export_handle(handle_, &out, &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<OvStoragePlugin_LayerHandle>::failure(take_error(err));
         }
         return Result<OvStoragePlugin_LayerHandle>::success(out);
@@ -5149,10 +5813,10 @@ public:
 
     static Result<LayerHandle> import_handle(OvStoragePlugin_LayerHandle handle)
     {
-        OvStorage_LayerHandle* out = nullptr;
-        OvStorage_Error err{};
+        ovstorage_layer_handle_t* out = nullptr;
+        ovstorage_error_t err{};
         auto status = ovstorage_import_handle(handle, &out, &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<LayerHandle>::failure(take_error(err));
         }
         // Consumed on success — the returned LayerHandle owns `out`.
@@ -5163,12 +5827,12 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_layer_handle_destroy(handle_);
+            ovstorage_destroy_layer_handle(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_LayerHandle* handle_ = nullptr;
+    ovstorage_layer_handle_t* handle_ = nullptr;
 };
 
 namespace detail {
@@ -5181,9 +5845,9 @@ namespace detail {
 // error and leaves the builder intact, so only the error branch runs.
 struct stack_build_awaiter : awaiter_base<LayerHandle> {
     static void on_complete(
-        OvStorage_Status /* status */,
-        OvStorage_LayerHandle* handle,
-        const OvStorage_Error* error,
+        ovstorage_status_t /* status */,
+        ovstorage_layer_handle_t* handle,
+        const ovstorage_error_t* error,
         void* user_data) noexcept
     {
         complete(user_data, [&](auto& state) {
@@ -5198,7 +5862,7 @@ struct stack_build_awaiter : awaiter_base<LayerHandle> {
 };
 
 static_assert(noexcept(stack_build_awaiter::on_complete(
-                  OvStorage_Status_Ok, nullptr, nullptr, nullptr)),
+                  OVSTORAGE_STATUS_OK, nullptr, nullptr, nullptr)),
               "stack_build_awaiter::on_complete is invoked by a C frame and "
               "must be noexcept");
 
@@ -5210,7 +5874,7 @@ static_assert(noexcept(stack_build_awaiter::on_complete(
 
 class Stack {
 public:
-    Stack() : handle_(ovstorage_stack_create()) {}
+    Stack() : handle_(ovstorage_create_stack()) {}
 
     ~Stack() { reset(); }
     Stack(const Stack&) = delete;
@@ -5235,10 +5899,10 @@ public:
                 {{"instance_id", instance_id}, {"kind", kind}})) {
             return detail::invalid_c_input_result<void>(bad);
         }
-        OvStorage_Error err{};
-        auto status = ovstorage_stack_add_layer(
+        ovstorage_error_t err{};
+        auto status = ovstorage_add_layer_to_stack(
             handle_, registry.get(), instance_id.c_str(), kind.c_str(), &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(err));
         }
         return Result<void>::success();
@@ -5253,14 +5917,49 @@ public:
                 {{"instance_id", instance_id}, {"key", key}})) {
             return detail::invalid_c_input_result<void>(bad);
         }
-        OvStorage_ConfigValue* raw = value.release();
-        OvStorage_Error err{};
-        auto status = ovstorage_stack_add_layer_config(
+        ovstorage_config_value_t* raw = value.release();
+        ovstorage_error_t err{};
+        auto status = ovstorage_add_layer_config_to_stack(
             handle_, instance_id.c_str(), key.c_str(), raw, &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             if (raw != nullptr) {
                 value = ConfigValue(raw);
             }
+            return Result<void>::failure(take_error(err));
+        }
+        return Result<void>::success();
+    }
+
+    /// Declare product identity for every backend, including future connections.
+    /// Absent values pass NULL to C; both absent clears the declaration.
+    Result<void> set_product_info(
+        std::optional<std::string> name = std::nullopt,
+        std::optional<std::string> version = std::nullopt)
+    {
+        if (auto bad = detail::invalid_c_input({{"product_name", name.value_or("")}, {"product_version", version.value_or("")}})) {
+            return detail::invalid_c_input_result<void>(bad);
+        }
+        ovstorage_error_t err{};
+        auto status = ovstorage_set_stack_product_info(
+            handle_, name ? name->c_str() : nullptr, version ? version->c_str() : nullptr, &err);
+        if (status != OVSTORAGE_STATUS_OK) {
+            return Result<void>::failure(take_error(err));
+        }
+        return Result<void>::success();
+    }
+
+    /// Set a credential persistence ID for kinds declaring the config key.
+    /// Explicit connection values win; absent or empty clears the declaration.
+    /// Credential hygiene for in-process co-tenants, not a security boundary.
+    Result<void> set_persistence_id(std::optional<std::string> value = std::nullopt)
+    {
+        if (auto bad = detail::invalid_c_input({{"persistence_id", value.value_or("")}})) {
+            return detail::invalid_c_input_result<void>(bad);
+        }
+        ovstorage_error_t err{};
+        auto status = ovstorage_set_stack_persistence_id(
+            handle_, value ? value->c_str() : nullptr, &err);
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(err));
         }
         return Result<void>::success();
@@ -5272,9 +5971,9 @@ public:
         if (auto bad = detail::invalid_c_input({{"instance_id", instance_id}})) {
             return detail::invalid_c_input_result<void>(bad);
         }
-        OvStorage_Error err{};
-        auto status = ovstorage_stack_set_root(handle_, instance_id.c_str(), &err);
-        if (status != OvStorage_Status_Ok) {
+        ovstorage_error_t err{};
+        auto status = ovstorage_set_stack_root(handle_, instance_id.c_str(), &err);
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(err));
         }
         return Result<void>::success();
@@ -5287,10 +5986,10 @@ public:
                 {{"wrapper_id", wrapper_id}, {"inner_id", inner_id}})) {
             return detail::invalid_c_input_result<void>(bad);
         }
-        OvStorage_Error err{};
-        auto status = ovstorage_stack_set_inner(
+        ovstorage_error_t err{};
+        auto status = ovstorage_set_stack_inner(
             handle_, wrapper_id.c_str(), inner_id.c_str(), &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(err));
         }
         return Result<void>::success();
@@ -5312,11 +6011,11 @@ public:
         for (const auto& id : child_ids) {
             ptrs.push_back(id.c_str());
         }
-        OvStorage_Error err{};
-        auto status = ovstorage_stack_set_children(
+        ovstorage_error_t err{};
+        auto status = ovstorage_set_stack_children(
             handle_, router_id.c_str(), ptrs.empty() ? nullptr : ptrs.data(),
             ptrs.size(), &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(err));
         }
         return Result<void>::success();
@@ -5331,18 +6030,18 @@ public:
         if (auto bad = detail::invalid_c_input({{"target", target}})) {
             return detail::invalid_c_input_result<void>(bad);
         }
-        // `ovstorage_stack_add_connection` NULLs the slot exactly when it
+        // `ovstorage_add_connection_to_stack` NULLs the slot exactly when it
         // takes the builder, so what comes back is the answer: a pointer
         // means it declined — including on the ordinary undeclared-`target`
         // typo — and the wrapper re-adopts so the request, its config and
         // its credentials are not orphaned on a failed wiring attempt.
-        OvStorage_ConnectionRequest* raw = request.release();
-        OvStorage_Error err{};
-        auto status = ovstorage_stack_add_connection(handle_, target.c_str(), &raw, &err);
+        ovstorage_connection_request_t* raw = request.release();
+        ovstorage_error_t err{};
+        auto status = ovstorage_add_connection_to_stack(handle_, target.c_str(), &raw, &err);
         if (raw != nullptr) {
             request = ConnectionRequest(raw);
         }
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<void>::failure(take_error(err));
         }
         return Result<void>::success();
@@ -5352,7 +6051,7 @@ public:
     /// `LayerHandle`. Returns a `task<LayerHandle>`, and like every task here
     /// it is EAGER: the build is already under way when `build()` returns,
     /// and `co_await` (or `sync_wait`) collects its result. It drives
-    /// `ovstorage_stack_build_async`, so a coroutine host never blocks a
+    /// `ovstorage_build_stack`, so a coroutine host never blocks a
     /// runtime thread. Awaiting yields a `Result<LayerHandle>`.
     ///
     /// The Stack is consumed only when the build succeeds: the wrapper drops
@@ -5374,17 +6073,17 @@ public:
     /// fires, so the Stack — and every request/config/secret handle recorded
     /// into it — must stay alive and untouched until the task resolves.
     task<LayerHandle> build(
-        const OvStorage_StackBuildOptions* options = nullptr,
+        const ovstorage_stack_build_options_t* options = nullptr,
         const CancelToken* cancel = nullptr)
     {
         struct op : detail::stack_build_awaiter {
-            OvStorage_Stack* stack;
-            const OvStorage_StackBuildOptions* options;
-            const OvStorage_CancelToken* cancel;
+            ovstorage_stack_t* stack;
+            const ovstorage_stack_build_options_t* options;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
-                ovstorage_stack_build_async(stack, options, cancel,
+                ovstorage_build_stack(stack, options, cancel,
                     &stack_build_awaiter::on_complete, release_user_data());
                 return commit_suspend(h);
             }
@@ -5402,18 +6101,18 @@ public:
         co_return std::move(result);
     }
 
-    const OvStorage_Stack* get() const noexcept { return handle_; }
+    const ovstorage_stack_t* get() const noexcept { return handle_; }
 
 private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_stack_destroy(handle_);
+            ovstorage_destroy_stack(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_Stack* handle_ = nullptr;
+    ovstorage_stack_t* handle_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -5422,7 +6121,7 @@ private:
 
 class StackConfig {
 public:
-    explicit StackConfig(OvStorage_StackConfig* handle) : handle_(handle) {}
+    explicit StackConfig(ovstorage_stack_config_t* handle) : handle_(handle) {}
 
     ~StackConfig() { reset(); }
     StackConfig(const StackConfig&) = delete;
@@ -5447,11 +6146,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"toml", toml}})) {
             return detail::invalid_c_input_result<StackConfig>(bad);
         }
-        OvStorage_StackConfig* handle = nullptr;
-        OvStorage_Error error{};
-        auto status = ovstorage_stack_config_from_toml_str(
+        ovstorage_stack_config_t* handle = nullptr;
+        ovstorage_error_t error{};
+        auto status = ovstorage_create_stack_config_from_toml_string(
             toml.c_str(), &handle, &error);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<StackConfig>::failure(take_error(error));
         }
         return Result<StackConfig>::success(StackConfig(handle));
@@ -5463,11 +6162,11 @@ public:
         if (auto bad = detail::invalid_c_input({{"path", path}})) {
             return detail::invalid_c_input_result<StackConfig>(bad);
         }
-        OvStorage_StackConfig* handle = nullptr;
-        OvStorage_Error error{};
-        auto status = ovstorage_stack_config_from_toml_path(
+        ovstorage_stack_config_t* handle = nullptr;
+        ovstorage_error_t error{};
+        auto status = ovstorage_create_stack_config_from_toml_path(
             path.c_str(), &handle, &error);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<StackConfig>::failure(take_error(error));
         }
         return Result<StackConfig>::success(StackConfig(handle));
@@ -5478,11 +6177,11 @@ public:
     /// OVSTORAGE__ environment overlay.
     static Result<std::optional<StackConfig>> from_default_path()
     {
-        OvStorage_StackConfig* handle = nullptr;
-        OvStorage_Error error{};
+        ovstorage_stack_config_t* handle = nullptr;
+        ovstorage_error_t error{};
         auto status =
-            ovstorage_stack_config_from_default_path(&handle, &error);
-        if (status != OvStorage_Status_Ok) {
+            ovstorage_create_stack_config_from_default_path(&handle, &error);
+        if (status != OVSTORAGE_STATUS_OK) {
             return Result<std::optional<StackConfig>>::failure(
                 take_error(error));
         }
@@ -5498,18 +6197,18 @@ public:
     /// eager task, so this object and the registry need not outlive the await.
     task<LayerHandle> build(
         const Registry& registry,
-        const OvStorage_StackBuildOptions* options = nullptr,
+        const ovstorage_stack_build_options_t* options = nullptr,
         const CancelToken* cancel = nullptr) const
     {
         struct op : detail::stack_build_awaiter {
-            const OvStorage_StackConfig* config;
-            const OvStorage_Registry* registry;
-            const OvStorage_StackBuildOptions* options;
-            const OvStorage_CancelToken* cancel;
+            const ovstorage_stack_config_t* config;
+            const ovstorage_registry_t* registry;
+            const ovstorage_stack_build_options_t* options;
+            const ovstorage_cancel_token_t* cancel;
             bool await_suspend(body_handle h)
             {
                 s->continuation = h;
-                ovstorage_stack_build_from_config_async(
+                ovstorage_build_stack_from_config(
                     config, registry, options, cancel,
                     &stack_build_awaiter::on_complete, release_user_data());
                 return commit_suspend(h);
@@ -5523,7 +6222,7 @@ public:
         co_return co_await a;
     }
 
-    const OvStorage_StackConfig* get() const noexcept { return handle_; }
+    const ovstorage_stack_config_t* get() const noexcept { return handle_; }
 
 private:
     // `Result<StackConfig>` needs a null failure slot, but an application must
@@ -5537,12 +6236,12 @@ private:
     void reset()
     {
         if (handle_ != nullptr) {
-            ovstorage_stack_config_destroy(handle_);
+            ovstorage_destroy_stack_config(handle_);
             handle_ = nullptr;
         }
     }
 
-    OvStorage_StackConfig* handle_ = nullptr;
+    ovstorage_stack_config_t* handle_ = nullptr;
 };
 
 } // namespace ovstorage

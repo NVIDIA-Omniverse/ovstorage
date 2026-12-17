@@ -3,6 +3,7 @@
 
 #include "writable_asset.hpp"
 
+#include "default_storage.hpp"
 #include "ovstorage_usd_resolver/identifier.hpp"
 
 #include <pxr/base/arch/errno.h>
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cstdio>
 #include <fstream>
+#include <new>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -172,6 +174,10 @@ std::atomic<bool> g_simulateCloseFailure{ false };
 // — see the SetSimulateWriteFailureForTests docstring on the header.
 std::atomic<bool> g_simulateWriteFailure{ false };
 
+// Test-only failure injection for allocation during Close() read-back
+// — see the SetSimulateReadbackAllocationFailureForTests docstring on the header.
+std::atomic<bool> g_simulateReadbackAllocationFailure{ false };
+
 } // namespace
 
 void OvstorageWritableAsset::SetSimulateCloseFailureForTests(bool enabled)
@@ -184,40 +190,61 @@ void OvstorageWritableAsset::SetSimulateWriteFailureForTests(bool enabled)
     g_simulateWriteFailure.store(enabled, std::memory_order_relaxed);
 }
 
+void OvstorageWritableAsset::SetSimulateReadbackAllocationFailureForTests(bool enabled)
+{
+    g_simulateReadbackAllocationFailure.store(enabled, std::memory_order_relaxed);
+}
+
 OvstorageWritableAsset::OvstorageWritableAsset(
-    std::shared_ptr<ResolverRuntime> runtime,
+    std::shared_ptr<ResolverStorage> storage,
     std::string url,
     std::filesystem::path tempDirectory,
     std::filesystem::path tempPath,
     TfSafeOutputFile safeFile,
-    StorageWritePrecondition closePrecondition)
-    : m_runtime(std::move(runtime)),
+    StorageWritePrecondition closePrecondition,
+    std::optional<std::string> message)
+    : m_storage(std::move(storage)),
       m_url(std::move(url)),
       m_tempDirectory(std::move(tempDirectory)),
       m_tempPath(std::move(tempPath)),
       m_safeFile(std::move(safeFile)),
-      m_closePrecondition(std::move(closePrecondition))
+      m_closePrecondition(std::move(closePrecondition)),
+      m_message(message && !message->empty() ? std::move(message) : std::nullopt)
 {
 }
 
 OvstorageWritableAsset::~OvstorageWritableAsset()
 {
-    if (!m_closed)
-    {
-        // Caller destroyed us without calling Close (or Close threw).
-        // Roll back: abandon the still-open safe file before removing the
-        // owned staging directory. The remote object is not touched.
-        abandonSafeFile();
-        cleanupTemp();
-    }
+    // Roll back unconditionally: Close() may have latched m_closed and then
+    // thrown. Abandon the safe file before removing the owned staging
+    // directory. The remote object is not touched.
+    abandonSafeFile();
+    cleanupTemp();
+}
+
+std::string OvstorageWritableAsset::MissingTargetCreateOnlyRefusal(std::string_view url)
+{
+    return "the ovstorage route for '" + redactIdentifierForDiagnostics(url) +
+        "' does not advertise supports_no_overwrite_write, so a missing destination cannot be "
+        "created with WriteMode::Update: create-only cannot be enforced and the resolver does not "
+        "fall back to overwrite";
+}
+
+std::string OvstorageWritableAsset::MissingTargetCreateOnlyUnconfirmed(std::string_view url)
+{
+    return "create-only support for the ovstorage route of '" + redactIdentifierForDiagnostics(url) +
+        "' could not be confirmed (the storage is closed, or no writable route claims the "
+        "identifier), so a missing destination cannot be created with WriteMode::Update: the "
+        "resolver does not fall back to overwrite";
 }
 
 std::shared_ptr<OvstorageWritableAsset> OvstorageWritableAsset::Open(
-    std::shared_ptr<ResolverRuntime> runtime,
+    std::shared_ptr<ResolverStorage> storage,
     std::string url,
-    ArResolver::WriteMode writeMode)
+    ArResolver::WriteMode writeMode,
+    std::optional<std::string> message)
 {
-    if (!runtime)
+    if (!storage)
     {
         return {};
     }
@@ -233,18 +260,18 @@ std::shared_ptr<OvstorageWritableAsset> OvstorageWritableAsset::Open(
     if (writeMode == ArResolver::WriteMode::Update)
     {
         // Seed the temp with the existing remote bytes so partial-
-        // offset writes see the pre-write content. Uses the runtime's
+        // offset writes see the pre-write content. Uses the storage's
         // materialize path (which emits open_asset.* trace events).
         // Copy the materialized file into our own temp; the
         // materialization lease is dropped immediately — we hold our
         // own copy in the temp file.
-        auto result = runtime->materialize(url);
+        auto result = storage->materialize(url);
         if (result.ok() && result.asset.valid())
         {
             // Capability belongs to the selected route; an ETag alone does
             // not mean that route accepts conditional writes. Capable routes
             // require the nonempty validator from these exact seed bytes.
-            if (runtime->canWriteIfMatchRoute(url))
+            if (storage->canWriteIfMatchRoute(url))
             {
                 if (!result.metadata.has_value() ||
                     !result.metadata->entityTag.has_value() ||
@@ -270,9 +297,34 @@ std::shared_ptr<OvstorageWritableAsset> OvstorageWritableAsset::Open(
         }
         else if (result.status.code == StorageErrorCode::NotFound)
         {
-            // OpenUSD Update creates a missing asset. TfSafeOutputFile::Update
-            // opens with rb+, so seed the required empty local file first, then
-            // require the destination to remain absent until Close.
+            // OpenUSD Update creates a missing asset only where the selected
+            // route can keep a concurrent creator safe: the close requires
+            // the destination to remain absent, so a competing create
+            // produces Conflict. A route that does not advertise create-only
+            // (or cannot be asked: storage closed since the seed, unroutable
+            // target) is refused here, before any bytes are staged, with a
+            // whyNot-style diagnostic; `_CanWriteAssetToPath` stays
+            // mode-agnostic, so this is the single enforcement point. The
+            // local filesystem resolver also fails an Update open on a
+            // missing file (TfSafeOutputFile::Update opens rb+). Failing at Close
+            // with Unsupported would lose the save, and an overwrite
+            // fallback could replace a concurrent creator, so neither is
+            // done (D-0014).
+            if (!storage->canWriteNoOverwriteRoute(url))
+            {
+                // A false answer also covers a route that could not be asked.
+                // Only a writable route that was reached has actually denied
+                // the capability; otherwise say the support is unconfirmed
+                // rather than claiming the route lacks it.
+                const std::string reason = storage->canWriteRoute(url)
+                    ? MissingTargetCreateOnlyRefusal(url)
+                    : MissingTargetCreateOnlyUnconfirmed(url);
+                TF_RUNTIME_ERROR("ovstorage-usd-resolver: %s", reason.c_str());
+                removeStagingDirectory(staging->directory);
+                return {};
+            }
+            // TfSafeOutputFile::Update opens with rb+, so seed the required
+            // empty local file first.
             std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
             if (!output)
             {
@@ -311,9 +363,9 @@ std::shared_ptr<OvstorageWritableAsset> OvstorageWritableAsset::Open(
     }
 
     return std::shared_ptr<OvstorageWritableAsset>(new OvstorageWritableAsset(
-        std::move(runtime), std::move(url), std::move(staging->directory),
+        std::move(storage), std::move(url), std::move(staging->directory),
         std::move(staging->file),
-        std::move(safeFile), std::move(closePrecondition)));
+        std::move(safeFile), std::move(closePrecondition), std::move(message)));
 }
 
 std::size_t OvstorageWritableAsset::Write(const void* buffer, std::size_t count, std::size_t offset)
@@ -360,19 +412,25 @@ bool OvstorageWritableAsset::Close()
         return false;
     }
     m_closed = true;
+    struct CleanupGuard
+    {
+        OvstorageWritableAsset& asset;
+        ~CleanupGuard() noexcept
+        {
+            asset.abandonSafeFile();
+            asset.cleanupTemp();
+        }
+    } cleanupGuard{ *this };
 
     // Any Write() failure latched during the session is a hard stop.
     // The caller cannot know the read-back bytes match what they
     // intended to write, so we do NOT PUT — same posture as a failed
     // TfSafeOutputFile::Close or a failed temp-file read (existing
-    // guard below). This early-return path also has to abandon the
-    // `TfSafeOutputFile` explicitly — otherwise its Replace-mode
-    // destructor renames the sibling over the removed temp and
-    // leaks one full-size file per failed session.
+    // checks below). The cleanup guard abandons the `TfSafeOutputFile`
+    // before removing staging on every exit, including stack unwinding,
+    // so its Replace-mode destructor cannot resurrect the removed temp.
     if (m_writeFailed)
     {
-        abandonSafeFile();
-        cleanupTemp();
         return false;
     }
 
@@ -391,7 +449,7 @@ bool OvstorageWritableAsset::Close()
     //
     // TfSafeOutputFile clears its internal sibling name even when the atomic
     // rename fails. The private staging directory is therefore the ownership
-    // boundary: removing it cleans up both the target and any sibling whose
+    // boundary: the guard removes both the target and any sibling whose
     // pathname OpenUSD can no longer report.
     {
         PXR_NS::TfErrorMark mark;
@@ -402,7 +460,6 @@ bool OvstorageWritableAsset::Close()
         }
         if (!mark.IsClean())
         {
-            cleanupTemp();
             return false;
         }
     }
@@ -411,10 +468,13 @@ bool OvstorageWritableAsset::Close()
     // The bridge write contract is buffered whole-object. Local-IO failure is
     // a HARD STOP — do NOT PUT (a silent read failure would otherwise
     // become a zero-byte overwrite).
+    if (g_simulateReadbackAllocationFailure.load(std::memory_order_relaxed))
+    {
+        throw std::bad_alloc{};
+    }
     auto bytes = readAllBytes(m_tempPath);
     if (!bytes.has_value())
     {
-        cleanupTemp();
         return false;
     }
 
@@ -422,11 +482,19 @@ bool OvstorageWritableAsset::Close()
     request.identifier = m_url;
     request.bytes = std::move(*bytes);
     request.precondition = std::move(m_closePrecondition);
+    request.message = m_message;
 
-    auto result = m_runtime->write(std::move(request));
-
-    // Regardless of write outcome, the temp file is done.
-    cleanupTemp();
+    // The write replaces the object, whatever its outcome is reported to be:
+    // a stat a `Resolve` on this thread kept for asset info while the writer
+    // was open describes the object from before it (#483). Dropped on both
+    // sides of the write, so one a trace sink's `Resolve` keeps during the
+    // write goes too, also when the write leaves by an exception.
+    struct DropKeptAssetInfoStat
+    {
+        DropKeptAssetInfoStat() { detail::dropKeptAssetInfoStat(); }
+        ~DropKeptAssetInfoStat() { detail::dropKeptAssetInfoStat(); }
+    } dropKeptAssetInfoStat;
+    auto result = m_storage->write(std::move(request));
 
     return result.status.ok();
 }
@@ -454,6 +522,11 @@ void OvstorageWritableAsset::cleanupTemp() noexcept
 
 void OvstorageWritableAsset::abandonSafeFile() noexcept
 {
+    if (m_safeFile.Get() == nullptr)
+    {
+        return;
+    }
+
     // Replace-mode `TfSafeOutputFile` writes to a sibling; its
     // destructor renames the sibling over the target path unless we
     // call `Discard()` first. Discard is documented as invalid for

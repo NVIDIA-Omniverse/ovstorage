@@ -13,10 +13,23 @@ use ovstorage_plugin::{
 pub const BACKEND_KIND: &str = "test";
 pub const ADDRESS_SCHEME: &str = "test";
 
+/// Deliberate faults used to verify the behavioral drivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdentityFault {
+    EmptyMatch,
+    BareRefusal,
+    UncheckedRedirect,
+    SplitSpelling,
+    Unspecified,
+    ReusedStrong,
+}
+
 /// Parsed `ConnectionRequest.config` map.
 #[derive(Clone, Debug)]
 pub struct TestConfig {
+    pub(crate) identity_fault: Option<IdentityFault>,
     pub root: Url,
+    pub connection_config: HashMap<String, ConfigValue>,
     pub capabilities: Capabilities,
 
     pub redirect_url: Option<String>,
@@ -78,6 +91,41 @@ pub struct TestConfig {
     /// Scripts the fail-safe error-mapping branches. Parsed
     /// eagerly so a typo'd code name fails loudly at connection add.
     pub update_credentials_error_code: Option<ErrorCode>,
+    /// Scripted failure returned after `add_connection` commits and announces.
+    /// Read from the incoming add request.
+    pub add_connection_error_code: Option<ErrorCode>,
+    /// Scripted failure returned after `remove_connection` commits and announces.
+    /// Read from the config of the connection being removed (the instance
+    /// serving its first root); with no matching instance, no error is scripted.
+    pub remove_connection_error_code: Option<ErrorCode>,
+    /// Cancellable delay in milliseconds before `add_connection` mutates state.
+    /// Read from the incoming add request.
+    pub add_connection_delay_ms: u64,
+    /// Cancellable delay in milliseconds before `remove_connection` mutates state.
+    /// Read like `remove_connection_error_code`; with no matching instance, the
+    /// delay is zero.
+    pub remove_connection_delay_ms: u64,
+    /// Scripted failure returned after `update_connection_attributes` applies
+    /// its patch. Read like `remove_connection_error_code`, from the config of
+    /// the connection being updated.
+    pub update_connection_error_code: Option<ErrorCode>,
+    /// Cancellable delay in milliseconds before `update_connection_attributes`
+    /// applies its patch. Read like `remove_connection_delay_ms`.
+    pub update_connection_delay_ms: u64,
+    /// Root of the instance that logs this connection's management events
+    /// (`add_connection:started`, `:cancelled`, `:committed`, and the same
+    /// for `remove_connection` and `update_connection_attributes`), served at
+    /// `__test_meta/management_events.json`. Lets a test wait on the plugin
+    /// rather than on wall-clock sleeps. Unset means no logging. The root must
+    /// be the connection's own root or name an already-connected instance;
+    /// otherwise the operation fails `InvalidArgument`.
+    pub management_events_root: Option<Url>,
+    /// `test_realm`: the credential realm stamped on the connection row,
+    /// normalized. Unset stamps none.
+    pub realm: Option<String>,
+    /// `test_token_parked = "true"`: the connection reports itself parked, so
+    /// `current_access_token` answers `AuthRequired`.
+    pub token_parked: bool,
 
     pub inject_error_on: Option<String>,
     pub inject_error_code: ErrorCode,
@@ -129,6 +177,14 @@ pub enum CapsPreset {
 impl TestConfig {
     pub fn from_request(request: &ConnectionRequest) -> Result<Self> {
         let cfg = &request.config;
+        if let Some(ConfigValue::String(value)) = cfg.get("persistence_id") {
+            ovstorage_plugin::oauth_secret_store::validate_persistence_id(value)?;
+        }
+        let connection_config = cfg
+            .iter()
+            .filter(|(key, _)| !ovstorage_plugin::product_identity::is_product_identity_key(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         let root_str = require_string(cfg, "test_root")?;
         let root = address::parse(&root_str).map_err(|err| {
             Error::new(
@@ -219,11 +275,64 @@ impl TestConfig {
         let inject_error_count = optional_int(cfg, "test_inject_error_count")?.unwrap_or(-1) as i32;
         let watch_event_kind = parse_watch_event_kind(cfg)?;
         let check_access_decision = parse_check_access_decision(cfg)?;
+        let add_connection_error_code = optional_string(cfg, "test_add_connection_error_code")?
+            .map(|name| parse_error_code(&name))
+            .transpose()?;
+        let remove_connection_error_code =
+            optional_string(cfg, "test_remove_connection_error_code")?
+                .map(|name| parse_error_code(&name))
+                .transpose()?;
+        let add_connection_delay_ms = optional_int(cfg, "test_add_connection_delay_ms")?
+            .unwrap_or(0)
+            .max(0) as u64;
+        let remove_connection_delay_ms = optional_int(cfg, "test_remove_connection_delay_ms")?
+            .unwrap_or(0)
+            .max(0) as u64;
+        let update_connection_error_code =
+            optional_string(cfg, "test_update_connection_error_code")?
+                .map(|name| parse_error_code(&name))
+                .transpose()?;
+        let update_connection_delay_ms = optional_int(cfg, "test_update_connection_delay_ms")?
+            .unwrap_or(0)
+            .max(0) as u64;
+        let management_events_root = optional_string(cfg, "test_management_events_root")?
+            .map(|root| {
+                address::parse(&root).map_err(|err| {
+                    Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "test_management_events_root '{root}' is not a valid address: {err}"
+                        ),
+                    )
+                })
+            })
+            .transpose()?;
+        let realm = optional_string(cfg, "test_realm")?
+            .map(|realm| ovstorage_plugin::normalize_realm(&realm))
+            .transpose()?;
+        let token_parked = optional_string_flag(cfg, "test_token_parked")?;
         let read_delay_ms = optional_int(cfg, "test_read_delay_ms")?.unwrap_or(0).max(0) as u64;
         let panic_on_read_key = optional_string(cfg, "test_panic_on_read_key")?;
 
+        let identity_fault = match optional_string(cfg, "test_identity_fault")?.as_deref() {
+            None => None,
+            Some("empty-match") => Some(IdentityFault::EmptyMatch),
+            Some("bare-refusal") => Some(IdentityFault::BareRefusal),
+            Some("unchecked-redirect") => Some(IdentityFault::UncheckedRedirect),
+            Some("split-spelling") => Some(IdentityFault::SplitSpelling),
+            Some("unspecified") => Some(IdentityFault::Unspecified),
+            Some("reused-strong") => Some(IdentityFault::ReusedStrong),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "unknown test_identity_fault",
+                ));
+            }
+        };
         Ok(TestConfig {
+            identity_fault,
             root,
+            connection_config,
             capabilities,
             redirect_url,
             multipart_parts,
@@ -241,6 +350,15 @@ impl TestConfig {
             reject_bad_token_at_add,
             probe_validates_token,
             update_credentials_error_code,
+            add_connection_error_code,
+            remove_connection_error_code,
+            add_connection_delay_ms,
+            remove_connection_delay_ms,
+            update_connection_error_code,
+            update_connection_delay_ms,
+            management_events_root,
+            realm,
+            token_parked,
             watch_event_count,
             watch_lapsed_at,
             watch_keep_alive,
@@ -305,6 +423,23 @@ pub fn config_schema() -> Vec<ConfigField> {
             group: Some("test".into()),
             advanced: false,
         },
+        ConfigField {
+            key: "persistence_id".into(),
+            display_name: "Credential persistence ID".into(),
+            kind: ConfigFieldKind::Text,
+            required: false,
+            default: None,
+            help: Some(
+                "Durable account discriminator. Give each connection to the same server its \
+                 own value so each keeps a separate stored credential. Choose it once and \
+                 keep it: changing it moves the connection to a fresh credential and \
+                 requires signing in again."
+                    .into(),
+            ),
+            example: Some("alice-work".into()),
+            group: Some("auth".into()),
+            advanced: true,
+        },
         // Other knobs are accepted by the parser but tests build the map directly.
     ]
 }
@@ -321,6 +456,7 @@ pub fn capabilities_for_preset(preset: CapsPreset) -> Capabilities {
     caps.supports_write_stream = true;
     caps.supports_write_redirect = true;
     caps.supports_delete = true;
+    caps.supports_if_match_delete = true;
     // Availability, not mechanism: the layer implements copy/rename for every
     // preset. `Full` additionally advertises the server-side mechanism bits.
     caps.supports_copy = true;
@@ -339,6 +475,7 @@ pub fn capabilities_for_preset(preset: CapsPreset) -> Capabilities {
             caps.supports_write_stream = true;
             caps.supports_write_redirect = true;
             caps.supports_delete = true;
+            caps.supports_if_match_delete = true;
             caps.supports_server_side_copy = true;
             caps.supports_server_side_rename = true;
             caps.supports_atomic_rename = true;
@@ -371,6 +508,7 @@ pub fn capabilities_for_preset(preset: CapsPreset) -> Capabilities {
             caps.supports_write_stream = false;
             caps.supports_write_redirect = false;
             caps.supports_delete = false;
+            caps.supports_if_match_delete = false;
             caps.supports_copy = false;
             caps.supports_rename = false;
             caps.supports_create_directory = false;
@@ -439,7 +577,11 @@ fn apply_caps_overrides(caps: &mut Capabilities, cfg: &HashMap<String, ConfigVal
                 "write" => caps.supports_write = false,
                 "write_stream" => caps.supports_write_stream = false,
                 "write_redirect" => caps.supports_write_redirect = false,
-                "delete" => caps.supports_delete = false,
+                "delete" => {
+                    caps.supports_delete = false;
+                    caps.supports_if_match_delete = false;
+                }
+                "if_match_delete" => caps.supports_if_match_delete = false,
                 "list" => caps.supports_list = false,
                 "list_versions" => caps.supports_version_listing = false,
                 "create_directory" => caps.supports_create_directory = false,
@@ -505,6 +647,7 @@ fn parse_error_code(name: &str) -> Result<ErrorCode> {
         "DirectoryNotEmpty" => DirectoryNotEmpty,
         "Unsupported" => Unsupported,
         "InvalidArgument" => InvalidArgument,
+        "ReadCapExceeded" => ReadCapExceeded,
         "IncompatibleType" => IncompatibleType,
         "Locked" => Locked,
         "Cancelled" => Cancelled,
@@ -642,6 +785,65 @@ mod tests {
             ConfigValue::String("test://demo/".into()),
         );
         c
+    }
+
+    #[test]
+    fn parses_connection_management_knobs() {
+        let defaults = TestConfig::from_request(&req(with_root())).unwrap();
+        assert_eq!(defaults.add_connection_error_code, None);
+        assert_eq!(defaults.remove_connection_error_code, None);
+        assert_eq!(defaults.add_connection_delay_ms, 0);
+        assert_eq!(defaults.remove_connection_delay_ms, 0);
+        for delay in [-1, 0, 25] {
+            let mut config = with_root();
+            for key in [
+                "test_add_connection_error_code",
+                "test_remove_connection_error_code",
+            ] {
+                config.insert(key.into(), ConfigValue::String("CommitAmbiguous".into()));
+            }
+            for key in [
+                "test_add_connection_delay_ms",
+                "test_remove_connection_delay_ms",
+            ] {
+                config.insert(key.into(), ConfigValue::Int(delay));
+            }
+            let cfg = TestConfig::from_request(&req(config)).unwrap();
+            assert_eq!(
+                cfg.add_connection_error_code,
+                Some(ErrorCode::CommitAmbiguous)
+            );
+            assert_eq!(
+                cfg.remove_connection_error_code,
+                Some(ErrorCode::CommitAmbiguous)
+            );
+            assert_eq!(cfg.add_connection_delay_ms, delay.max(0) as u64);
+            assert_eq!(cfg.remove_connection_delay_ms, delay.max(0) as u64);
+        }
+    }
+
+    #[test]
+    fn validates_and_retains_persistence_id() {
+        for value in [" alice", "alice ", "\talice", "alice\n", " "] {
+            let mut config = with_root();
+            config.insert("persistence_id".into(), ConfigValue::String(value.into()));
+            let err = TestConfig::from_request(&req(config)).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{value:?}");
+        }
+        for value in ["alice", "alice work", ""] {
+            let mut config = with_root();
+            config.insert("persistence_id".into(), ConfigValue::String(value.into()));
+            let parsed = TestConfig::from_request(&req(config.clone())).unwrap();
+            assert_eq!(parsed.connection_config, config);
+        }
+    }
+
+    #[test]
+    fn parses_read_cap_exceeded() {
+        assert_eq!(
+            parse_error_code("ReadCapExceeded").unwrap(),
+            ErrorCode::ReadCapExceeded,
+        );
     }
 
     #[test]

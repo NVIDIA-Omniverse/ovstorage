@@ -375,16 +375,16 @@ static void ovc_cancel_state_cancel(OvStoragePlugin_AtomicCancelState *state)
     }
 }
 
-OvStorage_CancelToken *ovstorage_cancel_token_create(void)
+ovstorage_cancel_token_t *ovstorage_create_cancel_token(void)
 {
-    OvStorage_CancelToken *token;
+    ovstorage_cancel_token_t *token;
     OvStoragePlugin_AtomicCancelState *state;
 
     state = ovc_cancel_state_create();
     if (state == NULL) {
         return NULL;
     }
-    token = (OvStorage_CancelToken *)malloc(sizeof(*token));
+    token = (ovstorage_cancel_token_t *)malloc(sizeof(*token));
     if (token == NULL) {
         ovc_cancel_state_release(state);
         return NULL;
@@ -393,7 +393,7 @@ OvStorage_CancelToken *ovstorage_cancel_token_create(void)
     return token;
 }
 
-void ovstorage_cancel_token_destroy(OvStorage_CancelToken *token)
+void ovstorage_destroy_cancel_token(ovstorage_cancel_token_t *token)
 {
     if (token == NULL) {
         return;
@@ -402,20 +402,20 @@ void ovstorage_cancel_token_destroy(OvStorage_CancelToken *token)
     free(token);
 }
 
-void ovstorage_cancel_token_cancel(const OvStorage_CancelToken *token)
+void ovstorage_request_cancellation(const ovstorage_cancel_token_t *token)
 {
     if (token != NULL) {
         ovc_cancel_state_cancel(token->state);
     }
 }
 
-bool ovstorage_cancel_token_is_canceled(const OvStorage_CancelToken *token)
+bool ovstorage_is_cancellation_requested(const ovstorage_cancel_token_t *token)
 {
     return token != NULL && ovc_cancel_ffi_is_canceled(token->state);
 }
 
 OvStoragePlugin_CancelTokenFFI
-ovc_cancel_token_mint(const OvStorage_CancelToken *token)
+ovc_cancel_token_mint(const ovstorage_cancel_token_t *token)
 {
     OvStoragePlugin_CancelTokenFFI result;
     const OvStoragePlugin_AtomicCancelState *state;

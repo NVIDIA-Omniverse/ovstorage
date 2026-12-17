@@ -1,7 +1,6 @@
 # ovstorage docs
 
-User-facing documentation for `ovstorage`: how to consume the library,
-the CLI, the MCP server, and how to write a plugin.
+User-facing documentation for `ovstorage`, one storage API for local files, S3, Azure Blob, Google Cloud Storage, Hugging Face Hub, HTTP and Omniverse: how to use the Rust, Python and C++ libraries, the CLI and the MCP server, and how to write a plugin.
 
 ## Personas
 

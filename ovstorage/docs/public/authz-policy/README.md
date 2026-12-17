@@ -71,7 +71,10 @@ issuer_alias = "production"
 
 The built-in `authn_mode`, `jwt_*`, and `peer_dev_current_user` settings do not
 configure plugin kinds. On a broker TCP listener, host-owned `trusted_proxy`
-and `trusted_peers` protect forwarded metadata for either auth form. A plugin
+and `trusted_peers` protect forwarded metadata for either auth form, and a
+non-empty `trusted_peers` is an access list for every auth form and authn mode:
+the broker refuses a TCP peer outside it before any credential is read. An empty
+list restricts nobody. A plugin
 may select its captured identity and claim metadata with
 `forwarded_identity_header` (default `x-forwarded-user`) and
 `forwarded_claim_headers`; those fields are also passed unchanged to its
@@ -86,6 +89,14 @@ its `operations` contains the requested operation (or is `"*"`), and its
 `prefix = "*"` matches every request, including operations that carry no
 address (`list_address_roots`, `list_backend_kinds`, `list_connections`, …).
 A concrete prefix matches only requests that carry one.
+
+`list_address_roots` publishes a root when the caller has an allowed data
+operation at or below it. Read or List on the root preserves `Visible`;
+otherwise the published root is `Hidden`, so clients can route authorized
+subtree operations without gaining permission to browse the root. A deny that
+shadows the only grant does not publish it, and administrative operations do
+not count as subtree access. `root_info_for` applies the same subtree test at
+the requested address; a principal with no data grant there receives `NoRoute`.
 
 A concrete prefix covers an address when the prefix's **decoded path
 components** are a leading run of the address's, under the same scheme, host
@@ -137,8 +148,10 @@ matching then decides who sees the root the fallback publishes. A grant on
 `s3://public-bucket/` does not cover the scheme root `s3:///` — a hostless
 scope matches only a hostless address — so the hidden root a granted layer
 publishes is invisible to principals holding only bucket-scoped grants:
-`list_address_roots` withholds it, and `root_info_for` on a bucket the
-principal has no rule for answers `NoRoute`, exactly as for an absent one. A
+`list_address_roots` withholds it. `root_info_for` still succeeds for a
+permitted bucket address such as `s3://public-bucket/key`, returning that
+Hidden scheme root; only a requested address with no applicable data grant
+answers `NoRoute`, exactly as for an absent one. A
 rule whose prefix is the bare scheme, `prefix = "s3://"`, loads as the scope
 `s3:///`, lists that root, and grants nothing on any bucket. That is the rule
 a brokered client's principal needs: a `broker-client` layer routes
@@ -146,6 +159,34 @@ fallback-only buckets through the broker only when its own layer carries a
 local `anonymous_fallback` grant **and** its principal holds a rule covering
 the bare scheme, because the broker advertises the hidden root only to a
 principal who may see it. The bucket rule is still what authorizes the read.
+
+For roots of any scheme advertising `case_insensitive = true`, the built-in auth
+Layer resolves the selected root before its final decision and folds deny
+paths in ASCII, including on POSIX. An allow's path names retain their
+existing case semantics. A broad allow on `file:///mnt/` and a deny on
+`file:///mnt/Private/` therefore deny `file:///mnt/private/secret` under a
+folded root. Root resolution uses the authenticated principal and does not
+delegate object I/O. A failed lookup fails closed when the root's case rule
+is needed to decide the request. Windows separator and drive semantics
+continue to apply independently of this root setting.
+
+On Windows, the drive designator in a `file:` prefix compares without ASCII
+case for both allows and denies: `allow file:///C:/data/` also grants
+`file:///c:/data/x`. Other path components in allows stay case-sensitive.
+Policies containing both `file:///C:/data/` and `file:///c:/data/` for
+overlapping principals and operations fail load or reload with
+`InvalidArgument`, even when both rules allow. These prefixes name one scope
+on Windows. Consolidate the rules under one drive spelling; byte-identical
+prefixes still support deliberate later-rule overrides. On POSIX, the drive
+designator retains exact matching unless the selected root widens a deny.
+
+On a POSIX host, differently cased `file:` prefixes can name distinct scopes
+and load together. Exact roots retain the usual case-sensitive decisions.
+When the selected root folds, equally specific matching prefixes with
+different spellings resolve in favor of deny, regardless of declaration order.
+Byte-identical prefixes retain their deliberate later-rule overrides; those
+overrides are resolved before comparing different spellings. More specific
+grants retain their precedence over broader denies.
 
 ### How a prefix must be spelled
 
@@ -175,12 +216,17 @@ loosely:
 
 - Policy evaluation is deny-by-default and runs on every request. There is no
   policy-epoch counter, no freshness window, and no persisted policy state.
-- **Authorization runs before routing.** A denied address is never routed, so
-  an anonymous fallback attempt or an outbound request cannot be caused by a
-  caller the policy denies.
+- **Authorization runs before object dispatch.** Root introspection may
+  be needed to determine deny matching; object I/O and anonymous fallback
+  attempts remain behind the authorization gate.
 - Policy reload swaps the active policy atomically; the next request observes
   the new rules.
 - The Layer gates data operations and filters per-item list and watch results.
+  When deny matching needs the root's case rule, it resolves each listed or
+  watched address separately, so nested roots can advertise different rules.
+  Copy and rename evaluate both endpoints independently. A watch keeps its
+  opening policy snapshot and uses a shared single-worker runtime for required
+  async root discovery while its synchronous iterator waits for authorization.
 - The Layer also gates `authenticate_connection` and
   `update_connection_credentials` as the policy operation
   `update_connection_credentials` against the upstream address, when present.

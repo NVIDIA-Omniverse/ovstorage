@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ovstorage-usd-resolver"
+dynamic = ["version"]
+description = "Python interface to the ovstorage OpenUSD resolver"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["ovstorage>=0.5,<0.6"]
+
+[project.urls]
+Repository = "https://github.com/NVIDIA-Omniverse/ovstorage"
+Documentation = "https://github.com/NVIDIA-Omniverse/ovstorage/tree/main/ovstorage-usd-resolver/docs"
+
+[tool.setuptools]
+packages = ["ovstorage_usd_resolver"]
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}

@@ -11,10 +11,24 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 pub use ovstorage_layer::{
     Extensions, REDACTED_QUERY_KEYS, canonicalize, canonicalize_preserves_node, origin_only,
-    parsing_preserves_node, redact_message, redact_url,
+    parsing_preserves_node, redact_message, redact_url, try_canonicalize, try_canonicalize_parsed,
 };
 pub use ovstorage_plugin::address;
+/// Binding lifecycle observations do not expose irreversible shutdown control,
+/// even when Cargo unifies the binding feature into a consumer's build.
+///
+/// ```compile_fail,E0603
+/// ovstorage::binding_lifecycle::close_foreign_call_admission();
+/// ```
+#[cfg(feature = "binding-lifecycle")]
+#[doc(hidden)]
+pub use ovstorage_plugin::binding_lifecycle;
 pub use ovstorage_plugin::*;
+// Binding-internal teardown helpers observe only the current linked image.
+#[doc(hidden)]
+pub use ovstorage_plugin::{
+    ForeignTeardownPending, foreign_teardown_pending, wait_for_foreign_teardown,
+};
 // The cross-language live-handoff verbs are stable
 // `ovstorage` API — re-exported explicitly rather than left as glob fallout.
 pub use ovstorage_plugin::{
@@ -24,13 +38,27 @@ pub use ovstorage_plugin::{
 pub mod auth;
 pub use auth::{AuthError as OAuthError, OAuthEndpoints, OAuthFlow};
 pub mod config;
+pub mod credential_authority;
+pub use credential_authority::{
+    AuthorityAccessToken, CredentialAuthority, TokenChangeStream, TokenChanged, TokenSelector,
+    init_auth_substrate_with_authority,
+};
+pub mod host_tracer;
 pub mod net;
 mod stack_config;
 pub use net::is_local_cleartext_host;
 pub use stack_config::*;
 mod loaded_v2;
 mod loader;
-pub use config::{ConnectionConfig, StateConfig, config_value_from_toml, config_value_to_toml};
+mod plugin_metrics;
+pub use config::{
+    ConnectionConfig, StateConfig, config_value_from_toml, config_value_to_toml, toml_path_literal,
+    toml_string_literal,
+};
+pub use plugin_metrics::{
+    configure_histogram_fallback_view, configure_histogram_suffix_view, configure_histogram_view,
+    histogram_boundaries,
+};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -143,15 +171,14 @@ unsafe fn load_layer_plugin_with_host_kind(
     allow_test_plugins: bool,
     host_kind: ovstorage_plugin::ffi::HostKindV1,
 ) -> Result<Vec<LoadedLayerFactory>> {
-    let provider = loader::substrate().ok_or_else(|| {
+    let callbacks = loader::host_callbacks_for(host_kind).ok_or_else(|| {
         Error::new(
             ErrorCode::NotConfigured,
             "load_layer_plugin requires crate::init_auth_substrate to have been called",
         )
     })?;
 
-    let plugin =
-        unsafe { loaded_v2::load_v2_plugin(path, provider, allow_test_plugins, host_kind)? };
+    let plugin = unsafe { loaded_v2::load_v2_plugin(path, callbacks, allow_test_plugins)? };
     validate_plugin_kinds(plugin.manifest().name.as_str(), plugin.kinds())?;
     let mut factories = Vec::with_capacity(plugin.kinds().len());
     for kind in plugin.kinds() {
@@ -449,13 +476,49 @@ struct CachedSubstrate {
 
 static SUBSTRATE_CACHE: std::sync::Mutex<Option<CachedSubstrate>> = std::sync::Mutex::new(None);
 
+/// Closes the process substrate's SQLite handles. Set once, when the substrate
+/// is first installed; see [`close_auth_substrate_handles_for_test`].
+///
+/// Gated on `test-support`: it exists only so a downstream test binary can
+/// release the never-dropped substrate's handles before deleting its
+/// per-process auth root, so it stays out of production builds.
+#[cfg(feature = "test-support")]
+static SUBSTRATE_CLOSE_HOOK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Release the process-global auth substrate's open SQLite handles so a test
+/// harness can remove its per-process auth root.
+///
+/// The substrate lives in a never-dropped `static`, so its `auth.sqlite`
+/// handles stay open for the life of the process. On Windows SQLite opens those
+/// files without `FILE_SHARE_DELETE`, so an exit hook that tries to remove the
+/// auth root while they are open hits a sharing violation and leaves the
+/// directory behind. Calling this first drops the file-backed connections, after
+/// which the directory removes cleanly. A no-op when no substrate is installed.
+///
+/// Test-support only: intended for a test binary's process-exit cleanup, after
+/// which nothing reads the substrate. Compiled only under the `test-support`
+/// feature so it never widens the production API surface.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn close_auth_substrate_handles_for_test() {
+    if let Some(hook) = SUBSTRATE_CLOSE_HOOK.get() {
+        hook();
+    }
+}
+
 /// Initialize the process-global auth substrate.
 ///
 /// The plugin SPI's host callbacks register set-once-per-process, so every
 /// plugin loaded in one process shares one `(SecretStore, AuthRefreshLock)`
 /// pair pinned to one `auth_dir`. Call this before loading plugins to pin a
-/// non-default `auth_dir`; passing `None` selects `$OVSTORAGE_AUTH_DIR` or
-/// `<tempdir>/ovstorage-<pid>`.
+/// non-default `auth_dir`; passing `None` selects the per-user directory
+/// [`auth::default_state_root`] resolves: `$OVSTORAGE_AUTH_DIR` if set (must
+/// be absolute), else `ovstorage/auth` under the platform per-user data
+/// directory, else a user-scoped directory under the temporary directory.
+/// That directory and `auth.sqlite` inside it are created lazily (owner-only
+/// if absent, and narrowed to owner-only if not) when a credential is first
+/// stored or a connection with credentials is registered.
 ///
 /// Re-calling with `Some(path)` that doesn't match the already-pinned
 /// `auth_dir` returns `Err(ErrorCode::Unsupported)`. Re-calling with
@@ -464,10 +527,17 @@ static SUBSTRATE_CACHE: std::sync::Mutex<Option<CachedSubstrate>> = std::sync::M
 ///
 /// # Errors
 ///
+/// - [`ErrorCode::InvalidArgument`] — default resolution encounters an empty
+///   or non-absolute `OVSTORAGE_AUTH_DIR`.
 /// - [`ErrorCode::Unsupported`] — the substrate is already initialized with
-///   a different `auth_dir`.
-/// - [`ErrorCode::Internal`] — the default auth directory cannot be created
-///   or the auth substrate cannot be registered.
+///   a different `auth_dir`, or another substrate was already registered
+///   with the plugin SPI.
+///
+/// This call resolves and registers the auth directory without opening it.
+/// [`ErrorCode::StateRootUnavailable`] and [`ErrorCode::Transient`] failures
+/// from opening the lazy substrate are deferred until a credentialed
+/// [`crate::host::build_stack_with_cancel`] or a later secret write or
+/// refresh-lock operation.
 pub fn init_auth_substrate(auth_dir: Option<&std::path::Path>) -> Result<()> {
     let mut guard = SUBSTRATE_CACHE
         .lock()
@@ -490,9 +560,29 @@ pub fn init_auth_substrate(auth_dir: Option<&std::path::Path>) -> Result<()> {
     }
     let resolved = match auth_dir {
         Some(path) => path.to_path_buf(),
-        None => default_auth_dir(),
+        None => default_auth_dir()?,
     };
     install_auth_substrate(&mut guard, resolved)
+}
+
+/// Create the substrate when none exists yet: `Ok(true)` when this call
+/// created it, `Ok(false)` when one already existed (registered through this
+/// crate or by another host's registration with the plugin SPI). Unlike
+/// [`init_auth_substrate`], an existing substrate is never an error here,
+/// whatever directory it was pinned to.
+pub(crate) fn create_auth_substrate_if_absent(auth_dir: Option<&std::path::Path>) -> Result<bool> {
+    let mut guard = SUBSTRATE_CACHE
+        .lock()
+        .expect("ovstorage substrate cache mutex poisoned");
+    if guard.is_some() || loader::host_callbacks_for(ffi::HostKindV1::Library).is_some() {
+        return Ok(false);
+    }
+    let resolved = match auth_dir {
+        Some(path) => path.to_path_buf(),
+        None => default_auth_dir()?,
+    };
+    install_auth_substrate(&mut guard, resolved)?;
+    Ok(true)
 }
 
 /// Ensure the process-global auth substrate exists, using
@@ -504,9 +594,11 @@ pub fn init_auth_substrate(auth_dir: Option<&std::path::Path>) -> Result<()> {
 ///
 /// # Errors
 ///
-/// [`ErrorCode::Internal`] when the auth substrate cannot be registered.
+/// - [`ErrorCode::InvalidArgument`] — default resolution encounters an empty
+///   or non-absolute `OVSTORAGE_AUTH_DIR`.
+/// - [`ErrorCode::Internal`] — the auth substrate cannot be registered.
 pub fn ensure_auth_substrate_with_default(
-    default_auth_dir: impl FnOnce() -> std::path::PathBuf,
+    default_auth_dir: impl FnOnce() -> Result<std::path::PathBuf>,
 ) -> Result<()> {
     let mut guard = SUBSTRATE_CACHE
         .lock()
@@ -514,7 +606,7 @@ pub fn ensure_auth_substrate_with_default(
     if guard.is_some() {
         return Ok(());
     }
-    let resolved = default_auth_dir();
+    let resolved = default_auth_dir()?;
     install_auth_substrate(&mut guard, resolved)
 }
 
@@ -522,16 +614,24 @@ fn install_auth_substrate(
     guard: &mut Option<CachedSubstrate>,
     resolved: std::path::PathBuf,
 ) -> Result<()> {
-    let secret_store: Arc<dyn auth::SecretStore> =
-        Arc::new(auth::SqliteSecretStore::open(&resolved)?);
-    let refresh_lock = Arc::new(auth::AuthRefreshLock::open(&resolved)?);
-    let provider = loader::HostCallbacksProvider::new(secret_store, refresh_lock);
+    let provider = loader::HostCallbacksProvider::new_lazy(resolved.clone());
+    // Capture the provider so a test harness can release the process
+    // substrate's open SQLite files at exit; see
+    // `close_auth_substrate_handles_for_test`. Test-support only, so production
+    // builds never retain the extra `Arc` or the close hook.
+    #[cfg(feature = "test-support")]
+    {
+        let close_provider = Arc::clone(&provider);
+        let _ = SUBSTRATE_CLOSE_HOOK.set(Box::new(move || {
+            close_provider.close_open_handles();
+        }));
+    }
     loader::register_host_substrate(provider)?;
     *guard = Some(CachedSubstrate { auth_dir: resolved });
     Ok(())
 }
 
-fn default_auth_dir() -> std::path::PathBuf {
+fn default_auth_dir() -> Result<std::path::PathBuf> {
     auth::default_state_root()
 }
 

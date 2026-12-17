@@ -10,18 +10,26 @@ license = "Apache-2.0"
 
 [dependencies]
 ovstorage-layer = { workspace = true }
-ovstorage-plugin = { workspace = true }
+ovstorage-plugin = { workspace = true, features = ["content-cache-http"] }
+ovstorage-plugin-http = { workspace = true }
 ovstorage-retry = { workspace = true }
 async-trait = "0.1.89"
 async-channel = "2.5.0"
 futures = "0.3.32"
 parking_lot = "0.12.5"
 serde = { version = "1.0.228", features = ["derive"] }
-tokio = { version = "1.52.3", features = ["fs", "io-util", "rt", "sync", "time"] }
+tokio = { version = "1.52.3", features = [
+    "fs",
+    "io-util",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 tokio-stream = { version = "0.1.18", features = ["sync"] }
 tracing = "0.1.44"
 toml = "0.8.23"
-url = "2.5.8"
+url = "2.5.9"
 
 [dev-dependencies]
 tempfile = "3.27.0"

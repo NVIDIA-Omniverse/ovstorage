@@ -30,8 +30,8 @@ use crate::ovs;
 use crate::p2r_marshal::{self, MarshalledCall};
 
 use crate::p2r_adapter::{
-    AwaitableRequirement, BridgeTaskGuard, PY_BRIDGE_CHANNEL_CAPACITY,
-    close_async_iterator_best_effort, dispatch_callable_with_context,
+    AwaitableRequirement, PY_BRIDGE_CHANNEL_CAPACITY, close_async_iterator_best_effort,
+    counted_bridge_future, dispatch_callable_with_context,
 };
 
 type ChangeReceiver = mpsc::Receiver<ovs::Result<ovs::ChangeEvent>>;
@@ -172,6 +172,12 @@ pub(super) fn read_async_iterator(value: &Bound<'_, PyAny>) -> ovs::Result<Py<Py
     normalize_async_iterator(value, "read")
 }
 
+/// Normalize a stream-shaped `list` / `list_versions` result through the
+/// async-iterator protocol.
+pub(super) fn list_async_iterator(value: &Bound<'_, PyAny>, slot: &str) -> ovs::Result<Py<PyAny>> {
+    normalize_async_iterator(value, slot)
+}
+
 fn normalize_async_iterator(value: &Bound<'_, PyAny>, operation: &str) -> ovs::Result<Py<PyAny>> {
     let iterator = value.call_method0("__aiter__").map_err(|error| {
         ovs::Error::new(
@@ -214,13 +220,11 @@ pub(super) fn read_stream(
     // Count the producer itself in addition to each retained Python task. This
     // makes bridge quiescence cover bounded-channel backpressure and the
     // queued-to-start window, exactly as it does for change streams.
-    let guard = BridgeTaskGuard::new();
     let producer_control = control.clone();
     let scope_locals = task_locals.clone();
-    tokio::spawn(pyo3_async_runtimes::tokio::scope(
+    tokio::spawn(counted_bridge_future(pyo3_async_runtimes::tokio::scope(
         scope_locals,
         async move {
-            let _guard = guard;
             produce_read(
                 task_locals,
                 loop_handle,
@@ -234,9 +238,173 @@ pub(super) fn read_stream(
             // dropping a naturally-completed stream cannot cancel a shared token.
             producer_control.finish();
         },
-    ));
+    )));
 
     Box::pin(PythonReadStream { rx, control })
+}
+
+/// Start the producer-owned Python listing iterator bridge.
+///
+/// Entries are pulled one `__anext__` at a time as the Rust consumer polls,
+/// through the same bounded channel the read bridge uses, so a slow consumer
+/// holds the Python iterator at its current position rather than buffering
+/// the directory. Every entry is scope-checked against the request exactly as
+/// a buffered result is.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn list_stream(
+    retry_scope: Option<crate::p2r_retry::RetryScope>,
+    task_locals: TaskLocals,
+    loop_handle: Py<PyAny>,
+    iterator: Py<PyAny>,
+    cancel: ovs::CancellationToken,
+    scope: ovs::Url,
+    allow_descendants: bool,
+    slot: &'static str,
+) -> ovs::ListStream {
+    let (tx, rx) = mpsc::channel(PY_BRIDGE_CHANNEL_CAPACITY);
+    let control = Arc::new(StreamControl {
+        cancel,
+        stopped: AtomicBool::new(false),
+        complete: AtomicBool::new(false),
+        incomplete_reported: AtomicBool::new(false),
+        terminal: Mutex::new(None),
+        operation: slot,
+    });
+
+    let producer_control = control.clone();
+    let scope_locals = task_locals.clone();
+    tokio::spawn(counted_bridge_future(pyo3_async_runtimes::tokio::scope(
+        scope_locals,
+        async move {
+            produce_entries(
+                retry_scope,
+                task_locals,
+                loop_handle,
+                iterator,
+                &tx,
+                producer_control.clone(),
+                scope,
+                allow_descendants,
+                slot,
+            )
+            .await;
+            producer_control.finish();
+        },
+    )));
+
+    Box::pin(PythonReadStream { rx, control })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn produce_entries(
+    mut retry_scope: Option<crate::p2r_retry::RetryScope>,
+    task_locals: TaskLocals,
+    loop_handle: Py<PyAny>,
+    iterator: Py<PyAny>,
+    tx: &mpsc::Sender<ovs::Result<ovs::ObjectInfo>>,
+    control: Arc<StreamControl>,
+    scope: ovs::Url,
+    allow_descendants: bool,
+    slot: &'static str,
+) {
+    loop {
+        if control.cancel.is_cancelled() {
+            set_cancelled_if_live(&control, slot);
+            break;
+        }
+
+        match pull_entry(
+            retry_scope
+                .as_ref()
+                .map_or(&task_locals, |scope| &scope.locals),
+            &loop_handle,
+            &iterator,
+            &control.cancel,
+            &scope,
+            allow_descendants,
+            slot,
+        )
+        .await
+        {
+            Ok(Some(entry)) => {
+                // Expire the inherited token before publishing the first entry.
+                // A collecting base method still drains the stream inside its
+                // outer attempt, whose token bounds that collection.
+                if retry_scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.collecting())
+                {
+                    retry_scope = None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = control.cancel.cancelled() => {
+                        set_cancelled_if_live(&control, slot);
+                        break;
+                    }
+                    sent = tx.send(Ok(entry)) => {
+                        if sent.is_err() {
+                            control.stop();
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) if control.cancel.is_cancelled() => {
+                set_cancelled_if_live(&control, slot);
+                break;
+            }
+            Err(error) => {
+                set_terminal_if_live(&control, error);
+                break;
+            }
+        }
+    }
+
+    let locals = retry_scope
+        .as_ref()
+        .map_or(&task_locals, |scope| &scope.locals);
+    close_async_iterator_best_effort(locals, &loop_handle, &iterator, slot).await;
+}
+
+async fn pull_entry(
+    task_locals: &TaskLocals,
+    loop_handle: &Py<PyAny>,
+    iterator: &Py<PyAny>,
+    cancel: &ovs::CancellationToken,
+    scope: &ovs::Url,
+    allow_descendants: bool,
+    slot: &'static str,
+) -> ovs::Result<Option<ovs::ObjectInfo>> {
+    let (callable, call) = crate::bridge_gil::with_bridge_gil(|py| {
+        let callable = iterator.bind(py).getattr("__anext__").map_err(|error| {
+            ovs::Error::new(
+                ovs::ErrorCode::IncompatibleType,
+                format!("Python {slot} iterator lost `__anext__`: {error}"),
+            )
+        })?;
+        Ok::<_, ovs::Error>((callable.unbind(), empty_call(py, cancel.clone())))
+    })?;
+
+    dispatch_callable_with_context(
+        task_locals,
+        loop_handle,
+        slot,
+        crate::bridge_gil::Admission::Dispatch,
+        AwaitableRequirement::Awaitable,
+        &callable,
+        call,
+        |_, value| p2r_marshal::checked_list_item(&value, slot, scope, allow_descendants).map(Some),
+        |py, error| {
+            if error.is_instance_of::<PyStopAsyncIteration>(py) {
+                Ok(None)
+            } else {
+                Err(p2r_marshal::override_failure(py, error))
+            }
+        },
+    )
+    .await
 }
 
 /// Start the producer-owned Python change iterator bridge.
@@ -259,15 +427,13 @@ pub(super) fn change_stream(
     });
 
     // Count before spawning so quiescence also observes the queued-to-start
-    // window. If the runtime drops the unpolled future, its owned guard still
-    // retires the count exactly once.
-    let guard = BridgeTaskGuard::new();
+    // window. If the runtime drops the unpolled future, the count still
+    // retires exactly once, after the producer's captures drop.
     let producer_control = control.clone();
     let scope_locals = task_locals.clone();
-    tokio::spawn(pyo3_async_runtimes::tokio::scope(
+    tokio::spawn(counted_bridge_future(pyo3_async_runtimes::tokio::scope(
         scope_locals,
         async move {
-            let _guard = guard;
             produce(
                 task_locals,
                 loop_handle,
@@ -280,9 +446,9 @@ pub(super) fn change_stream(
             .await;
             producer_control.finish();
         },
-    ));
+    )));
 
-    Box::new(PythonChangeStream { rx, control })
+    ovs::ChangeStream::from_iter(PythonChangeStream { rx, control })
 }
 
 async fn produce(
@@ -481,10 +647,7 @@ fn validate_change_event_scope(
 }
 
 fn path_depth(address: &ovs::Url) -> usize {
-    address
-        .path_segments()
-        .map(|segments| segments.filter(|segment| !segment.is_empty()).count())
-        .unwrap_or_default()
+    ovs::address::node_segment_count(address)
 }
 
 async fn pull_bytes(
@@ -540,6 +703,7 @@ async fn pull_bytes(
 
 fn empty_call(py: Python<'_>, cancel: ovs::CancellationToken) -> MarshalledCall {
     MarshalledCall {
+        retry_owner: None,
         args: PyTuple::empty_bound(py).unbind(),
         kwargs: PyDict::new_bound(py).unbind(),
         cancel,
@@ -549,7 +713,7 @@ fn empty_call(py: Python<'_>, cancel: ovs::CancellationToken) -> MarshalledCall 
 #[cfg(test)]
 #[cfg(feature = "no-extension-module-link")]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
     use ovs::Layer as _;
@@ -562,7 +726,7 @@ mod tests {
         quiesce_bridge_tasks,
     };
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::tests::PY_TEST_LOCK as TEST_LOCK;
 
     const WATCH_LAYER: &str = r#"
 import asyncio
@@ -575,6 +739,7 @@ close_calls = 0
 events = []
 
 class ExpectedError(TransientError):
+    pass
 
 class WatchIterator:
     def __init__(self, mode):
@@ -690,7 +855,9 @@ class WatchLayer(LayerBase):
             _request: ovs::Request<ovs::WatchDirectoryRequest>,
             _cancel: Option<ovs::CancellationToken>,
         ) -> ovs::Result<ovs::ChangeStream> {
-            Ok(Box::new(vec![Ok(self.event.clone())].into_iter()))
+            Ok(ovs::ChangeStream::from_iter(
+                vec![Ok(self.event.clone())].into_iter(),
+            ))
         }
     }
 
@@ -783,7 +950,6 @@ class WatchLayer(LayerBase):
             size: Some(cursor.into()),
             mtime: None,
             at: SystemTime::UNIX_EPOCH,
-            cursor: ovs::WatchDirectoryCursor(vec![cursor]),
         }
     }
 
@@ -866,7 +1032,7 @@ class WatchLayer(LayerBase):
         let expected = vec![event("file:///events/a", 1), event("file:///events/b", 2)];
         let harness = Harness::new(&expected);
         let adapter = harness.adapter.clone();
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         let observed = run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 let stream = adapter
@@ -917,7 +1083,7 @@ class WatchLayer(LayerBase):
         );
         let harness = Harness::new(&[]);
         let adapter = harness.adapter.clone();
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         let observed = run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 let (mut chunks, info) = match adapter
@@ -992,7 +1158,7 @@ class WatchLayer(LayerBase):
                 .unbind()
         });
         let module = Python::with_gil(|py| harness.module.clone_ref(py));
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 let cancel = ovs::CancellationToken::new();
@@ -1054,7 +1220,7 @@ class WatchLayer(LayerBase):
                 .unbind()
         });
         let module = Python::with_gil(|py| harness.module.clone_ref(py));
-        let worker_runtime = runtime.clone();
+        let worker_runtime = runtime;
         run_while_loop(&harness.loop_handle, move || {
             worker_runtime.block_on(async move {
                 let cancel = ovs::CancellationToken::new();

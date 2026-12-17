@@ -25,6 +25,17 @@ ANONYMOUS_PRINCIPAL_ID: str
 EXT_AUTH_CREDENTIAL: str
 EXT_PRINCIPAL_DISPLAY_NAME: str
 EXT_PRINCIPAL_ID: str
+INFO_FIELDS_ALL: int
+INFO_FIELD_CHECKSUMS: int
+INFO_FIELD_CONTENT_TYPE: int
+INFO_FIELD_ETAG: int
+INFO_FIELD_MODIFIED_BY: int
+INFO_FIELD_MTIME: int
+INFO_FIELD_PERMISSIONS: int
+INFO_FIELD_SIZE: int
+INFO_FIELD_SYSTEM_METADATA: int
+INFO_FIELD_USER_METADATA: int
+INFO_FIELD_VERSION: int
 __all__ = [
     "ANONYMOUS_PRINCIPAL_ID",
     "AccessDecision",
@@ -38,6 +49,8 @@ __all__ = [
     "AsyncAuthEventStream",
     "AsyncBodyInput",
     "AsyncChangeEventStream",
+    "AsyncConnectionSnapshotStream",
+    "AsyncInfoStream",
     "AsyncReadStream",
     "AuthCancelledError",
     "AuthCredential",
@@ -71,6 +84,17 @@ __all__ = [
     "EXT_PRINCIPAL_DISPLAY_NAME",
     "EXT_PRINCIPAL_ID",
     "Error",
+    "INFO_FIELDS_ALL",
+    "INFO_FIELD_CHECKSUMS",
+    "INFO_FIELD_CONTENT_TYPE",
+    "INFO_FIELD_ETAG",
+    "INFO_FIELD_MODIFIED_BY",
+    "INFO_FIELD_MTIME",
+    "INFO_FIELD_PERMISSIONS",
+    "INFO_FIELD_SIZE",
+    "INFO_FIELD_SYSTEM_METADATA",
+    "INFO_FIELD_USER_METADATA",
+    "INFO_FIELD_VERSION",
     "IncompatibleTypeError",
     "Info",
     "IntegrityFailureError",
@@ -80,7 +104,7 @@ __all__ = [
     "InvalidArgumentError",
     "InvalidBucketError",
     "LayerBase",
-    "ListPage",
+    "Listing",
     "LocalDelegate",
     "LockedError",
     "NamedPipeTransport",
@@ -97,12 +121,14 @@ __all__ = [
     "PolicyEpochStaleError",
     "PreconditionBucketError",
     "PreconditionFailedError",
+    "ReadCapExceededError",
     "RedirectExpiredError",
     "ResourceExhaustedBucketError",
     "ResourceExhaustedError",
     "RouteConflictError",
     "SecretBundle",
     "SecretValue",
+    "ServiceEntry",
     "Stack",
     "StagingExpiredError",
     "StateRootUnavailableError",
@@ -112,24 +138,35 @@ __all__ = [
     "UdsTransport",
     "UnsupportedBucketError",
     "UnsupportedError",
-    "VersionPage",
     "__version__",
     "address",
     "alias",
     "byte_cache",
     "copy_rename_fallback",
     "file",
+    "free_exported_handle",
     "hub_cache",
     "init_auth_substrate",
+    "is_runtime_thread",
     "metadata_cache",
     "plugin",
+    "plugin_abi_version",
     "redirect_follower",
     "retry",
     "router",
 ]
 
 
+def free_exported_handle(address: int) -> None: ...
+
+
 def init_auth_substrate(auth_dir: str | None = None) -> None: ...
+
+
+def is_runtime_thread() -> bool: ...
+
+
+def plugin_abi_version() -> int: ...
 
 
 class CredentialCacheDurability:
@@ -220,6 +257,7 @@ class NoRouteError(NotFoundBucketError): ...
 class RouteConflictError(PreconditionBucketError): ...
 class NotConfiguredError(NotFoundBucketError): ...
 class AliasChainTooLongError(InvalidBucketError): ...
+class ReadCapExceededError(InvalidBucketError): ...
 class CredentialExpiredError(PermissionBucketError): ...
 class CredentialUnavailableError(PermissionBucketError): ...
 class AuthRequiredError(PermissionBucketError): ...
@@ -243,14 +281,21 @@ class Info:
     user_metadata: dict[str, str]
 
 
-class ListPage:
+class Listing:
+    """A collected listing: the entries buffered so far and whether the
+    stream still had more when ``max_results`` was reached. A truncated
+    listing is not the whole directory."""
+
     items: list[Info]
-    next_page_token: str | None
+    truncated: bool
 
 
-class VersionPage:
-    items: list[Info]
-    next_page_token: str | None
+class AsyncInfoStream(AsyncIterator[Info]):
+    """Async iterator over `Info` entries from `LayerBase.list_stream()`."""
+
+    def __aiter__(self) -> AsyncInfoStream: ...
+    async def __anext__(self) -> Info: ...
+    async def aclose(self) -> None: ...
 
 
 class LocalDelegate:
@@ -289,8 +334,19 @@ class AccessDecision:
 
 
 class AsyncReadStream(AsyncIterator[bytes]):
+    """Owned byte stream consumed with ``async for``.
+
+    Await ``aclose()`` to stop early; garbage collection also tears down the
+    stream. Closing or dropping the handle ends iteration cleanly with
+    ``StopAsyncIteration``; bytes collected before an early stop are a partial
+    body. Errors are terminal: after an error, further pulls end iteration.
+    A ``max_bytes`` overflow can raise ReadCapExceededError mid-stream after
+    earlier chunks have been delivered.
+    """
+
     def __aiter__(self) -> AsyncReadStream: ...
     async def __anext__(self) -> bytes: ...
+    async def aclose(self) -> None: ...
 
 
 class AsyncBodyInput(AsyncIterator[bytes]):
@@ -339,6 +395,8 @@ class SecretValue:
 
 
 class SecretBundle:
+    """Constructible compatibility value; no Python operation accepts it."""
+
     def __init__(self) -> None: ...
     def add(self, key: str, value: SecretValue) -> None: ...
 
@@ -359,6 +417,8 @@ class Capabilities:
     @property
     def supports_if_match_write(self) -> bool: ...
     @property
+    def supports_if_match_delete(self) -> bool: ...
+    @property
     def supports_no_overwrite_write(self) -> bool: ...
     @property
     def supports_recursive_list(self) -> bool: ...
@@ -378,6 +438,52 @@ class Capabilities:
     def supports_version_listing(self) -> bool: ...
     @property
     def redirect_size_threshold(self) -> int | None: ...
+    @property
+    def supports_native_metadata_patch(self) -> bool: ...
+    @property
+    def supports_metadata_rewrite_emulation(self) -> bool: ...
+    @property
+    def supports_server_side_copy(self) -> bool: ...
+    @property
+    def supports_server_side_rename(self) -> bool: ...
+    @property
+    def supports_atomic_rename(self) -> bool: ...
+    @property
+    def supports_write_stream(self) -> bool: ...
+    @property
+    def supports_write_redirect(self) -> bool: ...
+    @property
+    def supports_delete(self) -> bool: ...
+    @property
+    def wants_list_backed_stat(self) -> bool: ...
+    @property
+    def populates_subdirectory_metadata(self) -> bool: ...
+    @property
+    def supports_create_directory(self) -> bool: ...
+    @property
+    def supports_delete_directory(self) -> bool: ...
+    @property
+    def populates_effective_permissions_on_stat(self) -> bool: ...
+    @property
+    def list_entry_fields(self) -> int:
+        """The fields every file entry of a one-level listing carries, as a mask of the `INFO_FIELD_*` constants."""
+        ...
+    @property
+    def stat_fields(self) -> int:
+        """The fields a `stat` that asks for none carries, as a mask of the `INFO_FIELD_*` constants."""
+        ...
+    @property
+    def version_list_order(self) -> str | None:
+        """The order `list_versions` returns versions in, or None when the root states none."""
+        ...
+    @property
+    def watch_directory_max_lag_nanos(self) -> int | None:
+        """The longest a directory watch may lag behind a change, or None for no stated bound."""
+        ...
+    @property
+    def watch_directory_kinds(self) -> list[str]:
+        """The change kinds a directory watch reports, as `ChangeEvent.kind` spells them."""
+        ...
 
 
 class Connection:
@@ -387,6 +493,14 @@ class Connection:
     def backend_kind(self) -> str: ...
     @property
     def display_name(self) -> str: ...
+    @property
+    def access_mode(self) -> str | None:
+        """Stored access mode, or None when the backend stores none."""
+        ...
+    @property
+    def visible(self) -> bool | None:
+        """Stored visibility, or None when the backend stores none."""
+        ...
     @property
     def owning_target(self) -> str | None: ...
     @property
@@ -431,6 +545,8 @@ class AsyncAuthEventStream(AsyncIterator[AuthEvent]):
 
 
 class AliasRequest:
+    """Constructible compatibility value; no Python operation accepts it."""
+
     def __new__(cls, from_: str, to: str) -> AliasRequest: ...
     def set_visibility(self, visibility: str) -> None: ...
     def set_persist(self, persist: bool) -> None: ...
@@ -458,6 +574,13 @@ class Alias:
 class AsyncAddressRootSnapshotStream(AsyncIterator[list[AddressRoot]]):
     def __aiter__(self) -> AsyncAddressRootSnapshotStream: ...
     async def __anext__(self) -> list[AddressRoot]: ...
+    async def aclose(self) -> None: ...
+
+
+class AsyncConnectionSnapshotStream(AsyncIterator[list[Connection]]):
+    def __aiter__(self) -> AsyncConnectionSnapshotStream: ...
+    async def __anext__(self) -> list[Connection]: ...
+    async def aclose(self) -> None: ...
 
 
 class AddressVisibilityOverride:
@@ -470,6 +593,8 @@ class AddressVisibilityOverride:
 
 
 class AddressRoot:
+    """One address root, with every field of the native root info."""
+
     @property
     def address(self) -> str: ...
     @property
@@ -479,11 +604,93 @@ class AddressRoot:
     @property
     def connection_id(self) -> str | None: ...
     @property
+    def owning_target(self) -> str | None:
+        """The layer instance that owns connection_id; None when no connection owns the root."""
+    @property
+    def case_insensitive(self) -> bool:
+        """Whether addresses match this root with ASCII case folding."""
+    @property
+    def reads_in_place(self) -> bool:
+        """Whether a whole-object read hands back the stored file itself."""
+    @property
+    def range_read_strategy(
+        self,
+    ) -> Literal["Native", "CachedReadThrough", "MaterializeOnly", "Unsupported"]: ...
+    @property
+    def source_kind(
+        self,
+    ) -> Literal["Static", "ConnectionContributed", "BrokerDelivered", "Alias"]:
+        """Where the route comes from; the source_* properties carry what each kind adds."""
+    @property
+    def source_static_layer(
+        self,
+    ) -> Literal["Programmatic", "Env", "Project", "User", "Machine"] | None: ...
+    @property
+    def source_connection_id(self) -> str | None: ...
+    @property
+    def source_broker_principal(self) -> str | None: ...
+    @property
+    def source_alias_to(self) -> str | None: ...
+    @property
+    def source_alias_source_kind(
+        self,
+    ) -> Literal["Static", "Runtime", "BrokerDelivered"] | None: ...
+    @property
+    def source_alias_source_static_layer(
+        self,
+    ) -> Literal["Programmatic", "Env", "Project", "User", "Machine"] | None: ...
+    @property
+    def source_alias_source_runtime_persisted(self) -> bool | None: ...
+    @property
+    def source_alias_source_broker_principal(self) -> str | None: ...
+    @property
+    def alias_state_kind(self) -> Literal["Live", "Dangling", "ChainTooLong"] | None:
+        """The alias state of an alias root; None for any other root."""
+    @property
+    def alias_state_chain_too_long_reason(self) -> str | None: ...
+    @property
+    def visible(self) -> bool: ...
+    @property
+    def icon(self) -> bytes | None: ...
+    @property
     def visibility(self) -> str: ...
     @property
     def capabilities(self) -> Capabilities: ...
     @property
     def user_metadata(self) -> dict[str, str]: ...
+    @property
+    def services(self) -> list[ServiceEntry]:
+        """The services associated with this root; filter by transport and kind."""
+    @property
+    def services_refreshed_at_unix_nanos(self) -> int:
+        """When the provider last obtained services; 0 when it never did."""
+
+
+class ServiceEntry:
+    """One service associated with an address root."""
+
+    @property
+    def kind(self) -> str:
+        """Transport-defined identifier; for grpc, the fully-qualified service name."""
+    @property
+    def endpoint(self) -> str: ...
+    @property
+    def transport(self) -> str: ...
+    @property
+    def tls(self) -> Literal["Default", "Required", "Plaintext"]: ...
+    @property
+    def auth_realm(self) -> str | None:
+        """The sign-in the service accepts: a realm name, or "none"."""
+    @property
+    def auth_owning_target(self) -> str | None: ...
+    @property
+    def auth_connection_id(self) -> str | None: ...
+    @property
+    def source(self) -> Literal["Discovered", "Declared"]: ...
+    @property
+    def provider(self) -> str | None: ...
+    @property
+    def metadata(self) -> dict[str, str]: ...
 
 
 class BackendKindDescriptor:
@@ -516,8 +723,6 @@ class ChangeEvent:
     def at_unix_nanos(self) -> int | None: ...
     @property
     def since_unix_nanos(self) -> int | None: ...
-    @property
-    def cursor(self) -> bytes: ...
 
 
 class AsyncChangeEventStream(AsyncIterator[ChangeEvent]):
@@ -609,6 +814,155 @@ class LayerBase:
         connection_id: str,
         credentials: dict[str, SecretValue],
     ) -> None: ...
+    async def add_connection(
+        self,
+        target: str,
+        request: ConnectionRequest,
+    ) -> Connection:
+        """Add through the layer handle; built stacks and imported handles work.
+
+        target is the layer's instance name in the stack, as reported by
+        Connection.owning_target; it is not the plugin kind that
+        set_credential/refresh_credentials take.
+        Raises NotFoundError for an unknown target, UnsupportedError when the
+        backend does not support adding, and RouteConflictError when another
+        backend already serves the root.
+        On an unbuilt declaration-form instance, the call itself raises
+        NotConfiguredError before any coroutine is returned.
+        The request is consumed only on the coroutine's first step; cancellation
+        before that step leaves it unsubmitted and reusable. Reusing or
+        modifying a consumed request raises ovstorage.Error ("ConnectionRequest
+        already consumed").
+        Runtime-added connections are outside set_credential/refresh_credentials
+        fan-out, and the credential callback is never consulted for them; use
+        update_connection_credentials for their credentials.
+        CommitAmbiguousError means the mutation was reported as applied, but
+        the backend or a layer above it could not confirm its derived state;
+        treat the outcome as uncertain. It is not retryable:
+        a retry may report AlreadyExistsError or register a duplicate connection,
+        depending on the backend. Re-read list_connections.
+
+        Cancellation after dispatch may follow a committed mutation. On
+        asyncio.CancelledError, re-read the backend's current connection state
+        before retrying.
+        """
+        ...
+    async def replace_connection(
+        self,
+        target: str,
+        connection_id: str,
+        request: ConnectionRequest,
+    ) -> Connection:
+        """Replace without a remove/add gap on built stacks and imported handles.
+
+        target is the layer's instance name in the stack, as reported by
+        Connection.owning_target; it is not the plugin kind that
+        set_credential/refresh_credentials take.
+        Raises NotFoundError for an unknown target or incumbent connection ID,
+        UnsupportedError when the backend does not support replacement, and
+        RouteConflictError for a root conflict rejected before commit, leaving
+        the incumbent unchanged. If the router discovers a sibling root conflict
+        after the backend commits, it attempts to remove the successor and
+        raises CommitAmbiguousError. The incumbent is already retired, even
+        when removing the successor succeeds.
+        On an unbuilt declaration-form instance, the call itself raises
+        NotConfiguredError before any coroutine is returned.
+        The request is consumed only on the coroutine's first step; closing it
+        or cancelling its task before that step leaves it unsubmitted and
+        reusable. Reusing or modifying a consumed request raises ovstorage.Error
+        ("ConnectionRequest already consumed").
+        The successor has a fresh ID and is outside
+        set_credential/refresh_credentials fan-out; the credential callback is
+        never consulted for it. Use update_connection_credentials for its
+        credentials.
+        CommitAmbiguousError means the mutation was reported as applied, but
+        the backend or a layer above it could not confirm its derived state;
+        treat the outcome as uncertain. It is not retryable:
+        a retry may report NotFoundError. Re-read list_connections and
+        list_address_roots before taking further action.
+
+        Cancellation after dispatch may follow a committed mutation. On
+        asyncio.CancelledError, re-read the backend's current connection state
+        before retrying.
+        """
+        ...
+    async def remove_connection(
+        self,
+        target: str,
+        connection_id: str,
+    ) -> None:
+        """Remove through the layer handle, including imported handles.
+
+        target is the layer's instance name in the stack, as reported by
+        Connection.owning_target; it is not the plugin kind that
+        set_credential/refresh_credentials take.
+        Raises NotFoundError for an unknown target or connection ID and
+        UnsupportedError when the backend does not support removal.
+        On an unbuilt declaration-form instance, the call itself raises
+        NotConfiguredError before any coroutine is returned.
+        Afterward, operations on addresses that no remaining connection serves
+        raise NoRouteError. Removal does not guarantee that the durable
+        credential was deleted: deletion may be skipped when another live
+        connection shares its stable id, or a durable delete failure is
+        recorded without failing removal. When deletion runs and succeeds, the
+        stored credential is gone from this machine. This does not revoke tokens
+        already issued: they remain valid at the identity provider until
+        they expire, and other processes on this machine may keep serving until
+        their access tokens expire or the server rejects them. Use the
+        provider's revocation or account tools to invalidate credentials there.
+        Removing a build-declared connection leaves its credential tracking
+        record until the next set_credential or refresh_credentials call for
+        its kind, which reports NotFoundError for that connection and drops the
+        record. Re-adding via add_connection does not restore
+        set_credential/refresh_credentials fan-out; use
+        update_connection_credentials for its credentials.
+
+        CommitAmbiguousError means the mutation was reported as applied, but
+        the backend or a layer above it could not confirm its derived state;
+        treat the outcome as uncertain. It is not retryable:
+        a retry may report NotFoundError. Re-read list_connections.
+
+        Cancellation after dispatch may follow a committed mutation. On
+        asyncio.CancelledError, re-read the backend's current connection state
+        before retrying.
+        """
+        ...
+    async def update_connection_attributes(
+        self,
+        target: str,
+        connection_id: str,
+        *,
+        display_name: str | None = None,
+        access_mode: str | None = None,
+        visible: bool | None = None,
+        user_metadata: dict[str, str | None] | None = None,
+    ) -> Connection:
+        """Patch through the layer handle, including imported handles.
+
+        target is the layer's instance name in the stack, as reported by
+        Connection.owning_target; it is not the plugin kind that
+        set_credential/refresh_credentials take.
+        Raises NotFoundError for an unknown target or connection ID and
+        UnsupportedError when the backend does not support attribute updates.
+        On an unbuilt declaration-form instance, the call itself raises
+        NotConfiguredError before any coroutine is returned.
+        Omitted or None display_name, access_mode, and visible are unchanged.
+        A None metadata value removes that key; omitted metadata keys are unchanged.
+        access_mode and visible are forwarded to the backend. The s3, gcs,
+        azure, huggingface, broker-client, services-client, http, nucleus, and
+        opendal backends raise UnsupportedError before applying any part of a
+        patch containing either field. For its own connections, the alias layer
+        ignores access_mode and rejects visible with InvalidArgumentError.
+        CommitAmbiguousError means the mutation was reported as applied, but
+        the backend or a layer above it could not confirm its derived state;
+        treat the outcome as uncertain. It is not retryable:
+        re-read list_connections to inspect display_name, access_mode, visible,
+        and user_metadata.
+
+        Cancellation after dispatch may follow a committed mutation. On
+        asyncio.CancelledError, re-read list_connections before retrying.
+        """
+        ...
     async def authenticate_connection(
         self,
         target: str,
@@ -618,10 +972,14 @@ class LayerBase:
     ) -> AsyncAuthEventStream: ...
     async def list_connections(self) -> list[Connection]: ...
     async def list_address_roots(self) -> list[AddressRoot]: ...
+    async def root_info_for(self, address: str) -> AddressRoot:
+        """The address root that serves address, with every root-info field."""
+    async def watch_connections(self) -> AsyncConnectionSnapshotStream: ...
+    async def watch_address_roots(self) -> AsyncAddressRootSnapshotStream: ...
     async def stat(
         self,
         address: str,
-        full_metadata: bool = False,
+        fields: int = 0,
         versioned_address: bool = False,
     ) -> Info: ...
     async def read_bytes(
@@ -637,6 +995,14 @@ class LayerBase:
         range_end_inclusive: int | None = None,
         max_bytes: int | None = None,
     ) -> tuple[bytes, Info] | bytes | bytearray | memoryview | AsyncIterator[bytes]: ...
+    async def read_stream(
+        self,
+        address: str,
+        if_match: str | None = None,
+        range_start: int | None = None,
+        range_end_inclusive: int | None = None,
+        max_bytes: int | None = None,
+    ) -> tuple[AsyncReadStream, Info]: ...
     async def write(
         self,
         address: str,
@@ -690,11 +1056,17 @@ class LayerBase:
         self,
         prefix: str,
         recursive: bool = False,
-        max_results: int | None = None,
-        page_token: str | None = None,
-        full_metadata: bool = False,
+        fields: int = 0,
         versioned_address: bool = False,
-    ) -> ListPage: ...
+        max_results: int | None = None,
+    ) -> Listing: ...
+    async def list_stream(
+        self,
+        prefix: str,
+        recursive: bool = False,
+        fields: int = 0,
+        versioned_address: bool = False,
+    ) -> AsyncIterator[Info]: ...
     async def delete(self, address: str, if_match: str | None = None) -> None: ...
     async def materialize(
         self,
@@ -716,8 +1088,7 @@ class LayerBase:
         self,
         address: str,
         max_results: int | None = None,
-        page_token: str | None = None,
-    ) -> VersionPage: ...
+    ) -> Listing: ...
     async def get_latest_version(
         self,
         address: str,
@@ -732,7 +1103,6 @@ class LayerBase:
         prefix: str,
         recursive: bool = False,
         include_metadata_changes: bool = True,
-        since: bytes | None = None,
         poll_interval_seconds: float = 1.0,
     ) -> AsyncIterator[ChangeEvent]: ...
 
@@ -747,12 +1117,18 @@ class _BuiltLayer(LayerBase):
         range_end_inclusive: int | None = None,
         max_bytes: int | None = None,
     ) -> tuple[bytes, Info]: ...
+    async def list_stream(
+        self,
+        prefix: str,
+        recursive: bool = False,
+        fields: int = 0,
+        versioned_address: bool = False,
+    ) -> AsyncInfoStream: ...
     async def watch_directory(
         self,
         prefix: str,
         recursive: bool = False,
         include_metadata_changes: bool = True,
-        since: bytes | None = None,
         poll_interval_seconds: float = 1.0,
     ) -> AsyncChangeEventStream: ...
 
@@ -774,6 +1150,9 @@ class Stack:
         credential_callback_name: str | None = None,
         principal_id: str | None = None,
         allow_test_plugins: bool = False,
+        product_name: str | None = None,
+        product_version: str | None = None,
+        persistence_id: str | None = None,
     ) -> Stack: ...
     # StackConfig stays opaque and declares the terminal graph: graph mutators raise.
     # With path=None, resolution matches the CLI; only with_registry may compose.

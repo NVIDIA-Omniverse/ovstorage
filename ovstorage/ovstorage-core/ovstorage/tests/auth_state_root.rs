@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use ovstorage::ErrorCode;
 use ovstorage::auth::{StateRootEnv, resolve_state_root};
 
 struct FakeEnv {
@@ -69,11 +70,12 @@ fn platform_data_home(base: &std::path::Path) -> (&'static str, PathBuf) {
 
 #[test]
 fn override_env_var_wins_over_the_platform_default() {
+    // The C host returns an absolute override unchanged, ahead of platform defaults.
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let env = FakeEnv::with_home(home.path())
         .set("OVSTORAGE_AUTH_DIR", tmp.path().as_os_str().to_owned());
-    assert_eq!(resolve_state_root(&env), tmp.path());
+    assert_eq!(resolve_state_root(&env).unwrap(), tmp.path());
 }
 
 #[test]
@@ -82,7 +84,7 @@ fn the_platform_default_is_a_per_user_path_not_a_temp_dir() {
     let (var, value) = platform_data_home(home.path());
     let env = FakeEnv::with_home(home.path()).set(var, value.into_os_string());
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     // Positive assertions: the path is under this user's home and carries the
     // expected tail. "Not under /tmp" would also pass for a path that is wrong
@@ -114,7 +116,10 @@ fn every_host_resolves_the_same_path_from_one_environment() {
     let first = FakeEnv::with_home(home.path()).set(var, value.clone().into_os_string());
     let second = FakeEnv::with_home(home.path()).set(var, value.into_os_string());
 
-    assert_eq!(resolve_state_root(&first), resolve_state_root(&second));
+    assert_eq!(
+        resolve_state_root(&first).unwrap(),
+        resolve_state_root(&second).unwrap()
+    );
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -126,7 +131,7 @@ fn a_relative_xdg_data_home_falls_back_rather_than_resolving_against_the_cwd() {
     let home = tempfile::tempdir().unwrap();
     let env = FakeEnv::with_home(home.path()).set("XDG_DATA_HOME", "relative/data");
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(
         root.starts_with(home.path()),
@@ -145,7 +150,7 @@ fn an_empty_xdg_data_home_is_treated_as_unset() {
     let home = tempfile::tempdir().unwrap();
     let env = FakeEnv::with_home(home.path()).set("XDG_DATA_HOME", "");
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(root.starts_with(home.path()), "{root:?}");
     assert!(root.ends_with("ovstorage/auth"), "{root:?}");
@@ -162,7 +167,7 @@ fn an_empty_home_is_treated_as_unset() {
         home: Some(PathBuf::from("")),
     };
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(
         root.is_absolute(),
@@ -178,7 +183,7 @@ fn a_relative_home_is_treated_as_unset() {
         home: Some(PathBuf::from("relative/home")),
     };
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(root.is_absolute(), "{root:?}");
 }
@@ -193,7 +198,7 @@ fn the_no_home_fallback_is_scoped_to_the_user() {
         home: None,
     };
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(root.starts_with(std::env::temp_dir()), "{root:?}");
     #[cfg(unix)]
@@ -219,7 +224,7 @@ fn the_no_home_fallback_is_stable_across_processes() {
         home: None,
     };
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(
         !root
@@ -241,10 +246,49 @@ fn resolution_survives_an_environment_with_no_home_directory() {
         home: None,
     };
 
-    let root = resolve_state_root(&env);
+    let root = resolve_state_root(&env).unwrap();
 
     assert!(
         root.starts_with(std::env::temp_dir()),
         "{root:?} is not under the process temporary directory"
     );
+}
+
+#[test]
+fn a_relative_override_is_refused_rather_than_resolved_against_the_cwd() {
+    // The C host refuses a relative explicit override even with a usable home.
+    let home = tempfile::tempdir().unwrap();
+    let env = FakeEnv::with_home(home.path()).set("OVSTORAGE_AUTH_DIR", "relative/auth");
+
+    let err = resolve_state_root(&env).unwrap_err();
+
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert!(err.to_string().contains("absolute"), "{err}");
+}
+
+#[test]
+fn an_empty_override_is_refused_not_treated_as_unset() {
+    // The C host rejects an empty explicit override instead of falling back.
+    let home = tempfile::tempdir().unwrap();
+    let env = FakeEnv::with_home(home.path()).set("OVSTORAGE_AUTH_DIR", "");
+
+    let err = resolve_state_root(&env).unwrap_err();
+
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert!(err.to_string().contains("must not be empty"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_relative_and_root_relative_overrides_are_refused() {
+    // The C host requires a drive plus separator or UNC path on Windows.
+    let home = tempfile::tempdir().unwrap();
+    for value in [r"C:ovstorage\auth", r"\ovstorage\auth"] {
+        let env = FakeEnv::with_home(home.path()).set("OVSTORAGE_AUTH_DIR", value);
+
+        let err = resolve_state_root(&env).unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::InvalidArgument, "{value}");
+        assert!(err.to_string().contains("absolute"), "{err}");
+    }
 }

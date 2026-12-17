@@ -25,11 +25,11 @@
 //!
 //! A driver's live credential cell is not one value: it is the access token,
 //! the refresh token, the expiry, the cached machine-to-machine pair, the
-//! credential lineage, the write generation, the identity generation, the
-//! published credential, and the identity binding, all moved together inside a
-//! single guarded transaction. A double that models a subset of those passes
-//! every test that uses it while exercising none of the transaction — the shape
-//! behind three separate defects in this area.
+//! credential lineage, the write generation, the identity generation, and the
+//! published credential, all moved together inside a single guarded transaction.
+//! A double that models a subset of those passes every test that uses it while
+//! exercising none of the transaction — the shape behind three separate defects
+//! in this area.
 //!
 //! So the correspondence is not maintained by hand here. An implementor
 //! supplies exactly one thing, [`CredentialTransactionSubject::credential_snapshot`];
@@ -51,7 +51,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::connection::ConnectionAuthDriver;
-use crate::oauth_secret_store::IdentityBinding;
 use crate::{SecretBundle, SecretBytes, SecretValue};
 
 /// Every dimension one credential transaction mutates, read as a single
@@ -79,8 +78,6 @@ pub struct CredentialSnapshot {
     pub identity_generation: u64,
     /// Fingerprint of the refresh token the connection is serving on.
     pub published_credential: Option<String>,
-    /// Identity the live credential belongs to.
-    pub binding: Option<IdentityBinding>,
 }
 
 /// Every dimension, in the order [`CredentialSnapshot`] declares them.
@@ -90,7 +87,7 @@ pub struct CredentialSnapshot {
 /// cbindgen parses the crate's sources regardless of `cfg`. A const here — `pub`
 /// or not — makes it emit a diagnostic about a `&[&str]` it cannot represent in
 /// C, and the header gate treats cbindgen diagnostics as errors.
-fn all_dimensions() -> [&'static str; 9] {
+fn all_dimensions() -> [&'static str; 8] {
     [
         "access_token",
         "refresh_token",
@@ -100,7 +97,6 @@ fn all_dimensions() -> [&'static str; 9] {
         "generation",
         "identity_generation",
         "published_credential",
-        "binding",
     ]
 }
 
@@ -122,7 +118,6 @@ pub fn changed_dimensions(
         generation: before_generation,
         identity_generation: before_identity_generation,
         published_credential: before_published_credential,
-        binding: before_binding,
     } = before;
     let CredentialSnapshot {
         access_token: after_access_token,
@@ -133,7 +128,6 @@ pub fn changed_dimensions(
         generation: after_generation,
         identity_generation: after_identity_generation,
         published_credential: after_published_credential,
-        binding: after_binding,
     } = after;
 
     let mut changed = BTreeSet::new();
@@ -162,7 +156,6 @@ pub fn changed_dimensions(
         before_published_credential != after_published_credential,
         "published_credential",
     );
-    note(before_binding != after_binding, "binding");
     changed
 }
 
@@ -178,10 +171,8 @@ pub trait CredentialTransactionSubject: ConnectionAuthDriver {
     async fn credential_snapshot(&self) -> CredentialSnapshot;
 }
 
-/// A JWT-shaped access token naming `subject`, so a binding derived from it is
-/// distinguishable from one derived from another subject. Unsigned: the
-/// binding derivation reads claims without verifying them (see
-/// [`crate::oauth_secret_store::identity_from_access_token`]).
+/// An unsigned JWT-shaped access token naming `subject`, so the harness can
+/// distinguish credentials carrying different subjects without an IdP.
 pub fn access_token_for(subject: &str) -> String {
     let claims = serde_json::json!({
         "iss": "https://idp.example",
@@ -254,9 +245,10 @@ fn expect_changed(
 /// driver); the harness seeds it, then checks five properties:
 ///
 /// 1. an identity-changing write moves **every** dimension;
-/// 2. a same-identity merge moves the merge dimensions and **only** those — an
-///    identity's lineage, M2M pair, binding and identity generation survive a
-///    routine rotation;
+/// 2. a same-identity merge moves the merge dimensions and **only** those —
+///    `interactive_lineage`, `client_credentials` and `identity_generation`
+///    survive a routine rotation. Adopting a stored pair is a same-identity
+///    merge and moves exactly the merge dimensions;
 /// 3. a merge with no refresh token preserves the slot (RFC 6749 §6);
 /// 4. a write fenced out by a stale identity generation moves **nothing** — the
 ///    transaction is all-or-nothing, not a sequence of independent stores; and
@@ -281,7 +273,7 @@ pub async fn assert_credential_transaction_conformance<S: CredentialTransactionS
 
     // (1) An identity-changing write moves every dimension: a new bearer and
     // refresh, a new expiry, the M2M pair cleared (which is the interactive
-    // lineage), both generations, the published credential and the binding.
+    // lineage), both generations and the published credential.
     let before = subject.credential_snapshot().await;
     let winner = activation_bundle(
         &access_token_for("winner"),
@@ -335,10 +327,10 @@ pub async fn assert_credential_transaction_conformance<S: CredentialTransactionS
     );
 
     // (2) A same-identity merge rotates the credential without disturbing the
-    // identity — note the bearer names a DIFFERENT subject, and the binding
-    // still must not move: a merge does not re-derive the identity. The cached
-    // M2M pair is present when this runs, so `client_credentials` is in the
-    // must-NOT-move set because the merge preserved it.
+    // identity, even when the bearer names a different subject. A merge does
+    // not re-derive the identity: `identity_generation`, `client_credentials`
+    // and `interactive_lineage` must not move. The cached M2M pair is present
+    // when this runs, so preservation is observable.
     let before = subject.credential_snapshot().await;
     assert!(
         before.client_credentials.is_some(),
@@ -497,10 +489,10 @@ async fn assert_empty_bundle_moves_nothing<S: CredentialTransactionSubject>(subj
 /// the difference instead: what a delegating `activate_replacing` is allowed to
 /// omit, and what it must still do.
 ///
-/// Allowed to omit, all three because the write is a merge: clearing an
-/// auxiliary slot the new bundle does not carry, moving the binding, and
-/// bumping the identity generation. Still required: the fenced,
-/// all-or-nothing transaction — a mismatched fence commits NOTHING.
+/// Allowed to omit because the write is a merge: clearing an auxiliary slot
+/// the new bundle does not carry and bumping the identity generation. Still
+/// required: the fenced, all-or-nothing transaction — a mismatched fence
+/// commits NOTHING.
 ///
 /// A subject stands exactly one of the two. A driver that owns auxiliary
 /// credential slots and takes this shape is a defect, not a variant: the
@@ -541,9 +533,8 @@ pub async fn assert_delegated_replacement_conformance<S: CredentialTransactionSu
     );
 
     // The divergence itself. A REPLACING write whose bundle carries no M2M pair
-    // leaves the cached one in place, leaves the binding naming whoever it named
-    // before, and does not advance the supersession fence — none of which a real
-    // replacement primitive is allowed to do.
+    // leaves the cached one in place and does not advance the supersession
+    // fence — neither of which a real replacement primitive is allowed to do.
     let before = subject.credential_snapshot().await;
     let replacement = activation_bundle(
         &access_token_for("replacement"),
@@ -568,7 +559,7 @@ pub async fn assert_delegated_replacement_conformance<S: CredentialTransactionSu
             "published_credential",
         ],
         "a delegating `activate_replacing` is a merge: it must NOT clear the \
-         cached M2M pair, move the binding, or bump the identity generation",
+         cached M2M pair or bump the identity generation",
     );
 
     // The fence still holds, and still moves the cell as one transaction. The

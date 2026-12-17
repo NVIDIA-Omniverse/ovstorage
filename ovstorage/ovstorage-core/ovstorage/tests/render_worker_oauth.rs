@@ -145,7 +145,10 @@ async fn oauth_provider_falls_through_for_unmatched_backend_in_chain() {
         Arc::new(SqliteSecretStore::open(temp.path()).unwrap());
     let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
     let endpoints = OAuthEndpoints {
-        authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+        authorization_endpoint: None,
+        device_authorization_endpoint: Some(
+            Url::parse("https://idp.example/device_authorization").unwrap(),
+        ),
         token_endpoint: Url::parse("https://idp.example/token").unwrap(),
         client_id: "x".into(),
         scope: None,
@@ -178,7 +181,10 @@ async fn worker_without_warm_token_and_interactive_disabled_returns_unavailable(
         Arc::new(SqliteSecretStore::open(temp.path()).unwrap());
     let refresh_lock = Arc::new(AuthRefreshLock::open(temp.path()).unwrap());
     let endpoints = OAuthEndpoints {
-        authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+        authorization_endpoint: None,
+        device_authorization_endpoint: Some(
+            Url::parse("https://idp.example/device_authorization").unwrap(),
+        ),
         token_endpoint: Url::parse("https://idp.example/token").unwrap(),
         client_id: "worker".into(),
         scope: None,

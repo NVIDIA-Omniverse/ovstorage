@@ -25,14 +25,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use url::Url;
 
-use crate::{
-    CancellationToken, ChangeEvent, ChangeKind, Result, WatchDirectoryCursor,
-    WatchDirectoryOptions, address,
-};
+use crate::{CancellationToken, ChangeEvent, ChangeKind, Result, WatchDirectoryOptions, address};
 use ovstorage_layer::io_error;
 
 /// Minimum poll interval. A caller asking for a faster cadence is clamped to
@@ -72,10 +69,9 @@ pub(crate) struct FileChangeStream {
 }
 
 impl FileChangeStream {
-    /// Take the initial snapshot of `root` and prime the stream. A non-`None`
-    /// `since` cursor cannot be honored by a stateless poller (there is no
-    /// durable history to replay from), so the stream opens with a `Lapsed`
-    /// event and then reports changes from the initial snapshot forward.
+    /// Take the initial snapshot of `root` and prime the stream. The poller
+    /// is stateless: it reports changes from the initial snapshot forward, so
+    /// a caller that needs current state lists once the stream is open.
     pub(crate) fn new(
         root: PathBuf,
         base_address: Url,
@@ -85,13 +81,7 @@ impl FileChangeStream {
     ) -> Result<Self> {
         let snapshot =
             scan_watch_directory_snapshot(&root, opts.recursive, confine_root.as_deref())?;
-        let mut pending = VecDeque::new();
-        if opts.since.is_some() {
-            pending.push_back(ChangeEvent::Lapsed {
-                since: None,
-                cursor: fresh_watch_directory_cursor(),
-            });
-        }
+        let pending = VecDeque::from([ChangeEvent::Opened]);
         Ok(Self {
             root,
             base_address,
@@ -272,7 +262,6 @@ fn change_event(
         size,
         mtime,
         at: SystemTime::now(),
-        cursor: fresh_watch_directory_cursor(),
     })
 }
 
@@ -283,14 +272,6 @@ fn change_event(
 /// `watch_directory_change_etag_matches_stat`).
 fn watch_etag(size: u64, mtime: Option<SystemTime>) -> String {
     crate::file::synthesize_etag(size, mtime)
-}
-
-fn fresh_watch_directory_cursor() -> WatchDirectoryCursor {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    WatchDirectoryCursor(nanos.to_string().into_bytes())
 }
 
 /// The watched entry's key: its path relative to the watch base, with `/` as

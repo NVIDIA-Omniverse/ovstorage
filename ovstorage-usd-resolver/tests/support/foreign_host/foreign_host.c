@@ -14,13 +14,13 @@
 
 #define OVS_FOREIGN_MAX_PLUGINS 8
 
-static OvStorage_LayerHandle *g_handle;
-static OvStorage_Plugin *g_plugins[OVS_FOREIGN_MAX_PLUGINS];
+static ovstorage_layer_handle_t *g_handle;
+static ovstorage_plugin_t *g_plugins[OVS_FOREIGN_MAX_PLUGINS];
 static size_t g_plugin_count;
 
-static void set_error(char *error, size_t capacity, const char *context, const OvStorage_Error *err)
+static void set_error(char *error, size_t capacity, const char *context, const ovstorage_error_t *err)
 {
-    const char *message = err != NULL ? ovstorage_error_message(err) : NULL;
+    const char *message = err != NULL ? ovstorage_get_error_message(err) : NULL;
     if (error == NULL || capacity == 0) {
         return;
     }
@@ -32,7 +32,7 @@ static void release_plugins(void)
 {
     size_t i;
     for (i = 0; i < g_plugin_count; ++i) {
-        ovstorage_plugin_destroy(g_plugins[i]);
+        ovstorage_destroy_plugin(g_plugins[i]);
         g_plugins[i] = NULL;
     }
     g_plugin_count = 0;
@@ -44,11 +44,11 @@ int ovs_foreign_host_build(const char *toml,
                            char *error,
                            size_t error_capacity)
 {
-    OvStorage_Error err = { 0 };
-    OvStorage_Registry *registry = NULL;
-    OvStorage_StackConfig *config = NULL;
-    OvStorage_LayerHandle *built = NULL;
-    OvStorage_Status status;
+    ovstorage_error_t err = { 0 };
+    ovstorage_registry_t *registry = NULL;
+    ovstorage_stack_config_t *config = NULL;
+    ovstorage_layer_handle_t *built = NULL;
+    ovstorage_status_t status;
     size_t i;
     int ok = 0;
 
@@ -60,49 +60,49 @@ int ovs_foreign_host_build(const char *toml,
         set_error(error, error_capacity, "too many plugins", NULL);
         return 0;
     }
-    registry = ovstorage_registry_create();
+    registry = ovstorage_create_registry();
     if (registry == NULL) {
-        set_error(error, error_capacity, "ovstorage_registry_create failed", NULL);
+        set_error(error, error_capacity, "ovstorage_create_registry failed", NULL);
         return 0;
     }
     for (i = 0; i < plugin_count; ++i) {
-        OvStorage_Plugin *plugin = NULL;
+        ovstorage_plugin_t *plugin = NULL;
         status = ovstorage_load_plugin(plugin_paths[i], false, &plugin, &err);
-        if (status != OvStorage_Status_Ok) {
+        if (status != OVSTORAGE_STATUS_OK) {
             set_error(error, error_capacity, "ovstorage_load_plugin failed", &err);
             goto done;
         }
         g_plugins[g_plugin_count++] = plugin;
-        status = ovstorage_registry_add_plugin(registry, plugin, &err);
-        if (status != OvStorage_Status_Ok) {
-            set_error(error, error_capacity, "ovstorage_registry_add_plugin failed", &err);
+        status = ovstorage_add_plugin_to_registry(registry, plugin, &err);
+        if (status != OVSTORAGE_STATUS_OK) {
+            set_error(error, error_capacity, "ovstorage_add_plugin_to_registry failed", &err);
             goto done;
         }
     }
-    status = ovstorage_stack_config_from_toml_str(toml, &config, &err);
-    if (status != OvStorage_Status_Ok) {
-        set_error(error, error_capacity, "ovstorage_stack_config_from_toml_str failed", &err);
+    status = ovstorage_create_stack_config_from_toml_string(toml, &config, &err);
+    if (status != OVSTORAGE_STATUS_OK) {
+        set_error(error, error_capacity, "ovstorage_create_stack_config_from_toml_string failed", &err);
         goto done;
     }
-    status = ovstorage_stack_build_from_config(config, registry, NULL, &built, &err);
-    if (status != OvStorage_Status_Ok) {
-        set_error(error, error_capacity, "ovstorage_stack_build_from_config failed", &err);
+    status = ovstorage_build_stack_from_config_sync(config, registry, NULL, &built, &err);
+    if (status != OVSTORAGE_STATUS_OK) {
+        set_error(error, error_capacity, "stack build failed", &err);
         goto done;
     }
     ovs_counting_reset();
     status = ovs_counting_wrap_handle(&built, &err);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         set_error(error, error_capacity, "counting wrap failed", &err);
-        ovstorage_layer_handle_destroy(built);
+        ovstorage_destroy_layer_handle(built);
         goto done;
     }
     g_handle = built;
     ok = 1;
 
 done:
-    ovstorage_error_clear(&err);
-    ovstorage_stack_config_destroy(config);
-    ovstorage_registry_destroy(registry);
+    ovstorage_clear_error(&err);
+    ovstorage_destroy_stack_config(config);
+    ovstorage_destroy_registry(registry);
     if (!ok) {
         release_plugins();
     }
@@ -111,17 +111,17 @@ done:
 
 int ovs_foreign_host_export(OvStoragePlugin_LayerHandle *out, char *error, size_t error_capacity)
 {
-    OvStorage_Error err = { 0 };
-    OvStorage_Status status;
+    ovstorage_error_t err = { 0 };
+    ovstorage_status_t status;
 
     if (g_handle == NULL) {
         set_error(error, error_capacity, "foreign host has no live stack", NULL);
         return 0;
     }
     status = ovstorage_export_handle(g_handle, out, &err);
-    if (status != OvStorage_Status_Ok) {
+    if (status != OVSTORAGE_STATUS_OK) {
         set_error(error, error_capacity, "ovstorage_export_handle failed", &err);
-        ovstorage_error_clear(&err);
+        ovstorage_clear_error(&err);
         return 0;
     }
     return 1;
@@ -132,28 +132,28 @@ typedef struct StatWait
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     bool done;
-    OvStorage_Status status;
+    ovstorage_status_t status;
     uint64_t size;
     char message[256];
 } StatWait;
 
-static void on_stat(OvStorage_Status status,
-                    OvStorage_Info *info,
-                    const OvStorage_Error *error,
+static void on_stat(ovstorage_status_t status,
+                    ovstorage_info_t *info,
+                    const ovstorage_error_t *error,
                     void *user_data)
 {
     StatWait *wait = (StatWait *)user_data;
     pthread_mutex_lock(&wait->mutex);
     wait->status = status;
-    if (status == OvStorage_Status_Ok && info != NULL) {
+    if (status == OVSTORAGE_STATUS_OK && info != NULL) {
         wait->size = info->has_size ? info->size : 0;
-    } else if (error != NULL && ovstorage_error_message(error) != NULL) {
-        snprintf(wait->message, sizeof(wait->message), "%s", ovstorage_error_message(error));
+    } else if (error != NULL && ovstorage_get_error_message(error) != NULL) {
+        snprintf(wait->message, sizeof(wait->message), "%s", ovstorage_get_error_message(error));
     }
     wait->done = true;
     pthread_cond_signal(&wait->cond);
     pthread_mutex_unlock(&wait->mutex);
-    ovstorage_info_destroy(info);
+    ovstorage_destroy_info(info);
 }
 
 int ovs_foreign_host_stat(const char *address, uint64_t *out_size, char *error, size_t error_capacity)
@@ -174,7 +174,7 @@ int ovs_foreign_host_stat(const char *address, uint64_t *out_size, char *error, 
         pthread_cond_wait(&wait.cond, &wait.mutex);
     }
     pthread_mutex_unlock(&wait.mutex);
-    ok = wait.status == OvStorage_Status_Ok;
+    ok = wait.status == OVSTORAGE_STATUS_OK;
     if (ok) {
         *out_size = wait.size;
     } else if (error != NULL && error_capacity != 0) {
@@ -192,7 +192,7 @@ void ovs_foreign_host_release(void)
      * plugin handles here could let a plugin's drop run while the resolver
      * still reaches its Layers through the import, so they wait for
      * ovs_foreign_host_shutdown(). */
-    ovstorage_layer_handle_destroy(g_handle);
+    ovstorage_destroy_layer_handle(g_handle);
     g_handle = NULL;
 }
 

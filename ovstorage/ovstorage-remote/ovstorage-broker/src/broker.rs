@@ -121,6 +121,7 @@ pub enum BrokerWriteOutcome {
 fn root_info_to_address_root(root: ovstorage::RootInfo) -> ovstorage::AddressRoot {
     ovstorage::AddressRoot {
         address: root.root,
+        case_insensitive: root.case_insensitive,
         display_name: root.display_name,
         backend_kind: root.layer_kind,
         connection_id: root.connection_id,
@@ -128,6 +129,9 @@ fn root_info_to_address_root(root: ovstorage::RootInfo) -> ovstorage::AddressRoo
         source: root.source,
         visibility: root.visibility,
         user_metadata: root.user_metadata,
+        // The broker wire has no per-root services field.
+        services: Vec::new(),
+        services_refreshed_at_unix_nanos: 0,
     }
 }
 
@@ -340,7 +344,7 @@ impl Broker {
         // ungated.
         if let Some(auth_layer) = &self.auth_layer {
             let cx = self.credential_cx(context);
-            auth_layer.authorize_list_backend_kinds(&cx)?;
+            auth_layer.authorize_list_backend_kinds(&cx).await?;
         }
         Ok(self.backend_kinds.clone())
     }
@@ -406,7 +410,7 @@ impl Broker {
             // allowed but dir-form denied on a real directory) — the safe
             // direction — matching a top-of-stack authz Layer that cannot know
             // the retry reuses the first decision.
-            let address = canonicalize(address);
+            let address = ovstorage::try_canonicalize(address)?;
             let info = if !address::is_directory(&address) {
                 match self
                     .stack
@@ -527,13 +531,17 @@ impl Broker {
     /// A broker with no auth handle (`Broker::new`, tests) leaves it ungated.
     /// This does not double-count metrics — the metered decision is the in-stack
     /// gate the subsequent dispatch runs.
-    pub fn authorize_write(
+    pub async fn authorize_write(
         &self,
         context: &RequestContext,
         address: &Url,
     ) -> ovstorage::Result<()> {
         match &self.auth_layer {
-            Some(layer) => layer.authorize_write_preflight(&self.credential_cx(context), address),
+            Some(layer) => {
+                layer
+                    .authorize_write_preflight(&self.credential_cx(context), address)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -669,16 +677,6 @@ impl Broker {
             }
         };
         ovstorage::validate_redirect_results(&redirects, &results)?;
-        if let Some(result) = results
-            .results
-            .iter()
-            .find(|result| !(200..300).contains(&result.status_code))
-        {
-            return Err(Error::new(
-                ErrorCode::Transient,
-                format!("redirect write returned HTTP {}", result.status_code),
-            ));
-        }
         // The backend-emitted write-redirect protocol finalizes through the
         // stack: `continue_write` traverses the in-stack metadata-cache wrapper
         // so its invalidation fires as the finalize passes through.
@@ -750,26 +748,28 @@ impl Broker {
             .await
     }
 
+    /// Open the stack's listing stream for `prefix`.
+    ///
+    /// Pass the `prefix` into the Stack as the caller wrote it. The trailing
+    /// slash is not part of node identity, so authorization decides the same
+    /// way for either spelling (List pre-check + per-item Stat post-filter)
+    /// and the backend derives its own directory key. The broker does not
+    /// normalize or authz-filter host-side; attribution is unwrapped by the
+    /// in-stack attribution wrapper below the auth layer. Any upstream
+    /// continuation stays inside the stack's stream.
     pub async fn list(
         &self,
         context: &RequestContext,
         prefix: Url,
         options: ovstorage::ListOptions,
-    ) -> ovstorage::Result<ovstorage::ListPage> {
-        // Pass the `prefix` into the Stack as the caller wrote it. The
-        // trailing slash is not part of node identity, so authorization
-        // decides the same way for either spelling (List pre-check + per-item
-        // Stat post-filter) and the backend derives its own directory key. The
-        // broker does not normalize or authz-filter host-side; attribution is
-        // unwrapped by the in-stack attribution wrapper below the auth layer.
-        let page = self
-            .stack
-            .list(
+        cancel: Option<ovstorage::CancellationToken>,
+    ) -> ovstorage::Result<ovstorage::ListStream> {
+        self.stack
+            .list_stream(
                 self.credential_req(context, ListRequest { prefix, options }),
-                None,
+                cancel,
             )
-            .await?;
-        Ok(page)
+            .await
     }
 
     pub async fn list_versions(
@@ -777,16 +777,14 @@ impl Broker {
         context: &RequestContext,
         address: Url,
         options: ovstorage::ListVersionsOptions,
-    ) -> ovstorage::Result<Vec<ovstorage::ObjectInfo>> {
-        let versions = self
-            .stack
+        cancel: Option<ovstorage::CancellationToken>,
+    ) -> ovstorage::Result<ovstorage::ListStream> {
+        self.stack
             .list_versions(
                 self.credential_req(context, ListVersionsRequest { address, options }),
-                None,
+                cancel,
             )
-            .await?
-            .items;
-        Ok(versions)
+            .await
     }
 
     pub async fn get_latest_version(
@@ -1019,7 +1017,13 @@ impl Broker {
     ) -> ovstorage::Result<(ovstorage::Extensions, ovstorage::ConnectionKey)> {
         let mut extensions = self.credential_cx(context);
         ovstorage::wrappers::ext::insert_upstream_auth_address(&mut extensions, address);
-        let root = Layer::root_info_for(self.stack.as_ref(), address, &extensions, cancel).await?;
+        // Connection management reads the owner without waiting where the
+        // stack can answer that way, since the connection being signed in may
+        // be what the held lookup waits for; only a declined answer waits.
+        let root = match Layer::root_info_for_cached(self.stack.as_ref(), address, &extensions) {
+            Some(answer) => answer?,
+            None => Layer::root_info_for(self.stack.as_ref(), address, &extensions, cancel).await?,
+        };
         let target = root.owning_target.ok_or_else(|| {
             Error::new(
                 ErrorCode::NoRoute,
@@ -1254,6 +1258,10 @@ mod upstream_dispatch_tests {
         connection_id: Option<ConnectionId>,
     ) -> RootInfo {
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: address.clone(),
             display_name: None,
             layer_kind: "dispatch-probe".into(),
@@ -1272,6 +1280,37 @@ mod upstream_dispatch_tests {
         }
     }
 
+    #[test]
+    fn discovery_projection_preserves_root_case_rule() {
+        for case_insensitive in [false, true] {
+            let mut info = root_info(&Url::parse("file:///C:/Data/").unwrap(), None, None);
+            info.case_insensitive = case_insensitive;
+            let root = super::root_info_to_address_root(info);
+            assert_eq!(root.case_insensitive, case_insensitive);
+            let wire = ovstorage_broker_protocol::address_root_to_proto(&root);
+            let decoded = ovstorage_broker_protocol::address_root_from_proto(wire).unwrap();
+            assert_eq!(decoded.case_insensitive, case_insensitive);
+            assert_eq!(decoded.address, root.address);
+        }
+    }
+
+    /// The broker wire has no per-root services, so the discovery projection
+    /// drops a root's services and their refresh time.
+    #[test]
+    fn discovery_projection_strips_services() {
+        let mut info = root_info(&Url::parse("s3://bucket/").unwrap(), None, None);
+        info.services = vec![ovstorage::ServiceEntry {
+            kind: "nvidia.omniverse.live.v1alpha.LiveService".into(),
+            endpoint: "grpcs://live.example:443".into(),
+            transport: "grpc".into(),
+            ..Default::default()
+        }];
+        info.services_refreshed_at_unix_nanos = 42;
+        let root = super::root_info_to_address_root(info);
+        assert!(root.services.is_empty());
+        assert_eq!(root.services_refreshed_at_unix_nanos, 0);
+    }
+
     fn connection(key: &ovstorage::ConnectionKey) -> Connection {
         Connection {
             id: key.id.clone(),
@@ -1284,6 +1323,9 @@ mod upstream_dispatch_tests {
             last_probed: None,
             user_metadata: UserMetadata::default(),
             owning_target: None,
+            access_mode: None,
+            visible: None,
+            realm: None,
         }
     }
 
@@ -1415,6 +1457,62 @@ mod upstream_dispatch_tests {
             }),
             audit_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_redirect_write_results_reach_the_plugin_for_status_mapping() {
+        let probe = Arc::new(DispatchProbe::redirect_protocol(b"inner", b"unused"));
+        let broker = broker_for(probe.clone()).await;
+        let address = Url::parse("s3://bucket/object").unwrap();
+        let batch = crate::continuation_seal::seal_batch(
+            &broker.continuation_seal_key(),
+            &address,
+            WriteRedirectBatch {
+                continuation: b"inner".to_vec(),
+                redirects: vec![ovstorage::WriteRedirect {
+                    request: ovstorage::HttpRequest {
+                        method: "PUT".into(),
+                        url: "https://example.invalid/object".into(),
+                        headers: Vec::new(),
+                    },
+                    body_source: ovstorage::RedirectBodySource::Empty,
+                    result_capture: ovstorage::ResultCapture::default(),
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    scope: ovstorage::RedirectScope {
+                        physical_url_prefix: "https://example.invalid/".into(),
+                        operations: ovstorage::AccessOps {
+                            write: true,
+                            ..Default::default()
+                        },
+                        expires_at: SystemTime::now() + Duration::from_secs(60),
+                        credential: ovstorage::RedirectCredential::Request,
+                    },
+                    audit_id: "test".into(),
+                    policy_epoch: 0,
+                }],
+            },
+        );
+        let result = RedirectResult {
+            status_code: 412,
+            captured_headers: Vec::new(),
+            captured_body: Vec::new(),
+        };
+
+        let step = broker
+            .continue_write(
+                &RequestContext::default(),
+                address,
+                batch,
+                RedirectResultBatch {
+                    results: vec![result.clone()],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(step, WriteStep::Redirects(_)));
+        let dispatched = probe.continue_request.lock().unwrap().take().unwrap();
+        assert_eq!(dispatched.input.results.results, vec![result]);
     }
 
     #[tokio::test]
@@ -1610,20 +1708,15 @@ mod upstream_dispatch_tests {
         let probe = Arc::new(DispatchProbe::routable());
         let mut broker = broker_for(probe.clone()).await;
         let address = Url::parse("http://127.0.0.1/object").unwrap();
-        let state_root = std::env::temp_dir().join(format!(
-            "ovstorage-broker-pkce-capability-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&state_root).unwrap();
+        let state_root = crate::tests::unique_temp_dir();
         let provider = Arc::new(ovstorage::auth::OAuthCredentialProvider::new(
             "pkce-only",
             "http",
             ovstorage::auth::OAuthEndpoints {
-                authorization_endpoint: Url::parse("https://idp.example/authorize").unwrap(),
+                authorization_endpoint: Some(Url::parse("https://idp.example/authorize").unwrap()),
+                device_authorization_endpoint: Some(
+                    Url::parse("https://idp.example/device_authorization").unwrap(),
+                ),
                 token_endpoint: Url::parse("https://idp.example/token").unwrap(),
                 client_id: "client".into(),
                 scope: None,
@@ -1663,7 +1756,6 @@ mod upstream_dispatch_tests {
         assert!(error.message().contains("RegisterCredential explicitly"));
         assert!(probe.auth_request.lock().unwrap().is_none());
         drop(broker);
-        let _ = std::fs::remove_dir_all(state_root);
     }
 
     #[tokio::test]

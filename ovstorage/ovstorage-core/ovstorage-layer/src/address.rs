@@ -47,9 +47,15 @@ use url::Url;
 
 /// `PATH` plus `%` and `\`.
 ///
-/// The first nine members are the `url` crate's own `PATH` set, which
+/// The first ten members are the `url` crate's own `PATH` set, which
 /// [`Url::set_path`] re-applies — listing them here keeps the string handed to
-/// the setter a fixed point, so the setter has nothing left to rewrite.
+/// the setter a fixed point, so the setter has nothing left to rewrite. The
+/// crate's set is not stable across releases: `url` 2.5.9 added `^`, following
+/// the URL Standard's path percent-encode set. A member missing here makes the
+/// setter rewrite a canonical path, so `join_relative_bytes` reads the change as
+/// an unrepresentable key and refuses it — `a^b` stopped being listable until
+/// `^` was added. `canonical_form_survives_a_string_round_trip` and
+/// `the_canonical_path_set_covers_the_url_crate_path_set` catch the next one.
 ///
 /// The two additions are what the crate will not do for us:
 ///
@@ -71,6 +77,7 @@ const CANONICAL_PATH: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'#')
     .add(b'?')
+    .add(b'^')
     .add(b'{')
     .add(b'}')
     .add(b'%')
@@ -104,24 +111,31 @@ const CANONICAL_FILE_PATH: &AsciiSet = &CANONICAL_PATH.add(b'|');
 
 /// [`CANONICAL_FILE_PATH`] plus `:`, for a `file:` path that has an authority.
 ///
-/// A `file:` URL whose first path segment reads as a Windows drive letter parses
-/// with **no host at all**, so the share it named is gone one layer before this
-/// set is reached: `file://server/C:/x` and `file://localhost/C:/x` both parse
-/// to `file:///C:/x` *(executed)*. What survives parsing is the **escaped**
-/// spelling — `file://server/C%3A/data.txt` parses with `host = "server"` — and
-/// decoding it here would hand the drive letter back to [`Url::set_path`]. The
-/// value keeps its host, but its serialization does not:
+/// A `file:` URL with a host whose first path segment is a Windows drive letter
+/// has **two readings**. `url` 2.5.8, and the URL Standard text it followed,
+/// discard the host: `file://server/C:/x` parses to `file:///C:/x`, a local
+/// disk. `url` 2.5.9 keeps it: the same string parses to `file://server/C:/x`
+/// *(executed, both)*. An address crosses a string boundary on every hop, and
+/// the parser on the far side of one is not necessarily ours, so the spelling
+/// names a remote share to one reader and a local disk to the next.
+/// [`file_share_names_drive_letter`] refuses it on sight, without asking which
+/// reading this parser takes.
+///
+/// What every reader agrees on is the **escaped** spelling:
+/// `file://server/C%3A/data.txt` is a share named `server` with a first
+/// directory called `C:`, because no parser reads `C%3A` as a drive letter.
+/// Decoding it here and re-encoding without `:` would hand the drive letter back
+/// and build the ambiguous spelling out of an unambiguous one:
 ///
 /// ```text
 /// file://server/C%3A/data.txt   decoded and re-encoded without `:`
-///   -> value  file://server/C:/data.txt   host = Some("server")
-///   -> string file://server/C:/data.txt   re-parses with host = None
+///   -> string file://server/C:/data.txt   a local disk to url 2.5.8,
+///                                         and refused on re-entry here
 /// ```
 ///
-/// A remote share becomes a local disk on the next hop, and addresses cross a
-/// string boundary on every hop. Escaping `:` where an authority exists removes
-/// the trigger; where there is none there is nothing to lose, and
-/// [`CANONICAL_FILE_PATH`] leaves the drive letter readable.
+/// Escaping `:` where an authority exists removes the trigger; where there is
+/// none there is nothing to lose, and [`CANONICAL_FILE_PATH`] leaves the drive
+/// letter readable.
 const CANONICAL_FILE_SHARE_PATH: &AsciiSet = &CANONICAL_FILE_PATH.add(b':');
 
 /// The path escape set for an address, chosen by scheme and by whether the
@@ -146,28 +160,52 @@ fn canonical_path_set(url: &Url) -> &'static AsciiSet {
 /// be valid UTF-8, and no step of the algorithm inspects anything but `/` and
 /// `.`.
 ///
-/// **Only this function is RFC 3986 §5.2.4.** The pipeline that calls it
-/// ([`normalize_path_bytes`]) collapses separator runs *first*, so by the time
-/// this runs there is no empty segment left for a `..` to cancel. That ordering
-/// is what makes `a//../b` and `a/../b` both name `b`, which is what a
-/// filesystem does — it reads `a//..` as `a/..`. **Do not swap the two**: with
-/// this function first, `a//..` becomes a no-op and an address that reads as
-/// leaving an allowed subtree is judged as staying inside it.
+/// An empty segment is a segment, exactly as a browser reads one: `a//../b`
+/// spends its `..` on the empty segment and names `a/b`. The address pipeline
+/// ([`normalize_url_path`]) runs this first and collapses separator runs after,
+/// so the backend is handed the node this function chose.
 ///
 /// The crate's own resolution would do this, but relying on it is incompatible
 /// with requiring [`Url::set_path`] to be a no-op — if the setter is the thing
 /// resolving segments then it changes the path, and the postcondition rejects
 /// every address containing one. Resolving first is what makes the two
 /// consistent.
+///
+/// A `..` that would climb above the root is discarded, as §5.2.4 says; use
+/// [`remove_dot_segments_checked`] where that climb must be refused instead.
 fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
+    remove_dot_segments_checked(input, false).0
+}
+
+/// [`remove_dot_segments`], also reporting whether a `..` tried to climb above
+/// the root: past the leading `/`, out of a rootless path, or — when
+/// `drive_is_root`, for `file:` — past a leading Windows drive segment (`C:` or
+/// `C|`), which is the root on the platform where it means anything and which
+/// such a `..` therefore leaves in place.
+fn remove_dot_segments_checked(input: &[u8], drive_is_root: bool) -> (Vec<u8>, bool) {
     let mut out: Vec<u8> = Vec::with_capacity(input.len());
     let mut rest = input;
+    let mut escapes_root = false;
+    // At the root a `..` is discarded, which pins a drive letter the way
+    // Windows and the URL Standard do; anywhere else it pops a segment.
+    let climb = |out: &mut Vec<u8>, escapes_root: &mut bool| {
+        let first = out.strip_prefix(b"/").unwrap_or(out);
+        if out.is_empty()
+            || (drive_is_root
+                && matches!(first, [letter, b':' | b'|'] if letter.is_ascii_alphabetic()))
+        {
+            *escapes_root = true;
+        } else {
+            truncate_last_segment(out);
+        }
+    };
 
     while !rest.is_empty() {
         // The `/./` and `/../` arms consume only the dot segment and leave the
         // leading `/` in `rest`, which is the RFC's "replace the prefix with
         // `/`" without needing to prepend to a slice.
         if rest.starts_with(b"../") {
+            escapes_root = true;
             rest = &rest[3..];
         } else if rest.starts_with(b"./") || rest.starts_with(b"/./") {
             // RFC 3986 §5.2.4 states these as two rules — drop a leading `./`,
@@ -178,11 +216,12 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
             rest = &rest[..1];
         } else if rest.starts_with(b"/../") {
             rest = &rest[3..];
-            truncate_last_segment(&mut out);
+            climb(&mut out, &mut escapes_root);
         } else if rest == b"/.." {
             rest = &rest[..1];
-            truncate_last_segment(&mut out);
+            climb(&mut out, &mut escapes_root);
         } else if rest == b"." || rest == b".." {
+            escapes_root |= rest == b"..";
             rest = b"";
         } else {
             // Move the first segment — the leading `/`, if any, plus everything
@@ -197,7 +236,7 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
         }
     }
 
-    out
+    (out, escapes_root)
 }
 
 /// Drop the last segment of `out`, and the `/` that precedes it.
@@ -241,12 +280,12 @@ pub fn encode_canonical_path(base: &Url, bytes: &[u8]) -> String {
 ///
 /// This is the predicate for validating an address a plugin or a server
 /// **returned**, where normalizing would retarget the claim rather than
-/// normalize it. It is deliberately narrow: the path pipeline
-/// (`normalize_path_bytes`) is the only part of `canonicalize` that can move
-/// an address to a *different* object. Lowercasing the host (RFC 3986 §6.2.2.1
-/// makes it case-insensitive), giving an empty authority path a `/`, dropping
-/// the fragment, and re-encoding to the canonical escape set all leave the node
-/// alone, so a returned address must not be refused for any of them.
+/// normalize it. Malformed host, userinfo and query escapes are refused;
+/// otherwise their RFC 3986 syntax normalization leaves the node alone.
+/// The path pipeline (`normalize_url_path`) must additionally leave the
+/// decoded path unchanged. Host case folding, giving an empty authority path
+/// a `/`, dropping the fragment, and re-encoding to the canonical escape set
+/// all leave the node alone, so a returned address is not refused for them.
 ///
 /// What it cannot see is emitter fidelity — whether the address names the key
 /// the plugin meant. A plugin whose literal key is `a%2Fb` must emit
@@ -256,11 +295,20 @@ pub fn encode_canonical_path(base: &Url, bytes: &[u8]) -> String {
 /// conformance.
 #[must_use]
 pub fn canonicalize_preserves_node(url: &Url) -> bool {
-    if url.cannot_be_a_base() {
-        return true;
+    if url.cannot_be_a_base()
+        || !components_have_valid_escapes(url)
+        || !file_normalization_preserves_authority(url)
+    {
+        return false;
     }
     let decoded = percent_decode(url.path().as_bytes()).collect::<Vec<u8>>();
-    normalize_path_bytes(&decoded) == decoded
+    resolve_canonical_path_bytes(
+        url.path().as_bytes(),
+        url.has_authority(),
+        url.scheme(),
+        url_drive_is_root(url),
+    )
+    .is_ok_and(|resolved| resolved == decoded)
 }
 
 /// True when `Url::parse` leaves `raw`'s AUTHORITY where its spelling puts it.
@@ -272,14 +320,20 @@ pub fn canonicalize_preserves_node(url: &Url) -> bool {
 ///
 /// Two rewrites move an authority, and neither is visible in the parsed form:
 ///
-/// - **Discard.** For `file:`, a first path segment the parser reads as a
-///   Windows drive letter makes it drop the host: measured, both
-///   `file://server/C:/x` and `file://server/C|/x` parse to `file:///C:/x`, so
-///   a remote share is renamed to a local disk. `file://server/x` keeps its
-///   host, so this refuses the rewrite and not the scheme. [`canonicalize`]
-///   blocks the same rewrite from the other side by escaping `:` in the path of
-///   a `file:` URL that has an authority, which is the only case where a host is
-///   left to discard by the time it runs.
+/// - **Discard.** For `file:`, a first path segment that is a Windows drive
+///   letter makes a parser that follows the older URL Standard text drop the
+///   host: under `url` 2.5.8 both `file://server/C:/x` and `file://server/C|/x`
+///   parse to `file:///C:/x`, so a remote share is renamed to a local disk.
+///   `url` 2.5.9 keeps the host, which does not make the spelling safe — it
+///   makes it mean two things, depending on who parses it next. So this is
+///   decided from the SHAPE, by [`file_share_names_drive_letter`], and not by
+///   comparing the raw authority with whatever this parser produced: a share
+///   whose first segment reads as a drive letter (`C:`, `C|`, and the escaped
+///   `%43:` / `%43|`, since `%43` is an unreserved `C`) is refused. Only the
+///   escaped colon, `C%3A`, is a directory name every reader agrees on.
+///   `file://server/x` keeps its host, so this refuses the shape and not the
+///   scheme. [`canonicalize`] blocks the same shape from the other side by
+///   escaping `:` in the path of a `file:` URL that has an authority.
 /// - **Fill.** An empty raw authority is `://` followed straight by what reads
 ///   as the path, and on the schemes that skip the extra slash the first
 ///   segment becomes the authority: measured, `https:///evil.example.com/x`
@@ -325,12 +379,17 @@ pub fn parsing_preserves_authority(raw: &str) -> bool {
     // structure, because deleting one moves every boundary the scan is looking
     // for. `Url::parse` removes every ASCII TAB, LF and CR and trims C0
     // controls and spaces from both ends, so a raw scan reads a different
-    // string from the one the parser reads. Measured, and this is the whole
-    // guard defeated rather than a cosmetic difference:
+    // string from the one the parser reads. Measured on `url` 2.5.8, and this
+    // is the whole guard defeated rather than a cosmetic difference:
     //
     //     file:/<TAB>/server/C:/data/  -> file:///C:/data/       host DESTROYED
     //     file:/<TAB>\\server\C:\data\ -> file:///C:/data/       host DESTROYED
     //     <SP>file:\\server\C:\data\   -> file:///C:/data/       host DESTROYED
+    //
+    // `url` 2.5.9 parses all three to `file://server/C:/data/`, keeping the
+    // host; the drive letter under it is refused on its shape by
+    // `file_share_names_drive_letter` instead. The whitespace clause still
+    // answers first, because the bytes it deletes move boundaries either way.
     //
     // The last also hides the SCHEME: `split_once(':')` reads `" file"`, which
     // is not on the folding list, so every clause below is skipped. There is no
@@ -347,8 +406,8 @@ pub fn parsing_preserves_authority(raw: &str) -> bool {
     }
     // A raw `\` on a folding scheme is answered FIRST, because the fold is what
     // decides where the authority is — so it can create one, move one, or hide
-    // one from the raw scan entirely. Measured, all four with no literal `//`
-    // for `raw_authority` to find:
+    // one from the raw scan entirely. Measured on `url` 2.5.8, all four with no
+    // literal `//` for `raw_authority` to find:
     //
     //     file:\\server\C:\data\   -> file:///C:/data/            host DESTROYED
     //     file:/\server/C:/data/   -> file:///C:/data/            host DESTROYED
@@ -356,9 +415,11 @@ pub fn parsing_preserves_authority(raw: &str) -> bool {
     //     https:/\evil.example.com/x -> https://evil.example.com/x  host CREATED
     //
     // The first is what a Windows operator writes for a UNC share, and without
-    // this clause it reaches the drive-letter discard with `raw_authority`
+    // this clause it reached the drive-letter discard with `raw_authority`
     // reporting `None` — read as "no authority to lose" when the authority is
-    // exactly what was lost.
+    // exactly what was lost. `url` 2.5.9 parses the two DESTROYED rows to
+    // `file://server/C:/data/` instead, which `file_share_names_drive_letter`
+    // also refuses; the CREATED rows are unchanged.
     if let Some((scheme, rest)) = raw.split_once(':')
         && scheme_folds_backslash(scheme)
         && backslash_decides_authority(rest)
@@ -393,6 +454,13 @@ pub fn parsing_preserves_authority(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return true;
     };
+    // Asked of the parsed URL's shape, not of what the parser did to it: a
+    // share whose first segment is a drive letter is a local disk to a parser
+    // that discards the host and a share to one that keeps it, and `url` has
+    // shipped both. The raw comparison below only sees the discarding kind.
+    if file_share_names_drive_letter(&parsed) {
+        return false;
+    }
     let parsed_host_exists = parsed.host_str().is_some();
     if authority.is_empty() {
         return !parsed_host_exists;
@@ -413,8 +481,8 @@ pub fn parsing_preserves_authority(raw: &str) -> bool {
 /// [`canonicalize_preserves_node`] inspects an **already-parsed** `Url`, and by
 /// then the parser has resolved dot segments, removed every ASCII TAB, LF and
 /// CR, trimmed leading and trailing C0 controls and spaces, folded `\` to `/`
-/// on a special scheme, and — for `file:` with a drive-letter first segment —
-/// discarded the host. Each of those moves the address to a different node,
+/// on a special scheme, and — for `file:` with a drive-letter first segment,
+/// up to `url` 2.5.8 — discarded the host. Each of those moves the address to a different node,
 /// and none of them is visible in the parsed form. For an address a
 /// caller **sent** that is exactly right — the request is a question and
 /// normalizing it is the point. For one a plugin or a server **returned** it is
@@ -431,6 +499,14 @@ pub fn parsing_preserves_authority(raw: &str) -> bool {
 /// moved. There is no third case to trade against, and
 /// `a_serialized_url_is_never_refused` pins it by round-tripping every refused
 /// row.
+///
+/// **One exception, and it is deliberate:** a `file:` share whose first
+/// segment is a Windows drive letter. `url` 2.5.9 keeps the host there, so
+/// `file://server/C:/x` is its own serialization, but a parser following the
+/// older URL Standard text (`url` 2.5.8 among them) reads the same string as
+/// the local disk `C:`. It is refused on its shape whoever built it; a plugin
+/// that means a directory named `C:` on the share spells it `C%3A`, which is
+/// what [`canonicalize`] emits. `AMBIGUOUS_FILE_SHARES` pins both halves.
 ///
 /// That region is the point of the qualification: the parser folds `\` in the
 /// authority and path states only, so `https://h/a?x=a\b` and
@@ -467,15 +543,20 @@ pub fn parsing_preserves_node(raw: &str) -> bool {
     {
         return false;
     }
-    // The authority is parsed by a state machine that does not consult the
-    // scheme list above: a raw `\` terminates the port state whatever the
-    // scheme, so the bytes after it leave the authority for the path. Measured,
-    // `s3://corp:\secret/` parses to `s3://corp/\secret/` — the raw scan below
-    // stops at the trailing `/` and sees a path of `/`, and the parsed form is a
-    // fixed point, so neither half of the returned-address contract can see the
-    // move. The scan is bounded to the authority because that is the region the
-    // state machine reads; a `\` in the path is either folded (handled above, by
-    // scheme) or an ordinary byte.
+    // The authority is parsed by a state machine that, up to `url` 2.5.8, did
+    // not consult the scheme list above: a raw `\` terminated the port state
+    // whatever the scheme, so the bytes after it left the authority for the
+    // path. Measured on 2.5.8, `s3://corp:\secret/` parsed to
+    // `s3://corp/\secret/` — the raw scan below stops at the trailing `/` and
+    // sees a path of `/`, and the parsed form is a fixed point, so neither half
+    // of the returned-address contract could see the move. `url` 2.5.9 ends the
+    // port on `\` only for a scheme with a default port, so that spelling is
+    // now `InvalidPort`; the clause stays so this answer does not depend on the
+    // pinned parser release (`spellings_the_parser_now_refuses_stay_refused`).
+    //
+    // The scan is bounded to the authority because that is the region the
+    // state machine reads; a `\` in the path is either folded (handled above,
+    // by scheme) or an ordinary byte.
     //
     // **The load-bearing case is a NON-SPECIAL scheme.** On a special scheme the
     // parser folds `\` to `/` before the authority is delimited at all, so the
@@ -497,8 +578,8 @@ pub fn parsing_preserves_node(raw: &str) -> bool {
     // It cannot refuse a `Url`'s own serialization, by two different
     // mechanisms. On a non-special scheme a raw `\` in the HOST does not parse
     // at all (`s3://co\rp/x` is `InvalidDomainCharacter`), and in the PORT it
-    // parses but leaves the authority for the path (`s3://corp:\secret/`
-    // becomes `s3://corp/\secret/`), so neither serialization retains it there;
+    // does not parse either from `url` 2.5.9 (`InvalidPort`; 2.5.8 moved it to
+    // the path), so neither serialization retains it there;
     // on a special scheme the fold means no serialization retains it either.
     // Both are asserted in `parsing_that_preserves_the_node_is_accepted`.
     if raw_authority(raw).is_some_and(|authority| {
@@ -509,9 +590,13 @@ pub fn parsing_preserves_node(raw: &str) -> bool {
     }) {
         return false;
     }
-    // Both authority-moving rewrites, in one predicate that a caller whose only
-    // hazard is the authority can also ask for on its own.
-    if !parsing_preserves_authority(raw) {
+    // Check that the parser neither moves the authority nor rewrites a
+    // reserved escape in the host.
+    if !parsing_preserves_authority(raw)
+        || raw
+            .split_once(':')
+            .is_some_and(|(scheme, _)| special_host_decodes_reserved_escape(raw, scheme))
+    {
         return false;
     }
     match raw_path(raw) {
@@ -791,6 +876,25 @@ pub fn node_address(url: &Url) -> String {
     bare.into()
 }
 
+/// Return a comparison copy with only the canonical encoded path ASCII-lowercased.
+///
+/// The canonical escape set never escapes a letter, so folding this path is
+/// equivalent to folding decoded ASCII letters. Percent-escape hex digits fold
+/// too, harmlessly, because both sides of a comparison fold. Non-ASCII bytes
+/// retain their meaning; Unicode case folding is deliberately not offered.
+///
+/// Scheme, host, query and all other components are untouched. A cannot-be-a-base
+/// URL is returned unchanged. Use this for comparison keys, never to replace a
+/// caller's address or its resource identity.
+#[must_use]
+pub fn case_fold_path(url: &Url) -> Url {
+    let mut folded = url.clone();
+    if !url.cannot_be_a_base() {
+        folded.set_path(&url.path().to_ascii_lowercase());
+    }
+    folded
+}
+
 /// The two serialized spellings of one node: without a trailing `/`, then with
 /// one. Equal at the root, where there is only one spelling.
 ///
@@ -818,76 +922,747 @@ pub fn node_spellings(url: &Url) -> (String, String) {
     (bare.into(), slashed.into())
 }
 
-/// The path pipeline, on decoded bytes: collapse runs of `/`, **then** resolve
-/// dot segments. The order is load-bearing and it is this way round so an empty
-/// segment cannot absorb a following `..`: resolving first makes `a//..` cancel
-/// the empty segment rather than `a`, which leaves an address that reads as
-/// escaping an allowed subtree judged as staying inside it.
+/// Normalize a path that was rewritten into native separators, the way an
+/// operating system reads it: collapse runs of `/`, **then** resolve dot
+/// segments.
 ///
-/// Exposed as [`normalize_decoded_path`] for consumers that must apply the same
-/// rules to a path they have rewritten themselves — the authorization matcher
-/// does, after treating `\` as a separator on Windows. That caller is the
-/// reason the ordering matters here rather than only inside `canonicalize`:
-/// folding `\` to `/` manufactures separator runs, so it meets the case this
-/// order exists for far more often than a caller typing one.
-///
-/// Shared by [`canonicalize`] and [`canonicalize_preserves_node`] so the two
-/// cannot disagree about what moves an address. Every step that rewrites the
-/// path belongs here rather than in [`canonicalize`]'s body: a step the
-/// validator does not know about is one that silently retargets a returned
-/// address instead of refusing it.
+/// This is not the address pipeline. [`canonicalize`] resolves an address the
+/// way a browser does (`normalize_url_path`), and its output carries no dot
+/// segment and no separator run, so a backend opens exactly the node it names.
+/// This function is for the one consumer that manufactures separators after
+/// canonicalization: the authorization matcher on Windows, which reads a
+/// canonical `%5C` as `\` and folds it to `/` because the filesystem will.
+/// `private\\..\public` reaches `public` on Windows — `GetFullPathName`
+/// collapses the run before it spends the `..` — so the matcher must collapse
+/// first too, or it would judge the address as staying inside `private/`.
 #[must_use]
 pub fn normalize_decoded_path(decoded: &[u8]) -> Vec<u8> {
-    normalize_path_bytes(decoded)
-}
-
-/// Collapse separator runs, **then** resolve dot segments.
-///
-/// The order is load-bearing and it is this way round because an empty segment
-/// must not absorb a following `..`. Resolving first makes `a//..` cancel the
-/// empty segment rather than `a`, so `root/private//../public/x` stays inside
-/// `root/private/` while every operating system opens `root/public/x` — an
-/// address that reads as escaping an allowed subtree and is judged as not
-/// escaping it. Collapsing first makes the two spellings one node, which is
-/// what the OS already believes.
-///
-/// The composed result is therefore not RFC 3986 §5.2.4 on an input containing
-/// both, and that is deliberate: §5.2.4 alone has no notion of an empty segment
-/// to collapse, and this pipeline's job is to name the node the backend will
-/// reach, not to reproduce the RFC's worked examples on inputs it does not
-/// model. [`remove_dot_segments`] on its own remains exactly §5.2.4.
-fn normalize_path_bytes(decoded: &[u8]) -> Vec<u8> {
     let mut out = decoded.to_vec();
     collapse_empty_segments(&mut out);
     remove_dot_segments(&out)
 }
 
+/// The address path pipeline: resolve dot segments as a browser does (RFC 3986
+/// §5.2.4, where an empty segment is a segment a `..` can spend itself on),
+/// **then** collapse runs of `/`. Returns the path and whether a `..` tried to
+/// climb above the root ([`remove_dot_segments_checked`]).
+///
+/// The input is a path whose `%2F` escapes are already separators: fully
+/// decoded bytes, or on a scheme that keeps reserved escapes the output of
+/// [`encode_path_tokens`], which decodes `%2F` and unreserved escapes and no
+/// other escape of a `/` or a `.`. Either way the separator and dot structure
+/// is the one the decoded path has, so every caller that asks where an address
+/// goes gets one answer.
+///
+/// Shared by [`canonicalize`], [`canonicalize_preserves_node`] and the fallible
+/// entry points, so they cannot disagree about what moves an address. Every
+/// step that rewrites the path belongs here rather than in [`canonicalize`]'s
+/// body: a step the validator does not know about is one that silently
+/// retargets a returned address instead of refusing it.
+fn normalize_url_path(path: &[u8], drive_is_root: bool) -> (Vec<u8>, bool) {
+    let (mut out, escapes_root) = remove_dot_segments_checked(path, drive_is_root);
+    collapse_empty_segments(&mut out);
+    (out, escapes_root)
+}
+
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Decode RFC 3986 §2.3 unreserved octets before syntax-based normalization.
+/// Reserved escapes such as `%2F` and `%25` remain opaque.
+///
+/// A `%` that does not start an escape is written `%25`, so the output decodes
+/// to what the input decodes to once: a stray `%` cannot join a decoded byte
+/// into a new escape (`%2%46` stays the three bytes `%2F`, never a separator,
+/// and `%4%31` stays `%41`, never `A`). Reference resolution hands this output
+/// to a parser that decodes it again.
+fn decode_unreserved(encoded: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        if encoded[i] == b'%'
+            && i + 2 < encoded.len()
+            && encoded[i + 1].is_ascii_hexdigit()
+            && encoded[i + 2].is_ascii_hexdigit()
+        {
+            let decoded = percent_decode(&encoded[i..i + 3]).next().unwrap();
+            if is_unreserved(decoded) {
+                out.push(decoded);
+            } else {
+                out.extend_from_slice(&encoded[i..i + 3]);
+            }
+            i += 3;
+            continue;
+        }
+        if encoded[i] == b'%' {
+            out.extend_from_slice(b"%25");
+        } else {
+            out.push(encoded[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// RFC 3986 §6.2.2 percent-encoding normalization. Only unreserved octets
+/// become literal characters; reserved escapes keep their meaning and use
+/// uppercase hex. Host letters additionally fold to lowercase, without
+/// lowercasing the hex digits of escapes that remain opaque.
+fn normalize_component(encoded: &str, lowercase: bool) -> String {
+    let bytes = encoded.as_bytes();
+    // Reserve for every '%' becoming "%25" before copying credential bytes.
+    let percents = bytes.iter().filter(|&&byte| byte == b'%').count();
+    let capacity = percents
+        .checked_mul(2)
+        .and_then(|extra| bytes.len().checked_add(extra))
+        .expect("normalized component capacity overflow");
+    let mut out = Vec::with_capacity(capacity);
+    #[cfg(test)]
+    let initial_capacity = out.capacity();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let decoded = percent_decode(&bytes[i..i + 3]).next().unwrap();
+                if is_unreserved(decoded) {
+                    out.push(if lowercase {
+                        decoded.to_ascii_lowercase()
+                    } else {
+                        decoded
+                    });
+                } else {
+                    out.extend_from_slice(&[
+                        b'%',
+                        bytes[i + 1].to_ascii_uppercase(),
+                        bytes[i + 2].to_ascii_uppercase(),
+                    ]);
+                }
+                i += 3;
+                continue;
+            }
+            // The fallible boundaries refuse malformed component escapes.
+            // The infallible projection still escapes a literal '%' so it
+            // cannot manufacture an escape that a second pass decodes.
+            out.extend_from_slice(b"%25");
+        } else {
+            out.push(if lowercase {
+                bytes[i].to_ascii_lowercase()
+            } else {
+                bytes[i]
+            });
+        }
+        i += 1;
+    }
+    #[cfg(test)]
+    assert_eq!(
+        out.capacity(),
+        initial_capacity,
+        "normalization reallocated"
+    );
+    String::from_utf8(out).expect("normalization only changes ASCII bytes")
+}
+
+/// Normalize query escapes without changing any other URL component.
+#[doc(hidden)]
+#[must_use]
+pub fn normalize_query(encoded: &str) -> String {
+    normalize_component(encoded, false)
+}
+
+fn has_valid_escapes(encoded: &str) -> bool {
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%'
+            && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn components_have_valid_escapes(url: &Url) -> bool {
+    [
+        url.host_str(),
+        Some(url.username()),
+        url.password(),
+        url.query(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(has_valid_escapes)
+}
+
+/// Why [`resolve_canonical_path_bytes`] refused a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathRefusal {
+    /// A `..` climbs above the root of the path.
+    EscapesRoot,
+    /// An authority-less path would gain an authority once its dot segments
+    /// are removed and the URL is recomposed.
+    IntroducesAuthority,
+}
+
+impl PathRefusal {
+    fn error(self) -> crate::Error {
+        crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            match self {
+                Self::EscapesRoot => "address path climbs above its root with a '..' segment",
+                Self::IntroducesAuthority => {
+                    "address path would gain an authority once its dot segments are removed"
+                }
+            },
+        )
+    }
+}
+
+/// Normalize an encoded URL path into its decoded canonical byte sequence.
+///
+/// The rule is a browser's, with one addition: percent-decode the path (so
+/// `%2F` is a separator and `%2e` is a dot), resolve dot segments per RFC 3986
+/// §5.2.4 (an empty segment is a segment, so `a//../b` names `a/b`), then
+/// collapse runs of `/` (`a//b` names `a/b`). `a%2F..%2Fb` names `b`.
+///
+/// The one harm a dot segment can do is climb above the root, so that is the
+/// one thing refused ([`PathRefusal::EscapesRoot`]): `a/../../x` and
+/// `a%2F..%2F..%2Fx` alike, and on a local `file:` path a `..` above a leading
+/// drive letter (`file:///C:/../x`, see [`drive_is_root`]). The infallible
+/// [`canonicalize`] discards such a `..` as §5.2.4 does; every entry point that
+/// can refuse uses this.
+///
+/// An authority-less path is refused too ([`PathRefusal::IntroducesAuthority`])
+/// when a URL parser's reading of it, with `%2F` opaque, leaves a leading `//`
+/// once its dot segments are removed (`broker:/.//evil`): an RFC 3986 reader
+/// recomposes that `//` as an authority the address never had. The rule's own
+/// reading cannot do that, because it collapses separator runs, so
+/// `broker:/%2Fassets` names `broker:/assets`.
+fn resolve_canonical_path_bytes(
+    encoded_path: &[u8],
+    has_authority: bool,
+    scheme: &str,
+    drive_is_root: bool,
+) -> Result<Vec<u8>, PathRefusal> {
+    let decoded = percent_decode(encoded_path).collect::<Vec<u8>>();
+    let (resolved, escapes_root) = normalize_url_path(&decoded, drive_is_root);
+    if escapes_root {
+        return Err(PathRefusal::EscapesRoot);
+    }
+    if !has_authority && parser_reading_introduces_authority(encoded_path, scheme) {
+        return Err(PathRefusal::IntroducesAuthority);
+    }
+    Ok(resolved)
+}
+
+/// Whether an authority-less `path`, read the way a URL parser reads it (`%2F`
+/// opaque, with or without unreserved escapes decoded), starts with `//` once
+/// its dot segments are removed, so that recomposing it would start an
+/// authority. A local file's empty authority (`//` followed by `/` or nothing)
+/// is equivalent to none.
+fn parser_reading_introduces_authority(path: &[u8], scheme: &str) -> bool {
+    let introduces = |path: &[u8]| {
+        path.strip_prefix(b"//").is_some_and(|authority| {
+            !scheme.eq_ignore_ascii_case("file") || (!authority.is_empty() && authority[0] != b'/')
+        })
+    };
+    introduces(&remove_dot_segments(path))
+        || introduces(&remove_dot_segments(&decode_unreserved(path)))
+}
+
+/// Whether a leading drive letter is the root of a `file:` path: only on a
+/// local path (no host, or an empty one). Under a named host the first segment
+/// is a share directory; one spelled `C%3A` is an ordinary directory named
+/// `C:` that a `..` may leave (`file://srv/C%3A/..` names `file://srv/`).
+fn drive_is_root(scheme: &str, host: Option<&str>) -> bool {
+    scheme.eq_ignore_ascii_case("file") && host.is_none_or(str::is_empty)
+}
+
+/// [`drive_is_root`] for a parsed [`Url`].
+fn url_drive_is_root(url: &Url) -> bool {
+    drive_is_root(url.scheme(), url.host_str())
+}
+
+/// A file share must retain its host after RFC unreserved decoding and dot removal.
+///
+/// That includes not naming a drive letter at all: a share whose normalized
+/// first segment is `C:` or `C|` is a local disk to any parser that discards
+/// the host, so it is refused here on its shape, whatever this parser made of
+/// it (see [`file_share_names_drive_letter`]).
+fn file_normalization_preserves_authority(url: &Url) -> bool {
+    if url.scheme() != "file" || url.host_str().is_none() {
+        return true;
+    }
+    if file_share_names_drive_letter(url) {
+        return false;
+    }
+    let normalized = remove_dot_segments(&decode_unreserved(url.path().as_bytes()));
+    let path = std::str::from_utf8(&normalized).expect("URL paths are ASCII-encoded");
+    parsing_preserves_authority(&format!("file://{}{path}", url.authority()))
+}
+
+/// True when `url` is a `file:` URL with a non-empty host whose first path
+/// segment, read the way RFC 3986 normalization reads it, is a Windows drive
+/// letter: an ASCII letter followed by `:` or `|`.
+///
+/// Such an address has no single meaning. A parser following the older URL
+/// Standard text, including `url` 2.5.8, discards the host and reads a local
+/// disk; `url` 2.5.9 keeps the host and reads a share. Addresses cross string
+/// boundaries on every hop, so refusing the shape is the only answer that does
+/// not depend on which parser is on the far side of the next one.
+///
+/// The segment is read after decoding unreserved escapes and `%2F` and
+/// removing dot segments, as every address path is, which is what makes `%43:`
+/// and `%43|` (`%43` is `C`), `x/../C:` and `C:%2Fx` the same shape as `C:`.
+/// Any other reserved escape stays opaque, so
+/// `C%3A` and `C%7C` are directories named `C:` and `C|` on the share, and
+/// that escaped spelling is the canonical form [`canonicalize`] emits for a
+/// share. `localhost` never reaches this: every parser drops that host, so
+/// `file://localhost/C:/x` is the local disk `C:` to every reader.
+///
+/// The rule is the parser's own drive-letter test (a whole segment of exactly
+/// two bytes), so `C:x` and `CC:` are ordinary names that no reader moves.
+///
+/// Public for a configuration boundary that wants to say *why* it refused:
+/// [`parsing_preserves_authority`] already answers `false` for every such
+/// address, but "resolves to a different authority" is not true of one this
+/// parser leaves where it is.
+#[must_use]
+pub fn file_share_names_drive_letter(url: &Url) -> bool {
+    if url.scheme() != "file" || !matches!(url.host_str(), Some(host) if !host.is_empty()) {
+        return false;
+    }
+    share_path_names_drive_letter(url.path())
+}
+
+/// [`file_share_names_drive_letter`] asked of a share path as written: `%2F` is
+/// a separator, unreserved escapes decode and separator runs collapse, so
+/// `C:%2Fx`, `%43:/x`, `x%2F..%2FC:/x` and `./%2F/C:` all name the drive.
+/// `C%3A` stays a directory named `C:`.
+fn share_path_names_drive_letter(path: &str) -> bool {
+    let (normalized, _) = normalize_url_path(
+        &decode_unreserved(decode_path_separators(path).as_bytes()),
+        false,
+    );
+    let first_segment = normalized
+        .strip_prefix(b"/")
+        .unwrap_or(&normalized)
+        .split(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default();
+    matches!(first_segment, [letter, b':' | b'|'] if letter.is_ascii_alphabetic())
+}
+
+/// Apply the `url` crate's pre-parse input cleanup: trim leading and trailing
+/// ASCII C0 controls and spaces, strip ASCII TAB/LF/CR, and fold `\` to `/`
+/// before any query or fragment when `scheme` is a WHATWG special scheme.
+#[doc(hidden)]
+#[must_use]
+pub fn clean_url_parser_input(raw: &str, scheme: &str) -> String {
+    let mut cleaned = clean_url_parser_whitespace(raw).into_owned();
+    if scheme_folds_backslash(scheme) {
+        let path_end = cleaned.find(['?', '#']).unwrap_or(cleaned.len());
+        if cleaned[..path_end].contains('\\') {
+            let folded = cleaned[..path_end].replace('\\', "/");
+            cleaned.replace_range(..path_end, &folded);
+        }
+    }
+    cleaned
+}
+
+/// Remove only the bytes the URL parser deletes, preserving the separators
+/// needed to check authority before WHATWG backslash folding.
+fn clean_url_parser_whitespace(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii() && (c as u8) <= b' ');
+    if trimmed.contains(['\t', '\n', '\r']) {
+        std::borrow::Cow::Owned(
+            trimmed
+                .chars()
+                .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
+/// Special-scheme hosts are percent-decoded before domain parsing. Do not
+/// let that step replace an encoded reserved octet with its literal form
+/// (RFC 3986 §2.2). Inspect only the raw host, not userinfo or the path.
+fn special_host_decodes_reserved_escape(raw: &str, scheme: &str) -> bool {
+    if !scheme_folds_backslash(scheme) {
+        return false;
+    }
+    let Some(authority) = raw_authority(raw) else {
+        return false;
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    host_port.as_bytes().windows(3).any(|escape| {
+        escape[0] == b'%'
+            && escape[1].is_ascii_hexdigit()
+            && escape[2].is_ascii_hexdigit()
+            && percent_decode(escape)
+                .next()
+                .is_some_and(|byte| b":/?#[]@!$&'()*+,;=".contains(&byte))
+    })
+}
+
+/// Check the raw URL string and return the path the address names, read from
+/// the raw spelling, when the raw string locates its path.
+///
+/// Refused: a raw path that climbs above its root or gains an authority
+/// ([`resolve_canonical_path_bytes`]), a share path that names a drive letter
+/// ([`share_path_names_drive_letter`]), parsing that moves an authority or
+/// decodes a reserved escape in its host, and, where the raw string cannot
+/// locate its path, a parser reading that differs from the raw one.
+///
+/// `Url::parse` resolves unescaped dot segments and discards a `..` above the
+/// root (`s3://b/../x` → `s3://b/x`), and pins Windows drive roots
+/// (`file:///C:/../asset` → `file:///C:/asset`), so by the time
+/// [`try_canonicalize`] inspects the parsed `Url` the raw path's dot segments
+/// have already been consumed. String entry boundaries (`address::parse`,
+/// plugin ABI URL marshaling, and CLI argument resolution) check the raw input
+/// with [`try_canonicalize_parsed`] so both of those climbs are refused.
+fn raw_address_refusal(raw: &str, parsed: &Url) -> crate::Result<Option<String>> {
+    let contradicts = || {
+        Err(crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            "address parsing or canonicalization contradicts RFC 3986 path or authority \
+             normalization",
+        ))
+    };
+    if parsed.cannot_be_a_base() {
+        return Ok(None);
+    }
+    let unfolded = clean_url_parser_whitespace(raw);
+    let cleaned = clean_url_parser_input(&unfolded, parsed.scheme());
+    if !parsing_preserves_authority(&unfolded)
+        || (cleaned != unfolded && !parsing_preserves_authority(&cleaned))
+        || special_host_decodes_reserved_escape(&cleaned, parsed.scheme())
+    {
+        return contradicts();
+    }
+    let Some((_, rest)) = cleaned.split_once(':') else {
+        return Ok(None);
+    };
+    let after_scheme = rest.split(['?', '#']).next().unwrap_or(rest);
+    let raw_has_authority = after_scheme.starts_with("//");
+    let path_input = format!("{}:{after_scheme}", parsed.scheme());
+    let mut raw_path_cow: std::borrow::Cow<'_, str> = if parsed.scheme() == "file" {
+        if let Some(after_two) = after_scheme.strip_prefix("//") {
+            std::borrow::Cow::Borrowed(after_two.find('/').map_or("/", |i| &after_two[i..]))
+        } else {
+            std::borrow::Cow::Borrowed(after_scheme)
+        }
+    } else {
+        match raw_path(&path_input) {
+            RawPath::Path(path) => std::borrow::Cow::Borrowed(path),
+            RawPath::Empty => std::borrow::Cow::Borrowed("/"),
+            RawPath::Unlocatable => std::borrow::Cow::Borrowed(after_scheme),
+        }
+    };
+    if parsed.scheme() == "file" {
+        let raw_first = raw_path_cow
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let parsed_first = parsed
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if raw_first.len() == 2
+            && raw_first.as_bytes()[0].is_ascii_alphabetic()
+            && raw_first.as_bytes()[1] == b'|'
+            && parsed_first.as_bytes() == [raw_first.as_bytes()[0], b':']
+        {
+            // Match only the pipe-drive rewrite the parser actually performed.
+            let at = raw_path_cow.find('|').expect("pipe in first drive segment");
+            raw_path_cow.to_mut().replace_range(at..=at, ":");
+        } else if !raw_has_authority {
+            for candidate in [
+                remove_dot_segments(raw_path_cow.as_bytes()),
+                remove_dot_segments(&decode_unreserved(&remove_dot_segments(
+                    raw_path_cow.as_bytes(),
+                ))),
+                remove_dot_segments(&decode_unreserved(raw_path_cow.as_bytes())),
+                // The rule's own reading, separator runs collapsed, so a
+                // drive that only collapse brings to the front
+                // (`file:/.///C|`) is asked about too.
+                normalize_url_path(
+                    &decode_unreserved(decode_path_separators(&raw_path_cow).as_bytes()),
+                    false,
+                )
+                .0,
+            ] {
+                let first_seg = candidate
+                    .strip_prefix(b"/")
+                    .unwrap_or(&candidate)
+                    .split(|&b| b == b'/')
+                    .next()
+                    .unwrap_or(b"");
+                if first_seg.len() == 2
+                    && first_seg[0].is_ascii_alphabetic()
+                    && first_seg[1] == b'|'
+                {
+                    return contradicts();
+                }
+            }
+        }
+    }
+    let drive_root = drive_is_root(parsed.scheme(), parsed.host_str());
+    let mut raw_resolved = match resolve_canonical_path_bytes(
+        raw_path_cow.as_bytes(),
+        raw_has_authority,
+        parsed.scheme(),
+        drive_root,
+    ) {
+        Ok(resolved) => resolved,
+        Err(refusal) => return Err(refusal.error()),
+    };
+    // The raw string locates its own path when it spells an authority as
+    // `//`, or when the parser cannot promote a path segment to a host: a
+    // scheme that is not special, or `file:`. Then the path is read from the
+    // raw spelling alone, so the parser's own dot-segment pass (which spends a
+    // literal `..` on a whole segment before a `%2F` in it can separate, and
+    // keeps no record of which spelling of a reserved character it popped)
+    // never decides where an address goes.
+    let raw_locates_path =
+        raw_has_authority || parsed.scheme() == "file" || !scheme_folds_backslash(parsed.scheme());
+    if raw_locates_path {
+        if parsed.scheme() == "file"
+            && parsed.host_str().is_some_and(|host| !host.is_empty())
+            && share_path_names_drive_letter(&raw_path_cow)
+        {
+            return Err(drive_letter_under_host(parsed));
+        }
+        let mut raw_path = raw_path_cow.into_owned();
+        if parsed.scheme() == "file" && !raw_path.starts_with('/') {
+            raw_path.insert(0, '/');
+        }
+        return Ok(Some(raw_path));
+    }
+    // A special scheme without `//` (`https:/h/x`): the parser promotes the
+    // first segment to a host, so the raw path cannot be located and the
+    // parser's reading must agree with the raw one.
+    if parsed.scheme() == "file" && !raw_resolved.starts_with(b"/") {
+        raw_resolved.insert(0, b'/');
+    }
+    let parsed_path = if parsed.has_authority() && parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let parsed_resolved = match resolve_canonical_path_bytes(
+        parsed_path.as_bytes(),
+        parsed.has_authority(),
+        parsed.scheme(),
+        drive_root,
+    ) {
+        Ok(resolved) => resolved,
+        Err(refusal) => return Err(refusal.error()),
+    };
+    let canonical = canonicalize(parsed.clone());
+    let returned_decoded = percent_decode(canonical.path().as_bytes()).collect::<Vec<u8>>();
+    if raw_resolved != parsed_resolved || raw_resolved != returned_decoded {
+        return contradicts();
+    }
+    Ok(None)
+}
+
+/// The refusal for a share whose first segment is a drive letter, shared by
+/// both fallible entry points so the two say the same thing.
+///
+/// It names both readings because the right rewrite depends on which one the
+/// caller meant, and the address cannot say. A `file:` URL carries no
+/// userinfo, so the host is safe to render.
+fn drive_letter_under_host(url: &Url) -> crate::Error {
+    crate::Error::new(
+        crate::ErrorCode::InvalidArgument,
+        format!(
+            "file URL names a Windows drive letter as the first path segment under host `{}`; \
+             URL parsers disagree about whether that is the share or the local disk. Write a \
+             local drive with no host (`file:///C:/...`), or escape the second character for a \
+             directory on the share: `C%3A` for one named `C:`, `C%7C` for one named `C|`",
+            url.host_str().unwrap_or_default()
+        ),
+    )
+}
+
+/// Canonicalize an address [`Url`], refusing an address whose path climbs
+/// above its root.
+///
+/// # Errors
+///
+/// Returns [`crate::ErrorCode::InvalidArgument`] for an opaque URL,
+/// malformed percent-escapes in the host, userinfo or query,
+/// a file share whose host would be lost under RFC normalization,
+/// or a path whose dot segments, once `%2F` is decoded to a separator, climb
+/// above its root (for example `a%2F..%2F..%2Fb`). Callers that also hold the
+/// unparsed string should call [`try_canonicalize_parsed`] so climbs that
+/// `Url::parse` discards during parsing (`s3://b/../x`, `file:///C:/../asset`)
+/// are refused as well.
+pub fn try_canonicalize(url: Url) -> crate::Result<Url> {
+    if url.cannot_be_a_base() {
+        return Err(crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            "opaque URLs are not ovstorage addresses",
+        ));
+    }
+    if !components_have_valid_escapes(&url) {
+        return Err(crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            "address host, userinfo, or query contains an invalid percent escape",
+        ));
+    }
+    if file_share_names_drive_letter(&url) {
+        return Err(drive_letter_under_host(&url));
+    }
+    if !file_normalization_preserves_authority(&url) {
+        return Err(crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            "file URL loses its host under RFC 3986 normalization",
+        ));
+    }
+    if let Err(refusal) = resolve_canonical_path_bytes(
+        url.path().as_bytes(),
+        url.has_authority(),
+        url.scheme(),
+        url_drive_is_root(&url),
+    ) {
+        return Err(refusal.error());
+    }
+    Ok(canonicalize(url))
+}
+
+/// Parse an address string into its canonical [`Url`], reading the path from
+/// the spelling as written.
+///
+/// This is the string entry of the Rust surfaces: the `ovstorage-plugin`
+/// `address::parse` function and the string methods of
+/// [`Stack`](crate::Stack) call it, and the plugin ABI applies the same rule
+/// to the address strings a C host hands it, so one string names one address
+/// whichever of them receives it.
+///
+/// # Errors
+///
+/// Returns [`crate::ErrorCode::InvalidArgument`] when the string is not a
+/// valid URL or is opaque (`s3:a/b`), and for every refusal
+/// [`try_canonicalize_parsed`] makes.
+pub fn parse_address(raw: &str) -> crate::Result<Url> {
+    let url = Url::parse(raw).map_err(|error| {
+        crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            format!("invalid URL: {error}"),
+        )
+    })?;
+    if url.cannot_be_a_base() {
+        return Err(crate::Error::new(
+            crate::ErrorCode::InvalidArgument,
+            // The opaque payload is NOT interpolated. For a cannot-be-a-base
+            // URL everything after the scheme is one opaque string, userinfo
+            // included, and `Error`'s redactor cannot normalize it — it only
+            // recognizes URL-shaped tokens. A policy loader forwards this
+            // message, so `s3:reader:hunter2@h/x` would print the credential
+            // into a startup error and the log. The scheme is the part that
+            // helps and the part that is safe.
+            format!(
+                "address must have an authority; scheme '{}' was parsed as \
+                 authority-less",
+                url.scheme()
+            ),
+        ));
+    }
+    try_canonicalize_parsed(raw, url)
+}
+
+/// Canonicalize a [`Url`] alongside the raw string it was parsed from, reading
+/// the path from the raw spelling.
+///
+/// `Url::parse` resolves literal dot segments itself, before a `%2F` can
+/// separate (`s3://b/a/b%2Fc/../d` parses to `s3://b/a/d`), and discards a `..`
+/// above the root. Wherever the raw string locates its path (it spells an
+/// authority as `//`, or its scheme is not one the parser promotes a host
+/// for), the rule is applied to the raw path and the result replaces the
+/// parser's, so `s3://b/a/b%2Fc/../d` names `s3://b/a/b/d`. The typed checks of
+/// [`try_canonicalize`] then run on that result.
+///
+/// # Errors
+///
+/// Returns [`crate::ErrorCode::InvalidArgument`] when the raw path climbs above
+/// its root (`s3://b/a/../../x`, `s3://b/a%2F..%2F..%2Fx`, `file:///C:/../x`),
+/// when a URL parser's reading of an authority-less path would gain a host
+/// (`file:/work/..//srv/x`), when a file share names a drive letter in either
+/// reading (`file://srv/C:%2Fx/../y`), when parsing moves an authority, or,
+/// where the raw string cannot locate its path (`https:/h/x`), when the
+/// parser's reading differs from the raw one. Opaque URLs and malformed
+/// percent-escapes in the host, userinfo or query are also refused, as are
+/// reserved host escapes decoded by special-scheme parsing. The URL parser's
+/// whitespace cleanup applies before the raw authority and path checks.
+pub fn try_canonicalize_parsed(raw: &str, mut url: Url) -> crate::Result<Url> {
+    // Answered first so the diagnostic names the drive letter: the generic
+    // authority check in `raw_address_refusal` refuses many of the same
+    // addresses, but says nothing a caller can act on. The raw path is asked
+    // the same question there.
+    if file_share_names_drive_letter(&url) {
+        return Err(drive_letter_under_host(&url));
+    }
+    // The raw path, already checked, replaces the parser's before the typed
+    // checks run, so they see the node the address names. Its canonical
+    // spelling has no dot segment for `set_path` to resolve.
+    if let Some(raw_path) = raw_address_refusal(raw, &url)? {
+        let path = canonical_path(&url, raw_path.as_bytes());
+        url.set_path(&path);
+    }
+    try_canonicalize(url)
+}
+
 /// Canonicalize an address `Url` for the layer chain.
 ///
-/// On top of the RFC-canonical form the `url` crate already guarantees on parse,
-/// this applies the two normalizations the crate skips for ovstorage's
-/// non-special schemes:
+/// This applies RFC 3986 syntax normalization plus ovstorage's path
+/// equivalences to an already-parsed URL:
 ///
-/// 1. **Host case.** The host is lowercased (RFC 3986 §6.2.2.1). The crate does
-///    this for special schemes but not for ours, so `omniverse://SERVER` keeps
-///    `SERVER` until here. The path is left untouched — it is case-sensitive.
+/// 1. **Host.** Unreserved escapes are decoded (§6.2.2.2), host letters are
+///    lowercased, and hex digits in remaining escapes are uppercased (§6.2.2.1).
+///    Special-scheme hosts (such as `https:`) undergo WHATWG domain parsing
+///    first; raw entry refuses reserved host escapes that parser would decode.
+///    Path letters keep their case — the path is case-sensitive.
 /// 2. **Empty-authority path.** An authority-bearing URL with an empty path
 ///    (e.g. `omniverse://host`) gains a `/` path (`omniverse://host/`) so
 ///    route-prefix matching is consistent regardless of whether the caller typed
 ///    the trailing slash. (The crate does this for special schemes, not ours.)
-/// 3. **Path.** Percent-escapes are decoded to bytes, dot segments are resolved
-///    (RFC 3986 §5.2.4), and the result is re-encoded with the canonical set,
-///    so `s3://b/a%2F..%2Fb` and `s3://b/b` become one address. The trailing
-///    slash is **not** touched: `docs` and `docs/` are two objects on a flat
-///    store, so collapsing them would destroy real information.
+/// 3. **Path.** Percent-escapes are decoded to bytes (`%2F` becomes a
+///    separator), dot segments are resolved as a browser does (RFC 3986
+///    §5.2.4, so `a//../b` names `a/b` and `a%2F..%2Fb` names `b`), runs of
+///    `/` are collapsed, and the result is re-encoded with the canonical set.
+///    On a scheme whose escapes are significant ([`keeps_reserved_escapes`]:
+///    `http`, `https`) only unreserved escapes and `%2F` decode; every other
+///    escape stays an escape with uppercase hex, so `%2B` and `+` stay two
+///    objects. A `..` above the root is discarded here; the fallible entry
+///    points ([`try_canonicalize_parsed`] for raw strings, [`try_canonicalize`]
+///    at typed `Stack` entry) refuse it instead. The trailing slash is **not**
+///    touched: `docs` and `docs/` are two objects on a flat store, so
+///    collapsing them would destroy real information.
 /// 4. **Fragment.** Discarded. RFC 3986 §3.5 defines it as client-side and never
 ///    sent to a server, so two addresses differing only in fragment name one
 ///    node. Stripping rather than ignoring means no site downstream needs a
 ///    fragment rule of its own.
 ///
-/// The query and the authority are otherwise untouched — the query because it
-/// carries version pins that select which object is served, the authority
-/// because rule 1 already owns it.
+/// Userinfo and query use the same RFC unreserved-escape decoding and hex-case
+/// normalization, preserving letter case, query parameter order, reserved
+/// delimiters and literal `+`. No form-encoding conversion is applied:
+/// `%41lice` becomes `Alice`, but `%2F` stays escaped and `+` stays `+`.
+/// Fallible entry points refuse malformed escapes in these components and the
+/// host. This infallible projection escapes a literal `%` there as `%25` to
+/// prevent a second decode.
 ///
 /// Idempotent: canonicalizing an already-canonical `Url` returns it unchanged.
 ///
@@ -920,20 +1695,37 @@ pub fn canonicalize(mut url: Url) -> Url {
         return url;
     }
 
-    // Lowercase the host for non-special schemes (the crate already did it for
-    // special ones, so this is a no-op there). Compute the lowered host first so
-    // the immutable `host_str` borrow ends before the mutable `set_host`.
-    let lowered_host = url.host_str().and_then(|host| {
-        let lower = host.to_ascii_lowercase();
-        (lower != host).then_some(lower)
+    // Normalize host escapes and letter case, retaining uppercase hex for
+    // reserved escapes. Special-scheme hosts are already normalized on parse.
+    let normalized_host = url.host_str().and_then(|host| {
+        let normalized = normalize_component(host, true);
+        (normalized != host).then_some(normalized)
     });
-    if let Some(host) = lowered_host {
+    if let Some(host) = normalized_host {
         // `set_host` only errors for schemes that forbid a host; we reach here
         // only when the URL already has one, so this just rewrites it lowercased.
         // Keep the original spelling on the impossible error rather than panic.
         let _ = url.set_host(Some(&host));
     }
 
+    // RFC 3986 §6.2.2.2 applies to userinfo and query too. Preserve their
+    // letter case, parameter order, reserved delimiters, and literal '+'.
+    let username = normalize_component(url.username(), false);
+    if username != url.username() {
+        let _ = url.set_username(&username);
+    }
+    if let Some(password) = url.password() {
+        let normalized = normalize_component(password, false);
+        if normalized != password {
+            let _ = url.set_password(Some(&normalized));
+        }
+    }
+    if let Some(query) = url.query() {
+        let normalized = normalize_query(query);
+        if normalized != query {
+            url.set_query(Some(&normalized));
+        }
+    }
     url.set_fragment(None);
 
     if url.has_authority() && url.path().is_empty() {
@@ -944,13 +1736,93 @@ pub fn canonicalize(mut url: Url) -> Url {
     // Working in bytes throughout is what keeps `x%FF` and `x%FE` distinct: no
     // `String` is ever built from the payload, so the question of whether the
     // bytes are valid UTF-8 never arises.
-    let encode_set = canonical_path_set(&url);
-    let decoded = percent_decode(url.path().as_bytes()).collect::<Vec<u8>>();
-    let resolved = normalize_path_bytes(&decoded);
-    let encoded = percent_encode(&resolved, encode_set).collect::<String>();
-
+    let encoded = canonical_path(&url, url.path().as_bytes());
     url.set_path(&encoded);
     url
+}
+
+/// The canonical spelling of `path` (a serialized URL path) for `url`'s scheme
+/// and host: decoded, dot segments removed and separator runs collapsed by
+/// [`normalize_url_path`] (a `..` above the root is discarded), and re-encoded
+/// with the canonical set, keeping reserved escapes where the scheme does.
+fn canonical_path(url: &Url, path: &[u8]) -> String {
+    let encode_set = canonical_path_set(url);
+    if keeps_reserved_escapes(url.scheme()) {
+        let (resolved, _) = normalize_url_path(&encode_path_tokens(path, encode_set), false);
+        // Every byte is ASCII: `encode_path_tokens` escapes the rest.
+        String::from_utf8_lossy(&resolved).into_owned()
+    } else {
+        let decoded = percent_decode(path).collect::<Vec<u8>>();
+        let (resolved, _) = normalize_url_path(&decoded, url_drive_is_root(url));
+        percent_encode(&resolved, encode_set).collect::<String>()
+    }
+}
+
+/// Whether an escape and the character it encodes name different objects in
+/// this scheme's paths.
+///
+/// True for `http` and `https`: the path goes to an origin server as written,
+/// and RFC 3986 §2.2 lets the server give a reserved character and its escape
+/// different meanings. A CloudFront-fronted S3 bucket serves `a%2Bb` and
+/// redirects `a+b` elsewhere. So [`canonicalize`] keeps every escape of a
+/// character that is not unreserved, except `%2F`, which stays a separator.
+///
+/// False for every other scheme. There the path is an object key or a file
+/// name that the backend decodes, so `a%2Bb` and `a+b` are two spellings of the
+/// key `a+b`, and [`canonicalize`] spells both `a+b`.
+#[must_use]
+pub fn keeps_reserved_escapes(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https")
+}
+
+/// Whether [`canonicalize`] keeps an escape of `byte` on a path whose escapes
+/// are significant ([`keeps_reserved_escapes`]): every ASCII byte that is not
+/// unreserved and not the separator `/`. An escape of a non-ASCII byte is
+/// spelled the same whether decoded or not, so it is not "kept".
+#[must_use]
+pub fn keeps_escape(byte: u8) -> bool {
+    byte.is_ascii() && !is_unreserved(byte) && byte != b'/'
+}
+
+/// Re-encode a serialized path one token at a time for a scheme whose escapes
+/// are significant ([`keeps_reserved_escapes`]), without moving any separator.
+///
+/// - An escape of an unreserved character or `/` decodes, and is re-encoded
+///   only if `encode_set` requires it: `%41` becomes `A`, `%2F` becomes `/`.
+/// - Any other escape stays an escape with uppercase hex: `%2b` becomes `%2B`.
+/// - A literal byte, including a `%` that does not start a valid escape, is
+///   encoded with `encode_set`.
+///
+/// The output gains or loses a `/` or `.` only where an escape of one was
+/// decoded, because `encode_set` contains neither. So the separator and
+/// dot-segment normalization that follows gives the node it gives on the
+/// fully decoded path.
+fn encode_path_tokens(path: &[u8], encode_set: &'static AsciiSet) -> Vec<u8> {
+    let push = |byte: u8, out: &mut Vec<u8>| {
+        out.extend(percent_encode(&[byte], encode_set).flat_map(str::bytes));
+    };
+    let mut out = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'%'
+            && i + 2 < path.len()
+            && path[i + 1].is_ascii_hexdigit()
+            && path[i + 2].is_ascii_hexdigit()
+        {
+            let decoded = percent_decode(&path[i..i + 3]).next().unwrap();
+            if keeps_escape(decoded) {
+                out.push(b'%');
+                out.extend(path[i + 1..i + 3].iter().map(u8::to_ascii_uppercase));
+            } else {
+                push(decoded, &mut out);
+            }
+            i += 3;
+        } else {
+            push(path[i], &mut out);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Collapse runs of `/` into one, in place. A single trailing `/` is untouched:
@@ -995,12 +1867,384 @@ fn collapse_empty_segments(path: &mut Vec<u8>) {
     });
 }
 
+/// Resolve `reference` against `base` by the address rule: RFC 3986 §5.2
+/// classification and merging, reading each path as canonicalization reads an
+/// absolute address. `%2F` is a separator in the base and reference paths (so
+/// `child.usd` against `s3://bucket/dir%2Fstage.usd` gives
+/// `s3://bucket/dir/child.usd`), unreserved escapes decode (so `%2e` is a dot
+/// and `%43:` is the drive `C:`), and dot segments are removed the way a
+/// browser does. So `%2e/../asset` against `s3://bucket/scenes/` gives
+/// `s3://bucket/asset`, the node the absolute address
+/// `s3://bucket/scenes/%2e/../asset` names. Other escapes keep their spelling,
+/// and runs of `/` are left for canonicalization to collapse, except a leading
+/// run on a target without an authority, which collapses so the result cannot
+/// spell a host neither input supplied (`%2Fevil/y` against `broker:/x` gives
+/// `broker:/evil/y`).
+///
+/// Reuses [`remove_dot_segments_checked`] so address canonicalization, the CLI
+/// relative-reference resolver, and the shared test-vector runners share one
+/// §5.2.4 implementation.
+///
+/// # Errors
+///
+/// [`crate::ErrorCode::InvalidArgument`] when the resolved path would climb
+/// above its root, and, for a reference that takes the base's scheme, exactly
+/// when [`try_canonicalize_parsed`] refuses the reference's absolute spelling:
+/// the target's scheme and authority, then the base directory (read with `%2F`
+/// as a separator) followed by the reference path as written. A reference with
+/// its own scheme is its own absolute spelling, which the caller parses. So a
+/// reference is refused where the address it spells is: `../../c.usd` against `s3://bucket/a/b.usd` and
+/// `/%43:/../asset` against `file:///C:/work/` climb above the root, `..//srv/x`
+/// against `file:/work/` leaves an RFC 3986 resolver a `//srv` it reads as a
+/// host, and `/./C:/..` against `file://srv/share/` names a drive letter under
+/// a host to a URL parser.
+#[doc(hidden)]
+pub fn resolve_rfc3986_reference(base: &str, reference: &str) -> crate::Result<String> {
+    let mut refusal = None;
+    let resolved = resolve_rfc3986_reference_with(base, reference, |target, path, spelled| {
+        if let (Some(scheme), true) = (target.scheme, target.from_base) {
+            refusal = refusal
+                .take()
+                .or_else(|| absolute_spelling_refusal(scheme, target.authority, spelled));
+        }
+        let local_drive = drive_is_root(target.scheme.unwrap_or_default(), target.authority);
+        let (mut resolved, escapes_root) =
+            remove_dot_segments_checked(&decode_unreserved(path.as_bytes()), local_drive);
+        if escapes_root && refusal.is_none() {
+            refusal = Some(PathRefusal::EscapesRoot.error());
+        }
+        if target.authority.is_none() && resolved.starts_with(b"//") {
+            let run = resolved.iter().take_while(|&&byte| byte == b'/').count();
+            resolved.drain(..run - 1);
+        }
+        // Only unreserved escapes decode, so every byte stays where its UTF-8
+        // sequence was.
+        String::from_utf8(resolved).expect("remove_dot_segments preserves UTF-8 boundaries")
+    });
+    match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(resolved),
+    }
+}
+
+/// Why the absolute address `scheme:[//authority]path` is refused, if it is.
+/// An authority-less `path` that starts with `//` cannot be spelled without
+/// gaining an authority, so it is refused as such. An opaque target is not
+/// refused here.
+fn absolute_spelling_refusal(
+    scheme: &str,
+    authority: Option<&str>,
+    path: &str,
+) -> Option<crate::Error> {
+    let spelling = match authority {
+        Some(authority) => format!("{scheme}://{authority}{path}"),
+        None if path.starts_with("//") => {
+            return Some(PathRefusal::IntroducesAuthority.error());
+        }
+        None => format!("{scheme}:{path}"),
+    };
+    let url = match Url::parse(&spelling) {
+        Ok(url) => url,
+        Err(err) => {
+            return Some(crate::Error::new(
+                crate::ErrorCode::InvalidArgument,
+                format!("resolved address is not a URL: {err}"),
+            ));
+        }
+    };
+    // An opaque target (`g:h`) has no path to resolve; whether it is an
+    // address at all is for whoever parses the result.
+    if url.cannot_be_a_base() {
+        return None;
+    }
+    try_canonicalize_parsed(&spelling, url).err()
+}
+
+/// Read `%2F` in a path as a separator, in either hex case.
+fn decode_path_separators(path: &str) -> String {
+    path.replace("%2F", "/").replace("%2f", "/")
+}
+
+/// The scheme and authority a resolved reference ends up with.
+struct ReferenceTarget<'a> {
+    scheme: Option<&'a str>,
+    authority: Option<&'a str>,
+    /// Whether the scheme is the base's, so the reference alone does not spell
+    /// an absolute address.
+    from_base: bool,
+}
+
+/// RFC 3986 §5.2.2 and §5.2.3, with `%2F` decoded to a separator in each path
+/// once its reference has been classified (a reference spelled `%2Fx` is still
+/// relative). `normalize_path` runs on every target path that §5.2.2 passes
+/// through `remove_dot_segments`, and gets that path twice: as merged with
+/// `%2F` decoded, and as the absolute address spells it, the base directory
+/// (split where `%2F` separates) followed by the reference path as written.
+fn resolve_rfc3986_reference_with(
+    base: &str,
+    reference: &str,
+    mut normalize_path: impl FnMut(ReferenceTarget<'_>, &str, &str) -> String,
+) -> String {
+    let b = split_rfc3986(base);
+    let r = split_rfc3986(reference);
+    let r_path = decode_path_separators(r.path);
+
+    let (t_scheme, t_authority, t_path, t_query) = if let Some(r_scheme) = r.scheme {
+        let target = ReferenceTarget {
+            scheme: Some(r_scheme),
+            authority: r.authority,
+            from_base: false,
+        };
+        let t_path = normalize_path(target, &r_path, r.path);
+        (
+            Some(r_scheme.to_owned()),
+            r.authority.map(str::to_owned),
+            t_path,
+            r.query.map(str::to_owned),
+        )
+    } else {
+        let (t_authority, t_path, t_query) = if let Some(r_authority) = r.authority {
+            let target = ReferenceTarget {
+                scheme: b.scheme,
+                authority: Some(r_authority),
+                from_base: true,
+            };
+            let t_path = normalize_path(target, &r_path, r.path);
+            (
+                Some(r_authority.to_owned()),
+                t_path,
+                r.query.map(str::to_owned),
+            )
+        } else {
+            let (t_path, t_query) = if r.path.is_empty() {
+                (b.path.to_owned(), r.query.or(b.query).map(str::to_owned))
+            } else {
+                let (merged, spelled) = if r.path.starts_with('/') {
+                    (r_path, r.path.to_owned())
+                } else {
+                    let base_path = decode_path_separators(b.path);
+                    (
+                        merge_rfc3986_paths(b.authority.is_some(), &base_path, &r_path),
+                        merge_rfc3986_paths(b.authority.is_some(), &base_path, r.path),
+                    )
+                };
+                let target = ReferenceTarget {
+                    scheme: b.scheme,
+                    authority: b.authority,
+                    from_base: true,
+                };
+                (
+                    normalize_path(target, &merged, &spelled),
+                    r.query.map(str::to_owned),
+                )
+            };
+            (b.authority.map(str::to_owned), t_path, t_query)
+        };
+        (b.scheme.map(str::to_owned), t_authority, t_path, t_query)
+    };
+
+    recompose_rfc3986(
+        t_scheme.as_deref(),
+        t_authority.as_deref(),
+        &t_path,
+        t_query.as_deref(),
+        r.fragment,
+    )
+}
+
+struct Rfc3986Components<'a> {
+    scheme: Option<&'a str>,
+    authority: Option<&'a str>,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
+}
+
+fn split_rfc3986(uri: &str) -> Rfc3986Components<'_> {
+    let (before_frag, fragment) = match uri.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (uri, None),
+    };
+    let (before_query, query) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+    let (scheme, hier) = match before_query.find(':') {
+        Some(colon)
+            if colon > 0
+                && before_query.as_bytes()[0].is_ascii_alphabetic()
+                && before_query[..colon]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) =>
+        {
+            (Some(&before_query[..colon]), &before_query[colon + 1..])
+        }
+        _ => (None, before_query),
+    };
+    let (authority, path) = if let Some(after_slashes) = hier.strip_prefix("//") {
+        match after_slashes.find('/') {
+            Some(slash) => (Some(&after_slashes[..slash]), &after_slashes[slash..]),
+            None => (Some(after_slashes), ""),
+        }
+    } else {
+        (None, hier)
+    };
+    Rfc3986Components {
+        scheme,
+        authority,
+        path,
+        query,
+        fragment,
+    }
+}
+
+fn merge_rfc3986_paths(base_has_authority: bool, base_path: &str, ref_path: &str) -> String {
+    if base_has_authority && base_path.is_empty() {
+        format!("/{ref_path}")
+    } else if let Some(last_slash) = base_path.rfind('/') {
+        format!("{}{ref_path}", &base_path[..=last_slash])
+    } else {
+        ref_path.to_owned()
+    }
+}
+
+fn recompose_rfc3986(
+    scheme: Option<&str>,
+    authority: Option<&str>,
+    path: &str,
+    query: Option<&str>,
+    fragment: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if let Some(s) = scheme {
+        out.push_str(s);
+        out.push(':');
+    }
+    if let Some(a) = authority {
+        out.push_str("//");
+        out.push_str(a);
+    }
+    out.push_str(path);
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn canon(spelling: &str) -> Url {
         canonicalize(Url::parse(spelling).unwrap())
+    }
+
+    #[test]
+    fn http_paths_keep_every_escape_but_unreserved_ones_and_the_separator() {
+        for scheme in ["https://h", "http://h"] {
+            for (raw, expected) in [
+                // A CloudFront-backed registry serves `%2B` and redirects `+`.
+                ("/pkg-1.0%2Blx64.zip", "/pkg-1.0%2Blx64.zip"),
+                ("/a%2bb", "/a%2Bb"),
+                (
+                    "/a%2Cb%3Bc%3Dd%26e%40f%3Ag%21h%24i%27j%28k%29l%2Am",
+                    "/a%2Cb%3Bc%3Dd%26e%40f%3Ag%21h%24i%27j%28k%29l%2Am",
+                ),
+                ("/a%5Bb%5D%7cc", "/a%5Bb%5D%7Cc"),
+                // A literal reserved character is its own spelling.
+                ("/a+b", "/a+b"),
+                // Unreserved escapes decode; others keep their escape.
+                ("/%41%7e%2D%2e%5F", "/A~-._"),
+                ("/a%20b%25c%22d", "/a%20b%25c%22d"),
+                // `%2F` is still a separator, so traversal resolves as before.
+                ("/a%2Fb", "/a/b"),
+                ("/x/a%2B/../b", "/x/b"),
+                ("/x/%2E%2E/a%2Bb", "/a%2Bb"),
+            ] {
+                let url = format!("{scheme}{raw}");
+                assert_eq!(canon(&url).as_str(), format!("{scheme}{expected}"), "{url}");
+                assert_eq!(
+                    canon(canon(&url).as_str()),
+                    canon(&url),
+                    "{url} is a fixed point"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_and_file_paths_decode_reserved_escapes_onto_the_key() {
+        // The path is a key or file name the backend decodes, so a reserved
+        // escape and its literal character are one object.
+        for (raw, expected) in [
+            ("s3://b/a%2Bb", "s3://b/a+b"),
+            ("gs://b/a%2Cb%3Bc", "gs://b/a,b;c"),
+            ("omniverse://h/a%2Bb", "omniverse://h/a+b"),
+            ("file:///tmp/a%2Bb", "file:///tmp/a+b"),
+            ("file:///C%3A/data/x", "file:///C:/data/x"),
+        ] {
+            assert_eq!(canon(raw).as_str(), expected, "{raw}");
+        }
+        assert!(keeps_reserved_escapes("https"));
+        assert!(!keeps_reserved_escapes("s3"));
+    }
+
+    #[test]
+    fn a_raw_dot_dot_over_an_encoded_slash_is_read_from_the_raw_spelling() {
+        // `Url::parse` spends the raw `..` on the whole `%2B%2Fx` segment; the
+        // rule decodes `%2F` first and spends it on `x`, keeping `%2B`, and
+        // the path is canonicalized from the raw spelling.
+        let raw = "https://h/%2B%2Fx/../+//../f";
+        assert_eq!(
+            try_canonicalize_parsed(raw, Url::parse(raw).unwrap())
+                .unwrap()
+                .as_str(),
+            "https://h/%2B/+/f"
+        );
+        // Unreserved-escaped dot segments that agree with raw removal are
+        // still accepted.
+        let fine = "https://h/a/b/%2e%2e/c/%2e/d%2B";
+        assert_eq!(
+            try_canonicalize_parsed(fine, Url::parse(fine).unwrap())
+                .unwrap()
+                .as_str(),
+            "https://h/a/c/d%2B"
+        );
+    }
+
+    #[test]
+    fn case_fold_path_changes_only_ascii_path_spelling() {
+        for (raw, expected) in [
+            ("file:///C:/Data/MiXeD.txt", "file:///c:/data/mixed.txt"),
+            (
+                "s3://Host/Ä/É/Z?Version=ABC",
+                "s3://Host/%c3%84/%c3%89/z?Version=ABC",
+            ),
+            (
+                "https://User:Pass@Host:8443/A%3FB?Pin=UP#Frag",
+                "https://User:Pass@host:8443/a%3fb?Pin=UP#Frag",
+            ),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let folded = case_fold_path(&url);
+            assert_eq!(folded.as_str(), expected);
+            assert_eq!(folded.scheme(), url.scheme());
+            assert_eq!(folded.host_str(), url.host_str());
+            assert_eq!(folded.query(), url.query());
+            assert_eq!(folded.fragment(), url.fragment());
+            assert_eq!(case_fold_path(&folded), folded);
+        }
+    }
+
+    #[test]
+    fn case_fold_path_preserves_opaque_urls() {
+        let url = Url::parse("data:MiXeD?Query=UP#Frag").unwrap();
+        assert_eq!(case_fold_path(&url), url);
     }
 
     /// The authority half, asserted directly rather than through
@@ -1015,10 +2259,15 @@ mod tests {
     #[test]
     fn the_authority_predicate_sees_an_authority_the_raw_scan_cannot() {
         for (raw, becomes) in [
-            // Destroyed. The first is the UNC share a Windows operator writes.
-            (r"file:\\server\C:\data\", "file:///C:/data/"),
-            (r"file:/\server/C:/data/", "file:///C:/data/"),
-            ("file://server/C:/data/", "file:///C:/data/"),
+            // A share whose first segment is a drive letter. `url` 2.5.8
+            // destroyed the host on all three (`file:///C:/data/`); 2.5.9 keeps
+            // it, and the spelling is still a local disk to every parser that
+            // follows the older URL Standard text, so it is refused on its
+            // shape. The first is the UNC share a Windows operator writes.
+            (r"file:\\server\C:\data\", "file://server/C:/data/"),
+            (r"file:/\server/C:/data/", "file://server/C:/data/"),
+            ("file://server/C:/data/", "file://server/C:/data/"),
+            // Destroyed outright, with no drive letter involved.
             ("s3://:@/x", "s3:///x"),
             // Created out of what reads as a path.
             (r"file:\\server\share\x", "file://server/share/x"),
@@ -1030,7 +2279,7 @@ mod tests {
             // parser stops at the `\` and takes what precedes it. These are
             // the rows that make the narrowing to the authority region a
             // narrowing rather than a hole.
-            (r"file://server\C:/x", "file:///C:/x"),
+            (r"file://server\C:/x", "file://server/C:/x"),
             (r"https://user\name@h/x", "https://user/name@h/x"),
             // ONE leading separator, both spellings. A scheme that skips the
             // extra slash reads the first path segment as a host, so this is
@@ -1043,12 +2292,12 @@ mod tests {
             // No separator at all, which the same arm answers.
             ("https:evil.example.com/x", "https://evil.example.com/x"),
             // A byte the parser DELETES, which moves every boundary a raw scan
-            // looks for. The first spells a host and loses it; the third hides
-            // the scheme from the scan as well, since the raw string's first
-            // `:` is preceded by `" file"`.
-            ("file:/\t/server/C:/data/", "file:///C:/data/"),
-            ("file:/\t\\server\\C:\\data\\", "file:///C:/data/"),
-            (" file:\\\\server\\C:\\data\\", "file:///C:/data/"),
+            // looks for. The first spells a host that only appears once the
+            // tab is gone; the third hides the scheme from the scan as well,
+            // since the raw string's first `:` is preceded by `" file"`.
+            ("file:/\t/server/C:/data/", "file://server/C:/data/"),
+            ("file:/\t\\server\\C:\\data\\", "file://server/C:/data/"),
+            (" file:\\\\server\\C:\\data\\", "file://server/C:/data/"),
         ] {
             assert_eq!(
                 Url::parse(raw).map(|url| url.to_string()).as_deref(),
@@ -1189,22 +2438,20 @@ mod tests {
         ("https://host/a\\b", "https://host/a/b"),
         // No `scheme://`, so where the path begins is a guess.
         ("file:/a/../b", "file:///b"),
-        // `file:` with a drive-letter first segment discards the HOST, so a
-        // remote share is renamed to a local disk. `file://server/x` keeps its
-        // host and `file://localhost/x` is the Standard's own spelling of
-        // `file:///x`; both are in the accept corpus. This refuses the rewrite,
-        // not the scheme.
-        ("file://server/C:/x", "file:///C:/x"),
-        ("file://server/C|/x", "file:///C:/x"),
-        // The same destruction with no drive letter and no `file:`. The raw
+        // A `file:` share with a drive-letter first segment is not here: `url`
+        // 2.5.9 stopped discarding its host, so its parse is its own
+        // serialization and the property below cannot hold for it. It is
+        // refused on its shape instead, in `AMBIGUOUS_FILE_SHARES`.
+        //
+        // A destruction with no drive letter and no `file:`. The raw
         // spelling names an authority and the parse has none, which is why the
         // authority predicate asks the parser rather than the scheme.
         ("s3://:@/x", "s3:///x"),
-        // A raw `\` in the AUTHORITY, on a scheme whose paths do not fold one.
-        // The port state terminates on it regardless of scheme, so `\secret`
-        // leaves the authority for the path while the raw path scan sees only
-        // the trailing `/`.
-        ("s3://corp:\\secret/", "s3://corp/\\secret/"),
+        // A raw `\` in a non-special PORT used to be here, parsing to
+        // `s3://corp/\secret/`. `url` 2.5.9 refuses it with `InvalidPort`, so
+        // it has no parse to pin; it is in `NO_LONGER_PARSED`, which still
+        // requires the refusal.
+        //
         // The empty authority, which the parser fills from the first path
         // segment on the schemes that promote — the drive-letter rewrite in the
         // opposite direction. `s3:///…` and `file:///…` do not promote and are
@@ -1216,6 +2463,142 @@ mod tests {
         // clause ordering as much as the clauses.
         ("htt\tps://host/a\\b", "https://host/a/b"),
     ];
+
+    /// `file:` shares whose first path segment is a Windows drive letter, each
+    /// with its measured `url` 2.5.9 parse.
+    ///
+    /// Two groups, refused for different historical reasons:
+    ///
+    /// - The rows with a literal drive letter (`C:`, `C|`, after any dot
+    ///   segment or deleted whitespace) parsed to a hostless `file:///C:/…`
+    ///   under `url` 2.5.8, which is how they used to be refused: the raw
+    ///   authority was compared with a parsed host that was gone. 2.5.9 keeps
+    ///   the host, so that comparison sees nothing, and the spelling still
+    ///   means a local disk to any reader following the older URL Standard
+    ///   text.
+    /// - The `%43` rows never lost their host, under either release: no parser
+    ///   reads `%43` as a drive letter. They become one only once RFC 3986
+    ///   decodes the unreserved `%43` to `C`, which is why the shape check runs
+    ///   on the normalized segment (2.5.8 caught them the same way, through
+    ///   `file_normalization_preserves_authority`).
+    ///
+    /// These rows pin the refusal to the shape (`file_share_names_drive_letter`),
+    /// with no parser rewrite to lean on.
+    ///
+    /// This is the one exception to `a_serialized_url_is_never_refused`, and
+    /// it is deliberate: the serialization of each row still names a drive
+    /// letter on a share, so it is refused too, at every boundary. A plugin
+    /// that means a directory called `C:` on a share can still say so: the
+    /// canonical spelling is `C%3A`, which every reader parses as a directory.
+    const AMBIGUOUS_FILE_SHARES: &[(&str, &str)] = &[
+        ("file://srv/C:", "file://srv/C:"),
+        ("file://srv/C:/x", "file://srv/C:/x"),
+        ("file://srv/c:/x", "file://srv/c:/x"),
+        // The pipe spelling, which the parser still rewrites to `:`.
+        ("file://srv/C|/x", "file://srv/C:/x"),
+        // `%43` is an unreserved `C`, so RFC 3986 normalization reads these as
+        // the two spellings above. The parser does not, which is why they
+        // need the shape check on the normalized segment.
+        ("file://srv/%43:", "file://srv/%43:"),
+        ("file://srv/%43:/x", "file://srv/%43:/x"),
+        ("file://srv/%43|/x", "file://srv/%43|/x"),
+        // A drive letter reached by resolving a dot segment.
+        ("file://srv/x/../C:/y", "file://srv/C:/y"),
+        ("file://srv/%2e%2e/C:/y", "file://srv/C:/y"),
+        // Whitespace the parser deletes or trims, so the raw scan reads a
+        // different string from the one parsed: a tab inside the drive letter,
+        // inside the host, and around the whole address.
+        ("file://srv/C\t:/x", "file://srv/C:/x"),
+        ("file://srv/\tC|/x", "file://srv/C:/x"),
+        ("file://s\trv/C:/x", "file://srv/C:/x"),
+        (" file://srv/C:/x", "file://srv/C:/x"),
+        ("file://srv/C:/x\n", "file://srv/C:/x"),
+        // The spellings a Windows operator writes for a UNC path.
+        (r"file:\\srv\C:\x", "file://srv/C:/x"),
+        (r"file://srv\C:/x", "file://srv/C:/x"),
+    ];
+
+    /// Every drive-letter share is refused at each boundary that sees it:
+    /// both raw predicates, the raw-string canonicalizer, and the typed one —
+    /// and so is its serialization, which is the property `url` 2.5.9 broke.
+    #[test]
+    fn a_file_share_naming_a_drive_letter_is_refused_on_its_shape() {
+        for (raw, parses_to) in AMBIGUOUS_FILE_SHARES {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(url.as_str(), *parses_to, "{raw:?}");
+            assert!(
+                url.host_str().is_some(),
+                "{raw:?} keeps its host in url 2.5.9"
+            );
+            assert!(!parsing_preserves_authority(raw), "{raw:?}");
+            assert!(!parsing_preserves_node(raw), "{raw:?}");
+            // Both fallible entry points refuse it, and say why: the drive
+            // letter, and the two spellings that do mean one thing.
+            for err in [
+                try_canonicalize_parsed(raw, url.clone())
+                    .expect_err(&format!("{raw:?} must be refused")),
+                try_canonicalize(url.clone()).expect_err(&format!("{raw:?} must be refused")),
+            ] {
+                assert_eq!(err.code(), crate::ErrorCode::InvalidArgument, "{raw:?}");
+                for needle in ["drive letter", "host `srv`", "file:///C:/", "C%3A", "C%7C"] {
+                    assert!(err.message().contains(needle), "{raw:?}: {}", err.message());
+                }
+            }
+            assert!(!canonicalize_preserves_node(&url), "{raw:?}");
+            let serialized = url.as_str();
+            assert!(!parsing_preserves_authority(serialized), "{serialized:?}");
+            assert!(!parsing_preserves_node(serialized), "{serialized:?}");
+        }
+
+        // The neighbours that must stay accepted. The escaped colon and pipe
+        // are directories on the share to every reader, and are what the
+        // canonicalizer emits for one; `C:x` and `CC:` are not drive letters
+        // to any parser; `localhost` is dropped by every parser, so its drive
+        // letter is the local disk to all of them; a drive letter past the
+        // first segment is an ordinary name; and a hostless drive is the
+        // canonical spelling of a Windows path.
+        for raw in [
+            "file://srv/C%3A/x",
+            "file://srv/C%7C/x",
+            "file://srv/C:x/y",
+            "file://srv/CC:/y",
+            "file://srv/share/C:/y",
+            "file://localhost/C:/x",
+            "file:///C:/x",
+        ] {
+            assert!(parsing_preserves_authority(raw), "{raw:?}");
+            assert!(parsing_preserves_node(raw), "{raw:?}");
+            let canonical = try_canonicalize_parsed(raw, Url::parse(raw).unwrap())
+                .unwrap_or_else(|e| panic!("{raw:?} must be accepted: {}", e.message()));
+            assert!(canonicalize_preserves_node(&canonical), "{raw:?}");
+            assert!(
+                parsing_preserves_node(canonical.as_str()),
+                "{raw:?} canonicalizes to {canonical}, which must be accepted"
+            );
+        }
+    }
+
+    /// Spellings `parsing_preserves_node` refuses that `url` 2.5.9 no longer
+    /// parses at all.
+    ///
+    /// They used to be in `MOVED_BY_PARSING` with their 2.5.8 parse. They
+    /// stay refused by the predicate, because its answer must not depend on
+    /// which parser release is pinned: 2.5.8 moved `\secret` from the port to
+    /// the path, and a string predicate that answered "preserved" here would
+    /// be wrong again the next time a release relaxes the port state.
+    const NO_LONGER_PARSED: &[&str] = &["s3://corp:\\secret/", "s3://corp:\\secret%2F..%2F../"];
+
+    #[test]
+    fn spellings_the_parser_now_refuses_stay_refused() {
+        for raw in NO_LONGER_PARSED {
+            assert_eq!(
+                Url::parse(raw),
+                Err(url::ParseError::InvalidPort),
+                "{raw:?}"
+            );
+            assert!(!parsing_preserves_node(raw), "{raw:?}");
+        }
+    }
 
     /// The honest half, and it is the half that decides whether the refusal
     /// above is affordable. Nothing a plugin can build as a `Url` may be
@@ -1477,11 +2860,13 @@ mod tests {
 
     #[test]
     fn non_special_scheme_host_is_lowercased() {
-        // The `url` crate leaves the host case as-typed for non-special schemes;
-        // `canonicalize` must fold it to lowercase (host is case-insensitive).
+        // The `url` crate leaves the host case and unreserved escapes as-typed
+        // for non-special schemes; `canonicalize` decodes unreserved escapes and
+        // folds the host to lowercase.
         let cases = [
             ("omniverse://SERVER", "omniverse://server/"),
             ("s3://BUCKET/Key", "s3://bucket/Key"), // path case preserved
+            ("s3://%62ucket/Key", "s3://bucket/Key"), // unreserved host escape decoded
             ("logical://Host/x/obj", "logical://host/x/obj"),
             ("scheme://[FE80::1]/p", "scheme://[fe80::1]/p"), // IPv6 hex lowercased
         ];
@@ -1491,6 +2876,48 @@ mod tests {
                 expected,
                 "{input} should canonicalize to {expected}"
             );
+        }
+    }
+
+    /// The `url` crate applies IDNA to the host of a special scheme only. The
+    /// published contracts say so, so this pins the split: a non-ASCII host is
+    /// punycoded for `http`, `https`, `ws`, `wss`, `ftp` and `file`, and
+    /// percent-encoded (then lowercased by `canonicalize`) for every other
+    /// scheme, `s3`, `omniverse` and `hf` included.
+    #[test]
+    fn non_ascii_host_is_punycoded_only_for_special_schemes() {
+        let cases = [
+            (
+                "http://BÜCHER.example/t/",
+                "http://xn--bcher-kva.example/t/",
+            ),
+            (
+                "https://BÜCHER.example/t/",
+                "https://xn--bcher-kva.example/t/",
+            ),
+            ("ws://BÜCHER.example/t/", "ws://xn--bcher-kva.example/t/"),
+            ("wss://BÜCHER.example/t/", "wss://xn--bcher-kva.example/t/"),
+            ("ftp://BÜCHER.example/t/", "ftp://xn--bcher-kva.example/t/"),
+            (
+                "file://BÜCHER.example/t/",
+                "file://xn--bcher-kva.example/t/",
+            ),
+            ("s3://BÜCHER.example/t/", "s3://b%C3%9Ccher.example/t/"),
+            (
+                "omniverse://BÜCHER.example/t/",
+                "omniverse://b%C3%9Ccher.example/t/",
+            ),
+            ("hf://BÜCHER.example/t/", "hf://b%C3%9Ccher.example/t/"),
+        ];
+        for (input, expected) in cases {
+            let once = canon(input);
+            assert_eq!(once.as_str(), expected, "{input}");
+            assert_eq!(canon(once.as_str()), once, "{input} must be idempotent");
+            // The raw-string entry point (`address::parse`) accepts the host too
+            // and agrees with the bare canonical form.
+            let entered = try_canonicalize_parsed(input, Url::parse(input).unwrap())
+                .unwrap_or_else(|e| panic!("{input} must be accepted at entry: {e}"));
+            assert_eq!(entered, once, "{input}: entry and canonical form agree");
         }
     }
 
@@ -1541,12 +2968,31 @@ mod tests {
 
     #[test]
     fn query_is_preserved() {
-        // The query selects *which* object is served, so it is part of node
-        // identity and canonicalize must not touch it.
+        // Query letter case, parameter order and reserved delimiters select
+        // the object. RFC unreserved escapes normalize without form decoding.
         assert_eq!(
             canon("s3://b/obj?versionId=1").as_str(),
             "s3://b/obj?versionId=1"
         );
+    }
+
+    #[test]
+    fn query_normalization_reserves_for_literal_percent_expansion() {
+        for (query, expected) in [
+            ("", ""),
+            ("sig=token&discount=100%", "sig=token&discount=100%25"),
+            ("sig=token&value=%2", "sig=token&value=%252"),
+            ("sig=token&value=%GG", "sig=token&value=%25GG"),
+            ("sig=token&value=%%%%", "sig=token&value=%25%25%25%25"),
+            ("sig=token&value=%6%32", "sig=token&value=%2562"),
+            (
+                "sig=token&%73r=%63&path=%2f&plus=+&value=100%",
+                "sig=token&sr=c&path=%2F&plus=+&value=100%25",
+            ),
+        ] {
+            // The normalizer's test-only capacity assertion detects secret-bearing growth.
+            assert_eq!(normalize_query(query), expected);
+        }
     }
 
     #[test]
@@ -1653,6 +3099,38 @@ mod tests {
         }
     }
 
+    /// The canonical sets are a superset of the `url` crate's path
+    /// percent-encode set, asked of the crate rather than copied from it.
+    ///
+    /// `url` 2.5.9 added `^` to that set. `CANONICAL_PATH` did not have it, so
+    /// `set_path` escaped a decoded `^` that the canonicalizer left raw, and
+    /// every caller that requires the setter to be a no-op —
+    /// `join_relative_bytes` first — refused a key containing one. Every ASCII
+    /// byte is tried on a special and a non-special scheme, with and without a
+    /// host, so the next byte the crate adds fails here rather than in a
+    /// listing.
+    #[test]
+    fn the_canonical_path_set_covers_the_url_crate_path_set() {
+        for base in ["s3://b/", "https://h/", "file:///", "file://srv/"] {
+            let base = Url::parse(base).unwrap();
+            let set = canonical_path_set(&base);
+            for byte in 0u8..0x80 {
+                if byte == b'/' {
+                    continue;
+                }
+                let encoded = percent_encode(&[b'x', byte, b'y'], set).collect::<String>();
+                let path = format!("/{encoded}");
+                let mut url = base.clone();
+                url.set_path(&path);
+                assert_eq!(
+                    url.path(),
+                    path,
+                    "set_path rewrote byte {byte:#04x} on {base}: add it to the canonical set"
+                );
+            }
+        }
+    }
+
     /// Property 3: nothing is left for `set_path` to rewrite.
     ///
     /// The encode sets remove the triggers for the rewrites the crate would
@@ -1671,14 +3149,20 @@ mod tests {
             "file:///C%7C/notes.txt"
         );
 
-        // With an authority, the decoded `C:` would make the serialization
-        // re-parse with no host, turning a remote share into a local disk.
+        // With an authority, the decoded `C:` would build a share naming a
+        // drive letter: a local disk to `url` 2.5.8 and any reader following
+        // the older URL Standard text, and refused on re-entry here.
         let unc = canon("file://server/C%3A/data.txt");
         assert_eq!(unc.host_str(), Some("server"), "the share must survive");
         assert_eq!(
             Url::parse(unc.as_str()).unwrap().host_str(),
             Some("server"),
-            "and must survive a re-parse, which is where it used to be lost"
+            "and must survive a re-parse"
+        );
+        assert_eq!(
+            try_canonicalize_parsed(unc.as_str(), Url::parse(unc.as_str()).unwrap()).unwrap(),
+            unc,
+            "and its canonical spelling must be accepted on re-entry"
         );
 
         // Without one there is no host to lose, so the drive letter is spelled
@@ -1788,63 +3272,110 @@ mod tests {
 
     #[test]
     fn dot_segments_cannot_escape_the_root() {
-        // RFC 3986 §5.2.4 discards a `..` that would climb above the root, so an
-        // address cannot reach outside its own authority.
+        // The infallible projection discards a `..` above the root, as RFC 3986
+        // §5.2.4 does, so an address cannot reach outside its own authority.
         assert_eq!(canon("s3://b/..%2F..%2Fetc").as_str(), "s3://b/etc");
         assert_eq!(canon("s3://b/a%2F..%2F..%2Fb").as_str(), "s3://b/b");
+        // Every entry point that can refuse does, however the climb is spelled.
+        for raw in [
+            "s3://b/..%2F..%2Fetc",
+            "s3://b/a%2F..%2F..%2Fb",
+            "s3://b/a/../../b",
+            "s3://b/a/..%2F..%2Fb",
+            "s3://b/a%2F%2F..%2F..%2F..%2Fb",
+            "s3://b/../b",
+            "s3://b/a/../..",
+            "https://h/../x",
+            "https://h/%2e%2e/x",
+            "file:///../etc/passwd",
+            "file:///C:/../x",
+            "file:///C:/a/../../x",
+            "file:///C:/a%2F..%2F..%2Fx",
+            "opendal://fs/a%2F..%2F..%2Fsecret.txt",
+        ] {
+            let error = try_canonicalize_parsed(raw, Url::parse(raw).unwrap())
+                .expect_err(&format!("{raw} climbs above its root"));
+            assert_eq!(error.code(), crate::ErrorCode::InvalidArgument, "{raw}");
+        }
+        // A typed `Url` has had its raw `..` discarded by the parser; an
+        // escaped one survives and is refused at `Stack` entry.
+        for typed in ["s3://b/a%2F..%2F..%2Fb", "file:///C:/a%2F..%2F..%2Fx"] {
+            assert_eq!(
+                try_canonicalize(Url::parse(typed).unwrap())
+                    .unwrap_err()
+                    .code(),
+                crate::ErrorCode::InvalidArgument,
+                "{typed}"
+            );
+        }
+        // Reaching the root is not climbing above it.
+        for (raw, expected) in [
+            ("s3://b/a/..", "s3://b/"),
+            ("s3://b/a%2F..", "s3://b/"),
+            ("s3://b/a/b/../../c", "s3://b/c"),
+            ("file:///C:/a/..", "file:///C:/"),
+            ("file:///C:/a/../x", "file:///C:/x"),
+        ] {
+            let canonical = try_canonicalize_parsed(raw, Url::parse(raw).unwrap())
+                .unwrap_or_else(|e| panic!("{raw}: {}", e.message()));
+            assert_eq!(canonical.as_str(), expected, "{raw}");
+        }
     }
 
-    /// An empty segment before `..` must not absorb the `..`.
+    /// An empty segment is a segment, as a browser reads one: `a//..` spends
+    /// its `..` on the empty segment, so `a//../b` names `a/b`. `%2F` is a
+    /// separator, so every spelling of that path names the same node, whether
+    /// `Url::parse` resolved its dot segments (raw `/`) or `canonicalize` did
+    /// (escaped `%2F`, which the parser keeps as data).
     ///
-    /// This is an authorization boundary, not a spelling question. Collapsing
-    /// separator runs must happen *before* dot segments are resolved, or `a//..`
-    /// becomes a no-op — the `..` cancels the empty segment instead of `a` — and
-    /// `root/private//../public/secret.txt` normalizes to
-    /// `root/private/public/secret.txt`, which a `root/private/` scope contains.
-    /// Every operating system disagrees: `open(2)` and `realpath(3)` treat a run
-    /// of separators as one, so it reaches `root/public/secret.txt`, outside
-    /// that scope. Measured on Linux: both spellings `realpath` to
-    /// `root/public/secret.txt`.
-    ///
-    /// **Every input here is escaped, and that is required, not incidental.**
-    /// `Url::parse` resolves dot segments itself, and in doing so pops a
-    /// preceding empty segment — so a *raw* `s3://b/a//../b` arrives as `/a/b`
-    /// and this function never sees the run. Only an escaped separator survives
-    /// parsing as data and reaches the normalizer, which is also the spelling an
-    /// attacker uses to hide structure. Writing these rows raw would assert on
-    /// the crate's behaviour and pass no matter what this pipeline does.
-    ///
-    /// The load-bearing line is the ordering in `normalize_path_bytes`; swapping
-    /// the two calls reddens every row below.
+    /// The backend is handed the canonical form, which carries no dot segment
+    /// and no separator run, so it opens the node this rule chose: `private//..`
+    /// stays under `private/` for the authorization matcher and for the
+    /// backend alike.
     #[test]
-    fn an_empty_segment_before_a_dot_dot_does_not_absorb_it() {
-        // The escaped run and its collapsed equivalent must name one node.
-        assert_eq!(canon("s3://b/a%2F%2F..%2Fb").as_str(), "s3://b/b");
-        assert_eq!(
-            canon("s3://b/a%2F%2F..%2Fb").as_str(),
-            canon("s3://b/a%2F..%2Fb").as_str(),
-        );
-
-        // The escape this closes, in the shape a policy actually meets: the
-        // doubled separator must not keep the address inside `private/`.
-        assert_eq!(
-            canon("s3://b/root/private%2F%2F..%2Fpublic%2Fsecret.txt").as_str(),
-            "s3://b/root/public/secret.txt",
-        );
-
-        // Any number of separators, and repeated climbs.
-        assert_eq!(canon("s3://b/a%2F%2F%2F..%2Fb").as_str(), "s3://b/b");
-        assert_eq!(
-            canon("s3://b/a%2F%2Fb%2F%2F..%2F..%2Fc").as_str(),
-            "s3://b/c"
-        );
-
-        // The trailing slash is still untouched: collapsing runs is not
-        // collapsing `docs` onto `docs/`.
-        assert_eq!(canon("s3://b/docs%2F%2F").as_str(), "s3://b/docs/");
+    fn an_empty_segment_before_a_dot_dot_is_a_segment() {
+        for (raw, expected) in [
+            ("s3://b/a//../b", "s3://b/a/b"),
+            ("s3://b/a%2F%2F..%2Fb", "s3://b/a/b"),
+            ("s3://b/a/%2F../b", "s3://b/a/b"),
+            ("s3://b/a//..%2Fb", "s3://b/a/b"),
+            ("s3://b/a%2F%2F%2F..%2Fb", "s3://b/a/b"),
+            ("s3://b/a%2F%2Fb%2F%2F..%2F..%2Fc", "s3://b/a/c"),
+            (
+                "s3://b/root/private%2F%2F..%2Fpublic%2Fsecret.txt",
+                "s3://b/root/private/public/secret.txt",
+            ),
+            ("https://h/a//../b", "https://h/a/b"),
+            ("https://h/a%2F%2F..%2Fb", "https://h/a/b"),
+            ("file:///root/a//../b", "file:///root/a/b"),
+            // The trailing slash is still untouched: collapsing runs is not
+            // collapsing `docs` onto `docs/`.
+            ("s3://b/docs%2F%2F", "s3://b/docs/"),
+        ] {
+            let canonical = try_canonicalize_parsed(raw, Url::parse(raw).unwrap())
+                .unwrap_or_else(|e| panic!("{raw}: {}", e.message()));
+            assert_eq!(canonical.as_str(), expected, "{raw}");
+            assert_eq!(
+                canon(raw).as_str(),
+                expected,
+                "{raw}: infallible projection"
+            );
+        }
         assert_ne!(
             canon("s3://b/docs").as_str(),
             canon("s3://b/docs/").as_str(),
+        );
+    }
+
+    /// The native-path order is the operating system's, not the address
+    /// rule's: a run of separators collapses before a `..` is spent. The
+    /// Windows authorization matcher relies on it after folding `\` to `/`.
+    #[test]
+    fn native_paths_collapse_separator_runs_before_dot_segments() {
+        assert_eq!(normalize_decoded_path(b"/a//../b"), b"/b");
+        assert_eq!(
+            normalize_decoded_path(b"/root/private//../public/x"),
+            b"/root/public/x"
         );
     }
 
@@ -1857,5 +3388,801 @@ mod tests {
         assert_eq!(remove_dot_segments(b"/.."), b"/");
         assert_eq!(remove_dot_segments(b"/"), b"/");
         assert_eq!(remove_dot_segments(b""), b"");
+    }
+
+    /// The dot-segment refusals that remain: a climb above the root, a path
+    /// that would gain an authority, and a parser rewrite of the authority or
+    /// the drive. Every other dot segment normalizes, including a raw `..`
+    /// that `Url::parse` spends on a whole segment containing `%2F`: the path
+    /// is read from the raw spelling, where `b%2Fc/..` pops only `c`.
+    /// String entry reads the path from the raw spelling, so neither the
+    /// parser's dot-segment pass nor its spelling of a reserved character
+    /// decides the node, and every check (climb, drive under host, authority)
+    /// is asked of that one reading. The canonical result re-enters at typed
+    /// `Stack` entry unchanged.
+    #[test]
+    fn string_entry_reads_the_path_as_written() {
+        let parse = |raw: &str| try_canonicalize_parsed(raw, Url::parse(raw).unwrap());
+        for (raw, expected) in [
+            // The parser spends a literal `..` on a segment holding `%2F`.
+            ("s3://b/a/b%2Fc/../d", "s3://b/a/b/d"),
+            ("s3://b/a%2Fb/../..%2Fx", "s3://b/x"),
+            ("s3://b/a%2Fb/../..%2Fz", "s3://b/z"),
+            // ... and keeps `+` where the raw reading pops it and keeps `%2B`.
+            ("https://h/+/..%2F%2B%2Fx/../f", "https://h/%2B/f"),
+            ("https://h/%2B/..%2F+%2Fx/../f", "https://h/+/f"),
+            // Without an authority the raw path is just as locatable.
+            ("file:/a%2Fb/../c", "file:///a/c"),
+            ("broker:/a%2Fb/../c", "broker:/a/c"),
+            // `%2F` separates and runs collapse: no authority appears.
+            ("broker:/%2Fassets", "broker:/assets"),
+            ("broker:/%2Fevil/y", "broker:/evil/y"),
+            (
+                "file:/work/..%2F%2Ffileserver/share/data",
+                "file:///fileserver/share/data",
+            ),
+            // Under a host the first segment is a share directory, not a drive.
+            ("file://srv/C%3A/../x", "file://srv/x"),
+            ("file://srv/C%3A/..", "file://srv/"),
+            // `%7C` is filename data, not a drive's pipe, in either spelling.
+            ("file:/C%7C/notes.txt", "file:///C%7C/notes.txt"),
+            ("file:///C%7C/notes.txt", "file:///C%7C/notes.txt"),
+        ] {
+            let canonical = parse(raw).unwrap_or_else(|e| panic!("{raw:?}: {}", e.message()));
+            assert_eq!(canonical.as_str(), expected, "{raw:?}");
+            assert_eq!(
+                try_canonicalize(canonical.clone()).unwrap(),
+                canonical,
+                "{raw:?}: typed re-entry"
+            );
+            assert_eq!(parse(expected).unwrap(), canonical, "{raw:?}: idempotent");
+        }
+        for raw in [
+            // Climbs above the root, however spelled.
+            "s3://b/a/../../x",
+            "s3://b/a%2Fb/../../../x",
+            "s3://b/a%2F..%2F..%2Fx",
+            "file:///C:/../x",
+            "file:///%43:/../asset",
+            // A drive letter under a host, however it is reached.
+            "file://srv/C:%2Fx",
+            "file://srv/C:%2Fx/../y",
+            "file://srv/%43:%2Fa/../y",
+            "file://srv/x%2F..%2FC:%2Fa/../y",
+            // A URL parser's reading recomposes a leading `//` as a host.
+            "broker:/.//evil",
+            "file:/work/..//fileserver/share/data",
+            // A special scheme without `//`: the parser promotes a host.
+            "https:/one.example/../two.example/item",
+        ] {
+            let err = parse(raw).expect_err(&format!("{raw:?} must be refused"));
+            assert_eq!(err.code(), crate::ErrorCode::InvalidArgument, "{raw:?}");
+        }
+        for raw in ["file://srv/C:%2Fx/../y", "file://srv/%43:%2Fa/../y"] {
+            assert!(
+                parse(raw).unwrap_err().message().contains("drive letter"),
+                "{raw:?} names the drive letter"
+            );
+        }
+    }
+
+    /// A reference resolves to the node its absolute spelling names, and is
+    /// refused where that spelling is.
+    #[test]
+    fn references_resolve_as_their_absolute_spelling_canonicalizes() {
+        let canonical = |raw: &str| {
+            try_canonicalize_parsed(raw, Url::parse(raw).unwrap()).map(|url| url.to_string())
+        };
+        for (base, reference, absolute) in [
+            ("broker:/x", "%2Fevil/y", "broker:/%2Fevil/y"),
+            ("broker:/work/", "/%2Fevil/y", "broker:/%2Fevil/y"),
+            (
+                "broker:/work/",
+                "/work/..%2F%2Farchive/item",
+                "broker:/work/..%2F%2Farchive/item",
+            ),
+            (
+                "s3://bucket/scenes/",
+                "%2e/../asset",
+                "s3://bucket/scenes/%2e/../asset",
+            ),
+            (
+                "s3://bucket/dir%2Fstage.usd",
+                "child.usd",
+                "s3://bucket/dir/child.usd",
+            ),
+            ("file://srv/C%3A/", "..", "file://srv/C%3A/.."),
+            (
+                "file:///C:/work/",
+                "/%43:/../asset",
+                "file:///%43:/../asset",
+            ),
+            (
+                "file:///C:/work/",
+                "/%43:%2F../asset",
+                "file:///%43:%2F../asset",
+            ),
+            ("file:///C:/work/", "../../x", "file:///C:/work/../../x"),
+            (
+                "s3://bucket/a/b.usd",
+                "../../../../c.usd",
+                "s3://bucket/a/../../../c.usd",
+            ),
+            ("file:/work/", "..//srv/x", "file:/work/..//srv/x"),
+            // The caller's text decodes once: a stray `%` never joins a
+            // decoded byte into a new escape.
+            ("s3://bucket/dir/", "%4%31", "s3://bucket/dir/%4%31"),
+            (
+                "s3://bucket/dir/",
+                "a%2%46..%2%46secret",
+                "s3://bucket/dir/a%2%46..%2%46secret",
+            ),
+            (
+                "s3://bucket/dir/",
+                "%%2F..%2Fx",
+                "s3://bucket/dir/%%2F..%2Fx",
+            ),
+            ("https://h/dir/", "%2%46%2B", "https://h/dir/%2%46%2B"),
+        ] {
+            let resolved = resolve_rfc3986_reference(base, reference)
+                .and_then(|resolved| canonical(&resolved));
+            let direct = canonical(absolute);
+            match (&resolved, &direct) {
+                (Ok(resolved), Ok(direct)) => {
+                    assert_eq!(resolved, direct, "{base} + {reference} vs {absolute}");
+                }
+                (Err(_), Err(_)) => {}
+                _ => panic!(
+                    "{base} + {reference} gave {:?}, {absolute} gave {:?}",
+                    resolved.as_ref().map_err(crate::Error::message),
+                    direct.as_ref().map_err(crate::Error::message)
+                ),
+            }
+        }
+        assert_eq!(
+            resolve_rfc3986_reference("broker:/x", "%2Fevil/y").unwrap(),
+            "broker:/evil/y",
+            "no host the inputs did not supply"
+        );
+        for (reference, canonical_address) in [
+            ("%4%31", "s3://bucket/dir/%2541"),
+            ("a%2%46..%2%46secret", "s3://bucket/dir/a%252F..%252Fsecret"),
+        ] {
+            let resolved = resolve_rfc3986_reference("s3://bucket/dir/", reference).unwrap();
+            assert_eq!(
+                canonical(&resolved).unwrap(),
+                canonical_address,
+                "{reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_canonicalize_refuses_only_what_cannot_name_one_node() {
+        for raw in [
+            "file:///C:/../asset",
+            "file:///C:/..",
+            "file:///C:/a/../..",
+            "file://C:",
+            "file://C:/reports/item",
+            "file://C|/x",
+            "file://srv/C:",
+            "file://srv/C:/x",
+            "file://srv/C|/x",
+            "file://srv/%43:",
+            "file://srv/%43:/x",
+            "file://srv/%43|/x",
+            "file:/work/..//fileserver/share/data",
+            "file:/.//srv/x",
+            "broker:/a/..//b/c",
+            "https:example.com/a//../b",
+            "https:/one.example/../two.example/item",
+            "https:/mirror.example//../asset",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            let err = try_canonicalize_parsed(raw, parsed)
+                .expect_err(&format!("{raw} must be refused by try_canonicalize_parsed"));
+            assert_eq!(err.code(), crate::ErrorCode::InvalidArgument, "{raw}");
+        }
+
+        for (raw, expected) in [
+            ("s3://b/a//../b", "s3://b/a/b"),
+            ("s3://b/a%2F..%2Fb", "s3://b/b"),
+            ("s3://b/a/..%2Fb", "s3://b/b"),
+            ("s3://b/a/b%2Fc/../d", "s3://b/a/b/d"),
+            ("s3://b/a%2F%2F/../d", "s3://b/a/d"),
+            ("https://h/%2B%2Fx/../+//../f", "https://h/%2B/+/f"),
+            ("s3://b/a%2F%2F..%2Fb", "s3://b/a/b"),
+            (
+                "s3://b/root/private//../public/x",
+                "s3://b/root/private/public/x",
+            ),
+            (
+                "s3://b/root/private%2F%2F..%2Fpublic/x",
+                "s3://b/root/private/public/x",
+            ),
+            ("s3://bucket/scenes/%2e/../asset", "s3://bucket/asset"),
+            ("omniverse://server/a//../b", "omniverse://server/a/b"),
+            ("omniverse://server/a%2F..%2Fb", "omniverse://server/b"),
+            ("file:///root/a//../b", "file:///root/a/b"),
+            ("file:///root/a%2F..%2Fb", "file:///root/b"),
+            ("https://example.com/a//../b", "https://example.com/a/b"),
+            ("https://example.com/a%2F..%2Fb", "https://example.com/b"),
+            (
+                "https://cdn.example.com/scenes/%2e/../asset",
+                "https://cdn.example.com/asset",
+            ),
+            (
+                "hf://datasets/org/repo/main/a//../b",
+                "hf://datasets/org/repo/main/a/b",
+            ),
+            (
+                "hf://datasets/org/repo/main/a%2F..%2Fb",
+                "hf://datasets/org/repo/main/b",
+            ),
+            ("omniverse://server//path", "omniverse://server/path"),
+            ("s3://b/a%2Fb", "s3://b/a/b"),
+            ("s3://b/a/../b", "s3://b/b"),
+            ("s3://b/a/%2E%2E/b", "s3://b/b"),
+            ("s3://bucket/a/b/%2e%2e/c/%2e/d", "s3://bucket/a/c/d"),
+            ("s3://b/a//./b", "s3://b/a/b"),
+            ("s3://b/a/%252e%252e/b", "s3://b/a/%252e%252e/b"),
+            ("file:C|/x", "file:///C:/x"),
+            ("file:/C|/x", "file:///C:/x"),
+            (r"file:\C|\x", "file:///C:/x"),
+            ("file://localhost/C|/x", "file:///C%7C/x"),
+            ("file:///C|/x", "file:///C%7C/x"),
+            ("file:///tmp/report #preview", "file:///tmp/report%20"),
+            ("file://srv/%43%3A/x", "file://srv/C%3A/x"),
+            ("broker:/x", "broker:/x"),
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            let canonical = try_canonicalize_parsed(raw, parsed).unwrap();
+            assert_eq!(canonical.as_str(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn typed_file_shares_refuse_authority_loss_under_rfc_normalization() {
+        for raw in [
+            "file://srv/%43:/x",
+            "file://srv/%43|/x",
+            "s3:a/b",
+            "s3:a%2F..%2Fb",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(!canonicalize_preserves_node(&url), "{raw}");
+            assert_eq!(
+                try_canonicalize(url).unwrap_err().code(),
+                crate::ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_component_escapes_are_refused_at_both_boundaries() {
+        for raw in [
+            "s3://%6%32ucket/key",
+            "s3://%6%31/key",
+            "s3://%%36%32/key",
+            "s3://%/key",
+            "s3://%zz/key",
+            "s3://u@%6%32ucket/key",
+            "s3://%6%32@bucket/key",
+            "s3://user:%6%31@bucket/key",
+            "s3://bucket/key?revision=%6%32",
+            "s3://bucket/key?x=%",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert_eq!(
+                try_canonicalize(parsed.clone()).unwrap_err().code(),
+                crate::ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+            assert_eq!(
+                try_canonicalize_parsed(raw, parsed.clone())
+                    .unwrap_err()
+                    .code(),
+                crate::ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+            assert!(!canonicalize_preserves_node(&parsed), "{raw}");
+            // Even the infallible comparison projection is a fixed point.
+            let projected = canonicalize(parsed);
+            assert_eq!(canonicalize(projected.clone()), projected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn component_normalization_preserves_reserved_bytes_and_letter_case() {
+        for (raw, expected) in [
+            ("s3://%62ucket/Key", "s3://bucket/Key"),
+            ("s3://%2fbucket/key", "s3://%2Fbucket/key"),
+            ("s3://%25%36%32/key", "s3://%2562/key"),
+            (
+                "https://%41lice:p%61ss%2f@example.com/item?revision=%41",
+                "https://Alice:pass%2F@example.com/item?revision=A",
+            ),
+            (
+                "s3://%41lice@bucket/key?x%7e=%7a%2f%2B+&v=%3d",
+                "s3://Alice@bucket/key?x~=z%2F%2B+&v=%3D",
+            ),
+        ] {
+            let direct = try_canonicalize_parsed(raw, Url::parse(raw).unwrap()).unwrap();
+            assert_eq!(direct.as_str(), expected, "{raw}");
+            let twice = try_canonicalize(direct.clone()).unwrap();
+            assert_eq!(twice.host_str(), direct.host_str(), "{raw}");
+            assert_eq!(twice, direct, "{raw}");
+            assert_eq!(
+                try_canonicalize_parsed(expected, Url::parse(expected).unwrap()).unwrap(),
+                direct,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_cleanup_preserves_authority_checks() {
+        for raw in [
+            "s3://bucket/x\n",
+            " s3://bucket/x",
+            "s3://bu\tcket/x",
+            "\0s3://bucket/x\r\n",
+            "https://bucket/x\n",
+            " file:///tmp/x\n",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            let cleaned = clean_url_parser_input(raw, parsed.scheme());
+            assert_eq!(
+                try_canonicalize_parsed(raw, parsed).unwrap(),
+                try_canonicalize_parsed(&cleaned, Url::parse(&cleaned).unwrap()).unwrap(),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            " file:\\\\server\\C:\\data\\\n",
+            "file:/\t/server/C:/data/",
+            "\thttps:/\\evil.example/x\n",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert!(try_canonicalize_parsed(raw, parsed).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn reserved_host_escapes_are_not_rewritten_at_string_boundaries() {
+        let raw = "https://a%2Bb.example/x";
+        let parsed = Url::parse(raw).unwrap();
+        assert!(!parsing_preserves_node(raw));
+        assert!(parsing_preserves_node(parsed.as_str()));
+        assert_eq!(
+            try_canonicalize_parsed(raw, parsed).unwrap_err().code(),
+            crate::ErrorCode::InvalidArgument
+        );
+        assert!(parsing_preserves_node("https://user:p%2B@host/x"));
+        assert!(parsing_preserves_node("s3://a%2Bb/x"));
+    }
+
+    #[test]
+    fn authorityless_file_paths_check_the_written_path() {
+        for (raw, expected) in [
+            ("file:/work/..///tmp/item", "file:///tmp/item"),
+            ("file:.//dir/../asset", "file:///asset"),
+            ("file:work/../asset", "file:///asset"),
+        ] {
+            assert_eq!(
+                try_canonicalize_parsed(raw, Url::parse(raw).unwrap())
+                    .unwrap()
+                    .as_str(),
+                expected,
+                "{raw}"
+            );
+        }
+        for raw in [
+            "file:/work/..//fileserver/share",
+            "file:/.//srv/x",
+            "broker:/a/..//b/c",
+        ] {
+            assert!(
+                try_canonicalize_parsed(raw, Url::parse(raw).unwrap()).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc3986_oracle_normalizes_all_components() {
+        assert_eq!(
+            rfc3986_normalize_url_str(
+                "S3://%41lice:p%61ss%2f@%42ucket/a/%7e?revision=%41&v=%2f+#%62"
+            ),
+            "s3://Alice:pass%2F@bucket/a/~?revision=A&v=%2F+#b"
+        );
+    }
+
+    /// Pure RFC 3986 §6.2.2 syntax-based normalization of a URL string:
+    /// lowercase scheme and host, decode unreserved percent-encoded octets
+    /// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), uppercase remaining `%XX` hex
+    /// digits, and remove dot segments per §5.2.4 without collapsing `//` or
+    /// decoding `%2F`.
+    fn rfc3986_normalize_url_str(raw: &str) -> String {
+        let (scheme, rest) = raw.split_once(':').expect("scheme:");
+        let (before_frag, frag) = match rest.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (rest, None),
+        };
+        let (hier_part, query) = match before_frag.split_once('?') {
+            Some((ap, q)) => (ap, Some(q)),
+            None => (before_frag, None),
+        };
+        let (authority, path) = if let Some(after_slashes) = hier_part.strip_prefix("//") {
+            match after_slashes.find('/') {
+                Some(idx) => (Some(&after_slashes[..idx]), &after_slashes[idx..]),
+                None => (Some(after_slashes), ""),
+            }
+        } else {
+            (None, hier_part)
+        };
+        let normalize_pct = |input: &str| -> Vec<u8> {
+            let bytes = input.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit()
+                {
+                    let hi = match bytes[i + 1] {
+                        b'0'..=b'9' => bytes[i + 1] - b'0',
+                        b'a'..=b'f' => bytes[i + 1] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i + 1] - b'A' + 10,
+                        _ => unreachable!(),
+                    };
+                    let lo = match bytes[i + 2] {
+                        b'0'..=b'9' => bytes[i + 2] - b'0',
+                        b'a'..=b'f' => bytes[i + 2] - b'a' + 10,
+                        b'A'..=b'F' => bytes[i + 2] - b'A' + 10,
+                        _ => unreachable!(),
+                    };
+                    let decoded = (hi << 4) | lo;
+                    if decoded.is_ascii_alphanumeric()
+                        || matches!(decoded, b'-' | b'.' | b'_' | b'~')
+                    {
+                        out.push(decoded);
+                    } else {
+                        out.push(b'%');
+                        out.push(bytes[i + 1].to_ascii_uppercase());
+                        out.push(bytes[i + 2].to_ascii_uppercase());
+                    }
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            out
+        };
+        let norm_path_bytes = remove_dot_segments(&normalize_pct(path));
+        let norm_path = String::from_utf8(norm_path_bytes).expect("ASCII URL path");
+        let mut out = match authority {
+            Some(auth) => {
+                let norm_auth = match auth.rfind('@') {
+                    Some(at) => {
+                        let userinfo =
+                            String::from_utf8(normalize_pct(&auth[..at])).expect("UTF-8 userinfo");
+                        let host_port = String::from_utf8(normalize_pct(&auth[at + 1..]))
+                            .expect("ASCII authority")
+                            .to_ascii_lowercase();
+                        let host_port = String::from_utf8(normalize_pct(&host_port)).unwrap();
+                        format!("{userinfo}@{host_port}")
+                    }
+                    None => {
+                        let lowered = String::from_utf8(normalize_pct(auth))
+                            .expect("ASCII authority")
+                            .to_ascii_lowercase();
+                        String::from_utf8(normalize_pct(&lowered)).unwrap()
+                    }
+                };
+                format!("{}://{norm_auth}{norm_path}", scheme.to_ascii_lowercase())
+            }
+            None => format!("{}:{norm_path}", scheme.to_ascii_lowercase()),
+        };
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(&String::from_utf8(normalize_pct(q)).unwrap());
+        }
+        if let Some(f) = frag {
+            out.push('#');
+            out.push_str(&String::from_utf8(normalize_pct(f)).unwrap());
+        }
+        out
+    }
+
+    /// Property test: every accepted address is a fixed point on re-entry, and
+    /// where the raw path spells no `/` as an escape, RFC 3986 normalization
+    /// (or §5.2 resolution) followed by ovstorage's canonicalization equals
+    /// ovstorage's canonicalization alone.
+    ///
+    /// An escaped `/` is where the models part on purpose: RFC 3986 keeps
+    /// `%2F` opaque, while the address rule decodes it to a separator before
+    /// removing dot segments. The shared vectors pin those rows.
+    #[test]
+    fn rfc3986_normalization_followed_by_canonicalization_equals_canonicalization_alone() {
+        let prefixes = [
+            "s3://Bucket",
+            "s3://%62ucket",
+            "s3://%2fbucket",
+            "s3://%6%32ucket",
+            "s3://%6%31",
+            "s3://%41lice@bucket",
+            "s3://%41lice:p%61ss%2f@bucket",
+            "https://%41lice@Example.COM",
+            "https://%65xample.com",
+            "https://a%2Bb.example",
+            "omniverse://SERVER",
+            "broker:",
+            "broker:/.",
+            "https://Example.COM",
+            "https:/Example.COM",
+            "file:",
+            "file:/.",
+            "file:.",
+            "file:work",
+            "file://",
+            "file:///C:",
+            "file://C:",
+            "file:/C:",
+            "file://srv",
+            "hf://datasets",
+        ];
+        let segments = [
+            "a",
+            "b",
+            "C:",
+            "C|",
+            "%43:",
+            "%43|",
+            "%43%3A",
+            "",
+            ".",
+            "..",
+            "%2e",
+            "%2e/..",
+            "%2E%2e",
+            "a%2Fb",
+            "a%2F..%2Fb",
+            "..%2Fb",
+            "a%2F.",
+            "%70rivate",
+            "a%252eb",
+            "a%252Fb",
+            "x%20y",
+        ];
+        let suffixes = [
+            "",
+            "/",
+            "?v=1",
+            "/?revision=main#frag",
+            "#section",
+            "?revision=%41",
+            "?x%7e=%7a%2f%2B+&v=%3d",
+            "?v=%6%32",
+        ];
+
+        let mut accepted_count = 0usize;
+        let mut refused_count = 0usize;
+
+        for prefix in prefixes {
+            for s1 in segments {
+                for s2 in segments {
+                    for s3 in ["b", "..", "", "%2e%2e", "c%2Fd", "C:", "C|"] {
+                        for suffix in suffixes {
+                            let raw = format!("{prefix}/{s1}/{s2}/{s3}{suffix}");
+                            let Ok(parsed) = Url::parse(&raw) else {
+                                continue;
+                            };
+                            match try_canonicalize_parsed(&raw, parsed) {
+                                Ok(direct) => {
+                                    accepted_count += 1;
+                                    let reparsed = try_canonicalize_parsed(
+                                        direct.as_str(),
+                                        Url::parse(direct.as_str()).unwrap(),
+                                    )
+                                    .unwrap_or_else(|e| {
+                                        panic!(
+                                            "accepted {raw:?} was refused on re-parse of {direct}: {}",
+                                            e.message()
+                                        )
+                                    });
+                                    assert_eq!(
+                                        reparsed.host_str(),
+                                        direct.host_str(),
+                                        "accepted host changed on re-entry for {raw:?}"
+                                    );
+                                    assert_eq!(
+                                        reparsed, direct,
+                                        "canonicalization is not idempotent for {raw:?}"
+                                    );
+                                    // RFC 3986 keeps `%2F` opaque where the rule reads a
+                                    // separator, so only paths without one can match
+                                    // RFC 3986 normalization exactly. Reference
+                                    // resolution follows the rule and is compared on
+                                    // every path.
+                                    let path = format!("{s1}/{s2}/{s3}").to_ascii_lowercase();
+                                    if !path.contains("%2f") {
+                                        let rfc3986 = rfc3986_normalize_url_str(&raw);
+                                        let rfc3986_parsed = Url::parse(&rfc3986).unwrap_or_else(|e| {
+                                            panic!("RFC 3986 normalized {rfc3986:?} (from {raw:?}) failed Url::parse: {e}")
+                                        });
+                                        let composed = try_canonicalize_parsed(&rfc3986, rfc3986_parsed)
+                                            .unwrap_or_else(|e| {
+                                                panic!(
+                                                    "accepted {raw:?} (direct {direct}) was refused after RFC 3986 normalization {rfc3986:?}: {}",
+                                                    e.message()
+                                                )
+                                            });
+                                        assert_eq!(
+                                            composed, direct,
+                                            "RFC 3986 normalization + canonicalization disagreed with canonicalization alone for {raw:?} (rfc3986={rfc3986:?})"
+                                        );
+                                    }
+                                    let rfc52 =
+                                        resolve_rfc3986_reference("s3://base/", &raw).unwrap();
+                                    let rfc52_parsed = Url::parse(&rfc52).unwrap_or_else(|e| {
+                                        panic!("RFC 3986 §5.2 resolved {rfc52:?} (from {raw:?}) failed Url::parse: {e}")
+                                    });
+                                    let rfc52_composed = try_canonicalize_parsed(&rfc52, rfc52_parsed)
+                                        .unwrap_or_else(|e| {
+                                            panic!(
+                                                "accepted {raw:?} (direct {direct}) was refused after RFC 3986 §5.2 resolution {rfc52:?}: {}",
+                                                e.message()
+                                            )
+                                        });
+                                    assert_eq!(
+                                        rfc52_composed, direct,
+                                        "RFC 3986 §5.2 resolution + canonicalization disagreed with canonicalization alone for {raw:?} (rfc52={rfc52:?})"
+                                    );
+                                }
+                                Err(err) => {
+                                    assert_eq!(err.code(), crate::ErrorCode::InvalidArgument);
+                                    refused_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            accepted_count > 1000,
+            "accepted corpus too small: {accepted_count}"
+        );
+        assert!(
+            refused_count > 100,
+            "refused corpus too small: {refused_count}"
+        );
+    }
+
+    #[test]
+    fn rfc3986_section_5_4_examples() {
+        let base = "http://a/b/c/d;p?q";
+        for (reference, expected) in [
+            ("g:h", "g:h"),
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q#s"),
+            ("g#s", "http://a/b/c/g#s"),
+            ("g?y#s", "http://a/b/c/g?y#s"),
+            (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"),
+            ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../", "http://a/"),
+            ("../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"),
+            ("g..", "http://a/b/c/g.."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g?y/../x", "http://a/b/c/g?y/../x"),
+            ("g#s/./x", "http://a/b/c/g#s/./x"),
+            ("g#s/../x", "http://a/b/c/g#s/../x"),
+            ("http:g", "http:g"),
+            ("s3://other/a/../b", "s3://other/b"),
+        ] {
+            assert_eq!(
+                resolve_rfc3986_reference(base, reference).unwrap(),
+                expected,
+                "{reference:?}"
+            );
+        }
+        // §5.4.2's abnormal examples clamp a `..` above the root; the address
+        // rule refuses that climb, as it does in an absolute address.
+        for reference in ["../../../g", "../../../../g", "/../g"] {
+            assert_eq!(
+                resolve_rfc3986_reference(base, reference)
+                    .unwrap_err()
+                    .code(),
+                crate::ErrorCode::InvalidArgument,
+                "{reference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_address_test_vectors() {
+        let root: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/addresses.json"))
+                .expect("test-vectors/addresses.json must be valid JSON");
+        assert_eq!(root["schema_version"].as_u64(), Some(1));
+
+        for entry in root["resolve"].as_array().expect("resolve array") {
+            let id = entry["id"].as_str().unwrap();
+            let base_raw = entry["base"].as_str().unwrap();
+            let reference = entry["reference"].as_str().unwrap();
+            if let Some(reason) = entry["refused"].as_str() {
+                assert!(
+                    matches!(reason, "escapes_root" | "contradicts_rfc3986"),
+                    "{id}: unexpected reason {reason:?}"
+                );
+                let err = resolve_rfc3986_reference(base_raw, reference)
+                    .expect_err(&format!("{id}: resolution must be refused"));
+                assert_eq!(err.code(), crate::ErrorCode::InvalidArgument, "{id}");
+                continue;
+            }
+            let expected = entry["resolved"].as_str().unwrap();
+
+            let resolved = resolve_rfc3986_reference(base_raw, reference).unwrap();
+            assert_eq!(resolved, expected, "{id}: RFC 3986 §5.2 resolution");
+            let canonical =
+                try_canonicalize_parsed(&resolved, Url::parse(&resolved).unwrap()).unwrap();
+            let expected_canonical = entry["canonical"]
+                .as_str()
+                .unwrap_or_else(|| expected.split('#').next().unwrap());
+            assert_eq!(canonical.as_str(), expected_canonical, "{id}: canonicalize");
+        }
+
+        for entry in root["canonicalize"].as_array().expect("canonicalize array") {
+            let id = entry["id"].as_str().unwrap();
+            let raw = entry["address"].as_str().unwrap();
+            let expected = entry["canonical"].as_str().unwrap();
+
+            let parsed = Url::parse(raw).unwrap();
+            let canonical = try_canonicalize_parsed(raw, parsed).unwrap();
+            assert_eq!(canonical.as_str(), expected, "{id}");
+        }
+
+        for entry in root["refused"].as_array().expect("refused array") {
+            let id = entry["id"].as_str().unwrap();
+            let raw = entry["address"].as_str().unwrap();
+            let reason = entry["reason"].as_str().unwrap();
+            if matches!(reason, "contradicts_rfc3986" | "escapes_root") {
+                let parsed = Url::parse(raw).unwrap();
+                let err = try_canonicalize_parsed(raw, parsed)
+                    .expect_err(&format!("{id}: {raw:?} must be refused"));
+                assert_eq!(err.code(), crate::ErrorCode::InvalidArgument, "{id}");
+            }
+        }
     }
 }

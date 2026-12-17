@@ -4,7 +4,7 @@
 //! Connection-lifecycle coverage for the ABI-v2 `S3Layer` (RFC-0066):
 //! the `ConnectionSet<S3Driver>` integration — add/probe/update/remove, the
 //! lenient verify policy, parked-connection behavior, credential swaps
-//! observed on the presign path, and the `Layer::list` fold+paginate contract
+//! observed on the presign path, and the `Layer::list_stream` fold contract
 //! — all against a scripted local mock S3 endpoint (no real network).
 
 use std::collections::HashMap;
@@ -17,12 +17,13 @@ use std::time::Duration;
 
 use futures::TryStreamExt;
 use ovstorage_plugin::{
-    AccessOps, AuthenticateRequest, BackendFactory, Body, CheckAccessRequest, ConfigValue,
-    ConnectionAuthState, ConnectionKey, ConnectionRequest, ErrorCode, InteractiveAuthCapability,
-    LayerConfig, LayerConnectionRequest, LayerHandle, ListOptions, ListRequest, ObjectInfo,
-    ObjectKind, ReadOptions, ReadRequest, ReadResult, Request, SecretBundle, SecretBytes,
-    SecretValue, StatOptions, StatRequest, UpdateConnectionCredentialsRequest, WriteOptions,
-    WriteRequest, address,
+    AccessOps, AttributePatch, AuthenticateRequest, BackendFactory, Body, CheckAccessRequest,
+    ConfigValue, ConnectionAuthState, ConnectionChange, ConnectionId, ConnectionKey,
+    ConnectionRequest, ErrorCode, InteractiveAuthCapability, LayerConfig, LayerConnectionRequest,
+    LayerHandle, ListOptions, ListRequest, ObjectInfo, ObjectKind, ReadOptions, ReadRequest,
+    ReadResult, ReplaceConnectionRequest, Request, SecretBundle, SecretBytes, SecretValue,
+    StatOptions, StatRequest, UpdateConnectionAttributesRequest,
+    UpdateConnectionCredentialsRequest, WriteOptions, WriteRequest, address,
 };
 use ovstorage_plugin_s3::S3LayerFactory;
 use ovstorage_plugin_test::{CannedHttpResponse, ScriptedHttpServer};
@@ -54,7 +55,7 @@ const PROXY_ENV_KEYS: &[&str] = &[
 // Shared ovstorage_plugin_test::ScriptedHttpServer answering every request
 // with one canned (status, body) response. Enough to steer the driver's
 // verify verdict (200 / 401 / 403 with a modeled code) and to feed
-// `Layer::list` a ListBucketResult page.
+// `Layer::list_stream` a ListBucketResult page.
 
 fn spawn_scripted_server(status_line: &str, body: &str) -> ScriptedHttpServer {
     ScriptedHttpServer::spawn(CannedHttpResponse::xml(status_line, body))
@@ -799,6 +800,27 @@ async fn probe_surfaces_credential_rejection() {
     }
 }
 
+async fn presigned_key_id(layer: &LayerHandle) -> String {
+    let result = layer
+        .read(
+            Request::new(ReadRequest {
+                address: address::parse("s3://bkt/obj.txt").unwrap(),
+                options: ReadOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    match result {
+        ReadResult::Redirect(redirect) => {
+            let url = redirect.request.url;
+            assert!(url.contains("X-Amz-Credential="), "presigned URL: {url}");
+            url
+        }
+        other => panic!("expected Redirect, got {other:?}"),
+    }
+}
+
 // === credential swap observed on the presign path ===
 
 /// `update_connection_credentials` installs the proven keys into the live
@@ -813,27 +835,6 @@ async fn update_credentials_swaps_the_signing_identity() {
         connection_request("bkt", server.endpoint(), credentials_bundle("AKIAORIGINAL")),
     )
     .await;
-
-    async fn presigned_key_id(layer: &LayerHandle) -> String {
-        let result = layer
-            .read(
-                Request::new(ReadRequest {
-                    address: address::parse("s3://bkt/obj.txt").unwrap(),
-                    options: ReadOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .unwrap();
-        match result {
-            ReadResult::Redirect(redirect) => {
-                let url = redirect.request.url;
-                assert!(url.contains("X-Amz-Credential="), "presigned URL: {url}");
-                url
-            }
-            other => panic!("expected Redirect, got {other:?}"),
-        }
-    }
 
     let before = presigned_key_id(&layer).await;
     assert!(before.contains("AKIAORIGINAL"), "presign before: {before}");
@@ -860,6 +861,378 @@ async fn update_credentials_swaps_the_signing_identity() {
     assert!(
         after.contains("AKIAROTATED") && !after.contains("AKIAORIGINAL"),
         "presign must use the rotated key: {after}"
+    );
+}
+
+fn replacement(
+    id: &ConnectionId,
+    connection: ConnectionRequest,
+) -> Request<ReplaceConnectionRequest> {
+    Request::new(ReplaceConnectionRequest {
+        key: ConnectionKey {
+            target: "s3".into(),
+            id: id.clone(),
+        },
+        connection,
+    })
+}
+
+#[tokio::test]
+async fn replace_connection_swaps_routes_signing_identity_and_announces_before_retiring() {
+    let original = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let successor_store = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let layer = empty_layer().await;
+    let incumbent = add(
+        &layer,
+        connection_request(
+            "bkt",
+            original.endpoint(),
+            credentials_bundle("AKIAORIGINAL"),
+        ),
+    )
+    .await;
+    assert!(presigned_key_id(&layer).await.contains("AKIAORIGINAL"));
+    let (before, updates) = layer
+        .list_connections(&Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(before.connections, vec![incumbent.clone()]);
+    let mut updates = updates.unwrap();
+
+    let successor = layer
+        .replace_connection(
+            replacement(
+                &incumbent.id,
+                connection_request(
+                    "bkt",
+                    successor_store.endpoint(),
+                    credentials_bundle("AKIASUCCESSOR"),
+                ),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(successor.id, incumbent.id);
+    let signed = presigned_key_id(&layer).await;
+    assert!(signed.contains("AKIASUCCESSOR"), "{signed}");
+    assert!(!signed.contains("AKIAORIGINAL"), "{signed}");
+    assert!(signed.starts_with(successor_store.endpoint()), "{signed}");
+    stat_at(&layer, "s3://bkt/object.txt").await.unwrap();
+    assert_eq!(original.hits(), 1, "only the incumbent's initial verify");
+    assert_eq!(successor_store.hits(), 2, "successor verify and stat");
+    let (after, _) = layer
+        .list_connections(&Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(after.connections, vec![successor.clone()]);
+    assert_eq!(
+        root_for(&layer, "s3://bkt/").await.unwrap().connection_id,
+        Some(successor.id.clone())
+    );
+    let roots = roots_of(&layer).await;
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].connection_id.as_ref(), Some(&successor.id));
+
+    let added = tokio::time::timeout(Duration::from_secs(5), updates.try_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(added, ConnectionChange::Added(successor));
+    let removed = tokio::time::timeout(Duration::from_secs(5), updates.try_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        removed,
+        ConnectionChange::Removed {
+            id: incumbent.id.clone()
+        }
+    );
+    let error = layer
+        .remove_connection(
+            Request::new(ConnectionKey {
+                target: "s3".into(),
+                id: incumbent.id,
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_connection_keeps_root_routable_throughout_the_swap() {
+    let server = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let layer = empty_layer().await;
+    let incumbent = add(
+        &layer,
+        connection_request("bkt", server.endpoint(), credentials_bundle("AKIAORIGINAL")),
+    )
+    .await;
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let reader = tokio::spawn({
+        let layer = layer.clone();
+        let incumbent_id = incumbent.id.clone();
+        async move {
+            assert_eq!(
+                root_for(&layer, "s3://bkt/").await.unwrap().connection_id,
+                Some(incumbent_id.clone())
+            );
+            ready.send(()).unwrap();
+            loop {
+                let root = root_for(&layer, "s3://bkt/")
+                    .await
+                    .expect("replacement must never expose NoRoute");
+                let id = root
+                    .connection_id
+                    .expect("a connection always owns the root");
+                if id != incumbent_id {
+                    return id;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    started.await.unwrap();
+    let successor = layer
+        .replace_connection(
+            replacement(
+                &incumbent.id,
+                connection_request(
+                    "bkt",
+                    server.endpoint(),
+                    credentials_bundle("AKIASUCCESSOR"),
+                ),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap(),
+        successor.id
+    );
+}
+
+#[tokio::test]
+async fn replace_connection_rejects_unknown_ids_and_targets_without_probing() {
+    let server = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let layer = empty_layer().await;
+    let incumbent = add(
+        &layer,
+        connection_request("bkt", server.endpoint(), credentials_bundle("AKIAORIGINAL")),
+    )
+    .await;
+    for (target, id) in [
+        ("s3", ConnectionId("unknown".into())),
+        ("other", incumbent.id.clone()),
+    ] {
+        let mut request = replacement(
+            &id,
+            connection_request(
+                "bkt",
+                server.endpoint(),
+                credentials_bundle("AKIASUCCESSOR"),
+            ),
+        );
+        request.input.key.target = target.into();
+        let error = layer.replace_connection(request, None).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NotFound);
+    }
+    assert_eq!(server.hits(), 1);
+    assert_eq!(
+        root_for(&layer, "s3://bkt/").await.unwrap().connection_id,
+        Some(incumbent.id.clone())
+    );
+    assert!(presigned_key_id(&layer).await.contains("AKIAORIGINAL"));
+    assert_eq!(
+        layer
+            .list_connections(&Default::default(), None)
+            .await
+            .unwrap()
+            .0
+            .connections,
+        vec![incumbent]
+    );
+}
+
+#[tokio::test]
+async fn replace_connection_conflict_and_invalid_config_preserve_the_incumbent() {
+    let server = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let layer = empty_layer().await;
+    let incumbent = add(
+        &layer,
+        connection_request("bkt", server.endpoint(), credentials_bundle("AKIAORIGINAL")),
+    )
+    .await;
+    let other = add(
+        &layer,
+        connection_request("other", server.endpoint(), SecretBundle::default()),
+    )
+    .await;
+    let mut invalid = connection_request(
+        "bkt",
+        server.endpoint(),
+        credentials_bundle("AKIASUCCESSOR"),
+    );
+    invalid.config.remove("bucket");
+    for (connection, expected) in [
+        (
+            connection_request(
+                "other",
+                server.endpoint(),
+                credentials_bundle("AKIASUCCESSOR"),
+            ),
+            ErrorCode::RouteConflict,
+        ),
+        (invalid, ErrorCode::InvalidArgument),
+    ] {
+        let error = layer
+            .replace_connection(replacement(&incumbent.id, connection), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected);
+        assert_eq!(
+            root_for(&layer, "s3://bkt/")
+                .await
+                .unwrap()
+                .connection_id
+                .as_ref(),
+            Some(&incumbent.id)
+        );
+        assert_eq!(
+            root_for(&layer, "s3://other/")
+                .await
+                .unwrap()
+                .connection_id
+                .as_ref(),
+            Some(&other.id)
+        );
+        assert!(presigned_key_id(&layer).await.contains("AKIAORIGINAL"));
+        let snapshot = layer
+            .list_connections(&Default::default(), None)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(snapshot.connections.len(), 2);
+        assert!(snapshot.connections.contains(&incumbent));
+        assert!(snapshot.connections.contains(&other));
+    }
+    assert_eq!(server.hits(), 1, "failed replacements never probe");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_connection_reserves_successor_root_and_rolls_back_if_incumbent_is_removed() {
+    let original = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let held = KeyAwareServer::spawn("AKIABADSIG");
+    let layer = empty_layer().await;
+    let incumbent = add(
+        &layer,
+        connection_request(
+            "bkt",
+            original.endpoint(),
+            credentials_bundle("AKIAORIGINAL"),
+        ),
+    )
+    .await;
+    let (_, updates) = layer
+        .list_connections(&Default::default(), None)
+        .await
+        .unwrap();
+    let mut updates = updates.unwrap();
+    let request = replacement(
+        &incumbent.id,
+        connection_request("held", held.endpoint(), credentials_bundle("AKIASUCCESSOR")),
+    );
+    let replacing = tokio::spawn({
+        let layer = layer.clone();
+        let request = request.clone();
+        async move { layer.replace_connection(request, None).await }
+    });
+    let arrived = tokio::time::timeout(Duration::from_secs(10), async {
+        while held.gated_arrivals() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if arrived.is_err() {
+        held.release_gate();
+        replacing.abort();
+        panic!("successor verify never reached the gate");
+    }
+    let error = layer.replace_connection(request, None).await.unwrap_err();
+    assert_eq!(
+        error.code(),
+        ErrorCode::RouteConflict,
+        "pending roots remain occupied"
+    );
+    assert_eq!(
+        layer
+            .list_connections(&Default::default(), None)
+            .await
+            .unwrap()
+            .0
+            .connections,
+        vec![incumbent.clone()]
+    );
+    assert_eq!(
+        root_for(&layer, "s3://bkt/")
+            .await
+            .unwrap()
+            .connection_id
+            .as_ref(),
+        Some(&incumbent.id)
+    );
+    assert!(presigned_key_id(&layer).await.contains("AKIAORIGINAL"));
+    layer
+        .remove_connection(
+            Request::new(ConnectionKey {
+                target: "s3".into(),
+                id: incumbent.id.clone(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    held.release_gate();
+    let error = tokio::time::timeout(Duration::from_secs(10), replacing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound);
+    assert!(
+        layer
+            .list_connections(&Default::default(), None)
+            .await
+            .unwrap()
+            .0
+            .connections
+            .is_empty()
+    );
+    assert!(roots_of(&layer).await.is_empty());
+    assert_eq!(
+        updates.try_next().await.unwrap().unwrap(),
+        ConnectionChange::Removed { id: incumbent.id }
+    );
+
+    // A fresh add proves the reservation was released. Its Added must be the
+    // next event: the deferred successor emits neither Added nor Removed.
+    let fresh = add(
+        &layer,
+        connection_request("held", held.endpoint(), SecretBundle::default()),
+    )
+    .await;
+    assert_eq!(
+        updates.try_next().await.unwrap().unwrap(),
+        ConnectionChange::Added(fresh)
     );
 }
 
@@ -911,7 +1284,7 @@ async fn routes_across_two_connections() {
     }
 }
 
-// === Layer::list contract: fold + numeric-offset pagination ===
+// === Layer::list_stream contract: fold over one native page ===
 
 const LIST_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
     <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
@@ -924,67 +1297,11 @@ const LIST_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
     <CommonPrefixes><Prefix>docs/</Prefix></CommonPrefixes>\
     </ListBucketResult>";
 
-/// `Layer::list` folds marker objects to
-/// `DirectoryMarker`, common prefixes surface as `DirectoryInferred`, and
-/// pagination is the shared numeric-offset convention over the folded set.
+/// `Layer::list_stream` folds marker objects to `DirectoryMarker`, surfaces
+/// common prefixes as `DirectoryInferred`, and delivers the whole folded
+/// directory in S3's response order with no page window.
 #[tokio::test]
-async fn list_folds_markers_and_paginates() {
-    let server = spawn_scripted_server("200 OK", LIST_BODY);
-    let layer = empty_layer().await;
-    add(
-        &layer,
-        connection_request(
-            "bkt",
-            server.endpoint(),
-            credentials_bundle("AKIATESTFIXTURE"),
-        ),
-    )
-    .await;
-
-    let page = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: address::parse("s3://bkt/").unwrap(),
-                options: ListOptions {
-                    max_results: Some(2),
-                    ..ListOptions::default()
-                },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page.items.len(), 2);
-    assert_eq!(page.items[0].address.as_str(), "s3://bkt/team/");
-    assert_eq!(page.items[0].kind, ObjectKind::DirectoryMarker);
-    assert_eq!(page.items[1].address.as_str(), "s3://bkt/team/file.txt");
-    assert_eq!(page.items[1].kind, ObjectKind::File);
-    let token = page.next_page_token.expect("second page");
-
-    let page2 = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: address::parse("s3://bkt/").unwrap(),
-                options: ListOptions {
-                    max_results: Some(2),
-                    page_token: Some(token),
-                    ..ListOptions::default()
-                },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page2.items.len(), 1);
-    assert_eq!(page2.items[0].address.as_str(), "s3://bkt/docs/");
-    assert_eq!(page2.items[0].kind, ObjectKind::DirectoryInferred);
-    assert!(page2.next_page_token.is_none());
-}
-
-/// The native stream preserves the concatenated buffered-page sequence while
-/// applying marker folding incrementally instead of materializing the prefix.
-#[tokio::test]
-async fn list_stream_matches_all_buffered_pages() {
+async fn list_stream_folds_markers_and_delivers_the_whole_directory() {
     let server = spawn_scripted_server("200 OK", LIST_BODY);
     let layer = empty_layer().await;
     add(
@@ -1002,33 +1319,31 @@ async fn list_stream_matches_all_buffered_pages() {
         .root_info_for(&prefix, &ovstorage_plugin::Extensions::new(), None)
         .await
         .unwrap();
-    assert!(root.capabilities.supports_list_stream);
-
-    let mut buffered = Vec::new();
-    let mut page_token = None;
-    loop {
-        let page = layer
-            .list(
-                Request::new(ListRequest {
-                    prefix: prefix.clone(),
-                    options: ListOptions {
-                        max_results: Some(2),
-                        page_token,
-                        ..ListOptions::default()
-                    },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
-        buffered.extend(page.items);
-        match page.next_page_token {
-            Some(token) => page_token = Some(token),
-            None => break,
-        }
-    }
+    assert!(root.capabilities.supports_list);
 
     let streamed = layer
+        .list_stream(
+            Request::new(ListRequest {
+                prefix: prefix.clone(),
+                options: ListOptions::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(streamed.len(), 3);
+    assert_eq!(streamed[0].address.as_str(), "s3://bkt/team/");
+    assert_eq!(streamed[0].kind, ObjectKind::DirectoryMarker);
+    assert_eq!(streamed[1].address.as_str(), "s3://bkt/team/file.txt");
+    assert_eq!(streamed[1].kind, ObjectKind::File);
+    assert_eq!(streamed[2].address.as_str(), "s3://bkt/docs/");
+    assert_eq!(streamed[2].kind, ObjectKind::DirectoryInferred);
+
+    // The listing is repeatable over an unchanged directory.
+    let again = layer
         .list_stream(
             Request::new(ListRequest {
                 prefix,
@@ -1041,8 +1356,7 @@ async fn list_stream_matches_all_buffered_pages() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-
-    assert_eq!(streamed, buffered);
+    assert_eq!(again, streamed);
 }
 
 // === parked connections that are, in fact, working ===
@@ -2007,7 +2321,7 @@ async fn a_layer_holding_only_the_fallback_key_seeds_no_static_connection() {
     );
     // Read-only: the read side of an anonymous connection, and nothing else.
     let caps = &root.capabilities;
-    assert!(caps.supports_list && caps.supports_list_stream && caps.supports_recursive_list);
+    assert!(caps.supports_list && caps.supports_recursive_list);
     assert!(caps.supports_version_listing && caps.supports_access_check);
     assert!(!caps.supports_write && !caps.supports_write_stream && !caps.supports_write_redirect);
     assert!(!caps.supports_delete && !caps.supports_copy && !caps.supports_rename);
@@ -2345,16 +2659,13 @@ async fn the_scheme_root_itself_is_invalid_argument() {
             "{spelling}"
         );
 
-        let err = layer
-            .list(
-                Request::new(ListRequest {
-                    prefix: address::parse(spelling).unwrap(),
-                    options: ListOptions::default(),
-                }),
-                None,
-            )
-            .await
-            .expect_err("nor can it be listed");
+        let err = layer_list(
+            &layer,
+            address::parse(spelling).unwrap(),
+            ListOptions::default(),
+        )
+        .await
+        .expect_err("nor can it be listed");
         assert_eq!(err.code(), ErrorCode::InvalidArgument, "{spelling}: {err}");
 
         let err = layer
@@ -2510,4 +2821,225 @@ async fn a_link_local_fallback_endpoint_is_refused_at_create_backend() {
             err.message()
         );
     }
+}
+
+/// Open the listing stream through `layer` and drain it, so a refusal at open
+/// and a refusal on the first entry surface the same way.
+async fn layer_list(
+    layer: &LayerHandle,
+    prefix: ovstorage_plugin::Url,
+    options: ListOptions,
+) -> ovstorage_plugin::Result<Vec<ovstorage_plugin::ObjectInfo>> {
+    let stream = layer
+        .list_stream(Request::new(ListRequest { prefix, options }), None)
+        .await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
+}
+
+#[tokio::test]
+async fn product_identity_covers_runtime_probe_and_anonymous_fallback() {
+    use futures::TryStreamExt;
+    use ovstorage_plugin::WrapperFactory;
+    use ovstorage_plugin::product_identity::{PRODUCT_NAME_KEY, PRODUCT_VERSION_KEY};
+    let server = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let identity: ovstorage_plugin::LayerConfig = [
+        (PRODUCT_NAME_KEY.into(), ConfigValue::String("Kit".into())),
+        (
+            PRODUCT_VERSION_KEY.into(),
+            ConfigValue::String("107.1".into()),
+        ),
+    ]
+    .into();
+    let layer = S3LayerFactory::default()
+        .create_backend("s3", &identity, None)
+        .await
+        .unwrap();
+    assert!(
+        layer
+            .list_connections(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap()
+            .0
+            .connections
+            .is_empty()
+    );
+    let mut request = connection_request(
+        "bkt",
+        server.endpoint(),
+        credentials_bundle("AKIATESTFIXTURE"),
+    );
+    request.config.insert(
+        PRODUCT_NAME_KEY.into(),
+        ConfigValue::String("CallerOverride".into()),
+    );
+    layer
+        .probe(
+            Request::new(LayerConnectionRequest {
+                target: "s3".into(),
+                connection: request.clone(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    add(&layer, request).await;
+    let mut policy = fallback_policy(server.endpoint());
+    policy.extend(identity);
+    let fallback = S3LayerFactory::default()
+        .create_backend("s3", &policy, None)
+        .await
+        .unwrap();
+    for layer in [&layer, &fallback] {
+        layer
+            .list_stream(
+                Request::new(ovstorage_plugin::ListRequest {
+                    prefix: address::parse("s3://bkt/").unwrap(),
+                    options: Default::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+    // The single-part PUT redirect; the multipart part redirects are covered
+    // by the backend's `multipart_part_redirects_lead_with_the_product_token`
+    // unit test, which presigns without a `CreateMultipartUpload` round trip.
+    let batch = layer
+        .write_redirect(
+            Request::new(ovstorage_plugin::WriteRequest {
+                address: address::parse("s3://bkt/obj.txt").unwrap(),
+                body: ovstorage_plugin::Body::Bytes(Vec::new()),
+                options: ovstorage_plugin::WriteOptions {
+                    size_hint: Some(8),
+                    ..Default::default()
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.redirects.len(), 1);
+    assert!(
+        batch.redirects[0]
+            .request
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("user-agent")
+                && value.starts_with("Kit/107.1"))
+    );
+    let control_requests = server.requests().len();
+    for layer in [&layer, &fallback] {
+        let follower = ovstorage_plugin_http::RedirectFollowerWrapperFactory
+            .create_wrapper("redirect", &Default::default(), (*layer).clone(), None)
+            .await
+            .unwrap();
+        let result = follower
+            .read(
+                Request::new(ovstorage_plugin::ReadRequest {
+                    address: address::parse("s3://bkt/obj.txt").unwrap(),
+                    options: Default::default(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let ovstorage_plugin::ReadResult::Stream { stream, .. } = result else {
+            panic!("the follower must fetch the redirected read");
+        };
+        let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert!(!chunks.is_empty());
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), control_requests + 2);
+    for request in &requests[control_requests..] {
+        assert!(request.starts_with("GET "));
+        assert!(request.contains("obj.txt"));
+    }
+    assert!(requests.len() >= 4);
+    for (index, request) in requests.iter().enumerate() {
+        let agent = request
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+            .unwrap();
+        let value = agent.split_once(':').unwrap().1.trim();
+        assert!(value.starts_with("Kit/107.1"), "{agent}");
+        assert_eq!(
+            request
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+                .count(),
+            1
+        );
+        if index < control_requests {
+            assert!(value.contains("aws-sdk-rust"), "{agent}");
+        }
+        assert!(!agent.contains("CallerOverride"));
+    }
+}
+
+#[tokio::test]
+async fn attribute_patch_restriction_fields_fail_closed() {
+    let storage = spawn_scripted_server("200 OK", EMPTY_LIST_BODY);
+    let layer = empty_layer().await;
+    let connection = add(
+        &layer,
+        connection_request(
+            "bkt",
+            storage.endpoint(),
+            credentials_bundle("test-access-key"),
+        ),
+    )
+    .await;
+    let key = || ConnectionKey {
+        target: "s3".into(),
+        id: connection.id.clone(),
+    };
+
+    for patch in [
+        AttributePatch {
+            display_name: Some("renamed".into()),
+            access_mode: Some("read-only".into()),
+            ..AttributePatch::default()
+        },
+        AttributePatch {
+            display_name: Some("renamed".into()),
+            visible: Some(false),
+            ..AttributePatch::default()
+        },
+    ] {
+        let err = layer
+            .update_connection_attributes(
+                Request::new(UpdateConnectionAttributesRequest { key: key(), patch }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+        let (snapshot, _) = layer
+            .list_connections(&ovstorage_plugin::Extensions::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.connections[0].display_name, connection.display_name,
+            "a rejected mixed patch must not be partially applied"
+        );
+    }
+
+    let updated = layer
+        .update_connection_attributes(
+            Request::new(UpdateConnectionAttributesRequest {
+                key: key(),
+                patch: AttributePatch {
+                    display_name: Some("renamed".into()),
+                    ..AttributePatch::default()
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.display_name, "renamed");
 }

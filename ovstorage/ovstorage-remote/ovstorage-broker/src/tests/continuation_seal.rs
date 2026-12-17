@@ -29,13 +29,10 @@ fn backend_config(continue_write_loops: i64) -> HashMap<String, ConfigValue> {
 
 fn configured_broker_toml(key_path: Option<&Path>) -> String {
     let continuation_seal = key_path.map_or_else(String::new, |path| {
-        let path = path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('"', "\\\"");
+        let path = ovstorage::toml_path_literal(path).unwrap();
         format!(
             r#"[continuation_seal]
-key_path = "{path}"
+key_path = {path}
 
 "#
         )

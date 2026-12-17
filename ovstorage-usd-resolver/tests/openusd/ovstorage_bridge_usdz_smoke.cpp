@@ -30,7 +30,7 @@
 
 #include "ovstorage_usd_resolver/openusd_context.hpp"
 #include "ovstorage_usd_resolver/ovstorage_stack_bridge.hpp"
-#include "ovstorage_usd_resolver/runtime.hpp"
+#include "ovstorage_usd_resolver/storage.hpp"
 #include "support/host_stack_builder.hpp"
 #include "support/local_http_server.hpp"
 #include "support/stage_acceptance.hpp"
@@ -169,13 +169,17 @@ int main(int argc, char** argv)
     const std::string packageTextureAsset = packageUrl + "[texture.txt]";
     const std::string packageMissingAsset = packageUrl + "[missing.txt]";
 
-    ::ovstorage::Registry registry;
-    std::vector<std::shared_ptr<::ovstorage::Plugin>> pinnedPlugins;
     std::string buildMessage;
+    auto registry = ovstorage::usd_resolver::test_support::createHostRegistry(buildMessage);
+    if (!registry.valid())
+    {
+        std::cerr << "host registry creation failed: " << buildMessage << '\n';
+        return EXIT_FAILURE;
+    }
     auto handle = ovstorage::usd_resolver::test_support::buildHostHttpStack(
         registry, ovstoragePluginDirectory, { rootUrl },
-        pinnedPlugins, buildMessage);
-    if (handle.get() == nullptr)
+        buildMessage);
+    if (!handle.valid())
     {
         std::cerr << "host http stack build failed: " << buildMessage << '\n';
         return EXIT_FAILURE;
@@ -188,18 +192,18 @@ int main(int argc, char** argv)
     ovstorage::usd_resolver::test_support::StageTraceRecorder trace;
     resolverOptions.traceSink = trace.sink();
 
-    auto runtime = ovstorage::usd_resolver::createResolverRuntime(std::move(resolverOptions));
-    require(runtime.ok(), "resolver runtime creation succeeds with concrete ovstorage bridge");
-    require(static_cast<bool>(runtime.runtime), "resolver runtime handle is populated");
-    if (!runtime.ok() || !runtime.runtime)
+    auto storage = ovstorage::usd_resolver::createResolverStorage(std::move(resolverOptions));
+    require(storage.ok(), "resolver storage creation succeeds with concrete ovstorage bridge");
+    require(static_cast<bool>(storage.storage), "resolver storage handle is populated");
+    if (!storage.ok() || !storage.storage)
     {
-        std::cerr << "FAIL: runtime not usable, aborting: " << runtime.status.message << '\n';
+        std::cerr << "FAIL: storage not usable, aborting: " << storage.status.message << '\n';
         std::filesystem::remove_all(root);
         return EXIT_FAILURE;
     }
 
     PlugRegistry::GetInstance().RegisterPlugins(pluginResourceDirectory);
-    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(runtime.runtime, "ovstorage-usdz-http-smoke");
+    auto context = ovstorage::usd_resolver::makeOpenUsdResolverContext(storage.storage, "ovstorage-usdz-http-smoke");
 
     // Stage-level composition: the outer USDZ is fetched through
     // ovstorage-plugin-http, materialized under a bridge-owned lease, then
@@ -312,13 +316,13 @@ int main(int argc, char** argv)
         stage.Reset();
     }
 
-    // Binder dtor has run. Drop the context (which pins the runtime
-    // via OpenUsdResolverContext) and then the runtime shared_ptr.
-    // The runtime no longer manages a scoped cache root — it holds
+    // Binder dtor has run. Drop the context (which pins the storage
+    // via OpenUsdResolverContext) and then the storage shared_ptr.
+    // The storage no longer manages a scoped cache root — it holds
     // bridges whose leases the ovstorage runtime GCs — so there is no
     // resolver-owned directory to check for cleanup.
     context = PXR_NS::ArResolverContext();
-    runtime.runtime.reset();
+    storage.storage.reset();
 
     // Post-teardown: nothing should remain in the process's temp
     // directory that this smoke's fallback bridge leased. The concrete

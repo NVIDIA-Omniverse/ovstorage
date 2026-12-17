@@ -3,6 +3,8 @@
 
 #![doc = include_str!("../README.md")]
 
+#[macro_use]
+mod output;
 mod commands;
 mod interrupt;
 mod session;
@@ -46,21 +48,6 @@ pub(crate) enum Command {
     /// The id in the first column is the selector other connection commands take.
     #[command(aliases = ["connections"])]
     ListConnections,
-    /// Show local cache status (requires OVSTORAGE_CACHE_ROOT + OVSTORAGE_STATE_ROOT).
-    CacheStatus,
-    /// Run the cache crash-recovery sweep in dry-run mode and print the
-    /// counts that would be touched (no mutations).
-    CacheDoctor,
-    /// Force a cache eviction pass against the configured byte budget.
-    /// Equivalent to the implicit eviction triggered by `put`, but
-    /// runnable on demand so operators can reclaim space without a
-    /// write.
-    CacheGc,
-    /// Show detailed cache statistics: byte totals by state (CAS,
-    /// staging), entry counts, live process leases.
-    CacheStats,
-    /// Show local state status (requires OVSTORAGE_STATE_ROOT + OVSTORAGE_CACHE_ROOT).
-    StateStatus,
     /// Aggregate Stack diagnostic state into a single report.
     Doctor {
         /// Emit the report as a versioned JSON envelope on stdout.
@@ -71,6 +58,10 @@ pub(crate) enum Command {
     #[command(alias = "info")]
     Stat {
         address: String,
+        /// Emit metadata as a JSON object.
+        #[arg(long)]
+        json: bool,
+        /// Request size, modification time, etag, permissions and last writer.
         #[arg(long)]
         full_metadata: bool,
         /// Ask the backend for the address that names this version of the object, paying for the lookup where it is not free.
@@ -89,7 +80,7 @@ pub(crate) enum Command {
         range: Option<String>,
         /// Etag precondition: refuse the read unless the target's
         /// current etag matches. Opaque token from a prior `stat` /
-        /// read; mismatch surfaces as `ObjectModified`.
+        /// read; mismatch surfaces as `PreconditionFailed`.
         #[arg(long, value_name = "ETAG")]
         if_match: Option<String>,
     },
@@ -131,15 +122,15 @@ pub(crate) enum Command {
         prefix: Option<String>,
         #[arg(long)]
         recursive: bool,
+        /// Request size, modification time, etag, permissions and last writer.
         #[arg(long)]
         full_metadata: bool,
         /// Ask the backend for the address that names this version of the object, paying for the lookup where it is not free.
         #[arg(long)]
         versioned_address: bool,
+        /// Stop after this many streamed entries. Table output otherwise has a 10,000-entry collection limit.
         #[arg(long)]
         max_results: Option<u32>,
-        #[arg(long)]
-        page_token: Option<String>,
         /// Output format: 'human' (one address per line) or 'table' (aligned columns).
         #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
         format: OutputFormat,
@@ -170,10 +161,9 @@ pub(crate) enum Command {
     #[command(alias = "versions")]
     ListVersions {
         address: String,
+        /// Stop after this many streamed versions. Table output otherwise has a 10,000-entry collection limit.
         #[arg(long)]
         max_results: Option<u32>,
-        #[arg(long)]
-        page_token: Option<String>,
         /// Output format: 'human' (one address per line) or 'table' (aligned columns).
         #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
         format: OutputFormat,
@@ -302,6 +292,16 @@ pub(crate) enum Command {
     /// Works for a connection that publishes no route — one parked in
     /// `AwaitingAuth`, or refused into `AuthFailed` — which is the case
     /// `list-routes` cannot show and an operator most often needs to clear.
+    /// Removal does not guarantee that the durable credential was deleted:
+    /// deletion may be skipped when another live connection shares its stable
+    /// id, or a durable delete failure is recorded without failing removal.
+    /// Successful deletion does not revoke tokens already issued: they remain
+    /// valid at the identity provider until they expire, and other processes
+    /// on this machine may keep serving until their access tokens expire or the
+    /// server rejects them. Use the provider's revocation or account tools to
+    /// invalidate credentials there.
+    /// When deletion runs and succeeds, the stored credential is gone from
+    /// this machine.
     Disconnect {
         /// Connection id (the first column of `list-connections`) or display
         /// name. The id wins when a display name is spelled like one.
@@ -340,9 +340,6 @@ pub(crate) enum Command {
         /// Skip metadata-only changes.
         #[arg(long)]
         no_metadata_changes: bool,
-        /// Resume from a cursor emitted earlier.
-        #[arg(long, value_name = "CURSOR")]
-        since: Option<String>,
     },
 }
 
@@ -511,18 +508,22 @@ pub(crate) async fn dispatch(
         Command::ListRoutes => commands::connect::list_routes(state, cancel).await?,
         Command::ListBackends => commands::connect::list_backends(state)?,
         Command::ListConnections => commands::connections::list(state, cancel).await?,
-        Command::CacheStatus => commands::cache::cache_status(state)?,
-        Command::CacheDoctor => commands::cache::cache_doctor(state)?,
-        Command::CacheGc => commands::cache::cache_gc(state)?,
-        Command::CacheStats => commands::cache::cache_stats(state)?,
-        Command::StateStatus => commands::cache::state_status(state)?,
         Command::Doctor { json } => commands::doctor::run(state.stack.clone(), json).await?,
         Command::Stat {
             address,
             full_metadata,
             versioned_address,
+            json,
         } => {
-            commands::files::stat(state, &address, full_metadata, versioned_address, cancel).await?
+            commands::files::stat(
+                state,
+                &address,
+                full_metadata,
+                versioned_address,
+                json,
+                cancel,
+            )
+            .await?
         }
         Command::Read {
             address,
@@ -571,7 +572,6 @@ pub(crate) async fn dispatch(
             full_metadata,
             versioned_address,
             max_results,
-            page_token,
             format,
         } => {
             commands::directory::list(
@@ -582,7 +582,6 @@ pub(crate) async fn dispatch(
                     full_metadata,
                     versioned_address,
                     max_results,
-                    page_token,
                     format,
                 },
                 cancel,
@@ -610,12 +609,8 @@ pub(crate) async fn dispatch(
         Command::ListVersions {
             address,
             max_results,
-            page_token,
             format,
-        } => {
-            commands::files::list_versions(state, &address, max_results, page_token, format, cancel)
-                .await?
-        }
+        } => commands::files::list_versions(state, &address, max_results, format, cancel).await?,
         Command::GetLatestVersion { address } => {
             commands::files::get_latest_version(state, &address, cancel).await?
         }
@@ -712,14 +707,12 @@ pub(crate) async fn dispatch(
             prefix,
             recursive,
             no_metadata_changes,
-            since,
         } => {
             commands::directory::watch_directory(
                 state,
                 &prefix,
                 recursive,
                 no_metadata_changes,
-                since.as_deref(),
                 cancel,
             )
             .await?
@@ -781,7 +774,7 @@ async fn build_stack(
 }
 
 pub(crate) fn load_runtime_factories() -> ovstorage::Result<Vec<ovstorage::LoadedLayerFactory>> {
-    ovstorage::init_auth_substrate(Some(&cli_auth_state_root()))?;
+    ovstorage::init_auth_substrate(Some(&cli_auth_state_root()?))?;
 
     // SAFETY: dlopen runs platform loader hooks; the user/operator controls
     // `OVSTORAGE_PLUGIN_DIR` and the binary's install dir.
@@ -792,7 +785,7 @@ pub(crate) fn load_runtime_factories() -> ovstorage::Result<Vec<ovstorage::Loade
     Ok(factories)
 }
 
-fn cli_auth_state_root() -> PathBuf {
+fn cli_auth_state_root() -> ovstorage::Result<PathBuf> {
     ovstorage::auth::default_state_root()
 }
 
@@ -823,7 +816,9 @@ pub(crate) fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::CredentialUnavailable => "CredentialUnavailable",
         ErrorCode::CredentialExpired => "CredentialExpired",
         ErrorCode::PartialCompletion => "PartialCompletion",
+        ErrorCode::ReadCapExceeded => "ReadCapExceeded",
         ErrorCode::CommitAmbiguous => "CommitAmbiguous",
+        ErrorCode::NetworkFilesystemRefused => "NetworkFilesystemRefused",
         _ => "Error",
     }
 }
@@ -876,6 +871,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cache_commands_are_not_subcommands() {
+        for name in [
+            "cache-status",
+            "cache-stats",
+            "state-status",
+            "cache-doctor",
+            "cache-gc",
+        ] {
+            match Cli::try_parse_from(["ovstorage", name]) {
+                Err(error) => assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand),
+                Ok(_) => panic!("{name} parsed as a command"),
+            }
+        }
+    }
+
+    #[test]
     fn init_parses_with_default_path_and_force_flag() {
         let cli = Cli::try_parse_from(["ovstorage", "init"]).unwrap();
         match cli.command.unwrap() {
@@ -894,6 +905,22 @@ mod tests {
             }
             _ => panic!("expected init command"),
         }
+    }
+
+    #[test]
+    fn stat_parses_json_flag() {
+        for name in ["stat", "info"] {
+            let cli = Cli::try_parse_from(["ovstorage", name, "file:///tmp/x", "--json"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Stat { json: true, .. })
+            ));
+        }
+        let cli = Cli::try_parse_from(["ovstorage", "stat", "file:///tmp/x"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Stat { json: false, .. })
+        ));
     }
 
     #[test]
@@ -920,6 +947,7 @@ mod tests {
                 address,
                 full_metadata,
                 versioned_address,
+                ..
             } => {
                 assert_eq!(address, "file:///tmp/a.bin");
                 assert!(full_metadata);
@@ -965,6 +993,95 @@ mod tests {
             }
             _ => panic!("expected list command"),
         }
+
+        assert!(
+            Cli::try_parse_from([
+                "ovstorage",
+                "list",
+                "file:///tmp/",
+                "--page-token",
+                "opaque",
+            ])
+            .is_err(),
+            "directory listing must not expose backend continuation tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn stat_and_list_forward_the_legacy_metadata_fields() {
+        use ovstorage::{
+            BackendFactory, InfoFields, Layer, LayerKindDescriptor, ListRequest, ListStream,
+            ObjectInfo, Request, Stack, StatRequest, layers::FileBackendFactory,
+        };
+
+        #[derive(Default)]
+        struct FieldProbe(std::sync::Mutex<Vec<InfoFields>>);
+
+        #[async_trait::async_trait]
+        impl Layer for FieldProbe {
+            fn name(&self) -> &str {
+                "file"
+            }
+
+            fn descriptor(&self) -> LayerKindDescriptor {
+                FileBackendFactory.descriptor()
+            }
+
+            async fn stat(
+                &self,
+                request: Request<StatRequest>,
+                _: Option<CancellationToken>,
+            ) -> ovstorage::Result<ObjectInfo> {
+                self.0.lock().unwrap().push(request.input.options.fields);
+                Err(Error::new(ErrorCode::NotFound, "missing probe target"))
+            }
+
+            async fn list_stream(
+                &self,
+                request: Request<ListRequest>,
+                _: Option<CancellationToken>,
+            ) -> ovstorage::Result<ListStream> {
+                self.0.lock().unwrap().push(request.input.options.fields);
+                Err(Error::new(ErrorCode::NotFound, "missing probe target"))
+            }
+        }
+
+        let probe = Arc::new(FieldProbe::default());
+        let stack = Stack::builder("file")
+            .attach("file", probe.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut state = session::SessionState::build(Arc::new(stack), Default::default())
+            .await
+            .unwrap();
+        let legacy_fields = InfoFields::SIZE
+            | InfoFields::MTIME
+            | InfoFields::ETAG
+            | InfoFields::PERMISSIONS
+            | InfoFields::MODIFIED_BY;
+        for name in ["stat", "list"] {
+            for with_flag in [false, true] {
+                let mut args = vec!["ovstorage", name, "file:///missing/"];
+                if with_flag {
+                    args.push("--full-metadata");
+                }
+                let command = Cli::try_parse_from(args).unwrap().command.unwrap();
+                let error = dispatch(command, &mut state, &CancellationToken::new())
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), ErrorCode::NotFound);
+            }
+        }
+        assert_eq!(
+            *probe.0.lock().unwrap(),
+            [
+                InfoFields::empty(),
+                legacy_fields,
+                InfoFields::empty(),
+                legacy_fields
+            ]
+        );
     }
 
     #[test]
@@ -1025,9 +1142,18 @@ mod tests {
     }
 
     #[test]
+    fn read_cap_exceeded_has_its_own_error_name() {
+        assert_eq!(
+            error_code_name(ErrorCode::ReadCapExceeded),
+            "ReadCapExceeded"
+        );
+    }
+
+    #[test]
     fn exit_code_falls_through_to_one() {
         assert_eq!(exit_code(ErrorCode::Internal), 1);
         assert_eq!(exit_code(ErrorCode::NoRoute), 1);
+        assert_eq!(exit_code(ErrorCode::ReadCapExceeded), 1);
     }
 
     #[test]

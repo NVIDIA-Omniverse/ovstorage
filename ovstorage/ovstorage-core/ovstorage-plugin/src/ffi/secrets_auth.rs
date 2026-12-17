@@ -96,6 +96,8 @@ pub enum SecretValueTag {
     SystemIdentity = 4,
 }
 
+abi_discriminant!(SecretValueTag: u32 { Bytes, OAuthToken, File, MtlsCertPair, SystemIdentity });
+
 /// `SecretValue::OAuthToken` payload.
 #[repr(C)]
 #[derive(Debug)]
@@ -121,7 +123,10 @@ unsafe impl Send for SecretValueMtlsCertPair {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct SecretValue {
-    pub tag: SecretValueTag,
+    /// A [`SecretValueTag`] discriminant. A plugin writes it in the
+    /// credentials of `AuthEvent::Succeeded`; the host writes it in a
+    /// `SecretBundle`.
+    pub tag: u32,
     pub bytes: core::mem::MaybeUninit<SecretBytes>,
     pub oauth_token: core::mem::MaybeUninit<SecretValueOAuthToken>,
     pub file: core::mem::MaybeUninit<SecretBytes>,
@@ -133,7 +138,7 @@ unsafe impl Send for SecretValue {}
 impl SecretValue {
     pub fn from_bytes(value: SecretBytes) -> Self {
         Self {
-            tag: SecretValueTag::Bytes,
+            tag: SecretValueTag::Bytes.to_raw(),
             bytes: core::mem::MaybeUninit::new(value),
             oauth_token: core::mem::MaybeUninit::uninit(),
             file: core::mem::MaybeUninit::uninit(),
@@ -143,7 +148,7 @@ impl SecretValue {
 
     pub fn from_oauth(value: SecretValueOAuthToken) -> Self {
         Self {
-            tag: SecretValueTag::OAuthToken,
+            tag: SecretValueTag::OAuthToken.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             oauth_token: core::mem::MaybeUninit::new(value),
             file: core::mem::MaybeUninit::uninit(),
@@ -153,7 +158,7 @@ impl SecretValue {
 
     pub fn from_file(value: SecretBytes) -> Self {
         Self {
-            tag: SecretValueTag::File,
+            tag: SecretValueTag::File.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             oauth_token: core::mem::MaybeUninit::uninit(),
             file: core::mem::MaybeUninit::new(value),
@@ -163,7 +168,7 @@ impl SecretValue {
 
     pub fn from_mtls_cert_pair(value: SecretValueMtlsCertPair) -> Self {
         Self {
-            tag: SecretValueTag::MtlsCertPair,
+            tag: SecretValueTag::MtlsCertPair.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             oauth_token: core::mem::MaybeUninit::uninit(),
             file: core::mem::MaybeUninit::uninit(),
@@ -173,7 +178,7 @@ impl SecretValue {
 
     pub fn system_identity() -> Self {
         Self {
-            tag: SecretValueTag::SystemIdentity,
+            tag: SecretValueTag::SystemIdentity.to_raw(),
             bytes: core::mem::MaybeUninit::uninit(),
             oauth_token: core::mem::MaybeUninit::uninit(),
             file: core::mem::MaybeUninit::uninit(),
@@ -185,12 +190,14 @@ impl SecretValue {
 impl Drop for SecretValue {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                SecretValueTag::Bytes => self.bytes.assume_init_drop(),
-                SecretValueTag::OAuthToken => self.oauth_token.assume_init_drop(),
-                SecretValueTag::File => self.file.assume_init_drop(),
-                SecretValueTag::MtlsCertPair => self.mtls_cert_pair.assume_init_drop(),
-                SecretValueTag::SystemIdentity => {}
+            match SecretValueTag::from_raw(self.tag) {
+                Some(SecretValueTag::Bytes) => self.bytes.assume_init_drop(),
+                Some(SecretValueTag::OAuthToken) => self.oauth_token.assume_init_drop(),
+                Some(SecretValueTag::File) => self.file.assume_init_drop(),
+                Some(SecretValueTag::MtlsCertPair) => self.mtls_cert_pair.assume_init_drop(),
+                Some(SecretValueTag::SystemIdentity) => {}
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
@@ -309,12 +316,23 @@ pub enum AuthReasonTag {
     Unknown = 6,
 }
 
+abi_discriminant!(AuthReasonTag: u32 {
+    NeverAuthenticated,
+    RefreshTokenExpired,
+    RefreshTokenRevoked,
+    CredentialsRotated,
+    ManuallyRequested,
+    BackendUnreachable,
+    Unknown,
+});
+
 /// Why a connection is awaiting authentication. `Unknown` carries a
 /// free-form details string.
 #[repr(C)]
 #[derive(Debug)]
 pub struct AuthReason {
-    pub tag: AuthReasonTag,
+    /// An [`AuthReasonTag`] discriminant.
+    pub tag: u32,
     pub unknown_details: core::mem::MaybeUninit<Str>,
 }
 
@@ -323,43 +341,43 @@ unsafe impl Send for AuthReason {}
 impl AuthReason {
     pub fn never_authenticated() -> Self {
         Self {
-            tag: AuthReasonTag::NeverAuthenticated,
+            tag: AuthReasonTag::NeverAuthenticated.to_raw(),
             unknown_details: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn refresh_token_expired() -> Self {
         Self {
-            tag: AuthReasonTag::RefreshTokenExpired,
+            tag: AuthReasonTag::RefreshTokenExpired.to_raw(),
             unknown_details: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn refresh_token_revoked() -> Self {
         Self {
-            tag: AuthReasonTag::RefreshTokenRevoked,
+            tag: AuthReasonTag::RefreshTokenRevoked.to_raw(),
             unknown_details: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn credentials_rotated() -> Self {
         Self {
-            tag: AuthReasonTag::CredentialsRotated,
+            tag: AuthReasonTag::CredentialsRotated.to_raw(),
             unknown_details: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn manually_requested() -> Self {
         Self {
-            tag: AuthReasonTag::ManuallyRequested,
+            tag: AuthReasonTag::ManuallyRequested.to_raw(),
             unknown_details: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn backend_unreachable() -> Self {
         Self {
-            tag: AuthReasonTag::BackendUnreachable,
+            tag: AuthReasonTag::BackendUnreachable.to_raw(),
             unknown_details: core::mem::MaybeUninit::uninit(),
         }
     }
     pub fn unknown(details: Str) -> Self {
         Self {
-            tag: AuthReasonTag::Unknown,
+            tag: AuthReasonTag::Unknown.to_raw(),
             unknown_details: core::mem::MaybeUninit::new(details),
         }
     }
@@ -367,7 +385,7 @@ impl AuthReason {
 
 impl Drop for AuthReason {
     fn drop(&mut self) {
-        if let AuthReasonTag::Unknown = self.tag {
+        if let Some(AuthReasonTag::Unknown) = AuthReasonTag::from_raw(self.tag) {
             unsafe {
                 self.unknown_details.assume_init_drop();
             }
@@ -380,7 +398,8 @@ impl Drop for AuthReason {
 #[repr(C)]
 #[derive(Debug)]
 pub struct AuthAttemptError {
-    pub code: ErrorCode,
+    /// An [`ErrorCode`] discriminant.
+    pub code: u32,
     pub message: Str,
 }
 
@@ -406,6 +425,13 @@ pub enum ConnectionAuthStateTag {
     Anonymous = 3,
 }
 
+abi_discriminant!(ConnectionAuthStateTag: u32 {
+    Authenticated,
+    AwaitingAuth,
+    AuthFailed,
+    Anonymous,
+});
+
 /// `ConnectionAuthState::Authenticated` payload.
 #[repr(C)]
 #[derive(Debug)]
@@ -430,7 +456,8 @@ unsafe impl Send for ConnectionAuthStateAwaitingAuth {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct ConnectionAuthStateAuthFailed {
-    pub error_code: ErrorCode,
+    /// An [`ErrorCode`] discriminant.
+    pub error_code: u32,
     pub error_message: Str,
     pub attempts: u32,
 }
@@ -441,7 +468,8 @@ unsafe impl Send for ConnectionAuthStateAuthFailed {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct ConnectionAuthState {
-    pub tag: ConnectionAuthStateTag,
+    /// A [`ConnectionAuthStateTag`] discriminant.
+    pub tag: u32,
     pub authenticated: core::mem::MaybeUninit<ConnectionAuthStateAuthenticated>,
     pub awaiting_auth: core::mem::MaybeUninit<ConnectionAuthStateAwaitingAuth>,
     pub auth_failed: core::mem::MaybeUninit<ConnectionAuthStateAuthFailed>,
@@ -452,7 +480,7 @@ unsafe impl Send for ConnectionAuthState {}
 impl ConnectionAuthState {
     pub fn from_authenticated(value: ConnectionAuthStateAuthenticated) -> Self {
         Self {
-            tag: ConnectionAuthStateTag::Authenticated,
+            tag: ConnectionAuthStateTag::Authenticated.to_raw(),
             authenticated: core::mem::MaybeUninit::new(value),
             awaiting_auth: core::mem::MaybeUninit::uninit(),
             auth_failed: core::mem::MaybeUninit::uninit(),
@@ -460,7 +488,7 @@ impl ConnectionAuthState {
     }
     pub fn from_awaiting_auth(value: ConnectionAuthStateAwaitingAuth) -> Self {
         Self {
-            tag: ConnectionAuthStateTag::AwaitingAuth,
+            tag: ConnectionAuthStateTag::AwaitingAuth.to_raw(),
             authenticated: core::mem::MaybeUninit::uninit(),
             awaiting_auth: core::mem::MaybeUninit::new(value),
             auth_failed: core::mem::MaybeUninit::uninit(),
@@ -468,7 +496,7 @@ impl ConnectionAuthState {
     }
     pub fn from_auth_failed(value: ConnectionAuthStateAuthFailed) -> Self {
         Self {
-            tag: ConnectionAuthStateTag::AuthFailed,
+            tag: ConnectionAuthStateTag::AuthFailed.to_raw(),
             authenticated: core::mem::MaybeUninit::uninit(),
             awaiting_auth: core::mem::MaybeUninit::uninit(),
             auth_failed: core::mem::MaybeUninit::new(value),
@@ -476,7 +504,7 @@ impl ConnectionAuthState {
     }
     pub fn anonymous() -> Self {
         Self {
-            tag: ConnectionAuthStateTag::Anonymous,
+            tag: ConnectionAuthStateTag::Anonymous.to_raw(),
             authenticated: core::mem::MaybeUninit::uninit(),
             awaiting_auth: core::mem::MaybeUninit::uninit(),
             auth_failed: core::mem::MaybeUninit::uninit(),
@@ -487,17 +515,27 @@ impl ConnectionAuthState {
 impl Drop for ConnectionAuthState {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                ConnectionAuthStateTag::Authenticated => self.authenticated.assume_init_drop(),
-                ConnectionAuthStateTag::AwaitingAuth => self.awaiting_auth.assume_init_drop(),
-                ConnectionAuthStateTag::AuthFailed => self.auth_failed.assume_init_drop(),
-                ConnectionAuthStateTag::Anonymous => {}
+            match ConnectionAuthStateTag::from_raw(self.tag) {
+                Some(ConnectionAuthStateTag::Authenticated) => {
+                    self.authenticated.assume_init_drop()
+                }
+                Some(ConnectionAuthStateTag::AwaitingAuth) => self.awaiting_auth.assume_init_drop(),
+                Some(ConnectionAuthStateTag::AuthFailed) => self.auth_failed.assume_init_drop(),
+                Some(ConnectionAuthStateTag::Anonymous) => {}
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }
 }
 
 /// Connection — a configured backend instance plus its auth state.
+///
+/// Tail-appended fields grow this struct and its by-value embeddings in
+/// `Optional<Connection>`, `List<Connection>`, and `AuthEventSucceeded`.
+/// In particular, the element stride of `List<Connection>` changes. There is
+/// no `struct_size` prefix or `_reserved` tail; an exact `abi_version` match
+/// is the only guard against reading a producer with a different layout.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Connection {
@@ -517,33 +555,53 @@ pub struct Connection {
     /// composite sets the INTERNAL child's name, never its outer host name.
     /// Absent means the plugin declines to attribute the row, and the host fills
     /// it from the sole `owned_targets` entry where there is one.
-    ///
-    /// APPENDED AT THE TAIL, so every prior field keeps its offset. Unlike
-    /// `RootInfo`, this struct carries no `struct_size` prefix and no
-    /// `_reserved` tail, so the `Optional<Str>` GROWS it by 24 bytes — and it is
-    /// embedded BY VALUE in `Optional<Connection>`, `List<Connection>` and
-    /// `AuthEventSucceeded`, so the snapshot, the change stream and the
-    /// auth-event stream grow with it and a connection list's element stride
-    /// changes. No `struct_size` check anywhere covers that; the exact
-    /// `abi_version` match is what rejects a producer built against the earlier
-    /// layout. The `layout_is_frozen` assertion below pins the tail position.
     pub owning_target: Optional<Str>,
+    /// Stored value of `AttributePatch.access_mode`, never a proxy default.
+    /// `present == false` means the plugin reports no stored value; it does
+    /// not say whether the plugin accepts this patch field.
+    pub access_mode: Optional<Str>,
+    /// Stored value of `AttributePatch.visible`, never a proxy default.
+    /// `present == false` means the plugin reports no stored value; it does
+    /// not say whether the plugin accepts this patch field.
+    /// A present value is 0 for false or 1 for true; other bytes are rejected.
+    pub visible: Optional<u8>,
+    /// The normalized credential realm the connection signs in to
+    /// (`discovery:<root>/`, `nucleus:<server>/`, `oidc:<issuer>/`).
+    /// `present == false` means the connection names no realm. Hosts answer
+    /// a token request by realm from this field.
+    pub realm: Optional<Str>,
 }
 
-/// Freeze the `#[repr(C)] Connection` binary layout: `owning_target` is the tail
-/// field, appended after `user_metadata`. There is no `_reserved` budget to
-/// spend here and no `struct_size` prefix to detect a mismatch, so the size is
-/// NOT invariant across this append and nothing but the exact `abi_version`
-/// match protects a mixed build. What this asserts is that the field stays at
-/// the tail: if a future edit shifts it or inserts ahead of it, this fails to
-/// compile — forcing a deliberate `OVSTORAGE_PLUGIN_ABI_V2_VERSION` decision.
+/// Pin the `#[repr(C)] Connection` tail: `owning_target` follows
+/// `user_metadata`, then `access_mode`, `visible`, and `realm` follow in order.
+/// Appending fields grows the struct and its by-value embeddings; no
+/// `struct_size` covers them. Only an exact `abi_version` match protects a
+/// mixed build. Shifting these offsets fails compilation and requires a
+/// deliberate `OVSTORAGE_PLUGIN_ABI_V2_VERSION` decision.
 /// cbindgen:ignore
 const _: () = {
     assert!(core::mem::size_of::<Optional<Str>>() == 24);
+    assert!(core::mem::size_of::<Optional<u8>>() == 2);
+    assert!(core::mem::offset_of!(Optional<u8>, value) == 1);
     assert!(
         core::mem::offset_of!(Connection, owning_target)
             == core::mem::offset_of!(Connection, user_metadata)
                 + core::mem::size_of::<KeyValueList>()
+    );
+    assert!(
+        core::mem::offset_of!(Connection, access_mode)
+            == core::mem::offset_of!(Connection, owning_target)
+                + core::mem::size_of::<Optional<Str>>()
+    );
+    assert!(
+        core::mem::offset_of!(Connection, visible)
+            == core::mem::offset_of!(Connection, access_mode)
+                + core::mem::size_of::<Optional<Str>>()
+    );
+    assert!(
+        core::mem::offset_of!(Connection, realm)
+            == (core::mem::offset_of!(Connection, visible) + core::mem::size_of::<Optional<u8>>())
+                .next_multiple_of(core::mem::align_of::<Optional<Str>>())
     );
 };
 
@@ -578,6 +636,15 @@ pub enum AuthEventTag {
     Failed = 4,
     Cancelled = 5,
 }
+
+abi_discriminant!(AuthEventTag: u32 {
+    OpenBrowser,
+    DeviceCode,
+    Progress,
+    Succeeded,
+    Failed,
+    Cancelled,
+});
 
 /// `AuthEvent::OpenBrowser` payload.
 #[repr(C)]
@@ -614,7 +681,8 @@ unsafe impl Send for AuthEventProgress {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct AuthEventFailed {
-    pub error_code: ErrorCode,
+    /// An [`ErrorCode`] discriminant.
+    pub error_code: u32,
     pub error_message: Str,
 }
 
@@ -635,7 +703,8 @@ unsafe impl Send for AuthEventSucceeded {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct AuthEvent {
-    pub tag: AuthEventTag,
+    /// An [`AuthEventTag`] discriminant.
+    pub tag: u32,
     pub open_browser: core::mem::MaybeUninit<AuthEventOpenBrowser>,
     pub device_code: core::mem::MaybeUninit<AuthEventDeviceCode>,
     pub progress: core::mem::MaybeUninit<AuthEventProgress>,
@@ -648,7 +717,7 @@ unsafe impl Send for AuthEvent {}
 impl AuthEvent {
     pub fn from_open_browser(value: AuthEventOpenBrowser) -> Self {
         Self {
-            tag: AuthEventTag::OpenBrowser,
+            tag: AuthEventTag::OpenBrowser.to_raw(),
             open_browser: core::mem::MaybeUninit::new(value),
             device_code: core::mem::MaybeUninit::uninit(),
             progress: core::mem::MaybeUninit::uninit(),
@@ -658,7 +727,7 @@ impl AuthEvent {
     }
     pub fn from_device_code(value: AuthEventDeviceCode) -> Self {
         Self {
-            tag: AuthEventTag::DeviceCode,
+            tag: AuthEventTag::DeviceCode.to_raw(),
             open_browser: core::mem::MaybeUninit::uninit(),
             device_code: core::mem::MaybeUninit::new(value),
             progress: core::mem::MaybeUninit::uninit(),
@@ -668,7 +737,7 @@ impl AuthEvent {
     }
     pub fn from_progress(value: AuthEventProgress) -> Self {
         Self {
-            tag: AuthEventTag::Progress,
+            tag: AuthEventTag::Progress.to_raw(),
             open_browser: core::mem::MaybeUninit::uninit(),
             device_code: core::mem::MaybeUninit::uninit(),
             progress: core::mem::MaybeUninit::new(value),
@@ -678,7 +747,7 @@ impl AuthEvent {
     }
     pub fn from_succeeded(value: AuthEventSucceeded) -> Self {
         Self {
-            tag: AuthEventTag::Succeeded,
+            tag: AuthEventTag::Succeeded.to_raw(),
             open_browser: core::mem::MaybeUninit::uninit(),
             device_code: core::mem::MaybeUninit::uninit(),
             progress: core::mem::MaybeUninit::uninit(),
@@ -688,7 +757,7 @@ impl AuthEvent {
     }
     pub fn from_failed(value: AuthEventFailed) -> Self {
         Self {
-            tag: AuthEventTag::Failed,
+            tag: AuthEventTag::Failed.to_raw(),
             open_browser: core::mem::MaybeUninit::uninit(),
             device_code: core::mem::MaybeUninit::uninit(),
             progress: core::mem::MaybeUninit::uninit(),
@@ -698,7 +767,7 @@ impl AuthEvent {
     }
     pub fn cancelled() -> Self {
         Self {
-            tag: AuthEventTag::Cancelled,
+            tag: AuthEventTag::Cancelled.to_raw(),
             open_browser: core::mem::MaybeUninit::uninit(),
             device_code: core::mem::MaybeUninit::uninit(),
             progress: core::mem::MaybeUninit::uninit(),
@@ -711,13 +780,15 @@ impl AuthEvent {
 impl Drop for AuthEvent {
     fn drop(&mut self) {
         unsafe {
-            match self.tag {
-                AuthEventTag::OpenBrowser => self.open_browser.assume_init_drop(),
-                AuthEventTag::DeviceCode => self.device_code.assume_init_drop(),
-                AuthEventTag::Progress => self.progress.assume_init_drop(),
-                AuthEventTag::Succeeded => self.succeeded.assume_init_drop(),
-                AuthEventTag::Failed => self.failed.assume_init_drop(),
-                AuthEventTag::Cancelled => {}
+            match AuthEventTag::from_raw(self.tag) {
+                Some(AuthEventTag::OpenBrowser) => self.open_browser.assume_init_drop(),
+                Some(AuthEventTag::DeviceCode) => self.device_code.assume_init_drop(),
+                Some(AuthEventTag::Progress) => self.progress.assume_init_drop(),
+                Some(AuthEventTag::Succeeded) => self.succeeded.assume_init_drop(),
+                Some(AuthEventTag::Failed) => self.failed.assume_init_drop(),
+                Some(AuthEventTag::Cancelled) => {}
+                // An unknown tag selects no initialized slot: release nothing.
+                None => {}
             }
         }
     }

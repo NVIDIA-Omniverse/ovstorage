@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ovstorage::{
-    ConnectionRequest, SecretBundle, SecretBytes, SecretValue, Stack, StackConfig, Url,
-    config_value_from_toml, resolve_env_refs,
+    ConnectionRequest, ContentCacheTable, SecretBundle, SecretBytes, SecretValue, Stack,
+    StackConfig, Url, config_value_from_toml, resolve_env_refs,
 };
 
 pub struct SessionConnection {
@@ -31,6 +31,8 @@ pub struct SessionConnection {
 pub struct SessionState {
     pub stack: Arc<Stack>,
     pub connections: Vec<SessionConnection>,
+    /// Global cache policy, independent of which layers appear in the live graph.
+    pub content_cache: Option<ContentCacheTable>,
     /// Current working address: relative paths typed by the user are resolved
     /// against this. `None` means there's no current directory and addresses
     /// must be absolute.
@@ -61,6 +63,7 @@ impl SessionState {
         Ok(Self {
             stack,
             connections,
+            content_cache: config.content_cache,
             pwd: None,
             interactive: false,
         })

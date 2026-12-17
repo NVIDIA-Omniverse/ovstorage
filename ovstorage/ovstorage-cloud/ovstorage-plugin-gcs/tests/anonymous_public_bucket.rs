@@ -331,19 +331,12 @@ async fn a_fallback_list_of_an_unconfigured_bucket_leaves_unsigned() {
     let server = ScriptedHttpServer::spawn(CannedHttpResponse::json("200 OK", PUBLIC_LIST_BODY));
     let layer = fallback_layer(server.endpoint()).await;
 
-    let page = layer
-        .list(
-            Request::new(ListRequest {
-                prefix: fallback_address("assets/"),
-                options: ListOptions::default(),
-            }),
-            None,
-        )
+    let page = layer_list(&layer, fallback_address("assets/"), ListOptions::default())
         .await
         .expect("a fallback list of a public bucket succeeds");
-    assert_eq!(page.items.len(), 2, "one object and one prefix");
+    assert_eq!(page.len(), 2, "one object and one prefix");
     assert_eq!(
-        page.items[0].address.as_str(),
+        page[0].address.as_str(),
         "gs://public-bkt/assets/teapot.usd"
     );
 
@@ -782,4 +775,17 @@ async fn a_copy_from_a_configured_root_into_a_fallback_root_is_refused_before_an
         configured.hits() >= 1,
         "the refusal is specific to the fallback end"
     );
+}
+
+/// Open the listing stream through `layer` and drain it, so a refusal at open
+/// and a refusal on the first entry surface the same way.
+async fn layer_list(
+    layer: &LayerHandle,
+    prefix: ovstorage_plugin::Url,
+    options: ListOptions,
+) -> ovstorage_plugin::Result<Vec<ovstorage_plugin::ObjectInfo>> {
+    let stream = layer
+        .list_stream(Request::new(ListRequest { prefix, options }), None)
+        .await?;
+    ovstorage_plugin::collect_complete_list_stream(stream, usize::MAX).await
 }

@@ -21,6 +21,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use ovstorage_plugin::connection::{ConnectionSet, ProbeOutcome};
+use ovstorage_plugin::content_cache::reqwest::parallel::LayerPartLimits;
 use ovstorage_plugin::fallback::{
     ANONYMOUS_FALLBACK_KEY, decode_anonymous_fallback, is_anonymous_fallback_key, schemes_for_kind,
     split_anonymous_fallback_keys,
@@ -34,7 +35,8 @@ use crate::driver::GcsDriver;
 use crate::fallback::{FallbackPolicy, GcsSchemeFallback, SCHEME};
 use crate::promotion::{OperationEvidence, with_operation_evidence};
 use crate::{
-    GcsBackend, GcsConnectionConfig, build_http_client, gcs_capabilities, kind_descriptor,
+    GcsBackend, GcsConnectionConfig, build_control_http_client, build_http_clients,
+    gcs_capabilities, kind_descriptor,
 };
 
 /// `BackendFactory` the `ovstorage_layer_plugin!` macro instantiates. Holds
@@ -64,10 +66,14 @@ impl BackendFactory for GcsLayerFactory {
         config: &LayerConfig,
         cancel: Option<CancellationToken>,
     ) -> Result<LayerHandle> {
+        let mut config = config.clone();
+        let product_identity =
+            ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         // The fallback policy is split off FIRST: the static-connection seed
         // below treats any non-empty table as a connection, and a layer whose
         // only key is `anonymous_fallback = ["gs"]` describes no connection.
-        let (policy, connection) = split_anonymous_fallback_keys(config);
+        let (policy, mut connection) = split_anonymous_fallback_keys(&config);
+        let content_cache = ovstorage_plugin::content_cache::ContentCache::from_config(&config)?;
         let grant = decode_anonymous_fallback(&policy)?;
         let served = schemes_for_kind(&self.descriptor.kind);
         if let Some(scheme) = grant
@@ -90,18 +96,23 @@ impl BackendFactory for GcsLayerFactory {
         let fallback = if grant.contains(SCHEME) {
             Some(Arc::new(GcsSchemeFallback::new(
                 fallback_policy,
+                product_identity.token(),
                 &self.descriptor.kind,
                 self.descriptor.icon.clone(),
+                content_cache,
             )?))
         } else {
             None
         };
         let layer = Arc::new(GcsLayer {
+            product_identity,
             name: name.to_string(),
             descriptor: self.descriptor.clone(),
+            part_limits: LayerPartLimits::default(),
             connection_set: Arc::new(ConnectionSet::with_defaults()),
             state: RwLock::new(GcsLayerState {
                 instances: Vec::new(),
+                pending_roots: Vec::new(),
                 routes: build_routes(&[], fallback.as_ref()),
             }),
             fallback,
@@ -110,6 +121,15 @@ impl BackendFactory for GcsLayerFactory {
         // A non-empty connection table seeds one static connection (the
         // config-as-Stack path); runtime connections arrive via
         // `add_connection`.
+        if connection.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                ovstorage_plugin::content_cache::URL_KEY
+                    | ovstorage_plugin::content_cache::TLS_VERIFY_KEY
+            )
+        }) {
+            connection.clear();
+        }
         if !connection.is_empty() {
             let request = ConnectionRequest {
                 backend_kind: self.descriptor.kind.clone(),
@@ -138,6 +158,8 @@ impl BackendFactory for GcsLayerFactory {
 
 /// Native ABI-v2 `Layer` for the GCS backend.
 pub(crate) struct GcsLayer {
+    part_limits: LayerPartLimits,
+    product_identity: ovstorage_plugin::product_identity::ProductIdentity,
     name: String,
     descriptor: StorageBackendKindDescriptor,
     /// Owns connection identity + auth lifecycle (RFC-0066). The layer
@@ -158,7 +180,28 @@ pub(crate) struct GcsLayer {
 
 struct GcsLayerState {
     instances: Vec<Arc<GcsInstance>>,
+    pending_roots: Vec<Url>,
     routes: RouteTable<GcsRoute>,
+}
+
+/// Holds a runtime root across credential verification and route installation.
+/// Dropping an add future releases its reservation too.
+struct RootReservation<'a> {
+    state: &'a RwLock<GcsLayerState>,
+    root: Url,
+}
+
+impl Drop for RootReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.write();
+        if let Some(index) = state
+            .pending_roots
+            .iter()
+            .position(|root| address::same_node(root, &self.root))
+        {
+            state.pending_roots.swap_remove(index);
+        }
+    }
 }
 
 /// What a route-table hit binds to: a configured connection's instance, or the
@@ -311,21 +354,49 @@ fn build_routes(
 }
 
 impl GcsLayer {
-    /// Build a connection: parse the config, resolve+freeze the auth into an
-    /// [`GcsBackend`], hand a [`GcsDriver`] to the `ConnectionSet`
-    /// (which validates + owns the lifecycle), then publish the
-    /// config-derived root via `set_addresses`.
-    ///
-    /// Roots are published **unconditionally** (even for a parked
-    /// `AwaitingAuth` connection): they derive from config, not from an
-    /// auth-gated discovery, so callers can still locate and authenticate a
-    /// parked connection.
-    async fn instantiate_connection(
+    /// Reserve `root` for a runtime add, refusing it with `RouteConflict` when
+    /// one of this layer's live or in-flight connections already serves the
+    /// same node. The anonymous fallback is not an incumbent: the first tier
+    /// outranks it, and `install` evicts its cached backend for the bucket.
+    fn reserve_root(&self, root: &Url) -> Result<RootReservation<'_>> {
+        let mut state = self.state.write();
+        let occupied = state.instances.iter().any(|instance| {
+            instance
+                .roots
+                .iter()
+                .any(|info| address::same_node(&info.root, root))
+        }) || state
+            .pending_roots
+            .iter()
+            .any(|pending| address::same_node(pending, root));
+        if occupied {
+            return Err(Error::new(
+                ErrorCode::RouteConflict,
+                format!(
+                    "another connection already serves an address root on '{}'",
+                    origin_only(root)
+                ),
+            ));
+        }
+        state.pending_roots.push(root.clone());
+        Ok(RootReservation {
+            state: &self.state,
+            root: root.clone(),
+        })
+    }
+
+    /// Apply the host's product identity to a connection request, validate it
+    /// against this layer and return its parsed config. `add_connection` calls
+    /// this to learn the root before reserving it and hands the config on to
+    /// [`Self::instantiate_validated`], so a runtime add parses once; the seed
+    /// path takes both steps through [`Self::instantiate_connection`]. The
+    /// backend-kind, fallback-key and config-parse guards live here so their
+    /// `InvalidArgument` lands ahead of any `RouteConflict` or credential work.
+    fn validate_connection_config(
         &self,
-        request: ConnectionRequest,
-        source: ConnectionSource,
-        cancel: Option<CancellationToken>,
-    ) -> Result<Arc<GcsInstance>> {
+        request: &mut ConnectionRequest,
+    ) -> Result<GcsConnectionConfig> {
+        self.product_identity.apply(&mut request.config);
         if request.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -336,7 +407,39 @@ impl GcsLayer {
             ));
         }
         self.refuse_fallback_keys_on_connection(&request.config)?;
-        let config = GcsConnectionConfig::from_request(&request)?;
+        GcsConnectionConfig::from_request(request)
+    }
+
+    /// Validate `request`, then build its connection through
+    /// [`Self::instantiate_validated`].
+    async fn instantiate_connection(
+        &self,
+        mut request: ConnectionRequest,
+        source: ConnectionSource,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Arc<GcsInstance>> {
+        let config = self.validate_connection_config(&mut request)?;
+        self.instantiate_validated(request, config, source, cancel)
+            .await
+    }
+
+    /// Build a connection from a request [`Self::validate_connection_config`]
+    /// already parsed into `config`: resolve+freeze the auth into an
+    /// [`GcsBackend`], hand a [`GcsDriver`] to the `ConnectionSet`
+    /// (which validates + owns the lifecycle), then publish the
+    /// config-derived root via `set_addresses`.
+    ///
+    /// Roots are published **unconditionally** (even for a parked
+    /// `AwaitingAuth` connection): they derive from config, not from an
+    /// auth-gated discovery, so callers can still locate and authenticate a
+    /// parked connection.
+    async fn instantiate_validated(
+        &self,
+        request: ConnectionRequest,
+        config: GcsConnectionConfig,
+        source: ConnectionSource,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Arc<GcsInstance>> {
         self.warn_if_endpoint_is_instance_metadata(&config);
         let counter = self.next_instance_counter.fetch_add(1, Ordering::Relaxed);
         let backend_id = BackendId(format!("gcs:{}:{counter}", config.address_root));
@@ -347,10 +450,19 @@ impl GcsLayer {
         // registration. The DURABLE instance is
         // the one that installs the background refresh (the driver's
         // ephemeral verify backend deliberately does not).
-        let http = build_http_client()?;
+        let (http, cache_http) = build_http_clients(
+            config.content_cache.as_ref(),
+            config.product_token.as_deref(),
+        )?;
         let authenticator = Arc::new(Authenticator::new(&request.credentials, http.clone())?);
         authenticator.install_background_refresh(Authenticator::DEFAULT_REFRESH_INTERVAL);
-        let backend = Arc::new(GcsBackend::new(config.clone(), http, authenticator));
+        let backend = Arc::new(GcsBackend::new(
+            config.clone(),
+            http,
+            cache_http,
+            authenticator,
+            &self.part_limits,
+        ));
         let capabilities = gcs_capabilities(&config);
         let driver = Arc::new(GcsDriver::new(config.clone()));
 
@@ -371,6 +483,8 @@ impl GcsLayer {
                 last_attempt: None,
             },
             last_probed: None,
+            access_mode: None,
+            visible: None,
             user_metadata: UserMetadata::new(),
             // This layer owns the connection, and its instance name is the
             // `ConnectionKey::target` that reaches it -- the same name
@@ -378,6 +492,7 @@ impl GcsLayer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         // `ConnectionSet` validates (via the driver) and records auth state; a
         // soft obtain/verify failure parks the connection (`AwaitingAuth`)
@@ -421,6 +536,10 @@ impl GcsLayer {
             },
         };
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: address,
             display_name: None,
             layer_kind: self.descriptor.kind.clone(),
@@ -633,6 +752,17 @@ impl Layer for GcsLayer {
         vec![self.name.clone()]
     }
 
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let state = self.state.try_read()?;
+        Some(
+            state
+                .routes
+                .lookup_quiet(url)
+                .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
+                .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address")),
+        )
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
@@ -644,7 +774,7 @@ impl Layer for GcsLayer {
             .read()
             .routes
             .lookup(url)
-            .map(|(root, _)| root.clone())
+            .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
             .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
     }
 
@@ -831,101 +961,41 @@ impl Layer for GcsLayer {
         .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        // Pull the full set
-        // (no backend-side paging), fold flat directory markers / infer
-        // subdirectory kinds, then paginate the folded result so synthesized
-        // entries land on stable page boundaries.
-        let prefix = request.input.prefix.clone();
-        let options = request.input.options;
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let items = self
-            .recover(
-                &request.input.prefix,
-                cancel.clone(),
-                move |backend, target| {
-                    let options = backend_options.clone();
-                    let cancel = cancel.clone();
-                    async move { backend.list(target, options, cancel).await }
-                },
-            )
-            .await?;
-        // GCS is a flat namespace: never real directories.
-        let items = fold_markers_and_infer_subdir_kinds(&prefix, items, false, recursive);
-        paginate_list_items(items, max_results, page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
         let prefix = request.input.prefix;
-        let options = request.input.options;
-        if options.max_results.is_some() || options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let stream_cancel = cancel.clone();
-        let stream = self
-            .recover(&prefix, cancel.clone(), move |backend, target| {
-                let options = backend_options.clone();
-                let cancel = cancel.clone();
-                async move { backend.list_stream(target, options, cancel).await }
-            })
-            .await?;
-        // GCS is flat. Recursive requests are byte-sorted object items; the
-        // non-recursive items-then-prefixes order is preserved without a sort
-        // check by the mode-conditional incremental fold.
-        Ok(cancel_list_stream(
-            Box::pin(IncrementalListFold::new(stream, &prefix, false, recursive)),
-            stream_cancel,
-        ))
+        let backend_options = request.input.options;
+        self.recover(&prefix, cancel.clone(), move |backend, target| {
+            let options = backend_options.clone();
+            let cancel = cancel.clone();
+            async move {
+                backend
+                    .open_list_stream(target, options, cancel, true)
+                    .await
+            }
+        })
+        .await
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let options = request.input.options;
-        let items = self
-            .recover(
-                &request.input.address,
-                cancel.clone(),
-                move |backend, target| {
-                    let options = options.clone();
-                    let cancel = cancel.clone();
-                    async move { backend.list_versions(target, options, cancel).await }
-                },
-            )
-            .await?;
-        // Current behavior: the backend paginates natively and internally;
-        // the host never chained pages.
-        Ok(VersionPage {
-            items,
-            next_page_token: None,
-        })
+        self.recover(
+            &request.input.address,
+            cancel.clone(),
+            move |backend, target| {
+                let options = options.clone();
+                let cancel = cancel.clone();
+                async move { backend.list_versions(target, options, cancel).await }
+            },
+        )
+        .await
     }
 
     async fn get_latest_version(
@@ -962,7 +1032,7 @@ impl Layer for GcsLayer {
                 async move { backend.watch_directory(target, options, cancel).await }
             })
             .await?;
-        Ok(Box::new(
+        Ok(ChangeStream::from_iter(
             stream.map(|event| event.and_then(backend_change_to_change)),
         ))
     }
@@ -1133,7 +1203,8 @@ impl Layer for GcsLayer {
         // A probe is transient and side-effect-free: it validates the
         // prospective credentials but never registers the connection or
         // emits connection-change events.
-        let req = request.input.connection;
+        let mut req = request.input.connection;
+        self.product_identity.apply(&mut req.config);
         if req.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -1146,8 +1217,11 @@ impl Layer for GcsLayer {
         self.refuse_fallback_keys_on_connection(&req.config)?;
         let config = GcsConnectionConfig::from_request(&req)?;
         self.warn_if_endpoint_is_instance_metadata(&config);
-        let is_anonymous =
-            Authenticator::new(&req.credentials, build_http_client()?)?.is_anonymous();
+        let is_anonymous = Authenticator::new(
+            &req.credentials,
+            build_control_http_client(config.product_token.as_deref())?,
+        )?
+        .is_anonymous();
         let capabilities = gcs_capabilities(&config);
         let driver = Arc::new(GcsDriver::new(config.clone()));
         let now = SystemTime::now();
@@ -1166,6 +1240,8 @@ impl Layer for GcsLayer {
                 last_attempt: None,
             },
             last_probed: None,
+            access_mode: None,
+            visible: None,
             user_metadata: UserMetadata::new(),
             // This layer owns the connection, and its instance name is the
             // `ConnectionKey::target` that reaches it -- the same name
@@ -1173,6 +1249,7 @@ impl Layer for GcsLayer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         let outcome = self
             .connection_set
@@ -1228,10 +1305,14 @@ impl Layer for GcsLayer {
         if request.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
-        let persist = request.input.connection.persist;
+        let mut connection = request.input.connection;
+        let config = self.validate_connection_config(&mut connection)?;
+        let _reservation = self.reserve_root(&config.address_root)?;
+        let persist = connection.persist;
         let instance = self
-            .instantiate_connection(
-                request.input.connection,
+            .instantiate_validated(
+                connection,
+                config,
                 ConnectionSource::Runtime { persisted: persist },
                 cancel,
             )
@@ -1331,10 +1412,99 @@ impl Layer for GcsLayer {
     ) -> Result<Connection> {
         let id = self.checked_key_id(&request.input.key)?;
         let patch = request.input.patch;
+        // Fail closed on patch fields this layer cannot store/enforce (the
+        // http layer's rule): silently dropping a requested restriction
+        // (`access_mode: read-only`, `visible: false`) while returning Ok
+        // would let a caller mistake an ignored restriction for an applied
+        // one. Rejected BEFORE any part of the patch applies, so a mixed
+        // patch cannot be half-honored.
+        if patch.access_mode.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the gcs backend does not support updating 'access_mode'",
+            ));
+        }
+        if patch.visible.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the gcs backend does not support updating 'visible'",
+            ));
+        }
         self.connection_set.update_attributes(
             &id,
             patch.display_name,
             patch.user_metadata.into_iter().collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod root_reservation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn root_info_for_cached_matches_configured_and_anonymous_roots() {
+        let mut config = LayerConfig::from([
+            ("bucket".into(), ConfigValue::String("shared".into())),
+            (
+                "endpoint".into(),
+                ConfigValue::String("http://127.0.0.1:1".into()),
+            ),
+        ]);
+        config.insert(
+            "anonymous_fallback".into(),
+            ConfigValue::Toml(r#"anonymous_fallback = ["gs"]"#.into()),
+        );
+        let layer = GcsLayerFactory::default()
+            .create_backend("assets", &config, None)
+            .await
+            .unwrap();
+        let cx = Extensions::new();
+        for (address, owner) in [
+            ("gs://shared/scene.usd", Some("assets")),
+            ("gs://other/scene.usd", None),
+        ] {
+            let url = address::parse(address).unwrap();
+            let root = layer.root_info_for_cached(&url, &cx).unwrap().unwrap();
+            assert_eq!(root, layer.root_info_for(&url, &cx, None).await.unwrap());
+            assert_eq!(root.connection_id.is_some(), owner.is_some());
+            assert_eq!(root.owning_target.as_deref(), owner);
+        }
+        let miss = address::parse("file:///scene.usd").unwrap();
+        let err = layer.root_info_for_cached(&miss, &cx).unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoRoute);
+    }
+
+    #[test]
+    fn in_flight_root_is_reserved_by_route_node_and_released_on_drop() {
+        let layer = GcsLayer {
+            product_identity: Default::default(),
+            name: "gcs".into(),
+            descriptor: kind_descriptor(),
+            part_limits: LayerPartLimits::default(),
+            connection_set: Arc::new(ConnectionSet::with_defaults()),
+            state: RwLock::new(GcsLayerState {
+                instances: Vec::new(),
+                pending_roots: Vec::new(),
+                routes: RouteTable::empty(),
+            }),
+            fallback: None,
+            next_instance_counter: AtomicU64::new(0),
+        };
+        let first = layer
+            .reserve_root(&address::parse("gs://bucket").unwrap())
+            .unwrap();
+        let err = layer
+            .reserve_root(&address::parse("gs://bucket/").unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        layer
+            .reserve_root(&address::parse("gs://other-bucket/").unwrap())
+            .unwrap();
+        drop(first);
+        layer
+            .reserve_root(&address::parse("gs://bucket/").unwrap())
+            .unwrap();
     }
 }

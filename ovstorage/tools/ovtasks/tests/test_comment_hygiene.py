@@ -144,7 +144,7 @@ def test_markdown_and_unknown_extensions_are_out_of_scope():
 
 def test_vendored_and_build_trees_are_excluded():
     assert ch._language("target/debug/build/x/out/generated.rs") is None
-    assert ch._language("ovstorage-services/src/lib.rs") is None
+    assert ch._language(".github/packman/packmanconf.py") is None
 
 
 def test_rust_c_and_python_are_in_scope():

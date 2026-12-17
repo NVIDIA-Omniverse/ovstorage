@@ -48,7 +48,7 @@ pub(crate) fn kind_descriptor() -> StorageBackendKindDescriptor {
         kind: "s3".into(),
         display_name: "S3-compatible object store".into(),
         description: Some(
-            "S3 / S3-compatible backend on the AWS SDK for Rust with a static AWS credential chain"
+            "S3 / S3-compatible backend on the AWS SDK for Rust; credentials come only from the connection's bundle"
                 .into(),
         ),
         config_schema: config::config_schema(),
@@ -87,10 +87,14 @@ impl BackendFactory for S3LayerFactory {
         config: &LayerConfig,
         cancel: Option<CancellationToken>,
     ) -> Result<LayerHandle> {
+        let mut config = config.clone();
+        let product_identity =
+            ovstorage_plugin::product_identity::ProductIdentity::take(&mut config)?;
         // The fallback keys are split off FIRST: the static-connection seed
         // below treats any non-empty table as a connection, and a layer
         // holding only `anonymous_fallback = ["s3"]` describes no connection.
-        let (policy, connection) = split_anonymous_fallback_keys(config);
+        let (policy, mut connection) = split_anonymous_fallback_keys(&config);
+        let content_cache = ovstorage_plugin::content_cache::ContentCache::from_config(&config)?;
         let grant = decode_anonymous_fallback(&policy)?;
         let served = schemes_for_kind(&self.descriptor.kind);
         if let Some(scheme) = grant
@@ -118,26 +122,41 @@ impl BackendFactory for S3LayerFactory {
             .then(|| {
                 S3SchemeFallback::new(
                     tunables,
+                    product_identity.token(),
                     &self.descriptor.kind,
                     self.descriptor.icon.clone(),
+                    content_cache,
                 )
             })
             .transpose()?
             .map(Arc::new);
         let layer = Arc::new(S3Layer {
+            product_identity,
             name: name.to_string(),
             descriptor: self.descriptor.clone(),
             connection_set: Arc::new(ConnectionSet::with_defaults()),
             state: RwLock::new(S3LayerState {
                 instances: Vec::new(),
+                pending_roots: Vec::new(),
                 routes: build_routes(&[], fallback.as_ref()),
                 fallback,
             }),
             next_instance_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            replace_commit_seam: Mutex::new(None),
         });
         // A non-empty connection config seeds one static connection (the
         // config-as-Stack path); runtime connections arrive via
         // `add_connection`.
+        if connection.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                ovstorage_plugin::content_cache::URL_KEY
+                    | ovstorage_plugin::content_cache::TLS_VERIFY_KEY
+            )
+        }) {
+            connection.clear();
+        }
         if !connection.is_empty() {
             let request = ConnectionRequest {
                 backend_kind: self.descriptor.kind.clone(),
@@ -166,6 +185,7 @@ impl BackendFactory for S3LayerFactory {
 
 /// Native ABI-v2 `Layer` for the S3 backend.
 pub(crate) struct S3Layer {
+    product_identity: ovstorage_plugin::product_identity::ProductIdentity,
     name: String,
     descriptor: StorageBackendKindDescriptor,
     /// Owns connection identity + auth lifecycle (RFC-0066). The layer
@@ -180,14 +200,37 @@ pub(crate) struct S3Layer {
     /// same trace/routing-only `BackendId`; connection identity is the
     /// `ConnectionId`.
     next_instance_counter: AtomicU64,
+    #[cfg(test)]
+    replace_commit_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 struct S3LayerState {
     instances: Vec<Arc<S3Instance>>,
+    pending_roots: Vec<Url>,
     /// The anonymous `s3://` fallback, when the layer is granted one. Fixed for
     /// the life of the layer: the grant is layer config, not a connection.
     fallback: Option<Arc<S3SchemeFallback>>,
     routes: RouteTable<S3Route>,
+}
+
+/// Holds a runtime root across credential verification and route installation.
+/// Dropping an add future releases its reservation too.
+struct RootReservation<'a> {
+    state: &'a RwLock<S3LayerState>,
+    root: Url,
+}
+
+impl Drop for RootReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.write();
+        if let Some(index) = state
+            .pending_roots
+            .iter()
+            .position(|root| address::same_node(root, &self.root))
+        {
+            state.pending_roots.swap_remove(index);
+        }
+    }
 }
 
 /// What an address routes to: a configured connection's instance, or the
@@ -278,9 +321,9 @@ impl AcceptanceWitness {
     /// than implied: a refusal DURING the operation withholds the promotion,
     /// and one before it is answered by the next operation that hears its own.
     ///
-    /// The instance clause covers removal: `remove_connection` unregisters
-    /// before it drops the route, so an operation resolved against a retired
-    /// instance must not vindicate whatever is registered now.
+    /// The installed-instance clause covers removal and replacement: an
+    /// operation resolved against a retired instance must not vindicate
+    /// whatever is registered now.
     fn proved(&self, layer: &S3Layer) -> bool {
         if !self.evidence.require_installed("s3") {
             return false;
@@ -323,22 +366,52 @@ impl S3LayerState {
 }
 
 impl S3Layer {
-    /// Build a connection: parse the config, construct the per-connection
-    /// backend sharing a live credential cell with an [`S3Driver`], hand the
-    /// driver to the `ConnectionSet` (which validates + owns the lifecycle),
-    /// then publish the config-derived root via `set_addresses`.
-    ///
-    /// Roots are published **unconditionally** (even for a parked
-    /// `AwaitingAuth` connection): they derive from config, not from an
-    /// auth-gated discovery, so callers can still locate and authenticate a
-    /// parked connection
-    /// after a Stack rebuild regardless of the verify outcome.
-    async fn instantiate_connection(
+    fn reserve_root(&self, root: &Url) -> Result<RootReservation<'_>> {
+        self.reserve_root_except(root, None)
+    }
+
+    fn reserve_root_except(
         &self,
-        request: ConnectionRequest,
-        source: ConnectionSource,
-        cancel: Option<CancellationToken>,
-    ) -> Result<Arc<S3Instance>> {
+        root: &Url,
+        except: Option<&ConnectionId>,
+    ) -> Result<RootReservation<'_>> {
+        let mut state = self.state.write();
+        let occupied = state.instances.iter().any(|instance| {
+            Some(&instance.connection_id) != except
+                && instance
+                    .roots
+                    .iter()
+                    .any(|info| address::same_node(&info.root, root))
+        }) || state
+            .pending_roots
+            .iter()
+            .any(|pending| address::same_node(pending, root));
+        if occupied {
+            return Err(Error::new(
+                ErrorCode::RouteConflict,
+                format!(
+                    "another connection already serves an address root on '{}'",
+                    origin_only(root)
+                ),
+            ));
+        }
+        state.pending_roots.push(root.clone());
+        Ok(RootReservation {
+            state: &self.state,
+            root: root.clone(),
+        })
+    }
+
+    /// Apply the host's product identity to a connection request, validate it
+    /// against this layer and return its parsed config. `add_connection` and
+    /// `replace_connection` call this to learn the root before reserving it and
+    /// hand the config on to [`Self::instantiate_validated`], so a runtime add
+    /// parses once; the seed path takes both steps through
+    /// [`Self::instantiate_connection`]. The backend-kind, fallback-key and
+    /// config-parse guards live here so their `InvalidArgument` lands ahead of
+    /// any `RouteConflict` or credential work.
+    fn validate_connection_config(&self, request: &mut ConnectionRequest) -> Result<S3Config> {
+        self.product_identity.apply(&mut request.config);
         if request.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -349,7 +422,40 @@ impl S3Layer {
             ));
         }
         self.refuse_fallback_keys(&request.config)?;
-        let config = config::parse_config(&request.config)?;
+        config::parse_config(&request.config)
+    }
+
+    /// Validate `request`, then build its connection through
+    /// [`Self::instantiate_validated`].
+    async fn instantiate_connection(
+        &self,
+        mut request: ConnectionRequest,
+        source: ConnectionSource,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Arc<S3Instance>> {
+        let config = self.validate_connection_config(&mut request)?;
+        self.instantiate_validated(request, config, source, cancel)
+            .await
+    }
+
+    /// Build a connection from a request [`Self::validate_connection_config`]
+    /// already parsed into `config`: construct the per-connection backend
+    /// sharing a live credential cell with an [`S3Driver`], hand the driver to
+    /// the `ConnectionSet` (which validates + owns the lifecycle), then publish
+    /// the config-derived root via `set_addresses`.
+    ///
+    /// Roots are published **unconditionally** (even for a parked
+    /// `AwaitingAuth` connection): they derive from config, not from an
+    /// auth-gated discovery, so callers can still locate and authenticate a
+    /// parked connection
+    /// after a Stack rebuild regardless of the verify outcome.
+    async fn instantiate_validated(
+        &self,
+        request: ConnectionRequest,
+        config: S3Config,
+        source: ConnectionSource,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Arc<S3Instance>> {
         warn_if_instance_metadata_endpoint(&config);
         let counter = self.next_instance_counter.fetch_add(1, Ordering::Relaxed);
         let backend_id = BackendId(format!(
@@ -396,6 +502,8 @@ impl S3Layer {
                 last_attempt: None,
             },
             last_probed: None,
+            access_mode: None,
+            visible: None,
             user_metadata,
             // This layer owns the connection, and its instance name is the
             // `ConnectionKey::target` that reaches it -- the same name
@@ -403,6 +511,7 @@ impl S3Layer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         // `ConnectionSet` validates (via the driver) and records auth state; a
         // soft obtain/verify failure parks the connection (`AwaitingAuth`)
@@ -435,9 +544,8 @@ impl S3Layer {
         address: Url,
         connection_id: &ConnectionId,
         source: &ConnectionSource,
-        mut capabilities: Capabilities,
+        capabilities: Capabilities,
     ) -> RootInfo {
-        capabilities.supports_list_stream = true;
         // Provenance follows the connection source: static config stays
         // `Static` even though it carries a connection id.
         let route_source = match source {
@@ -447,6 +555,10 @@ impl S3Layer {
             },
         };
         RootInfo {
+            services: Vec::new(),
+            services_refreshed_at_unix_nanos: 0,
+            reads_in_place: false,
+            case_insensitive: false,
             root: address,
             display_name: None,
             layer_kind: self.descriptor.kind.clone(),
@@ -495,6 +607,33 @@ impl S3Layer {
         }
         state.instances.push(instance);
         state.rebuild_routes();
+    }
+
+    /// Replace the installed instance and its routes under one write guard.
+    fn swap_installed(
+        &self,
+        state: &mut S3LayerState,
+        incumbent: &ConnectionId,
+        successor: Arc<S3Instance>,
+    ) -> bool {
+        if !state
+            .instances
+            .iter()
+            .any(|instance| instance.connection_id == *incumbent)
+        {
+            return false;
+        }
+        if let Some(fallback) = &state.fallback {
+            for root in &successor.roots {
+                fallback.evict_node(&root.root);
+            }
+        }
+        state
+            .instances
+            .retain(|instance| instance.connection_id != *incumbent);
+        state.instances.push(successor);
+        state.rebuild_routes();
+        true
     }
 
     /// Route `url`: a connection instance when one of its roots is an ancestor
@@ -692,6 +831,289 @@ impl S3Layer {
     }
 }
 
+#[cfg(test)]
+mod root_reservation_tests {
+    use super::*;
+
+    fn test_layer() -> S3Layer {
+        S3Layer {
+            product_identity: Default::default(),
+            name: "s3".into(),
+            descriptor: kind_descriptor(),
+            connection_set: Arc::new(ConnectionSet::with_defaults()),
+            state: RwLock::new(S3LayerState {
+                instances: Vec::new(),
+                pending_roots: Vec::new(),
+                routes: RouteTable::empty(),
+                fallback: None,
+            }),
+            next_instance_counter: AtomicU64::new(0),
+            replace_commit_seam: Mutex::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn root_info_for_cached_matches_configured_and_anonymous_roots() {
+        let mut config = identical_request().config;
+        config.insert(
+            "anonymous_fallback".into(),
+            ConfigValue::Toml(r#"anonymous_fallback = ["s3"]"#.into()),
+        );
+        let layer = S3LayerFactory::default()
+            .create_backend("assets", &config, None)
+            .await
+            .unwrap();
+        let cx = Extensions::new();
+        for (address, owner) in [
+            ("s3://shared/scene.usd", Some("assets")),
+            ("s3://other/scene.usd", None),
+        ] {
+            let url = address::parse(address).unwrap();
+            let root = layer.root_info_for_cached(&url, &cx).unwrap().unwrap();
+            assert_eq!(root, layer.root_info_for(&url, &cx, None).await.unwrap());
+            assert_eq!(root.connection_id.is_some(), owner.is_some());
+            assert_eq!(root.owning_target.as_deref(), owner);
+        }
+        let miss = address::parse("file:///scene.usd").unwrap();
+        let err = layer.root_info_for_cached(&miss, &cx).unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoRoute);
+    }
+
+    #[test]
+    fn in_flight_root_is_reserved_by_route_node_and_released_on_drop() {
+        let layer = test_layer();
+        let first = layer
+            .reserve_root(&address::parse("s3://bucket").unwrap())
+            .unwrap();
+        let err = layer
+            .reserve_root(&address::parse("s3://bucket/").unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), ErrorCode::RouteConflict);
+        drop(first);
+        layer
+            .reserve_root(&address::parse("s3://bucket/").unwrap())
+            .unwrap();
+    }
+
+    fn identical_request() -> ConnectionRequest {
+        let mut config = std::collections::HashMap::new();
+        config.insert("bucket".into(), ConfigValue::String("shared".into()));
+        config.insert("region".into(), ConfigValue::String("us-east-1".into()));
+        // Unroutable endpoint: a unit test must never reach a real service, and
+        // the driver's lenient verify parks on connection-refused rather than
+        // erroring.
+        config.insert(
+            "endpoint".into(),
+            ConfigValue::String("http://127.0.0.1:1".into()),
+        );
+        ConnectionRequest {
+            backend_kind: "s3".into(),
+            config,
+            credentials: SecretBundle::default(),
+            persist: false,
+            display_name: None,
+        }
+    }
+
+    /// The per-layer instance counter keeps byte-identical empty-credential
+    /// configs on distinct trace/routing-only `BackendId`s. Runtime `add`
+    /// refuses a duplicate root now, but the build-time seed path still admits
+    /// identical configs (a Stack seeds one connection per layer, and two `s3`
+    /// layers can name the same bucket), so the counter still matters.
+    /// `instantiate_connection` is the shared path the seed and the runtime add
+    /// both take; exercising it twice pins the counter without relying on the
+    /// refused runtime duplicate.
+    #[tokio::test]
+    async fn instance_counter_distinguishes_byte_identical_configs() {
+        let layer = test_layer();
+        let first = layer
+            .instantiate_connection(
+                identical_request(),
+                ConnectionSource::Runtime { persisted: false },
+                None,
+            )
+            .await
+            .unwrap();
+        let second = layer
+            .instantiate_connection(
+                identical_request(),
+                ConnectionSource::Runtime { persisted: false },
+                None,
+            )
+            .await
+            .unwrap();
+        // Distinct connection identity (from `fresh_id`) and distinct backend
+        // id (from the counter), even though the two configs are byte-identical.
+        assert_ne!(first.connection_id, second.connection_id);
+        assert_ne!(first.backend_id, second.backend_id);
+        // The backend ids differ only in the trailing counter: their shared
+        // fingerprint prefix confirms the configs really are byte-identical, so
+        // it is the counter — not some incidental config difference — that
+        // keeps them apart.
+        let (first_prefix, first_counter) = first.backend_id.0.rsplit_once(':').unwrap();
+        let (second_prefix, second_counter) = second.backend_id.0.rsplit_once(':').unwrap();
+        assert_eq!(first_prefix, second_prefix);
+        assert_eq!(first_counter, "0");
+        assert_eq!(second_counter, "1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_orders_events_before_a_concurrent_incumbent_removal() {
+        use futures::{FutureExt, TryStreamExt};
+        use std::sync::mpsc;
+
+        let layer = Arc::new(test_layer());
+        let incumbent = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: identical_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut updates = layer.connection_set.subscribe();
+        let (entered, waiting) = mpsc::channel();
+        let (resume, parked) = mpsc::channel();
+        let parked = Mutex::new(parked);
+        let weak = Arc::downgrade(&layer);
+        *layer.replace_commit_seam.lock().unwrap() = Some(Arc::new(move || {
+            assert!(weak.upgrade().unwrap().state.try_write().is_none());
+            entered.send(()).unwrap();
+            parked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        let replacing = tokio::spawn({
+            let layer = layer.clone();
+            let id = incumbent.id.clone();
+            async move {
+                layer
+                    .replace_connection(
+                        Request::new(ReplaceConnectionRequest {
+                            key: ConnectionKey {
+                                target: "s3".into(),
+                                id,
+                            },
+                            connection: identical_request(),
+                        }),
+                        None,
+                    )
+                    .await
+            }
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (started, removing) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        let removal = std::thread::spawn({
+            let layer = layer.clone();
+            let id = incumbent.id.clone();
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                started.send(()).unwrap();
+                let result = runtime.block_on(layer.remove_connection(
+                    Request::new(ConnectionKey {
+                        target: "s3".into(),
+                        id,
+                    }),
+                    None,
+                ));
+                finished.send(()).unwrap();
+                result
+            }
+        });
+        removing.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early_completion = completion.recv_timeout(Duration::from_millis(100));
+        let early_event = updates.try_next().now_or_never();
+        resume.send(()).unwrap();
+
+        let successor = tokio::time::timeout(Duration::from_secs(5), replacing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        let removal_error = removal.join().unwrap().unwrap_err();
+        assert_eq!(removal_error.code(), ErrorCode::NotFound);
+        assert!(matches!(
+            early_completion,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            early_event.is_none(),
+            "removal must wait for the replacement commit"
+        );
+        assert_eq!(
+            updates.try_next().await.unwrap().unwrap(),
+            ConnectionChange::Added(successor.clone())
+        );
+        assert_eq!(
+            updates.try_next().await.unwrap().unwrap(),
+            ConnectionChange::Removed { id: incumbent.id }
+        );
+        assert_eq!(
+            layer.current_roots()[0].connection_id.as_ref(),
+            Some(&successor.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_reports_ambiguous_when_incumbent_retirement_fails_after_commit() {
+        let layer = Arc::new(test_layer());
+        let incumbent = layer
+            .add_connection(
+                Request::new(LayerConnectionRequest {
+                    target: "s3".into(),
+                    connection: identical_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let (retired, cleanup) = std::sync::mpsc::channel::<
+            std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+        >();
+        let weak = Arc::downgrade(&layer);
+        let id = incumbent.id.clone();
+        *layer.replace_commit_seam.lock().unwrap() = Some(Arc::new(move || {
+            // Model a missing registry entry at the post-swap retirement seam.
+            let layer = weak.upgrade().unwrap();
+            let cleanup = layer
+                .connection_set
+                .remove_connection_deferred(&id)
+                .unwrap();
+            retired.send(Box::pin(cleanup)).unwrap();
+        }));
+
+        let error = layer
+            .replace_connection(
+                Request::new(ReplaceConnectionRequest {
+                    key: ConnectionKey {
+                        target: "s3".into(),
+                        id: incumbent.id.clone(),
+                    },
+                    connection: identical_request(),
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        cleanup.try_recv().unwrap().await;
+        assert_eq!(error.code(), ErrorCode::CommitAmbiguous);
+        let successor = layer.connection_set.list_connections().connections[0].clone();
+        assert_ne!(successor.id, incumbent.id);
+        assert_eq!(
+            layer.current_roots()[0].connection_id.as_ref(),
+            Some(&successor.id)
+        );
+    }
+}
+
 /// Advisory only: an operator who points a connection at a cloud
 /// instance-metadata host chose to, and the request carries that operator's
 /// own credential, so it is warned about rather than refused. The fallback,
@@ -771,6 +1193,17 @@ impl Layer for S3Layer {
         vec![self.name.clone()]
     }
 
+    fn root_info_for_cached(&self, url: &Url, _cx: &Extensions) -> Option<Result<RootInfo>> {
+        let state = self.state.try_read()?;
+        Some(
+            state
+                .routes
+                .lookup_quiet(url)
+                .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
+                .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address")),
+        )
+    }
+
     async fn root_info_for(
         &self,
         url: &Url,
@@ -782,7 +1215,7 @@ impl Layer for S3Layer {
             .read()
             .routes
             .lookup(url)
-            .map(|(root, _)| root.clone())
+            .map(|(root, _)| attributed_root(root, &self.owned_targets(), self.name()))
             .ok_or_else(|| Error::new(ErrorCode::NoRoute, "no route matches address"))
     }
 
@@ -976,97 +1409,39 @@ impl Layer for S3Layer {
         .await
     }
 
-    async fn list(
-        &self,
-        request: Request<ListRequest>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<ListPage> {
-        // The streaming surface follows S3's native page walk incrementally.
-        // Buffered listing deliberately still pulls the full set, folds flat
-        // directory markers / inferred subdirectories as a whole, and applies
-        // host-side offset pagination so its item order, tokens, and budget
-        // refusals remain stable.
-        let prefix = request.input.prefix.clone();
-        let options = request.input.options;
-        let max_results = options.max_results;
-        let page_token = options.page_token.clone();
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let items = self
-            .recover(
-                &request.input.prefix,
-                cancel,
-                move |backend, target, cancel| {
-                    let options = backend_options.clone();
-                    async move { backend.list(target, options, cancel).await }
-                },
-            )
-            .await?;
-        // S3 is a flat namespace: never real directories.
-        let items = fold_markers_and_infer_subdir_kinds(&prefix, items, false, recursive);
-        paginate_list_items(items, max_results, page_token)
-    }
-
     async fn list_stream(
         &self,
         request: Request<ListRequest>,
         cancel: Option<CancellationToken>,
     ) -> Result<ListStream> {
         let prefix = request.input.prefix;
-        let options = request.input.options;
-        if options.max_results.is_some() || options.page_token.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "list_stream does not accept max_results or page_token",
-            ));
-        }
-
-        let recursive = options.recursive;
-        let backend_options = ListOptions {
-            max_results: None,
-            page_token: None,
-            ..options
-        };
-        let stream_cancel = cancel.clone();
-        let stream = self
-            .recover(&prefix, cancel, move |backend, target, cancel| {
-                let options = backend_options.clone();
-                async move { backend.list_stream(target, options, cancel).await }
-            })
-            .await?;
-        // S3 is a flat namespace: never real directories.
-        Ok(cancel_list_stream(
-            Box::pin(IncrementalListFold::new(stream, &prefix, false, recursive)),
-            stream_cancel,
-        ))
+        let backend_options = request.input.options;
+        self.recover(&prefix, cancel, move |backend, target, cancel| {
+            let options = backend_options.clone();
+            async move {
+                backend
+                    .open_list_stream(target, options, cancel, true)
+                    .await
+            }
+        })
+        .await
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
         cancel: Option<CancellationToken>,
-    ) -> Result<VersionPage> {
+    ) -> Result<ListStream> {
         let options = request.input.options;
-        let items = self
-            .recover(
-                &request.input.address,
-                cancel,
-                move |backend, target, cancel| {
-                    let options = options.clone();
-                    async move { backend.list_versions(target, options, cancel).await }
-                },
-            )
-            .await?;
-        // Current behavior: the backend honors `page_token` natively but the
-        // host never chained pages; keep the same shape.
-        Ok(VersionPage {
-            items,
-            next_page_token: None,
-        })
+        self.recover(
+            &request.input.address,
+            cancel,
+            move |backend, target, cancel| {
+                let options = options.clone();
+                async move { backend.list_versions(target, options, cancel).await }
+            },
+        )
+        .await
     }
 
     async fn get_latest_version(
@@ -1112,7 +1487,7 @@ impl Layer for S3Layer {
                 },
             )
             .await?;
-        Ok(Box::new(
+        Ok(ChangeStream::from_iter(
             stream.map(|event| event.and_then(backend_change_to_change)),
         ))
     }
@@ -1293,7 +1668,8 @@ impl Layer for S3Layer {
         // A probe is transient and side-effect-free: it validates the
         // prospective credentials but never registers the connection or
         // emits connection-change events.
-        let req = request.input.connection;
+        let mut req = request.input.connection;
+        self.product_identity.apply(&mut req.config);
         if req.backend_kind != self.descriptor.kind {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -1329,6 +1705,8 @@ impl Layer for S3Layer {
                 last_attempt: None,
             },
             last_probed: None,
+            access_mode: None,
+            visible: None,
             // The preview row carries the same spellings contract the
             // registered row will, so a host can show "these URLs will also
             // resolve" before the caller commits.
@@ -1339,6 +1717,7 @@ impl Layer for S3Layer {
             // at construction so the row carries it wherever it goes, including
             // out of `ConnectionSet`'s change stream.
             owning_target: Some(self.name.clone()),
+            realm: None,
         };
         let outcome = self
             .connection_set
@@ -1392,10 +1771,14 @@ impl Layer for S3Layer {
         if request.input.target != self.name {
             return Err(Error::new(ErrorCode::NotFound, "target layer not found"));
         }
-        let persist = request.input.connection.persist;
+        let mut connection = request.input.connection;
+        let config = self.validate_connection_config(&mut connection)?;
+        let _reservation = self.reserve_root(&config.address_root)?;
+        let persist = connection.persist;
         let instance = self
-            .instantiate_connection(
-                request.input.connection,
+            .instantiate_validated(
+                connection,
+                config,
                 ConnectionSource::Runtime { persisted: persist },
                 cancel,
             )
@@ -1425,6 +1808,83 @@ impl Layer for S3Layer {
         Ok(connection)
     }
 
+    async fn replace_connection(
+        &self,
+        request: Request<ReplaceConnectionRequest>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Connection> {
+        let incumbent = self.checked_key_id(&request.input.key)?;
+        if !self
+            .state
+            .read()
+            .instances
+            .iter()
+            .any(|instance| instance.connection_id == incumbent)
+        {
+            return Err(Error::new(ErrorCode::NotFound, "connection not found"));
+        }
+        let mut connection = request.input.connection;
+        let config = self.validate_connection_config(&mut connection)?;
+        let _reservation = self.reserve_root_except(&config.address_root, Some(&incumbent))?;
+        let persisted = connection.persist;
+        let successor = self
+            .instantiate_validated(
+                connection,
+                config,
+                ConnectionSource::Runtime { persisted },
+                cancel,
+            )
+            .await?;
+        let successor_id = successor.connection_id.clone();
+        // Capture the deferred row before publishing its route or announcing it.
+        let Some(connection) = self.connection_set.connection(&successor_id) else {
+            let _ = self
+                .connection_set
+                .unregister_connection(&successor_id)
+                .await;
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "replace_connection did not create a connection",
+            ));
+        };
+        let cleanup = {
+            let mut state = self.state.write();
+            if self.swap_installed(&mut state, &incumbent, successor) {
+                #[cfg(test)]
+                {
+                    let seam = self.replace_commit_seam.lock().unwrap().clone();
+                    if let Some(seam) = seam {
+                        seam();
+                    }
+                }
+                // Both events share the route-swap guard with explicit removal.
+                // Durable-secret cleanup runs after releasing the guard.
+                self.connection_set.announce_connection(&successor_id);
+                Some(self.connection_set.remove_connection_deferred(&incumbent))
+            } else {
+                None
+            }
+        };
+        let Some(cleanup) = cleanup else {
+            self.connection_set
+                .unregister_connection(&successor_id)
+                .await?;
+            return Err(Error::new(ErrorCode::NotFound, "connection not found"));
+        };
+        cleanup
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::CommitAmbiguous,
+                    format!(
+                        "connection replaced, but incumbent retirement failed: {}",
+                        error.message()
+                    ),
+                )
+            })?
+            .await;
+        Ok(connection)
+    }
+
     async fn list_connections(
         &self,
         _cx: &Extensions,
@@ -1443,14 +1903,17 @@ impl Layer for S3Layer {
         _cancel: Option<CancellationToken>,
     ) -> Result<()> {
         let id = self.checked_key_id(&key.input)?;
-        self.connection_set.remove_connection(&id).await?;
-        // Single write guard: drop the instance and republish the route table
-        // atomically.
-        let mut state = self.state.write();
-        state
-            .instances
-            .retain(|instance| instance.connection_id != id);
-        state.rebuild_routes();
+        let cleanup = {
+            // Serialize retirement with replacement's route and event commit.
+            let mut state = self.state.write();
+            let cleanup = self.connection_set.remove_connection_deferred(&id)?;
+            state
+                .instances
+                .retain(|instance| instance.connection_id != id);
+            state.rebuild_routes();
+            cleanup
+        };
+        cleanup.await;
         Ok(())
     }
 
@@ -1531,6 +1994,24 @@ impl Layer for S3Layer {
     ) -> Result<Connection> {
         let id = self.checked_key_id(&request.input.key)?;
         let patch = request.input.patch;
+        // Fail closed on patch fields this layer cannot store/enforce (the
+        // http layer's rule): silently dropping a requested restriction
+        // (`access_mode: read-only`, `visible: false`) while returning Ok
+        // would let a caller mistake an ignored restriction for an applied
+        // one. Rejected BEFORE any part of the patch applies, so a mixed
+        // patch cannot be half-honored.
+        if patch.access_mode.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the s3 backend does not support updating 'access_mode'",
+            ));
+        }
+        if patch.visible.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "the s3 backend does not support updating 'visible'",
+            ));
+        }
         self.connection_set.update_attributes(
             &id,
             patch.display_name,
